@@ -67,5 +67,12 @@ export default definePipeline({
       inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
     }),
+    step("package-release-verify", {
+      stage: "release",
+      depends_on: ["test-unit", "sast-uirapia"],
+      command: ["./deploy/scripts/package-release.sh", "v0.1.0-verify"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "deploy/**/*"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+    }),
   ],
 });

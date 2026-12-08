@@ -74,6 +74,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             })
             .collect();
 
+        let stages = crate::engine::parse_stage_filter(Some(&req.stage))
+            .map_err(Status::invalid_argument)?;
+
         let sub = PatchSubmission {
             repo_id: req.repo_id,
             base_commit: req.base_commit,
@@ -81,6 +84,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             extra_files,
             actor,
             target_steps: req.target_steps,
+            stages,
             speculative_queue: req.speculative_queue,
         };
 
@@ -242,5 +246,24 @@ export default definePipeline({
             .metadata_mut()
             .insert("authorization", "Bearer tok".parse().unwrap());
         assert!(svc.stream_run_events(stream_req).await.is_ok());
+
+        let mut bad_stage_req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: None,
+            target_steps: vec![],
+            stage: "nonexistent_stage".into(),
+            speculative_queue: false,
+            wait_for_completion: true,
+        });
+        bad_stage_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        assert_eq!(
+            svc.submit_patch(bad_stage_req).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

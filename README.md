@@ -61,6 +61,7 @@ cargo build --release --locked -p sumex-cli -p sumex-server
 # Initialize a starter pipeline & submit local diff via TUI
 ./target/release/sumex init
 ./target/release/sumex run --tui
+./target/release/sumex run --stage post_merge
 
 # Auto-run speculative CI while editing files
 ./target/release/sumex watch
@@ -78,6 +79,7 @@ import { definePipeline, step } from "@sumex/sdk";
 
 export default definePipeline({
   name: "my-service-ci",
+  schedule: { cron: "0 4 * * *" },
   steps: [
     step("check", {
       command: ["cargo", "check", "--workspace", "--message-format=json"],
@@ -94,6 +96,11 @@ export default definePipeline({
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 2 },
       distiller: "cargo",
+    }),
+    step("release-package", {
+      stage: "release",
+      depends_on: ["test-unit"],
+      command: ["./deploy/scripts/package-release.sh", "v0.1.0"],
     }),
   ],
 });
@@ -126,14 +133,15 @@ Configure any MCP client (Streamable HTTP on `POST /mcp` + SSE on `GET /mcp`, wi
 | `/healthz` | `GET` | Liveness / service version JSON |
 | `/audit/verify` | `GET` | Verifies the entire hash-chained `audit.jsonl` integrity |
 | `/queue` | `GET` | Speculative Merge Queue snapshot (`active`, `merged`, `rejected`) |
-| `/github/status` | `GET` | Outbound poller telemetry (`auth_mode`, ETag 304 hits, evaluated PRs) |
+| `/github/status` | `GET` | Outbound poller telemetry (`auth_mode`, ETag 304 hits, PR/branch/tag runs) |
+| `/scheduler/status` | `GET` | Pipeline cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
 | `/admin/gc` | `POST` | Triggers immediate CAS + action cache GC (Bearer-protected if `--auth-token` set) |
 
 ---
 
 ## GitHub Integration (Zero Inbound Ports + GitHub App JWT)
 
-Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modified` responses do not consume rate limit) — no public webhook URL is required.
+Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modified` responses do not consume rate limit) across open PRs (`pre_pr`), default-branch pushes (`pre_pr` + `post_merge`), and `v*` release tags (`release`), publishing live `in_progress` → `completed` Check Runs — no public webhook URL is required.
 
 1. Create a GitHub App with **Webhooks disabled** and repository permissions:
    - `Checks: Read & write` (enables `Sumex CI (Checks API)` + inline diff annotations)
@@ -177,6 +185,7 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 | `--github-poll-secs` | `SUMEX_GITHUB_POLL_SECS` | `15` | Outbound ETag poll interval (seconds) |
 | `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS GC interval (`0` disables) |
 | `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before GC prunes cache/blobs (7d) |
+| `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Cron/interval scheduler tick period (`0` disables) |
 
 ---
 

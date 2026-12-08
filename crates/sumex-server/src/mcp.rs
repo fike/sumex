@@ -1,5 +1,6 @@
 use crate::engine::{PatchSubmission, SumexEngine};
 use crate::github::GitHubPoller;
+use crate::scheduler::PipelineScheduler;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -36,21 +37,25 @@ struct JsonRpcResponse {
 pub struct HttpState {
     pub engine: Arc<SumexEngine>,
     pub github_poller: Option<Arc<GitHubPoller>>,
+    pub scheduler: Option<Arc<PipelineScheduler>>,
 }
 
 pub fn build_http_router(
     engine: Arc<SumexEngine>,
     github_poller: Option<Arc<GitHubPoller>>,
+    scheduler: Option<Arc<PipelineScheduler>>,
 ) -> Router {
     let state = HttpState {
         engine,
         github_poller,
+        scheduler,
     };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/audit/verify", get(audit_verify))
         .route("/queue", get(queue_snapshot))
         .route("/github/status", get(github_status))
+        .route("/scheduler/status", get(scheduler_status))
         .route("/admin/gc", post(run_gc))
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
         .with_state(state)
@@ -78,6 +83,16 @@ async fn github_status(State(state): State<HttpState>) -> Json<Value> {
     match &state.github_poller {
         Some(p) => {
             let t = p.telemetry.read().await.clone();
+            Json(json!({ "enabled": true, "telemetry": t }))
+        }
+        None => Json(json!({ "enabled": false })),
+    }
+}
+
+async fn scheduler_status(State(state): State<HttpState>) -> Json<Value> {
+    match &state.scheduler {
+        Some(s) => {
+            let t = s.telemetry.read().await.clone();
             Json(json!({ "enabled": true, "telemetry": t }))
         }
         None => Json(json!({ "enabled": false })),
@@ -248,6 +263,8 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
                 .get("speculative_queue")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let stages =
+                crate::engine::parse_stage_filter(args.get("stage").and_then(|v| v.as_str()))?;
 
             let res = engine
                 .execute_patch(PatchSubmission {
@@ -257,6 +274,7 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
                     extra_files,
                     actor,
                     target_steps,
+                    stages,
                     speculative_queue,
                 })
                 .await
@@ -340,7 +358,11 @@ fn mcp_tool_definitions() -> Value {
                             }
                         }
                     },
-                    "target_steps": { "type": "array", "items": { "type": "string" } }
+                    "target_steps": { "type": "array", "items": { "type": "string" } },
+                    "stage": {
+                        "type": "string",
+                        "description": "Stage filter: pre_pr (default), post_merge, release, scheduled, eval, or all"
+                    }
                 }
             }
         },
@@ -394,7 +416,8 @@ mod tests {
             None,
             SecretVault::new(),
         ));
-        (build_http_router(engine, None), dir)
+        let sched = Arc::new(PipelineScheduler::new(engine.clone(), None, None));
+        (build_http_router(engine, None, Some(sched)), dir)
     }
 
     #[tokio::test]
@@ -700,5 +723,21 @@ export default definePipeline({
             vs["result"]["structuredContent"]["state"],
             "BLOCKED_BY_POLICY"
         );
+
+        let r_sched = app
+            .clone()
+            .oneshot(
+                Request::get("/scheduler/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sched.status(), StatusCode::OK);
+        let b_sched = axum::body::to_bytes(r_sched.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v_sched: Value = serde_json::from_slice(&b_sched).unwrap();
+        assert_eq!(v_sched["enabled"], true);
     }
 }
