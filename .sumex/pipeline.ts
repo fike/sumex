@@ -26,12 +26,27 @@ export default definePipeline({
     }),
     step("test-unit", {
       depends_on: ["check"],
-      command: ["cargo", "test", "--workspace"],
+      command: ["cargo", "test", "--workspace", "--lib"],
       inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 2 },
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
+    }),
+    step("test-e2e", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "test", "-p", "sumex-server", "--test", "e2e"],
+      inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
+    }),
+    step("test-mutation", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "mutants", "-p", "sumex-policy", "--no-shuffle", "-j", "8", "--timeout", "30"],
+      inputs: ["Cargo.toml", "crates/sumex-policy/**/*.rs"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 300000 },
     }),
     step("sast-uirapia", {
       command: ["/home/fike/.local/bin/uirapia", "scan", "."],

@@ -18,6 +18,13 @@ impl SecretVault {
     /// Loads secrets from an optional JSON file (`{"NAME": "VALUE"}`) plus any
     /// `SUMEX_SECRET_*` environment variables on the Control Plane host.
     pub fn load(secrets_file: Option<&Path>) -> std::io::Result<Self> {
+        Self::load_with_env(secrets_file, std::env::vars())
+    }
+
+    pub(crate) fn load_with_env(
+        secrets_file: Option<&Path>,
+        env_vars: impl IntoIterator<Item = (String, String)>,
+    ) -> std::io::Result<Self> {
         let mut secrets = HashMap::new();
 
         if let Some(path) = secrets_file
@@ -29,7 +36,7 @@ impl SecretVault {
             }
         }
 
-        for (k, v) in std::env::vars() {
+        for (k, v) in env_vars {
             if let Some(name) = k.strip_prefix("SUMEX_SECRET_")
                 && !name.is_empty()
                 && !v.is_empty()
@@ -93,6 +100,40 @@ mod tests {
         assert_eq!(
             cleaned,
             "using [REDACTED_BY_SUMEX] and token [REDACTED_BY_SUMEX] done"
+        );
+    }
+
+    #[test]
+    fn loads_secrets_from_json_and_env_and_redacts_bytes() {
+        let path = std::env::temp_dir().join("sumex_policy_test_secrets.json");
+        std::fs::write(&path, r#"{"DB_PASS":"db_secret_val_999"}"#).unwrap();
+
+        let vault_from_load = SecretVault::load(Some(&path)).unwrap();
+        assert_eq!(
+            vault_from_load.redact_str("pw=db_secret_val_999"),
+            "pw=[REDACTED_BY_SUMEX]"
+        );
+
+        let vault = SecretVault::load_with_env(
+            Some(&path),
+            [
+                ("SUMEX_SECRET_API".into(), "env_secret_val_888".into()),
+                ("SUMEX_SECRET_".into(), "ignored_empty_key".into()),
+                ("SUMEX_SECRET_EMPTY".into(), "".into()),
+                ("OTHER_VAR".into(), "not_loaded_secret".into()),
+            ],
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(vault.redact_bytes(b"").is_empty());
+        assert_eq!(
+            vault.redact_bytes(b"db=db_secret_val_999 api=env_secret_val_888"),
+            b"db=[REDACTED_BY_SUMEX] api=[REDACTED_BY_SUMEX]"
+        );
+        assert_eq!(
+            vault.redact_bytes(b"ignored_empty_key not_loaded_secret"),
+            b"ignored_empty_key not_loaded_secret"
         );
     }
 }

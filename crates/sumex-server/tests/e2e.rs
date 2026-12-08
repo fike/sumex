@@ -1,0 +1,286 @@
+use serde_json::{Value, json};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+struct ChildGuard {
+    child: Child,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+fn run_git(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn init_temp_repo() -> TempDir {
+    let dir = TempDir::new().expect("create temp repo dir");
+    let root = dir.path();
+
+    run_git(root, &["init"]);
+    run_git(root, &["config", "user.email", "sumex-e2e@example.com"]);
+    run_git(root, &["config", "user.name", "Sumex E2E"]);
+
+    std::fs::create_dir_all(root.join(".sumex")).expect("create .sumex dir");
+    std::fs::write(
+        root.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "e2e-pipeline",
+  steps: [
+    step("lint", {
+      command: ["sh", "-c", "grep -q ok hello.txt"],
+      inputs: ["hello.txt"],
+      resources: { vcpus: 1, memory_mb: 256, timeout_ms: 10000 },
+    }),
+    step("check", {
+      depends_on: ["lint"],
+      command: ["sh", "-c", "cat hello.txt"],
+      inputs: ["hello.txt"],
+      resources: { vcpus: 1, memory_mb: 256, timeout_ms: 10000 },
+    }),
+  ],
+});
+"#,
+    )
+    .expect("write pipeline.ts");
+    std::fs::write(root.join("hello.txt"), "ok\n").expect("write hello.txt");
+
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "initial commit"]);
+    dir
+}
+
+async fn wait_for_healthz(client: &reqwest::Client, base_url: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let url = format!("{base_url}/healthz");
+    loop {
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status().is_success()
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sumex-server did not become healthy at {url} within 10s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn mcp_call(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    token: &str,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let resp = client
+        .post(mcp_url)
+        .bearer_auth(token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .send()
+        .await
+        .expect("send MCP request");
+    assert!(
+        resp.status().is_success(),
+        "MCP HTTP request failed with status {}",
+        resp.status()
+    );
+    resp.json::<Value>().await.expect("parse MCP JSON response")
+}
+
+#[tokio::test]
+async fn server_mcp_and_control_plane_e2e() {
+    let repo_dir = init_temp_repo();
+    let data_dir = TempDir::new().expect("create temp data dir");
+
+    let grpc_port = free_port();
+    let http_port = free_port();
+    let grpc_addr = format!("127.0.0.1:{grpc_port}");
+    let http_addr = format!("127.0.0.1:{http_port}");
+    let token = "e2e-test-token";
+
+    let child = Command::new(env!("CARGO_BIN_EXE_sumex-server"))
+        .args([
+            "--grpc-addr",
+            &grpc_addr,
+            "--http-addr",
+            &http_addr,
+            "--data-dir",
+            data_dir.path().to_str().expect("utf-8 data dir"),
+            "--repo-root",
+            repo_dir.path().to_str().expect("utf-8 repo root"),
+            "--auth-token",
+            token,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sumex-server binary");
+    let _guard = ChildGuard { child };
+
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{http_addr}");
+    let mcp_url = format!("{base_url}/mcp");
+    wait_for_healthz(&client, &base_url).await;
+
+    // 1. Auth enforcement: missing Bearer token returns 401 Unauthorized.
+    let unauth_resp = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("send unauthenticated MCP request");
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. MCP handshake & tool discovery.
+    let init_resp = mcp_call(&client, &mcp_url, token, 2, "initialize", json!({})).await;
+    assert_eq!(
+        init_resp["result"]["serverInfo"]["name"],
+        Value::String("sumex-mcp".into())
+    );
+
+    let list_resp = mcp_call(&client, &mcp_url, token, 3, "tools/list", json!({})).await;
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    assert!(
+        tools.iter().any(|t| t["name"] == "submit_patch"),
+        "expected submit_patch in tools/list: {tools:?}"
+    );
+
+    let repo_id = repo_dir.path().to_str().expect("utf-8 repo path");
+
+    // 3. Passing speculative patch + CAS cache hit on second run.
+    let pass_args = json!({
+        "name": "submit_patch",
+        "arguments": {
+            "repo_id": repo_id,
+            "base_commit": "HEAD",
+            "unified_diff": "",
+            "extra_files": [
+                { "path": "hello.txt", "op": "upsert", "content_utf8": "ok-v2\n" }
+            ]
+        }
+    });
+    let pass_resp_1 = mcp_call(&client, &mcp_url, token, 4, "tools/call", pass_args.clone()).await;
+    assert_eq!(pass_resp_1["result"]["isError"], Value::Bool(false));
+    let pass_body_1 = &pass_resp_1["result"]["structuredContent"];
+    assert_eq!(pass_body_1["state"], Value::String("PASSED".into()));
+    let steps_1 = pass_body_1["steps"].as_array().expect("steps array");
+    assert_eq!(steps_1.len(), 2);
+    assert!(steps_1.iter().all(|s| s["state"] == "PASSED"));
+
+    let pass_resp_2 = mcp_call(&client, &mcp_url, token, 5, "tools/call", pass_args).await;
+    assert_eq!(pass_resp_2["result"]["isError"], Value::Bool(false));
+    let pass_body_2 = &pass_resp_2["result"]["structuredContent"];
+    assert_eq!(pass_body_2["state"], Value::String("PASSED".into()));
+    let steps_2 = pass_body_2["steps"].as_array().expect("steps array");
+    assert!(
+        steps_2
+            .iter()
+            .all(|s| s["cache_hit"].as_str().unwrap_or("NONE") != "NONE"),
+        "expected CAS cache hits on repeat patch: {steps_2:?}"
+    );
+
+    // 4. Failing speculative patch yields FAILED + distilled diagnostics.
+    let fail_args = json!({
+        "name": "submit_patch",
+        "arguments": {
+            "repo_id": repo_id,
+            "base_commit": "HEAD",
+            "unified_diff": "",
+            "extra_files": [
+                { "path": "hello.txt", "op": "upsert", "content_utf8": "invalid\n" }
+            ]
+        }
+    });
+    let fail_resp = mcp_call(&client, &mcp_url, token, 6, "tools/call", fail_args).await;
+    assert_eq!(fail_resp["result"]["isError"], Value::Bool(false));
+    let fail_body = &fail_resp["result"]["structuredContent"];
+    assert_eq!(fail_body["state"], Value::String("FAILED".into()));
+    assert_eq!(fail_body["diagnostics_available"], Value::Bool(true));
+    assert!(
+        !fail_body["inline_diagnostics"]
+            .as_array()
+            .expect("inline_diagnostics")
+            .is_empty()
+    );
+
+    // 5. Secret leak hard block (`BLOCKED_BY_POLICY`).
+    let fake_key = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let leak_diff =
+        format!("--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1,2 @@\n ok\n+AWS_KEY={fake_key}\n");
+    let leak_args = json!({
+        "name": "submit_patch",
+        "arguments": {
+            "repo_id": repo_id,
+            "base_commit": "HEAD",
+            "unified_diff": leak_diff
+        }
+    });
+    let leak_resp = mcp_call(&client, &mcp_url, token, 7, "tools/call", leak_args).await;
+    assert_eq!(leak_resp["result"]["isError"], Value::Bool(false));
+    let leak_body = &leak_resp["result"]["structuredContent"];
+    assert_eq!(
+        leak_body["state"],
+        Value::String("BLOCKED_BY_POLICY".into())
+    );
+    assert_eq!(
+        leak_body["policy"]["decision"],
+        Value::String("BLOCK".into())
+    );
+
+    // 6. Audit log hash chain and speculative merge queue endpoints.
+    let audit_resp = client
+        .get(format!("{base_url}/audit/verify"))
+        .send()
+        .await
+        .expect("GET /audit/verify");
+    assert_eq!(audit_resp.status(), reqwest::StatusCode::OK);
+    let audit_json = audit_resp.json::<Value>().await.expect("parse audit JSON");
+    assert_eq!(audit_json["valid"], Value::Bool(true));
+    assert!(audit_json["entries"].as_u64().unwrap_or(0) >= 4);
+
+    let queue_resp = client
+        .get(format!("{base_url}/queue"))
+        .send()
+        .await
+        .expect("GET /queue");
+    assert_eq!(queue_resp.status(), reqwest::StatusCode::OK);
+}
