@@ -45,6 +45,15 @@ enum Commands {
         #[arg(long, default_value = ".sumex/pipeline.ts")]
         out: PathBuf,
     },
+    /// Watch uncommitted local git diff and trigger speculative remote runs automatically
+    Watch {
+        #[arg(long)]
+        repo_id: Option<String>,
+        #[arg(long)]
+        step: Vec<String>,
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+    },
     /// Inspect status and distilled diagnostics for a run
     Status { run_id: String },
 }
@@ -129,6 +138,52 @@ export default definePipeline({
                 workflow.display(),
                 out.display()
             );
+        }
+        Commands::Watch {
+            repo_id,
+            step,
+            interval_ms,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let repo = repo_id.unwrap_or_else(|| cwd.to_string_lossy().to_string());
+            println!("Watching {} (polling every {}ms)...", repo, interval_ms);
+            let mut last_sig = String::new();
+            loop {
+                let base_commit =
+                    git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
+                let unified_diff = git_output(&["diff", "HEAD"]).unwrap_or_default();
+                let sig = format!("{base_commit}:{}", unified_diff.len());
+                if sig != last_sig {
+                    last_sig = sig;
+                    let mut client =
+                        pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
+                            .await?;
+                    let mut req = Request::new(pb::SubmitPatchRequest {
+                        repo_id: repo.clone(),
+                        base_commit,
+                        unified_diff,
+                        extra_files: vec![],
+                        actor: Some(pb::Actor {
+                            kind: pb::actor::Kind::Human as i32,
+                            identity: std::env::var("USER").unwrap_or_else(|_| "human".into()),
+                            model_name: String::new(),
+                            model_version: String::new(),
+                            session_id: String::new(),
+                            origin_ref: String::new(),
+                        }),
+                        target_steps: step.clone(),
+                        stage: "pre_pr".into(),
+                        speculative_queue: false,
+                        wait_for_completion: true,
+                    });
+                    attach_auth(&mut req, cli.token.as_deref())?;
+                    match client.submit_patch(req).await {
+                        Ok(resp) => print_run_summary(&resp.into_inner()),
+                        Err(e) => eprintln!("sumex watch error: {e}"),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(200))).await;
+            }
         }
         Commands::Status { run_id } => {
             let mut client =
