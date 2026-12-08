@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Uirapia v0.1.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/fike/uirapia/releases/download/v0.1.0/uirapia-v0.1.0-x86_64-unknown-linux-gnu.tar.gz | tar -xz --strip-components=1 -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Security & secrets scan
+        run: uirapia scan .
+      - name: Run unit tests (--locked)
+        run: cargo test --workspace --locked --lib
+      - name: Package release archive & SHA-256 checksum
+        run: ./deploy/scripts/package-release.sh "${GITHUB_REF_NAME:-v0.1.0}" "x86_64-unknown-linux-gnu"
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sumex-release-linux-x86_64
+          path: dist/sumex-*.tar.gz*
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/sumex-*.tar.gz
+            dist/sumex-*.tar.gz.sha256
+          generate_release_notes: true

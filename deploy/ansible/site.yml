@@ -7,6 +7,13 @@
     # ------------------------------------------------------------------
     # 1. Host & Systemd User Linger
     # ------------------------------------------------------------------
+    - name: Ensure fuse-overlayfs is installed for rootless overlay isolation
+      become: true
+      ansible.builtin.apt:
+        name: fuse-overlayfs
+        state: present
+      tags: [os, runner]
+
     - name: Ensure sumex user belongs to kvm group
       become: true
       ansible.builtin.user:

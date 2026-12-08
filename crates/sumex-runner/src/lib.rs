@@ -2,7 +2,7 @@ pub mod firecracker;
 pub mod overlay;
 
 pub use firecracker::{FirecrackerConfig, FirecrackerRunner};
-pub use overlay::OverlayMount;
+pub use overlay::{OverlayBackend, OverlayMount};
 
 use async_trait::async_trait;
 use std::path::Path;
@@ -61,58 +61,88 @@ impl SandboxRunner for LocalIsolatedRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let (program, args) = step
-            .command
-            .split_first()
-            .ok_or_else(|| RunnerError::EmptyCommand(step.id.clone()))?;
-
         let workdir = workspace_root.join(&step.workdir);
-        let t0 = Instant::now();
-
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(&workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_clear();
-
-        for key in [
-            "PATH",
-            "HOME",
-            "USER",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-            "TMPDIR",
-        ] {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
-            }
-        }
-        for key in &step.env_allowlist {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
-            }
-        }
-
-        let timeout = Duration::from_millis(step.resources.timeout_ms);
-        let output = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| RunnerError::TimedOut {
-                step: step.id.clone(),
-                timeout_ms: step.resources.timeout_ms,
-            })??;
-
-        let duration_ms = t0.elapsed().as_millis() as u64;
-        Ok(StepExecutionOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: output.stdout,
-            stderr: output.stderr,
-            duration_ms,
-            vm_boot_ms: 0,
-            runner_backend: self.backend_name().to_string(),
-        })
+        execute_in_dir(self.backend_name(), &workdir, step).await
     }
+}
+
+/// Rootless Copy-on-Write OverlayFS runner (`fuse-overlayfs` with filtered-copy fallback)
+/// ensuring parallel step executions never mutate the base workspace.
+#[derive(Debug, Default, Clone)]
+pub struct OverlayIsolatedRunner;
+
+#[async_trait]
+impl SandboxRunner for OverlayIsolatedRunner {
+    fn backend_name(&self) -> &'static str {
+        "overlay_isolated"
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let overlay = OverlayMount::mount_or_copy(workspace_root)?;
+        let workdir = overlay.merged_dir.join(&step.workdir);
+        execute_in_dir(self.backend_name(), &workdir, step).await
+    }
+}
+
+async fn execute_in_dir(
+    backend_name: &'static str,
+    workdir: &Path,
+    step: &StepSpec,
+) -> Result<StepExecutionOutput, RunnerError> {
+    let (program, args) = step
+        .command
+        .split_first()
+        .ok_or_else(|| RunnerError::EmptyCommand(step.id.clone()))?;
+
+    let t0 = Instant::now();
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "TMPDIR",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    for key in &step.env_allowlist {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+
+    let timeout = Duration::from_millis(step.resources.timeout_ms);
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| RunnerError::TimedOut {
+            step: step.id.clone(),
+            timeout_ms: step.resources.timeout_ms,
+        })??;
+
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    Ok(StepExecutionOutput {
+        exit_code: output.status.code().unwrap_or(-1),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        duration_ms,
+        vm_boot_ms: 0,
+        runner_backend: backend_name.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -170,5 +200,32 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(to_err, RunnerError::TimedOut { .. }));
+    }
+
+    #[tokio::test]
+    async fn overlay_runner_executes_without_mutating_base_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("input.txt"), "hello\n").unwrap();
+        let runner = OverlayIsolatedRunner;
+        assert_eq!(runner.backend_name(), "overlay_isolated");
+
+        let out = runner
+            .execute_step(
+                dir.path(),
+                &mk_step(
+                    vec![
+                        "sh",
+                        "-c",
+                        "cat input.txt && echo dirty > dirty_step_output.txt",
+                    ],
+                    5000,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.runner_backend, "overlay_isolated");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+        assert!(!dir.path().join("dirty_step_output.txt").exists());
     }
 }

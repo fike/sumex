@@ -14,7 +14,9 @@ use std::sync::Arc;
 use sumex_core::CasStore;
 use sumex_distill::{EvalClient, EvalConfig};
 use sumex_policy::{AuditLog, SecretVault};
-use sumex_runner::{FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, SandboxRunner};
+use sumex_runner::{
+    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner,
+};
 use tonic::transport::Server;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -22,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Clone, ValueEnum)]
 enum RunnerBackend {
     Local,
+    Overlay,
     Firecracker,
 }
 
@@ -175,6 +178,7 @@ async fn main() -> Result<()> {
 
     let runner: Arc<dyn SandboxRunner> = match args.runner {
         RunnerBackend::Local => Arc::new(LocalIsolatedRunner),
+        RunnerBackend::Overlay => Arc::new(OverlayIsolatedRunner),
         RunnerBackend::Firecracker => {
             let cfg = FirecrackerConfig {
                 firecracker_bin: args.fc_bin.clone(),
