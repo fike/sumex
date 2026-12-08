@@ -175,7 +175,7 @@
         cmd: cargo build --release -p sumex-server
         chdir: "{{ sumex_repo_dir }}"
       environment:
-        PATH: "{{ sumex_home }}/.cargo/bin:{{ ansible_env.PATH | default('/usr/local/bin:/usr/bin:/bin') }}"
+        PATH: "{{ sumex_home }}/.cargo/bin:{{ ansible_facts['env']['PATH'] | default('/usr/local/bin:/usr/bin:/bin') }}"
       changed_when: false
       tags: [build, systemd]
 
@@ -194,6 +194,38 @@
     # ------------------------------------------------------------------
     # 4. Systemd User Services & Live Health Verification
     # ------------------------------------------------------------------
+    - name: Check obsolete systemd user unit files
+      ansible.builtin.stat:
+        path: "{{ sumex_systemd_user_dir }}/{{ item }}.service"
+      loop: "{{ sumex_obsolete_instances | default([]) }}"
+      register: obsolete_unit_stats
+      tags: [systemd]
+
+    - name: Stop and disable obsolete Sumex systemd units
+      ansible.builtin.systemd_service:
+        name: "{{ item.item }}.service"
+        scope: user
+        state: stopped
+        enabled: false
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ sumex_uid.stdout | trim }}"
+      loop: "{{ obsolete_unit_stats.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stat.exists
+      tags: [systemd]
+
+    - name: Remove obsolete systemd user unit files
+      ansible.builtin.file:
+        path: "{{ sumex_systemd_user_dir }}/{{ item.item }}.service"
+        state: absent
+      loop: "{{ obsolete_unit_stats.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stat.exists
+      register: obsolete_units_removed
+      tags: [systemd]
+
     - name: Render systemd user unit files for each Sumex instance
       ansible.builtin.template:
         src: sumex-instance.service.j2
@@ -211,7 +243,7 @@
         daemon_reload: true
       environment:
         XDG_RUNTIME_DIR: "/run/user/{{ sumex_uid.stdout | trim }}"
-      when: unit_templates.changed
+      when: unit_templates.changed or obsolete_units_removed.changed
       tags: [systemd]
 
     - name: Ensure Sumex services are enabled and running (restart on binary or unit change)

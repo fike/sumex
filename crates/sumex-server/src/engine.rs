@@ -691,6 +691,12 @@ impl SumexEngine {
             if candidate.exists() {
                 return Some(candidate);
             }
+            if let Some((_, name)) = repo_id.split_once('/') {
+                let by_name = root.join(name);
+                if by_name.exists() {
+                    return Some(by_name);
+                }
+            }
             if root.exists() {
                 return Some(root.clone());
             }
@@ -782,5 +788,30 @@ mod tests {
         assert_eq!(stats.removed_blobs, 1);
         assert!(engine.cas.get_blob(&live_hash).await.is_ok());
         assert!(engine.cas.get_blob(&orphan_hash).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_repo_path_matches_owner_slash_repo_under_root() {
+        let projects = tempfile::tempdir().unwrap();
+        let eris_dir = projects.path().join("eris");
+        std::fs::create_dir_all(&eris_dir).unwrap();
+
+        let cas = CasStore::open(projects.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(projects.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(projects.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        assert_eq!(engine.resolve_repo_path("fike/eris"), Some(eris_dir));
+        assert_eq!(
+            engine.resolve_repo_path("fike/unknown"),
+            Some(projects.path().to_path_buf())
+        );
     }
 }
