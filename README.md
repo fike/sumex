@@ -29,3 +29,6 @@ cargo test --workspace
 ## Documentation
 - [RFC-001: Architecture, Hypotheses & Protocols](docs/RFC-001.md)
 - [CharlesCD Polyglot Benchmark: Sumex vs GitHub Actions](docs/BENCHMARK-CHARLESCD.md)
+
+---
+_Self-dogfooded with Sumex CI + Uirapia SAST._
