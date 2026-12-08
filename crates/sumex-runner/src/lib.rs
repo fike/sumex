@@ -77,7 +77,14 @@ impl SandboxRunner for LocalIsolatedRunner {
             .stderr(Stdio::piped())
             .env_clear();
 
-        for key in ["PATH", "HOME", "USER", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR"] {
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "TMPDIR",
+        ] {
             if let Ok(val) = std::env::var(key) {
                 cmd.env(key, val);
             }
@@ -105,5 +112,62 @@ impl SandboxRunner for LocalIsolatedRunner {
             vm_boot_ms: 0,
             runner_backend: self.backend_name().to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumex_core::{
+        AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, ResourceLimits, Stage,
+    };
+
+    fn mk_step(cmd: Vec<&str>, timeout_ms: u64) -> StepSpec {
+        StepSpec {
+            id: "unit".into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: cmd.into_iter().map(String::from).collect(),
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits {
+                vcpus: 1,
+                memory_mb: 256,
+                timeout_ms,
+            },
+            distiller: DistillerKind::Auto,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_runner_executes_and_captures_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalIsolatedRunner;
+        let out = runner
+            .execute_step(
+                dir.path(),
+                &mk_step(vec!["sh", "-c", "echo hello-tdd"], 5000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello-tdd");
+    }
+
+    #[tokio::test]
+    async fn local_runner_enforces_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalIsolatedRunner;
+        let err = runner
+            .execute_step(dir.path(), &mk_step(vec!["sh", "-c", "sleep 2"], 100))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RunnerError::TimedOut { .. }));
     }
 }

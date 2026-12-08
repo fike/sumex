@@ -39,6 +39,7 @@ pub struct PolicyEngine {
     pub block_pipeline_edits_by_agent: bool,
     pub detect_reward_hacking: bool,
     pub block_secrets: bool,
+    pub require_tests_on_src_change: bool,
     pub sensitive_path_prefixes: Vec<String>,
 }
 
@@ -48,6 +49,7 @@ impl Default for PolicyEngine {
             block_pipeline_edits_by_agent: true,
             detect_reward_hacking: true,
             block_secrets: true,
+            require_tests_on_src_change: false,
             sensitive_path_prefixes: vec![
                 ".sumex/".into(),
                 "auth/".into(),
@@ -130,6 +132,32 @@ impl PolicyEngine {
             }
         }
 
+        // 3b. TDD Gate: production code changes should include or update tests
+        if self.require_tests_on_src_change && !unified_diff.is_empty() {
+            let touches_prod_src = touched_paths.iter().any(|p| {
+                (p.contains("/src/") || p.starts_with("src/"))
+                    && !p.contains("test")
+                    && !p.ends_with(".md")
+            });
+            let touches_test_file = touched_paths
+                .iter()
+                .any(|p| p.contains("test") || p.ends_with(".spec.ts") || p.ends_with("_test.go"));
+            let adds_inline_test =
+                Regex::new(r"(?m)^\+\s*(#\[test\]|#\[tokio::test\]|func Test|def test_|it\(|test\()")
+                    .unwrap()
+                    .is_match(unified_diff);
+
+            if touches_prod_src && !touches_test_file && !adds_inline_test {
+                violations.push("MISSING_TESTS_FOR_CODE_CHANGE".to_string());
+                if risk_level == RiskLevel::Low {
+                    risk_level = RiskLevel::Medium;
+                }
+                if decision == PolicyDecision::AutoMerge || decision == PolicyDecision::Allow {
+                    decision = PolicyDecision::HumanReviewRequired;
+                }
+            }
+        }
+
         // 4. Blast Radius scoring (Stage 2)
         let sensitive_hits = touched_paths
             .iter()
@@ -179,6 +207,26 @@ mod tests {
         let diff = "-    assert_eq!(a, b);\n+    let _ = (a, b);\n";
         let eval = engine.evaluate_patch(true, &["src/lib.rs".into()], diff);
         assert!(eval.violations.contains(&"TEST_ASSERTIONS_REMOVED".to_string()));
+    }
+
+    #[test]
+    fn tdd_gate_flags_src_change_without_tests() {
+        let mut engine = PolicyEngine::default();
+        engine.require_tests_on_src_change = true;
+        let diff = "+pub fn new_feature() -> u32 { 42 }\n";
+        let eval = engine.evaluate_patch(true, &["crates/sumex-core/src/dag.rs".into()], diff);
+        assert!(eval.violations.contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()));
+        assert_eq!(eval.decision, PolicyDecision::HumanReviewRequired);
+    }
+
+    #[test]
+    fn tdd_gate_allows_src_change_with_test_added() {
+        let mut engine = PolicyEngine::default();
+        engine.require_tests_on_src_change = true;
+        let diff = "+pub fn new_feature() -> u32 { 42 }\n+#[test]\n+fn tests_new_feature() { assert_eq!(new_feature(), 42); }\n";
+        let eval = engine.evaluate_patch(true, &["crates/sumex-core/src/dag.rs".into()], diff);
+        assert!(!eval.violations.contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()));
+        assert_eq!(eval.decision, PolicyDecision::AutoMerge);
     }
 
     #[test]
