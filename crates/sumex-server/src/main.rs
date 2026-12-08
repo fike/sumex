@@ -58,6 +58,10 @@ struct Args {
     #[arg(long, env = "SUMEX_FC_SNAPSHOT_DIR", default_value = "/tmp/sumex-fc-snaps")]
     fc_snapshot_dir: PathBuf,
 
+    /// Number of concurrent Firecracker microVM snapshot slots
+    #[arg(long, env = "SUMEX_FC_SLOTS", default_value_t = 4)]
+    fc_slots: usize,
+
     /// Optional OpenAI-compatible base URL for LLM-as-a-Judge evals (e.g. local vLLM/Ollama)
     #[arg(long, env = "SUMEX_EVAL_ENDPOINT")]
     eval_endpoint: Option<String>,
@@ -121,6 +125,7 @@ async fn main() -> Result<()> {
                 kernel_path: args.fc_kernel.clone(),
                 rootfs_path: args.fc_rootfs.clone(),
                 snapshot_dir: args.fc_snapshot_dir.clone(),
+                pool_slots: args.fc_slots,
                 ..FirecrackerConfig::default()
             };
             let fc = FirecrackerRunner::new(cfg);
