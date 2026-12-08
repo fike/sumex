@@ -3,10 +3,10 @@ mod github;
 mod grpc;
 mod mcp;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use engine::{SumexEngine, pb};
-use github::{GitHubConfig, GitHubPoller};
+use github::{GitHubAppAuth, GitHubConfig, GitHubPoller};
 use grpc::ControlPlaneService;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -107,6 +107,18 @@ struct Args {
     #[arg(long, env = "GITHUB_TOKEN")]
     github_token: Option<String>,
 
+    /// GitHub App ID for RS256 JWT + native Checks API diff annotations
+    #[arg(long, env = "SUMEX_GITHUB_APP_ID")]
+    github_app_id: Option<String>,
+
+    /// Path to GitHub App RSA private key PEM file
+    #[arg(long, env = "SUMEX_GITHUB_APP_PRIVATE_KEY")]
+    github_app_private_key: Option<PathBuf>,
+
+    /// Optional GitHub App installation ID (auto-discovered per repo if omitted)
+    #[arg(long, env = "SUMEX_GITHUB_APP_INSTALLATION_ID")]
+    github_app_installation_id: Option<u64>,
+
     /// Outbound polling interval in seconds (uses If-None-Match ETag; 304s don't burn rate limit)
     #[arg(long, env = "SUMEX_GITHUB_POLL_SECS", default_value_t = 15)]
     github_poll_secs: u64,
@@ -181,10 +193,30 @@ async fn main() -> Result<()> {
     ));
 
     let github_poller = if !args.github_repos.is_empty() {
+        let app_auth = match (
+            args.github_app_id.as_ref(),
+            args.github_app_private_key.as_ref(),
+        ) {
+            (Some(app_id), Some(key_path)) => {
+                let private_key_pem = std::fs::read(key_path).with_context(|| {
+                    format!(
+                        "failed reading GitHub App private key from {}",
+                        key_path.display()
+                    )
+                })?;
+                Some(GitHubAppAuth {
+                    app_id: app_id.clone(),
+                    private_key_pem,
+                    installation_id: args.github_app_installation_id,
+                })
+            }
+            _ => None,
+        };
         let poller = Arc::new(GitHubPoller::new(
             GitHubConfig {
                 repos: args.github_repos.clone(),
                 token: args.github_token.clone(),
+                app_auth,
                 poll_interval_secs: args.github_poll_secs,
                 api_base_url: args.github_api_url.clone(),
                 git_clone_base_url: args.github_clone_url.clone(),
