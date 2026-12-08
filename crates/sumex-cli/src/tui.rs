@@ -43,12 +43,30 @@ pub fn render_run_tui(resp: &pb::SubmitPatchResponse) -> Result<()> {
             };
 
             let header = Paragraph::new(Line::from(vec![
-                Span::styled(" SUMEX ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " SUMEX ",
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(format!(" Run: {}  |  Status: ", resp.run_id)),
-                Span::styled(state_str, Style::default().fg(state_color).add_modifier(Modifier::BOLD)),
-                Span::raw(format!("  |  patch_to_feedback: {} ms", resp.patch_to_feedback_ms)),
+                Span::styled(
+                    state_str,
+                    Style::default()
+                        .fg(state_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(
+                    "  |  patch_to_feedback: {} ms",
+                    resp.patch_to_feedback_ms
+                )),
             ]))
-            .block(Block::default().borders(Borders::ALL).title("Speculative Run"));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Speculative Run"),
+            );
             f.render_widget(header, chunks[0]);
 
             let rows = resp.steps.iter().map(|s| {
@@ -88,9 +106,11 @@ pub fn render_run_tui(resp: &pb::SubmitPatchResponse) -> Result<()> {
             } else {
                 resp.distilled_diagnostics_json.join("\n---\n")
             };
-            let diag = Paragraph::new(diag_text)
-                .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::ALL).title("Distilled Diagnostics"));
+            let diag = Paragraph::new(diag_text).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Distilled Diagnostics"),
+            );
             f.render_widget(diag, chunks[2]);
 
             let footer = Paragraph::new("Press 'q' or Esc to exit TUI")
@@ -98,12 +118,11 @@ pub fn render_run_tui(resp: &pb::SubmitPatchResponse) -> Result<()> {
             f.render_widget(footer, chunks[3]);
         })?;
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(k) = event::read()? {
-                if matches!(k.code, KeyCode::Char('q') | KeyCode::Esc) {
-                    break;
-                }
-            }
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(k) = event::read()?
+            && matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
+        {
+            break;
         }
     }
 

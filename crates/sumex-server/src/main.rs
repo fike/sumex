@@ -26,7 +26,10 @@ enum RunnerBackend {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "sumex-server", about = "Sumex Agent-Native CI/CD Control Plane")]
+#[command(
+    name = "sumex-server",
+    about = "Sumex Agent-Native CI/CD Control Plane"
+)]
 struct Args {
     #[arg(long, env = "SUMEX_GRPC_ADDR", default_value = "0.0.0.0:50051")]
     grpc_addr: SocketAddr,
@@ -50,16 +53,32 @@ struct Args {
     #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = RunnerBackend::Local)]
     runner: RunnerBackend,
 
-    #[arg(long, env = "SUMEX_FC_BIN", default_value = "/tmp/sumex-bench/fc/firecracker")]
+    #[arg(
+        long,
+        env = "SUMEX_FC_BIN",
+        default_value = "/tmp/sumex-bench/fc/firecracker"
+    )]
     fc_bin: PathBuf,
 
-    #[arg(long, env = "SUMEX_FC_KERNEL", default_value = "/tmp/sumex-bench/fc/vmlinux")]
+    #[arg(
+        long,
+        env = "SUMEX_FC_KERNEL",
+        default_value = "/tmp/sumex-bench/fc/vmlinux"
+    )]
     fc_kernel: PathBuf,
 
-    #[arg(long, env = "SUMEX_FC_ROOTFS", default_value = "/tmp/sumex-bench/fc/rootfs.ext4")]
+    #[arg(
+        long,
+        env = "SUMEX_FC_ROOTFS",
+        default_value = "/tmp/sumex-bench/fc/rootfs.ext4"
+    )]
     fc_rootfs: PathBuf,
 
-    #[arg(long, env = "SUMEX_FC_SNAPSHOT_DIR", default_value = "/tmp/sumex-fc-snaps")]
+    #[arg(
+        long,
+        env = "SUMEX_FC_SNAPSHOT_DIR",
+        default_value = "/tmp/sumex-fc-snaps"
+    )]
     fc_snapshot_dir: PathBuf,
 
     /// Number of concurrent Firecracker microVM snapshot slots
@@ -77,7 +96,11 @@ struct Args {
     eval_api_key: Option<String>,
 
     /// GitHub repositories to monitor via outbound ETag polling (repeatable, e.g. `fike/uirapia`)
-    #[arg(long = "github-repo", env = "SUMEX_GITHUB_REPOS", value_delimiter = ',')]
+    #[arg(
+        long = "github-repo",
+        env = "SUMEX_GITHUB_REPOS",
+        value_delimiter = ','
+    )]
     github_repos: Vec<String>,
 
     /// GitHub PAT / `gh auth token` for outbound polling & Commit Status updates
@@ -89,11 +112,19 @@ struct Args {
     github_poll_secs: u64,
 
     /// GitHub API base URL (override for GitHub Enterprise or local tests)
-    #[arg(long, env = "SUMEX_GITHUB_API_URL", default_value = "https://api.github.com")]
+    #[arg(
+        long,
+        env = "SUMEX_GITHUB_API_URL",
+        default_value = "https://api.github.com"
+    )]
     github_api_url: String,
 
     /// Git clone base URL or local directory (override for local tests)
-    #[arg(long, env = "SUMEX_GITHUB_CLONE_URL", default_value = "https://github.com")]
+    #[arg(
+        long,
+        env = "SUMEX_GITHUB_CLONE_URL",
+        default_value = "https://github.com"
+    )]
     github_clone_url: String,
 
     /// If set, logs GitHub Commit Status updates without posting them to GitHub
@@ -168,9 +199,8 @@ async fn main() -> Result<()> {
         None
     };
 
-    let grpc_service = pb::control_plane_server::ControlPlaneServer::new(
-        ControlPlaneService::new(engine.clone()),
-    );
+    let grpc_service =
+        pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()));
     let http_router = mcp::build_http_router(engine.clone(), github_poller);
 
     info!(

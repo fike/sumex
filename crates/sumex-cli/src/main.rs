@@ -202,7 +202,8 @@ export default definePipeline({
                     "  - {:<16} {:?} ({:?}, {} ms, exit={})",
                     s.step_id,
                     pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
-                    pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
+                    pb::CacheHitKind::try_from(s.cache_hit)
+                        .unwrap_or(pb::CacheHitKind::CacheHitNone),
                     s.duration_ms,
                     s.exit_code
                 );

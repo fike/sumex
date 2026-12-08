@@ -77,7 +77,14 @@ impl SandboxRunner for LocalIsolatedRunner {
             .stderr(Stdio::piped())
             .env_clear();
 
-        for key in ["PATH", "HOME", "USER", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR"] {
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "TMPDIR",
+        ] {
             if let Ok(val) = std::env::var(key) {
                 cmd.env(key, val);
             }

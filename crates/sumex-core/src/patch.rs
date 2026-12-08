@@ -54,23 +54,23 @@ impl VirtualWorkspace {
         let root = dir.path().to_path_buf();
         let mut touched_paths = Vec::new();
 
-        if let Some(base) = base_repo {
-            if base.exists() {
-                let extracted_via_git = base.join(".git").exists()
-                    && !base_commit.is_empty()
-                    && extract_git_commit(base, base_commit, &root).is_ok();
-                if !extracted_via_git {
-                    copy_tree(base, &root)?;
-                } else {
-                    // Carry over untracked `.sumex/pipeline.ts` if present locally but not yet committed
-                    let local_pipeline = base.join(".sumex").join("pipeline.ts");
-                    let target_pipeline = root.join(".sumex").join("pipeline.ts");
-                    if local_pipeline.exists() && !target_pipeline.exists() {
-                        if let Some(p) = target_pipeline.parent() {
-                            std::fs::create_dir_all(p)?;
-                        }
-                        std::fs::copy(&local_pipeline, &target_pipeline)?;
+        if let Some(base) = base_repo
+            && base.exists()
+        {
+            let extracted_via_git = base.join(".git").exists()
+                && !base_commit.is_empty()
+                && extract_git_commit(base, base_commit, &root).is_ok();
+            if !extracted_via_git {
+                copy_tree(base, &root)?;
+            } else {
+                // Carry over untracked `.sumex/pipeline.ts` if present locally but not yet committed
+                let local_pipeline = base.join(".sumex").join("pipeline.ts");
+                let target_pipeline = root.join(".sumex").join("pipeline.ts");
+                if local_pipeline.exists() && !target_pipeline.exists() {
+                    if let Some(p) = target_pipeline.parent() {
+                        std::fs::create_dir_all(p)?;
                     }
+                    std::fs::copy(&local_pipeline, &target_pipeline)?;
                 }
             }
         }
@@ -79,10 +79,10 @@ impl VirtualWorkspace {
             for line in unified_diff.lines() {
                 if let Some(p) = line.strip_prefix("+++ b/") {
                     touched_paths.push(p.trim().to_string());
-                } else if let Some(p) = line.strip_prefix("--- a/") {
-                    if !touched_paths.iter().any(|x| x == p.trim()) {
-                        touched_paths.push(p.trim().to_string());
-                    }
+                } else if let Some(p) = line.strip_prefix("--- a/")
+                    && !touched_paths.iter().any(|x| x == p.trim())
+                {
+                    touched_paths.push(p.trim().to_string());
                 }
             }
 
@@ -146,7 +146,9 @@ impl VirtualWorkspace {
                 builder.add(glob);
             }
         }
-        let globset = builder.build().unwrap_or_else(|_| globset::GlobSet::empty());
+        let globset = builder
+            .build()
+            .unwrap_or_else(|_| globset::GlobSet::empty());
 
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         for entry in WalkDir::new(&self.root)
@@ -157,13 +159,13 @@ impl VirtualWorkspace {
             })
             .flatten()
         {
-            if entry.file_type().is_file() {
-                if let Ok(rel) = entry.path().strip_prefix(&self.root) {
-                    let rel_str = rel.to_string_lossy().to_string();
-                    if input_globs.is_empty() || globset.is_match(&rel_str) {
-                        let bytes = std::fs::read(entry.path())?;
-                        files.insert(rel_str, sha256_hex(&bytes));
-                    }
+            if entry.file_type().is_file()
+                && let Ok(rel) = entry.path().strip_prefix(&self.root)
+            {
+                let rel_str = rel.to_string_lossy().to_string();
+                if input_globs.is_empty() || globset.is_match(&rel_str) {
+                    let bytes = std::fs::read(entry.path())?;
+                    files.insert(rel_str, sha256_hex(&bytes));
                 }
             }
         }
@@ -203,10 +205,15 @@ impl VirtualWorkspace {
                 builder.add(glob);
             }
         }
-        let globset = builder.build().unwrap_or_else(|_| globset::GlobSet::empty());
+        let globset = builder
+            .build()
+            .unwrap_or_else(|_| globset::GlobSet::empty());
 
         let allowed_langs: Vec<crate::ast::AstLanguage> = if enabled_languages.is_empty() {
-            vec![crate::ast::AstLanguage::Rust, crate::ast::AstLanguage::TypeScript]
+            vec![
+                crate::ast::AstLanguage::Rust,
+                crate::ast::AstLanguage::TypeScript,
+            ]
         } else {
             enabled_languages
                 .iter()
@@ -223,20 +230,20 @@ impl VirtualWorkspace {
             })
             .flatten()
         {
-            if entry.file_type().is_file() {
-                if let Ok(rel) = entry.path().strip_prefix(&self.root) {
-                    let rel_str = rel.to_string_lossy().to_string();
-                    if input_globs.is_empty() || globset.is_match(&rel_str) {
-                        let bytes = std::fs::read(entry.path())?;
-                        let hash = match crate::ast::AstLanguage::from_path(entry.path()) {
-                            Some(lang) if allowed_langs.contains(&lang) => {
-                                let src = String::from_utf8_lossy(&bytes);
-                                format!("ast:{}", crate::ast::public_api_hash(lang, &src))
-                            }
-                            _ => sha256_hex(&bytes),
-                        };
-                        files.insert(rel_str, hash);
-                    }
+            if entry.file_type().is_file()
+                && let Ok(rel) = entry.path().strip_prefix(&self.root)
+            {
+                let rel_str = rel.to_string_lossy().to_string();
+                if input_globs.is_empty() || globset.is_match(&rel_str) {
+                    let bytes = std::fs::read(entry.path())?;
+                    let hash = match crate::ast::AstLanguage::from_path(entry.path()) {
+                        Some(lang) if allowed_langs.contains(&lang) => {
+                            let src = String::from_utf8_lossy(&bytes);
+                            format!("ast:{}", crate::ast::public_api_hash(lang, &src))
+                        }
+                        _ => sha256_hex(&bytes),
+                    };
+                    files.insert(rel_str, hash);
                 }
             }
         }
@@ -267,8 +274,7 @@ fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), std::
         .current_dir(repo)
         .output()?;
     if !out.status.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
+        return Err(std::io::Error::other(
             String::from_utf8_lossy(&out.stderr).to_string(),
         ));
     }
@@ -283,10 +289,7 @@ fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), std::
     }
     let status = tar_child.wait()?;
     if !status.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "tar extract failed",
-        ));
+        return Err(std::io::Error::other("tar extract failed"));
     }
     Ok(())
 }
@@ -334,11 +337,11 @@ fn hash_tree(root: &Path) -> Result<String, std::io::Error> {
         })
         .flatten()
     {
-        if entry.file_type().is_file() {
-            if let Ok(rel) = entry.path().strip_prefix(root) {
-                let bytes = std::fs::read(entry.path())?;
-                files.insert(rel.to_string_lossy().to_string(), sha256_hex(&bytes));
-            }
+        if entry.file_type().is_file()
+            && let Ok(rel) = entry.path().strip_prefix(root)
+        {
+            let bytes = std::fs::read(entry.path())?;
+            files.insert(rel.to_string_lossy().to_string(), sha256_hex(&bytes));
         }
     }
     let mut hasher = Sha256::new();

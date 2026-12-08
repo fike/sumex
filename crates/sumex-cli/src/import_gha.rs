@@ -152,8 +152,14 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
 
     for st in &imported {
         let cmd_json = serde_json::to_string(&vec!["sh", "-c", &st.run_cmd])?;
-        ts.push_str(&format!("    step({}, {{\n", serde_json::to_string(&st.id)?));
-        ts.push_str(&format!("      name: {},\n", serde_json::to_string(&st.name)?));
+        ts.push_str(&format!(
+            "    step({}, {{\n",
+            serde_json::to_string(&st.id)?
+        ));
+        ts.push_str(&format!(
+            "      name: {},\n",
+            serde_json::to_string(&st.name)?
+        ));
         if !st.depends_on.is_empty() {
             ts.push_str(&format!(
                 "      depends_on: {},\n",

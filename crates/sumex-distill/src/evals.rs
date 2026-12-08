@@ -40,7 +40,10 @@ impl EvalClient {
         unified_diff: &str,
         step_summary_json: &str,
     ) -> Result<EvalVerdict> {
-        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
 
         let system_prompt = "You are a strict CI/CD code review judge. Respond ONLY with a compact JSON object: {\"passed\": boolean, \"score\": number (0.0-1.0), \"reasoning\": string}.";
         let user_prompt = format!(
@@ -79,15 +82,17 @@ impl EvalClient {
             .and_then(|v| v.as_str())
             .unwrap_or("{}");
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(content.trim()).unwrap_or_else(|_| {
-                serde_json::json!({ "passed": false, "score": 0.0, "reasoning": content })
-            });
+        let parsed: serde_json::Value = serde_json::from_str(content.trim()).unwrap_or_else(
+            |_| serde_json::json!({ "passed": false, "score": 0.0, "reasoning": content }),
+        );
 
         Ok(EvalVerdict {
             eval_id: spec.id.clone(),
             model: self.config.model.clone(),
-            passed: parsed.get("passed").and_then(|v| v.as_bool()).unwrap_or(false),
+            passed: parsed
+                .get("passed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             score: parsed.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0),
             reasoning: parsed
                 .get("reasoning")
