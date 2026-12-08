@@ -591,4 +591,115 @@ mod tests {
         let g3 = pool.acquire().await.unwrap();
         assert_eq!(g3.slot_id, freed);
     }
+
+    #[test]
+    fn helpers_escape_join_pack_and_parse_framed_output() {
+        let cfg = FirecrackerConfig::default();
+        assert_eq!(cfg.vsock_port, 5000);
+        assert_eq!(cfg.pool_slots, 4);
+
+        let runner = FirecrackerRunner::new(cfg);
+        assert_eq!(runner.backend_name(), "firecracker_snapshot");
+        assert!(
+            runner
+                .snap_state_path(1)
+                .to_string_lossy()
+                .contains("slot_1")
+        );
+        assert!(
+            runner
+                .snap_mem_path(1)
+                .to_string_lossy()
+                .contains("mem.snap")
+        );
+        assert!(
+            runner
+                .snap_vsock_path(2)
+                .to_string_lossy()
+                .contains("vsock-2")
+        );
+
+        assert_eq!(shell_escape("a'b"), "'a'\\''b'");
+        assert_eq!(
+            shell_join(&["cargo".into(), "test".into(), "it's".into()]),
+            "'cargo' 'test' 'it'\\''s'"
+        );
+
+        let raw = "noise\n__SUMEX_OUT__\nhello out\n__SUMEX_ERR__\nwarn err\n__SUMEX_EXIT__:42\n";
+        let (out, err, code) = parse_framed_output(raw);
+        assert_eq!(out, "hello out\n");
+        assert_eq!(err, "warn err\n");
+        assert_eq!(code, 42);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let b64 = pack_workspace_base64(dir.path()).unwrap();
+        assert!(!b64.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fc_api_handles_200_204_and_500_over_unix_socket() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        tokio::spawn(async move {
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\n\r\nerr",
+            ];
+            for r in responses {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(r.as_bytes()).await;
+                }
+            }
+        });
+
+        let r1 = fc_api(&sock, "GET", "/", None).await.unwrap();
+        assert!(r1.ends_with("ok"));
+        let r2 = fc_api(&sock, "PUT", "/actions", Some(json!({"a": 1})))
+            .await
+            .unwrap();
+        assert!(r2.contains("204"));
+        assert!(fc_api(&sock, "PUT", "/fail", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn vsock_exec_handshakes_and_streams_framed_output() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vsock = dir.path().join("vsock.sock");
+        let listener = UnixListener::bind(&vsock).unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"OK 5000\n").await;
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"__SUMEX_OUT__\nhi\n__SUMEX_ERR__\n\n__SUMEX_EXIT__:0\n")
+                    .await;
+            }
+        });
+
+        let out = vsock_exec(
+            &vsock,
+            5000,
+            "echo hi\n",
+            "__SUMEX_EXIT__:",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let (stdout, _stderr, code) = parse_framed_output(&out);
+        assert_eq!(stdout, "hi\n");
+        assert_eq!(code, 0);
+    }
 }

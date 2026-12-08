@@ -132,7 +132,7 @@ mod tests {
             depends_on: vec![],
             inputs: vec![],
             outputs: vec![],
-            env_allowlist: vec![],
+            env_allowlist: vec!["SUMEX_TEST_VAR".into()],
             cache_policy: CachePolicy::Disabled,
             ast_early_cutoff: AstEarlyCutoffConfig::default(),
             flakiness: FlakinessConfig::default(),
@@ -146,28 +146,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_runner_executes_and_captures_stdout() {
+    async fn local_runner_executes_and_rejects_empty_and_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let runner = LocalIsolatedRunner;
         let out = runner
             .execute_step(
                 dir.path(),
-                &mk_step(vec!["sh", "-c", "echo hello-tdd"], 5000),
+                &mk_step(vec!["sh", "-c", "echo ok-runner"], 5000),
             )
             .await
             .unwrap();
         assert_eq!(out.exit_code, 0);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello-tdd");
-    }
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok-runner");
 
-    #[tokio::test]
-    async fn local_runner_enforces_timeout() {
-        let dir = tempfile::tempdir().unwrap();
-        let runner = LocalIsolatedRunner;
-        let err = runner
+        let empty_err = runner
+            .execute_step(dir.path(), &mk_step(vec![], 1000))
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_err, RunnerError::EmptyCommand(_)));
+
+        let to_err = runner
             .execute_step(dir.path(), &mk_step(vec!["sh", "-c", "sleep 2"], 100))
             .await
             .unwrap_err();
-        assert!(matches!(err, RunnerError::TimedOut { .. }));
+        assert!(matches!(to_err, RunnerError::TimedOut { .. }));
     }
 }

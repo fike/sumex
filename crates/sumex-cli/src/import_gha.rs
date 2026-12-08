@@ -218,3 +218,60 @@ fn make_step_id(job_id: &str, name: Option<&str>, idx: usize) -> String {
         slug
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_multi_job_github_actions_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = dir.path().join("ci.yml");
+        let out = dir.path().join("pipeline.ts");
+        std::fs::write(
+            &wf,
+            r#"
+name: Demo CI
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Rust
+        run: cargo check --workspace
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Typecheck
+        run: npx tsc --noEmit
+"#,
+        )
+        .unwrap();
+
+        let count = import_github_actions(&wf, &out).unwrap();
+        assert_eq!(count, 2);
+        let generated = std::fs::read_to_string(&out).unwrap();
+        assert!(generated.contains("name: \"Demo CI\""));
+        assert!(generated.contains("distiller: \"cargo\""));
+        assert!(generated.contains("distiller: \"tsc\""));
+        assert!(generated.contains("depends_on: [\"build-check-rust\"]"));
+        assert!(generated.contains("workdir: \"web\""));
+    }
+
+    #[test]
+    fn rejects_workflow_without_run_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = dir.path().join("empty.yml");
+        let out = dir.path().join("pipeline.ts");
+        std::fs::write(
+            &wf,
+            "name: Empty\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n",
+        )
+        .unwrap();
+        assert!(import_github_actions(&wf, &out).is_err());
+    }
+}

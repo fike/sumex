@@ -353,3 +353,90 @@ fn hash_tree(root: &Path) -> Result<String, std::io::Error> {
     }
     Ok(hex::encode(hasher.finalize()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materialize_applies_deltas_and_computes_ast_and_exact_keys() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("src")).unwrap();
+        std::fs::write(
+            base.path().join("src/lib.rs"),
+            "pub fn add(a: u32, b: u32) -> u32 { a + b }\n",
+        )
+        .unwrap();
+
+        let ws1 = VirtualWorkspace::materialize(Some(base.path()), "", "", &[]).unwrap();
+        let k1 = ws1
+            .compute_action_key("check", &["cargo".into()], ".", &["src/**/*.rs".into()])
+            .unwrap();
+        let ast1 = ws1
+            .compute_ast_action_key(
+                "check",
+                &["cargo".into()],
+                ".",
+                &["src/**/*.rs".into()],
+                &["rust".into()],
+            )
+            .unwrap();
+
+        // Body-only change: exact key changes, AST key stays identical!
+        let ws2 = VirtualWorkspace::materialize(
+            Some(base.path()),
+            "",
+            "",
+            &[FileDelta {
+                path: "src/lib.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"pub fn add(a: u32, b: u32) -> u32 { let s = a + b; s }\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        let k2 = ws2
+            .compute_action_key("check", &["cargo".into()], ".", &["src/**/*.rs".into()])
+            .unwrap();
+        let ast2 = ws2
+            .compute_ast_action_key(
+                "check",
+                &["cargo".into()],
+                ".",
+                &["src/**/*.rs".into()],
+                &["rust".into()],
+            )
+            .unwrap();
+
+        assert_ne!(k1, k2);
+        assert_eq!(ast1, ast2);
+
+        // Delete file delta
+        let ws3 = VirtualWorkspace::materialize(
+            Some(base.path()),
+            "",
+            "",
+            &[FileDelta {
+                path: "src/lib.rs".into(),
+                op: FileDeltaOp::Delete,
+                content: vec![],
+            }],
+        )
+        .unwrap();
+        assert!(!ws3.root.join("src/lib.rs").exists());
+    }
+
+    #[test]
+    fn materialize_rejects_path_traversal() {
+        let err = VirtualWorkspace::materialize(
+            None,
+            "",
+            "",
+            &[FileDelta {
+                path: "../escape.txt".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"nope".to_vec(),
+            }],
+        );
+        assert!(matches!(err, Err(PatchError::UnsafePath(_))));
+    }
+}

@@ -145,10 +145,11 @@ impl PolicyEngine {
             let touches_test_file = touched_paths
                 .iter()
                 .any(|p| p.contains("test") || p.ends_with(".spec.ts") || p.ends_with("_test.go"));
-            let adds_inline_test =
-                Regex::new(r"(?m)^\+\s*(#\[test\]|#\[tokio::test\]|func Test|def test_|it\(|test\()")
-                    .unwrap()
-                    .is_match(unified_diff);
+            let adds_inline_test = Regex::new(
+                r"(?m)^\+\s*(#\[test\]|#\[tokio::test\]|func Test|def test_|it\(|test\()",
+            )
+            .unwrap()
+            .is_match(unified_diff);
 
             if touches_prod_src && !touches_test_file && !adds_inline_test {
                 violations.push("MISSING_TESTS_FOR_CODE_CHANGE".to_string());
@@ -220,21 +221,32 @@ mod tests {
 
     #[test]
     fn tdd_gate_flags_src_change_without_tests() {
-        let mut engine = PolicyEngine::default();
-        engine.require_tests_on_src_change = true;
+        let engine = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
         let diff = "+pub fn new_feature() -> u32 { 42 }\n";
         let eval = engine.evaluate_patch(true, &["crates/sumex-core/src/dag.rs".into()], diff);
-        assert!(eval.violations.contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()));
+        assert!(
+            eval.violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string())
+        );
         assert_eq!(eval.decision, PolicyDecision::HumanReviewRequired);
     }
 
     #[test]
     fn tdd_gate_allows_src_change_with_test_added() {
-        let mut engine = PolicyEngine::default();
-        engine.require_tests_on_src_change = true;
+        let engine = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
         let diff = "+pub fn new_feature() -> u32 { 42 }\n+#[test]\n+fn tests_new_feature() { assert_eq!(new_feature(), 42); }\n";
         let eval = engine.evaluate_patch(true, &["crates/sumex-core/src/dag.rs".into()], diff);
-        assert!(!eval.violations.contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()));
+        assert!(
+            !eval
+                .violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string())
+        );
         assert_eq!(eval.decision, PolicyDecision::AutoMerge);
     }
 
