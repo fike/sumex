@@ -13,7 +13,8 @@ use sumex_core::{
 use sumex_distill::{DistilledDiagnostics, EvalClient, EvalVerdict, distill_output};
 use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::{
-    AuditActor, AuditLog, PolicyDecision, PolicyEngine, PolicyEvaluation, build_slsa_provenance,
+    AuditActor, AuditLog, PolicyDecision, PolicyEngine, PolicyEvaluation, SecretVault,
+    build_slsa_provenance,
 };
 use sumex_runner::SandboxRunner;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -65,6 +66,7 @@ pub struct SumexEngine {
     pub cas: CasStore,
     pub runner: Arc<dyn SandboxRunner>,
     pub policy: PolicyEngine,
+    pub secrets: Arc<SecretVault>,
     pub repo_root: Option<PathBuf>,
     pub auth_token: Option<String>,
     pub eval_client: Option<EvalClient>,
@@ -85,6 +87,7 @@ impl SumexEngine {
         auth_token: Option<String>,
         audit_log: AuditLog,
         eval_client: Option<EvalClient>,
+        secrets: SecretVault,
     ) -> Self {
         let meter = opentelemetry::global::meter("sumex-server");
         let patch_to_feedback_hist = meter
@@ -104,6 +107,7 @@ impl SumexEngine {
             cas,
             runner,
             policy: PolicyEngine::default(),
+            secrets: Arc::new(secrets),
             repo_root,
             auth_token,
             eval_client,
@@ -325,6 +329,7 @@ impl SumexEngine {
                 // Cache miss -> run in parallel within the wave
                 let runner = self.runner.clone();
                 let cas = self.cas.clone();
+                let secrets = self.secrets.clone();
                 let ws_root = ws.root.clone();
                 let run_id_c = run_id.clone();
                 let tx_c = tx.clone();
@@ -357,11 +362,15 @@ impl SumexEngine {
                         }
                     }
 
-                    let mut raw_combined = Vec::with_capacity(exec.stdout.len() + exec.stderr.len() + 1);
-                    raw_combined.extend_from_slice(&exec.stdout);
-                    if !exec.stderr.is_empty() {
+                    // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
+                    let clean_stdout = secrets.redact_bytes(&exec.stdout);
+                    let clean_stderr = secrets.redact_bytes(&exec.stderr);
+
+                    let mut raw_combined = Vec::with_capacity(clean_stdout.len() + clean_stderr.len() + 1);
+                    raw_combined.extend_from_slice(&clean_stdout);
+                    if !clean_stderr.is_empty() {
                         raw_combined.push(b'\n');
-                        raw_combined.extend_from_slice(&exec.stderr);
+                        raw_combined.extend_from_slice(&clean_stderr);
                     }
                     let raw_log_hash = cas.put_blob(&raw_combined).await?;
 
@@ -374,8 +383,8 @@ impl SumexEngine {
                             &run_id_c,
                             &step.id,
                             &step.distiller,
-                            &exec.stdout,
-                            &exec.stderr,
+                            &clean_stdout,
+                            &clean_stderr,
                             &raw_log_hash,
                             Some(&ws_root),
                             10,
