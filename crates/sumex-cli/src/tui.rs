@@ -120,12 +120,11 @@ pub fn render_run_tui(resp: &pb::SubmitPatchResponse) -> Result<()> {
     loop {
         terminal.draw(|f| draw_run_ui(f, resp))?;
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(k) = event::read()? {
-                if matches!(k.code, KeyCode::Char('q') | KeyCode::Esc) {
-                    break;
-                }
-            }
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(k) = event::read()?
+            && matches!(k.code, KeyCode::Char('q') | KeyCode::Esc)
+        {
+            break;
         }
     }
 

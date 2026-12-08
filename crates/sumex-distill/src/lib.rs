@@ -57,6 +57,7 @@ pub struct DistilledDiagnostics {
 }
 
 /// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics.
+#[allow(clippy::too_many_arguments)]
 pub fn distill_output(
     run_id: &str,
     step_id: &str,
@@ -500,5 +501,25 @@ mod tests {
         );
         assert_eq!(fallback.diagnostics.len(), 1);
         assert!(fallback.diagnostics[0].message.contains("unexpected crash"));
+    }
+
+    #[test]
+    fn distills_tsc_type_error() {
+        let raw =
+            "src/app.ts(14,7): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let report = distill_output(
+            "run_2",
+            "typecheck",
+            &DistillerKind::Tsc,
+            raw.as_bytes(),
+            b"",
+            "sha256:def",
+            None,
+            10,
+        );
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].code.as_deref(), Some("TS2322"));
+        assert_eq!(report.diagnostics[0].file.as_deref(), Some("src/app.ts"));
+        assert_eq!(report.diagnostics[0].line, Some(14));
     }
 }

@@ -81,12 +81,9 @@ impl SpeculativeMergeQueue {
     ///   immediately re-speculates `[P1 + P3 + ...]` without blocking the queue.
     pub fn report_outcome(&mut self, patch_id: &str, passed: bool) {
         if passed {
-            if let Some(front) = self.queue.front() {
-                if front.patch_id == patch_id {
-                    let mut done = self.queue.pop_front().unwrap();
-                    done.status = QueueItemStatus::Merged;
-                    self.merged.push(done.patch_id);
-                }
+            if let Some(mut done) = self.queue.pop_front_if(|front| front.patch_id == patch_id) {
+                done.status = QueueItemStatus::Merged;
+                self.merged.push(done.patch_id);
             }
         } else {
             if let Some(pos) = self.queue.iter().position(|p| p.patch_id == patch_id) {

@@ -313,10 +313,10 @@ impl SumexEngine {
                             flaky_detected: false,
                             raw_log_cas_hash: cached.raw_log_cas_hash.clone(),
                         };
-                        if let Some(dj) = &cached.distilled_json {
-                            if let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj) {
-                                all_diagnostics.push(diag);
-                            }
+                        if let Some(dj) = &cached.distilled_json
+                            && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
+                        {
+                            all_diagnostics.push(diag);
                         }
                         let _ = tx.send(pb::RunEvent {
                             run_id: run_id.clone(),
@@ -429,17 +429,15 @@ impl SumexEngine {
                         };
                         let _ = cas.put_action_cache(&entry).await;
 
-                        if passed {
-                            if let Some(ast_key) = ast_action_key {
-                                let ast_entry = ActionCacheEntry {
-                                    action_key: ast_key,
-                                    exit_code: exec.exit_code,
-                                    raw_log_cas_hash: raw_log_hash.clone(),
-                                    distilled_json,
-                                    duration_ms: exec.duration_ms,
-                                };
-                                let _ = cas.put_action_cache(&ast_entry).await;
-                            }
+                        if passed && let Some(ast_key) = ast_action_key {
+                            let ast_entry = ActionCacheEntry {
+                                action_key: ast_key,
+                                exit_code: exec.exit_code,
+                                raw_log_cas_hash: raw_log_hash.clone(),
+                                distilled_json,
+                                duration_ms: exec.duration_ms,
+                            };
+                            let _ = cas.put_action_cache(&ast_entry).await;
                         }
                     }
 
@@ -490,23 +488,24 @@ impl SumexEngine {
 
         // 3. Optional LLM-as-a-Judge Evals (OpenAI-compatible endpoint)
         let mut eval_verdicts = Vec::new();
-        if !any_failed && !dag.evals.is_empty() {
-            if let Some(eval_client) = &self.eval_client {
-                let summary_json = serde_json::to_string(&step_results).unwrap_or_default();
-                for eval_spec in &dag.evals {
-                    match eval_client
-                        .run_eval(eval_spec, &sub.unified_diff, &summary_json)
-                        .await
-                    {
-                        Ok(verdict) => {
-                            if eval_spec.blocking && !verdict.passed {
-                                any_failed = true;
-                            }
-                            eval_verdicts.push(verdict);
+        if !any_failed
+            && !dag.evals.is_empty()
+            && let Some(eval_client) = &self.eval_client
+        {
+            let summary_json = serde_json::to_string(&step_results).unwrap_or_default();
+            for eval_spec in &dag.evals {
+                match eval_client
+                    .run_eval(eval_spec, &sub.unified_diff, &summary_json)
+                    .await
+                {
+                    Ok(verdict) => {
+                        if eval_spec.blocking && !verdict.passed {
+                            any_failed = true;
                         }
-                        Err(e) => {
-                            warn!(eval_id = %eval_spec.id, error = %e, "LLM-as-a-Judge eval failed");
-                        }
+                        eval_verdicts.push(verdict);
+                    }
+                    Err(e) => {
+                        warn!(eval_id = %eval_spec.id, error = %e, "LLM-as-a-Judge eval failed");
                     }
                 }
             }
@@ -519,15 +518,15 @@ impl SumexEngine {
         let final_state = if any_failed { "FAILED" } else { "PASSED" }.to_string();
 
         // Track agent_convergence_loops per session_id
-        if let Some(ref sid) = sub.actor.session_id {
-            if !sid.is_empty() {
-                let mut map = self.session_attempts.lock().await;
-                let count = map.entry(sid.clone()).or_insert(0);
-                *count += 1;
-                if !any_failed {
-                    self.convergence_loops_hist.record(*count as f64, &[]);
-                    map.remove(sid);
-                }
+        if let Some(ref sid) = sub.actor.session_id
+            && !sid.is_empty()
+        {
+            let mut map = self.session_attempts.lock().await;
+            let count = map.entry(sid.clone()).or_insert(0);
+            *count += 1;
+            if !any_failed {
+                self.convergence_loops_hist.record(*count as f64, &[]);
+                map.remove(sid);
             }
         }
 

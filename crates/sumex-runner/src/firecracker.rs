@@ -419,24 +419,24 @@ async fn fc_api(
         }
         buf.extend_from_slice(&tmp[..n]);
 
-        if header_end.is_none() {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let h_end = pos + 4;
-                header_end = Some(h_end);
-                let headers_str = String::from_utf8_lossy(&buf[..pos]);
-                for line in headers_str.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse().unwrap_or(0);
-                        }
-                    }
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let h_end = pos + 4;
+            header_end = Some(h_end);
+            let headers_str = String::from_utf8_lossy(&buf[..pos]);
+            for line in headers_str.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
                 }
             }
         }
-        if let Some(h_end) = header_end {
-            if buf.len() >= h_end + content_length {
-                break;
-            }
+        if let Some(h_end) = header_end
+            && buf.len() >= h_end + content_length
+        {
+            break;
         }
     }
 
@@ -499,10 +499,10 @@ async fn vsock_exec(
                         Ok(Ok(0)) => break,
                         Ok(Ok(read_n)) => {
                             collected.push_str(&String::from_utf8_lossy(&chunk[..read_n]));
-                            if let Some(pos) = collected.find(end_marker) {
-                                if collected[pos..].contains('\n') {
-                                    return Ok(collected);
-                                }
+                            if let Some(pos) = collected.find(end_marker)
+                                && collected[pos..].contains('\n')
+                            {
+                                return Ok(collected);
                             }
                         }
                         Ok(Err(e)) => {

@@ -552,17 +552,17 @@ impl GitHubPoller {
         }
 
         let mut existing_id: Option<u64> = None;
-        if let Ok(resp) = req.send().await {
-            if let Ok(comments) = resp.json::<Vec<serde_json::Value>>().await {
-                for c in comments {
-                    if c.get("body")
-                        .and_then(|b| b.as_str())
-                        .map(|b| b.contains("<!-- sumex-ci-evidence -->"))
-                        .unwrap_or(false)
-                    {
-                        existing_id = c.get("id").and_then(|i| i.as_u64());
-                        break;
-                    }
+        if let Ok(resp) = req.send().await
+            && let Ok(comments) = resp.json::<Vec<serde_json::Value>>().await
+        {
+            for c in comments {
+                if c.get("body")
+                    .and_then(|b| b.as_str())
+                    .map(|b| b.contains("<!-- sumex-ci-evidence -->"))
+                    .unwrap_or(false)
+                {
+                    existing_id = c.get("id").and_then(|i| i.as_u64());
+                    break;
                 }
             }
         }

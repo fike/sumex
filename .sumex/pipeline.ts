@@ -3,6 +3,11 @@ import { definePipeline, step } from "@sumex/sdk";
 export default definePipeline({
   name: "sumex-self-ci",
   steps: [
+    step("fmt", {
+      command: ["cargo", "fmt", "--all", "--", "--check"],
+      inputs: ["Cargo.toml", "crates/**/*.rs"],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
+    }),
     step("check", {
       command: ["cargo", "check", "--workspace", "--message-format=json"],
       inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
@@ -13,7 +18,7 @@ export default definePipeline({
     }),
     step("clippy", {
       depends_on: ["check"],
-      command: ["cargo", "clippy", "--workspace", "--all-targets"],
+      command: ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
       inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",

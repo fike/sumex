@@ -133,7 +133,7 @@ async fn handle_mcp_post(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
-            match dispatch_tool(&engine, name, args).await {
+            match dispatch_tool(engine, name, args).await {
                 Ok(payload) => ok_resp(
                     id,
                     json!({

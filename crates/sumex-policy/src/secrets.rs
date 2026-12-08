@@ -20,20 +20,21 @@ impl SecretVault {
     pub fn load(secrets_file: Option<&Path>) -> std::io::Result<Self> {
         let mut secrets = HashMap::new();
 
-        if let Some(path) = secrets_file {
-            if path.exists() {
-                let raw = std::fs::read_to_string(path)?;
-                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
-                    secrets.extend(map);
-                }
+        if let Some(path) = secrets_file
+            && path.exists()
+        {
+            let raw = std::fs::read_to_string(path)?;
+            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                secrets.extend(map);
             }
         }
 
         for (k, v) in std::env::vars() {
-            if let Some(name) = k.strip_prefix("SUMEX_SECRET_") {
-                if !name.is_empty() && !v.is_empty() {
-                    secrets.insert(name.to_string(), v);
-                }
+            if let Some(name) = k.strip_prefix("SUMEX_SECRET_")
+                && !name.is_empty()
+                && !v.is_empty()
+            {
+                secrets.insert(name.to_string(), v);
             }
         }
 
