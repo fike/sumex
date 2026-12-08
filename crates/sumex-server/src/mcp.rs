@@ -99,11 +99,7 @@ async fn run_gc(
 }
 
 async fn handle_mcp_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    let initial = stream::once(async {
-        Ok(Event::default()
-            .event("endpoint")
-            .data("/mcp"))
-    });
+    let initial = stream::once(async { Ok(Event::default().event("endpoint").data("/mcp")) });
     Sse::new(initial).keep_alive(KeepAlive::default())
 }
 
@@ -113,9 +109,7 @@ async fn handle_mcp_post(
     Json(req): Json<JsonRpcRequest>,
 ) -> Result<Json<JsonRpcResponse>, StatusCode> {
     let engine = &state.engine;
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok());
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !engine.verify_bearer(auth) {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -133,9 +127,13 @@ async fn handle_mcp_post(
         "notifications/initialized" => ok_resp(id, json!({})),
         "tools/list" => ok_resp(id, json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => {
-            let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
-            match dispatch_tool(&engine, name, args).await {
+            match dispatch_tool(engine, name, args).await {
                 Ok(payload) => ok_resp(
                     id,
                     json!({

@@ -309,14 +309,18 @@ impl GitHubPoller {
                         .await;
                 }
 
-                self.telemetry.write().await.evaluated_prs.push(EvaluatedPrRecord {
-                    repo: repo.to_string(),
-                    pr_number: pr.number,
-                    head_sha: pr.head.sha.clone(),
-                    run_id: res.run_id,
-                    state: res.state,
-                    latency_ms: res.patch_to_feedback_ms,
-                });
+                self.telemetry
+                    .write()
+                    .await
+                    .evaluated_prs
+                    .push(EvaluatedPrRecord {
+                        repo: repo.to_string(),
+                        pr_number: pr.number,
+                        head_sha: pr.head.sha.clone(),
+                        run_id: res.run_id,
+                        state: res.state,
+                        latency_ms: res.patch_to_feedback_ms,
+                    });
             }
             Err(e) => {
                 let _ = self
@@ -460,7 +464,11 @@ impl GitHubPoller {
         Ok(())
     }
 
-    async fn build_evidence_markdown(&self, res: &crate::engine::RunResult, pr_number: u64) -> String {
+    async fn build_evidence_markdown(
+        &self,
+        res: &crate::engine::RunResult,
+        pr_number: u64,
+    ) -> String {
         let icon = if res.state == "PASSED" { "✅" } else { "❌" };
         let mut md = String::new();
         md.push_str("<!-- sumex-ci-evidence -->\n");
@@ -501,7 +509,10 @@ impl GitHubPoller {
                     if raw.is_empty() {
                         "(saída vazia — exit 0)".to_string()
                     } else if raw.len() > 3500 {
-                        format!("... (truncado, últimos 3500 bytes) ...\n{}", &raw[raw.len() - 3500..])
+                        format!(
+                            "... (truncado, últimos 3500 bytes) ...\n{}",
+                            &raw[raw.len() - 3500..]
+                        )
                     } else {
                         raw
                     }
@@ -541,17 +552,17 @@ impl GitHubPoller {
         }
 
         let mut existing_id: Option<u64> = None;
-        if let Ok(resp) = req.send().await {
-            if let Ok(comments) = resp.json::<Vec<serde_json::Value>>().await {
-                for c in comments {
-                    if c.get("body")
-                        .and_then(|b| b.as_str())
-                        .map(|b| b.contains("<!-- sumex-ci-evidence -->"))
-                        .unwrap_or(false)
-                    {
-                        existing_id = c.get("id").and_then(|i| i.as_u64());
-                        break;
-                    }
+        if let Ok(resp) = req.send().await
+            && let Ok(comments) = resp.json::<Vec<serde_json::Value>>().await
+        {
+            for c in comments {
+                if c.get("body")
+                    .and_then(|b| b.as_str())
+                    .map(|b| b.contains("<!-- sumex-ci-evidence -->"))
+                    .unwrap_or(false)
+                {
+                    existing_id = c.get("id").and_then(|i| i.as_u64());
+                    break;
                 }
             }
         }
@@ -596,7 +607,10 @@ impl GitHubPoller {
             return Ok(None);
         }
         let val: serde_json::Value = resp.json().await?;
-        Ok(val.get("html_url").and_then(|v| v.as_str()).map(String::from))
+        Ok(val
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(String::from))
     }
 
     async fn try_post_check_run(

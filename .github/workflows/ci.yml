@@ -18,12 +18,14 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Cargo fmt check
+        run: cargo fmt --all -- --check
       - name: Cargo check
         run: cargo check --workspace --all-targets
-      - name: Cargo clippy
-        run: cargo clippy --workspace --all-targets
+      - name: Cargo clippy (strict)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo test
         run: cargo test --workspace
 

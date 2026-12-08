@@ -78,7 +78,10 @@ impl PolicyEngine {
             let secret_patterns = [
                 (r"(?m)^\+.*AKIA[0-9A-Z]{16}", "SECRET_LEAK_AWS_KEY"),
                 (r"(?m)^\+.*ghp_[A-Za-z0-9]{36}", "SECRET_LEAK_GITHUB_TOKEN"),
-                (r"(?m)^\+.*-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----", "SECRET_LEAK_PRIVATE_KEY"),
+                (
+                    r"(?m)^\+.*-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+                    "SECRET_LEAK_PRIVATE_KEY",
+                ),
                 (r"(?m)^\+.*sk-[A-Za-z0-9]{20,}", "SECRET_LEAK_API_KEY"),
             ];
             for (pat, code) in secret_patterns {
@@ -170,7 +173,10 @@ mod tests {
         let eval = engine.evaluate_patch(true, &[".sumex/pipeline.ts".into()], "");
         assert_eq!(eval.risk_level, RiskLevel::High);
         assert_eq!(eval.decision, PolicyDecision::HumanReviewRequired);
-        assert!(eval.violations.contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string()));
+        assert!(
+            eval.violations
+                .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
+        );
     }
 
     #[test]
@@ -178,7 +184,10 @@ mod tests {
         let engine = PolicyEngine::default();
         let diff = "-    assert_eq!(a, b);\n+    let _ = (a, b);\n";
         let eval = engine.evaluate_patch(true, &["src/lib.rs".into()], diff);
-        assert!(eval.violations.contains(&"TEST_ASSERTIONS_REMOVED".to_string()));
+        assert!(
+            eval.violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
     }
 
     #[test]

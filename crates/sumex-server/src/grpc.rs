@@ -1,6 +1,4 @@
-use crate::engine::{
-    PatchSubmission, SumexEngine, pb, policy_to_pb, state_str_to_pb, step_to_pb,
-};
+use crate::engine::{PatchSubmission, SumexEngine, pb, policy_to_pb, state_str_to_pb, step_to_pb};
 use std::pin::Pin;
 use std::sync::Arc;
 use sumex_core::cas::unix_now_ms;

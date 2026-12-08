@@ -309,6 +309,9 @@ mod tests {
             steps: vec![mk_step("a", &["b"]), mk_step("b", &["a"])],
             evals: vec![],
         };
-        assert!(matches!(dag.validate_and_plan(), Err(DagError::CycleDetected(_))));
+        assert!(matches!(
+            dag.validate_and_plan(),
+            Err(DagError::CycleDetected(_))
+        ));
     }
 }

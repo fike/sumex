@@ -223,17 +223,19 @@ impl CasStore {
 
         let mut removed_blobs = 0u64;
         let mut freed_bytes = 0u64;
-        for entry in walkdir::WalkDir::new(&self.objects_dir).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if !live_hashes.contains(name) {
-                        if let Ok(meta) = entry.metadata() {
-                            freed_bytes += meta.len();
-                        }
-                        if std::fs::remove_file(entry.path()).is_ok() {
-                            removed_blobs += 1;
-                        }
-                    }
+        for entry in walkdir::WalkDir::new(&self.objects_dir)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && !live_hashes.contains(name)
+            {
+                if let Ok(meta) = entry.metadata() {
+                    freed_bytes += meta.len();
+                }
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    removed_blobs += 1;
                 }
             }
         }
@@ -244,6 +246,19 @@ impl CasStore {
             freed_bytes,
         })
     }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -273,17 +288,4 @@ mod tests {
         assert!(cas.get_blob(&live_hash).await.is_ok());
         assert!(cas.get_blob(&orphan_hash).await.is_err());
     }
-}
-
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
-pub fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
