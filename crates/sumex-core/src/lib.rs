@@ -7,8 +7,8 @@ pub mod patch;
 pub use ast::{AstLanguage, extract_public_signatures, public_api_hash};
 pub use cas::{ActionCacheEntry, CasStore, GcStats, StoredRun};
 pub use dag::{
-    AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec,
-    FlakinessConfig, ResourceLimits, Stage, StepSpec,
+    AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,
+    ResourceLimits, Stage, StepSpec,
 };
 pub use merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue};
 pub use patch::{FileDelta, FileDeltaOp, PatchError, VirtualWorkspace};

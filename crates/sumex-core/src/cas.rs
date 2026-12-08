@@ -223,7 +223,10 @@ impl CasStore {
 
         let mut removed_blobs = 0u64;
         let mut freed_bytes = 0u64;
-        for entry in walkdir::WalkDir::new(&self.objects_dir).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(&self.objects_dir)
+            .into_iter()
+            .flatten()
+        {
             if entry.file_type().is_file() {
                 if let Some(name) = entry.file_name().to_str() {
                     if !live_hashes.contains(name) {

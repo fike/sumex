@@ -99,11 +99,7 @@ async fn run_gc(
 }
 
 async fn handle_mcp_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    let initial = stream::once(async {
-        Ok(Event::default()
-            .event("endpoint")
-            .data("/mcp"))
-    });
+    let initial = stream::once(async { Ok(Event::default().event("endpoint").data("/mcp")) });
     Sse::new(initial).keep_alive(KeepAlive::default())
 }
 
@@ -113,9 +109,7 @@ async fn handle_mcp_post(
     Json(req): Json<JsonRpcRequest>,
 ) -> Result<Json<JsonRpcResponse>, StatusCode> {
     let engine = &state.engine;
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok());
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !engine.verify_bearer(auth) {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -133,7 +127,11 @@ async fn handle_mcp_post(
         "notifications/initialized" => ok_resp(id, json!({})),
         "tools/list" => ok_resp(id, json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => {
-            let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
             match dispatch_tool(&engine, name, args).await {
                 Ok(payload) => ok_resp(
@@ -417,7 +415,9 @@ mod tests {
             .oneshot(
                 Request::post("/mcp")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -469,7 +469,9 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(res1.status(), StatusCode::OK);
-        let bytes1 = axum::body::to_bytes(res1.into_body(), usize::MAX).await.unwrap();
+        let bytes1 = axum::body::to_bytes(res1.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let v1: Value = serde_json::from_slice(&bytes1).unwrap();
         let sc1 = &v1["result"]["structuredContent"];
         assert_eq!(sc1["state"], "PASSED");
@@ -488,9 +490,14 @@ export default definePipeline({
             )
             .await
             .unwrap();
-        let bytes2 = axum::body::to_bytes(res2.into_body(), usize::MAX).await.unwrap();
+        let bytes2 = axum::body::to_bytes(res2.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let v2: Value = serde_json::from_slice(&bytes2).unwrap();
-        assert_eq!(v2["result"]["structuredContent"]["steps"][0]["cache_hit"], "EXACT_CAS");
+        assert_eq!(
+            v2["result"]["structuredContent"]["steps"][0]["cache_hit"],
+            "EXACT_CAS"
+        );
 
         // get_run_status
         let status_body = json!({
@@ -519,9 +526,179 @@ export default definePipeline({
             .oneshot(Request::get("/audit/verify").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        let bytes4 = axum::body::to_bytes(res4.into_body(), usize::MAX).await.unwrap();
+        let bytes4 = axum::body::to_bytes(res4.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let v4: Value = serde_json::from_slice(&bytes4).unwrap();
         assert_eq!(v4["valid"], true);
         assert_eq!(v4["entries"], 2);
+
+        // initialize, notifications/initialized, tools/list, unknown method
+        for method in [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "unknown/method",
+        ] {
+            let body = json!({"jsonrpc": "2.0", "id": 9, "method": method}).to_string();
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::post("/mcp")
+                        .header("authorization", "Bearer secret-tok")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        // Body-only edit -> AST_EARLY_CUTOFF cache hit
+        let ast_body = json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem", "base_commit": "HEAD", "unified_diff": "",
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": pipeline },
+                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { let x = 1; x }\n" }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let rast = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ast_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bast = axum::body::to_bytes(rast.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let vast: Value = serde_json::from_slice(&bast).unwrap();
+        assert_eq!(
+            vast["result"]["structuredContent"]["steps"][0]["cache_hit"],
+            "AST_EARLY_CUTOFF"
+        );
+
+        for path in ["/queue", "/github/status"] {
+            let r = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        let gc_res = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/gc")
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gc_res.status(), StatusCode::OK);
+
+        // Failing step + get_distilled_diagnostics
+        let fail_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "fail-test",
+  steps: [step("fail", { command: ["sh", "-c", "echo 'error[E0308]: bad' >&2; exit 1"], flakiness: { retry_on_fail: true, max_retries: 1 } })]
+});"#;
+        let fail_body = json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem", "base_commit": "HEAD", "unified_diff": "",
+                    "extra_files": [{ "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": fail_pipeline }]
+                }
+            }
+        })
+        .to_string();
+        let rf = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(fail_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bf = axum::body::to_bytes(rf.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let vf: Value = serde_json::from_slice(&bf).unwrap();
+        assert_eq!(vf["result"]["structuredContent"]["state"], "FAILED");
+        let fail_run_id = vf["result"]["structuredContent"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let diag_body = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "get_distilled_diagnostics", "arguments": { "run_id": fail_run_id } }
+        })
+        .to_string();
+        let rd = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(diag_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd.status(), StatusCode::OK);
+
+        // Secret leak hard block
+        let fake_key = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let sec_body = json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem", "base_commit": "HEAD",
+                    "unified_diff": format!("diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+{fake_key}\n"),
+                    "speculative_queue": true
+                }
+            }
+        })
+        .to_string();
+        let rs = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(sec_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bs = axum::body::to_bytes(rs.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let vs: Value = serde_json::from_slice(&bs).unwrap();
+        assert_eq!(
+            vs["result"]["structuredContent"]["state"],
+            "BLOCKED_BY_POLICY"
+        );
     }
 }

@@ -107,7 +107,10 @@ fn collect_ts_public(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
             for inner in child.children(&mut inner_cursor) {
                 match inner.kind() {
                     "function_declaration" => {
-                        out.push(format!("export {}", signature_without_body(inner, src, "statement_block")));
+                        out.push(format!(
+                            "export {}",
+                            signature_without_body(inner, src, "statement_block")
+                        ));
                     }
                     "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
                         out.push(format!("export {}", normalize_ws(&node_text(inner, src))));
@@ -118,7 +121,10 @@ fn collect_ts_public(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                     }
                     "lexical_declaration" => {
                         // Strip initializer bodies if arrow function, else keep declaration
-                        out.push(format!("export {}", signature_without_body(inner, src, "statement_block")));
+                        out.push(format!(
+                            "export {}",
+                            signature_without_body(inner, src, "statement_block")
+                        ));
                     }
                     _ => {}
                 }

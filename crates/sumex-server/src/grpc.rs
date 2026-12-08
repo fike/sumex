@@ -1,6 +1,4 @@
-use crate::engine::{
-    PatchSubmission, SumexEngine, pb, policy_to_pb, state_str_to_pb, step_to_pb,
-};
+use crate::engine::{PatchSubmission, SumexEngine, pb, policy_to_pb, state_str_to_pb, step_to_pb};
 use std::pin::Pin;
 use std::sync::Arc;
 use sumex_core::cas::unix_now_ms;
@@ -159,5 +157,90 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             policy: Some(policy_to_pb(&run.policy)),
             distilled_diagnostics_json,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pb::control_plane_server::ControlPlane;
+    use sumex_core::CasStore;
+    use sumex_policy::{AuditLog, SecretVault};
+    use sumex_runner::LocalIsolatedRunner;
+
+    #[tokio::test]
+    async fn grpc_service_handles_auth_submit_patch_status_and_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine);
+
+        let unauth_req = Request::new(pb::GetRunStatusRequest {
+            run_id: "r1".into(),
+        });
+        assert_eq!(
+            svc.get_run_status(unauth_req).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "grpc-test",
+  steps: [step("ok", { command: ["sh", "-c", "echo grpc-ok"] })]
+});"#;
+        let mut req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![pb::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: pb::file_delta::Op::Upsert as i32,
+                content: pipeline.as_bytes().to_vec(),
+                mode: 0o100644,
+            }],
+            actor: Some(pb::Actor {
+                kind: pb::actor::Kind::Agent as i32,
+                identity: "bot".into(),
+                model_name: "m1".into(),
+                model_version: "v1".into(),
+                session_id: "s1".into(),
+                origin_ref: "pr#1".into(),
+            }),
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: true,
+        });
+        req.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let resp = svc.submit_patch(req).await.unwrap().into_inner();
+        assert_eq!(resp.state, pb::RunState::Passed as i32);
+
+        let mut st_req = Request::new(pb::GetRunStatusRequest {
+            run_id: resp.run_id.clone(),
+        });
+        st_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let st_resp = svc.get_run_status(st_req).await.unwrap().into_inner();
+        assert_eq!(st_resp.state, pb::RunState::Passed as i32);
+
+        let mut stream_req = Request::new(pb::StreamRunEventsRequest {
+            run_id: resp.run_id,
+            include_raw_logs: false,
+        });
+        stream_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        assert!(svc.stream_run_events(stream_req).await.is_ok());
     }
 }

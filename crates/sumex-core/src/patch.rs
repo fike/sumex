@@ -146,7 +146,9 @@ impl VirtualWorkspace {
                 builder.add(glob);
             }
         }
-        let globset = builder.build().unwrap_or_else(|_| globset::GlobSet::empty());
+        let globset = builder
+            .build()
+            .unwrap_or_else(|_| globset::GlobSet::empty());
 
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         for entry in WalkDir::new(&self.root)
@@ -203,10 +205,15 @@ impl VirtualWorkspace {
                 builder.add(glob);
             }
         }
-        let globset = builder.build().unwrap_or_else(|_| globset::GlobSet::empty());
+        let globset = builder
+            .build()
+            .unwrap_or_else(|_| globset::GlobSet::empty());
 
         let allowed_langs: Vec<crate::ast::AstLanguage> = if enabled_languages.is_empty() {
-            vec![crate::ast::AstLanguage::Rust, crate::ast::AstLanguage::TypeScript]
+            vec![
+                crate::ast::AstLanguage::Rust,
+                crate::ast::AstLanguage::TypeScript,
+            ]
         } else {
             enabled_languages
                 .iter()

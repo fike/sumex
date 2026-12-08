@@ -46,7 +46,8 @@ impl AuditLog {
         }
 
         let mut last_seq = 0u64;
-        let mut last_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        let mut last_hash =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
 
         if path.exists() {
             let file = File::open(&path)?;
@@ -99,7 +100,10 @@ impl AuditLog {
         };
         entry.entry_hash = compute_entry_hash(&entry);
 
-        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         let line = serde_json::to_string(&entry).unwrap_or_default();
         writeln!(file, "{line}")?;
 
@@ -114,7 +118,8 @@ impl AuditLog {
             return Ok((true, 0));
         }
         let file = File::open(&self.path)?;
-        let mut expected_prev = "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        let mut expected_prev =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
         let mut count = 0usize;
 
         for line in BufReader::new(file).lines().map_while(Result::ok) {

@@ -65,7 +65,11 @@ pub fn transpile_ts_to_js(ts_source: &str) -> Result<String, DslError> {
     let source_type = SourceType::ts();
     let parser_ret = Parser::new(&allocator, ts_source, source_type).parse();
     if !parser_ret.diagnostics.is_empty() {
-        let msgs: Vec<String> = parser_ret.diagnostics.iter().map(|e| e.to_string()).collect();
+        let msgs: Vec<String> = parser_ret
+            .diagnostics
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
         return Err(DslError::ParseError(msgs.join("; ")));
     }
 
@@ -83,7 +87,11 @@ pub fn transpile_ts_to_js(ts_source: &str) -> Result<String, DslError> {
     .build_with_scoping(scoping, &mut program);
 
     if !transform_ret.diagnostics.is_empty() {
-        let msgs: Vec<String> = transform_ret.diagnostics.iter().map(|e| e.to_string()).collect();
+        let msgs: Vec<String> = transform_ret
+            .diagnostics
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
         return Err(DslError::TransformError(msgs.join("; ")));
     }
 
@@ -92,7 +100,8 @@ pub fn transpile_ts_to_js(ts_source: &str) -> Result<String, DslError> {
 
 fn wrap_for_sandbox(js: &str) -> String {
     // Strip `import ... from "@sumex/sdk";` and rewrite `export default` to `const __SUMEX_EXPORT__ =`
-    let import_re = Regex::new(r#"(?m)^\s*import\s+[^;]+from\s+["']@sumex/sdk["']\s*;?\s*$"#).unwrap();
+    let import_re =
+        Regex::new(r#"(?m)^\s*import\s+[^;]+from\s+["']@sumex/sdk["']\s*;?\s*$"#).unwrap();
     let cleaned = import_re.replace_all(js, "");
 
     let export_re = Regex::new(r"(?m)^\s*export\s+default\s+").unwrap();
@@ -164,7 +173,10 @@ mod tests {
         assert_eq!(dag.schema_version, "1.0");
         assert_eq!(dag.name, "demo-ci");
         assert_eq!(dag.steps.len(), 2);
-        assert_eq!(dag.steps[0].command, vec!["cargo", "check", "-p", "sumex-core"]);
+        assert_eq!(
+            dag.steps[0].command,
+            vec!["cargo", "check", "-p", "sumex-core"]
+        );
         assert_eq!(dag.steps[1].depends_on, vec!["check"]);
     }
 

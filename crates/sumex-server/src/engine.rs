@@ -126,13 +126,23 @@ impl SumexEngine {
             return true;
         };
         match header_val {
-            Some(v) => v.strip_prefix("Bearer ").map(|t| t == expected).unwrap_or(false),
+            Some(v) => v
+                .strip_prefix("Bearer ")
+                .map(|t| t == expected)
+                .unwrap_or(false),
             None => false,
         }
     }
 
-    pub async fn subscribe_events(&self, run_id: &str) -> Option<broadcast::Receiver<pb::RunEvent>> {
-        self.events.read().await.get(run_id).map(|tx| tx.subscribe())
+    pub async fn subscribe_events(
+        &self,
+        run_id: &str,
+    ) -> Option<broadcast::Receiver<pb::RunEvent>> {
+        self.events
+            .read()
+            .await
+            .get(run_id)
+            .map(|tx| tx.subscribe())
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<RunResult>> {
@@ -141,7 +151,8 @@ impl SumexEngine {
         };
         let policy: PolicyEvaluation = serde_json::from_str(&stored.policy_json)?;
         let steps: Vec<RunStepResult> = serde_json::from_str(&stored.steps_json)?;
-        let diagnostics: Vec<DistilledDiagnostics> = serde_json::from_str(&stored.diagnostics_json)?;
+        let diagnostics: Vec<DistilledDiagnostics> =
+            serde_json::from_str(&stored.diagnostics_json)?;
         Ok(Some(RunResult {
             run_id: stored.run_id,
             repo_id: stored.repo_id,
@@ -187,11 +198,9 @@ impl SumexEngine {
         }
 
         // 1. Policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
-        let policy_eval = self.policy.evaluate_patch(
-            is_agent,
-            &ws.touched_paths,
-            &sub.unified_diff,
-        );
+        let policy_eval =
+            self.policy
+                .evaluate_patch(is_agent, &ws.touched_paths, &sub.unified_diff);
         let _ = tx.send(pb::RunEvent {
             run_id: run_id.clone(),
             timestamp_unix_ms: unix_now_ms(),
@@ -240,15 +249,15 @@ impl SumexEngine {
         // 2. Load and evaluate `.sumex/pipeline.ts` via oxc + rquickjs sandbox
         let pipeline_path = ws.root.join(".sumex").join("pipeline.ts");
         let ts_source = if pipeline_path.exists() {
-            std::fs::read_to_string(&pipeline_path)
-                .context("failed to read .sumex/pipeline.ts")?
+            std::fs::read_to_string(&pipeline_path).context("failed to read .sumex/pipeline.ts")?
         } else {
             return Err(anyhow::anyhow!(
                 "missing .sumex/pipeline.ts in workspace (run `sumex init` or include it in extra_files)"
             ));
         };
 
-        let dag = evaluate_pipeline_ts(&ts_source).context("failed to evaluate .sumex/pipeline.ts")?;
+        let dag =
+            evaluate_pipeline_ts(&ts_source).context("failed to evaluate .sumex/pipeline.ts")?;
         let waves = dag.validate_and_plan()?;
 
         let mut step_results = Vec::new();
@@ -262,12 +271,8 @@ impl SumexEngine {
                     continue;
                 }
                 let step = dag.step_by_id(&step_id).unwrap().clone();
-                let action_key = ws.compute_action_key(
-                    &step.id,
-                    &step.command,
-                    &step.workdir,
-                    &step.inputs,
-                )?;
+                let action_key =
+                    ws.compute_action_key(&step.id, &step.command, &step.workdir, &step.inputs)?;
                 let ast_action_key = if step.ast_early_cutoff.enabled {
                     Some(ws.compute_ast_action_key(
                         &step.id,
@@ -282,7 +287,8 @@ impl SumexEngine {
 
                 // Check CAS Action Cache (Exact match first, then AST Early Cutoff)
                 if step.cache_policy != CachePolicy::Disabled {
-                    let cached_hit = if let Some(c) = self.cas.get_action_cache(&action_key).await? {
+                    let cached_hit = if let Some(c) = self.cas.get_action_cache(&action_key).await?
+                    {
                         Some((c, "EXACT_CAS"))
                     } else if let Some(ref ast_key) = ast_action_key {
                         self.cas
@@ -350,7 +356,10 @@ impl SumexEngine {
                     let mut flaky_detected = false;
 
                     // Automatic Flakiness Detection: double re-execution on failure
-                    if exec.exit_code != 0 && step.flakiness.retry_on_fail && step.flakiness.max_retries > 0 {
+                    if exec.exit_code != 0
+                        && step.flakiness.retry_on_fail
+                        && step.flakiness.max_retries > 0
+                    {
                         for _ in 0..step.flakiness.max_retries {
                             reexecutions += 1;
                             let retry_exec = runner.execute_step(&ws_root, &step).await?;
@@ -366,7 +375,8 @@ impl SumexEngine {
                     let clean_stdout = secrets.redact_bytes(&exec.stdout);
                     let clean_stderr = secrets.redact_bytes(&exec.stderr);
 
-                    let mut raw_combined = Vec::with_capacity(clean_stdout.len() + clean_stderr.len() + 1);
+                    let mut raw_combined =
+                        Vec::with_capacity(clean_stdout.len() + clean_stderr.len() + 1);
                     raw_combined.extend_from_slice(&clean_stdout);
                     if !clean_stderr.is_empty() {
                         raw_combined.push(b'\n');
@@ -559,13 +569,15 @@ impl SumexEngine {
         let _ = tx.send(pb::RunEvent {
             run_id: result.run_id.clone(),
             timestamp_unix_ms: unix_now_ms(),
-            payload: Some(pb::run_event::Payload::RunCompleted(pb::RunCompletedEvent {
-                final_state: state_str_to_pb(&final_state),
-                patch_to_feedback_ms,
-                steps: result.steps.iter().map(step_to_pb).collect(),
-                policy: Some(policy_to_pb(&result.policy)),
-                provenance_cas_hash,
-            })),
+            payload: Some(pb::run_event::Payload::RunCompleted(
+                pb::RunCompletedEvent {
+                    final_state: state_str_to_pb(&final_state),
+                    patch_to_feedback_ms,
+                    steps: result.steps.iter().map(step_to_pb).collect(),
+                    policy: Some(policy_to_pb(&result.policy)),
+                    provenance_cas_hash,
+                },
+            )),
         });
 
         info!(
@@ -653,7 +665,10 @@ impl SumexEngine {
                 return Some(root.clone());
             }
         }
-        warn!(repo_id, "no base repo directory found; running purely from extra_files");
+        warn!(
+            repo_id,
+            "no base repo directory found; running purely from extra_files"
+        );
         None
     }
 }

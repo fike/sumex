@@ -196,14 +196,11 @@ fn parse_cargo_json(stdout: &str, workspace_root: Option<&Path>) -> Vec<Distille
             .and_then(|v| v.as_str())
             .map(String::from);
 
-        let primary_span = msg
-            .get("spans")
-            .and_then(|s| s.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|s| s.get("is_primary").and_then(|b| b.as_bool()) == Some(true))
-                    .or_else(|| arr.first())
-            });
+        let primary_span = msg.get("spans").and_then(|s| s.as_array()).and_then(|arr| {
+            arr.iter()
+                .find(|s| s.get("is_primary").and_then(|b| b.as_bool()) == Some(true))
+                .or_else(|| arr.first())
+        });
 
         let file = primary_span
             .and_then(|s| s.get("file_name"))
@@ -261,7 +258,10 @@ fn parse_rustc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledD
 
     for cap in err_re.captures_iter(text) {
         let code = cap.get(1).map(|m| m.as_str().to_string());
-        let message = cap.get(2).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
+        let message = cap
+            .get(2)
+            .map(|m| m.as_str().trim().to_string())
+            .unwrap_or_default();
         if message.starts_with("could not compile") || message.starts_with("aborting due to") {
             continue;
         }
@@ -324,7 +324,8 @@ fn parse_tsc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDia
 }
 
 fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
-    let re = Regex::new(r"(?m)^([^\s:]+):(\d+)(?::(\d+))?:\s*(?:error|ERROR|FAILED):\s*(.+)$").unwrap();
+    let re =
+        Regex::new(r"(?m)^([^\s:]+):(\d+)(?::(\d+))?:\s*(?:error|ERROR|FAILED):\s*(.+)$").unwrap();
     let mut diags = Vec::new();
     for cap in re.captures_iter(text) {
         let file = Some(cap[1].to_string());
@@ -369,21 +370,19 @@ fn extract_snippet(
         .join("\n");
 
     // Simple heuristic for enclosing function/struct signature in Phase 1 (tree-sitter in Phase 2)
-    let enclosing = (0..line_no)
-        .rev()
-        .find_map(|idx| {
-            let l = lines[idx].trim();
-            if l.starts_with("pub fn ")
-                || l.starts_with("fn ")
-                || l.starts_with("pub async fn ")
-                || l.starts_with("function ")
-                || l.starts_with("export function ")
-            {
-                Some(l.trim_end_matches('{').trim().to_string())
-            } else {
-                None
-            }
-        });
+    let enclosing = (0..line_no).rev().find_map(|idx| {
+        let l = lines[idx].trim();
+        if l.starts_with("pub fn ")
+            || l.starts_with("fn ")
+            || l.starts_with("pub async fn ")
+            || l.starts_with("function ")
+            || l.starts_with("export function ")
+        {
+            Some(l.trim_end_matches('{').trim().to_string())
+        } else {
+            None
+        }
+    });
 
     Some(AstContext {
         enclosing_symbol: enclosing,
@@ -404,7 +403,9 @@ mod tests {
     fn distills_noisy_rustc_log_with_high_compression() {
         let mut noisy = String::new();
         for i in 0..200 {
-            noisy.push_str(&format!("   Compiling dep-crate-{i} v0.1.0 (/cargo/registry)\n"));
+            noisy.push_str(&format!(
+                "   Compiling dep-crate-{i} v0.1.0 (/cargo/registry)\n"
+            ));
         }
         noisy.push_str(
             "error[E0308]: mismatched types\n  --> src/lib.rs:42:10\n   |\n42 |     \"bad\"\n   |     ^^^^^ expected `u32`, found `&str`\n",
@@ -481,7 +482,10 @@ mod tests {
             10,
         );
         assert_eq!(generic_rep.diagnostics.len(), 1);
-        assert_eq!(generic_rep.diagnostics[0].file.as_deref(), Some("app/index.py"));
+        assert_eq!(
+            generic_rep.diagnostics[0].file.as_deref(),
+            Some("app/index.py")
+        );
         assert_eq!(generic_rep.diagnostics[0].line, Some(10));
 
         let fallback = distill_output(

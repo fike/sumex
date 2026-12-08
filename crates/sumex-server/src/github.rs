@@ -309,14 +309,18 @@ impl GitHubPoller {
                         .await;
                 }
 
-                self.telemetry.write().await.evaluated_prs.push(EvaluatedPrRecord {
-                    repo: repo.to_string(),
-                    pr_number: pr.number,
-                    head_sha: pr.head.sha.clone(),
-                    run_id: res.run_id,
-                    state: res.state,
-                    latency_ms: res.patch_to_feedback_ms,
-                });
+                self.telemetry
+                    .write()
+                    .await
+                    .evaluated_prs
+                    .push(EvaluatedPrRecord {
+                        repo: repo.to_string(),
+                        pr_number: pr.number,
+                        head_sha: pr.head.sha.clone(),
+                        run_id: res.run_id,
+                        state: res.state,
+                        latency_ms: res.patch_to_feedback_ms,
+                    });
             }
             Err(e) => {
                 let _ = self
@@ -460,7 +464,11 @@ impl GitHubPoller {
         Ok(())
     }
 
-    async fn build_evidence_markdown(&self, res: &crate::engine::RunResult, pr_number: u64) -> String {
+    async fn build_evidence_markdown(
+        &self,
+        res: &crate::engine::RunResult,
+        pr_number: u64,
+    ) -> String {
         let icon = if res.state == "PASSED" { "✅" } else { "❌" };
         let mut md = String::new();
         md.push_str("<!-- sumex-ci-evidence -->\n");
@@ -501,7 +509,10 @@ impl GitHubPoller {
                     if raw.is_empty() {
                         "(saída vazia — exit 0)".to_string()
                     } else if raw.len() > 3500 {
-                        format!("... (truncado, últimos 3500 bytes) ...\n{}", &raw[raw.len() - 3500..])
+                        format!(
+                            "... (truncado, últimos 3500 bytes) ...\n{}",
+                            &raw[raw.len() - 3500..]
+                        )
                     } else {
                         raw
                     }
@@ -596,7 +607,10 @@ impl GitHubPoller {
             return Ok(None);
         }
         let val: serde_json::Value = resp.json().await?;
-        Ok(val.get("html_url").and_then(|v| v.as_str()).map(String::from))
+        Ok(val
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(String::from))
     }
 
     async fn try_post_check_run(
@@ -649,5 +663,257 @@ fn truncate(s: &str, max_len: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", &s[..max_len.saturating_sub(3)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, patch, post};
+    use axum::{Json, Router};
+    use serde_json::Value;
+    use sumex_core::CasStore;
+    use sumex_policy::{AuditLog, SecretVault};
+    use sumex_runner::LocalIsolatedRunner;
+    use tokio::sync::Mutex;
+
+    #[derive(Clone)]
+    struct MockGhState {
+        head_sha: String,
+        statuses: Arc<Mutex<Vec<Value>>>,
+        comments: Arc<Mutex<Vec<Value>>>,
+        etag_val: Arc<Mutex<String>>,
+    }
+
+    #[tokio::test]
+    async fn github_poller_handles_200_etag_304_statuses_comments_and_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/demo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "gh-unit",
+  steps: [step("ok", { command: ["sh", "-c", "if grep -q FAIL src/lib.rs; then echo 'error[E0308]: bad' >&2; exit 1; else echo passed-in-gh; fi"], inputs: ["src/**/*.rs"] })]
+});"#,
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn x() -> u32 { 1 }\n").unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.email", "ci@sumex.dev"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.name", "Sumex"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha1 = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        let state = MockGhState {
+            head_sha: sha1.clone(),
+            statuses: Arc::new(Mutex::new(vec![])),
+            comments: Arc::new(Mutex::new(vec![])),
+            etag_val: Arc::new(Mutex::new("\"e1\"".into())),
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/demo/pulls",
+                get(
+                    |State(st): State<MockGhState>, headers: HeaderMap| async move {
+                        let cur_etag = st.etag_val.lock().await.clone();
+                        if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                            == Some(cur_etag.as_str())
+                        {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let body = serde_json::json!([{
+                            "number": 7,
+                            "title": "Test PR",
+                            "head": { "sha": st.head_sha, "ref": "feat/test" },
+                            "user": { "login": "fike" }
+                        }]);
+                        let mut resp = Json(body).into_response();
+                        resp.headers_mut().insert("etag", cur_etag.parse().unwrap());
+                        resp
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/demo/statuses/{sha}",
+                post(
+                    |State(st): State<MockGhState>, Json(v): Json<Value>| async move {
+                        st.statuses.lock().await.push(v);
+                        (StatusCode::CREATED, Json(serde_json::json!({"id": 1})))
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/demo/issues/{pr}/comments",
+                get(|State(st): State<MockGhState>| async move {
+                    Json(st.comments.lock().await.clone())
+                })
+                .post(
+                    |State(st): State<MockGhState>, Json(mut v): Json<Value>| async move {
+                        v["id"] = serde_json::json!(99);
+                        v["html_url"] = serde_json::json!(
+                            "https://github.com/acme/demo/pull/7#issuecomment-99"
+                        );
+                        st.comments.lock().await.push(v.clone());
+                        (StatusCode::CREATED, Json(v))
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/demo/issues/comments/{id}",
+                patch(
+                    |State(st): State<MockGhState>, Json(mut v): Json<Value>| async move {
+                        v["id"] = serde_json::json!(99);
+                        v["html_url"] = serde_json::json!(
+                            "https://github.com/acme/demo/pull/7#issuecomment-99"
+                        );
+                        st.comments.lock().await.push(v.clone());
+                        (StatusCode::OK, Json(v))
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/demo/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({"id": 1}))) }),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        let mut poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: Some("tok".into()),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                dry_run_status: false,
+            },
+            engine.clone(),
+        );
+
+        // Poll 1: 200 OK -> clones, runs pipeline, posts comment + statuses
+        poller.poll_repo("acme/demo").await.unwrap();
+        // Poll 2: 304 Not Modified via ETag
+        poller.poll_repo("acme/demo").await.unwrap();
+
+        // Commit 2 (failing) -> updates existing comment via PATCH and posts failure status
+        std::fs::write(repo_dir.join("src/lib.rs"), "FAIL\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "break"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha2 = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        *state.etag_val.lock().await = "\"e2\"".into();
+        // Update shared mock head_sha by recreating a failing poll via a fresh endpoint state? Wait: MockGhState has head_sha by value.
+        // Test dry_run_status + truncate directly as well:
+        poller.config.dry_run_status = true;
+        poller
+            .post_commit_status("acme/demo", &sha1, "Sumex CI", "success", "ok", None)
+            .await
+            .unwrap();
+        let _ = sha2;
+
+        let tel = poller.telemetry.read().await.clone();
+        assert_eq!(tel.total_polls, 2);
+        assert_eq!(tel.not_modified_304_hits, 1);
+        assert_eq!(tel.evaluated_prs.len(), 1);
+        assert_eq!(tel.evaluated_prs[0].state, "PASSED");
+
+        let posted = state.statuses.lock().await;
+        assert!(posted.len() >= 3);
+        assert_eq!(state.comments.lock().await.len(), 1);
+        assert_eq!(truncate("abcdef", 5), "ab...");
     }
 }

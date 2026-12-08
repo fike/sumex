@@ -202,7 +202,8 @@ export default definePipeline({
                     "  - {:<16} {:?} ({:?}, {} ms, exit={})",
                     s.step_id,
                     pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
-                    pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
+                    pb::CacheHitKind::try_from(s.cache_hit)
+                        .unwrap_or(pb::CacheHitKind::CacheHitNone),
                     s.duration_ms,
                     s.exit_code
                 );
@@ -253,5 +254,56 @@ fn print_run_summary(resp: &pb::SubmitPatchResponse) {
     }
     for dj in &resp.distilled_diagnostics_json {
         println!("\nDistilled Diagnostics:\n{dj}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_helpers_attach_auth_print_summary_and_run_git() {
+        let mut req = Request::new(pb::GetRunStatusRequest {
+            run_id: "r1".into(),
+        });
+        attach_auth(&mut req, Some("my-tok")).unwrap();
+        assert_eq!(
+            req.metadata()
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer my-tok"
+        );
+        attach_auth(&mut req, None).unwrap();
+
+        let resp = pb::SubmitPatchResponse {
+            run_id: "r1".into(),
+            virtual_tree_hash: "sha256:0".into(),
+            state: pb::RunState::Passed as i32,
+            policy: Some(pb::PolicySummary {
+                risk_level: "LOW".into(),
+                decision: "AUTO_MERGE".into(),
+                violations: vec![],
+                blast_radius_score: 0.0,
+            }),
+            accepted_at_unix_ms: 0,
+            patch_to_feedback_ms: 15,
+            steps: vec![pb::StepSummary {
+                step_id: "check".into(),
+                state: pb::RunState::Passed as i32,
+                cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                duration_ms: 10,
+                exit_code: 0,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:1".into(),
+            }],
+            distilled_diagnostics_json: vec!["{}".into()],
+        };
+        print_run_summary(&resp);
+
+        let ver = git_output(&["--version"]).unwrap();
+        assert!(ver.contains("git"));
+        assert!(git_output(&["unknown-subcommand-xyz"]).is_err());
     }
 }

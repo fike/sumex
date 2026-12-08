@@ -69,7 +69,8 @@ impl SecretVault {
         if input.is_empty() {
             return Vec::new();
         }
-        self.redact_str(&String::from_utf8_lossy(input)).into_bytes()
+        self.redact_str(&String::from_utf8_lossy(input))
+            .into_bytes()
     }
 }
 
@@ -88,6 +89,9 @@ mod tests {
 
         assert!(!cleaned.contains("super_secret_value_123"));
         assert!(!cleaned.contains(&fake_gh));
-        assert_eq!(cleaned, "using [REDACTED_BY_SUMEX] and token [REDACTED_BY_SUMEX] done");
+        assert_eq!(
+            cleaned,
+            "using [REDACTED_BY_SUMEX] and token [REDACTED_BY_SUMEX] done"
+        );
     }
 }
