@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use sumex_core::CasStore;
 use sumex_distill::{EvalClient, EvalConfig};
-use sumex_policy::AuditLog;
+use sumex_policy::{AuditLog, SecretVault};
 use sumex_runner::{FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, SandboxRunner};
 use tonic::transport::Server;
 use tracing::info;
@@ -42,6 +42,10 @@ struct Args {
 
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     auth_token: Option<String>,
+
+    /// Optional Control Plane JSON secrets file for automatic log redaction
+    #[arg(long, env = "SUMEX_SECRETS_FILE")]
+    secrets_file: Option<PathBuf>,
 
     #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = RunnerBackend::Local)]
     runner: RunnerBackend,
@@ -108,6 +112,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
+    let secrets = SecretVault::load(args.secrets_file.as_deref())?;
 
     let eval_client = args.eval_endpoint.as_ref().map(|base_url| {
         EvalClient::new(EvalConfig {
@@ -141,6 +146,7 @@ async fn main() -> Result<()> {
         args.auth_token.clone(),
         audit_log,
         eval_client,
+        secrets,
     ));
 
     let github_poller = if !args.github_repos.is_empty() {
