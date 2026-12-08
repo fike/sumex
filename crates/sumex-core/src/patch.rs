@@ -79,9 +79,7 @@ impl VirtualWorkspace {
             for line in unified_diff.lines() {
                 if let Some(p) = line.strip_prefix("+++ b/") {
                     touched_paths.push(p.trim().to_string());
-                } else if let Some(p) = line.strip_prefix("--- a/")
-                    && !touched_paths.iter().any(|x| x == p.trim())
-                {
+                } else if let Some(p) = line.strip_prefix("--- a/") {
                     touched_paths.push(p.trim().to_string());
                 }
             }
@@ -296,6 +294,7 @@ fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), std::
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     for entry in WalkDir::new(src)
+        .min_depth(1)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -303,9 +302,8 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
         })
         .flatten()
     {
-        let rel = match entry.path().strip_prefix(src) {
-            Ok(r) if !r.as_os_str().is_empty() => r,
-            _ => continue,
+        let Ok(rel) = entry.path().strip_prefix(src) else {
+            continue;
         };
         let target = dst.join(rel);
         if entry.path_is_symlink() {
@@ -438,5 +436,147 @@ mod tests {
             }],
         );
         assert!(matches!(err, Err(PatchError::UnsafePath(_))));
+    }
+
+    #[test]
+    fn materialize_git_repo_handles_commit_diff_untracked_pipeline_and_filters() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "patch-test@example.com"]);
+        git(&["config", "user.name", "Patch Test"]);
+
+        std::fs::create_dir_all(repo.join("sub/src")).unwrap();
+        std::fs::write(
+            repo.join("sub/src/lib.rs"),
+            "pub fn f(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("sub/src/app.ts"),
+            "export function g(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // Dirty untracked files & noise dirs that must be excluded from git archive + hash/keys
+        std::fs::create_dir_all(repo.join(".sumex")).unwrap();
+        std::fs::write(repo.join(".sumex/pipeline.ts"), "// local pipeline").unwrap();
+        std::fs::write(repo.join("dirty.txt"), "dirty").unwrap();
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::write(repo.join("target/debug/out.bin"), "bin").unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(repo.join("node_modules/pkg/idx.js"), "js").unwrap();
+        std::fs::create_dir_all(repo.join(".sumex-data")).unwrap();
+        std::fs::write(repo.join(".sumex-data/cas.db"), "db").unwrap();
+
+        // 1. Real git repo with HEAD extracts committed state + carries untracked .sumex/pipeline.ts
+        let diff = "--- a/sub/src/lib.rs\n+++ b/sub/src/lib.rs\n@@ -1 +1 @@\n-pub fn f(x: i32) -> i32 { x + 1 }\n+pub fn f(x: i32) -> i32 { x + 2 }\n";
+        let ws_head = VirtualWorkspace::materialize(Some(repo), "HEAD", diff, &[]).unwrap();
+        assert!(ws_head.virtual_tree_hash.starts_with("sha256:"));
+        assert_eq!(ws_head.touched_paths, vec!["sub/src/lib.rs"]);
+        assert!(!ws_head.root.join("dirty.txt").exists());
+        assert!(ws_head.root.join(".sumex/pipeline.ts").exists());
+        assert!(
+            std::fs::read_to_string(ws_head.root.join("sub/src/lib.rs"))
+                .unwrap()
+                .contains("x + 2")
+        );
+
+        // If `.sumex/pipeline.ts` IS committed, local dirty version must NOT overwrite it
+        git(&["add", ".sumex/pipeline.ts"]);
+        git(&["commit", "-m", "add pipeline"]);
+        std::fs::write(repo.join(".sumex/pipeline.ts"), "// dirty override").unwrap();
+        let ws_committed = VirtualWorkspace::materialize(Some(repo), "HEAD", "", &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws_committed.root.join(".sumex/pipeline.ts")).unwrap(),
+            "// local pipeline"
+        );
+
+        // Invalid diff fails with GitApplyFailed
+        let bad = VirtualWorkspace::materialize(
+            Some(repo),
+            "HEAD",
+            "--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-x\n+y\n",
+            &[],
+        );
+        assert!(matches!(bad, Err(PatchError::GitApplyFailed(_))));
+
+        // Invalid commit falls back to copy_tree (copies dirty.txt, excludes .git/target/node_modules/.sumex-data)
+        let ws_fallback =
+            VirtualWorkspace::materialize(Some(repo), "nonexistent-ref", "", &[]).unwrap();
+        assert!(ws_fallback.root.join("dirty.txt").exists());
+        assert!(!ws_fallback.root.join("target").exists());
+        assert!(!ws_fallback.root.join("node_modules").exists());
+        assert!(!ws_fallback.root.join(".sumex-data").exists());
+
+        // Empty base_commit forces copy_tree directly
+        let ws_empty = VirtualWorkspace::materialize(Some(repo), "", "", &[]).unwrap();
+        assert!(ws_empty.root.join("dirty.txt").exists());
+        assert_eq!(
+            ws_empty.virtual_tree_hash,
+            format!("sha256:{}", hash_tree(&ws_empty.root).unwrap())
+        );
+
+        // Subdir inside git repo has no `.git` directly -> copy_tree (not archive parent repo)
+        let ws_sub =
+            VirtualWorkspace::materialize(Some(&repo.join("sub")), "HEAD", "", &[]).unwrap();
+        assert!(ws_sub.root.join("src/lib.rs").exists());
+        assert!(!ws_sub.root.join("sub").exists());
+
+        // Action key + AST action key filter noise dirs & enforce enabled_languages + input_globs
+        std::fs::create_dir_all(ws_sub.root.join("target/tmp")).unwrap();
+        std::fs::write(ws_sub.root.join("target/tmp/a.rs"), "garbage").unwrap();
+        std::fs::create_dir_all(ws_sub.root.join("node_modules/tmp")).unwrap();
+        std::fs::write(ws_sub.root.join("node_modules/tmp/a.ts"), "garbage").unwrap();
+        let k_all = ws_sub
+            .compute_action_key("s", &["cmd".into()], ".", &[])
+            .unwrap();
+        let ast_rust_only = ws_sub
+            .compute_ast_action_key("s", &["cmd".into()], ".", &[], &["rust".into()])
+            .unwrap();
+        assert!(ast_rust_only.starts_with("ast_sha256:"));
+        // Changing ignored `target/` or `node_modules/` does not alter action or AST keys or hash_tree
+        let h_before = hash_tree(&ws_sub.root).unwrap();
+        assert_eq!(h_before.len(), 64);
+        std::fs::write(ws_sub.root.join("target/tmp/a.rs"), "changed").unwrap();
+        std::fs::write(ws_sub.root.join("node_modules/tmp/a.ts"), "changed").unwrap();
+        assert_eq!(hash_tree(&ws_sub.root).unwrap(), h_before);
+        assert_eq!(
+            ws_sub
+                .compute_action_key("s", &["cmd".into()], ".", &[])
+                .unwrap(),
+            k_all
+        );
+        assert_eq!(
+            ws_sub
+                .compute_ast_action_key("s", &["cmd".into()], ".", &[], &["rust".into()])
+                .unwrap(),
+            ast_rust_only
+        );
+        // Changing `.ts` body while only `rust` AST cutoff is enabled MUST invalidate `ast_rust_only` and `hash_tree`
+        std::fs::write(
+            ws_sub.root.join("src/app.ts"),
+            "export function g(x: number): number { return x + 99; }\n",
+        )
+        .unwrap();
+        assert_ne!(hash_tree(&ws_sub.root).unwrap(), h_before);
+        assert_ne!(
+            ws_sub
+                .compute_ast_action_key("s", &["cmd".into()], ".", &[], &["rust".into()])
+                .unwrap(),
+            ast_rust_only
+        );
     }
 }
