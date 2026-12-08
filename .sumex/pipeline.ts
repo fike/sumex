@@ -55,6 +55,13 @@ export default definePipeline({
       env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 300000 },
     }),
+    step("test-coverage", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
+      inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+    }),
     step("sast-uirapia", {
       command: ["/home/fike/.local/bin/uirapia", "scan", "."],
       inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
