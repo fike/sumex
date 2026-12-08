@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{
     ActionCacheEntry, CachePolicy, CasStore, FileDelta, QueueItemStatus, QueuedPatch,
@@ -119,6 +119,37 @@ impl SumexEngine {
             compression_ratio_hist,
             convergence_loops_hist,
         }
+    }
+
+    /// Runs one CAS & action cache garbage collection pass.
+    pub async fn run_gc_cycle(&self, max_age_secs: u64) -> Result<sumex_core::GcStats> {
+        let stats = self.cas.gc(max_age_secs).await?;
+        info!(
+            removed_cache_entries = stats.removed_cache_entries,
+            removed_blobs = stats.removed_blobs,
+            freed_bytes = stats.freed_bytes,
+            "completed periodic CAS garbage collection"
+        );
+        Ok(stats)
+    }
+
+    /// Spawns a background periodic CAS garbage collector (no-op when `interval_secs == 0`).
+    pub fn spawn_periodic_gc(self: &Arc<Self>, interval_secs: u64, max_age_secs: u64) {
+        if interval_secs == 0 {
+            return;
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            // Skip immediate first tick at process startup.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
+                    warn!(error = %e, "periodic CAS garbage collection failed");
+                }
+            }
+        });
     }
 
     pub fn verify_bearer(&self, header_val: Option<&str>) -> bool {
@@ -707,5 +738,49 @@ pub fn step_to_pb(s: &RunStepResult) -> pb::StepSummary {
         exit_code: s.exit_code,
         flaky_detected: s.flaky_detected,
         raw_log_cas_hash: s.raw_log_cas_hash.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumex_core::ActionCacheEntry;
+    use sumex_runner::LocalIsolatedRunner;
+
+    #[tokio::test]
+    async fn run_gc_cycle_prunes_orphan_blobs_and_preserves_live_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let live_hash = cas.put_blob(b"keep me").await.unwrap();
+        let orphan_hash = cas.put_blob(b"orphan bytes").await.unwrap();
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "live-key".into(),
+            exit_code: 0,
+            raw_log_cas_hash: live_hash.clone(),
+            distilled_json: None,
+            duration_ms: 5,
+        })
+        .await
+        .unwrap();
+
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        engine.spawn_periodic_gc(0, 3600);
+        engine.spawn_periodic_gc(3600, 3600);
+
+        let stats = engine.run_gc_cycle(3600).await.unwrap();
+        assert_eq!(stats.removed_cache_entries, 0);
+        assert_eq!(stats.removed_blobs, 1);
+        assert!(engine.cas.get_blob(&live_hash).await.is_ok());
+        assert!(engine.cas.get_blob(&orphan_hash).await.is_err());
     }
 }
