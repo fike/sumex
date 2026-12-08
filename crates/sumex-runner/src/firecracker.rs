@@ -2,6 +2,7 @@ use crate::{RunnerError, SandboxRunner, StepExecutionOutput};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use sumex_core::StepSpec;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 use ulid::Ulid;
 
@@ -23,6 +24,7 @@ pub struct FirecrackerConfig {
     pub vcpu_count: u8,
     pub mem_size_mib: u32,
     pub vsock_port: u32,
+    pub pool_slots: usize,
     pub enable_uffd_lazy_paging: bool,
 }
 
@@ -36,55 +38,127 @@ impl Default for FirecrackerConfig {
             vcpu_count: 1,
             mem_size_mib: 128,
             vsock_port: 5000,
+            pool_slots: 4,
             enable_uffd_lazy_paging: false,
         }
     }
 }
 
-/// Phase 2 Firecracker microVM runner:
-/// - Boots a base microVM once and captures a full memory snapshot (`vmstate.snap` + `mem.snap`).
-/// - On every step execution, restores a fresh hardware-isolated microVM from snapshot (~17ms),
-///   streams the virtual workspace over `AF_VSOCK`, executes the command, and tears down the VM.
+/// Concurrent slot allocator for parallel Firecracker microVM snapshot restores.
+/// Each slot owns an isolated vsock UDS path (`/tmp/sumex-fc-vsock-{slot}.sock`) and snapshot pair,
+/// allowing parallel DAG waves to execute concurrently without UDS collisions.
+#[derive(Clone)]
+pub struct SlotPool {
+    sem: Arc<Semaphore>,
+    free: Arc<Mutex<VecDeque<usize>>>,
+}
+
+pub struct SlotGuard {
+    pub slot_id: usize,
+    free: Arc<Mutex<VecDeque<usize>>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.free.try_lock() {
+            q.push_back(self.slot_id);
+        } else {
+            let free = self.free.clone();
+            let id = self.slot_id;
+            tokio::spawn(async move {
+                free.lock().await.push_back(id);
+            });
+        }
+    }
+}
+
+impl SlotPool {
+    pub fn new(slots: usize) -> Self {
+        let count = slots.max(1);
+        let free: VecDeque<usize> = (0..count).collect();
+        Self {
+            sem: Arc::new(Semaphore::new(count)),
+            free: Arc::new(Mutex::new(free)),
+        }
+    }
+
+    pub async fn acquire(&self) -> Result<SlotGuard, RunnerError> {
+        let permit = self
+            .sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| RunnerError::Firecracker(format!("slot pool closed: {e}")))?;
+        let slot_id = self
+            .free
+            .lock()
+            .await
+            .pop_front()
+            .ok_or_else(|| RunnerError::Firecracker("slot pool exhausted".into()))?;
+        Ok(SlotGuard {
+            slot_id,
+            free: self.free.clone(),
+            _permit: permit,
+        })
+    }
+}
+
+/// Firecracker microVM runner with a concurrent multi-slot warm snapshot pool:
+/// - Pre-warms per-slot memory snapshots (`slot_{id}/vmstate.snap` + `mem.snap`).
+/// - Executes parallel DAG steps simultaneously across up to `pool_slots` hardware-isolated microVMs.
 pub struct FirecrackerRunner {
     pub config: FirecrackerConfig,
-    /// Serializes snapshot slot vsock UDS binding (Firecracker restores the snapshotted uds_path).
-    slot_lock: Arc<Mutex<()>>,
+    pool: SlotPool,
 }
 
 impl FirecrackerRunner {
     pub fn new(config: FirecrackerConfig) -> Self {
-        Self {
-            config,
-            slot_lock: Arc::new(Mutex::new(())),
-        }
+        let pool = SlotPool::new(config.pool_slots);
+        Self { config, pool }
     }
 
-    fn snap_state_path(&self) -> PathBuf {
-        self.config.snapshot_dir.join("vmstate.snap")
+    fn snap_state_path(&self, slot_id: usize) -> PathBuf {
+        self.config
+            .snapshot_dir
+            .join(format!("slot_{slot_id}"))
+            .join("vmstate.snap")
     }
 
-    fn snap_mem_path(&self) -> PathBuf {
-        self.config.snapshot_dir.join("mem.snap")
+    fn snap_mem_path(&self, slot_id: usize) -> PathBuf {
+        self.config
+            .snapshot_dir
+            .join(format!("slot_{slot_id}"))
+            .join("mem.snap")
     }
 
-    /// Short path (<108 bytes) for Firecracker's snapshotted vsock UDS.
-    fn snap_vsock_path(&self) -> PathBuf {
-        PathBuf::from("/tmp/sumex-fc-vsock.sock")
+    /// Short path (<108 bytes) for each slot's snapshotted vsock UDS.
+    fn snap_vsock_path(&self, slot_id: usize) -> PathBuf {
+        PathBuf::from(format!("/tmp/sumex-fc-vsock-{slot_id}.sock"))
     }
 
-    /// Ensures the pre-warmed memory snapshot exists on disk; creates it via a single cold boot if missing.
+    /// Pre-warms slot 0 at startup (additional slots warm lazily on first concurrent use).
     pub async fn ensure_snapshot(&self) -> Result<(), RunnerError> {
-        if self.snap_state_path().exists() && self.snap_mem_path().exists() {
+        self.ensure_slot_snapshot(0).await
+    }
+
+    async fn ensure_slot_snapshot(&self, slot_id: usize) -> Result<(), RunnerError> {
+        let state_path = self.snap_state_path(slot_id);
+        let mem_path = self.snap_mem_path(slot_id);
+        if state_path.exists() && mem_path.exists() {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.config.snapshot_dir)?;
+        if let Some(parent) = state_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
 
-        let api_sock = PathBuf::from(format!("/tmp/sumex-fc-init-{}.sock", Ulid::new()));
-        let vsock_path = self.snap_vsock_path();
+        let api_sock = PathBuf::from(format!("/tmp/sumex-fc-init-{slot_id}-{}.sock", Ulid::new()));
+        let vsock_path = self.snap_vsock_path(slot_id);
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
 
         info!(
+            slot_id,
             snapshot_dir = %self.config.snapshot_dir.display(),
             "creating pre-warmed Firecracker memory snapshot"
         );
@@ -132,7 +206,7 @@ impl FirecrackerRunner {
                 "PUT",
                 "/vsock",
                 Some(json!({
-                    "guest_cid": 3,
+                    "guest_cid": 3 + (slot_id as u32),
                     "uds_path": vsock_path
                 })),
             )
@@ -146,7 +220,6 @@ impl FirecrackerRunner {
             )
             .await?;
 
-            // Wait until guest init/socat responds on AF_VSOCK
             vsock_exec(
                 &vsock_path,
                 self.config.vsock_port,
@@ -156,7 +229,6 @@ impl FirecrackerRunner {
             )
             .await?;
 
-            // Pause VM and capture full memory snapshot
             fc_api(&api_sock, "PATCH", "/vm", Some(json!({ "state": "Paused" }))).await?;
             fc_api(
                 &api_sock,
@@ -164,8 +236,8 @@ impl FirecrackerRunner {
                 "/snapshot/create",
                 Some(json!({
                     "snapshot_type": "Full",
-                    "snapshot_path": self.snap_state_path(),
-                    "mem_file_path": self.snap_mem_path()
+                    "snapshot_path": state_path,
+                    "mem_file_path": mem_path
                 })),
             )
             .await?;
@@ -179,7 +251,7 @@ impl FirecrackerRunner {
         let _ = std::fs::remove_file(&vsock_path);
 
         setup_res?;
-        info!("pre-warmed Firecracker memory snapshot ready");
+        info!(slot_id, "pre-warmed Firecracker memory snapshot ready");
         Ok(())
     }
 }
@@ -199,11 +271,12 @@ impl SandboxRunner for FirecrackerRunner {
             return Err(RunnerError::EmptyCommand(step.id.clone()));
         }
 
-        let _guard = self.slot_lock.lock().await;
-        self.ensure_snapshot().await?;
+        let guard = self.pool.acquire().await?;
+        let slot_id = guard.slot_id;
+        self.ensure_slot_snapshot(slot_id).await?;
 
-        let api_sock = PathBuf::from(format!("/tmp/sumex-fc-run-{}.sock", Ulid::new()));
-        let vsock_path = self.snap_vsock_path();
+        let api_sock = PathBuf::from(format!("/tmp/sumex-fc-run-{slot_id}-{}.sock", Ulid::new()));
+        let vsock_path = self.snap_vsock_path(slot_id);
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
 
@@ -220,9 +293,9 @@ impl SandboxRunner for FirecrackerRunner {
                 "PUT",
                 "/snapshot/load",
                 Some(json!({
-                    "snapshot_path": self.snap_state_path(),
+                    "snapshot_path": self.snap_state_path(slot_id),
                     "mem_backend": {
-                        "backend_path": self.snap_mem_path(),
+                        "backend_path": self.snap_mem_path(slot_id),
                         "backend_type": "File"
                     },
                     "resume_vm": true
@@ -231,7 +304,7 @@ impl SandboxRunner for FirecrackerRunner {
             .await?;
 
             let vm_boot_ms = t0.elapsed().as_millis() as u64;
-            debug!(step_id = %step.id, vm_boot_ms, "Firecracker snapshot restored");
+            debug!(step_id = %step.id, slot_id, vm_boot_ms, "Firecracker snapshot restored");
 
             let script = format!(
                 "mount -t tmpfs tmpfs /tmp 2>/dev/null || true\n\
@@ -277,6 +350,7 @@ impl SandboxRunner for FirecrackerRunner {
         let _ = child.wait().await;
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
+        drop(guard);
 
         exec_res
     }
@@ -389,7 +463,12 @@ async fn vsock_exec(
                     continue;
                 }
                 let mut banner = [0u8; 64];
-                let n = match tokio::time::timeout(Duration::from_millis(200), stream.read(&mut banner)).await {
+                let n = match tokio::time::timeout(
+                    Duration::from_millis(200),
+                    stream.read(&mut banner),
+                )
+                .await
+                {
                     Ok(Ok(n)) if n > 0 => n,
                     _ => {
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -484,4 +563,26 @@ fn shell_join(args: &[String]) -> String {
         .map(|a| shell_escape(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn slot_pool_allocates_distinct_slots_concurrently_and_recycles() {
+        let pool = SlotPool::new(3);
+        let g0 = pool.acquire().await.unwrap();
+        let g1 = pool.acquire().await.unwrap();
+        let g2 = pool.acquire().await.unwrap();
+
+        let ids: HashSet<usize> = [g0.slot_id, g1.slot_id, g2.slot_id].into_iter().collect();
+        assert_eq!(ids.len(), 3);
+
+        let freed = g1.slot_id;
+        drop(g1);
+        let g3 = pool.acquire().await.unwrap();
+        assert_eq!(g3.slot_id, freed);
+    }
 }
