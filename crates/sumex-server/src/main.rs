@@ -142,6 +142,14 @@ struct Args {
     /// If set, logs GitHub Commit Status updates without posting them to GitHub
     #[arg(long, env = "SUMEX_GITHUB_DRY_RUN", default_value_t = false)]
     github_dry_run: bool,
+
+    /// Periodic CAS garbage collection interval in seconds (0 disables)
+    #[arg(long, env = "SUMEX_GC_INTERVAL_SECS", default_value_t = 3600)]
+    gc_interval_secs: u64,
+
+    /// Maximum age in seconds for cached actions before GC pruning (default: 7 days)
+    #[arg(long, env = "SUMEX_GC_MAX_AGE_SECS", default_value_t = 604_800)]
+    gc_max_age_secs: u64,
 }
 
 #[tokio::main]
@@ -191,6 +199,7 @@ async fn main() -> Result<()> {
         eval_client,
         secrets,
     ));
+    engine.spawn_periodic_gc(args.gc_interval_secs, args.gc_max_age_secs);
 
     let github_poller = if !args.github_repos.is_empty() {
         let app_auth = match (

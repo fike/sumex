@@ -1,0 +1,325 @@
+---
+- name: Provision and operate Sumex CI/CD Control Plane on bogano
+  hosts: bogano
+  gather_facts: true
+
+  tasks:
+    # ------------------------------------------------------------------
+    # 1. Host & Systemd User Linger
+    # ------------------------------------------------------------------
+    - name: Ensure sumex user belongs to kvm group
+      become: true
+      ansible.builtin.user:
+        name: "{{ sumex_user }}"
+        groups: kvm
+        append: true
+      tags: [os, linger]
+
+    - name: Check systemd linger state for user
+      ansible.builtin.command:
+        cmd: "loginctl show-user {{ sumex_user }} -p Linger --value"
+      register: linger_state
+      changed_when: false
+      tags: [os, linger]
+
+    - name: Enable systemd linger so user services start on boot
+      become: true
+      ansible.builtin.command:
+        cmd: "loginctl enable-linger {{ sumex_user }}"
+      when: linger_state.stdout | trim != "yes"
+      changed_when: true
+      tags: [os, linger]
+
+    - name: Resolve user UID for XDG_RUNTIME_DIR
+      ansible.builtin.command:
+        cmd: "id -u {{ sumex_user }}"
+      register: sumex_uid
+      changed_when: false
+      tags: [systemd]
+
+    # ------------------------------------------------------------------
+    # 2. Persistent Firecracker microVM Assets
+    # ------------------------------------------------------------------
+    - name: Ensure persistent directories exist
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ sumex_config_dir }}", mode: "0700" }
+        - { path: "{{ sumex_systemd_user_dir }}", mode: "0755" }
+        - { path: "{{ sumex_fc_dir }}", mode: "0755" }
+        - { path: "{{ sumex_fc_snapshot_dir }}", mode: "0755" }
+      tags: [firecracker, systemd]
+
+    - name: Ensure per-instance snapshot directories exist
+      ansible.builtin.file:
+        path: "{{ sumex_fc_snapshot_dir }}/{{ item.name }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ sumex_instances }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags: [firecracker]
+
+    - name: Check destination Firecracker assets
+      ansible.builtin.stat:
+        path: "{{ sumex_fc_dir }}/{{ item.name }}"
+      loop:
+        - { name: firecracker, mode: "0755" }
+        - { name: jailer, mode: "0755" }
+        - { name: vmlinux, mode: "0644" }
+        - { name: rootfs.ext4, mode: "0644" }
+      register: fc_dst_stats
+      tags: [firecracker]
+
+    - name: Check benchmark cache Firecracker assets
+      ansible.builtin.stat:
+        path: "{{ sumex_fc_bench_cache_dir }}/{{ item.name }}"
+      loop:
+        - { name: firecracker, mode: "0755" }
+        - { name: jailer, mode: "0755" }
+        - { name: vmlinux, mode: "0644" }
+        - { name: rootfs.ext4, mode: "0644" }
+      register: fc_cache_stats
+      tags: [firecracker]
+
+    - name: Copy missing Firecracker assets from local cache to persistent store
+      ansible.builtin.copy:
+        src: "{{ sumex_fc_bench_cache_dir }}/{{ item.0.item.name }}"
+        dest: "{{ sumex_fc_dir }}/{{ item.0.item.name }}"
+        mode: "{{ item.0.item.mode }}"
+        remote_src: true
+      loop: "{{ fc_dst_stats.results | zip(fc_cache_stats.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item.name }}"
+      when:
+        - not item.0.stat.exists
+        - item.1.stat.exists
+      tags: [firecracker]
+
+    - name: Check if Firecracker binary exists in persistent store
+      ansible.builtin.stat:
+        path: "{{ sumex_fc_dir }}/firecracker"
+      register: fc_bin_stat
+      tags: [firecracker]
+
+    - name: Download Firecracker release binaries if not cached locally
+      when: not fc_bin_stat.stat.exists
+      tags: [firecracker]
+      block:
+        - name: Download Firecracker tarball
+          ansible.builtin.get_url:
+            url: "https://github.com/firecracker-microvm/firecracker/releases/download/{{ sumex_fc_version }}/firecracker-{{ sumex_fc_version }}-{{ sumex_fc_arch }}.tgz"
+            dest: "/tmp/firecracker-{{ sumex_fc_version }}.tgz"
+            mode: "0644"
+
+        - name: Extract Firecracker and Jailer binaries
+          ansible.builtin.shell: |
+            set -euo pipefail
+            TMPDIR=$(mktemp -d)
+            trap 'rm -rf "$TMPDIR"' EXIT
+            tar -xzf "/tmp/firecracker-{{ sumex_fc_version }}.tgz" -C "$TMPDIR"
+            cp "$TMPDIR/release-{{ sumex_fc_version }}-{{ sumex_fc_arch }}/firecracker-{{ sumex_fc_version }}-{{ sumex_fc_arch }}" "{{ sumex_fc_dir }}/firecracker"
+            cp "$TMPDIR/release-{{ sumex_fc_version }}-{{ sumex_fc_arch }}/jailer-{{ sumex_fc_version }}-{{ sumex_fc_arch }}" "{{ sumex_fc_dir }}/jailer"
+            chmod 0755 "{{ sumex_fc_dir }}/firecracker" "{{ sumex_fc_dir }}/jailer"
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+    - name: Check if rootfs.ext4 exists in persistent store
+      ansible.builtin.stat:
+        path: "{{ sumex_fc_dir }}/rootfs.ext4"
+      register: fc_rootfs_stat
+      tags: [firecracker]
+
+    - name: Build minimal Firecracker rootfs if absent
+      ansible.builtin.command:
+        cmd: "{{ sumex_repo_dir }}/deploy/scripts/build-rootfs.sh minimal {{ sumex_fc_dir }}/rootfs.ext4 128"
+      when: not fc_rootfs_stat.stat.exists
+      changed_when: true
+      tags: [firecracker]
+
+    # ------------------------------------------------------------------
+    # 3. GitHub App Key Verification & Release Build
+    # ------------------------------------------------------------------
+    - name: Verify GitHub App PEM private key exists with strict permissions
+      ansible.builtin.stat:
+        path: "{{ sumex_github_app_private_key }}"
+      register: gh_pem_stat
+      failed_when: not gh_pem_stat.stat.exists
+      tags: [systemd]
+
+    - name: Ensure GitHub App PEM has mode 0600
+      ansible.builtin.file:
+        path: "{{ sumex_github_app_private_key }}"
+        mode: "0600"
+      tags: [systemd]
+
+    - name: Check existing release binary checksum before build
+      ansible.builtin.stat:
+        path: "{{ sumex_repo_dir }}/target/release/sumex-server"
+        checksum_algorithm: sha256
+      register: bin_before
+      tags: [build, systemd]
+
+    - name: Build sumex-server release binary
+      ansible.builtin.command:
+        cmd: cargo build --release -p sumex-server
+        chdir: "{{ sumex_repo_dir }}"
+      environment:
+        PATH: "{{ sumex_home }}/.cargo/bin:{{ ansible_env.PATH | default('/usr/local/bin:/usr/bin:/bin') }}"
+      changed_when: false
+      tags: [build, systemd]
+
+    - name: Check release binary checksum after build
+      ansible.builtin.stat:
+        path: "{{ sumex_repo_dir }}/target/release/sumex-server"
+        checksum_algorithm: sha256
+      register: bin_after
+      tags: [build, systemd]
+
+    - name: Track whether sumex-server binary changed
+      ansible.builtin.set_fact:
+        sumex_bin_changed: "{{ (bin_before.stat.checksum | default('')) != (bin_after.stat.checksum | default('')) }}"
+      tags: [build, systemd]
+
+    # ------------------------------------------------------------------
+    # 4. Systemd User Services & Live Health Verification
+    # ------------------------------------------------------------------
+    - name: Render systemd user unit files for each Sumex instance
+      ansible.builtin.template:
+        src: sumex-instance.service.j2
+        dest: "{{ sumex_systemd_user_dir }}/{{ item.name }}.service"
+        mode: "0644"
+      loop: "{{ sumex_instances }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: unit_templates
+      tags: [systemd]
+
+    - name: Reload systemd user daemon
+      ansible.builtin.systemd_service:
+        scope: user
+        daemon_reload: true
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ sumex_uid.stdout | trim }}"
+      when: unit_templates.changed
+      tags: [systemd]
+
+    - name: Ensure Sumex services are enabled and running (restart on binary or unit change)
+      ansible.builtin.systemd_service:
+        name: "{{ item.0.name }}.service"
+        scope: user
+        enabled: true
+        state: "{{ 'restarted' if (sumex_bin_changed | bool or item.1.changed) else 'started' }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ sumex_uid.stdout | trim }}"
+      loop: "{{ sumex_instances | zip(unit_templates.results) | list }}"
+      loop_control:
+        label: "{{ item.0.name }}"
+      tags: [systemd]
+
+    - name: Wait for /healthz on each instance
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ item.http_port }}/healthz"
+        status_code: 200
+        return_content: true
+      register: health_checks
+      until: health_checks.status == 200
+      retries: 10
+      delay: 1
+      loop: "{{ sumex_instances }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags: [systemd, verify]
+
+    - name: Verify GitHub App mode via /github/status
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ item.http_port }}/github/status"
+        return_content: true
+      register: gh_status
+      failed_when:
+        - gh_status.status != 200 or not (gh_status.json.enabled | default(false)) or (gh_status.json.telemetry.auth_mode | default('')) != 'github_app'
+      loop: "{{ sumex_instances }}"
+      loop_control:
+        label: "{{ item.name }}"
+      tags: [systemd, verify]
+
+    # ------------------------------------------------------------------
+    # 5. GitHub Ruleset / Branch Protection on main
+    # ------------------------------------------------------------------
+    - name: Inspect existing GitHub repository rulesets
+      ansible.builtin.command:
+        cmd: "gh api /repos/{{ sumex_ruleset_repo }}/rulesets"
+      register: gh_rulesets_resp
+      failed_when: false
+      changed_when: false
+      when: sumex_configure_github_ruleset | bool
+      tags: [github]
+
+    - name: Notice when GitHub Free blocks rulesets on private repository
+      ansible.builtin.debug:
+        msg: "GitHub Rulesets require GitHub Pro or a public repository for {{ sumex_ruleset_repo }}; once public or upgraded, re-run with --tags github."
+      when:
+        - sumex_configure_github_ruleset | bool
+        - gh_rulesets_resp.rc != 0
+        - "'Upgrade to GitHub Pro or make this repository public' in (gh_rulesets_resp.stderr | default(''))"
+      tags: [github]
+
+    - name: Fail on unexpected GitHub Ruleset API errors
+      ansible.builtin.fail:
+        msg: "Unexpected error querying rulesets: {{ gh_rulesets_resp.stderr }}"
+      when:
+        - sumex_configure_github_ruleset | bool
+        - gh_rulesets_resp.rc != 0
+        - "'Upgrade to GitHub Pro or make this repository public' not in (gh_rulesets_resp.stderr | default(''))"
+      tags: [github]
+
+    - name: Create Sumex CI branch ruleset on main if missing
+      when:
+        - sumex_configure_github_ruleset | bool
+        - gh_rulesets_resp.rc == 0
+        - "'sumex-main-protection' not in (gh_rulesets_resp.stdout | from_json | map(attribute='name') | list)"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        gh api --method POST "/repos/{{ sumex_ruleset_repo }}/rulesets" --input - <<'JSON'
+        {
+          "name": "sumex-main-protection",
+          "target": "branch",
+          "enforcement": "active",
+          "conditions": {
+            "ref_name": {
+              "include": ["refs/heads/main"],
+              "exclude": []
+            }
+          },
+          "rules": [
+            { "type": "deletion" },
+            { "type": "non_fast_forward" },
+            {
+              "type": "pull_request",
+              "parameters": {
+                "required_approving_review_count": 0,
+                "dismiss_stale_reviews_on_push": false,
+                "require_code_owner_review": false,
+                "require_last_push_approval": false,
+                "required_review_thread_resolution": false
+              }
+            },
+            {
+              "type": "required_status_checks",
+              "parameters": {
+                "strict_required_status_checks_policy": false,
+                "required_status_checks": [
+                  { "context": "Sumex CI" }
+                ]
+              }
+            }
+          ]
+        }
+        JSON
+      args:
+        executable: /bin/bash
+      changed_when: true
+      tags: [github]

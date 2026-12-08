@@ -1,0 +1,36 @@
+[Unit]
+Description={{ item.description }}
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{ item.workdir }}
+Environment="PATH={{ sumex_home }}/.cargo/bin:{{ sumex_home }}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart={{ sumex_repo_dir }}/target/release/sumex-server \
+  --grpc-addr {{ item.grpc_addr }} \
+  --http-addr {{ item.http_addr }} \
+  --data-dir {{ item.data_dir }} \
+{% if item.repo_root is defined %}
+  --repo-root {{ item.repo_root }} \
+{% endif %}
+{% for repo in item.github_repos %}
+  --github-repo {{ repo }} \
+{% endfor %}
+  --github-poll-secs {{ item.poll_secs }} \
+  --github-app-id {{ sumex_github_app_id }} \
+  --github-app-private-key {{ sumex_github_app_private_key }} \
+  --gc-interval-secs {{ sumex_gc_interval_secs }} \
+  --gc-max-age-secs {{ sumex_gc_max_age_secs }} \
+  --fc-bin {{ sumex_fc_dir }}/firecracker \
+  --fc-kernel {{ sumex_fc_dir }}/vmlinux \
+  --fc-rootfs {{ sumex_fc_dir }}/rootfs.ext4 \
+  --fc-snapshot-dir {{ sumex_fc_snapshot_dir }}/{{ item.name }}{% if item.eval_endpoint is defined %} \
+  --eval-endpoint {{ item.eval_endpoint }} \
+  --eval-model {{ item.eval_model }}{% endif %}
+
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target
