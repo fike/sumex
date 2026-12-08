@@ -25,28 +25,21 @@ sumex_ruleset_repo: fike/sumex
 
 sumex_instances:
   - name: sumex-server
-    description: Sumex Agent-Native CI/CD Control Plane (self + repos)
+    description: Sumex Agent-Native CI/CD Control Plane
     grpc_addr: 127.0.0.1:50051
     http_addr: 127.0.0.1:8080
     http_port: 8080
     workdir: "{{ sumex_repo_dir }}"
+    repo_root: "{{ sumex_home }}/projects"
     data_dir: "{{ sumex_repo_dir }}/.sumex-data-self"
     github_repos:
       - fike/sumex
+      - fike/eris
       - fike/stickman-kungfu
       - fike/charlescd-bench-sumex
     poll_secs: 5
-
-  - name: sumex-server-eris
-    description: Sumex Agent-Native CI/CD Control Plane (eris)
-    grpc_addr: 127.0.0.1:50052
-    http_addr: 127.0.0.1:8082
-    http_port: 8082
-    workdir: "{{ sumex_home }}/projects/eris"
-    repo_root: "{{ sumex_home }}/projects/eris"
-    data_dir: "{{ sumex_home }}/projects/eris/.sumex-data"
-    github_repos:
-      - fike/eris
-    poll_secs: 10
     eval_endpoint: http://127.0.0.1:8000/v1
     eval_model: qwen4
+
+sumex_obsolete_instances:
+  - sumex-server-eris
