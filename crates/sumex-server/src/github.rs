@@ -13,9 +13,17 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
+pub struct GitHubAppAuth {
+    pub app_id: String,
+    pub private_key_pem: Vec<u8>,
+    pub installation_id: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct GitHubConfig {
     pub repos: Vec<String>,
     pub token: Option<String>,
+    pub app_auth: Option<GitHubAppAuth>,
     pub poll_interval_secs: u64,
     pub api_base_url: String,
     pub git_clone_base_url: String,
@@ -25,6 +33,7 @@ pub struct GitHubConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PollerTelemetry {
+    pub auth_mode: String,
     pub monitored_repos: Vec<String>,
     pub total_polls: u64,
     pub not_modified_304_hits: u64,
@@ -62,18 +71,114 @@ struct GhUser {
     login: String,
 }
 
+#[derive(Debug, Clone)]
+struct CachedInstallationToken {
+    token: String,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GitHubAppJwtClaims {
+    iat: u64,
+    exp: u64,
+    iss: String,
+}
+
+/// Builds a short-lived RS256 JWT (`exp - iat = 600s`) for GitHub App authentication.
+pub fn build_app_jwt(app_id: &str, pem_bytes: &[u8], now_secs: u64) -> Result<String> {
+    let claims = GitHubAppJwtClaims {
+        iat: now_secs.saturating_sub(60),
+        exp: now_secs + 540,
+        iss: app_id.to_string(),
+    };
+    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem_bytes)
+        .context("invalid GitHub App RSA private key PEM")?;
+    jsonwebtoken::encode(&header, &claims, &key).context("failed to sign GitHub App RS256 JWT")
+}
+
+/// Converts distilled diagnostics into GitHub Checks API `output.annotations` (capped at 50 items).
+pub fn build_check_run_annotations(
+    diagnostics: &[sumex_distill::DistilledDiagnostics],
+) -> Vec<serde_json::Value> {
+    let mut annotations = Vec::new();
+    for report in diagnostics {
+        for diag in &report.diagnostics {
+            if annotations.len() >= 50 {
+                return annotations;
+            }
+            let Some(file) = diag.file.as_deref() else {
+                continue;
+            };
+            let path = normalize_annotation_path(file);
+            if path.is_empty() {
+                continue;
+            }
+            let Some(line) = diag.line.filter(|&l| l > 0) else {
+                continue;
+            };
+            let end_line = diag.end_line.unwrap_or(line).max(line);
+            let annotation_level = match diag.severity.to_lowercase().as_str() {
+                "warning" => "warning",
+                "notice" | "info" => "notice",
+                _ => "failure",
+            };
+            let title = format!(
+                "{} — {}",
+                report.step_id,
+                diag.code.as_deref().unwrap_or("diagnostic")
+            );
+            let message = match &diag.hint {
+                Some(hint) if !hint.trim().is_empty() => {
+                    format!("{}\nHint: {}", diag.message, hint.trim())
+                }
+                _ => diag.message.clone(),
+            };
+            annotations.push(serde_json::json!({
+                "path": path,
+                "start_line": line,
+                "end_line": end_line,
+                "annotation_level": annotation_level,
+                "title": truncate(&title, 250),
+                "message": truncate(&message, 60000),
+            }));
+        }
+    }
+    annotations
+}
+
+fn normalize_annotation_path(raw: &str) -> String {
+    let p = raw.trim().trim_start_matches("./");
+    if let Some(rest) = p.strip_prefix("/tmp/")
+        && let Some((_, rel)) = rest.split_once('/')
+        && !rel.is_empty()
+    {
+        return rel.to_string();
+    }
+    p.trim_start_matches('/').to_string()
+}
+
 pub struct GitHubPoller {
     config: GitHubConfig,
     engine: Arc<SumexEngine>,
     http: reqwest::Client,
     etags: RwLock<HashMap<String, String>>,
     seen_shas: RwLock<HashSet<(String, String)>>,
+    installation_tokens: RwLock<HashMap<String, CachedInstallationToken>>,
     pub telemetry: RwLock<PollerTelemetry>,
 }
 
 impl GitHubPoller {
     pub fn new(config: GitHubConfig, engine: Arc<SumexEngine>) -> Self {
         let monitored = config.repos.clone();
+        let auth_mode = if config.app_auth.is_some() {
+            "github_app"
+        } else if config.token.is_some() {
+            "pat"
+        } else {
+            "none"
+        }
+        .to_string();
         let http = reqwest::Client::builder()
             .user_agent("sumex-ci/0.1.0")
             .timeout(Duration::from_secs(15))
@@ -85,11 +190,93 @@ impl GitHubPoller {
             http,
             etags: RwLock::new(HashMap::new()),
             seen_shas: RwLock::new(HashSet::new()),
+            installation_tokens: RwLock::new(HashMap::new()),
             telemetry: RwLock::new(PollerTelemetry {
+                auth_mode,
                 monitored_repos: monitored,
                 ..Default::default()
             }),
         }
+    }
+
+    async fn resolve_auth_token(&self, repo: &str) -> Result<Option<String>> {
+        let Some(app) = &self.config.app_auth else {
+            return Ok(self.config.token.clone());
+        };
+
+        let cache_key = app
+            .installation_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| repo.to_string());
+
+        let now_ms = unix_now_ms();
+        if let Some(cached) = self.installation_tokens.read().await.get(&cache_key)
+            && now_ms < cached.expires_at_ms.saturating_sub(120_000)
+        {
+            return Ok(Some(cached.token.clone()));
+        }
+
+        let jwt = build_app_jwt(&app.app_id, &app.private_key_pem, now_ms / 1000)?;
+        let api_base = self.config.api_base_url.trim_end_matches('/');
+
+        let installation_id = match app.installation_id {
+            Some(id) => id,
+            None => {
+                let inst_url = format!("{api_base}/repos/{repo}/installation");
+                let resp = self
+                    .http
+                    .get(&inst_url)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .bearer_auth(&jwt)
+                    .send()
+                    .await
+                    .context("GitHub API GET repo installation failed")?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(
+                        "GitHub App installation lookup {inst_url} returned {st}: {body}"
+                    );
+                }
+                let val: serde_json::Value = resp.json().await?;
+                val.get("id")
+                    .and_then(|v| v.as_u64())
+                    .context("missing installation id in GitHub response")?
+            }
+        };
+
+        let token_url = format!("{api_base}/app/installations/{installation_id}/access_tokens");
+        let resp = self
+            .http
+            .post(&token_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .context("GitHub API POST installation access_tokens failed")?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("GitHub App access_tokens {token_url} returned {st}: {body}");
+        }
+        let val: serde_json::Value = resp.json().await?;
+        let token = val
+            .get("token")
+            .and_then(|v| v.as_str())
+            .context("missing token in GitHub App access_tokens response")?
+            .to_string();
+
+        self.installation_tokens.write().await.insert(
+            cache_key,
+            CachedInstallationToken {
+                token: token.clone(),
+                expires_at_ms: unix_now_ms() + 55 * 60 * 1000,
+            },
+        );
+
+        Ok(Some(token))
     }
 
     /// Spawns the background outbound polling loop (zero inbound ports required).
@@ -122,13 +309,14 @@ impl GitHubPoller {
             repo
         );
 
+        let token = self.resolve_auth_token(repo).await?;
         let mut req = self
             .http
             .get(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
 
-        if let Some(tok) = &self.config.token {
+        if let Some(tok) = &token {
             req = req.bearer_auth(tok);
         }
         if let Some(etag) = self.etags.read().await.get(repo) {
@@ -204,7 +392,8 @@ impl GitHubPoller {
             )
             .await;
 
-        let mirror_path = self.sync_repo_mirror(repo, pr.number, &pr.head.sha)?;
+        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        let mirror_path = self.sync_repo_mirror(repo, pr.number, &pr.head.sha, token.as_deref())?;
 
         let author = pr
             .user
@@ -341,13 +530,19 @@ impl GitHubPoller {
         Ok(())
     }
 
-    fn sync_repo_mirror(&self, repo: &str, pr_number: u64, head_sha: &str) -> Result<PathBuf> {
+    fn sync_repo_mirror(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+        token: Option<&str>,
+    ) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.config.mirrors_dir)?;
         let safe_name = repo.replace('/', "__");
         let mirror_dir = self.config.mirrors_dir.join(format!("{safe_name}.git"));
 
         let clone_url = if self.config.git_clone_base_url.starts_with("http") {
-            if let Some(tok) = &self.config.token {
+            if let Some(tok) = token {
                 let stripped = self
                     .config
                     .git_clone_base_url
@@ -451,7 +646,7 @@ impl GitHubPoller {
             .header("X-GitHub-Api-Version", "2022-11-28")
             .json(&body);
 
-        if let Some(tok) = &self.config.token {
+        if let Some(tok) = self.resolve_auth_token(repo).await.ok().flatten() {
             req = req.bearer_auth(tok);
         }
 
@@ -542,12 +737,13 @@ impl GitHubPoller {
             repo,
             pr_number
         );
+        let token = self.resolve_auth_token(repo).await.ok().flatten();
         let mut req = self
             .http
             .get(&list_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = &self.config.token {
+        if let Some(tok) = &token {
             req = req.bearer_auth(tok);
         }
 
@@ -595,7 +791,7 @@ impl GitHubPoller {
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .json(&serde_json::json!({ "body": body_md }));
-        if let Some(tok) = &self.config.token {
+        if let Some(tok) = &token {
             wreq = wreq.bearer_auth(tok);
         }
 
@@ -633,16 +829,21 @@ impl GitHubPoller {
         } else {
             "failure"
         };
+        let annotations = build_check_run_annotations(&res.diagnostics);
+        let mut output = serde_json::json!({
+            "title": format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
+            "summary": format!("Run `{}` | SLSA `{}`", res.run_id, res.provenance_cas_hash),
+            "text": truncate(evidence_md, 60000),
+        });
+        if !annotations.is_empty() {
+            output["annotations"] = serde_json::Value::Array(annotations);
+        }
         let body = serde_json::json!({
             "name": "Sumex CI (Checks API)",
             "head_sha": sha,
             "status": "completed",
             "conclusion": conclusion,
-            "output": {
-                "title": format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
-                "summary": format!("Run `{}` | SLSA `{}`", res.run_id, res.provenance_cas_hash),
-                "text": truncate(evidence_md, 60000),
-            }
+            "output": output,
         });
         let mut req = self
             .http
@@ -650,10 +851,14 @@ impl GitHubPoller {
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .json(&body);
-        if let Some(tok) = &self.config.token {
+        if let Some(tok) = self.resolve_auth_token(repo).await.ok().flatten() {
             req = req.bearer_auth(tok);
         }
-        let _ = req.send().await;
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+        {
+            info!(repo = %repo, sha = %sha, conclusion, "posted native GitHub Check Run");
+        }
         Ok(())
     }
 }
@@ -853,6 +1058,7 @@ export default definePipeline({
             GitHubConfig {
                 repos: vec!["acme/demo".into()],
                 token: Some("tok".into()),
+                app_auth: None,
                 poll_interval_secs: 60,
                 api_base_url: format!("http://{addr}"),
                 git_clone_base_url: repos_root.to_string_lossy().to_string(),
@@ -915,5 +1121,327 @@ export default definePipeline({
         assert!(posted.len() >= 3);
         assert_eq!(state.comments.lock().await.len(), 1);
         assert_eq!(truncate("abcdef", 5), "ab...");
+    }
+
+    #[tokio::test]
+    async fn github_app_jwt_and_installation_token_exchange_and_check_run_annotations() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Generate an ephemeral RSA-2048 PEM at runtime (never hardcoded in source)
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success(), "openssl failed");
+        let pem_bytes = key_out.stdout;
+
+        let jwt = build_app_jwt("99999", &pem_bytes, 1_700_000_000).unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let hdr: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(hdr["alg"], "RS256");
+        assert_eq!(claims["iss"], "99999");
+        assert_eq!(
+            claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
+            600
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/demo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "app-jwt-test",
+  steps: [step("check", {
+    command: ["sh", "-c", "printf 'error[E0308]: mismatched types\n --> src/lib.rs:3:10\n' >&2; exit 1"],
+    inputs: ["src/**/*.rs"]
+  })]
+});"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn a() {}\npub fn b() {}\npub fn c() -> u32 { \"bad\" }\n",
+        )
+        .unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let head_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        #[derive(Clone)]
+        struct AppMockState {
+            head_sha: String,
+            inst_token_calls: Arc<AtomicUsize>,
+            check_runs: Arc<Mutex<Vec<Value>>>,
+            auth_headers_seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        let app_state = AppMockState {
+            head_sha,
+            inst_token_calls: Arc::new(AtomicUsize::new(0)),
+            check_runs: Arc::new(Mutex::new(vec![])),
+            auth_headers_seen: Arc::new(Mutex::new(vec![])),
+        };
+        let expected_inst_tok = format!("{}{}", "ghs_", "mock_inst_token_value");
+
+        let tok_for_route = expected_inst_tok.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/demo/installation",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert!(auth.starts_with("Bearer eyJ"));
+                    Json(serde_json::json!({ "id": 4242 }))
+                }),
+            )
+            .route(
+                "/app/installations/4242/access_tokens",
+                post({
+                    let tok = tok_for_route.clone();
+                    move |State(st): State<AppMockState>, headers: HeaderMap| {
+                        let tok = tok.clone();
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(auth.starts_with("Bearer eyJ"));
+                            st.inst_token_calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::CREATED,
+                                Json(serde_json::json!({ "token": tok })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/pulls",
+                get(
+                    |State(st): State<AppMockState>, headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        st.auth_headers_seen.lock().await.push(auth);
+                        Json(serde_json::json!([{
+                            "number": 1,
+                            "title": "Failing PR",
+                            "head": { "sha": st.head_sha, "ref": "feat/fail" },
+                            "user": { "login": "fike" }
+                        }]))
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/demo/check-runs",
+                post(
+                    |State(st): State<AppMockState>, Json(v): Json<Value>| async move {
+                        st.check_runs.lock().await.push(v);
+                        (StatusCode::CREATED, Json(serde_json::json!({ "id": 501 })))
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/demo/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/demo/issues/{pr}/comments",
+                get(|| async { Json(serde_json::json!([])) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 88,
+                            "html_url": "https://github.com/acme/demo/pull/1#issuecomment-88"
+                        })),
+                    )
+                }),
+            )
+            .with_state(app_state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "99999".into(),
+                    private_key_pem: pem_bytes,
+                    installation_id: None,
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        assert_eq!(poller.telemetry.read().await.auth_mode, "github_app");
+        poller.poll_repo("acme/demo").await.unwrap();
+
+        // Installation token should be cached after first exchange
+        let cached = poller.resolve_auth_token("acme/demo").await.unwrap();
+        assert_eq!(cached.as_deref(), Some(expected_inst_tok.as_str()));
+        assert_eq!(app_state.inst_token_calls.load(Ordering::SeqCst), 1);
+
+        let seen = app_state.auth_headers_seen.lock().await;
+        assert_eq!(seen[0], format!("Bearer {expected_inst_tok}"));
+
+        let runs = app_state.check_runs.lock().await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["conclusion"], "failure");
+        let annotations = runs[0]["output"]["annotations"].as_array().unwrap();
+        assert!(!annotations.is_empty());
+        assert_eq!(annotations[0]["path"], "src/lib.rs");
+        assert_eq!(annotations[0]["start_line"], 3);
+        assert_eq!(annotations[0]["annotation_level"], "failure");
+    }
+
+    #[test]
+    fn build_check_run_annotations_maps_levels_and_caps_at_50() {
+        use sumex_distill::{
+            CompressionStats, DistilledDiagnostic, DistilledDiagnostics, FlakinessReport,
+        };
+
+        let mk_diag = |id: &str,
+                       severity: &str,
+                       file: Option<&str>,
+                       line: Option<usize>,
+                       hint: Option<&str>| {
+            DistilledDiagnostic {
+                id: id.into(),
+                severity: severity.into(),
+                category: "compile".into(),
+                code: Some("E001".into()),
+                file: file.map(String::from),
+                line,
+                column: None,
+                end_line: None,
+                symbol_signature: None,
+                ast_context: None,
+                message: format!("msg-{id}"),
+                clean_stack_trace: vec![],
+                hint: hint.map(String::from),
+            }
+        };
+
+        let mut diags = vec![
+            mk_diag("skip_no_file", "error", None, Some(10), None),
+            mk_diag("skip_zero_line", "error", Some("src/a.rs"), Some(0), None),
+            mk_diag(
+                "warn_item",
+                "warning",
+                Some("/tmp/.tmpXYZ/crates/foo.rs"),
+                Some(12),
+                Some("fix warning"),
+            ),
+            mk_diag("notice_item", "notice", Some("./src/b.rs"), Some(5), None),
+        ];
+        for i in 0..60 {
+            diags.push(mk_diag(
+                &format!("extra_{i}"),
+                "error",
+                Some("src/many.rs"),
+                Some(i + 1),
+                None,
+            ));
+        }
+
+        let report = DistilledDiagnostics {
+            schema_version: "1.0".into(),
+            run_id: "r1".into(),
+            step_id: "clippy".into(),
+            flakiness: FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: CompressionStats {
+                raw_bytes: 100,
+                distilled_bytes: 50,
+                compression_ratio: 0.5,
+                estimated_tokens_saved: 12,
+            },
+            raw_log_cas_hash: "sha256:abc".into(),
+            diagnostics: diags,
+            truncated_count: 0,
+        };
+
+        let anns = build_check_run_annotations(&[report]);
+        assert_eq!(anns.len(), 50);
+        assert_eq!(anns[0]["path"], "crates/foo.rs");
+        assert_eq!(anns[0]["annotation_level"], "warning");
+        assert!(
+            anns[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Hint: fix warning")
+        );
+        assert_eq!(anns[1]["path"], "src/b.rs");
+        assert_eq!(anns[1]["annotation_level"], "notice");
+        assert_eq!(anns[2]["annotation_level"], "failure");
     }
 }
