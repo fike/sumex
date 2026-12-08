@@ -129,7 +129,7 @@ impl PolicyEngine {
                 if risk_level == RiskLevel::Low {
                     risk_level = RiskLevel::Medium;
                 }
-                if decision == PolicyDecision::AutoMerge || decision == PolicyDecision::Allow {
+                if decision == PolicyDecision::AutoMerge {
                     decision = PolicyDecision::HumanReviewRequired;
                 }
             }
@@ -156,7 +156,7 @@ impl PolicyEngine {
                 if risk_level == RiskLevel::Low {
                     risk_level = RiskLevel::Medium;
                 }
-                if decision == PolicyDecision::AutoMerge || decision == PolicyDecision::Allow {
+                if decision == PolicyDecision::AutoMerge {
                     decision = PolicyDecision::HumanReviewRequired;
                 }
             }
@@ -177,9 +177,7 @@ impl PolicyEngine {
         let blast_radius_score = ((base_score + sensitive_score) * 1000.0).round() / 1000.0;
 
         if blast_radius_score >= 0.5 && decision == PolicyDecision::AutoMerge {
-            if risk_level == RiskLevel::Low {
-                risk_level = RiskLevel::Medium;
-            }
+            risk_level = RiskLevel::Medium;
             decision = PolicyDecision::HumanReviewRequired;
         }
 
@@ -285,36 +283,157 @@ mod tests {
         );
         assert_eq!(slsa.predicate_type, "https://slsa.dev/provenance/v1");
 
-        log.append(
-            1700000000000,
-            actor.clone(),
-            "run_1".into(),
-            "sumex".into(),
-            "HEAD".into(),
-            "sha256:abcd".into(),
-            "PASSED".into(),
-            "AUTO_MERGE".into(),
-            "LOW".into(),
-            "sha256:prov1".into(),
-        )
-        .unwrap();
-        log.append(
-            1700000001000,
-            actor,
-            "run_2".into(),
-            "sumex".into(),
-            "HEAD".into(),
-            "sha256:efgh".into(),
-            "PASSED".into(),
-            "AUTO_MERGE".into(),
-            "LOW".into(),
-            "sha256:prov2".into(),
-        )
-        .unwrap();
+        let e1 = log
+            .append(
+                1700000000000,
+                actor.clone(),
+                "run_1".into(),
+                "sumex".into(),
+                "HEAD".into(),
+                "sha256:abcd".into(),
+                "PASSED".into(),
+                "AUTO_MERGE".into(),
+                "LOW".into(),
+                "sha256:prov1".into(),
+            )
+            .unwrap();
+        let e2 = log
+            .append(
+                1700000001000,
+                actor,
+                "run_2".into(),
+                "sumex".into(),
+                "HEAD".into(),
+                "sha256:efgh".into(),
+                "PASSED".into(),
+                "AUTO_MERGE".into(),
+                "LOW".into(),
+                "sha256:prov2".into(),
+            )
+            .unwrap();
+
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e2.seq, 2);
+        assert!(e1.entry_hash.starts_with("sha256:"));
+        assert_eq!(e1.entry_hash.len(), 71);
+        assert_ne!(e1.entry_hash, e2.entry_hash);
 
         let (valid, count) = log.verify_chain().unwrap();
         assert!(valid);
         assert_eq!(count, 2);
+
+        // Tampering with stored audit log breaks hash chain verification
+        let raw = std::fs::read_to_string(&tmp).unwrap();
+        std::fs::write(&tmp, raw.replacen("run_1", "run_X", 1)).unwrap();
+        let (tampered_valid, tampered_count) = log.verify_chain().unwrap();
+        assert!(!tampered_valid);
+        assert_eq!(tampered_count, 0);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn policy_toggles_and_precedence_rules_work() {
+        let fake_key = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let leak_diff = format!("+const KEY = \"{fake_key}\";\n");
+
+        let no_secret_engine = PolicyEngine {
+            block_secrets: false,
+            ..Default::default()
+        };
+        let eval_no_secret =
+            no_secret_engine.evaluate_patch(true, &["src/config.ts".into()], &leak_diff);
+        assert_eq!(eval_no_secret.decision, PolicyDecision::AutoMerge);
+        assert!(eval_no_secret.violations.is_empty());
+
+        let no_reward_engine = PolicyEngine {
+            detect_reward_hacking: false,
+            ..Default::default()
+        };
+        let eval_no_reward = no_reward_engine.evaluate_patch(
+            true,
+            &["src/lib.rs".into()],
+            "-    assert_eq!(a, b);\n+    let _ = (a, b);\n",
+        );
+        assert_eq!(eval_no_reward.decision, PolicyDecision::AutoMerge);
+        assert!(eval_no_reward.violations.is_empty());
+
+        // Block must take precedence over HumanReviewRequired (assert removal, lint suppression, TDD)
+        let strict_engine = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
+        let combined_diff =
+            format!("+const KEY = \"{fake_key}\";\n+#[allow(dead_code)]\n-    assert!(ok);\n");
+        let eval_combined =
+            strict_engine.evaluate_patch(true, &["src/lib.rs".into()], &combined_diff);
+        assert_eq!(eval_combined.decision, PolicyDecision::Block);
+        assert_eq!(eval_combined.risk_level, RiskLevel::High);
+
+        // Lint suppression alone elevates Low -> Medium and AutoMerge -> HumanReviewRequired
+        let eval_suppress = strict_engine.evaluate_patch(
+            true,
+            &["docs/readme.md".into()],
+            "+#[allow(dead_code)]\n",
+        );
+        assert!(
+            eval_suppress
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+        assert_eq!(eval_suppress.risk_level, RiskLevel::Medium);
+        assert_eq!(eval_suppress.decision, PolicyDecision::HumanReviewRequired);
+
+        // TDD gate preserves High risk when assertion removed without tests
+        let eval_tdd_high = strict_engine.evaluate_patch(
+            true,
+            &["src/lib.rs".into()],
+            "-    assert!(x);\n+    let _ = x;\n",
+        );
+        assert_eq!(eval_tdd_high.risk_level, RiskLevel::High);
+        assert!(
+            eval_tdd_high
+                .violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string())
+        );
+    }
+
+    #[test]
+    fn tdd_gate_edge_cases_and_blast_radius_scoring() {
+        let tdd_engine = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
+
+        // Empty diff never triggers MISSING_TESTS_FOR_CODE_CHANGE
+        let empty_eval = tdd_engine.evaluate_patch(true, &["src/lib.rs".into()], "");
+        assert_eq!(empty_eval.decision, PolicyDecision::AutoMerge);
+
+        // Non-src file (neither `/src/` nor `src/`) does not trigger TDD gate
+        let root_eval = tdd_engine.evaluate_patch(true, &["main.rs".into()], "+fn helper() {}\n");
+        assert_eq!(root_eval.decision, PolicyDecision::AutoMerge);
+
+        // `.spec.ts` satisfies test requirement even without "test" in filename
+        let spec_eval = tdd_engine.evaluate_patch(
+            true,
+            &["src/app.ts".into(), "src/app.spec.ts".into()],
+            "+export const x = 1;\n",
+        );
+        assert_eq!(spec_eval.decision, PolicyDecision::AutoMerge);
+
+        // 1 sensitive path -> exact score = 1/20 (0.05) + 0.25 = 0.30
+        let one_sensitive = tdd_engine.evaluate_patch(true, &["auth/login.rs".into()], "");
+        assert!((one_sensitive.blast_radius_score - 0.3).abs() < 1e-6);
+        assert_eq!(one_sensitive.risk_level, RiskLevel::Low);
+        assert_eq!(one_sensitive.decision, PolicyDecision::AutoMerge);
+
+        // 2 sensitive paths -> 2/20 (0.10) + 0.40 = 0.50 -> escalates to Medium / HumanReviewRequired
+        let two_sensitive = tdd_engine.evaluate_patch(
+            true,
+            &["auth/login.rs".into(), "security/keys.rs".into()],
+            "",
+        );
+        assert!((two_sensitive.blast_radius_score - 0.5).abs() < 1e-6);
+        assert_eq!(two_sensitive.risk_level, RiskLevel::Medium);
+        assert_eq!(two_sensitive.decision, PolicyDecision::HumanReviewRequired);
     }
 }
