@@ -135,6 +135,8 @@ Configure any MCP client (Streamable HTTP on `POST /mcp` + SSE on `GET /mcp`, wi
 | `/queue` | `GET` | Speculative Merge Queue snapshot (`active`, `merged`, `rejected`) |
 | `/github/status` | `GET` | Outbound poller telemetry (`auth_mode`, ETag 304 hits, PR/branch/tag runs) |
 | `/scheduler/status` | `GET` | Pipeline cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
+| `/runs/{run_id}` | `GET` | Run status, steps, policy, and diagnostics JSON (Bearer-protected if `--auth-token` set) |
+| `/runs/{run_id}/events` | `GET` | Live or completed SSE stream of run/step events (Bearer-protected if `--auth-token` set) |
 | `/admin/gc` | `POST` | Triggers immediate CAS + action cache GC (Bearer-protected if `--auth-token` set) |
 
 ---

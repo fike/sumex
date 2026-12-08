@@ -328,18 +328,29 @@ impl SumexEngine {
         let mut step_results = Vec::new();
         let mut all_diagnostics = Vec::new();
         let mut any_failed = false;
+        let mut file_index = ws.initial_index.clone();
+        let mut wave_had_execution = false;
 
         for wave in waves {
+            if wave_had_execution {
+                file_index = sumex_core::WorkspaceFileIndex::scan(&ws.root)?;
+                wave_had_execution = false;
+            }
             let mut handles = Vec::new();
             for step_id in wave {
                 if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
                     continue;
                 }
                 let step = dag.step_by_id(&step_id).unwrap().clone();
-                let action_key =
-                    ws.compute_action_key(&step.id, &step.command, &step.workdir, &step.inputs)?;
+                let action_key = file_index.compute_action_key(
+                    &step.id,
+                    &step.command,
+                    &step.workdir,
+                    &step.inputs,
+                );
                 let ast_action_key = if step.ast_early_cutoff.enabled {
-                    Some(ws.compute_ast_action_key(
+                    Some(file_index.compute_ast_action_key(
+                        &ws.root,
                         &step.id,
                         &step.command,
                         &step.workdir,
@@ -533,6 +544,9 @@ impl SumexEngine {
                 }));
             }
 
+            if !handles.is_empty() {
+                wave_had_execution = true;
+            }
             for h in handles {
                 let (summary, diag_opt) = h.await??;
                 if summary.state != "PASSED" {
@@ -947,5 +961,66 @@ export default definePipeline({
             .unwrap();
         let target_ids: Vec<&str> = targeted.steps.iter().map(|s| s.step_id.as_str()).collect();
         assert_eq!(target_ids, vec!["rel"]);
+
+        // Wave-to-wave rescan: Wave 0 modifies generated.txt which invalidates Wave 1's cache key
+        let wave_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "wave-rescan",
+  steps: [
+    step("gen", { cache_policy: "disabled", command: ["sh", "-c", "cat seed.txt > generated.txt"], inputs: ["seed.txt"] }),
+    step("consume", { depends_on: ["gen"], command: ["sh", "-c", "grep -q V2 generated.txt"], inputs: ["generated.txt"] })
+  ]
+});"#;
+        let run_gen = |seed: &str| {
+            vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: wave_pipeline.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "seed.txt".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: seed.as_bytes().to_vec(),
+                },
+            ]
+        };
+        let wave_actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let r_v1 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: run_gen("V1\n"),
+                actor: wave_actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_v1.state, "FAILED");
+
+        let r_v2 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: run_gen("V2\n"),
+                actor: wave_actor,
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_v2.state, "PASSED");
     }
 }

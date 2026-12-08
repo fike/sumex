@@ -129,6 +129,8 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
                 "tsc"
             } else if lower.contains("pytest") {
                 "pytest"
+            } else if lower.contains("go test") || lower.contains("go build") {
+                "go"
             } else {
                 "auto"
             };
@@ -320,5 +322,18 @@ jobs:
         assert_eq!(count, 1);
         let generated = std::fs::read_to_string(&out).unwrap();
         assert!(generated.contains("schedule: { cron: \"15 3 * * *\" }"));
+
+        // Polyglot go & pytest detection
+        let wf_poly = dir.path().join("poly.yml");
+        let out_poly = dir.path().join("poly.ts");
+        std::fs::write(
+            &wf_poly,
+            "name: Poly\njobs:\n  api:\n    steps:\n      - name: Go Test\n        run: go test ./...\n  py:\n    steps:\n      - name: Pytest\n        run: pytest -q\n",
+        )
+        .unwrap();
+        assert_eq!(import_github_actions(&wf_poly, &out_poly).unwrap(), 2);
+        let poly_ts = std::fs::read_to_string(&out_poly).unwrap();
+        assert!(poly_ts.contains("distiller: \"go\""));
+        assert!(poly_ts.contains("distiller: \"pytest\""));
     }
 }

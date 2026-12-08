@@ -35,7 +35,7 @@ export default definePipeline({
     }),
     step("test-e2e", {
       depends_on: ["test-unit"],
-      command: ["cargo", "test", "-p", "sumex-server", "--test", "e2e"],
+      command: ["cargo", "test", "--workspace", "--tests"],
       inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",

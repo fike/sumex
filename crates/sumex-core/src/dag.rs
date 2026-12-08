@@ -80,6 +80,7 @@ pub enum DistillerKind {
     Cargo,
     Tsc,
     Pytest,
+    Go,
     Generic,
 }
 
@@ -527,5 +528,11 @@ mod tests {
             schedule: None,
         };
         assert!(invalid_dag.plan_for_stages(&[Stage::PrePr]).is_err());
+
+        let go_dag: DagSpec = serde_json::from_str(
+            r#"{ "name": "go-ci", "steps": [{ "id": "t", "command": ["go", "test"], "distiller": "go" }] }"#,
+        )
+        .unwrap();
+        assert_eq!(go_dag.steps[0].distiller, DistillerKind::Go);
     }
 }

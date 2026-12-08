@@ -11,4 +11,4 @@ pub use dag::{
     ResourceLimits, ScheduleSpec, Stage, StepSpec,
 };
 pub use merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue};
-pub use patch::{FileDelta, FileDeltaOp, PatchError, VirtualWorkspace};
+pub use patch::{FileDelta, FileDeltaOp, PatchError, VirtualWorkspace, WorkspaceFileIndex};

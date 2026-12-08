@@ -1,9 +1,10 @@
 use crate::engine::{PatchSubmission, SumexEngine};
 use crate::github::GitHubPoller;
 use crate::scheduler::PipelineScheduler;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream;
@@ -56,6 +57,8 @@ pub fn build_http_router(
         .route("/queue", get(queue_snapshot))
         .route("/github/status", get(github_status))
         .route("/scheduler/status", get(scheduler_status))
+        .route("/runs/{run_id}", get(get_run_http))
+        .route("/runs/{run_id}/events", get(stream_run_events_sse))
         .route("/admin/gc", post(run_gc))
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
         .with_state(state)
@@ -97,6 +100,128 @@ async fn scheduler_status(State(state): State<HttpState>) -> Json<Value> {
         }
         None => Json(json!({ "enabled": false })),
     }
+}
+
+async fn get_run_http(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    match state.engine.get_run(&run_id).await {
+        Ok(Some(run)) => Ok(Json(json!(run))),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, String)> {
+    use crate::engine::pb::run_event::Payload;
+    let payload = ev.payload.as_ref()?;
+    let (name, val) = match payload {
+        Payload::StepStarted(s) => (
+            "step_started",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": s.step_id,
+                "runner_backend": s.runner_backend,
+                "vm_boot_ms": s.vm_boot_ms,
+            }),
+        ),
+        Payload::StepFinished(f) => (
+            "step_finished",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": f.summary.as_ref().map(|s| s.step_id.as_str()).unwrap_or(""),
+                "duration_ms": f.summary.as_ref().map(|s| s.duration_ms).unwrap_or(0),
+                "exit_code": f.summary.as_ref().map(|s| s.exit_code).unwrap_or(-1),
+            }),
+        ),
+        Payload::DiagnosticsReady(d) => (
+            "diagnostics_ready",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": d.step_id,
+                "compression_ratio": d.compression_ratio,
+            }),
+        ),
+        Payload::PolicyEvaluated(p) => (
+            "policy_evaluated",
+            json!({
+                "run_id": ev.run_id,
+                "decision": p.policy.as_ref().map(|x| x.decision.as_str()).unwrap_or(""),
+                "risk_level": p.policy.as_ref().map(|x| x.risk_level.as_str()).unwrap_or(""),
+            }),
+        ),
+        Payload::RunCompleted(c) => (
+            "run_completed",
+            json!({
+                "run_id": ev.run_id,
+                "patch_to_feedback_ms": c.patch_to_feedback_ms,
+                "provenance_cas_hash": c.provenance_cas_hash,
+            }),
+        ),
+        Payload::LogChunk(l) => (
+            "log_chunk",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": l.step_id,
+                "is_stderr": l.is_stderr,
+                "bytes": l.chunk.len(),
+            }),
+        ),
+    };
+    Some((name, val.to_string()))
+}
+
+async fn stream_run_events_sse(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Response, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if let Ok(Some(run)) = state.engine.get_run(&run_id).await {
+        let data = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
+        let sse_stream = stream::once(async move {
+            Ok::<Event, Infallible>(Event::default().event("run_completed").data(data))
+        });
+        return Ok(Sse::new(sse_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+    let Some(rx) = state.engine.subscribe_events(&run_id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let sse_stream = stream::unfold((rx, false), |(mut rx, done)| async move {
+        if done {
+            return None;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let terminal = matches!(
+                        ev.payload,
+                        Some(crate::engine::pb::run_event::Payload::RunCompleted(_))
+                    );
+                    if let Some((ev_name, data)) = run_event_to_sse(&ev) {
+                        let event = Event::default().event(ev_name).data(data);
+                        return Some((Ok::<Event, Infallible>(event), (rx, terminal)));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Ok(Sse::new(sse_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 async fn run_gc(
@@ -739,5 +864,63 @@ export default definePipeline({
             .unwrap();
         let v_sched: Value = serde_json::from_slice(&b_sched).unwrap();
         assert_eq!(v_sched["enabled"], true);
+
+        // REST run lookup & SSE event stream endpoints (auth + 404 + 200)
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/runs/{fail_run_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::get("/runs/run_does_not_exist")
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        let r_run = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/runs/{fail_run_id}"))
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_run.status(), StatusCode::OK);
+        let b_run = axum::body::to_bytes(r_run.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v_run: Value = serde_json::from_slice(&b_run).unwrap();
+        assert_eq!(v_run["state"], "FAILED");
+
+        let r_sse = app
+            .oneshot(
+                Request::get(format!("/runs/{fail_run_id}/events"))
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sse.status(), StatusCode::OK);
+        let b_sse = axum::body::to_bytes(r_sse.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8_lossy(&b_sse);
+        assert!(sse_text.contains("event: run_completed"));
+        assert!(sse_text.contains(&fail_run_id));
     }
 }
