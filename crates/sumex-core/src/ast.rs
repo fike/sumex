@@ -233,4 +233,64 @@ mod tests {
             public_api_hash(AstLanguage::TypeScript, v3)
         );
     }
+
+    #[test]
+    fn extracts_all_rust_and_ts_public_items_and_detects_languages() {
+        assert_eq!(
+            AstLanguage::from_path(Path::new("foo.rs")),
+            Some(AstLanguage::Rust)
+        );
+        assert_eq!(
+            AstLanguage::from_path(Path::new("foo.ts")),
+            Some(AstLanguage::TypeScript)
+        );
+        assert_eq!(
+            AstLanguage::from_path(Path::new("foo.tsx")),
+            Some(AstLanguage::TypeScript)
+        );
+        assert_eq!(AstLanguage::from_path(Path::new("README.md")), None);
+
+        assert_eq!(AstLanguage::from_name("rust"), Some(AstLanguage::Rust));
+        assert_eq!(AstLanguage::from_name("RS"), Some(AstLanguage::Rust));
+        assert_eq!(
+            AstLanguage::from_name("typescript"),
+            Some(AstLanguage::TypeScript)
+        );
+        assert_eq!(AstLanguage::from_name("ts"), Some(AstLanguage::TypeScript));
+        assert_eq!(AstLanguage::from_name("python"), None);
+
+        let rust_src = r#"
+            pub struct PublicCfg { pub port: u16 }
+            struct PrivateCfg { port: u16 }
+            pub mod sub {
+                pub fn inner_pub(x: i32) -> i32 { x }
+                fn inner_priv() {}
+            }
+            pub mod external_mod;
+            impl PublicCfg {
+                pub fn port(&self) -> u16 { self.port }
+                fn secret_port(&self) -> u16 { 0 }
+            }
+        "#;
+        let rust_sigs = extract_public_signatures(AstLanguage::Rust, rust_src).join("\n");
+        assert!(rust_sigs.contains("pub struct PublicCfg"));
+        assert!(!rust_sigs.contains("PrivateCfg"));
+        assert!(rust_sigs.contains("pub fn inner_pub"));
+        assert!(!rust_sigs.contains("inner_priv"));
+        assert!(rust_sigs.contains("pub mod external_mod;"));
+        assert!(rust_sigs.contains("impl PublicCfg :: pub fn port"));
+        assert!(!rust_sigs.contains("secret_port"));
+
+        let ts_src = r#"
+            export interface User { id: string; }
+            export class Service { run(): void {} }
+            export const VERSION = "1.0";
+            const internalVar = 42;
+        "#;
+        let ts_sigs = extract_public_signatures(AstLanguage::TypeScript, ts_src).join("\n");
+        assert!(ts_sigs.contains("export interface User"));
+        assert!(ts_sigs.contains("export class Service"));
+        assert!(ts_sigs.contains("export const VERSION"));
+        assert!(!ts_sigs.contains("internalVar"));
+    }
 }

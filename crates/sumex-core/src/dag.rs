@@ -218,8 +218,9 @@ impl DagSpec {
         let mut waves = Vec::new();
         let mut visited = 0usize;
 
-        while !ready.is_empty() {
-            let mut wave: Vec<String> = ready.drain(..).collect();
+        while let Some(first) = ready.pop_front() {
+            let mut wave = vec![first];
+            wave.extend(ready.drain(..));
             wave.sort();
             visited += wave.len();
             let mut next_ready = Vec::new();
@@ -306,12 +307,48 @@ mod tests {
         let dag = DagSpec {
             schema_version: "1.0".into(),
             name: "cycle".into(),
-            steps: vec![mk_step("a", &["b"]), mk_step("b", &["a"])],
+            steps: vec![
+                mk_step("root", &[]),
+                mk_step("a", &["root", "b"]),
+                mk_step("b", &["a"]),
+            ],
             evals: vec![],
         };
-        assert!(matches!(
-            dag.validate_and_plan(),
-            Err(DagError::CycleDetected(_))
-        ));
+        let err = dag.validate_and_plan().unwrap_err();
+        match err {
+            DagError::CycleDetected(mut stuck) => {
+                stuck.sort();
+                assert_eq!(stuck, vec!["a", "b"]);
+            }
+            other => panic!("expected CycleDetected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deserializes_defaults_and_looks_up_step_by_id() {
+        let json = r#"{
+            "name": "minimal",
+            "steps": [
+                { "id": "lint", "command": ["cargo", "fmt", "--check"], "flakiness": {} }
+            ],
+            "evals": [
+                { "id": "quality", "rubric": "Check clarity" }
+            ]
+        }"#;
+        let dag: DagSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(dag.schema_version, "1.0");
+        assert!(dag.validate_and_plan().is_ok());
+
+        let step = dag.step_by_id("lint").unwrap();
+        assert_eq!(step.id, "lint");
+        assert_eq!(step.workdir, ".");
+        assert_eq!(step.inputs, vec!["**/*"]);
+        assert_eq!(step.flakiness.max_retries, 2);
+        assert_eq!(step.resources.vcpus, 1);
+        assert_eq!(step.resources.memory_mb, 512);
+        assert_eq!(step.resources.timeout_ms, 60_000);
+        assert!(dag.step_by_id("missing").is_none());
+
+        assert_eq!(dag.evals[0].model_profile, "default-judge");
     }
 }

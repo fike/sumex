@@ -135,6 +135,16 @@ mod tests {
         assert_eq!(batches[1].patch_ids, vec!["P1", "P2"]);
         assert_eq!(batches[2].patch_ids, vec!["P1", "P2", "P3"]);
         assert!(!batches[2].has_path_conflict);
+        let (active_mid, _, _) = q.snapshot();
+        assert!(
+            active_mid
+                .iter()
+                .all(|p| p.status == QueueItemStatus::Speculating)
+        );
+        // Re-planning while already Speculating preserves Speculating state
+        let _ = q.plan_speculative_batches(4);
+        let (active_still, _, _) = q.snapshot();
+        assert_eq!(active_still[0].status, QueueItemStatus::Speculating);
 
         // P2 fails -> ejected; P1 succeeds -> merged; P3 re-speculated cleanly
         q.report_outcome("P2", false);

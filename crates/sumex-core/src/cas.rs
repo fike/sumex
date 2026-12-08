@@ -269,23 +269,60 @@ mod tests {
     async fn cas_gc_prunes_unreferenced_blobs_and_stale_entries() {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path()).await.unwrap();
+        assert!(unix_now_ms() > 1_000_000_000_000);
 
         let live_hash = cas.put_blob(b"live log content").await.unwrap();
-        let orphan_hash = cas.put_blob(b"orphan blob to delete").await.unwrap();
-        cas.put_action_cache(&ActionCacheEntry {
+        let run_blob_hash = cas.put_blob(b"run referenced blob").await.unwrap();
+        let orphan_1 = b"orphan blob one";
+        let orphan_2 = b"orphan blob two bytes";
+        let orphan_hash_1 = cas.put_blob(orphan_1).await.unwrap();
+        let orphan_hash_2 = cas.put_blob(orphan_2).await.unwrap();
+
+        let entry = ActionCacheEntry {
             action_key: "k1".into(),
             exit_code: 0,
             raw_log_cas_hash: live_hash.clone(),
-            distilled_json: None,
+            distilled_json: Some("{\"ok\":true}".into()),
             duration_ms: 10,
-        })
-        .await
-        .unwrap();
+        };
+        cas.put_action_cache(&entry).await.unwrap();
+        let fetched = cas.get_action_cache("k1").await.unwrap().unwrap();
+        assert_eq!(fetched.raw_log_cas_hash, live_hash);
+        assert_eq!(fetched.duration_ms, 10);
+        assert!(cas.get_action_cache("missing").await.unwrap().is_none());
 
-        let stats = cas.gc(3600).await.unwrap();
+        let run = StoredRun {
+            run_id: "run_gc_keep".into(),
+            repo_id: "sumex".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 42,
+            policy_json: "{}".into(),
+            steps_json: format!("[{{\"raw_log_cas_hash\":\"{run_blob_hash}\"}}]"),
+            diagnostics_json: "[]".into(),
+        };
+        cas.upsert_run(&run).await.unwrap();
+        let fetched_run = cas.get_run("run_gc_keep").await.unwrap().unwrap();
+        assert_eq!(fetched_run.state, "PASSED");
+        assert_eq!(fetched_run.patch_to_feedback_ms, 42);
+        assert!(cas.get_run("missing_run").await.unwrap().is_none());
+
+        // Age k1 by 2s so gc(5) retains it (5 * 1000ms > 2000ms), whereas 5 + 1000 or 5 / 1000 would delete it.
+        let aged_ms = (unix_now_ms() - 2_000) as i64;
+        sqlx::query("UPDATE action_cache SET created_at = ? WHERE action_key = 'k1'")
+            .bind(aged_ms)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+
+        let stats = cas.gc(5).await.unwrap();
         assert_eq!(stats.removed_cache_entries, 0);
-        assert_eq!(stats.removed_blobs, 1);
+        assert_eq!(stats.removed_blobs, 2);
+        assert_eq!(stats.freed_bytes, (orphan_1.len() + orphan_2.len()) as u64);
         assert!(cas.get_blob(&live_hash).await.is_ok());
-        assert!(cas.get_blob(&orphan_hash).await.is_err());
+        assert!(cas.get_blob(&run_blob_hash).await.is_ok());
+        assert!(cas.get_blob(&orphan_hash_1).await.is_err());
+        assert!(cas.get_blob(&orphan_hash_2).await.is_err());
     }
 }

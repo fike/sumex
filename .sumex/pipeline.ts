@@ -48,6 +48,13 @@ export default definePipeline({
       env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 300000 },
     }),
+    step("test-mutation-core", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "-j", "8", "--timeout", "30"],
+      inputs: ["Cargo.toml", "crates/sumex-core/**/*.rs"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 8, memory_mb: 4096, timeout_ms: 300000 },
+    }),
     step("sast-uirapia", {
       command: ["/home/fike/.local/bin/uirapia", "scan", "."],
       inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
