@@ -372,3 +372,156 @@ fn mcp_tool_definitions() -> Value {
         }
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use sumex_core::CasStore;
+    use sumex_policy::{AuditLog, SecretVault};
+    use sumex_runner::LocalIsolatedRunner;
+    use tower::ServiceExt;
+
+    async fn mk_test_router(token: Option<&str>) -> (Router, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            token.map(String::from),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        (build_http_router(engine, None), dir)
+    }
+
+    #[tokio::test]
+    async fn mcp_router_handles_health_auth_tools_and_submit_patch_with_cache() {
+        let (app, _dir) = mk_test_router(Some("secret-tok")).await;
+
+        // 1. /healthz
+        let res = app
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 2. Unauthorized /mcp
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Authorized submit_patch (cold -> hot CAS hit -> audit verify -> gc)
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "srv-test",
+  steps: [
+    step("ok", {
+      command: ["sh", "-c", "echo hi"],
+      inputs: ["src/**/*.rs"],
+      ast_early_cutoff: { enabled: true, languages: ["rust"] }
+    })
+  ]
+});"#;
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": pipeline },
+                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { 1 }\n" }
+                    ],
+                    "speculative_queue": true,
+                    "actor": { "agent_id": "test-agent", "session_id": "s1" }
+                }
+            }
+        })
+        .to_string();
+
+        let res1 = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(call_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1.status(), StatusCode::OK);
+        let bytes1 = axum::body::to_bytes(res1.into_body(), usize::MAX).await.unwrap();
+        let v1: Value = serde_json::from_slice(&bytes1).unwrap();
+        let sc1 = &v1["result"]["structuredContent"];
+        assert_eq!(sc1["state"], "PASSED");
+        assert_eq!(sc1["steps"][0]["cache_hit"], "NONE");
+        let run_id = sc1["run_id"].as_str().unwrap().to_string();
+
+        // Repeat identical patch -> EXACT_CAS hit
+        let res2 = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(call_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes2 = axum::body::to_bytes(res2.into_body(), usize::MAX).await.unwrap();
+        let v2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(v2["result"]["structuredContent"]["steps"][0]["cache_hit"], "EXACT_CAS");
+
+        // get_run_status
+        let status_body = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_run_status", "arguments": { "run_id": run_id } }
+        })
+        .to_string();
+        let res3 = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(status_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res3.status(), StatusCode::OK);
+
+        // /audit/verify should confirm 2 valid chained entries
+        let res4 = app
+            .clone()
+            .oneshot(Request::get("/audit/verify").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes4 = axum::body::to_bytes(res4.into_body(), usize::MAX).await.unwrap();
+        let v4: Value = serde_json::from_slice(&bytes4).unwrap();
+        assert_eq!(v4["valid"], true);
+        assert_eq!(v4["entries"], 2);
+    }
+}

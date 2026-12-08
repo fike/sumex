@@ -426,4 +426,75 @@ mod tests {
         assert_eq!(report.diagnostics[0].line, Some(42));
         assert!(report.compression.compression_ratio > 0.80);
     }
+
+    #[test]
+    fn distills_cargo_json_with_snippet_and_generic_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            "pub fn run() -> u32 {\n    \"wrong\"\n}\n",
+        )
+        .unwrap();
+
+        let cargo_json = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "message": "mismatched types",
+                "code": { "code": "E0308" },
+                "spans": [{
+                    "file_name": "src/main.rs",
+                    "line_start": 2,
+                    "column_start": 5,
+                    "line_end": 2,
+                    "is_primary": true
+                }],
+                "children": [{ "level": "help", "message": "return a u32" }]
+            }
+        })
+        .to_string();
+
+        let report = distill_output(
+            "run_c",
+            "check",
+            &DistillerKind::Cargo,
+            cargo_json.as_bytes(),
+            b"",
+            "sha256:111",
+            Some(dir.path()),
+            10,
+        );
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
+        assert_eq!(report.diagnostics[0].hint.as_deref(), Some("return a u32"));
+        assert!(report.diagnostics[0].ast_context.is_some());
+
+        let generic_rep = distill_output(
+            "run_g",
+            "lint",
+            &DistillerKind::Generic,
+            b"app/index.py:10:4: error: undefined name 'foo'\n",
+            b"",
+            "sha256:222",
+            None,
+            10,
+        );
+        assert_eq!(generic_rep.diagnostics.len(), 1);
+        assert_eq!(generic_rep.diagnostics[0].file.as_deref(), Some("app/index.py"));
+        assert_eq!(generic_rep.diagnostics[0].line, Some(10));
+
+        let fallback = distill_output(
+            "run_f",
+            "run",
+            &DistillerKind::Generic,
+            b"",
+            b"fatal: unexpected crash\n",
+            "sha256:333",
+            None,
+            10,
+        );
+        assert_eq!(fallback.diagnostics.len(), 1);
+        assert!(fallback.diagnostics[0].message.contains("unexpected crash"));
+    }
 }
