@@ -28,6 +28,13 @@ pub struct StoredRun {
     pub diagnostics_json: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcStats {
+    pub removed_cache_entries: u64,
+    pub removed_blobs: u64,
+    pub freed_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct CasStore {
     objects_dir: PathBuf,
@@ -44,6 +51,10 @@ impl CasStore {
         let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
             .create_if_missing(true);
         let pool = SqlitePool::connect_with(opts).await?;
+
+        sqlx::query("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+            .execute(&pool)
+            .await?;
 
         sqlx::query(
             r#"
@@ -175,6 +186,92 @@ impl CasStore {
             steps_json: r.get("steps_json"),
             diagnostics_json: r.get("diagnostics_json"),
         }))
+    }
+
+    /// Prunes action_cache entries older than `max_age_secs` and removes unreferenced CAS blobs.
+    pub async fn gc(&self, max_age_secs: u64) -> Result<GcStats> {
+        let cutoff_ms = unix_now_ms().saturating_sub(max_age_secs * 1000) as i64;
+        let res = sqlx::query("DELETE FROM action_cache WHERE created_at < ?")
+            .bind(cutoff_ms)
+            .execute(&self.pool)
+            .await?;
+        let removed_cache_entries = res.rows_affected();
+
+        let live_rows = sqlx::query("SELECT raw_log_cas_hash FROM action_cache")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut live_hashes: std::collections::HashSet<String> = live_rows
+            .into_iter()
+            .map(|r| {
+                let h: String = r.get("raw_log_cas_hash");
+                h.strip_prefix("sha256:").unwrap_or(&h).to_string()
+            })
+            .collect();
+
+        // Also keep any blob referenced by runs
+        let run_rows = sqlx::query("SELECT steps_json FROM runs")
+            .fetch_all(&self.pool)
+            .await?;
+        for r in run_rows {
+            let s: String = r.get("steps_json");
+            for token in s.split("sha256:").skip(1) {
+                if token.len() >= 64 {
+                    live_hashes.insert(token[..64].to_string());
+                }
+            }
+        }
+
+        let mut removed_blobs = 0u64;
+        let mut freed_bytes = 0u64;
+        for entry in walkdir::WalkDir::new(&self.objects_dir).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !live_hashes.contains(name) {
+                        if let Ok(meta) = entry.metadata() {
+                            freed_bytes += meta.len();
+                        }
+                        if std::fs::remove_file(entry.path()).is_ok() {
+                            removed_blobs += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(GcStats {
+            removed_cache_entries,
+            removed_blobs,
+            freed_bytes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cas_gc_prunes_unreferenced_blobs_and_stale_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        let live_hash = cas.put_blob(b"live log content").await.unwrap();
+        let orphan_hash = cas.put_blob(b"orphan blob to delete").await.unwrap();
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "k1".into(),
+            exit_code: 0,
+            raw_log_cas_hash: live_hash.clone(),
+            distilled_json: None,
+            duration_ms: 10,
+        })
+        .await
+        .unwrap();
+
+        let stats = cas.gc(3600).await.unwrap();
+        assert_eq!(stats.removed_cache_entries, 0);
+        assert_eq!(stats.removed_blobs, 1);
+        assert!(cas.get_blob(&live_hash).await.is_ok());
+        assert!(cas.get_blob(&orphan_hash).await.is_err());
     }
 }
 

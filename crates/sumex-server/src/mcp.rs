@@ -51,6 +51,7 @@ pub fn build_http_router(
         .route("/audit/verify", get(audit_verify))
         .route("/queue", get(queue_snapshot))
         .route("/github/status", get(github_status))
+        .route("/admin/gc", post(run_gc))
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
         .with_state(state)
 }
@@ -80,6 +81,20 @@ async fn github_status(State(state): State<HttpState>) -> Json<Value> {
             Json(json!({ "enabled": true, "telemetry": t }))
         }
         None => Json(json!({ "enabled": false })),
+    }
+}
+
+async fn run_gc(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    match state.engine.cas.gc(7 * 24 * 3600).await {
+        Ok(stats) => Ok(Json(json!({ "status": "ok", "gc": stats }))),
+        Err(e) => Ok(Json(json!({ "status": "error", "error": e.to_string() }))),
     }
 }
 
