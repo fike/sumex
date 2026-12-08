@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sumex-runner
+  namespace: sumex-system
+spec:
+  selector:
+    matchLabels:
+      app: sumex-runner
+  template:
+    metadata:
+      labels:
+        app: sumex-runner
+    spec:
+      containers:
+        - name: sumex-runner
+          image: ghcr.io/sumex-dev/sumex-server:latest
+          args:
+            - "--grpc-addr=0.0.0.0:50051"
+            - "--http-addr=0.0.0.0:8080"
+            - "--data-dir=/var/lib/sumex"
+          ports:
+            - containerPort: 50051
+              name: grpc
+            - containerPort: 8080
+              name: http-mcp
+          securityContext:
+            privileged: false
+            capabilities:
+              add: ["SYS_PTRACE"]
+          volumeMounts:
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            - name: dev-fuse
+              mountPath: /dev/fuse
+            - name: sumex-cas
+              mountPath: /var/lib/sumex
+      volumes:
+        - name: dev-kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: dev-fuse
+          hostPath:
+            path: /dev/fuse
+            type: CharDevice
+        - name: sumex-cas
+          hostPath:
+            path: /var/lib/sumex
+            type: DirectoryOrCreate

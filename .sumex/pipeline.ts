@@ -1,0 +1,37 @@
+import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "sumex-self-ci",
+  steps: [
+    step("check", {
+      command: ["cargo", "check", "--workspace", "--message-format=json"],
+      inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      ast_early_cutoff: { enabled: true, languages: ["rust"] },
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
+    }),
+    step("clippy", {
+      depends_on: ["check"],
+      command: ["cargo", "clippy", "--workspace", "--all-targets"],
+      inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
+    }),
+    step("test-unit", {
+      depends_on: ["check"],
+      command: ["cargo", "test", "--workspace"],
+      inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      flakiness: { retry_on_fail: true, max_retries: 2 },
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
+    }),
+    step("sast-uirapia", {
+      command: ["/home/fike/.local/bin/uirapia", "scan", "."],
+      inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
+    }),
+  ],
+});

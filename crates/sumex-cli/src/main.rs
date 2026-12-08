@@ -1,0 +1,202 @@
+mod import_gha;
+mod tui;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::Command;
+use tonic::Request;
+use tonic::metadata::MetadataValue;
+
+pub mod pb {
+    tonic::include_proto!("sumex.v1");
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "sumex", about = "Sumex Agent-Native CI/CD CLI & TUI")]
+struct Cli {
+    #[arg(long, env = "SUMEX_SERVER", default_value = "http://127.0.0.1:50051")]
+    server: String,
+
+    #[arg(long, env = "SUMEX_AUTH_TOKEN")]
+    token: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Initialize a starter .sumex/pipeline.ts in the current repository
+    Init,
+    /// Send uncommitted local git diff to remote sumex-server for speculative execution
+    Run {
+        #[arg(long)]
+        repo_id: Option<String>,
+        #[arg(long)]
+        step: Vec<String>,
+        #[arg(long)]
+        tui: bool,
+    },
+    /// Import a GitHub Actions workflow (.github/workflows/*.yml) into .sumex/pipeline.ts
+    ImportGha {
+        #[arg(long, default_value = ".github/workflows/ci.yml")]
+        workflow: PathBuf,
+        #[arg(long, default_value = ".sumex/pipeline.ts")]
+        out: PathBuf,
+    },
+    /// Inspect status and distilled diagnostics for a run
+    Status { run_id: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Init => {
+            let dir = PathBuf::from(".sumex");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("pipeline.ts");
+            if path.exists() {
+                println!(".sumex/pipeline.ts already exists");
+                return Ok(());
+            }
+            std::fs::write(
+                &path,
+                r#"import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "default-ci",
+  steps: [
+    step("check", {
+      command: ["cargo", "check", "--workspace", "--message-format=json"],
+      inputs: ["Cargo.toml", "Cargo.lock", "**/*.rs"],
+      distiller: "cargo",
+    }),
+  ],
+});
+"#,
+            )?;
+            println!("Created {}", path.display());
+        }
+        Commands::Run { repo_id, step, tui } => {
+            let cwd = std::env::current_dir()?;
+            let repo = repo_id.unwrap_or_else(|| cwd.to_string_lossy().to_string());
+            let base_commit = git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
+            let unified_diff = git_output(&["diff", "HEAD"]).unwrap_or_default();
+
+            let mut client =
+                pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
+                    .await
+                    .with_context(|| format!("failed to connect to {}", cli.server))?;
+
+            let mut req = Request::new(pb::SubmitPatchRequest {
+                repo_id: repo,
+                base_commit,
+                unified_diff,
+                extra_files: vec![],
+                actor: Some(pb::Actor {
+                    kind: pb::actor::Kind::Human as i32,
+                    identity: std::env::var("USER").unwrap_or_else(|_| "human".into()),
+                    model_name: String::new(),
+                    model_version: String::new(),
+                    session_id: String::new(),
+                    origin_ref: String::new(),
+                }),
+                target_steps: step,
+                stage: "pre_pr".into(),
+                speculative_queue: false,
+                wait_for_completion: true,
+            });
+            attach_auth(&mut req, cli.token.as_deref())?;
+
+            let resp = client.submit_patch(req).await?.into_inner();
+            if tui {
+                tui::render_run_tui(&resp)?;
+            } else {
+                print_run_summary(&resp);
+            }
+            if resp.state != pb::RunState::Passed as i32 {
+                std::process::exit(1);
+            }
+        }
+        Commands::ImportGha { workflow, out } => {
+            let count = import_gha::import_github_actions(&workflow, &out)?;
+            println!(
+                "Imported {} steps from {} -> {}",
+                count,
+                workflow.display(),
+                out.display()
+            );
+        }
+        Commands::Status { run_id } => {
+            let mut client =
+                pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone()).await?;
+            let mut req = Request::new(pb::GetRunStatusRequest { run_id });
+            attach_auth(&mut req, cli.token.as_deref())?;
+            let resp = client.get_run_status(req).await?.into_inner();
+            println!(
+                "Run: {} | State: {:?} | patch_to_feedback: {} ms",
+                resp.run_id,
+                pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified),
+                resp.patch_to_feedback_ms
+            );
+            for s in &resp.steps {
+                println!(
+                    "  - {:<16} {:?} ({:?}, {} ms, exit={})",
+                    s.step_id,
+                    pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
+                    pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
+                    s.duration_ms,
+                    s.exit_code
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn attach_auth<T>(req: &mut Request<T>, token: Option<&str>) -> Result<()> {
+    if let Some(t) = token {
+        let val: MetadataValue<_> = format!("Bearer {t}").parse()?;
+        req.metadata_mut().insert("authorization", val);
+    }
+    Ok(())
+}
+
+fn git_output(args: &[&str]) -> Result<String> {
+    let out = Command::new("git").args(args).output()?;
+    if !out.status.success() {
+        anyhow::bail!("git {:?} failed", args);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+fn print_run_summary(resp: &pb::SubmitPatchResponse) {
+    let state = pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified);
+    println!(
+        "Sumex Run {} => {:?} ({} ms) | tree={}",
+        resp.run_id, state, resp.patch_to_feedback_ms, resp.virtual_tree_hash
+    );
+    if let Some(pol) = &resp.policy {
+        println!(
+            "Policy: risk={} decision={} violations={:?}",
+            pol.risk_level, pol.decision, pol.violations
+        );
+    }
+    for s in &resp.steps {
+        println!(
+            "  - {:<16} {:?} | cache={:?} | {} ms | exit={}",
+            s.step_id,
+            pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
+            pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
+            s.duration_ms,
+            s.exit_code
+        );
+    }
+    for dj in &resp.distilled_diagnostics_json {
+        println!("\nDistilled Diagnostics:\n{dj}");
+    }
+}

@@ -1,0 +1,18 @@
+services:
+  sumex-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "50051:50051" # gRPC ControlPlane
+      - "8080:8080"   # REST + MCP Streamable HTTP/SSE
+    environment:
+      - RUST_LOG=info,sumex=debug
+      - SUMEX_AUTH_TOKEN=dev-token
+    volumes:
+      - sumex-data:/var/lib/sumex
+    devices:
+      - "/dev/kvm:/dev/kvm"
+
+volumes:
+  sumex-data:

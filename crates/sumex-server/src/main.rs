@@ -1,0 +1,188 @@
+mod engine;
+mod github;
+mod grpc;
+mod mcp;
+
+use anyhow::Result;
+use clap::{Parser, ValueEnum};
+use engine::{SumexEngine, pb};
+use github::{GitHubConfig, GitHubPoller};
+use grpc::ControlPlaneService;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use sumex_core::CasStore;
+use sumex_distill::{EvalClient, EvalConfig};
+use sumex_policy::AuditLog;
+use sumex_runner::{FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, SandboxRunner};
+use tonic::transport::Server;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, ValueEnum)]
+enum RunnerBackend {
+    Local,
+    Firecracker,
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "sumex-server", about = "Sumex Agent-Native CI/CD Control Plane")]
+struct Args {
+    #[arg(long, env = "SUMEX_GRPC_ADDR", default_value = "0.0.0.0:50051")]
+    grpc_addr: SocketAddr,
+
+    #[arg(long, env = "SUMEX_HTTP_ADDR", default_value = "0.0.0.0:8080")]
+    http_addr: SocketAddr,
+
+    #[arg(long, env = "SUMEX_DATA_DIR", default_value = ".sumex-data")]
+    data_dir: PathBuf,
+
+    #[arg(long, env = "SUMEX_REPO_ROOT")]
+    repo_root: Option<PathBuf>,
+
+    #[arg(long, env = "SUMEX_AUTH_TOKEN")]
+    auth_token: Option<String>,
+
+    #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = RunnerBackend::Local)]
+    runner: RunnerBackend,
+
+    #[arg(long, env = "SUMEX_FC_BIN", default_value = "/tmp/sumex-bench/fc/firecracker")]
+    fc_bin: PathBuf,
+
+    #[arg(long, env = "SUMEX_FC_KERNEL", default_value = "/tmp/sumex-bench/fc/vmlinux")]
+    fc_kernel: PathBuf,
+
+    #[arg(long, env = "SUMEX_FC_ROOTFS", default_value = "/tmp/sumex-bench/fc/rootfs.ext4")]
+    fc_rootfs: PathBuf,
+
+    #[arg(long, env = "SUMEX_FC_SNAPSHOT_DIR", default_value = "/tmp/sumex-fc-snaps")]
+    fc_snapshot_dir: PathBuf,
+
+    /// Optional OpenAI-compatible base URL for LLM-as-a-Judge evals (e.g. local vLLM/Ollama)
+    #[arg(long, env = "SUMEX_EVAL_ENDPOINT")]
+    eval_endpoint: Option<String>,
+
+    #[arg(long, env = "SUMEX_EVAL_MODEL", default_value = "default-judge")]
+    eval_model: String,
+
+    #[arg(long, env = "SUMEX_EVAL_API_KEY")]
+    eval_api_key: Option<String>,
+
+    /// GitHub repositories to monitor via outbound ETag polling (repeatable, e.g. `fike/uirapia`)
+    #[arg(long = "github-repo", env = "SUMEX_GITHUB_REPOS", value_delimiter = ',')]
+    github_repos: Vec<String>,
+
+    /// GitHub PAT / `gh auth token` for outbound polling & Commit Status updates
+    #[arg(long, env = "GITHUB_TOKEN")]
+    github_token: Option<String>,
+
+    /// Outbound polling interval in seconds (uses If-None-Match ETag; 304s don't burn rate limit)
+    #[arg(long, env = "SUMEX_GITHUB_POLL_SECS", default_value_t = 15)]
+    github_poll_secs: u64,
+
+    /// GitHub API base URL (override for GitHub Enterprise or local tests)
+    #[arg(long, env = "SUMEX_GITHUB_API_URL", default_value = "https://api.github.com")]
+    github_api_url: String,
+
+    /// Git clone base URL or local directory (override for local tests)
+    #[arg(long, env = "SUMEX_GITHUB_CLONE_URL", default_value = "https://github.com")]
+    github_clone_url: String,
+
+    /// If set, logs GitHub Commit Status updates without posting them to GitHub
+    #[arg(long, env = "SUMEX_GITHUB_DRY_RUN", default_value_t = false)]
+    github_dry_run: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let cas = CasStore::open(&args.data_dir).await?;
+    let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
+
+    let eval_client = args.eval_endpoint.as_ref().map(|base_url| {
+        EvalClient::new(EvalConfig {
+            base_url: base_url.clone(),
+            model: args.eval_model.clone(),
+            api_key: args.eval_api_key.clone(),
+        })
+    });
+
+    let runner: Arc<dyn SandboxRunner> = match args.runner {
+        RunnerBackend::Local => Arc::new(LocalIsolatedRunner),
+        RunnerBackend::Firecracker => {
+            let cfg = FirecrackerConfig {
+                firecracker_bin: args.fc_bin.clone(),
+                kernel_path: args.fc_kernel.clone(),
+                rootfs_path: args.fc_rootfs.clone(),
+                snapshot_dir: args.fc_snapshot_dir.clone(),
+                ..FirecrackerConfig::default()
+            };
+            let fc = FirecrackerRunner::new(cfg);
+            fc.ensure_snapshot().await?;
+            Arc::new(fc)
+        }
+    };
+
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        runner.clone(),
+        args.repo_root.clone(),
+        args.auth_token.clone(),
+        audit_log,
+        eval_client,
+    ));
+
+    let github_poller = if !args.github_repos.is_empty() {
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: args.github_repos.clone(),
+                token: args.github_token.clone(),
+                poll_interval_secs: args.github_poll_secs,
+                api_base_url: args.github_api_url.clone(),
+                git_clone_base_url: args.github_clone_url.clone(),
+                mirrors_dir: args.data_dir.join("mirrors"),
+                dry_run_status: args.github_dry_run,
+            },
+            engine.clone(),
+        ));
+        poller.clone().spawn();
+        Some(poller)
+    } else {
+        None
+    };
+
+    let grpc_service = pb::control_plane_server::ControlPlaneServer::new(
+        ControlPlaneService::new(engine.clone()),
+    );
+    let http_router = mcp::build_http_router(engine.clone(), github_poller);
+
+    info!(
+        grpc_addr = %args.grpc_addr,
+        http_addr = %args.http_addr,
+        runner = runner.backend_name(),
+        eval_enabled = args.eval_endpoint.is_some(),
+        github_repos = ?args.github_repos,
+        data_dir = %args.data_dir.display(),
+        "starting sumex-server (gRPC + MCP Streamable HTTP/SSE)"
+    );
+
+    let grpc_fut = Server::builder()
+        .add_service(grpc_service)
+        .serve(args.grpc_addr);
+
+    let listener = tokio::net::TcpListener::bind(args.http_addr).await?;
+    let http_fut = axum::serve(listener, http_router);
+
+    tokio::try_join!(
+        async { grpc_fut.await.map_err(anyhow::Error::from) },
+        async { http_fut.await.map_err(anyhow::Error::from) }
+    )?;
+
+    Ok(())
+}

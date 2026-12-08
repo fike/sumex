@@ -1,0 +1,17 @@
+[Unit]
+Description=Sumex Control Plane & Runner Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sumex
+Group=kvm
+ExecStart=/usr/local/bin/sumex-server --grpc-addr 0.0.0.0:50051 --http-addr 0.0.0.0:8080 --data-dir /var/lib/sumex
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+AmbientCapabilities=CAP_SYS_PTRACE
+
+[Install]
+WantedBy=multi-user.target

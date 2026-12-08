@@ -1,0 +1,359 @@
+use crate::engine::{PatchSubmission, SumexEngine};
+use crate::github::GitHubPoller;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::stream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::sync::Arc;
+use sumex_core::{FileDelta, FileDeltaOp};
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: String,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct HttpState {
+    pub engine: Arc<SumexEngine>,
+    pub github_poller: Option<Arc<GitHubPoller>>,
+}
+
+pub fn build_http_router(
+    engine: Arc<SumexEngine>,
+    github_poller: Option<Arc<GitHubPoller>>,
+) -> Router {
+    let state = HttpState {
+        engine,
+        github_poller,
+    };
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/audit/verify", get(audit_verify))
+        .route("/queue", get(queue_snapshot))
+        .route("/github/status", get(github_status))
+        .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
+        .with_state(state)
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "status": "ok", "service": "sumex-server", "version": "0.1.0" }))
+}
+
+async fn audit_verify(State(state): State<HttpState>) -> Json<Value> {
+    let audit = state.engine.audit_log.lock().await;
+    match audit.verify_chain() {
+        Ok((valid, entries)) => Json(json!({ "valid": valid, "entries": entries })),
+        Err(e) => Json(json!({ "valid": false, "error": e.to_string() })),
+    }
+}
+
+async fn queue_snapshot(State(state): State<HttpState>) -> Json<Value> {
+    let mq = state.engine.merge_queue.lock().await;
+    let (active, merged, rejected) = mq.snapshot();
+    Json(json!({ "active": active, "merged": merged, "rejected": rejected }))
+}
+
+async fn github_status(State(state): State<HttpState>) -> Json<Value> {
+    match &state.github_poller {
+        Some(p) => {
+            let t = p.telemetry.read().await.clone();
+            Json(json!({ "enabled": true, "telemetry": t }))
+        }
+        None => Json(json!({ "enabled": false })),
+    }
+}
+
+async fn handle_mcp_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    let initial = stream::once(async {
+        Ok(Event::default()
+            .event("endpoint")
+            .data("/mcp"))
+    });
+    Sse::new(initial).keep_alive(KeepAlive::default())
+}
+
+async fn handle_mcp_post(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<JsonRpcRequest>,
+) -> Result<Json<JsonRpcResponse>, StatusCode> {
+    let engine = &state.engine;
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    if !engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let id = req.id.clone().unwrap_or(Value::Null);
+    let resp = match req.method.as_str() {
+        "initialize" => ok_resp(
+            id,
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "sumex-mcp", "version": "0.1.0" }
+            }),
+        ),
+        "notifications/initialized" => ok_resp(id, json!({})),
+        "tools/list" => ok_resp(id, json!({ "tools": mcp_tool_definitions() })),
+        "tools/call" => {
+            let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
+            match dispatch_tool(&engine, name, args).await {
+                Ok(payload) => ok_resp(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }],
+                        "structuredContent": payload,
+                        "isError": false
+                    }),
+                ),
+                Err(msg) => ok_resp(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }),
+                ),
+            }
+        }
+        other => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(json!({ "code": -32601, "message": format!("method not found: {other}") })),
+        },
+    };
+
+    Ok(Json(resp))
+}
+
+fn ok_resp(id: Value, result: Value) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: Some(result),
+        error: None,
+    }
+}
+
+async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<Value, String> {
+    match name {
+        "submit_patch" => {
+            let repo_id = args
+                .get("repo_id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing required field: repo_id")?
+                .to_string();
+            let base_commit = args
+                .get("base_commit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("HEAD")
+                .to_string();
+            let unified_diff = args
+                .get("unified_diff")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let mut extra_files = Vec::new();
+            if let Some(arr) = args.get("extra_files").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let path = item
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .ok_or("extra_files item missing path")?
+                        .to_string();
+                    let op = match item.get("op").and_then(|v| v.as_str()) {
+                        Some("delete") => FileDeltaOp::Delete,
+                        _ => FileDeltaOp::Upsert,
+                    };
+                    let content = item
+                        .get("content_utf8")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .as_bytes()
+                        .to_vec();
+                    extra_files.push(FileDelta { path, op, content });
+                }
+            }
+
+            let target_steps = args
+                .get("target_steps")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let actor_obj = args.get("actor");
+            let actor = sumex_policy::AuditActor {
+                kind: "AGENT".into(),
+                identity: actor_obj
+                    .and_then(|a| a.get("agent_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mcp-agent")
+                    .to_string(),
+                model_name: actor_obj
+                    .and_then(|a| a.get("model"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                model_version: None,
+                session_id: actor_obj
+                    .and_then(|a| a.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                origin_ref: actor_obj
+                    .and_then(|a| a.get("origin_ref"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            let speculative_queue = args
+                .get("speculative_queue")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let res = engine
+                .execute_patch(PatchSubmission {
+                    repo_id,
+                    base_commit,
+                    unified_diff,
+                    extra_files,
+                    actor,
+                    target_steps,
+                    speculative_queue,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+
+            Ok(json!({
+                "run_id": res.run_id,
+                "state": res.state,
+                "virtual_tree_hash": res.virtual_tree_hash,
+                "patch_to_feedback_ms": res.patch_to_feedback_ms,
+                "policy": res.policy,
+                "steps": res.steps,
+                "provenance_cas_hash": res.provenance_cas_hash,
+                "eval_verdicts": res.eval_verdicts,
+                "diagnostics_available": !res.diagnostics.is_empty(),
+                "inline_diagnostics": res.diagnostics,
+            }))
+        }
+        "get_run_status" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing required field: run_id")?;
+            let run = engine
+                .get_run(run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("run '{run_id}' not found"))?;
+            Ok(json!({
+                "run_id": run.run_id,
+                "state": run.state,
+                "patch_to_feedback_ms": run.patch_to_feedback_ms,
+                "policy": run.policy,
+                "steps": run.steps,
+                "diagnostics_available": !run.diagnostics.is_empty(),
+            }))
+        }
+        "get_distilled_diagnostics" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing required field: run_id")?;
+            let step_filter = args.get("step_id").and_then(|v| v.as_str());
+            let run = engine
+                .get_run(run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("run '{run_id}' not found"))?;
+            let diags: Vec<_> = run
+                .diagnostics
+                .into_iter()
+                .filter(|d| step_filter.map(|s| d.step_id == s).unwrap_or(true))
+                .collect();
+            Ok(json!({ "run_id": run_id, "diagnostics": diags }))
+        }
+        other => Err(format!("unknown MCP tool: {other}")),
+    }
+}
+
+fn mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "submit_patch",
+            "description": "Submit a unified diff / patch over a base_commit for sub-second speculative CI validation and distilled diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["repo_id", "base_commit", "unified_diff"],
+                "properties": {
+                    "repo_id": { "type": "string" },
+                    "base_commit": { "type": "string" },
+                    "unified_diff": { "type": "string" },
+                    "extra_files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "op"],
+                            "properties": {
+                                "path": { "type": "string" },
+                                "op": { "type": "string", "enum": ["upsert", "delete"] },
+                                "content_utf8": { "type": "string" }
+                            }
+                        }
+                    },
+                    "target_steps": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "get_run_status",
+            "description": "Fetch the current execution status, cache hit telemetry, and policy decision for a run.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "get_distilled_diagnostics",
+            "description": "Retrieve token-optimized structured JSON diagnostics with code context for failed steps.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "step_id": { "type": "string" },
+                    "max_diagnostics": { "type": "integer", "default": 10 }
+                }
+            }
+        }
+    ])
+}

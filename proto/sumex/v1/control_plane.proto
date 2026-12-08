@@ -1,0 +1,161 @@
+syntax = "proto3";
+
+package sumex.v1;
+
+service ControlPlane {
+  // Submits only the local diff/patch over a base_commit for remote speculative execution.
+  rpc SubmitPatch(SubmitPatchRequest) returns (SubmitPatchResponse);
+
+  // Streams real-time DAG events, cache hits, logs, and distilled diagnostics.
+  rpc StreamRunEvents(StreamRunEventsRequest) returns (stream RunEvent);
+
+  // Returns the current status snapshot for a given run.
+  rpc GetRunStatus(GetRunStatusRequest) returns (GetRunStatusResponse);
+}
+
+message Actor {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_HUMAN = 1;
+    KIND_AGENT = 2;
+  }
+  Kind kind = 1;
+  string identity = 2;
+  string model_name = 3;
+  string model_version = 4;
+  string session_id = 5;
+  string origin_ref = 6;
+}
+
+message FileDelta {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    OP_UPSERT = 1;
+    OP_DELETE = 2;
+  }
+  string path = 1;
+  Op op = 2;
+  bytes content = 3;
+  uint32 mode = 4;
+}
+
+message SubmitPatchRequest {
+  string repo_id = 1;
+  string base_commit = 2;
+  string unified_diff = 3;
+  repeated FileDelta extra_files = 4;
+  Actor actor = 5;
+  repeated string target_steps = 6;
+  string stage = 7;
+  bool speculative_queue = 8;
+  bool wait_for_completion = 9;
+}
+
+message SubmitPatchResponse {
+  string run_id = 1;
+  string virtual_tree_hash = 2;
+  RunState state = 3;
+  PolicySummary policy = 4;
+  uint64 accepted_at_unix_ms = 5;
+  uint64 patch_to_feedback_ms = 6;
+  repeated StepSummary steps = 7;
+  repeated string distilled_diagnostics_json = 8;
+}
+
+message StreamRunEventsRequest {
+  string run_id = 1;
+  bool include_raw_logs = 2;
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_QUEUED = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_PASSED = 3;
+  RUN_STATE_FAILED = 4;
+  RUN_STATE_BLOCKED_BY_POLICY = 5;
+  RUN_STATE_CANCELLED = 6;
+}
+
+enum CacheHitKind {
+  CACHE_HIT_NONE = 0;
+  CACHE_HIT_EXACT_CAS = 1;
+  CACHE_HIT_AST_EARLY_CUTOFF = 2;
+}
+
+message PolicySummary {
+  string risk_level = 1;
+  string decision = 2;
+  repeated string violations = 3;
+  double blast_radius_score = 4;
+}
+
+message StepSummary {
+  string step_id = 1;
+  RunState state = 2;
+  CacheHitKind cache_hit = 3;
+  uint64 duration_ms = 4;
+  int32 exit_code = 5;
+  bool flaky_detected = 6;
+  string raw_log_cas_hash = 7;
+}
+
+message RunEvent {
+  string run_id = 1;
+  uint64 timestamp_unix_ms = 2;
+  oneof payload {
+    StepStartedEvent step_started = 10;
+    StepFinishedEvent step_finished = 11;
+    StepLogChunkEvent log_chunk = 12;
+    DiagnosticsReadyEvent diagnostics_ready = 13;
+    PolicyEvaluatedEvent policy_evaluated = 14;
+    RunCompletedEvent run_completed = 15;
+  }
+}
+
+message StepStartedEvent {
+  string step_id = 1;
+  string runner_backend = 2;
+  uint64 vm_boot_ms = 3;
+}
+
+message StepFinishedEvent {
+  StepSummary summary = 1;
+}
+
+message StepLogChunkEvent {
+  string step_id = 1;
+  bool is_stderr = 2;
+  bytes chunk = 3;
+}
+
+message DiagnosticsReadyEvent {
+  string step_id = 1;
+  string distilled_json = 2;
+  double compression_ratio = 3;
+}
+
+message PolicyEvaluatedEvent {
+  PolicySummary policy = 1;
+}
+
+message RunCompletedEvent {
+  RunState final_state = 1;
+  uint64 patch_to_feedback_ms = 2;
+  repeated StepSummary steps = 3;
+  PolicySummary policy = 4;
+  string provenance_cas_hash = 5;
+}
+
+message GetRunStatusRequest {
+  string run_id = 1;
+}
+
+message GetRunStatusResponse {
+  string run_id = 1;
+  RunState state = 2;
+  uint64 patch_to_feedback_ms = 3;
+  repeated StepSummary steps = 4;
+  PolicySummary policy = 5;
+  repeated string distilled_diagnostics_json = 6;
+}
