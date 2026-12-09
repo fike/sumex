@@ -11,7 +11,7 @@ Single-node execution scales vertically up to one host's CPU, memory, and local 
 
 1. **Pool A — Warm Long-Lived Workers (`RemoteWorkerPoolRunner`):**
    - Persistent `sumex-worker` Pods with isolated local L1 CAS (`emptyDir` / NVMe), avoiding shared filesystems (`RWX` NFS/EFS).
-   - **Consistent Hashing (`ConsistentHashRing`, 64 virtual nodes):** routes a `repo_id` preferentially to the same worker so incremental runs only transfer modified SHA-256 blobs over gRPC (`FetchBlobs`).
+   - **Consistent Hashing (`ConsistentHashRing`, 64 virtual nodes) + Least-Loaded (`(load_milli, ring_rank)`):** routes sequential runs for a `repo_id` back to the same affinity worker (`blobs_fetched = 1`), while spreading parallel wave steps evenly (`2 / 3 / 2`) across free peer Pods instead of packing all slots onto Pod #1.
    - **Singleflight L1 Coalescing (`fetch_lock`) & Atomic Slot Spillover:** concurrent wave steps landing on a cold worker coalesce blob transfers (1× download instead of N×), and waves exceeding a worker's `max_slots` spill immediately along the ring to peer Pods.
    - **Firecracker Tier on Bare-Metal / Nested KVM Nodes:** `sumex-worker --runner firecracker` provides hardware KVM isolation (`~50 ms` E2E, `~5 ms` snapshot boot) inside Pool A when `/dev/kvm` is exposed to the Pod.
 
@@ -78,7 +78,29 @@ Workload: `compass`, `gate`, `hermes` (Go 1.24), `butler` (Node/TS + 65 Jest tes
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | **GitHub Actions (`ubuntu-latest`)** | 85.0 s | 415.0 s | 98.0 s | 256.0 s | Baseline |
 | **Sumex Monolítico (`OverlayIsolatedRunner`)** | **24.43 s** (`3.5×` faster) | **60.00 s** | **0.85 s** (`115.3×` faster) | **0.61 s** | `WorkspaceFileIndex` + 5 `EXACT_CAS` + 1 `AST_EARLY_CUTOFF` |
-| **Sumex Distribuído K8s (3 Pods, single-node test)** | **69.81 s** (`1.2×` faster) | **177.47 s** | **0.94 s** (`104.7×` faster) | **0.57 s** | Cold: `9,966` blobs (`fetch_lock` coalesced); Warm: **`1` blob fetched / `3,381` L1 hits (99.97%)** |
+| **Sumex Distribuído K8s (`3` Pods × `max_slots=3`, *Least-Loaded*)** | **32.18 s** (`2.6×` faster) | **106.27 s** | **0.92 s** (`106.5×` faster) | **0.56 s** | Cold: `9,966` blobs (`2/3/2` spread, `fetch_lock`); Warm: **`1` blob / `3,381` L1 hits (99.97%)** |
+
+### Suite C: Horizontal Concurrency Bottleneck & Multi-PR Swarm (CharlesCD, `4 vCPUs/Pod`, `max_slots=1`)
+
+#### C1 — Single-Run Cold Scaling (`1 → 2 → 4 → 7` Pods × `4 vCPUs`) vs Monolithic `4 vCPU` (`CPUQuota=400%`)
+
+| Topology | Total vCPUs | Wall-Clock (Cold) | Tempo total dos jobs | Peak In-Flight / Queued | Speedup vs K8s `1W` | Speedup vs Monolithic `4 vCPU` |
+| :--- | :---: | ---: | ---: | :---: | :---: | :---: |
+| **Monolithic `4 vCPU` (`CPUQuota=400%`)** | 4 | **74.48 s** | 183.43 s | — | — | 1.00× |
+| **K8s `1` Worker (`max_slots=1`)** | 4 | **92.65 s** | 90.81 s | `1 / 6` | 1.00× | 0.80× |
+| **K8s `2` Workers (`max_slots=1`)** | 8 | **47.31 s** | 90.11 s | `2 / 5` | **1.96×** | **1.57×** |
+| **K8s `4` Workers (`max_slots=1`)** | 16 | **51.12 s** | 93.86 s | `4 / 3` | **1.81×** | **1.46×** |
+| **K8s `7` Workers (`max_slots=1`)** | 28 | **49.69 s** | 109.31 s | `7 / 0` | **1.86×** | **1.50×** |
+
+*Amdahl's Law in practice:* on a 4-vCPU worker, `butler` (`44.1–49.9 s`) sets the single-PR critical-path floor once concurrency reaches `2` workers (`47.31 s`, `1.57×` faster than a 4-vCPU monolithic node). Beyond 2 workers, extra cluster capacity converts directly into **multi-PR throughput** (`C2`).
+
+#### C2 — Simultaneous 4-PR Swarm (`compass`, `gate`, `hermes`, `villager` + 4 × `sast-uirapia` = 8 Concurrent Jobs)
+
+| Topology | Swarm Wall-Clock (4 PRs) | Avg Latency per PR | Max PR Latency | Peak Queued Steps | Avg PR Speedup vs `1W` |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **K8s `1` Worker (`4 vCPUs`, `max_slots=1`)** | **13.99 s** | **9.42 s** | 13.98 s | 7 | 1.00× |
+| **K8s `4` Workers (`16 vCPUs`, `max_slots=1`)** | **8.02 s** | **3.64 s** | 7.79 s | 4 | **2.59×** *(throughput `1.75×`)* |
+| **K8s `7` Workers (`28 vCPUs`, `max_slots=1`)** | **11.21 s** | **6.21 s** | 10.97 s | 1 | **1.52×** *(cold `GOCACHE` on newly joined pods)* |
 
 > [!NOTE]
-> Em cluster single-node no laboratório, o Cold Run distribuído (`69.81 s`) sofre contenção de CPU entre os 3 Pods compartilhando a mesma máquina durante builds Maven/Kotlin (`moove` e `villager`). Em clusters Kubernetes multi-nó reais, cada Pod ocupa CPU/NVMe dedicados, aproximando o Cold Run do desempenho por nó enquanto mantém **`~0.94 s`** no Warm + AST distribuído.
+> Mounting `/etc/ld.so.cache` (`java -version` `11.0s → 0.26s`) and `/root/.m2/repository` (`villager` `65–75s → 7.05–9.34s`, `moove` `69–96s → 18.5–23.2s`) eliminated container cold-start artifacts, cutting 3-Pod K8s Cold Run from `69.81 s` down to **`32.18 s`**.

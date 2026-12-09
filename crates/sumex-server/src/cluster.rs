@@ -254,17 +254,30 @@ impl WorkerRegistry {
         let ring = ConsistentHashRing::rebuild(&pool_ids);
         let candidates = ring.preference_order(repo_id);
 
-        for wid in candidates {
-            if let Some(w) = guard.get_mut(&wid)
-                && w.in_flight < w.max_slots
-            {
-                w.in_flight += 1;
-                return Some(WorkerSlotLease {
-                    registry: self.clone(),
-                    worker_id: wid,
-                    endpoint: w.endpoint.clone(),
-                });
-            }
+        let chosen = candidates
+            .into_iter()
+            .enumerate()
+            .filter_map(|(rank, wid)| {
+                let w = guard.get(&wid)?;
+                if w.in_flight < w.max_slots {
+                    let load_milli =
+                        (u64::from(w.in_flight) * 1024) / u64::from(w.max_slots.max(1));
+                    Some((load_milli, rank, wid))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(load_milli, rank, _)| (*load_milli, *rank));
+
+        if let Some((_, _, wid)) = chosen
+            && let Some(w) = guard.get_mut(&wid)
+        {
+            w.in_flight += 1;
+            return Some(WorkerSlotLease {
+                registry: self.clone(),
+                worker_id: wid,
+                endpoint: w.endpoint.clone(),
+            });
         }
         None
     }
@@ -941,7 +954,7 @@ impl RemoteWorkerPoolRunner {
             registry,
             pool: pool.into(),
             control_plane_advertise_url: control_plane_advertise_url.into(),
-            wait_timeout: Duration::from_secs(60),
+            wait_timeout: Duration::from_secs(300),
             channels: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -1727,5 +1740,63 @@ mod tests {
         assert_eq!(snap.queued_steps, 0);
         assert!(registry.deregister_worker(&w1_id));
         assert!(!registry.deregister_worker(&w1_id));
+    }
+
+    #[tokio::test]
+    async fn try_reserve_slot_balances_parallel_load_and_preserves_sequential_affinity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        for name in ["worker-a", "worker-b", "worker-c"] {
+            registry.register_worker(&pb::RegisterWorkerRequest {
+                worker_id: name.into(),
+                endpoint: format!("http://127.0.0.1:5000{name}"),
+                pool: "warm".into(),
+                backend: "local_isolated".into(),
+                max_slots: 3,
+            });
+        }
+
+        // Parallel acquisitions for the same repo spread across all 3 workers (1/1/1 instead of 3/0/0)
+        let l1 = registry
+            .acquire_worker_slot("warm", "org/monorepo", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let l2 = registry
+            .acquire_worker_slot("warm", "org/monorepo", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let l3 = registry
+            .acquire_worker_slot("warm", "org/monorepo", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let parallel_set: HashSet<String> = [
+            l1.worker_id.clone(),
+            l2.worker_id.clone(),
+            l3.worker_id.clone(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(parallel_set.len(), 3);
+        let primary_worker = l1.worker_id.clone();
+
+        drop(l1);
+        drop(l2);
+        drop(l3);
+
+        // Sequential acquisitions when idle always return to the same Consistent Hashing affinity worker
+        let seq1 = registry
+            .acquire_worker_slot("warm", "org/monorepo", Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(seq1.worker_id, primary_worker);
+        drop(seq1);
+
+        let seq2 = registry
+            .acquire_worker_slot("warm", "org/monorepo", Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(seq2.worker_id, primary_worker);
     }
 }
