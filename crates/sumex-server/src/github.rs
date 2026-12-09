@@ -2845,6 +2845,11 @@ export default definePipeline({
                     exit_code: 1,
                     flaky_detected: false,
                     raw_log_cas_hash: compiled_hash,
+                    runner_backend: "local_isolated".into(),
+                    vm_boot_ms: 0,
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
                 },
                 RunStepResult {
                     step_id: "zero-pii-gate".into(),
@@ -2854,6 +2859,11 @@ export default definePipeline({
                     exit_code: 1,
                     flaky_detected: false,
                     raw_log_cas_hash: generic_hash,
+                    runner_backend: "local_isolated".into(),
+                    vm_boot_ms: 0,
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
                 },
             ],
             diagnostics: vec![DistilledDiagnostics {

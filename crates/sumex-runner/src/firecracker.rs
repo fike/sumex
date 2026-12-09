@@ -348,6 +348,9 @@ impl SandboxRunner for FirecrackerRunner {
                 duration_ms,
                 vm_boot_ms,
                 runner_backend: self.backend_name().to_string(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
             })
         }
         .await;

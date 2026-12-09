@@ -1,24 +1,24 @@
-mod engine;
-mod github;
-mod grpc;
-mod mcp;
-mod scheduler;
-
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use engine::{SumexEngine, pb};
-use github::{GitHubAppAuth, GitHubConfig, GitHubPoller};
-use grpc::ControlPlaneService;
-use scheduler::PipelineScheduler;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use sumex_core::CasStore;
 use sumex_distill::{EvalClient, EvalConfig};
 use sumex_policy::{AuditLog, SecretVault};
 use sumex_runner::{
     FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner,
 };
+use sumex_server::cluster::{
+    K8sSandboxConfig, K8sSandboxPoolRunner, RemoteWorkerPoolRunner, TieredClusterRunner,
+    WorkerRegistry, WorkerRegistryGrpcService,
+};
+use sumex_server::engine::{SumexEngine, pb};
+use sumex_server::github::{GitHubAppAuth, GitHubConfig, GitHubPoller};
+use sumex_server::grpc::ControlPlaneService;
+use sumex_server::mcp;
+use sumex_server::scheduler::PipelineScheduler;
 use tonic::transport::Server;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +28,8 @@ enum RunnerBackend {
     Local,
     Overlay,
     Firecracker,
+    Cluster,
+    K8sSandbox,
 }
 
 #[derive(Parser, Debug)]
@@ -159,6 +161,91 @@ struct Args {
     /// Pipeline cron/interval scheduler tick period in seconds (0 disables)
     #[arg(long, env = "SUMEX_SCHEDULER_TICK_SECS", default_value_t = 30)]
     scheduler_tick_secs: u64,
+
+    /// Remote worker Pool A name used when `--runner cluster`
+    #[arg(long, env = "SUMEX_CLUSTER_POOL", default_value = "warm")]
+    cluster_pool: String,
+
+    /// Control Plane gRPC URL advertised to remote workers for FetchBlobs
+    #[arg(long, env = "SUMEX_CONTROL_PLANE_ADVERTISE_URL")]
+    control_plane_advertise_url: Option<String>,
+
+    /// Optional Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods
+    #[arg(long, env = "SUMEX_K8S_API_URL")]
+    k8s_api_url: Option<String>,
+
+    #[arg(long, env = "SUMEX_K8S_NAMESPACE", default_value = "default")]
+    k8s_namespace: String,
+
+    /// `SandboxWarmPool` name in Kubernetes for ephemeral Kata steps
+    #[arg(long, env = "SUMEX_K8S_WARM_POOL")]
+    k8s_warm_pool: Option<String>,
+
+    #[arg(long, env = "SUMEX_K8S_TOKEN")]
+    k8s_token: Option<String>,
+
+    #[arg(long, env = "SUMEX_K8S_TOKEN_FILE")]
+    k8s_token_file: Option<PathBuf>,
+
+    #[arg(long, env = "SUMEX_K8S_CA_CERT")]
+    k8s_ca_cert: Option<PathBuf>,
+
+    #[arg(long, env = "SUMEX_K8S_WORKER_PORT", default_value_t = 50052)]
+    k8s_worker_port: u16,
+}
+
+fn default_advertise_url(explicit: Option<String>, grpc_addr: SocketAddr) -> String {
+    if let Some(url) = explicit
+        && !url.trim().is_empty()
+    {
+        return url;
+    }
+    let host = if grpc_addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        grpc_addr.ip().to_string()
+    };
+    format!("http://{host}:{}", grpc_addr.port())
+}
+
+fn build_optional_k8s_runner(
+    args: &Args,
+    advertise_url: &str,
+    registry: &Arc<WorkerRegistry>,
+) -> Result<Option<Arc<dyn SandboxRunner>>> {
+    let (Some(api_url), Some(warm_pool)) = (&args.k8s_api_url, &args.k8s_warm_pool) else {
+        return Ok(None);
+    };
+    let bearer_token = if let Some(tok) = &args.k8s_token {
+        tok.trim().to_string()
+    } else if let Some(path) = &args.k8s_token_file {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("read K8s token file {}", path.display()))?
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    let ca_cert_pem = match &args.k8s_ca_cert {
+        Some(path) => Some(
+            std::fs::read(path).with_context(|| format!("read K8s CA cert {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let k8s_runner = K8sSandboxPoolRunner::new(
+        K8sSandboxConfig {
+            api_url: api_url.clone(),
+            namespace: args.k8s_namespace.clone(),
+            warm_pool: warm_pool.clone(),
+            bearer_token,
+            ca_cert_pem,
+            worker_port: args.k8s_worker_port,
+            control_plane_advertise_url: advertise_url.to_string(),
+            claim_timeout: Duration::from_secs(30),
+        },
+        registry.clone(),
+    )?;
+    Ok(Some(Arc::new(k8s_runner)))
 }
 
 #[tokio::main]
@@ -182,6 +269,10 @@ async fn main() -> Result<()> {
         })
     });
 
+    let worker_registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+    let advertise_url =
+        default_advertise_url(args.control_plane_advertise_url.clone(), args.grpc_addr);
+
     let runner: Arc<dyn SandboxRunner> = match args.runner {
         RunnerBackend::Local => Arc::new(LocalIsolatedRunner),
         RunnerBackend::Overlay => Arc::new(OverlayIsolatedRunner),
@@ -198,17 +289,35 @@ async fn main() -> Result<()> {
             fc.ensure_snapshot().await?;
             Arc::new(fc)
         }
+        RunnerBackend::Cluster => {
+            let warm_pool: Arc<dyn SandboxRunner> = Arc::new(RemoteWorkerPoolRunner::new(
+                worker_registry.clone(),
+                args.cluster_pool.clone(),
+                advertise_url.clone(),
+            ));
+            let ephemeral_pool =
+                build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?;
+            Arc::new(TieredClusterRunner::new(warm_pool, ephemeral_pool))
+        }
+        RunnerBackend::K8sSandbox => {
+            build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?.context(
+                "--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox",
+            )?
+        }
     };
 
-    let engine = Arc::new(SumexEngine::new(
-        cas,
-        runner.clone(),
-        args.repo_root.clone(),
-        args.auth_token.clone(),
-        audit_log,
-        eval_client,
-        secrets,
-    ));
+    let engine = Arc::new(
+        SumexEngine::new(
+            cas,
+            runner.clone(),
+            args.repo_root.clone(),
+            args.auth_token.clone(),
+            audit_log,
+            eval_client,
+            secrets,
+        )
+        .with_worker_registry(worker_registry.clone()),
+    );
     engine.spawn_periodic_gc(args.gc_interval_secs, args.gc_max_age_secs);
 
     let mirrors_dir = args.data_dir.join("mirrors");
@@ -262,6 +371,12 @@ async fn main() -> Result<()> {
 
     let grpc_service =
         pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()));
+    let worker_registry_service =
+        pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+            WorkerRegistryGrpcService::new(worker_registry),
+        )
+        .max_decoding_message_size(64 * 1024 * 1024)
+        .max_encoding_message_size(64 * 1024 * 1024);
     let http_router = mcp::build_http_router(engine.clone(), github_poller, Some(scheduler));
 
     info!(
@@ -276,6 +391,7 @@ async fn main() -> Result<()> {
 
     let grpc_fut = Server::builder()
         .add_service(grpc_service)
+        .add_service(worker_registry_service)
         .serve(args.grpc_addr);
 
     let listener = tokio::net::TcpListener::bind(args.http_addr).await?;

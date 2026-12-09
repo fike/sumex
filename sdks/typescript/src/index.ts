@@ -1,6 +1,7 @@
 export type Stage = "pre_pr" | "post_merge" | "post_pr" | "release" | "scheduled" | "eval";
 export type CachePolicy = "read_write" | "read_only" | "disabled";
 export type DistillerKind = "auto" | "cargo" | "tsc" | "pytest" | "go" | "generic";
+export type IsolationTier = "auto" | "warm" | "ephemeral_vm";
 
 export interface ScheduleSpec {
   cron?: string;
@@ -37,6 +38,7 @@ export interface StepInput {
   flakiness?: FlakinessConfig;
   resources?: ResourceLimits;
   distiller?: DistillerKind;
+  isolation?: IsolationTier;
 }
 
 export interface StepSpec extends StepInput {

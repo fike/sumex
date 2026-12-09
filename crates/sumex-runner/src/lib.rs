@@ -5,6 +5,7 @@ pub use firecracker::{FirecrackerConfig, FirecrackerRunner};
 pub use overlay::{OverlayBackend, OverlayMount};
 
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -22,6 +23,15 @@ pub enum RunnerError {
     TimedOut { step: String, timeout_ms: u64 },
     #[error("firecracker backend error: {0}")]
     Firecracker(String),
+    #[error("remote runner error: {0}")]
+    Remote(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StepDispatchContext {
+    pub repo_id: String,
+    pub risk_level: String,
+    pub file_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +42,9 @@ pub struct StepExecutionOutput {
     pub duration_ms: u64,
     pub vm_boot_ms: u64,
     pub runner_backend: String,
+    pub worker_id: Option<String>,
+    pub l1_cache_hits: u64,
+    pub blobs_fetched: u64,
 }
 
 #[async_trait]
@@ -43,6 +56,15 @@ pub trait SandboxRunner: Send + Sync {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError>;
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        _ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step(workspace_root, step).await
+    }
 }
 
 /// Phase 1 isolated local runner: executes step commands inside the materialized ephemeral
@@ -142,6 +164,9 @@ async fn execute_in_dir(
         duration_ms,
         vm_boot_ms: 0,
         runner_backend: backend_name.to_string(),
+        worker_id: None,
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
     })
 }
 
@@ -172,6 +197,7 @@ mod tests {
                 timeout_ms,
             },
             distiller: DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
         }
     }
 
@@ -227,5 +253,17 @@ mod tests {
         assert_eq!(out.runner_backend, "overlay_isolated");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
         assert!(!dir.path().join("dirty_step_output.txt").exists());
+        assert!(out.worker_id.is_none());
+
+        let ctx_out = runner
+            .execute_step_with_context(
+                dir.path(),
+                &mk_step(vec!["sh", "-c", "echo ctx-ok"], 5000),
+                &StepDispatchContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctx_out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&ctx_out.stdout).trim(), "ctx-ok");
     }
 }

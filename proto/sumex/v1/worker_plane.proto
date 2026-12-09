@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package sumex.v1;
+
+service WorkerRegistryService {
+  // Registers a remote worker pod/node with the Control Plane pool.
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+
+  // Refreshes worker lease and reports live L1 CAS & slot utilization.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Gracefully removes a worker on pod shutdown / scale-in.
+  rpc DeregisterWorker(DeregisterWorkerRequest) returns (DeregisterWorkerResponse);
+
+  // Fetches missing workspace file blobs from the Control Plane by SHA-256 digest.
+  rpc FetchBlobs(FetchBlobsRequest) returns (FetchBlobsResponse);
+}
+
+service WorkerNodeService {
+  // Health & runtime capability probe (including guest kernel release inside microVMs).
+  rpc Ping(WorkerPingRequest) returns (WorkerPingResponse);
+
+  // Materializes missing blobs via L1 CAS and runs one isolated DAG step.
+  rpc ExecuteRemoteStep(ExecuteRemoteStepRequest) returns (ExecuteRemoteStepResponse);
+}
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string endpoint = 2;
+  string pool = 3;
+  string backend = 4;
+  uint32 max_slots = 5;
+}
+
+message RegisterWorkerResponse {
+  bool accepted = 1;
+  uint64 heartbeat_ttl_ms = 2;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  uint32 active_slots = 2;
+  uint64 l1_cached_blobs = 3;
+}
+
+message HeartbeatResponse {
+  bool ok = 1;
+}
+
+message DeregisterWorkerRequest {
+  string worker_id = 1;
+}
+
+message DeregisterWorkerResponse {
+  bool ok = 1;
+}
+
+message FetchBlobsRequest {
+  string workspace_token = 1;
+  repeated string sha256_digests = 2;
+}
+
+message BlobChunk {
+  string sha256 = 1;
+  bytes data = 2;
+}
+
+message FetchBlobsResponse {
+  repeated BlobChunk blobs = 1;
+}
+
+message WorkerPingRequest {}
+
+message WorkerPingResponse {
+  string worker_id = 1;
+  string backend = 2;
+  string kernel_release = 3;
+  bool ready = 4;
+}
+
+message WorkspaceFileEntry {
+  string path = 1;
+  string sha256 = 2;
+  uint32 mode = 3;
+}
+
+message ExecuteRemoteStepRequest {
+  string run_id = 1;
+  string workspace_token = 2;
+  string control_plane_endpoint = 3;
+  repeated WorkspaceFileEntry files = 4;
+  string step_spec_json = 5;
+}
+
+message ExecuteRemoteStepResponse {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  uint64 duration_ms = 4;
+  uint64 vm_boot_ms = 5;
+  string runner_backend = 6;
+  string worker_id = 7;
+  uint64 l1_cache_hits = 8;
+  uint64 blobs_fetched = 9;
+  repeated WorkspaceFileEntry output_files = 10;
+  repeated BlobChunk output_blobs = 11;
+}

@@ -1,0 +1,250 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sumex-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sumex-control-plane
+  namespace: sumex-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sumex-control-plane-role
+  namespace: sumex-system
+rules:
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims", "sandboxtemplates", "sandboxwarmpools"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sumex-control-plane-binding
+  namespace: sumex-system
+subjects:
+  - kind: ServiceAccount
+    name: sumex-control-plane
+    namespace: sumex-system
+roleRef:
+  kind: Role
+  name: sumex-control-plane-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sumex-control-plane
+  namespace: sumex-system
+spec:
+  selector:
+    app: sumex-control-plane
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: 50051
+    - name: http-mcp
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sumex-control-plane
+  namespace: sumex-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sumex-control-plane
+  template:
+    metadata:
+      labels:
+        app: sumex-control-plane
+    spec:
+      serviceAccountName: sumex-control-plane
+      containers:
+        - name: sumex-server
+          image: ghcr.io/sumex-dev/sumex-server:latest
+          args:
+            - "--grpc-addr=0.0.0.0:50051"
+            - "--http-addr=0.0.0.0:8080"
+            - "--data-dir=/var/lib/sumex"
+            - "--runner=cluster"
+            - "--cluster-pool=warm"
+            - "--control-plane-advertise-url=http://sumex-control-plane.sumex-system.svc.cluster.local:50051"
+            - "--k8s-api-url=https://kubernetes.default.svc"
+            - "--k8s-namespace=sumex-system"
+            - "--k8s-warm-pool=sumex-kata-pool"
+            - "--k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token"
+            - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            - "--k8s-worker-port=50052"
+          ports:
+            - containerPort: 50051
+              name: grpc
+            - containerPort: 8080
+              name: http-mcp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: cas-data
+              mountPath: /var/lib/sumex
+      volumes:
+        - name: cas-data
+          emptyDir: {}
+---
+# Pool A: Warm long-lived workers with isolated local L1 CAS (sub-10ms delta sync + Consistent Hashing).
+# Pair with a KEDA ScaledObject polling GET http://sumex-control-plane:8080/cluster/status (`cluster.queued_steps`)
+# for Model C elastic horizontal burst scaling.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sumex-worker-warm
+  namespace: sumex-system
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: sumex-worker-warm
+  template:
+    metadata:
+      labels:
+        app: sumex-worker-warm
+    spec:
+      containers:
+        - name: sumex-worker
+          image: ghcr.io/sumex-dev/sumex-worker:latest
+          args:
+            - "--listen-addr=0.0.0.0:50052"
+            - "--control-plane-url=http://sumex-control-plane.sumex-system.svc.cluster.local:50051"
+            - "--pool=warm"
+            - "--max-slots=4"
+            - "--data-dir=/var/lib/sumex-worker"
+            - "--runner=local"
+            - "--heartbeat-secs=5"
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - containerPort: 50052
+              name: worker-grpc
+          readinessProbe:
+            tcpSocket:
+              port: 50052
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: l1-cas
+              mountPath: /var/lib/sumex-worker
+      volumes:
+        - name: l1-cas
+          emptyDir: {}
+---
+# Pool B: Zero-Trust Ephemeral Hardware-VM SandboxWarmPool via kubernetes-sigs/agent-sandbox + Kata.
+# TieredClusterRunner routes RiskLevel::High, Stage::Release, and isolation="ephemeral_vm" here.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: sumex-kata-template
+  namespace: sumex-system
+spec:
+  networkPolicyManagement: Managed
+  networkPolicy:
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels:
+                app: sumex-control-plane
+        ports:
+          - protocol: TCP
+            port: 50052
+    egress:
+      - to:
+          - podSelector:
+              matchLabels:
+                app: sumex-control-plane
+        ports:
+          - protocol: TCP
+            port: 50051
+  podTemplate:
+    metadata:
+      labels:
+        app: sumex-worker-kata
+    spec:
+      runtimeClassName: kata-clh-runtime-rs
+      containers:
+        - name: sumex-worker
+          image: ghcr.io/sumex-dev/sumex-worker:latest
+          args:
+            - "--listen-addr=0.0.0.0:50052"
+            - "--data-dir=/var/lib/sumex-worker"
+            - "--runner=local"
+            - "--max-slots=1"
+          ports:
+            - containerPort: 50052
+              name: worker-grpc
+          readinessProbe:
+            tcpSocket:
+              port: 50052
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: l1-cas
+              mountPath: /var/lib/sumex-worker
+      volumes:
+        - name: l1-cas
+          emptyDir: {}
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: sumex-kata-pool
+  namespace: sumex-system
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: sumex-kata-template

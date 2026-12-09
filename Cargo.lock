@@ -3841,10 +3841,13 @@ name = "sumex-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "clap",
  "futures",
+ "globset",
+ "hex",
  "jsonwebtoken",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -3852,6 +3855,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "sumex-core",
  "sumex-distill",
  "sumex-dsl",
@@ -3868,6 +3872,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "walkdir",
 ]
 
 [[package]]
