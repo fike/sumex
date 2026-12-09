@@ -16,7 +16,7 @@ use sumex_policy::{
     AuditActor, AuditLog, PolicyDecision, PolicyEngine, PolicyEvaluation, SecretVault,
     build_slsa_provenance,
 };
-use sumex_runner::SandboxRunner;
+use sumex_runner::{SandboxRunner, StepDispatchContext};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::{info, warn};
 use ulid::Ulid;
@@ -34,6 +34,16 @@ pub struct RunStepResult {
     pub exit_code: i32,
     pub flaky_detected: bool,
     pub raw_log_cas_hash: String,
+    #[serde(default)]
+    pub runner_backend: String,
+    #[serde(default)]
+    pub vm_boot_ms: u64,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub l1_cache_hits: u64,
+    #[serde(default)]
+    pub blobs_fetched: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +112,7 @@ pub struct SumexEngine {
     pub eval_client: Option<EvalClient>,
     pub audit_log: Mutex<AuditLog>,
     pub merge_queue: Mutex<SpeculativeMergeQueue>,
+    pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
     session_attempts: Mutex<HashMap<String, u64>>,
     events: RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
     patch_to_feedback_hist: Histogram<f64>,
@@ -143,12 +154,18 @@ impl SumexEngine {
             eval_client,
             audit_log: Mutex::new(audit_log),
             merge_queue: Mutex::new(SpeculativeMergeQueue::new()),
+            worker_registry: None,
             session_attempts: Mutex::new(HashMap::new()),
             events: RwLock::new(HashMap::new()),
             patch_to_feedback_hist,
             compression_ratio_hist,
             convergence_loops_hist,
         }
+    }
+
+    pub fn with_worker_registry(mut self, registry: Arc<crate::cluster::WorkerRegistry>) -> Self {
+        self.worker_registry = Some(registry);
+        self
     }
 
     /// Runs one CAS & action cache garbage collection pass.
@@ -330,6 +347,7 @@ impl SumexEngine {
         let mut any_failed = false;
         let mut file_index = ws.initial_index.clone();
         let mut wave_had_execution = false;
+        let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
 
         for wave in waves {
             if wave_had_execution {
@@ -388,6 +406,11 @@ impl SumexEngine {
                             exit_code: cached.exit_code,
                             flaky_detected: false,
                             raw_log_cas_hash: cached.raw_log_cas_hash.clone(),
+                            runner_backend: "cas_cache".to_string(),
+                            vm_boot_ms: 0,
+                            worker_id: None,
+                            l1_cache_hits: 0,
+                            blobs_fetched: 0,
                         };
                         if let Some(dj) = &cached.distilled_json
                             && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
@@ -415,6 +438,11 @@ impl SumexEngine {
                 let ws_root = ws.root.clone();
                 let run_id_c = run_id.clone();
                 let tx_c = tx.clone();
+                let dispatch_ctx = StepDispatchContext {
+                    repo_id: sub.repo_id.clone(),
+                    risk_level: policy_risk_level.clone(),
+                    file_hashes: file_index.files().clone(),
+                };
 
                 handles.push(tokio::spawn(async move {
                     let _ = tx_c.send(pb::RunEvent {
@@ -427,7 +455,9 @@ impl SumexEngine {
                         })),
                     });
 
-                    let mut exec = runner.execute_step(&ws_root, &step).await?;
+                    let mut exec = runner
+                        .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
+                        .await?;
                     let mut reexecutions: u8 = 0;
                     let mut flaky_detected = false;
 
@@ -438,7 +468,9 @@ impl SumexEngine {
                     {
                         for _ in 0..step.flakiness.max_retries {
                             reexecutions += 1;
-                            let retry_exec = runner.execute_step(&ws_root, &step).await?;
+                            let retry_exec = runner
+                                .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
+                                .await?;
                             if retry_exec.exit_code == 0 {
                                 flaky_detected = true;
                                 exec = retry_exec;
@@ -525,6 +557,11 @@ impl SumexEngine {
                         exit_code: exec.exit_code,
                         flaky_detected,
                         raw_log_cas_hash: raw_log_hash,
+                        runner_backend: exec.runner_backend,
+                        vm_boot_ms: exec.vm_boot_ms,
+                        worker_id: exec.worker_id,
+                        l1_cache_hits: exec.l1_cache_hits,
+                        blobs_fetched: exec.blobs_fetched,
                     };
 
                     let _ = tx_c.send(pb::RunEvent {
@@ -792,6 +829,11 @@ pub fn step_to_pb(s: &RunStepResult) -> pb::StepSummary {
         exit_code: s.exit_code,
         flaky_detected: s.flaky_detected,
         raw_log_cas_hash: s.raw_log_cas_hash.clone(),
+        runner_backend: s.runner_backend.clone(),
+        vm_boot_ms: s.vm_boot_ms,
+        worker_id: s.worker_id.clone().unwrap_or_default(),
+        l1_cache_hits: s.l1_cache_hits,
+        blobs_fetched: s.blobs_fetched,
     }
 }
 

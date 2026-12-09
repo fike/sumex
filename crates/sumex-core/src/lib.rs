@@ -8,7 +8,7 @@ pub use ast::{AstLanguage, extract_public_signatures, public_api_hash};
 pub use cas::{ActionCacheEntry, CasStore, GcStats, StoredRun};
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,
-    ResourceLimits, ScheduleSpec, Stage, StepSpec,
+    IsolationTier, ResourceLimits, ScheduleSpec, Stage, StepSpec,
 };
 pub use merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue};
 pub use patch::{FileDelta, FileDeltaOp, PatchError, VirtualWorkspace, WorkspaceFileIndex};

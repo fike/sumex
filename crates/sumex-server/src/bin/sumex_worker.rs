@@ -1,0 +1,332 @@
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use sumex_runner::{
+    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner,
+};
+use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
+use sumex_server::engine::pb;
+use tonic::transport::{Endpoint, Server};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+use ulid::Ulid;
+
+const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, ValueEnum)]
+enum WorkerRunnerBackend {
+    Local,
+    Overlay,
+    Firecracker,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "sumex-worker",
+    about = "Sumex Distributed Remote Worker Node (Pool A / Pool B Kata / Firecracker)"
+)]
+struct Args {
+    /// Unique worker ID (defaults to HOSTNAME or generated ULID)
+    #[arg(long, env = "SUMEX_WORKER_ID")]
+    worker_id: Option<String>,
+
+    /// Address to bind WorkerNodeService gRPC server
+    #[arg(
+        long,
+        env = "SUMEX_WORKER_LISTEN_ADDR",
+        default_value = "0.0.0.0:50052"
+    )]
+    listen_addr: SocketAddr,
+
+    /// Advertised gRPC URL reachable by Control Plane (e.g. http://10.1.48.72:50052)
+    #[arg(long, env = "SUMEX_WORKER_ADVERTISE_ENDPOINT")]
+    advertise_endpoint: Option<String>,
+
+    /// Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode)
+    #[arg(long, env = "SUMEX_CONTROL_PLANE_URL")]
+    control_plane_url: Option<String>,
+
+    /// Execution pool name advertised to the Control Plane
+    #[arg(long, env = "SUMEX_WORKER_POOL", default_value = "warm")]
+    pool: String,
+
+    /// Maximum concurrent step execution slots
+    #[arg(long, env = "SUMEX_WORKER_MAX_SLOTS", default_value_t = 4)]
+    max_slots: usize,
+
+    /// Local directory for worker L1 CAS blob cache
+    #[arg(long, env = "SUMEX_WORKER_DATA_DIR", default_value = ".sumex-worker")]
+    data_dir: PathBuf,
+
+    /// Heartbeat interval in seconds
+    #[arg(long, env = "SUMEX_WORKER_HEARTBEAT_SECS", default_value_t = 5)]
+    heartbeat_secs: u64,
+
+    #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = WorkerRunnerBackend::Local)]
+    runner: WorkerRunnerBackend,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_BIN",
+        default_value = "/tmp/sumex-bench/fc/firecracker"
+    )]
+    fc_bin: PathBuf,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_KERNEL",
+        default_value = "/tmp/sumex-bench/fc/vmlinux"
+    )]
+    fc_kernel: PathBuf,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_ROOTFS",
+        default_value = "/tmp/sumex-bench/fc/rootfs.ext4"
+    )]
+    fc_rootfs: PathBuf,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_SNAPSHOT_DIR",
+        default_value = "/tmp/sumex-fc-snaps"
+    )]
+    fc_snapshot_dir: PathBuf,
+
+    #[arg(long, env = "SUMEX_FC_SLOTS", default_value_t = 4)]
+    fc_slots: usize,
+}
+
+fn resolve_worker_id(explicit: Option<String>) -> String {
+    if let Some(id) = explicit
+        && !id.trim().is_empty()
+    {
+        return id;
+    }
+    if let Ok(host) = std::env::var("HOSTNAME")
+        && !host.trim().is_empty()
+    {
+        return host;
+    }
+    format!("worker-{}", Ulid::new().to_string().to_lowercase())
+}
+
+fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {
+    if let Some(ep) = explicit
+        && !ep.trim().is_empty()
+    {
+        return ep;
+    }
+    if let Ok(pod_ip) = std::env::var("POD_IP")
+        && !pod_ip.trim().is_empty()
+    {
+        return format!("http://{}:{}", pod_ip.trim(), listen_addr.port());
+    }
+    let ip = if listen_addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        listen_addr.ip().to_string()
+    };
+    format!("http://{ip}:{}", listen_addr.port())
+}
+
+async fn connect_registry_client(
+    url: &str,
+) -> Result<
+    pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
+> {
+    let channel = Endpoint::from_shared(url.to_string())?
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await?;
+    Ok(
+        pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+    )
+}
+
+async fn register_with_retry(
+    cp_url: &str,
+    req: &pb::RegisterWorkerRequest,
+) -> pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel> {
+    let mut attempt: u64 = 0;
+    loop {
+        attempt = attempt.saturating_add(1);
+        match connect_registry_client(cp_url).await {
+            Ok(mut client) => match client.register_worker(req.clone()).await {
+                Ok(_) => return client,
+                Err(e) => warn!(attempt, error = %e, "register_worker RPC failed"),
+            },
+            Err(e) => {
+                if attempt <= 3 || attempt.is_multiple_of(10) {
+                    warn!(attempt, error = %e, control_plane = %cp_url, "connect control plane failed");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis((attempt * 150).min(1500))).await;
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let worker_id = resolve_worker_id(args.worker_id);
+    let advertise_endpoint = resolve_advertise_endpoint(args.advertise_endpoint, args.listen_addr);
+    let l1_cas = Arc::new(
+        L1CasStore::open(&args.data_dir)
+            .with_context(|| format!("open L1 CAS at {}", args.data_dir.display()))?,
+    );
+
+    let inner_runner: Arc<dyn SandboxRunner> = match args.runner {
+        WorkerRunnerBackend::Local => Arc::new(LocalIsolatedRunner),
+        WorkerRunnerBackend::Overlay => Arc::new(OverlayIsolatedRunner),
+        WorkerRunnerBackend::Firecracker => {
+            let cfg = FirecrackerConfig {
+                firecracker_bin: args.fc_bin.clone(),
+                kernel_path: args.fc_kernel.clone(),
+                rootfs_path: args.fc_rootfs.clone(),
+                snapshot_dir: args.fc_snapshot_dir.clone(),
+                pool_slots: args.fc_slots,
+                ..FirecrackerConfig::default()
+            };
+            let fc = FirecrackerRunner::new(cfg);
+            fc.ensure_snapshot().await?;
+            Arc::new(fc)
+        }
+    };
+
+    let backend_name = inner_runner.backend_name().to_string();
+    let node_svc = Arc::new(WorkerNodeServiceImpl::new(
+        worker_id.clone(),
+        inner_runner,
+        l1_cas.clone(),
+        args.max_slots,
+    ));
+
+    let grpc_svc =
+        pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(node_svc.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    info!(
+        worker_id = %worker_id,
+        listen_addr = %args.listen_addr,
+        advertise_endpoint = %advertise_endpoint,
+        pool = %args.pool,
+        backend = %backend_name,
+        max_slots = args.max_slots,
+        control_plane_url = ?args.control_plane_url,
+        "starting sumex-worker"
+    );
+
+    let register_req = pb::RegisterWorkerRequest {
+        worker_id: worker_id.clone(),
+        endpoint: advertise_endpoint,
+        pool: args.pool.clone(),
+        backend: backend_name,
+        max_slots: args.max_slots.max(1) as u32,
+    };
+
+    if let Some(cp_url) = args.control_plane_url.clone() {
+        let wid = worker_id.clone();
+        let l1 = l1_cas.clone();
+        let node = node_svc.clone();
+        let hb_secs = args.heartbeat_secs.max(1);
+        let reg_req = register_req.clone();
+        let cp_hb = cp_url.clone();
+
+        tokio::spawn(async move {
+            // Brief yield so gRPC server binds before Control Plane dispatches to it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut client = register_with_retry(&cp_hb, &reg_req).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(hb_secs));
+            loop {
+                interval.tick().await;
+                let hb_req = pb::HeartbeatRequest {
+                    worker_id: wid.clone(),
+                    active_slots: node.active_slots_count(),
+                    l1_cached_blobs: l1.blob_count(),
+                };
+                match client.heartbeat(hb_req).await {
+                    Ok(resp) if resp.get_ref().ok => {}
+                    _ => {
+                        client = register_with_retry(&cp_hb, &reg_req).await;
+                    }
+                }
+            }
+        });
+
+        let cp_down = cp_url;
+        let wid_down = worker_id;
+        Server::builder()
+            .add_service(grpc_svc)
+            .serve_with_shutdown(args.listen_addr, async move {
+                shutdown_signal().await;
+                if let Ok(mut c) = connect_registry_client(&cp_down).await {
+                    let _ = c
+                        .deregister_worker(pb::DeregisterWorkerRequest {
+                            worker_id: wid_down,
+                        })
+                        .await;
+                }
+            })
+            .await?;
+    } else {
+        Server::builder()
+            .add_service(grpc_svc)
+            .serve_with_shutdown(args.listen_addr, shutdown_signal())
+            .await?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_worker_id_and_advertise_endpoint() {
+        assert_eq!(
+            resolve_worker_id(Some("custom-w1".into())),
+            "custom-w1".to_string()
+        );
+        assert!(!resolve_worker_id(Some("   ".into())).is_empty());
+
+        assert_eq!(
+            resolve_advertise_endpoint(
+                Some("http://10.0.0.5:50052".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://10.0.0.5:50052"
+        );
+        let fallback = resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap());
+        assert!(fallback.ends_with(":50059"));
+    }
+}

@@ -98,6 +98,11 @@ message StepSummary {
   int32 exit_code = 5;
   bool flaky_detected = 6;
   string raw_log_cas_hash = 7;
+  string runner_backend = 8;
+  uint64 vm_boot_ms = 9;
+  string worker_id = 10;
+  uint64 l1_cache_hits = 11;
+  uint64 blobs_fetched = 12;
 }
 
 message RunEvent {

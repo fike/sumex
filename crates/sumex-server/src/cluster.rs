@@ -1,0 +1,1731 @@
+use crate::engine::pb;
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use sumex_core::cas::unix_now_ms;
+use sumex_core::{CasStore, IsolationTier, Stage, StepSpec, WorkspaceFileIndex};
+use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
+use tokio::sync::{Notify, Semaphore};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Request, Response, Status};
+use tracing::{debug, info, warn};
+use ulid::Ulid;
+use walkdir::WalkDir;
+
+const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const VIRTUAL_NODES_PER_WORKER: usize = 64;
+const FETCH_BATCH_SIZE: usize = 128;
+
+/// Consistent hash ring mapping `repo_id` onto preferred remote workers.
+#[derive(Debug, Clone, Default)]
+pub struct ConsistentHashRing {
+    ring: BTreeMap<u64, String>,
+}
+
+impl ConsistentHashRing {
+    /// Rebuilds the hash ring from the given active `worker_ids`.
+    pub fn rebuild(worker_ids: &[String]) -> Self {
+        let mut ring = BTreeMap::new();
+        for worker_id in worker_ids {
+            for vnode in 0..VIRTUAL_NODES_PER_WORKER {
+                let key = ring_hash(&format!("{worker_id}#v{vnode}"));
+                ring.insert(key, worker_id.clone());
+            }
+        }
+        Self { ring }
+    }
+
+    /// Returns candidate worker IDs ordered by ring affinity starting at `repo_id`'s hash.
+    pub fn preference_order(&self, repo_id: &str) -> Vec<String> {
+        if self.ring.is_empty() {
+            return Vec::new();
+        }
+        let target = ring_hash(repo_id);
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+
+        for (_, wid) in self.ring.range(target..).chain(self.ring.range(..target)) {
+            if seen.insert(wid.clone()) {
+                ordered.push(wid.clone());
+            }
+        }
+        ordered
+    }
+}
+
+fn ring_hash(key: &str) -> u64 {
+    let digest = Sha256::digest(key.as_bytes());
+    u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerInfo {
+    pub worker_id: String,
+    pub endpoint: String,
+    pub pool: String,
+    pub backend: String,
+    pub max_slots: u32,
+    pub in_flight: u32,
+    pub l1_cached_blobs: u64,
+    pub last_seen_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerStatusDto {
+    pub worker_id: String,
+    pub endpoint: String,
+    pub pool: String,
+    pub backend: String,
+    pub max_slots: u32,
+    pub in_flight: u32,
+    pub l1_cached_blobs: u64,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterStatusSnapshot {
+    pub queued_steps: u64,
+    pub total_workers: usize,
+    pub total_slots: u32,
+    pub in_flight_slots: u32,
+    pub workers: Vec<WorkerStatusDto>,
+}
+
+struct WorkspaceBlobSource {
+    files_by_hash: HashMap<String, PathBuf>,
+}
+
+/// Control-plane registry tracking remote workers, active run workspaces, and queued demand.
+pub struct WorkerRegistry {
+    heartbeat_ttl_ms: u64,
+    workers: Mutex<HashMap<String, WorkerInfo>>,
+    active_workspaces: RwLock<HashMap<String, WorkspaceBlobSource>>,
+    cas: CasStore,
+    queued_steps: AtomicU64,
+    slot_notify: Notify,
+}
+
+impl WorkerRegistry {
+    pub fn new(cas: CasStore, heartbeat_ttl_ms: u64) -> Self {
+        Self {
+            heartbeat_ttl_ms: heartbeat_ttl_ms.max(1_000),
+            workers: Mutex::new(HashMap::new()),
+            active_workspaces: RwLock::new(HashMap::new()),
+            cas,
+            queued_steps: AtomicU64::new(0),
+            slot_notify: Notify::new(),
+        }
+    }
+
+    pub fn register_worker(&self, req: &pb::RegisterWorkerRequest) {
+        let now = unix_now_ms();
+        let pool = if req.pool.trim().is_empty() {
+            "warm".to_string()
+        } else {
+            req.pool.trim().to_string()
+        };
+        let info = WorkerInfo {
+            worker_id: req.worker_id.clone(),
+            endpoint: req.endpoint.clone(),
+            pool,
+            backend: req.backend.clone(),
+            max_slots: req.max_slots.max(1),
+            in_flight: 0,
+            l1_cached_blobs: 0,
+            last_seen_unix_ms: now,
+        };
+        if let Ok(mut guard) = self.workers.lock() {
+            if let Some(existing) = guard.get(&req.worker_id) {
+                let mut updated = info;
+                updated.in_flight = existing.in_flight;
+                updated.l1_cached_blobs = existing.l1_cached_blobs;
+                guard.insert(req.worker_id.clone(), updated);
+            } else {
+                guard.insert(req.worker_id.clone(), info);
+            }
+        }
+        self.slot_notify.notify_waiters();
+    }
+
+    pub fn heartbeat(&self, req: &pb::HeartbeatRequest) -> bool {
+        let now = unix_now_ms();
+        if let Ok(mut guard) = self.workers.lock()
+            && let Some(w) = guard.get_mut(&req.worker_id)
+        {
+            w.l1_cached_blobs = req.l1_cached_blobs;
+            w.last_seen_unix_ms = now;
+            return true;
+        }
+        false
+    }
+
+    pub fn deregister_worker(&self, worker_id: &str) -> bool {
+        if let Ok(mut guard) = self.workers.lock() {
+            return guard.remove(worker_id).is_some();
+        }
+        false
+    }
+
+    pub fn register_workspace(
+        self: &Arc<Self>,
+        token: String,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
+        if let Ok(mut guard) = self.active_workspaces.write() {
+            guard.insert(token.clone(), WorkspaceBlobSource { files_by_hash });
+        }
+        WorkspaceGuard {
+            registry: self.clone(),
+            token,
+        }
+    }
+
+    pub async fn fetch_blobs(
+        &self,
+        workspace_token: &str,
+        digests: &[String],
+    ) -> Result<Vec<pb::BlobChunk>, Status> {
+        let paths: Vec<(String, Option<PathBuf>)> = {
+            let guard = self
+                .active_workspaces
+                .read()
+                .map_err(|_| Status::internal("workspace registry lock poisoned"))?;
+            let source = guard.get(workspace_token);
+            digests
+                .iter()
+                .map(|digest| {
+                    let clean = strip_sha256_prefix(digest).to_string();
+                    let path = source.and_then(|s| s.files_by_hash.get(&clean).cloned());
+                    (clean, path)
+                })
+                .collect()
+        };
+
+        let mut chunks = Vec::with_capacity(paths.len());
+        for (hex_digest, path_opt) in paths {
+            let bytes = match path_opt {
+                Some(path) => match tokio::fs::read(&path).await {
+                    Ok(data) => data,
+                    Err(_) => self
+                        .cas
+                        .get_blob(&format!("sha256:{hex_digest}"))
+                        .await
+                        .map_err(|e| Status::not_found(e.to_string()))?,
+                },
+                None => self
+                    .cas
+                    .get_blob(&format!("sha256:{hex_digest}"))
+                    .await
+                    .map_err(|e| Status::not_found(e.to_string()))?,
+            };
+            chunks.push(pb::BlobChunk {
+                sha256: hex_digest,
+                data: bytes,
+            });
+        }
+        Ok(chunks)
+    }
+
+    fn try_reserve_slot(self: &Arc<Self>, pool: &str, repo_id: &str) -> Option<WorkerSlotLease> {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut guard = self.workers.lock().ok()?;
+        guard.retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
+
+        let pool_ids: Vec<String> = guard
+            .values()
+            .filter(|w| pool == "*" || w.pool == pool)
+            .map(|w| w.worker_id.clone())
+            .collect();
+        if pool_ids.is_empty() {
+            return None;
+        }
+
+        let ring = ConsistentHashRing::rebuild(&pool_ids);
+        let candidates = ring.preference_order(repo_id);
+
+        for wid in candidates {
+            if let Some(w) = guard.get_mut(&wid)
+                && w.in_flight < w.max_slots
+            {
+                w.in_flight += 1;
+                return Some(WorkerSlotLease {
+                    registry: self.clone(),
+                    worker_id: wid,
+                    endpoint: w.endpoint.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    pub async fn acquire_worker_slot(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        timeout: Duration,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        if let Some(lease) = self.try_reserve_slot(pool, repo_id) {
+            return Ok(lease);
+        }
+
+        let _queue_guard = QueueCounterGuard::enter(&self.queued_steps);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.slot_notify.notified();
+            tokio::pin!(notified);
+
+            if let Some(lease) = self.try_reserve_slot(pool, repo_id) {
+                return Ok(lease);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RunnerError::Remote(format!(
+                    "no ready worker available in pool '{pool}' within {}ms",
+                    timeout.as_millis()
+                )));
+            }
+
+            let wait_for = (deadline - now).min(Duration::from_millis(200));
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait_for) => {}
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> ClusterStatusSnapshot {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut workers = Vec::new();
+        let mut total_slots = 0u32;
+        let mut in_flight_slots = 0u32;
+
+        if let Ok(mut guard) = self.workers.lock() {
+            guard.retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
+            for w in guard.values() {
+                total_slots += w.max_slots;
+                in_flight_slots += w.in_flight;
+                workers.push(WorkerStatusDto {
+                    worker_id: w.worker_id.clone(),
+                    endpoint: w.endpoint.clone(),
+                    pool: w.pool.clone(),
+                    backend: w.backend.clone(),
+                    max_slots: w.max_slots,
+                    in_flight: w.in_flight,
+                    l1_cached_blobs: w.l1_cached_blobs,
+                    age_ms: now.saturating_sub(w.last_seen_unix_ms),
+                });
+            }
+        }
+        workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+
+        ClusterStatusSnapshot {
+            queued_steps: self.queued_steps.load(Ordering::Acquire),
+            total_workers: workers.len(),
+            total_slots,
+            in_flight_slots,
+            workers,
+        }
+    }
+}
+
+pub struct WorkspaceGuard {
+    registry: Arc<WorkerRegistry>,
+    token: String,
+}
+
+impl Drop for WorkspaceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.active_workspaces.write() {
+            guard.remove(&self.token);
+        }
+    }
+}
+
+pub struct WorkerSlotLease {
+    registry: Arc<WorkerRegistry>,
+    pub worker_id: String,
+    pub endpoint: String,
+}
+
+impl Drop for WorkerSlotLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.workers.lock()
+            && let Some(w) = guard.get_mut(&self.worker_id)
+        {
+            w.in_flight = w.in_flight.saturating_sub(1);
+        }
+        self.registry.slot_notify.notify_waiters();
+    }
+}
+
+struct QueueCounterGuard<'a> {
+    counter: &'a AtomicU64,
+}
+
+impl<'a> QueueCounterGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for QueueCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// gRPC service exposed by `sumex-server` for worker registration, heartbeats, and CAS blob sync.
+pub struct WorkerRegistryGrpcService {
+    registry: Arc<WorkerRegistry>,
+}
+
+impl WorkerRegistryGrpcService {
+    pub fn new(registry: Arc<WorkerRegistry>) -> Self {
+        Self { registry }
+    }
+}
+
+#[tonic::async_trait]
+impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistryGrpcService {
+    async fn register_worker(
+        &self,
+        request: Request<pb::RegisterWorkerRequest>,
+    ) -> Result<Response<pb::RegisterWorkerResponse>, Status> {
+        let req = request.into_inner();
+        if req.worker_id.trim().is_empty() || req.endpoint.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "worker_id and endpoint are required",
+            ));
+        }
+        self.registry.register_worker(&req);
+        info!(
+            worker_id = %req.worker_id,
+            endpoint = %req.endpoint,
+            pool = %req.pool,
+            backend = %req.backend,
+            max_slots = req.max_slots,
+            "registered remote worker"
+        );
+        Ok(Response::new(pb::RegisterWorkerResponse {
+            accepted: true,
+            heartbeat_ttl_ms: self.registry.heartbeat_ttl_ms,
+        }))
+    }
+
+    async fn heartbeat(
+        &self,
+        request: Request<pb::HeartbeatRequest>,
+    ) -> Result<Response<pb::HeartbeatResponse>, Status> {
+        let req = request.into_inner();
+        let ok = self.registry.heartbeat(&req);
+        Ok(Response::new(pb::HeartbeatResponse { ok }))
+    }
+
+    async fn deregister_worker(
+        &self,
+        request: Request<pb::DeregisterWorkerRequest>,
+    ) -> Result<Response<pb::DeregisterWorkerResponse>, Status> {
+        let req = request.into_inner();
+        let ok = self.registry.deregister_worker(&req.worker_id);
+        info!(worker_id = %req.worker_id, existed = ok, "deregistered remote worker");
+        Ok(Response::new(pb::DeregisterWorkerResponse { ok }))
+    }
+
+    async fn fetch_blobs(
+        &self,
+        request: Request<pb::FetchBlobsRequest>,
+    ) -> Result<Response<pb::FetchBlobsResponse>, Status> {
+        let req = request.into_inner();
+        let blobs = self
+            .registry
+            .fetch_blobs(&req.workspace_token, &req.sha256_digests)
+            .await?;
+        Ok(Response::new(pb::FetchBlobsResponse { blobs }))
+    }
+}
+
+/// Validates and normalizes a workspace-relative path, rejecting traversal or absolute paths.
+pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf, RunnerError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(RunnerError::Remote(format!(
+            "invalid relative path '{raw}'"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RunnerError::Remote(format!(
+                    "unsafe path component in '{raw}'"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(RunnerError::Remote(format!("empty relative path '{raw}'")));
+    }
+    Ok(clean)
+}
+
+fn strip_sha256_prefix(digest: &str) -> &str {
+    digest.strip_prefix("sha256:").unwrap_or(digest)
+}
+
+/// Worker-local content-addressable store avoiding repeated transfers across incremental runs.
+pub struct L1CasStore {
+    objects_dir: PathBuf,
+    blob_count: AtomicU64,
+}
+
+impl L1CasStore {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let objects_dir = root.as_ref().join("l1-cas").join("objects");
+        std::fs::create_dir_all(&objects_dir)?;
+        let count = WalkDir::new(&objects_dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .count() as u64;
+        Ok(Self {
+            objects_dir,
+            blob_count: AtomicU64::new(count),
+        })
+    }
+
+    pub fn blob_count(&self) -> u64 {
+        self.blob_count.load(Ordering::Relaxed)
+    }
+
+    pub fn object_path(&self, digest: &str) -> Result<PathBuf, RunnerError> {
+        let hex_digest = strip_sha256_prefix(digest);
+        if hex_digest.len() != 64 || !hex_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RunnerError::Remote(format!(
+                "invalid sha256 digest '{digest}'"
+            )));
+        }
+        Ok(self.objects_dir.join(&hex_digest[..2]).join(hex_digest))
+    }
+
+    pub fn has(&self, digest: &str) -> Result<bool, RunnerError> {
+        Ok(self.object_path(digest)?.exists())
+    }
+
+    pub fn put_verified(&self, expected_digest: &str, data: &[u8]) -> Result<(), RunnerError> {
+        let expected_hex = strip_sha256_prefix(expected_digest);
+        let actual = hex::encode(Sha256::digest(data));
+        if !actual.eq_ignore_ascii_case(expected_hex) {
+            return Err(RunnerError::Remote(format!(
+                "CAS digest mismatch: expected {expected_hex}, got {actual}"
+            )));
+        }
+        let target = self.object_path(expected_hex)?;
+        if target.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!("{expected_hex}.tmp.{}", Ulid::new());
+        let tmp_path = target.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, data)?;
+        if std::fs::rename(&tmp_path, &target).is_err() && !target.exists() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(RunnerError::Remote(format!(
+                "failed persisting L1 CAS blob {expected_hex}"
+            )));
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        self.blob_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// gRPC server executed inside each `sumex-worker` pod/VM.
+pub struct WorkerNodeServiceImpl {
+    worker_id: String,
+    inner_runner: Arc<dyn SandboxRunner>,
+    l1_cas: Arc<L1CasStore>,
+    slot_sem: Arc<Semaphore>,
+    active_slots: Arc<AtomicU32>,
+    fetch_lock: tokio::sync::Mutex<()>,
+    control_plane_clients: tokio::sync::Mutex<
+        HashMap<String, pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>>,
+    >,
+}
+
+impl WorkerNodeServiceImpl {
+    pub fn new(
+        worker_id: String,
+        inner_runner: Arc<dyn SandboxRunner>,
+        l1_cas: Arc<L1CasStore>,
+        max_slots: usize,
+    ) -> Self {
+        Self {
+            worker_id,
+            inner_runner,
+            l1_cas,
+            slot_sem: Arc::new(Semaphore::new(max_slots.max(1))),
+            active_slots: Arc::new(AtomicU32::new(0)),
+            fetch_lock: tokio::sync::Mutex::new(()),
+            control_plane_clients: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn active_slots_count(&self) -> u32 {
+        self.active_slots.load(Ordering::Relaxed)
+    }
+
+    async fn get_registry_client(
+        &self,
+        endpoint: &str,
+    ) -> Result<pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>, Status>
+    {
+        {
+            let guard = self.control_plane_clients.lock().await;
+            if let Some(c) = guard.get(endpoint) {
+                return Ok(c.clone());
+            }
+        }
+        let channel = Endpoint::from_shared(endpoint.to_string())
+            .map_err(|e| Status::invalid_argument(format!("invalid control_plane_endpoint: {e}")))?
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .map_err(|e| Status::unavailable(format!("connect control plane {endpoint}: {e}")))?;
+        let client = pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        self.control_plane_clients
+            .lock()
+            .await
+            .insert(endpoint.to_string(), client.clone());
+        Ok(client)
+    }
+}
+
+struct ActiveSlotCounterGuard<'a> {
+    counter: &'a AtomicU32,
+}
+
+impl<'a> ActiveSlotCounterGuard<'a> {
+    fn enter(counter: &'a AtomicU32) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveSlotCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[tonic::async_trait]
+impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl {
+    async fn ping(
+        &self,
+        _request: Request<pb::WorkerPingRequest>,
+    ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+        let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        Ok(Response::new(pb::WorkerPingResponse {
+            worker_id: self.worker_id.clone(),
+            backend: self.inner_runner.backend_name().to_string(),
+            kernel_release,
+            ready: true,
+        }))
+    }
+
+    async fn execute_remote_step(
+        &self,
+        request: Request<pb::ExecuteRemoteStepRequest>,
+    ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+        let req = request.into_inner();
+        let step: StepSpec = serde_json::from_str(&req.step_spec_json)
+            .map_err(|e| Status::invalid_argument(format!("invalid step_spec_json: {e}")))?;
+
+        let mut sanitized_entries = Vec::with_capacity(req.files.len());
+        for entry in &req.files {
+            let rel = sanitize_rel_path(&entry.path)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let hex = strip_sha256_prefix(&entry.sha256).to_string();
+            sanitized_entries.push((rel, hex, entry.mode));
+        }
+
+        let (l1_cache_hits, blobs_fetched) = {
+            let _fetch_guard = self.fetch_lock.lock().await;
+            let mut missing_digests = Vec::new();
+            let mut seen_missing = HashSet::new();
+            let mut hits = 0u64;
+
+            for (_, hex, _) in &sanitized_entries {
+                let exists = self
+                    .l1_cas
+                    .has(hex)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                if exists {
+                    hits += 1;
+                } else if seen_missing.insert(hex.clone()) {
+                    missing_digests.push(hex.clone());
+                }
+            }
+
+            let mut fetched = 0u64;
+            if !missing_digests.is_empty() {
+                if req.control_plane_endpoint.trim().is_empty() {
+                    return Err(Status::failed_precondition(
+                        "missing blobs in L1 CAS but control_plane_endpoint is empty",
+                    ));
+                }
+                for batch in missing_digests.chunks(FETCH_BATCH_SIZE) {
+                    let mut client = self
+                        .get_registry_client(&req.control_plane_endpoint)
+                        .await?;
+                    let resp = match client
+                        .fetch_blobs(pb::FetchBlobsRequest {
+                            workspace_token: req.workspace_token.clone(),
+                            sha256_digests: batch.to_vec(),
+                        })
+                        .await
+                    {
+                        Ok(r) => r.into_inner(),
+                        Err(_) => {
+                            self.control_plane_clients
+                                .lock()
+                                .await
+                                .remove(&req.control_plane_endpoint);
+                            let mut retry_client = self
+                                .get_registry_client(&req.control_plane_endpoint)
+                                .await?;
+                            retry_client
+                                .fetch_blobs(pb::FetchBlobsRequest {
+                                    workspace_token: req.workspace_token.clone(),
+                                    sha256_digests: batch.to_vec(),
+                                })
+                                .await?
+                                .into_inner()
+                        }
+                    };
+                    for chunk in resp.blobs {
+                        self.l1_cas
+                            .put_verified(&chunk.sha256, &chunk.data)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                        fetched += 1;
+                    }
+                }
+            }
+            (hits, fetched)
+        };
+
+        // Materialize isolated step workspace from L1 CAS
+        let ws_dir = tempfile::tempdir().map_err(|e| Status::internal(e.to_string()))?;
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        for (rel, hex, mode) in &sanitized_entries {
+            let src = self
+                .l1_cas
+                .object_path(hex)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            let dst = ws_dir.path().join(rel);
+            if let Some(parent) = dst.parent()
+                && created_dirs.insert(parent.to_path_buf())
+            {
+                std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+            }
+            std::fs::copy(&src, &dst).map_err(|e| Status::internal(e.to_string()))?;
+            set_unix_mode(&dst, *mode)?;
+        }
+
+        let _permit = self
+            .slot_sem
+            .acquire()
+            .await
+            .map_err(|e| Status::internal(format!("slot semaphore closed: {e}")))?;
+        let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots);
+
+        let out = self
+            .inner_runner
+            .execute_step(ws_dir.path(), &step)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let (output_files, output_blobs) = collect_declared_outputs(ws_dir.path(), &step.outputs)?;
+
+        Ok(Response::new(pb::ExecuteRemoteStepResponse {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            duration_ms: out.duration_ms,
+            vm_boot_ms: out.vm_boot_ms,
+            runner_backend: format!("remote:{}", out.runner_backend),
+            worker_id: self.worker_id.clone(),
+            l1_cache_hits,
+            blobs_fetched,
+            output_files,
+            output_blobs,
+        }))
+    }
+}
+
+fn collect_declared_outputs(
+    ws_root: &Path,
+    outputs: &[String],
+) -> Result<(Vec<pb::WorkspaceFileEntry>, Vec<pb::BlobChunk>), Status> {
+    if outputs.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pat in outputs {
+        let glob = Glob::new(pat)
+            .map_err(|e| Status::invalid_argument(format!("invalid output glob '{pat}': {e}")))?;
+        builder.add(glob);
+    }
+    let globset: GlobSet = builder
+        .build()
+        .map_err(|e| Status::internal(format!("build output globset: {e}")))?;
+
+    let mut files = Vec::new();
+    let mut blobs = Vec::new();
+    let mut seen_hashes = HashSet::new();
+
+    for entry in WalkDir::new(ws_root)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            name != ".git" && name != "target" && name != "node_modules"
+        })
+        .flatten()
+    {
+        if entry.file_type().is_file()
+            && let Ok(rel) = entry.path().strip_prefix(ws_root)
+        {
+            let rel_str = rel.to_string_lossy().to_string();
+            if globset.is_match(&rel_str) {
+                let data = std::fs::read(entry.path())
+                    .map_err(|e| Status::internal(format!("read output {rel_str}: {e}")))?;
+                let sha = hex::encode(Sha256::digest(&data));
+                let mode = read_unix_mode(entry.path());
+                files.push(pb::WorkspaceFileEntry {
+                    path: rel_str,
+                    sha256: sha.clone(),
+                    mode,
+                });
+                if seen_hashes.insert(sha.clone()) {
+                    blobs.push(pb::BlobChunk { sha256: sha, data });
+                }
+            }
+        }
+    }
+    Ok((files, blobs))
+}
+
+#[cfg(unix)]
+fn read_unix_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o644)
+}
+
+#[cfg(not(unix))]
+fn read_unix_mode(_path: &Path) -> u32 {
+    0o644
+}
+
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) -> Result<(), Status> {
+    use std::os::unix::fs::PermissionsExt;
+    if mode != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| Status::internal(format!("set permissions on {}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &Path, _mode: u32) -> Result<(), Status> {
+    Ok(())
+}
+
+fn build_workspace_manifest(
+    workspace_root: &Path,
+    ctx: &StepDispatchContext,
+) -> Result<(Vec<pb::WorkspaceFileEntry>, HashMap<String, PathBuf>), RunnerError> {
+    let owned_map;
+    let file_hashes: &BTreeMap<String, String> = if ctx.file_hashes.is_empty() {
+        owned_map = WorkspaceFileIndex::scan(workspace_root)?.files().clone();
+        &owned_map
+    } else {
+        &ctx.file_hashes
+    };
+
+    let mut entries = Vec::with_capacity(file_hashes.len());
+    let mut by_hash = HashMap::with_capacity(file_hashes.len());
+
+    for (rel_path, digest) in file_hashes {
+        let abs = workspace_root.join(rel_path);
+        if abs.is_file() {
+            let clean_hex = strip_sha256_prefix(digest).to_string();
+            let mode = read_unix_mode(&abs);
+            entries.push(pb::WorkspaceFileEntry {
+                path: rel_path.clone(),
+                sha256: clean_hex.clone(),
+                mode,
+            });
+            by_hash.insert(clean_hex, abs);
+        }
+    }
+
+    Ok((entries, by_hash))
+}
+
+fn write_back_outputs(
+    workspace_root: &Path,
+    files: &[pb::WorkspaceFileEntry],
+    blobs: &[pb::BlobChunk],
+) -> Result<(), RunnerError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let blob_map: HashMap<&str, &[u8]> = blobs
+        .iter()
+        .map(|b| (b.sha256.as_str(), b.data.as_slice()))
+        .collect();
+    for f in files {
+        let rel = sanitize_rel_path(&f.path)?;
+        if let Some(bytes) = blob_map.get(f.sha256.as_str()) {
+            let dst = workspace_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dst, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
+pub struct RemoteWorkerPoolRunner {
+    pub registry: Arc<WorkerRegistry>,
+    pub pool: String,
+    pub control_plane_advertise_url: String,
+    pub wait_timeout: Duration,
+    channels: tokio::sync::Mutex<
+        HashMap<String, pb::worker_node_service_client::WorkerNodeServiceClient<Channel>>,
+    >,
+}
+
+impl RemoteWorkerPoolRunner {
+    pub fn new(
+        registry: Arc<WorkerRegistry>,
+        pool: impl Into<String>,
+        control_plane_advertise_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            registry,
+            pool: pool.into(),
+            control_plane_advertise_url: control_plane_advertise_url.into(),
+            wait_timeout: Duration::from_secs(60),
+            channels: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn get_worker_client(
+        &self,
+        endpoint: &str,
+    ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
+        {
+            let guard = self.channels.lock().await;
+            if let Some(c) = guard.get(endpoint) {
+                return Ok(c.clone());
+            }
+        }
+        let channel = Endpoint::from_shared(endpoint.to_string())
+            .map_err(|e| RunnerError::Remote(format!("invalid worker endpoint '{endpoint}': {e}")))?
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .map_err(|e| RunnerError::Remote(format!("connect worker '{endpoint}': {e}")))?;
+        let client = pb::worker_node_service_client::WorkerNodeServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        self.channels
+            .lock()
+            .await
+            .insert(endpoint.to_string(), client.clone());
+        Ok(client)
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for RemoteWorkerPoolRunner {
+    fn backend_name(&self) -> &'static str {
+        "remote_worker_pool"
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let (files, by_hash) = build_workspace_manifest(workspace_root, ctx)?;
+        let ws_token = format!("ws_{}", Ulid::new());
+        let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
+
+        let lease = self
+            .registry
+            .acquire_worker_slot(&self.pool, &ctx.repo_id, self.wait_timeout)
+            .await?;
+
+        let step_json = serde_json::to_string(step)
+            .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
+
+        let req = pb::ExecuteRemoteStepRequest {
+            run_id: ws_token.clone(),
+            workspace_token: ws_token,
+            control_plane_endpoint: self.control_plane_advertise_url.clone(),
+            files,
+            step_spec_json: step_json,
+        };
+
+        let mut client = self.get_worker_client(&lease.endpoint).await?;
+        let resp = match client.execute_remote_step(req.clone()).await {
+            Ok(r) => r.into_inner(),
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                self.channels.lock().await.remove(&lease.endpoint);
+                let mut retry = self.get_worker_client(&lease.endpoint).await?;
+                retry
+                    .execute_remote_step(req)
+                    .await
+                    .map_err(|e| RunnerError::Remote(e.message().to_string()))?
+                    .into_inner()
+            }
+            Err(status) => {
+                return Err(RunnerError::Remote(status.message().to_string()));
+            }
+        };
+
+        write_back_outputs(workspace_root, &resp.output_files, &resp.output_blobs)?;
+
+        Ok(StepExecutionOutput {
+            exit_code: resp.exit_code,
+            stdout: resp.stdout,
+            stderr: resp.stderr,
+            duration_ms: resp.duration_ms,
+            vm_boot_ms: resp.vm_boot_ms,
+            runner_backend: resp.runner_backend,
+            worker_id: Some(resp.worker_id),
+            l1_cache_hits: resp.l1_cache_hits,
+            blobs_fetched: resp.blobs_fetched,
+        })
+    }
+}
+
+/// Configuration for `K8sSandboxPoolRunner` (Pool B: `agent-sandbox` `SandboxWarmPool` + Kata/gVisor).
+#[derive(Debug, Clone)]
+pub struct K8sSandboxConfig {
+    pub api_url: String,
+    pub namespace: String,
+    pub warm_pool: String,
+    pub bearer_token: String,
+    pub ca_cert_pem: Option<Vec<u8>>,
+    pub worker_port: u16,
+    pub control_plane_advertise_url: String,
+    pub claim_timeout: Duration,
+}
+
+/// Claims an ephemeral hardware-isolated Pod (`SandboxClaim`) per step and deletes it right after.
+pub struct K8sSandboxPoolRunner {
+    client: reqwest::Client,
+    cfg: K8sSandboxConfig,
+    registry: Arc<WorkerRegistry>,
+}
+
+impl K8sSandboxPoolRunner {
+    pub fn new(cfg: K8sSandboxConfig, registry: Arc<WorkerRegistry>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+        if let Some(ref pem) = cfg.ca_cert_pem {
+            let cert = reqwest::Certificate::from_pem(pem)
+                .context("invalid Kubernetes CA PEM certificate")?;
+            builder = builder.add_root_certificate(cert);
+        }
+        let client = builder.build().context("build Kubernetes HTTP client")?;
+        Ok(Self {
+            client,
+            cfg,
+            registry,
+        })
+    }
+
+    fn claim_collection_url(&self) -> String {
+        format!(
+            "{}/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/{}/sandboxclaims",
+            self.cfg.api_url.trim_end_matches('/'),
+            self.cfg.namespace
+        )
+    }
+
+    fn claim_item_url(&self, name: &str) -> String {
+        format!("{}/{name}", self.claim_collection_url())
+    }
+
+    fn pod_item_url(&self, pod_name: &str) -> String {
+        format!(
+            "{}/api/v1/namespaces/{}/pods/{pod_name}",
+            self.cfg.api_url.trim_end_matches('/'),
+            self.cfg.namespace
+        )
+    }
+
+    async fn create_claim(&self, claim_name: &str) -> Result<(), RunnerError> {
+        let body = json!({
+            "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+            "kind": "SandboxClaim",
+            "metadata": {
+                "name": claim_name,
+                "namespace": self.cfg.namespace,
+            },
+            "spec": {
+                "warmPoolRef": {
+                    "name": self.cfg.warm_pool,
+                }
+            }
+        });
+        let resp = self
+            .client
+            .post(self.claim_collection_url())
+            .bearer_auth(&self.cfg.bearer_token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| RunnerError::Remote(format!("create SandboxClaim {claim_name}: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(RunnerError::Remote(format!(
+                "create SandboxClaim {claim_name} failed ({status}): {text}"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn wait_for_claim_pod_ip(
+        &self,
+        claim_name: &str,
+    ) -> Result<(String, String), RunnerError> {
+        let deadline = Instant::now() + self.cfg.claim_timeout;
+        loop {
+            let resp = self
+                .client
+                .get(self.claim_item_url(claim_name))
+                .bearer_auth(&self.cfg.bearer_token)
+                .send()
+                .await
+                .map_err(|e| RunnerError::Remote(format!("poll SandboxClaim {claim_name}: {e}")))?;
+            if resp.status().is_success() {
+                let doc: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| RunnerError::Remote(format!("decode SandboxClaim JSON: {e}")))?;
+                let is_ready = doc["status"]["conditions"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter().any(|c| {
+                            c["type"].as_str() == Some("Ready")
+                                && c["status"].as_str() == Some("True")
+                        })
+                    })
+                    .unwrap_or(false);
+
+                if is_ready {
+                    let sb_name = doc["status"]["sandbox"]["name"]
+                        .as_str()
+                        .unwrap_or(claim_name)
+                        .to_string();
+                    if let Some(ip) = doc["status"]["sandbox"]["podIPs"]
+                        .as_array()
+                        .and_then(|ips| ips.first())
+                        .and_then(|v| v.as_str())
+                        && !ip.is_empty()
+                    {
+                        return Ok((sb_name, ip.to_string()));
+                    }
+                    if let Some(ip) = self.fetch_pod_ip(&sb_name).await? {
+                        return Ok((sb_name, ip));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(RunnerError::Remote(format!(
+                    "SandboxClaim {claim_name} did not become Ready with podIP within {}ms",
+                    self.cfg.claim_timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    async fn fetch_pod_ip(&self, pod_name: &str) -> Result<Option<String>, RunnerError> {
+        let resp = self
+            .client
+            .get(self.pod_item_url(pod_name))
+            .bearer_auth(&self.cfg.bearer_token)
+            .send()
+            .await
+            .map_err(|e| RunnerError::Remote(format!("get pod {pod_name}: {e}")))?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let doc: Value = resp
+            .json()
+            .await
+            .map_err(|e| RunnerError::Remote(format!("decode pod JSON: {e}")))?;
+        Ok(doc["status"]["podIP"]
+            .as_str()
+            .filter(|ip| !ip.is_empty())
+            .map(ToString::to_string))
+    }
+
+    async fn delete_claim(&self, claim_name: &str) {
+        let res = self
+            .client
+            .delete(self.claim_item_url(claim_name))
+            .bearer_auth(&self.cfg.bearer_token)
+            .send()
+            .await;
+        if let Err(e) = res {
+            warn!(claim = %claim_name, error = %e, "failed deleting SandboxClaim");
+        } else {
+            debug!(claim = %claim_name, "deleted ephemeral SandboxClaim");
+        }
+    }
+
+    async fn connect_ephemeral_worker(
+        &self,
+        pod_ip: &str,
+    ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
+        let endpoint = format!("http://{pod_ip}:{}", self.cfg.worker_port);
+        let mut last_err = String::new();
+        for _ in 0..8 {
+            match Endpoint::from_shared(endpoint.clone())
+                .map_err(|e| RunnerError::Remote(format!("invalid endpoint {endpoint}: {e}")))?
+                .connect_timeout(Duration::from_secs(3))
+                .connect()
+                .await
+            {
+                Ok(ch) => {
+                    return Ok(
+                        pb::worker_node_service_client::WorkerNodeServiceClient::new(ch)
+                            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+                    );
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        Err(RunnerError::Remote(format!(
+            "connect ephemeral Kata pod worker {endpoint}: {last_err}"
+        )))
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for K8sSandboxPoolRunner {
+    fn backend_name(&self) -> &'static str {
+        "k8s_agent_sandbox_kata"
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let (files, by_hash) = build_workspace_manifest(workspace_root, ctx)?;
+        let ws_token = format!("ws_{}", Ulid::new());
+        let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
+
+        let claim_name = format!("sumex-claim-{}", Ulid::new().to_string().to_lowercase());
+        let t_boot = Instant::now();
+        self.create_claim(&claim_name).await?;
+
+        let exec_res = async {
+            let (sandbox_name, pod_ip) = self.wait_for_claim_pod_ip(&claim_name).await?;
+            let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
+
+            let step_json = serde_json::to_string(step)
+                .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
+
+            let mut client = self.connect_ephemeral_worker(&pod_ip).await?;
+            let resp = client
+                .execute_remote_step(pb::ExecuteRemoteStepRequest {
+                    run_id: ws_token.clone(),
+                    workspace_token: ws_token,
+                    control_plane_endpoint: self.cfg.control_plane_advertise_url.clone(),
+                    files,
+                    step_spec_json: step_json,
+                })
+                .await
+                .map_err(|e| RunnerError::Remote(e.message().to_string()))?
+                .into_inner();
+
+            write_back_outputs(workspace_root, &resp.output_files, &resp.output_blobs)?;
+
+            let worker_label = if resp.worker_id.is_empty() {
+                sandbox_name
+            } else {
+                resp.worker_id
+            };
+
+            Ok::<StepExecutionOutput, RunnerError>(StepExecutionOutput {
+                exit_code: resp.exit_code,
+                stdout: resp.stdout,
+                stderr: resp.stderr,
+                duration_ms: resp.duration_ms,
+                vm_boot_ms,
+                runner_backend: self.backend_name().to_string(),
+                worker_id: Some(worker_label),
+                l1_cache_hits: resp.l1_cache_hits,
+                blobs_fetched: resp.blobs_fetched,
+            })
+        }
+        .await;
+
+        self.delete_claim(&claim_name).await;
+        exec_res
+    }
+}
+
+/// Multi-tier router combining Pool A (warm workers) and Pool B (ephemeral Kata/gVisor pods).
+pub struct TieredClusterRunner {
+    pub warm_pool: Arc<dyn SandboxRunner>,
+    pub ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
+}
+
+impl TieredClusterRunner {
+    pub fn new(
+        warm_pool: Arc<dyn SandboxRunner>,
+        ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
+    ) -> Self {
+        Self {
+            warm_pool,
+            ephemeral_pool,
+        }
+    }
+
+    pub fn select_tier(&self, step: &StepSpec, risk_level: &str) -> &Arc<dyn SandboxRunner> {
+        match step.isolation {
+            IsolationTier::Warm => &self.warm_pool,
+            IsolationTier::EphemeralVm => self.ephemeral_pool.as_ref().unwrap_or(&self.warm_pool),
+            IsolationTier::Auto => {
+                if let Some(ref eph) = self.ephemeral_pool
+                    && (risk_level.eq_ignore_ascii_case("HIGH") || step.stage == Stage::Release)
+                {
+                    eph
+                } else {
+                    &self.warm_pool
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for TieredClusterRunner {
+    fn backend_name(&self) -> &'static str {
+        if self.ephemeral_pool.is_some() {
+            "tiered_cluster_multi_pool"
+        } else {
+            self.warm_pool.backend_name()
+        }
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let target = self.select_tier(step, &ctx.risk_level);
+        target
+            .execute_step_with_context(workspace_root, step, ctx)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::Path as AxumPath;
+    use axum::routing::{delete, get, post};
+    use axum::{Json, Router};
+    use std::net::SocketAddr;
+    use sumex_core::{
+        AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, ResourceLimits,
+    };
+    use sumex_runner::LocalIsolatedRunner;
+    use tokio::net::TcpListener;
+    use tonic::transport::Server;
+
+    fn mk_test_step(id: &str, cmd: Vec<&str>) -> StepSpec {
+        StepSpec {
+            id: id.into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: cmd.into_iter().map(String::from).collect(),
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+        }
+    }
+
+    #[test]
+    fn consistent_hash_ring_preserves_affinity_and_lists_all_workers() {
+        let workers = vec![
+            "worker-a".to_string(),
+            "worker-b".to_string(),
+            "worker-c".to_string(),
+        ];
+        let ring = ConsistentHashRing::rebuild(&workers);
+        let order1 = ring.preference_order("fike/sumex");
+        let order2 = ring.preference_order("fike/sumex");
+        assert_eq!(order1, order2);
+        assert_eq!(order1.len(), 3);
+
+        let empty_ring = ConsistentHashRing::rebuild(&[]);
+        assert!(empty_ring.preference_order("fike/sumex").is_empty());
+    }
+
+    #[test]
+    fn sanitize_rel_path_blocks_traversal_and_absolute_paths() {
+        assert_eq!(
+            sanitize_rel_path("./src/lib.rs").unwrap(),
+            PathBuf::from("src/lib.rs")
+        );
+        assert!(sanitize_rel_path("").is_err());
+        assert!(sanitize_rel_path("/etc/passwd").is_err());
+        assert!(sanitize_rel_path("../secret").is_err());
+        assert!(sanitize_rel_path("a/../../b").is_err());
+        assert!(sanitize_rel_path(".").is_err());
+    }
+
+    #[test]
+    fn tiered_runner_selects_pool_by_risk_stage_and_explicit_override() {
+        let warm: Arc<dyn SandboxRunner> = Arc::new(LocalIsolatedRunner);
+        struct MockEph;
+        #[async_trait]
+        impl SandboxRunner for MockEph {
+            fn backend_name(&self) -> &'static str {
+                "k8s_agent_sandbox_kata"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _s: &StepSpec,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                unreachable!()
+            }
+        }
+        let eph: Arc<dyn SandboxRunner> = Arc::new(MockEph);
+        let tiered = TieredClusterRunner::new(warm.clone(), Some(eph));
+        assert_eq!(tiered.backend_name(), "tiered_cluster_multi_pool");
+
+        let mut step = mk_test_step("build", vec!["echo", "ok"]);
+        assert_eq!(
+            tiered.select_tier(&step, "LOW").backend_name(),
+            "local_isolated"
+        );
+        assert_eq!(
+            tiered.select_tier(&step, "HIGH").backend_name(),
+            "k8s_agent_sandbox_kata"
+        );
+
+        step.stage = Stage::Release;
+        assert_eq!(
+            tiered.select_tier(&step, "LOW").backend_name(),
+            "k8s_agent_sandbox_kata"
+        );
+
+        step.isolation = IsolationTier::Warm;
+        assert_eq!(
+            tiered.select_tier(&step, "HIGH").backend_name(),
+            "local_isolated"
+        );
+
+        step.stage = Stage::PrePr;
+        step.isolation = IsolationTier::EphemeralVm;
+        assert_eq!(
+            tiered.select_tier(&step, "LOW").backend_name(),
+            "k8s_agent_sandbox_kata"
+        );
+
+        let warm_only = TieredClusterRunner::new(warm, None);
+        assert_eq!(warm_only.backend_name(), "local_isolated");
+        assert_eq!(
+            warm_only.select_tier(&step, "HIGH").backend_name(),
+            "local_isolated"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_dispatch_handles_spillover_l1_delta_sync_and_k8s_claim_lifecycle() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let w1_dir = tempfile::tempdir().unwrap();
+        let w2_dir = tempfile::tempdir().unwrap();
+        let eph_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // Start ControlPlane WorkerRegistryServiceServer
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr: SocketAddr = reg_listener.local_addr().unwrap();
+        let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+            WorkerRegistryGrpcService::new(registry.clone()),
+        );
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+            let _ = Server::builder()
+                .add_service(reg_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        // Start two Pool A workers (max_slots=1 each) and one Pool B ephemeral Kata mock worker
+        let spawn_worker = |wid: &str, dir: &Path, slots: usize| {
+            let wid = wid.to_string();
+            let l1 = Arc::new(L1CasStore::open(dir).unwrap());
+            let svc = Arc::new(WorkerNodeServiceImpl::new(
+                wid.clone(),
+                Arc::new(LocalIsolatedRunner),
+                l1,
+                slots,
+            ));
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(svc);
+                tokio::spawn(async move {
+                    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                    let _ = Server::builder()
+                        .add_service(srv)
+                        .serve_with_incoming(incoming)
+                        .await;
+                });
+                (wid, format!("http://{addr}"))
+            }
+        };
+
+        let (w1_id, w1_ep) = spawn_worker("worker-1", w1_dir.path(), 1).await;
+        let (w2_id, w2_ep) = spawn_worker("worker-2", w2_dir.path(), 1).await;
+        let (_eph_id, eph_ep) = spawn_worker("kata-pod-1", eph_dir.path(), 1).await;
+        let eph_port = eph_ep.rsplit(':').next().unwrap().parse::<u16>().unwrap();
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w1_id.clone(),
+            endpoint: w1_ep.clone(),
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+        });
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w2_id.clone(),
+            endpoint: w2_ep.clone(),
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+        });
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: w1_id.clone(),
+            active_slots: 0,
+            l1_cached_blobs: 0,
+        }));
+        assert!(!registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "missing".into(),
+            active_slots: 0,
+            l1_cached_blobs: 0,
+        }));
+
+        // Populate a 2-file workspace and verify parallel spillover + L1 incremental sync
+        std::fs::write(ws_dir.path().join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(ws_dir.path().join("b.txt"), "beta\n").unwrap();
+        let cp_url = format!("http://{reg_addr}");
+        let warm_runner = Arc::new(RemoteWorkerPoolRunner::new(
+            registry.clone(),
+            "warm",
+            cp_url.clone(),
+        ));
+
+        let mut slow_step = mk_test_step("s1", vec!["sh", "-c", "sleep 0.15 && cat a.txt"]);
+        slow_step.outputs = vec!["out.txt".into()];
+        let mut s2 = mk_test_step("s2", vec!["sh", "-c", "cat b.txt"]);
+        s2.command = vec![
+            "sh".into(),
+            "-c".into(),
+            "cat b.txt && echo produced > out.txt".into(),
+        ];
+        s2.outputs = vec!["out.txt".into()];
+
+        let ctx = StepDispatchContext {
+            repo_id: "org/repo-multi".into(),
+            risk_level: "LOW".into(),
+            file_hashes: BTreeMap::new(),
+        };
+        let (r1, r2) = tokio::join!(
+            warm_runner.execute_step_with_context(ws_dir.path(), &slow_step, &ctx),
+            warm_runner.execute_step_with_context(ws_dir.path(), &s2, &ctx),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_ne!(r1.worker_id, r2.worker_id);
+        assert!(ws_dir.path().join("out.txt").exists());
+
+        // Mock Kubernetes API Server for SandboxClaim -> Ready -> ExecuteRemoteStep -> Delete
+        let claims: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let deleted_claims: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let claims_post = claims.clone();
+        let claims_get = claims.clone();
+        let claims_del = deleted_claims.clone();
+
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-k8s-test/sandboxclaims",
+                post(move |Json(payload): Json<Value>| {
+                    let c = claims_post.clone();
+                    async move {
+                        let name = payload["metadata"]["name"].as_str().unwrap().to_string();
+                        c.lock().unwrap().insert(name.clone(), "127.0.0.1".into());
+                        Json(json!({ "metadata": { "name": name } }))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-k8s-test/sandboxclaims/{name}",
+                get(move |AxumPath(name): AxumPath<String>| {
+                    let c = claims_get.clone();
+                    async move {
+                        let ip = c.lock().unwrap().get(&name).cloned().unwrap_or_default();
+                        Json(json!({
+                            "status": {
+                                "conditions": [{ "type": "Ready", "status": "True" }],
+                                "sandbox": { "name": "kata-pod-1", "podIPs": [ip] }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-k8s-test/sandboxclaims/{name}",
+                delete(move |AxumPath(name): AxumPath<String>| {
+                    let d = claims_del.clone();
+                    async move {
+                        d.lock().unwrap().push(name);
+                        Json(json!({ "status": "Success" }))
+                    }
+                }),
+            );
+
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        let k8s_runner = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: format!("http://{k8s_addr}"),
+                    namespace: "sumex-k8s-test".into(),
+                    warm_pool: "sumex-kata-pool".into(),
+                    bearer_token: "test-sa-cred".into(),
+                    ca_cert_pem: None,
+                    worker_port: eph_port,
+                    control_plane_advertise_url: cp_url,
+                    claim_timeout: Duration::from_secs(5),
+                },
+                registry.clone(),
+            )
+            .unwrap(),
+        );
+        let tiered = TieredClusterRunner::new(warm_runner, Some(k8s_runner));
+
+        let high_risk_ctx = StepDispatchContext {
+            repo_id: "org/repo-multi".into(),
+            risk_level: "HIGH".into(),
+            file_hashes: BTreeMap::new(),
+        };
+        let rel_step = mk_test_step("eph", vec!["sh", "-c", "cat a.txt"]);
+        let eph_out = tiered
+            .execute_step_with_context(ws_dir.path(), &rel_step, &high_risk_ctx)
+            .await
+            .unwrap();
+        assert_eq!(eph_out.exit_code, 0);
+        assert_eq!(eph_out.runner_backend, "k8s_agent_sandbox_kata");
+        assert_eq!(eph_out.worker_id.as_deref(), Some("kata-pod-1"));
+        assert_eq!(deleted_claims.lock().unwrap().len(), 1);
+
+        let snap = registry.snapshot();
+        assert_eq!(snap.total_workers, 2);
+        assert_eq!(snap.total_slots, 2);
+        assert_eq!(snap.in_flight_slots, 0);
+        assert_eq!(snap.queued_steps, 0);
+        assert!(registry.deregister_worker(&w1_id));
+        assert!(!registry.deregister_worker(&w1_id));
+    }
+}

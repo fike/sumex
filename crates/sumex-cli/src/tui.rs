@@ -156,6 +156,11 @@ mod tests {
                 exit_code: 0,
                 flaky_detected: false,
                 raw_log_cas_hash: "sha256:abc".into(),
+                runner_backend: String::new(),
+                vm_boot_ms: 0,
+                worker_id: String::new(),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
             }],
             distilled_diagnostics_json: vec![],
         };

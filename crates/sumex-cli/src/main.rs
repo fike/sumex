@@ -333,6 +333,11 @@ mod tests {
                 exit_code: 0,
                 flaky_detected: false,
                 raw_log_cas_hash: "sha256:1".into(),
+                runner_backend: "local_isolated".into(),
+                vm_boot_ms: 0,
+                worker_id: String::new(),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
             }],
             distilled_diagnostics_json: vec!["{}".into()],
         };

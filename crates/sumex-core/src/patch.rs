@@ -64,6 +64,11 @@ impl WorkspaceFileIndex {
         })
     }
 
+    /// Returns the indexed mapping of relative file paths to SHA-256 hex digests.
+    pub fn files(&self) -> &BTreeMap<String, String> {
+        &self.files
+    }
+
     /// Computes a canonical SHA-256 digest of the indexed tree.
     pub fn tree_hash(&self) -> String {
         let mut hasher = Sha256::new();
@@ -691,5 +696,7 @@ mod tests {
         std::fs::create_dir_all(obj_only.join("objects")).unwrap();
         assert!(!is_git_repo(&obj_only));
         assert!(is_git_repo(bare.path()));
+        assert!(!ws_bare.initial_index.files().is_empty());
+        assert!(ws_bare.initial_index.files().contains_key("sub/src/lib.rs"));
     }
 }

@@ -84,6 +84,15 @@ pub enum DistillerKind {
     Generic,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationTier {
+    #[default]
+    Auto,
+    Warm,
+    EphemeralVm,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AstEarlyCutoffConfig {
     #[serde(default)]
@@ -162,6 +171,8 @@ pub struct StepSpec {
     pub resources: ResourceLimits,
     #[serde(default)]
     pub distiller: DistillerKind,
+    #[serde(default)]
+    pub isolation: IsolationTier,
 }
 
 fn default_workdir() -> String {
@@ -354,6 +365,7 @@ mod tests {
             flakiness: FlakinessConfig::default(),
             resources: ResourceLimits::default(),
             distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
         }
     }
 
@@ -530,9 +542,17 @@ mod tests {
         assert!(invalid_dag.plan_for_stages(&[Stage::PrePr]).is_err());
 
         let go_dag: DagSpec = serde_json::from_str(
-            r#"{ "name": "go-ci", "steps": [{ "id": "t", "command": ["go", "test"], "distiller": "go" }] }"#,
+            r#"{ "name": "go-ci", "steps": [{ "id": "t", "command": ["go", "test"], "distiller": "go", "isolation": "ephemeral_vm" }] }"#,
         )
         .unwrap();
         assert_eq!(go_dag.steps[0].distiller, DistillerKind::Go);
+        assert_eq!(go_dag.steps[0].isolation, IsolationTier::EphemeralVm);
+
+        let warm_dag: DagSpec = serde_json::from_str(
+            r#"{ "name": "warm-ci", "steps": [{ "id": "t", "command": ["echo", "ok"], "isolation": "warm" }] }"#,
+        )
+        .unwrap();
+        assert_eq!(warm_dag.steps[0].isolation, IsolationTier::Warm);
+        assert_eq!(mk_step("d", &[]).isolation, IsolationTier::Auto);
     }
 }

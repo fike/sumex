@@ -57,6 +57,7 @@ pub fn build_http_router(
         .route("/queue", get(queue_snapshot))
         .route("/github/status", get(github_status))
         .route("/scheduler/status", get(scheduler_status))
+        .route("/cluster/status", get(cluster_status))
         .route("/runs/{run_id}", get(get_run_http))
         .route("/runs/{run_id}/events", get(stream_run_events_sse))
         .route("/admin/gc", post(run_gc))
@@ -97,6 +98,16 @@ async fn scheduler_status(State(state): State<HttpState>) -> Json<Value> {
         Some(s) => {
             let t = s.telemetry.read().await.clone();
             Json(json!({ "enabled": true, "telemetry": t }))
+        }
+        None => Json(json!({ "enabled": false })),
+    }
+}
+
+async fn cluster_status(State(state): State<HttpState>) -> Json<Value> {
+    match &state.engine.worker_registry {
+        Some(reg) => {
+            let snap = reg.snapshot();
+            Json(json!({ "enabled": true, "cluster": snap }))
         }
         None => Json(json!({ "enabled": false })),
     }
@@ -549,13 +560,20 @@ mod tests {
     async fn mcp_router_handles_health_auth_tools_and_submit_patch_with_cache() {
         let (app, _dir) = mk_test_router(Some("secret-tok")).await;
 
-        // 1. /healthz
+        // 1. /healthz & /cluster/status
         let res = app
             .clone()
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+
+        let cluster_res = app
+            .clone()
+            .oneshot(Request::get("/cluster/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cluster_res.status(), StatusCode::OK);
 
         // 2. Unauthorized /mcp
         let res = app

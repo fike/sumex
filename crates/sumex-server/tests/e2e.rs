@@ -342,3 +342,204 @@ async fn server_mcp_and_control_plane_e2e() {
         assert!(String::from_utf8_lossy(&cli_status.stdout).contains(run_id));
     }
 }
+
+#[tokio::test]
+async fn cluster_multi_worker_fanout_and_l1_delta_sync_e2e() {
+    let repo_dir = TempDir::new().expect("create temp cluster repo dir");
+    let root = repo_dir.path();
+    run_git(root, &["init"]);
+    run_git(root, &["config", "user.email", "sumex-e2e@example.com"]);
+    run_git(root, &["config", "user.name", "Sumex E2E"]);
+
+    std::fs::create_dir_all(root.join(".sumex")).expect("create .sumex dir");
+    std::fs::write(
+        root.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "cluster-fanout",
+  steps: [
+    step("job_a", {
+      cache_policy: "disabled",
+      command: ["sh", "-c", "sleep 0.25 && cat data.txt"],
+      inputs: ["data.txt", "static.txt"],
+    }),
+    step("job_b", {
+      cache_policy: "disabled",
+      command: ["sh", "-c", "sleep 0.25 && cat data.txt"],
+      inputs: ["data.txt", "static.txt"],
+    }),
+    step("job_c", {
+      cache_policy: "disabled",
+      command: ["sh", "-c", "sleep 0.25 && cat data.txt"],
+      inputs: ["data.txt", "static.txt"],
+    }),
+  ],
+});
+"#,
+    )
+    .expect("write cluster pipeline.ts");
+    std::fs::write(root.join("data.txt"), "seed-1\n").expect("write data.txt");
+    std::fs::write(root.join("static.txt"), "unchanged-blob\n").expect("write static.txt");
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "init cluster repo"]);
+
+    let srv_data = TempDir::new().expect("srv data");
+    let grpc_port = free_port();
+    let http_port = free_port();
+    let grpc_addr = format!("127.0.0.1:{grpc_port}");
+    let http_addr = format!("127.0.0.1:{http_port}");
+    let token = "cluster-e2e-token";
+    let cp_url = format!("http://{grpc_addr}");
+
+    let srv_child = Command::new(env!("CARGO_BIN_EXE_sumex-server"))
+        .args([
+            "--grpc-addr",
+            &grpc_addr,
+            "--http-addr",
+            &http_addr,
+            "--data-dir",
+            srv_data.path().to_str().unwrap(),
+            "--repo-root",
+            root.to_str().unwrap(),
+            "--auth-token",
+            token,
+            "--runner",
+            "cluster",
+            "--cluster-pool",
+            "warm",
+            "--control-plane-advertise-url",
+            &cp_url,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sumex-server in cluster mode");
+    let _srv_guard = ChildGuard { child: srv_child };
+
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{http_addr}");
+    wait_for_healthz(&client, &base_url).await;
+
+    let worker_bin = Path::new(env!("CARGO_BIN_EXE_sumex-server")).with_file_name("sumex-worker");
+    let mut _worker_guards = Vec::new();
+    let mut _worker_dirs = Vec::new();
+
+    for i in 1..=3 {
+        let wdir = TempDir::new().expect("worker data dir");
+        let wport = free_port();
+        let w_listen = format!("127.0.0.1:{wport}");
+        let w_adv = format!("http://{w_listen}");
+        let w_id = format!("pod-worker-{i}");
+        let child = Command::new(&worker_bin)
+            .args([
+                "--worker-id",
+                &w_id,
+                "--listen-addr",
+                &w_listen,
+                "--advertise-endpoint",
+                &w_adv,
+                "--control-plane-url",
+                &cp_url,
+                "--pool",
+                "warm",
+                "--max-slots",
+                "1",
+                "--data-dir",
+                wdir.path().to_str().unwrap(),
+                "--runner",
+                "local",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sumex-worker");
+        _worker_guards.push(ChildGuard { child });
+        _worker_dirs.push(wdir);
+    }
+
+    // Wait until all 3 workers appear in GET /cluster/status
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(resp) = client
+            .get(format!("{base_url}/cluster/status"))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            let body: Value = resp.json().await.unwrap();
+            if body["cluster"]["total_workers"].as_u64() == Some(3) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "3 workers did not register in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mcp_url = format!("{base_url}/mcp");
+    let repo_str = root.to_str().unwrap();
+
+    // Run 1: parallel 3-step wave across 3 workers with max_slots=1 -> 3 distinct workers!
+    let r1 = mcp_call(
+        &client,
+        &mcp_url,
+        token,
+        1,
+        "tools/call",
+        json!({
+            "name": "submit_patch",
+            "arguments": {
+                "repo_id": repo_str,
+                "base_commit": "HEAD",
+                "unified_diff": ""
+            }
+        }),
+    )
+    .await;
+    let body1 = &r1["result"]["structuredContent"];
+    assert_eq!(body1["state"], "PASSED");
+    let steps1 = body1["steps"].as_array().unwrap();
+    assert_eq!(steps1.len(), 3);
+    let mut workers_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for s in steps1 {
+        let wid = s["worker_id"].as_str().unwrap_or_default().to_string();
+        assert!(wid.starts_with("pod-worker-"), "missing worker_id in {s:?}");
+        workers_seen.insert(wid);
+        assert!(s["blobs_fetched"].as_u64().unwrap_or(0) >= 2);
+    }
+    assert_eq!(
+        workers_seen.len(),
+        3,
+        "expected fanout across all 3 workers"
+    );
+
+    // Run 2: single step mutating only `data.txt` -> L1 CAS reuses `.sumex/pipeline.ts` + `static.txt`, fetching only 1 blob!
+    let r2 = mcp_call(
+        &client,
+        &mcp_url,
+        token,
+        2,
+        "tools/call",
+        json!({
+            "name": "submit_patch",
+            "arguments": {
+                "repo_id": repo_str,
+                "base_commit": "HEAD",
+                "unified_diff": "",
+                "target_steps": ["job_a"],
+                "extra_files": [
+                    { "path": "data.txt", "op": "upsert", "content_utf8": "seed-2\n" }
+                ]
+            }
+        }),
+    )
+    .await;
+    let body2 = &r2["result"]["structuredContent"];
+    assert_eq!(body2["state"], "PASSED");
+    let s2 = &body2["steps"][0];
+    assert_eq!(s2["blobs_fetched"].as_u64(), Some(1));
+    assert!(s2["l1_cache_hits"].as_u64().unwrap_or(0) >= 2);
+}

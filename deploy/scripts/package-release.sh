@@ -22,13 +22,15 @@ mkdir -p "$STAGE_DIR"
 
 cp "${ROOT_DIR}/target/release/sumex" "${STAGE_DIR}/sumex"
 cp "${ROOT_DIR}/target/release/sumex-server" "${STAGE_DIR}/sumex-server"
+cp "${ROOT_DIR}/target/release/sumex-worker" "${STAGE_DIR}/sumex-worker"
 cp "${ROOT_DIR}/README.md" "${STAGE_DIR}/README.md"
 cp "${ROOT_DIR}/LICENSE" "${STAGE_DIR}/LICENSE"
-chmod +x "${STAGE_DIR}/sumex" "${STAGE_DIR}/sumex-server"
+chmod +x "${STAGE_DIR}/sumex" "${STAGE_DIR}/sumex-server" "${STAGE_DIR}/sumex-worker"
 
 # Smoke check packaged binaries
 "${STAGE_DIR}/sumex" --help >/dev/null
 "${STAGE_DIR}/sumex-server" --help >/dev/null
+"${STAGE_DIR}/sumex-worker" --help >/dev/null
 
 tar -C "$DIST_DIR" -czf "$TARBALL" "$STAGE_NAME"
 (cd "$DIST_DIR" && sha256sum "${STAGE_NAME}.tar.gz" > "$(basename "$SHA_FILE")")
