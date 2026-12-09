@@ -59,6 +59,14 @@ struct Args {
     #[arg(long, env = "SUMEX_WORKER_MAX_SLOTS", default_value_t = 4)]
     max_slots: usize,
 
+    /// Advertised vCPU capacity for weighted step scheduling (defaults to cgroup/OS parallelism)
+    #[arg(long, env = "SUMEX_WORKER_CAPACITY_VCPUS")]
+    capacity_vcpus: Option<u32>,
+
+    /// Advertised memory capacity in MiB for weighted step scheduling (defaults to cgroup/host RAM)
+    #[arg(long, env = "SUMEX_WORKER_CAPACITY_MEMORY_MB")]
+    capacity_memory_mb: Option<u32>,
+
     /// Local directory for worker L1 CAS blob cache
     #[arg(long, env = "SUMEX_WORKER_DATA_DIR", default_value = ".sumex-worker")]
     data_dir: PathBuf,
@@ -215,6 +223,75 @@ fn build_worker_extra_env(
     Ok(layout.env_overrides(share_cargo_target))
 }
 
+fn resolve_capacity_vcpus(
+    explicit: Option<u32>,
+    detected_parallelism: Option<usize>,
+    max_slots: usize,
+) -> u32 {
+    explicit
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            detected_parallelism
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&v| v > 0)
+        })
+        .unwrap_or_else(|| u32::try_from(max_slots.max(1)).unwrap_or(1))
+}
+
+fn parse_memory_capacity_mb(
+    explicit: Option<u32>,
+    cgroup_max_raw: Option<&str>,
+    meminfo_raw: Option<&str>,
+    max_slots: usize,
+) -> u32 {
+    if let Some(mb) = explicit.filter(|&v| v > 0) {
+        return mb;
+    }
+    if let Some(raw) = cgroup_max_raw.map(str::trim)
+        && raw != "max"
+        && let Ok(bytes) = raw.parse::<u64>()
+        && bytes > 0
+        && bytes < (1u64 << 50)
+    {
+        return u32::try_from((bytes / (1024 * 1024)).max(256)).unwrap_or(u32::MAX);
+    }
+    if let Some(meminfo) = meminfo_raw {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(tok) = rest.split_whitespace().next()
+                && let Ok(kb) = tok.parse::<u64>()
+                && kb > 0
+            {
+                return u32::try_from((kb / 1024).max(256)).unwrap_or(u32::MAX);
+            }
+        }
+    }
+    u32::try_from(max_slots.max(1))
+        .unwrap_or(1)
+        .saturating_mul(2048)
+}
+
+fn detect_worker_capacities(
+    explicit_vcpus: Option<u32>,
+    explicit_mem_mb: Option<u32>,
+    max_slots: usize,
+) -> (u32, u32) {
+    let par = std::thread::available_parallelism().ok().map(|n| n.get());
+    let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .ok();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    (
+        resolve_capacity_vcpus(explicit_vcpus, par, max_slots),
+        parse_memory_capacity_mb(
+            explicit_mem_mb,
+            cgroup_max.as_deref(),
+            meminfo.as_deref(),
+            max_slots,
+        ),
+    )
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -297,6 +374,9 @@ async fn main() -> Result<()> {
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
+    let (capacity_vcpus, capacity_memory_mb) =
+        detect_worker_capacities(args.capacity_vcpus, args.capacity_memory_mb, args.max_slots);
+
     info!(
         worker_id = %worker_id,
         listen_addr = %args.listen_addr,
@@ -304,6 +384,8 @@ async fn main() -> Result<()> {
         pool = %args.pool,
         backend = %backend_name,
         max_slots = args.max_slots,
+        capacity_vcpus = capacity_vcpus,
+        capacity_memory_mb = capacity_memory_mb,
         control_plane_url = ?args.control_plane_url,
         "starting sumex-worker"
     );
@@ -314,6 +396,8 @@ async fn main() -> Result<()> {
         pool: args.pool.clone(),
         backend: backend_name,
         max_slots: args.max_slots.max(1) as u32,
+        capacity_vcpus,
+        capacity_memory_mb,
     };
 
     if let Some(cp_url) = args.control_plane_url.clone() {
@@ -413,5 +497,35 @@ mod tests {
 
         let disabled = build_worker_extra_env(dir.path(), None, true, true).unwrap();
         assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn resolves_worker_resource_capacities_from_explicit_cgroup_and_meminfo() {
+        assert_eq!(resolve_capacity_vcpus(Some(12), Some(32), 4), 12);
+        assert_eq!(resolve_capacity_vcpus(Some(0), Some(16), 4), 16);
+        assert_eq!(resolve_capacity_vcpus(None, None, 6), 6);
+
+        assert_eq!(
+            parse_memory_capacity_mb(Some(8192), Some("1073741824\n"), None, 4),
+            8192
+        );
+        // cgroup v2 byte limit: 4 GiB
+        assert_eq!(
+            parse_memory_capacity_mb(None, Some("4294967296\n"), None, 4),
+            4096
+        );
+        // cgroup "max" falls back to /proc/meminfo MemTotal (16 GiB)
+        let meminfo = "MemTotal:       16777216 kB\nMemFree:         1024000 kB\n";
+        assert_eq!(
+            parse_memory_capacity_mb(None, Some("max\n"), Some(meminfo), 4),
+            16384
+        );
+        // Huge cgroup v1 unlimited sentinel (>= 1 TiB << 50) also falls back to meminfo
+        assert_eq!(
+            parse_memory_capacity_mb(None, Some("9223372036854771712\n"), Some(meminfo), 4),
+            16384
+        );
+        // No cgroup or meminfo falls back to 2048 MiB * max_slots
+        assert_eq!(parse_memory_capacity_mb(None, None, None, 3), 6144);
     }
 }
