@@ -28,6 +28,18 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
         .and_then(|v| v.as_str())
         .unwrap_or("imported-gha-ci");
 
+    let on_val = doc
+        .get("on")
+        .or_else(|| doc.as_mapping().and_then(|m| m.get(Value::Bool(true))));
+    let cron_schedule = on_val
+        .and_then(|o| o.get("schedule"))
+        .and_then(|s| s.as_sequence())
+        .and_then(|seq| seq.first())
+        .and_then(|first| first.get("cron"))
+        .and_then(|c| c.as_str())
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+
     let jobs = doc
         .get("jobs")
         .and_then(|v| v.as_mapping())
@@ -117,6 +129,8 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
                 "tsc"
             } else if lower.contains("pytest") {
                 "pytest"
+            } else if lower.contains("go test") || lower.contains("go build") {
+                "go"
             } else {
                 "auto"
             };
@@ -146,9 +160,16 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
     ts.push_str("// Auto-imported from GitHub Actions via `sumex import-gha`\n");
     ts.push_str("import { definePipeline, step } from \"@sumex/sdk\";\n\n");
     ts.push_str(&format!(
-        "export default definePipeline({{\n  name: {},\n  steps: [\n",
+        "export default definePipeline({{\n  name: {},\n",
         serde_json::to_string(wf_name)?
     ));
+    if let Some(cron) = cron_schedule {
+        ts.push_str(&format!(
+            "  schedule: {{ cron: {} }},\n",
+            serde_json::to_string(cron)?
+        ));
+    }
+    ts.push_str("  steps: [\n");
 
     for st in &imported {
         let cmd_json = serde_json::to_string(&vec!["sh", "-c", &st.run_cmd])?;
@@ -273,5 +294,46 @@ jobs:
         )
         .unwrap();
         assert!(import_github_actions(&wf, &out).is_err());
+    }
+
+    #[test]
+    fn imports_github_actions_cron_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = dir.path().join("nightly.yml");
+        let out = dir.path().join("pipeline.ts");
+        std::fs::write(
+            &wf,
+            r#"
+name: Nightly Sweep
+on:
+  schedule:
+    - cron: "15 3 * * *"
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Audit
+        run: cargo test --workspace
+"#,
+        )
+        .unwrap();
+
+        let count = import_github_actions(&wf, &out).unwrap();
+        assert_eq!(count, 1);
+        let generated = std::fs::read_to_string(&out).unwrap();
+        assert!(generated.contains("schedule: { cron: \"15 3 * * *\" }"));
+
+        // Polyglot go & pytest detection
+        let wf_poly = dir.path().join("poly.yml");
+        let out_poly = dir.path().join("poly.ts");
+        std::fs::write(
+            &wf_poly,
+            "name: Poly\njobs:\n  api:\n    steps:\n      - name: Go Test\n        run: go test ./...\n  py:\n    steps:\n      - name: Pytest\n        run: pytest -q\n",
+        )
+        .unwrap();
+        assert_eq!(import_github_actions(&wf_poly, &out_poly).unwrap(), 2);
+        let poly_ts = std::fs::read_to_string(&out_poly).unwrap();
+        assert!(poly_ts.contains("distiller: \"go\""));
+        assert!(poly_ts.contains("distiller: \"pytest\""));
     }
 }

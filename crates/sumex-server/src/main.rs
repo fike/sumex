@@ -2,12 +2,14 @@ mod engine;
 mod github;
 mod grpc;
 mod mcp;
+mod scheduler;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use engine::{SumexEngine, pb};
 use github::{GitHubAppAuth, GitHubConfig, GitHubPoller};
 use grpc::ControlPlaneService;
+use scheduler::PipelineScheduler;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -153,6 +155,10 @@ struct Args {
     /// Maximum age in seconds for cached actions before GC pruning (default: 7 days)
     #[arg(long, env = "SUMEX_GC_MAX_AGE_SECS", default_value_t = 604_800)]
     gc_max_age_secs: u64,
+
+    /// Pipeline cron/interval scheduler tick period in seconds (0 disables)
+    #[arg(long, env = "SUMEX_SCHEDULER_TICK_SECS", default_value_t = 30)]
+    scheduler_tick_secs: u64,
 }
 
 #[tokio::main]
@@ -205,6 +211,14 @@ async fn main() -> Result<()> {
     ));
     engine.spawn_periodic_gc(args.gc_interval_secs, args.gc_max_age_secs);
 
+    let mirrors_dir = args.data_dir.join("mirrors");
+    let scheduler = Arc::new(PipelineScheduler::new(
+        engine.clone(),
+        args.repo_root.clone(),
+        Some(mirrors_dir.clone()),
+    ));
+    scheduler.clone().spawn(args.scheduler_tick_secs);
+
     let github_poller = if !args.github_repos.is_empty() {
         let app_auth = match (
             args.github_app_id.as_ref(),
@@ -233,7 +247,9 @@ async fn main() -> Result<()> {
                 poll_interval_secs: args.github_poll_secs,
                 api_base_url: args.github_api_url.clone(),
                 git_clone_base_url: args.github_clone_url.clone(),
-                mirrors_dir: args.data_dir.join("mirrors"),
+                mirrors_dir,
+                state_path: Some(args.data_dir.join("github_poller_state.json")),
+                seed_initial_refs: true,
                 dry_run_status: args.github_dry_run,
             },
             engine.clone(),
@@ -246,7 +262,7 @@ async fn main() -> Result<()> {
 
     let grpc_service =
         pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()));
-    let http_router = mcp::build_http_router(engine.clone(), github_poller);
+    let http_router = mcp::build_http_router(engine.clone(), github_poller, Some(scheduler));
 
     info!(
         grpc_addr = %args.grpc_addr,

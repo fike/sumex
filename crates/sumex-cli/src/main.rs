@@ -35,6 +35,8 @@ enum Commands {
         repo_id: Option<String>,
         #[arg(long)]
         step: Vec<String>,
+        #[arg(long, default_value = "pre_pr")]
+        stage: String,
         #[arg(long)]
         tui: bool,
     },
@@ -51,6 +53,8 @@ enum Commands {
         repo_id: Option<String>,
         #[arg(long)]
         step: Vec<String>,
+        #[arg(long, default_value = "pre_pr")]
+        stage: String,
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
@@ -64,32 +68,19 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init => {
-            let dir = PathBuf::from(".sumex");
-            std::fs::create_dir_all(&dir)?;
-            let path = dir.join("pipeline.ts");
-            if path.exists() {
+            let path = std::path::Path::new(".sumex").join("pipeline.ts");
+            if init_pipeline_in_dir(std::path::Path::new("."))? {
+                println!("Created {}", path.display());
+            } else {
                 println!(".sumex/pipeline.ts already exists");
-                return Ok(());
             }
-            std::fs::write(
-                &path,
-                r#"import { definePipeline, step } from "@sumex/sdk";
-
-export default definePipeline({
-  name: "default-ci",
-  steps: [
-    step("check", {
-      command: ["cargo", "check", "--workspace", "--message-format=json"],
-      inputs: ["Cargo.toml", "Cargo.lock", "**/*.rs"],
-      distiller: "cargo",
-    }),
-  ],
-});
-"#,
-            )?;
-            println!("Created {}", path.display());
         }
-        Commands::Run { repo_id, step, tui } => {
+        Commands::Run {
+            repo_id,
+            step,
+            stage,
+            tui,
+        } => {
             let cwd = std::env::current_dir()?;
             let repo = repo_id.unwrap_or_else(|| cwd.to_string_lossy().to_string());
             let base_commit = git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
@@ -114,7 +105,7 @@ export default definePipeline({
                     origin_ref: String::new(),
                 }),
                 target_steps: step,
-                stage: "pre_pr".into(),
+                stage,
                 speculative_queue: false,
                 wait_for_completion: true,
             });
@@ -142,6 +133,7 @@ export default definePipeline({
         Commands::Watch {
             repo_id,
             step,
+            stage,
             interval_ms,
         } => {
             let cwd = std::env::current_dir()?;
@@ -172,7 +164,7 @@ export default definePipeline({
                             origin_ref: String::new(),
                         }),
                         target_steps: step.clone(),
-                        stage: "pre_pr".into(),
+                        stage: stage.clone(),
                         speculative_queue: false,
                         wait_for_completion: true,
                     });
@@ -191,27 +183,37 @@ export default definePipeline({
             let mut req = Request::new(pb::GetRunStatusRequest { run_id });
             attach_auth(&mut req, cli.token.as_deref())?;
             let resp = client.get_run_status(req).await?.into_inner();
-            println!(
-                "Run: {} | State: {:?} | patch_to_feedback: {} ms",
-                resp.run_id,
-                pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified),
-                resp.patch_to_feedback_ms
-            );
-            for s in &resp.steps {
-                println!(
-                    "  - {:<16} {:?} ({:?}, {} ms, exit={})",
-                    s.step_id,
-                    pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
-                    pb::CacheHitKind::try_from(s.cache_hit)
-                        .unwrap_or(pb::CacheHitKind::CacheHitNone),
-                    s.duration_ms,
-                    s.exit_code
-                );
-            }
+            print!("{}", format_status_summary(&resp));
         }
     }
 
     Ok(())
+}
+
+fn init_pipeline_in_dir(base_dir: &std::path::Path) -> Result<bool> {
+    let dir = base_dir.join(".sumex");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("pipeline.ts");
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::write(
+        &path,
+        r#"import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "default-ci",
+  steps: [
+    step("check", {
+      command: ["cargo", "check", "--workspace", "--message-format=json"],
+      inputs: ["Cargo.toml", "Cargo.lock", "**/*.rs"],
+      distiller: "cargo",
+    }),
+  ],
+});
+"#,
+    )?;
+    Ok(true)
 }
 
 fn attach_auth<T>(req: &mut Request<T>, token: Option<&str>) -> Result<()> {
@@ -230,20 +232,25 @@ fn git_output(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-fn print_run_summary(resp: &pb::SubmitPatchResponse) {
+fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let state = pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified);
-    println!(
+    let _ = writeln!(
+        out,
         "Sumex Run {} => {:?} ({} ms) | tree={}",
         resp.run_id, state, resp.patch_to_feedback_ms, resp.virtual_tree_hash
     );
     if let Some(pol) = &resp.policy {
-        println!(
+        let _ = writeln!(
+            out,
             "Policy: risk={} decision={} violations={:?}",
             pol.risk_level, pol.decision, pol.violations
         );
     }
     for s in &resp.steps {
-        println!(
+        let _ = writeln!(
+            out,
             "  - {:<16} {:?} | cache={:?} | {} ms | exit={}",
             s.step_id,
             pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
@@ -253,8 +260,37 @@ fn print_run_summary(resp: &pb::SubmitPatchResponse) {
         );
     }
     for dj in &resp.distilled_diagnostics_json {
-        println!("\nDistilled Diagnostics:\n{dj}");
+        let _ = writeln!(out, "\nDistilled Diagnostics:\n{dj}");
     }
+    out
+}
+
+fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Run: {} | State: {:?} | patch_to_feedback: {} ms",
+        resp.run_id,
+        pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified),
+        resp.patch_to_feedback_ms
+    );
+    for s in &resp.steps {
+        let _ = writeln!(
+            out,
+            "  - {:<16} {:?} ({:?}, {} ms, exit={})",
+            s.step_id,
+            pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
+            pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
+            s.duration_ms,
+            s.exit_code
+        );
+    }
+    out
+}
+
+fn print_run_summary(resp: &pb::SubmitPatchResponse) {
+    print!("{}", format_run_summary(resp));
 }
 
 #[cfg(test)]
@@ -305,5 +341,100 @@ mod tests {
         let ver = git_output(&["--version"]).unwrap();
         assert!(ver.contains("git"));
         assert!(git_output(&["unknown-subcommand-xyz"]).is_err());
+
+        let formatted = format_run_summary(&resp);
+        assert!(formatted.contains("Sumex Run r1 => Passed"));
+        assert!(formatted.contains("AUTO_MERGE"));
+        assert!(formatted.contains("Distilled Diagnostics"));
+
+        let st = format_status_summary(&pb::GetRunStatusResponse {
+            run_id: "r1".into(),
+            state: pb::RunState::Passed as i32,
+            patch_to_feedback_ms: 15,
+            steps: resp.steps.clone(),
+            policy: resp.policy.clone(),
+            distilled_diagnostics_json: vec![],
+        });
+        assert!(st.contains("Run: r1 | State: Passed | patch_to_feedback: 15 ms"));
+        assert!(st.contains("check"));
+    }
+
+    #[test]
+    fn cli_parses_all_subcommands_with_stage_and_inits_pipeline_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(init_pipeline_in_dir(dir.path()).unwrap());
+        let created = std::fs::read_to_string(dir.path().join(".sumex/pipeline.ts")).unwrap();
+        assert!(created.contains("definePipeline"));
+        assert!(!init_pipeline_in_dir(dir.path()).unwrap());
+
+        let c_init = Cli::try_parse_from(["sumex", "init"]).unwrap();
+        assert!(matches!(c_init.command, Commands::Init));
+
+        let c_run = Cli::try_parse_from([
+            "sumex",
+            "--server",
+            "http://127.0.0.1:50051",
+            "--token",
+            "tok123",
+            "run",
+            "--repo-id",
+            "fike/sumex",
+            "--stage",
+            "post_merge",
+            "--step",
+            "check",
+            "--tui",
+        ])
+        .unwrap();
+        match c_run.command {
+            Commands::Run {
+                repo_id,
+                step,
+                stage,
+                tui,
+            } => {
+                assert_eq!(repo_id.as_deref(), Some("fike/sumex"));
+                assert_eq!(step, vec!["check"]);
+                assert_eq!(stage, "post_merge");
+                assert!(tui);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let c_watch = Cli::try_parse_from([
+            "sumex",
+            "watch",
+            "--stage",
+            "release",
+            "--interval-ms",
+            "500",
+        ])
+        .unwrap();
+        match c_watch.command {
+            Commands::Watch {
+                stage, interval_ms, ..
+            } => {
+                assert_eq!(stage, "release");
+                assert_eq!(interval_ms, 500);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let c_import = Cli::try_parse_from([
+            "sumex",
+            "import-gha",
+            "--workflow",
+            "a.yml",
+            "--out",
+            "b.ts",
+        ])
+        .unwrap();
+        assert!(matches!(c_import.command, Commands::ImportGha { .. }));
+
+        let c_status = Cli::try_parse_from(["sumex", "status", "run_abc"]).unwrap();
+        match c_status.command {
+            Commands::Status { run_id } => assert_eq!(run_id, "run_abc"),
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 }

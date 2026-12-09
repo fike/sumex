@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{
     ActionCacheEntry, CachePolicy, CasStore, FileDelta, QueueItemStatus, QueuedPatch,
-    SpeculativeMergeQueue, StoredRun, VirtualWorkspace,
+    SpeculativeMergeQueue, Stage, StoredRun, VirtualWorkspace,
 };
 use sumex_distill::{DistilledDiagnostics, EvalClient, EvalVerdict, distill_output};
 use sumex_dsl::evaluate_pipeline_ts;
@@ -59,7 +59,37 @@ pub struct PatchSubmission {
     pub extra_files: Vec<FileDelta>,
     pub actor: AuditActor,
     pub target_steps: Vec<String>,
+    pub stages: Vec<Stage>,
     pub speculative_queue: bool,
+}
+
+/// Parses a stage filter string (`""` -> `[PrePr]`, `"all"`/`"*"` -> `[]`, or comma-separated stages).
+pub fn parse_stage_filter(raw: Option<&str>) -> std::result::Result<Vec<Stage>, String> {
+    let Some(s) = raw else {
+        return Ok(vec![Stage::PrePr]);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(vec![Stage::PrePr]);
+    }
+    if matches!(trimmed, "all" | "*") {
+        return Ok(vec![]);
+    }
+    let mut parsed = Vec::new();
+    for tok in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let st = Stage::parse_opt(tok).ok_or_else(|| {
+            format!(
+                "unsupported stage '{tok}' (expected pre_pr, post_merge, release, scheduled, eval, or all)"
+            )
+        })?;
+        if !parsed.contains(&st) {
+            parsed.push(st);
+        }
+    }
+    if parsed.is_empty() {
+        return Ok(vec![Stage::PrePr]);
+    }
+    Ok(parsed)
 }
 
 pub struct SumexEngine {
@@ -289,23 +319,38 @@ impl SumexEngine {
 
         let dag =
             evaluate_pipeline_ts(&ts_source).context("failed to evaluate .sumex/pipeline.ts")?;
-        let waves = dag.validate_and_plan()?;
+        let waves = if !sub.target_steps.is_empty() {
+            dag.validate_and_plan()?
+        } else {
+            dag.plan_for_stages(&sub.stages)?
+        };
 
         let mut step_results = Vec::new();
         let mut all_diagnostics = Vec::new();
         let mut any_failed = false;
+        let mut file_index = ws.initial_index.clone();
+        let mut wave_had_execution = false;
 
         for wave in waves {
+            if wave_had_execution {
+                file_index = sumex_core::WorkspaceFileIndex::scan(&ws.root)?;
+                wave_had_execution = false;
+            }
             let mut handles = Vec::new();
             for step_id in wave {
                 if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
                     continue;
                 }
                 let step = dag.step_by_id(&step_id).unwrap().clone();
-                let action_key =
-                    ws.compute_action_key(&step.id, &step.command, &step.workdir, &step.inputs)?;
+                let action_key = file_index.compute_action_key(
+                    &step.id,
+                    &step.command,
+                    &step.workdir,
+                    &step.inputs,
+                );
                 let ast_action_key = if step.ast_early_cutoff.enabled {
-                    Some(ws.compute_ast_action_key(
+                    Some(file_index.compute_ast_action_key(
+                        &ws.root,
                         &step.id,
                         &step.command,
                         &step.workdir,
@@ -499,6 +544,9 @@ impl SumexEngine {
                 }));
             }
 
+            if !handles.is_empty() {
+                wave_had_execution = true;
+            }
             for h in handles {
                 let (summary, diag_opt) = h.await??;
                 if summary.state != "PASSED" {
@@ -813,5 +861,166 @@ mod tests {
             engine.resolve_repo_path("fike/unknown"),
             Some(projects.path().to_path_buf())
         );
+    }
+
+    #[tokio::test]
+    async fn parse_stage_filter_and_execute_patch_filters_by_stage() {
+        assert_eq!(parse_stage_filter(None).unwrap(), vec![Stage::PrePr]);
+        assert_eq!(parse_stage_filter(Some("   ")).unwrap(), vec![Stage::PrePr]);
+        assert_eq!(
+            parse_stage_filter(Some("all")).unwrap(),
+            Vec::<Stage>::new()
+        );
+        assert_eq!(parse_stage_filter(Some("*")).unwrap(), Vec::<Stage>::new());
+        assert_eq!(
+            parse_stage_filter(Some("pre_pr, post_merge, pre_pr")).unwrap(),
+            vec![Stage::PrePr, Stage::PostMerge]
+        );
+        assert!(parse_stage_filter(Some("bogus")).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "staged",
+  steps: [
+    step("ci", { command: ["sh", "-c", "echo ci"] }),
+    step("cd", { stage: "post_merge", depends_on: ["ci"], command: ["sh", "-c", "echo cd"] }),
+    step("rel", { stage: "release", depends_on: ["cd"], command: ["sh", "-c", "echo rel"] })
+  ]
+});"#;
+        let extra = vec![sumex_core::FileDelta {
+            path: ".sumex/pipeline.ts".into(),
+            op: sumex_core::FileDeltaOp::Upsert,
+            content: pipeline.as_bytes().to_vec(),
+        }];
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+
+        let pre_pr = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: extra.clone(),
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        let pre_ids: Vec<&str> = pre_pr.steps.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(pre_ids, vec!["ci"]);
+
+        let rel = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: extra.clone(),
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::Release],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        let rel_ids: Vec<&str> = rel.steps.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(rel_ids, vec!["ci", "cd", "rel"]);
+
+        let targeted = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: extra,
+                actor,
+                target_steps: vec!["rel".into()],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        let target_ids: Vec<&str> = targeted.steps.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(target_ids, vec!["rel"]);
+
+        // Wave-to-wave rescan: Wave 0 modifies generated.txt which invalidates Wave 1's cache key
+        let wave_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "wave-rescan",
+  steps: [
+    step("gen", { cache_policy: "disabled", command: ["sh", "-c", "cat seed.txt > generated.txt"], inputs: ["seed.txt"] }),
+    step("consume", { depends_on: ["gen"], command: ["sh", "-c", "grep -q V2 generated.txt"], inputs: ["generated.txt"] })
+  ]
+});"#;
+        let run_gen = |seed: &str| {
+            vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: wave_pipeline.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "seed.txt".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: seed.as_bytes().to_vec(),
+                },
+            ]
+        };
+        let wave_actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let r_v1 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: run_gen("V1\n"),
+                actor: wave_actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_v1.state, "FAILED");
+
+        let r_v2 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: run_gen("V2\n"),
+                actor: wave_actor,
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_v2.state, "PASSED");
     }
 }

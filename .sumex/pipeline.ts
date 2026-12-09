@@ -35,7 +35,7 @@ export default definePipeline({
     }),
     step("test-e2e", {
       depends_on: ["test-unit"],
-      command: ["cargo", "test", "-p", "sumex-server", "--test", "e2e"],
+      command: ["cargo", "test", "--workspace", "--tests"],
       inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
@@ -66,6 +66,13 @@ export default definePipeline({
       command: ["/home/fike/.local/bin/uirapia", "scan", "."],
       inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
+    }),
+    step("package-release-verify", {
+      stage: "release",
+      depends_on: ["test-unit", "sast-uirapia"],
+      command: ["./deploy/scripts/package-release.sh", "v0.1.0-verify"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs", "deploy/**/*"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
   ],
 });

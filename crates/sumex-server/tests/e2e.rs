@@ -283,4 +283,62 @@ async fn server_mcp_and_control_plane_e2e() {
         .await
         .expect("GET /queue");
     assert_eq!(queue_resp.status(), reqwest::StatusCode::OK);
+
+    // 7. REST run lookup + SSE event stream endpoints.
+    let run_id = pass_body_1["run_id"].as_str().expect("pass run_id");
+    let run_resp = client
+        .get(format!("{base_url}/runs/{run_id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /runs/{run_id}");
+    assert_eq!(run_resp.status(), reqwest::StatusCode::OK);
+    let run_json = run_resp.json::<Value>().await.expect("parse run JSON");
+    assert_eq!(run_json["state"], Value::String("PASSED".into()));
+
+    let sse_resp = client
+        .get(format!("{base_url}/runs/{run_id}/events"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /runs/{run_id}/events");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let sse_body = sse_resp.text().await.expect("read SSE body");
+    assert!(sse_body.contains("event: run_completed"));
+    assert!(sse_body.contains(run_id));
+
+    // 8. Exercise real `sumex` CLI binary over gRPC if built alongside `sumex-server`.
+    let sumex_cli_bin = Path::new(env!("CARGO_BIN_EXE_sumex-server")).with_file_name("sumex");
+    if sumex_cli_bin.exists() {
+        let grpc_url = format!("http://{grpc_addr}");
+        let cli_run = Command::new(&sumex_cli_bin)
+            .args([
+                "--server",
+                &grpc_url,
+                "--token",
+                token,
+                "run",
+                "--repo-id",
+                repo_id,
+                "--stage",
+                "pre_pr",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run sumex cli");
+        assert!(
+            cli_run.status.success(),
+            "sumex run failed: {}",
+            String::from_utf8_lossy(&cli_run.stderr)
+        );
+        let cli_out = String::from_utf8_lossy(&cli_run.stdout);
+        assert!(cli_out.contains("Passed"));
+
+        let cli_status = Command::new(&sumex_cli_bin)
+            .args(["--server", &grpc_url, "--token", token, "status", run_id])
+            .output()
+            .expect("run sumex status");
+        assert!(cli_status.status.success());
+        assert!(String::from_utf8_lossy(&cli_status.stdout).contains(run_id));
+    }
 }

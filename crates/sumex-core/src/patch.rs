@@ -32,12 +32,146 @@ pub struct FileDelta {
     pub content: Vec<u8>,
 }
 
+/// Pre-scanned SHA-256 index of regular workspace files for fast action/AST key computation.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceFileIndex {
+    files: BTreeMap<String, String>,
+    ast_cache: BTreeMap<String, String>,
+}
+
+impl WorkspaceFileIndex {
+    /// Walks `root` once (excluding `.git`, `target`, and `node_modules`) and hashes each file.
+    pub fn scan(root: &Path) -> Result<Self, std::io::Error> {
+        let mut files = BTreeMap::new();
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                name != ".git" && name != "target" && name != "node_modules"
+            })
+            .flatten()
+        {
+            if entry.file_type().is_file()
+                && let Ok(rel) = entry.path().strip_prefix(root)
+            {
+                let bytes = std::fs::read(entry.path())?;
+                files.insert(rel.to_string_lossy().to_string(), sha256_hex(&bytes));
+            }
+        }
+        Ok(Self {
+            files,
+            ast_cache: BTreeMap::new(),
+        })
+    }
+
+    /// Computes a canonical SHA-256 digest of the indexed tree.
+    pub fn tree_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        for (p, h) in &self.files {
+            hasher.update(p.as_bytes());
+            hasher.update(b":");
+            hasher.update(h.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Computes a deterministic exact action cache key in memory from pre-hashed file entries.
+    pub fn compute_action_key(
+        &self,
+        step_id: &str,
+        command: &[String],
+        workdir: &str,
+        input_globs: &[String],
+    ) -> String {
+        let globset = build_globset(input_globs);
+        let mut hasher = Sha256::new();
+        hasher.update(step_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(workdir.as_bytes());
+        hasher.update(b"\0");
+        for arg in command {
+            hasher.update(arg.as_bytes());
+            hasher.update(b"\0");
+        }
+        for (path, fhash) in &self.files {
+            if input_globs.is_empty() || globset.is_match(path) {
+                hasher.update(path.as_bytes());
+                hasher.update(b"=");
+                hasher.update(fhash.as_bytes());
+                hasher.update(b"\n");
+            }
+        }
+        format!("sha256:{}", hex::encode(hasher.finalize()))
+    }
+
+    /// Computes an AST Early Cutoff action key, reusing cached public-API hashes across steps.
+    pub fn compute_ast_action_key(
+        &mut self,
+        root: &Path,
+        step_id: &str,
+        command: &[String],
+        workdir: &str,
+        input_globs: &[String],
+        enabled_languages: &[String],
+    ) -> Result<String, PatchError> {
+        let globset = build_globset(input_globs);
+        let allowed_langs: Vec<crate::ast::AstLanguage> = if enabled_languages.is_empty() {
+            vec![
+                crate::ast::AstLanguage::Rust,
+                crate::ast::AstLanguage::TypeScript,
+            ]
+        } else {
+            enabled_languages
+                .iter()
+                .filter_map(|n| crate::ast::AstLanguage::from_name(n))
+                .collect()
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"ast_v1\0");
+        hasher.update(step_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(workdir.as_bytes());
+        hasher.update(b"\0");
+        for arg in command {
+            hasher.update(arg.as_bytes());
+            hasher.update(b"\0");
+        }
+        for (rel_str, exact_hash) in &self.files {
+            if !input_globs.is_empty() && !globset.is_match(rel_str) {
+                continue;
+            }
+            let fhash = match crate::ast::AstLanguage::from_path(Path::new(rel_str)) {
+                Some(lang) if allowed_langs.contains(&lang) => {
+                    if let Some(cached) = self.ast_cache.get(rel_str) {
+                        cached.clone()
+                    } else {
+                        let bytes = std::fs::read(root.join(rel_str))?;
+                        let src = String::from_utf8_lossy(&bytes);
+                        let computed = format!("ast:{}", crate::ast::public_api_hash(lang, &src));
+                        self.ast_cache.insert(rel_str.clone(), computed.clone());
+                        computed
+                    }
+                }
+                _ => exact_hash.clone(),
+            };
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"=");
+            hasher.update(fhash.as_bytes());
+            hasher.update(b"\n");
+        }
+        Ok(format!("ast_sha256:{}", hex::encode(hasher.finalize())))
+    }
+}
+
 /// Ephemeral virtual workspace materialized from a base repo + unified diff + extra deltas.
 pub struct VirtualWorkspace {
     _dir: TempDir,
     pub root: PathBuf,
     pub virtual_tree_hash: String,
     pub touched_paths: Vec<String>,
+    pub initial_index: WorkspaceFileIndex,
 }
 
 impl VirtualWorkspace {
@@ -57,7 +191,7 @@ impl VirtualWorkspace {
         if let Some(base) = base_repo
             && base.exists()
         {
-            let extracted_via_git = base.join(".git").exists()
+            let extracted_via_git = is_git_repo(base)
                 && !base_commit.is_empty()
                 && extract_git_commit(base, base_commit, &root).is_ok();
             if !extracted_via_git {
@@ -120,13 +254,15 @@ impl VirtualWorkspace {
 
         touched_paths.sort();
         touched_paths.dedup();
-        let virtual_tree_hash = format!("sha256:{}", hash_tree(&root)?);
+        let initial_index = WorkspaceFileIndex::scan(&root)?;
+        let virtual_tree_hash = format!("sha256:{}", initial_index.tree_hash());
 
         Ok(Self {
             _dir: dir,
             root,
             virtual_tree_hash,
             touched_paths,
+            initial_index,
         })
     }
 
@@ -138,52 +274,12 @@ impl VirtualWorkspace {
         workdir: &str,
         input_globs: &[String],
     ) -> Result<String, PatchError> {
-        let mut builder = globset::GlobSetBuilder::new();
-        for g in input_globs {
-            if let Ok(glob) = globset::Glob::new(g) {
-                builder.add(glob);
-            }
-        }
-        let globset = builder
-            .build()
-            .unwrap_or_else(|_| globset::GlobSet::empty());
-
-        let mut files: BTreeMap<String, String> = BTreeMap::new();
-        for entry in WalkDir::new(&self.root)
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                name != ".git" && name != "target" && name != "node_modules"
-            })
-            .flatten()
-        {
-            if entry.file_type().is_file()
-                && let Ok(rel) = entry.path().strip_prefix(&self.root)
-            {
-                let rel_str = rel.to_string_lossy().to_string();
-                if input_globs.is_empty() || globset.is_match(&rel_str) {
-                    let bytes = std::fs::read(entry.path())?;
-                    files.insert(rel_str, sha256_hex(&bytes));
-                }
-            }
-        }
-
-        let mut hasher = Sha256::new();
-        hasher.update(step_id.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(workdir.as_bytes());
-        hasher.update(b"\0");
-        for arg in command {
-            hasher.update(arg.as_bytes());
-            hasher.update(b"\0");
-        }
-        for (path, fhash) in files {
-            hasher.update(path.as_bytes());
-            hasher.update(b"=");
-            hasher.update(fhash.as_bytes());
-            hasher.update(b"\n");
-        }
-        Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+        Ok(WorkspaceFileIndex::scan(&self.root)?.compute_action_key(
+            step_id,
+            command,
+            workdir,
+            input_globs,
+        ))
     }
 
     /// Computes an AST Early Cutoff action key that hashes supported source files
@@ -197,96 +293,57 @@ impl VirtualWorkspace {
         input_globs: &[String],
         enabled_languages: &[String],
     ) -> Result<String, PatchError> {
-        let mut builder = globset::GlobSetBuilder::new();
-        for g in input_globs {
-            if let Ok(glob) = globset::Glob::new(g) {
-                builder.add(glob);
-            }
-        }
-        let globset = builder
-            .build()
-            .unwrap_or_else(|_| globset::GlobSet::empty());
-
-        let allowed_langs: Vec<crate::ast::AstLanguage> = if enabled_languages.is_empty() {
-            vec![
-                crate::ast::AstLanguage::Rust,
-                crate::ast::AstLanguage::TypeScript,
-            ]
-        } else {
-            enabled_languages
-                .iter()
-                .filter_map(|n| crate::ast::AstLanguage::from_name(n))
-                .collect()
-        };
-
-        let mut files: BTreeMap<String, String> = BTreeMap::new();
-        for entry in WalkDir::new(&self.root)
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                name != ".git" && name != "target" && name != "node_modules"
-            })
-            .flatten()
-        {
-            if entry.file_type().is_file()
-                && let Ok(rel) = entry.path().strip_prefix(&self.root)
-            {
-                let rel_str = rel.to_string_lossy().to_string();
-                if input_globs.is_empty() || globset.is_match(&rel_str) {
-                    let bytes = std::fs::read(entry.path())?;
-                    let hash = match crate::ast::AstLanguage::from_path(entry.path()) {
-                        Some(lang) if allowed_langs.contains(&lang) => {
-                            let src = String::from_utf8_lossy(&bytes);
-                            format!("ast:{}", crate::ast::public_api_hash(lang, &src))
-                        }
-                        _ => sha256_hex(&bytes),
-                    };
-                    files.insert(rel_str, hash);
-                }
-            }
-        }
-
-        let mut hasher = Sha256::new();
-        hasher.update(b"ast_v1\0");
-        hasher.update(step_id.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(workdir.as_bytes());
-        hasher.update(b"\0");
-        for arg in command {
-            hasher.update(arg.as_bytes());
-            hasher.update(b"\0");
-        }
-        for (path, fhash) in files {
-            hasher.update(path.as_bytes());
-            hasher.update(b"=");
-            hasher.update(fhash.as_bytes());
-            hasher.update(b"\n");
-        }
-        Ok(format!("ast_sha256:{}", hex::encode(hasher.finalize())))
+        WorkspaceFileIndex::scan(&self.root)?.compute_ast_action_key(
+            &self.root,
+            step_id,
+            command,
+            workdir,
+            input_globs,
+            enabled_languages,
+        )
     }
 }
 
+fn build_globset(input_globs: &[String]) -> globset::GlobSet {
+    let mut builder = globset::GlobSetBuilder::new();
+    for g in input_globs {
+        if let Ok(glob) = globset::Glob::new(g) {
+            builder.add(glob);
+        }
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| globset::GlobSet::empty())
+}
+
+fn is_git_repo(p: &Path) -> bool {
+    p.join(".git").exists() || (p.join("HEAD").is_file() && p.join("objects").is_dir())
+}
+
 fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), std::io::Error> {
-    let out = Command::new("git")
+    let mut git_child = Command::new("git")
         .args(["archive", "--format=tar", commit])
         .current_dir(repo)
-        .output()?;
-    if !out.status.success() {
-        return Err(std::io::Error::other(
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ));
-    }
-    let mut tar_child = Command::new("tar")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let git_stdout = git_child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing git archive stdout pipe"))?;
+    let tar_status = Command::new("tar")
         .args(["-xf", "-"])
         .current_dir(dst)
-        .stdin(std::process::Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = tar_child.stdin.take() {
-        use std::io::Write;
-        stdin.write_all(&out.stdout)?;
+        .stdin(git_stdout)
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    let git_out = git_child.wait_with_output()?;
+    if !git_out.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&git_out.stderr).to_string(),
+        ));
     }
-    let status = tar_child.wait()?;
-    if !status.success() {
+    if !tar_status.success() {
         return Err(std::io::Error::other("tar extract failed"));
     }
     Ok(())
@@ -323,33 +380,6 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
         }
     }
     Ok(())
-}
-
-fn hash_tree(root: &Path) -> Result<String, std::io::Error> {
-    let mut files: BTreeMap<String, String> = BTreeMap::new();
-    for entry in WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            name != ".git" && name != "target" && name != "node_modules"
-        })
-        .flatten()
-    {
-        if entry.file_type().is_file()
-            && let Ok(rel) = entry.path().strip_prefix(root)
-        {
-            let bytes = std::fs::read(entry.path())?;
-            files.insert(rel.to_string_lossy().to_string(), sha256_hex(&bytes));
-        }
-    }
-    let mut hasher = Sha256::new();
-    for (p, h) in files {
-        hasher.update(p.as_bytes());
-        hasher.update(b":");
-        hasher.update(h.as_bytes());
-        hasher.update(b"\n");
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -526,7 +556,12 @@ mod tests {
         assert!(ws_empty.root.join("dirty.txt").exists());
         assert_eq!(
             ws_empty.virtual_tree_hash,
-            format!("sha256:{}", hash_tree(&ws_empty.root).unwrap())
+            format!(
+                "sha256:{}",
+                WorkspaceFileIndex::scan(&ws_empty.root)
+                    .unwrap()
+                    .tree_hash()
+            )
         );
 
         // Subdir inside git repo has no `.git` directly -> copy_tree (not archive parent repo)
@@ -547,12 +582,15 @@ mod tests {
             .compute_ast_action_key("s", &["cmd".into()], ".", &[], &["rust".into()])
             .unwrap();
         assert!(ast_rust_only.starts_with("ast_sha256:"));
-        // Changing ignored `target/` or `node_modules/` does not alter action or AST keys or hash_tree
-        let h_before = hash_tree(&ws_sub.root).unwrap();
+        // Changing ignored `target/` or `node_modules/` does not alter action or AST keys or tree_hash
+        let h_before = WorkspaceFileIndex::scan(&ws_sub.root).unwrap().tree_hash();
         assert_eq!(h_before.len(), 64);
         std::fs::write(ws_sub.root.join("target/tmp/a.rs"), "changed").unwrap();
         std::fs::write(ws_sub.root.join("node_modules/tmp/a.ts"), "changed").unwrap();
-        assert_eq!(hash_tree(&ws_sub.root).unwrap(), h_before);
+        assert_eq!(
+            WorkspaceFileIndex::scan(&ws_sub.root).unwrap().tree_hash(),
+            h_before
+        );
         assert_eq!(
             ws_sub
                 .compute_action_key("s", &["cmd".into()], ".", &[])
@@ -565,18 +603,93 @@ mod tests {
                 .unwrap(),
             ast_rust_only
         );
-        // Changing `.ts` body while only `rust` AST cutoff is enabled MUST invalidate `ast_rust_only` and `hash_tree`
+        // Changing `.ts` body while only `rust` AST cutoff is enabled MUST invalidate `ast_rust_only` and `tree_hash`
         std::fs::write(
             ws_sub.root.join("src/app.ts"),
             "export function g(x: number): number { return x + 99; }\n",
         )
         .unwrap();
-        assert_ne!(hash_tree(&ws_sub.root).unwrap(), h_before);
+        assert_ne!(
+            WorkspaceFileIndex::scan(&ws_sub.root).unwrap().tree_hash(),
+            h_before
+        );
         assert_ne!(
             ws_sub
                 .compute_ast_action_key("s", &["cmd".into()], ".", &[], &["rust".into()])
                 .unwrap(),
             ast_rust_only
         );
+
+        // Materialize directly from a bare repository (`git clone --bare`) and verify ast_cache hit
+        let bare = tempfile::tempdir().unwrap();
+        let out = Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                &repo.to_string_lossy(),
+                &bare.path().to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let mut ws_bare =
+            VirtualWorkspace::materialize(Some(bare.path()), "HEAD", "", &[]).unwrap();
+        assert!(ws_bare.root.join("sub/src/lib.rs").exists());
+
+        let k_cached1 = ws_bare
+            .initial_index
+            .compute_ast_action_key(
+                &ws_bare.root,
+                "s",
+                &["cmd".into()],
+                ".",
+                &["sub/src/**".into()],
+                &[],
+            )
+            .unwrap();
+        let k_empty_globs = ws_bare
+            .initial_index
+            .compute_ast_action_key(&ws_bare.root, "s", &["cmd".into()], ".", &[], &[])
+            .unwrap();
+        let k_wildcard_globs = ws_bare
+            .initial_index
+            .compute_ast_action_key(
+                &ws_bare.root,
+                "s",
+                &["cmd".into()],
+                ".",
+                &["**/*".into()],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(k_empty_globs, k_wildcard_globs);
+        assert_ne!(k_empty_globs, k_cached1);
+
+        // Removing source file on disk proves second call serves from `ast_cache`
+        std::fs::remove_file(ws_bare.root.join("sub/src/lib.rs")).unwrap();
+        let k_cached2 = ws_bare
+            .initial_index
+            .compute_ast_action_key(
+                &ws_bare.root,
+                "s",
+                &["cmd".into()],
+                ".",
+                &["sub/src/**".into()],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(k_cached1, k_cached2);
+
+        // Verify `is_git_repo` detects normal/bare repos while rejecting partial directories
+        let tmp_probe = tempfile::tempdir().unwrap();
+        assert!(!is_git_repo(tmp_probe.path()));
+        let head_only = tmp_probe.path().join("head_only");
+        std::fs::create_dir_all(&head_only).unwrap();
+        std::fs::write(head_only.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!is_git_repo(&head_only));
+        let obj_only = tmp_probe.path().join("obj_only");
+        std::fs::create_dir_all(obj_only.join("objects")).unwrap();
+        assert!(!is_git_repo(&obj_only));
+        assert!(is_git_repo(bare.path()));
     }
 }

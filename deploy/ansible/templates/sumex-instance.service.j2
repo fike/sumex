@@ -10,6 +10,9 @@ ExecStart={{ sumex_repo_dir }}/target/release/sumex-server \
   --grpc-addr {{ item.grpc_addr }} \
   --http-addr {{ item.http_addr }} \
   --data-dir {{ item.data_dir }} \
+{% if item.runner is defined %}
+  --runner {{ item.runner }} \
+{% endif %}
 {% if item.repo_root is defined %}
   --repo-root {{ item.repo_root }} \
 {% endif %}
