@@ -30,6 +30,8 @@ message RegisterWorkerRequest {
   string pool = 3;
   string backend = 4;
   uint32 max_slots = 5;
+  uint32 capacity_vcpus = 6;
+  uint32 capacity_memory_mb = 7;
 }
 
 message RegisterWorkerResponse {

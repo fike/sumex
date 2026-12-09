@@ -68,6 +68,31 @@ fn ring_hash(key: &str) -> u64 {
     ])
 }
 
+/// CPU and memory demand declared by a `StepSpec` for weighted cluster scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepResourceDemand {
+    pub vcpus: u32,
+    pub memory_mb: u32,
+}
+
+impl Default for StepResourceDemand {
+    fn default() -> Self {
+        Self {
+            vcpus: 1,
+            memory_mb: 512,
+        }
+    }
+}
+
+impl StepResourceDemand {
+    pub fn from_step(step: &StepSpec) -> Self {
+        Self {
+            vcpus: u32::from(step.resources.vcpus).max(1),
+            memory_mb: step.resources.memory_mb.max(1),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerInfo {
     pub worker_id: String,
@@ -76,6 +101,10 @@ pub struct WorkerInfo {
     pub backend: String,
     pub max_slots: u32,
     pub in_flight: u32,
+    pub capacity_vcpus: u32,
+    pub used_vcpus: u32,
+    pub capacity_memory_mb: u32,
+    pub used_memory_mb: u32,
     pub l1_cached_blobs: u64,
     pub last_seen_unix_ms: u64,
 }
@@ -88,6 +117,10 @@ pub struct WorkerStatusDto {
     pub backend: String,
     pub max_slots: u32,
     pub in_flight: u32,
+    pub capacity_vcpus: u32,
+    pub used_vcpus: u32,
+    pub capacity_memory_mb: u32,
+    pub used_memory_mb: u32,
     pub l1_cached_blobs: u64,
     pub age_ms: u64,
 }
@@ -98,6 +131,10 @@ pub struct ClusterStatusSnapshot {
     pub total_workers: usize,
     pub total_slots: u32,
     pub in_flight_slots: u32,
+    pub total_vcpus: u32,
+    pub used_vcpus: u32,
+    pub total_memory_mb: u32,
+    pub used_memory_mb: u32,
     pub workers: Vec<WorkerStatusDto>,
 }
 
@@ -134,13 +171,28 @@ impl WorkerRegistry {
         } else {
             req.pool.trim().to_string()
         };
+        let max_slots = req.max_slots.max(1);
+        let capacity_vcpus = if req.capacity_vcpus == 0 {
+            max_slots
+        } else {
+            req.capacity_vcpus
+        };
+        let capacity_memory_mb = if req.capacity_memory_mb == 0 {
+            max_slots.saturating_mul(2048)
+        } else {
+            req.capacity_memory_mb
+        };
         let info = WorkerInfo {
             worker_id: req.worker_id.clone(),
             endpoint: req.endpoint.clone(),
             pool,
             backend: req.backend.clone(),
-            max_slots: req.max_slots.max(1),
+            max_slots,
             in_flight: 0,
+            capacity_vcpus,
+            used_vcpus: 0,
+            capacity_memory_mb,
+            used_memory_mb: 0,
             l1_cached_blobs: 0,
             last_seen_unix_ms: now,
         };
@@ -148,6 +200,8 @@ impl WorkerRegistry {
             if let Some(existing) = guard.get(&req.worker_id) {
                 let mut updated = info;
                 updated.in_flight = existing.in_flight;
+                updated.used_vcpus = existing.used_vcpus;
+                updated.used_memory_mb = existing.used_memory_mb;
                 updated.l1_cached_blobs = existing.l1_cached_blobs;
                 guard.insert(req.worker_id.clone(), updated);
             } else {
@@ -236,7 +290,12 @@ impl WorkerRegistry {
         Ok(chunks)
     }
 
-    fn try_reserve_slot(self: &Arc<Self>, pool: &str, repo_id: &str) -> Option<WorkerSlotLease> {
+    fn try_reserve_resources(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+    ) -> Option<WorkerSlotLease> {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
         let mut guard = self.workers.lock().ok()?;
@@ -253,30 +312,55 @@ impl WorkerRegistry {
 
         let ring = ConsistentHashRing::rebuild(&pool_ids);
         let candidates = ring.preference_order(repo_id);
+        let req_vcpus = demand.vcpus.max(1);
+        let req_mem = demand.memory_mb.max(1);
 
         let chosen = candidates
             .into_iter()
             .enumerate()
             .filter_map(|(rank, wid)| {
                 let w = guard.get(&wid)?;
-                if w.in_flight < w.max_slots {
-                    let load_milli =
-                        (u64::from(w.in_flight) * 1024) / u64::from(w.max_slots.max(1));
-                    Some((load_milli, rank, wid))
-                } else {
-                    None
+                if w.in_flight >= w.max_slots {
+                    return None;
                 }
+                let fits_vcpu = w.used_vcpus.saturating_add(req_vcpus) <= w.capacity_vcpus;
+                let fits_mem = w.used_memory_mb.saturating_add(req_mem) <= w.capacity_memory_mb;
+                let (oversized_penalty, res_vcpus, res_mem) = if fits_vcpu && fits_mem {
+                    (0u8, req_vcpus, req_mem)
+                } else if w.in_flight == 0
+                    && w.used_vcpus == 0
+                    && w.used_memory_mb == 0
+                    && (req_vcpus > w.capacity_vcpus || req_mem > w.capacity_memory_mb)
+                {
+                    // Oversized step exceeds a single worker's advertised capacity: run exclusively
+                    // on a completely idle worker so pipelines do not deadlock, while still preferring
+                    // larger workers (`oversized_penalty == 0`) when available.
+                    (1u8, w.capacity_vcpus, w.capacity_memory_mb)
+                } else {
+                    return None;
+                };
+                let slot_load = (u64::from(w.in_flight) * 1024) / u64::from(w.max_slots.max(1));
+                let cpu_load =
+                    (u64::from(w.used_vcpus) * 1024) / u64::from(w.capacity_vcpus.max(1));
+                let mem_load =
+                    (u64::from(w.used_memory_mb) * 1024) / u64::from(w.capacity_memory_mb.max(1));
+                let load_milli = slot_load.max(cpu_load).max(mem_load);
+                Some((oversized_penalty, load_milli, rank, wid, res_vcpus, res_mem))
             })
-            .min_by_key(|(load_milli, rank, _)| (*load_milli, *rank));
+            .min_by_key(|(oversized, load_milli, rank, ..)| (*oversized, *load_milli, *rank));
 
-        if let Some((_, _, wid)) = chosen
+        if let Some((_, _, _, wid, res_vcpus, res_mem)) = chosen
             && let Some(w) = guard.get_mut(&wid)
         {
             w.in_flight += 1;
+            w.used_vcpus = w.used_vcpus.saturating_add(res_vcpus);
+            w.used_memory_mb = w.used_memory_mb.saturating_add(res_mem);
             return Some(WorkerSlotLease {
                 registry: self.clone(),
                 worker_id: wid,
                 endpoint: w.endpoint.clone(),
+                reserved_vcpus: res_vcpus,
+                reserved_memory_mb: res_mem,
             });
         }
         None
@@ -288,7 +372,18 @@ impl WorkerRegistry {
         repo_id: &str,
         timeout: Duration,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        if let Some(lease) = self.try_reserve_slot(pool, repo_id) {
+        self.acquire_worker_resources(pool, repo_id, StepResourceDemand::default(), timeout)
+            .await
+    }
+
+    pub async fn acquire_worker_resources(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        timeout: Duration,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        if let Some(lease) = self.try_reserve_resources(pool, repo_id, demand) {
             return Ok(lease);
         }
 
@@ -298,7 +393,7 @@ impl WorkerRegistry {
             let notified = self.slot_notify.notified();
             tokio::pin!(notified);
 
-            if let Some(lease) = self.try_reserve_slot(pool, repo_id) {
+            if let Some(lease) = self.try_reserve_resources(pool, repo_id, demand) {
                 return Ok(lease);
             }
 
@@ -324,12 +419,20 @@ impl WorkerRegistry {
         let mut workers = Vec::new();
         let mut total_slots = 0u32;
         let mut in_flight_slots = 0u32;
+        let mut total_vcpus = 0u32;
+        let mut used_vcpus = 0u32;
+        let mut total_memory_mb = 0u32;
+        let mut used_memory_mb = 0u32;
 
         if let Ok(mut guard) = self.workers.lock() {
             guard.retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
             for w in guard.values() {
                 total_slots += w.max_slots;
                 in_flight_slots += w.in_flight;
+                total_vcpus += w.capacity_vcpus;
+                used_vcpus += w.used_vcpus;
+                total_memory_mb += w.capacity_memory_mb;
+                used_memory_mb += w.used_memory_mb;
                 workers.push(WorkerStatusDto {
                     worker_id: w.worker_id.clone(),
                     endpoint: w.endpoint.clone(),
@@ -337,6 +440,10 @@ impl WorkerRegistry {
                     backend: w.backend.clone(),
                     max_slots: w.max_slots,
                     in_flight: w.in_flight,
+                    capacity_vcpus: w.capacity_vcpus,
+                    used_vcpus: w.used_vcpus,
+                    capacity_memory_mb: w.capacity_memory_mb,
+                    used_memory_mb: w.used_memory_mb,
                     l1_cached_blobs: w.l1_cached_blobs,
                     age_ms: now.saturating_sub(w.last_seen_unix_ms),
                 });
@@ -349,6 +456,10 @@ impl WorkerRegistry {
             total_workers: workers.len(),
             total_slots,
             in_flight_slots,
+            total_vcpus,
+            used_vcpus,
+            total_memory_mb,
+            used_memory_mb,
             workers,
         }
     }
@@ -371,6 +482,8 @@ pub struct WorkerSlotLease {
     registry: Arc<WorkerRegistry>,
     pub worker_id: String,
     pub endpoint: String,
+    pub reserved_vcpus: u32,
+    pub reserved_memory_mb: u32,
 }
 
 impl Drop for WorkerSlotLease {
@@ -379,6 +492,8 @@ impl Drop for WorkerSlotLease {
             && let Some(w) = guard.get_mut(&self.worker_id)
         {
             w.in_flight = w.in_flight.saturating_sub(1);
+            w.used_vcpus = w.used_vcpus.saturating_sub(self.reserved_vcpus);
+            w.used_memory_mb = w.used_memory_mb.saturating_sub(self.reserved_memory_mb);
         }
         self.registry.slot_notify.notify_waiters();
     }
@@ -1174,13 +1289,14 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             step_spec_json: step_json,
         };
 
+        let demand = StepResourceDemand::from_step(step);
         let max_attempts = self.max_dispatch_attempts.max(1);
         let mut resp = None;
         for attempt in 1..=max_attempts {
             let is_last = attempt >= max_attempts;
             let lease = self
                 .registry
-                .acquire_worker_slot(&self.pool, &ctx.repo_id, self.wait_timeout)
+                .acquire_worker_resources(&self.pool, &ctx.repo_id, demand, self.wait_timeout)
                 .await?;
             match self
                 .dispatch_once_or_recover_stale(&lease.endpoint, &req)
@@ -1761,6 +1877,8 @@ mod tests {
             pool: "warm".into(),
             backend: "local_isolated".into(),
             max_slots: 1,
+            capacity_vcpus: 0,
+            capacity_memory_mb: 0,
         });
         registry.register_worker(&pb::RegisterWorkerRequest {
             worker_id: w2_id.clone(),
@@ -1768,6 +1886,8 @@ mod tests {
             pool: "warm".into(),
             backend: "local_isolated".into(),
             max_slots: 1,
+            capacity_vcpus: 0,
+            capacity_memory_mb: 0,
         });
         assert!(registry.heartbeat(&pb::HeartbeatRequest {
             worker_id: w1_id.clone(),
@@ -1920,6 +2040,8 @@ mod tests {
                 pool: "warm".into(),
                 backend: "local_isolated".into(),
                 max_slots: 3,
+                capacity_vcpus: 0,
+                capacity_memory_mb: 0,
             });
         }
 
@@ -2041,6 +2163,8 @@ mod tests {
             pool: "dead-test".into(),
             backend: "local_isolated".into(),
             max_slots: 2,
+            capacity_vcpus: 0,
+            capacity_memory_mb: 0,
         });
         registry.register_worker(&pb::RegisterWorkerRequest {
             worker_id: w2_id.clone(),
@@ -2048,6 +2172,8 @@ mod tests {
             pool: "dead-test".into(),
             backend: "local_isolated".into(),
             max_slots: 2,
+            capacity_vcpus: 0,
+            capacity_memory_mb: 0,
         });
 
         let dead_runner =
@@ -2082,6 +2208,8 @@ mod tests {
             pool: "warm".into(),
             backend: "local_isolated".into(),
             max_slots: 2,
+            capacity_vcpus: 0,
+            capacity_memory_mb: 0,
         });
         registry.register_worker(&pb::RegisterWorkerRequest {
             worker_id: w2_id.clone(),
@@ -2089,6 +2217,8 @@ mod tests {
             pool: "warm".into(),
             backend: "local_isolated".into(),
             max_slots: 2,
+            capacity_vcpus: 0,
+            capacity_memory_mb: 0,
         });
         let repo_for_w1 = {
             let ring = ConsistentHashRing::rebuild(&[w1_id.clone(), w2_id.clone()]);
@@ -2163,6 +2293,8 @@ mod tests {
             pool: "warm".into(),
             backend: "local_isolated".into(),
             max_slots: 2,
+            capacity_vcpus: 0,
+            capacity_memory_mb: 0,
         });
         assert!(
             w1_svc
@@ -2180,5 +2312,201 @@ mod tests {
         let inflight_resp = inflight_task.await.unwrap().unwrap().into_inner();
         assert_eq!(inflight_resp.exit_code, 0);
         assert_eq!(inflight_resp.stdout, b"drained-ok");
+    }
+
+    #[tokio::test]
+    async fn resource_weighted_scheduling_isolates_heavy_packs_light_and_handles_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        for name in ["worker-1", "worker-2"] {
+            registry.register_worker(&pb::RegisterWorkerRequest {
+                worker_id: name.into(),
+                endpoint: format!("http://127.0.0.1:5100{name}"),
+                pool: "weighted".into(),
+                backend: "local_isolated".into(),
+                max_slots: 4,
+                capacity_vcpus: 4,
+                capacity_memory_mb: 4096,
+            });
+        }
+
+        // Heavy step #1 consumes all 4 vCPUs on primary worker
+        let heavy_1 = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 4,
+                    memory_mb: 3072,
+                },
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+        let snap1 = registry.snapshot();
+        assert_eq!(snap1.total_vcpus, 8);
+        assert_eq!(snap1.used_vcpus, 4);
+        assert_eq!(snap1.total_memory_mb, 8192);
+        assert_eq!(snap1.used_memory_mb, 3072);
+
+        // Heavy step #2 must route to the other worker even though primary still has in_flight=1 < max_slots=4
+        let heavy_2 = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 4,
+                    memory_mb: 2048,
+                },
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+        assert_ne!(heavy_1.worker_id, heavy_2.worker_id);
+
+        // Both workers at 4/4 vCPUs -> a 1-vCPU step cannot fit
+        assert!(
+            registry
+                .acquire_worker_resources(
+                    "weighted",
+                    "org/app",
+                    StepResourceDemand {
+                        vcpus: 1,
+                        memory_mb: 256,
+                    },
+                    Duration::from_millis(30),
+                )
+                .await
+                .is_err()
+        );
+
+        // Free worker_2 and pack three 1-vCPU / 1024-MB steps onto it
+        let freed_worker_id = heavy_2.worker_id.clone();
+        drop(heavy_2);
+        let l1 = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 1,
+                    memory_mb: 1024,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        let l2 = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 1,
+                    memory_mb: 1024,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        let l3 = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 1,
+                    memory_mb: 1024,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert_eq!(l1.worker_id, freed_worker_id);
+        assert_eq!(l2.worker_id, freed_worker_id);
+        assert_eq!(l3.worker_id, freed_worker_id);
+        let snap_packed = registry.snapshot();
+        assert_eq!(snap_packed.used_vcpus, 7);
+        assert_eq!(snap_packed.used_memory_mb, 6144);
+
+        // 1-vCPU / 2048-MB step cannot fit because remaining memory on freed_worker_id is only 1024 MiB
+        assert!(
+            registry
+                .acquire_worker_resources(
+                    "weighted",
+                    "org/app",
+                    StepResourceDemand {
+                        vcpus: 1,
+                        memory_mb: 2048,
+                    },
+                    Duration::from_millis(30),
+                )
+                .await
+                .is_err()
+        );
+
+        drop(heavy_1);
+        drop(l1);
+        drop(l2);
+        drop(l3);
+        let snap_idle = registry.snapshot();
+        assert_eq!(snap_idle.used_vcpus, 0);
+        assert_eq!(snap_idle.used_memory_mb, 0);
+
+        // Oversized step runs exclusively on an idle 4-vCPU worker by clamping to its full capacity
+        let oversized = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 8,
+                    memory_mb: 8192,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.reserved_vcpus, 4);
+        assert_eq!(oversized.reserved_memory_mb, 4096);
+        let small_peer = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 1,
+                    memory_mb: 256,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert_ne!(small_peer.worker_id, oversized.worker_id);
+        drop(oversized);
+        drop(small_peer);
+
+        // When a sufficiently large worker exists, oversized step avoids the smaller workers
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "worker-big".into(),
+            endpoint: "http://127.0.0.1:51009".into(),
+            pool: "weighted".into(),
+            backend: "local_isolated".into(),
+            max_slots: 4,
+            capacity_vcpus: 8,
+            capacity_memory_mb: 16384,
+        });
+        let exact_big = registry
+            .acquire_worker_resources(
+                "weighted",
+                "org/app",
+                StepResourceDemand {
+                    vcpus: 8,
+                    memory_mb: 8192,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact_big.worker_id, "worker-big");
+        assert_eq!(exact_big.reserved_vcpus, 8);
+        assert_eq!(exact_big.reserved_memory_mb, 8192);
     }
 }
