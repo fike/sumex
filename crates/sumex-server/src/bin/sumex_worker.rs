@@ -79,6 +79,10 @@ struct Args {
     #[arg(long, env = "SUMEX_WORKER_HEARTBEAT_SECS", default_value_t = 5)]
     heartbeat_secs: u64,
 
+    /// Maximum seconds to wait for in-flight steps to finish after SIGTERM drain starts
+    #[arg(long, env = "SUMEX_WORKER_DRAIN_TIMEOUT_SECS", default_value_t = 30)]
+    drain_timeout_secs: u64,
+
     #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = WorkerRunnerBackend::Local)]
     runner: WorkerRunnerBackend,
 
@@ -166,13 +170,19 @@ async fn connect_registry_client(
 async fn register_with_retry(
     cp_url: &str,
     req: &pb::RegisterWorkerRequest,
-) -> pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel> {
+    node: &WorkerNodeServiceImpl,
+) -> Option<
+    pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
+> {
     let mut attempt: u64 = 0;
     loop {
+        if node.is_draining() {
+            return None;
+        }
         attempt = attempt.saturating_add(1);
         match connect_registry_client(cp_url).await {
             Ok(mut client) => match client.register_worker(req.clone()).await {
-                Ok(_) => return client,
+                Ok(_) => return Some(client),
                 Err(e) => warn!(attempt, error = %e, "register_worker RPC failed"),
             },
             Err(e) => {
@@ -180,6 +190,9 @@ async fn register_with_retry(
                     warn!(attempt, error = %e, control_plane = %cp_url, "connect control plane failed");
                 }
             }
+        }
+        if node.is_draining() {
+            return None;
         }
         tokio::time::sleep(Duration::from_millis((attempt * 150).min(1500))).await;
     }
@@ -304,20 +317,24 @@ async fn main() -> Result<()> {
     };
 
     if let Some(cp_url) = args.control_plane_url.clone() {
-        let wid = worker_id.clone();
+        let wid = worker_id;
         let l1 = l1_cas.clone();
         let node = node_svc.clone();
         let hb_secs = args.heartbeat_secs.max(1);
         let reg_req = register_req.clone();
-        let cp_hb = cp_url.clone();
 
         tokio::spawn(async move {
             // Brief yield so gRPC server binds before Control Plane dispatches to it.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let mut client = register_with_retry(&cp_hb, &reg_req).await;
+            let Some(mut client) = register_with_retry(&cp_url, &reg_req, &node).await else {
+                return;
+            };
             let mut interval = tokio::time::interval(Duration::from_secs(hb_secs));
             loop {
                 interval.tick().await;
+                if node.is_draining() {
+                    break;
+                }
                 let hb_req = pb::HeartbeatRequest {
                     worker_id: wid.clone(),
                     active_slots: node.active_slots_count(),
@@ -326,33 +343,32 @@ async fn main() -> Result<()> {
                 match client.heartbeat(hb_req).await {
                     Ok(resp) if resp.get_ref().ok => {}
                     _ => {
-                        client = register_with_retry(&cp_hb, &reg_req).await;
+                        if node.is_draining() {
+                            break;
+                        }
+                        let Some(new_client) = register_with_retry(&cp_url, &reg_req, &node).await
+                        else {
+                            break;
+                        };
+                        client = new_client;
                     }
                 }
             }
         });
-
-        let cp_down = cp_url;
-        let wid_down = worker_id;
-        Server::builder()
-            .add_service(grpc_svc)
-            .serve_with_shutdown(args.listen_addr, async move {
-                shutdown_signal().await;
-                if let Ok(mut c) = connect_registry_client(&cp_down).await {
-                    let _ = c
-                        .deregister_worker(pb::DeregisterWorkerRequest {
-                            worker_id: wid_down,
-                        })
-                        .await;
-                }
-            })
-            .await?;
-    } else {
-        Server::builder()
-            .add_service(grpc_svc)
-            .serve_with_shutdown(args.listen_addr, shutdown_signal())
-            .await?;
     }
+
+    let drain_timeout = Duration::from_secs(args.drain_timeout_secs);
+    let cp_down = args.control_plane_url;
+    let node_down = node_svc;
+    Server::builder()
+        .add_service(grpc_svc)
+        .serve_with_shutdown(args.listen_addr, async move {
+            shutdown_signal().await;
+            node_down
+                .graceful_drain(cp_down.as_deref(), drain_timeout)
+                .await;
+        })
+        .await?;
 
     Ok(())
 }
