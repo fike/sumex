@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use sumex_runner::{
-    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner,
+    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner,
+    SandboxRunner, ToolchainCacheLayout,
 };
 use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
 use sumex_server::engine::pb;
@@ -60,6 +62,18 @@ struct Args {
     /// Local directory for worker L1 CAS blob cache
     #[arg(long, env = "SUMEX_WORKER_DATA_DIR", default_value = ".sumex-worker")]
     data_dir: PathBuf,
+
+    /// Persistent toolchain cache root directory (defaults to <data_dir>/toolchains)
+    #[arg(long, env = "SUMEX_WORKER_TOOLCHAINS_DIR")]
+    toolchains_dir: Option<PathBuf>,
+
+    /// Disable automatic GOCACHE/GOMODCACHE/MAVEN_OPTS/npm_config_cache injection
+    #[arg(long, env = "SUMEX_WORKER_NO_TOOLCHAIN_CACHE", default_value_t = false)]
+    no_toolchain_cache: bool,
+
+    /// Opt-in: share CARGO_TARGET_DIR across steps executed by this worker
+    #[arg(long, env = "SUMEX_WORKER_SHARE_CARGO_TARGET", default_value_t = false)]
+    share_cargo_target: bool,
 
     /// Heartbeat interval in seconds
     #[arg(long, env = "SUMEX_WORKER_HEARTBEAT_SECS", default_value_t = 5)]
@@ -171,6 +185,23 @@ async fn register_with_retry(
     }
 }
 
+fn build_worker_extra_env(
+    data_dir: &Path,
+    toolchains_dir: Option<&Path>,
+    disable_cache: bool,
+    share_cargo_target: bool,
+) -> Result<BTreeMap<String, String>> {
+    if disable_cache {
+        return Ok(BTreeMap::new());
+    }
+    let root = toolchains_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| data_dir.join("toolchains"));
+    let layout = ToolchainCacheLayout::initialize(&root)
+        .with_context(|| format!("initialize toolchain cache at {}", root.display()))?;
+    Ok(layout.env_overrides(share_cargo_target))
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -203,9 +234,28 @@ async fn main() -> Result<()> {
             .with_context(|| format!("open L1 CAS at {}", args.data_dir.display()))?,
     );
 
+    let extra_env = build_worker_extra_env(
+        &args.data_dir,
+        args.toolchains_dir.as_deref(),
+        args.no_toolchain_cache,
+        args.share_cargo_target,
+    )?;
+
     let inner_runner: Arc<dyn SandboxRunner> = match args.runner {
-        WorkerRunnerBackend::Local => Arc::new(LocalIsolatedRunner),
-        WorkerRunnerBackend::Overlay => Arc::new(OverlayIsolatedRunner),
+        WorkerRunnerBackend::Local => {
+            if extra_env.is_empty() {
+                Arc::new(LocalIsolatedRunner)
+            } else {
+                Arc::new(LocalIsolatedRunner::with_extra_env(extra_env))
+            }
+        }
+        WorkerRunnerBackend::Overlay => {
+            if extra_env.is_empty() {
+                Arc::new(OverlayIsolatedRunner)
+            } else {
+                Arc::new(OverlayIsolatedRunner::with_extra_env(extra_env))
+            }
+        }
         WorkerRunnerBackend::Firecracker => {
             let cfg = FirecrackerConfig {
                 firecracker_bin: args.fc_bin.clone(),
@@ -328,5 +378,24 @@ mod tests {
         );
         let fallback = resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap());
         assert!(fallback.ends_with(":50059"));
+    }
+
+    #[test]
+    fn build_worker_extra_env_initializes_toolchains_and_respects_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_env = build_worker_extra_env(dir.path(), None, false, false).unwrap();
+        assert!(dir.path().join("toolchains/go-build").is_dir());
+        assert!(default_env.contains_key("GOCACHE"));
+        assert!(default_env.contains_key("MAVEN_OPTS"));
+        assert!(!default_env.contains_key("CARGO_TARGET_DIR"));
+
+        let custom_dir = dir.path().join("custom-tc");
+        let custom_env =
+            build_worker_extra_env(dir.path(), Some(&custom_dir), false, true).unwrap();
+        assert!(custom_dir.join("cargo-target").is_dir());
+        assert!(custom_env.contains_key("CARGO_TARGET_DIR"));
+
+        let disabled = build_worker_extra_env(dir.path(), None, true, true).unwrap();
+        assert!(disabled.is_empty());
     }
 }
