@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sumex_core::cas::unix_now_ms;
@@ -576,6 +576,8 @@ pub struct WorkerNodeServiceImpl {
     l1_cas: Arc<L1CasStore>,
     slot_sem: Arc<Semaphore>,
     active_slots: Arc<AtomicU32>,
+    draining: AtomicBool,
+    drain_notify: Arc<Notify>,
     fetch_lock: tokio::sync::Mutex<()>,
     control_plane_clients: tokio::sync::Mutex<
         HashMap<String, pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>>,
@@ -595,13 +597,96 @@ impl WorkerNodeServiceImpl {
             l1_cas,
             slot_sem: Arc::new(Semaphore::new(max_slots.max(1))),
             active_slots: Arc::new(AtomicU32::new(0)),
+            draining: AtomicBool::new(false),
+            drain_notify: Arc::new(Notify::new()),
             fetch_lock: tokio::sync::Mutex::new(()),
             control_plane_clients: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
     pub fn active_slots_count(&self) -> u32 {
-        self.active_slots.load(Ordering::Relaxed)
+        self.active_slots.load(Ordering::Acquire)
+    }
+
+    /// Marks the worker as draining so readiness probes and new dispatches reject work.
+    pub fn start_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.drain_notify.notify_waiters();
+    }
+
+    /// Returns `true` once graceful shutdown draining has started.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `timeout` for all active RPCs/steps on this worker to complete.
+    pub async fn wait_for_drain(&self, timeout: Duration) -> bool {
+        if self.active_slots.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            if self.active_slots.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(deadline - now) => {
+                    return self.active_slots.load(Ordering::Acquire) == 0;
+                }
+            }
+        }
+    }
+
+    /// Marks the worker draining, deregisters from the Control Plane, and drains active steps.
+    pub async fn graceful_drain(
+        &self,
+        control_plane_url: Option<&str>,
+        drain_timeout: Duration,
+    ) -> bool {
+        self.start_drain();
+        if let Some(cp_url) = control_plane_url.map(str::trim).filter(|s| !s.is_empty()) {
+            match self.get_registry_client(cp_url).await {
+                Ok(mut client) => {
+                    if let Err(err) = client
+                        .deregister_worker(pb::DeregisterWorkerRequest {
+                            worker_id: self.worker_id.clone(),
+                        })
+                        .await
+                    {
+                        warn!(
+                            worker_id = %self.worker_id,
+                            error = %err,
+                            "deregister_worker failed during graceful drain"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        worker_id = %self.worker_id,
+                        error = %err,
+                        "control plane unreachable during graceful drain"
+                    );
+                }
+            }
+        }
+        let drained = self.wait_for_drain(drain_timeout).await;
+        if drained {
+            info!(worker_id = %self.worker_id, "worker drained all active steps");
+        } else {
+            warn!(
+                worker_id = %self.worker_id,
+                remaining_slots = self.active_slots_count(),
+                "worker drain timeout elapsed with active steps remaining"
+            );
+        }
+        drained
     }
 
     async fn get_registry_client(
@@ -634,18 +719,24 @@ impl WorkerNodeServiceImpl {
 
 struct ActiveSlotCounterGuard<'a> {
     counter: &'a AtomicU32,
+    drain_notify: &'a Notify,
 }
 
 impl<'a> ActiveSlotCounterGuard<'a> {
-    fn enter(counter: &'a AtomicU32) -> Self {
+    fn enter(counter: &'a AtomicU32, drain_notify: &'a Notify) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
-        Self { counter }
+        Self {
+            counter,
+            drain_notify,
+        }
     }
 }
 
 impl Drop for ActiveSlotCounterGuard<'_> {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drain_notify.notify_waiters();
+        }
     }
 }
 
@@ -662,7 +753,7 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             worker_id: self.worker_id.clone(),
             backend: self.inner_runner.backend_name().to_string(),
             kernel_release,
-            ready: true,
+            ready: !self.is_draining(),
         }))
     }
 
@@ -670,6 +761,14 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         &self,
         request: Request<pb::ExecuteRemoteStepRequest>,
     ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+        let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots, &self.drain_notify);
+        if self.is_draining() {
+            return Err(Status::unavailable(format!(
+                "worker '{}' is draining",
+                self.worker_id
+            )));
+        }
+
         let req = request.into_inner();
         let step: StepSpec = serde_json::from_str(&req.step_spec_json)
             .map_err(|e| Status::invalid_argument(format!("invalid step_spec_json: {e}")))?;
@@ -770,7 +869,6 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             .acquire()
             .await
             .map_err(|e| Status::internal(format!("slot semaphore closed: {e}")))?;
-        let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots);
 
         let out = self
             .inner_runner
@@ -939,9 +1037,15 @@ pub struct RemoteWorkerPoolRunner {
     pub pool: String,
     pub control_plane_advertise_url: String,
     pub wait_timeout: Duration,
+    pub max_dispatch_attempts: usize,
     channels: tokio::sync::Mutex<
         HashMap<String, pb::worker_node_service_client::WorkerNodeServiceClient<Channel>>,
     >,
+}
+
+enum DispatchFailure {
+    RetryablePeer(RunnerError),
+    Fatal(RunnerError),
 }
 
 impl RemoteWorkerPoolRunner {
@@ -955,7 +1059,55 @@ impl RemoteWorkerPoolRunner {
             pool: pool.into(),
             control_plane_advertise_url: control_plane_advertise_url.into(),
             wait_timeout: Duration::from_secs(300),
+            max_dispatch_attempts: 3,
             channels: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn dispatch_once_or_recover_stale(
+        &self,
+        endpoint: &str,
+        req: &pb::ExecuteRemoteStepRequest,
+    ) -> Result<pb::ExecuteRemoteStepResponse, DispatchFailure> {
+        let mut client = match self.get_worker_client(endpoint).await {
+            Ok(c) => c,
+            Err(err) => {
+                self.channels.lock().await.remove(endpoint);
+                return Err(DispatchFailure::RetryablePeer(err));
+            }
+        };
+
+        match client.execute_remote_step(req.clone()).await {
+            Ok(resp) => Ok(resp.into_inner()),
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                self.channels.lock().await.remove(endpoint);
+                if !status.message().contains("is draining")
+                    && let Ok(mut fresh) = self.get_worker_client(endpoint).await
+                    && let Ok(ping) = fresh.ping(pb::WorkerPingRequest {}).await
+                    && ping.get_ref().ready
+                {
+                    match fresh.execute_remote_step(req.clone()).await {
+                        Ok(r) => return Ok(r.into_inner()),
+                        Err(s) if s.code() == tonic::Code::Unavailable => {
+                            self.channels.lock().await.remove(endpoint);
+                            return Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
+                                s.message().to_string(),
+                            )));
+                        }
+                        Err(s) => {
+                            return Err(DispatchFailure::Fatal(RunnerError::Remote(
+                                s.message().to_string(),
+                            )));
+                        }
+                    }
+                }
+                Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
+                    status.message().to_string(),
+                )))
+            }
+            Err(status) => Err(DispatchFailure::Fatal(RunnerError::Remote(
+                status.message().to_string(),
+            ))),
         }
     }
 
@@ -1011,11 +1163,6 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         let ws_token = format!("ws_{}", Ulid::new());
         let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
 
-        let lease = self
-            .registry
-            .acquire_worker_slot(&self.pool, &ctx.repo_id, self.wait_timeout)
-            .await?;
-
         let step_json = serde_json::to_string(step)
             .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
 
@@ -1027,22 +1174,40 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             step_spec_json: step_json,
         };
 
-        let mut client = self.get_worker_client(&lease.endpoint).await?;
-        let resp = match client.execute_remote_step(req.clone()).await {
-            Ok(r) => r.into_inner(),
-            Err(status) if status.code() == tonic::Code::Unavailable => {
-                self.channels.lock().await.remove(&lease.endpoint);
-                let mut retry = self.get_worker_client(&lease.endpoint).await?;
-                retry
-                    .execute_remote_step(req)
-                    .await
-                    .map_err(|e| RunnerError::Remote(e.message().to_string()))?
-                    .into_inner()
+        let max_attempts = self.max_dispatch_attempts.max(1);
+        let mut resp = None;
+        for attempt in 1..=max_attempts {
+            let is_last = attempt >= max_attempts;
+            let lease = self
+                .registry
+                .acquire_worker_slot(&self.pool, &ctx.repo_id, self.wait_timeout)
+                .await?;
+            match self
+                .dispatch_once_or_recover_stale(&lease.endpoint, &req)
+                .await
+            {
+                Ok(ok) => {
+                    resp = Some(ok);
+                    break;
+                }
+                Err(DispatchFailure::Fatal(err)) => return Err(err),
+                Err(DispatchFailure::RetryablePeer(err)) => {
+                    let failed_wid = lease.worker_id.clone();
+                    self.registry.deregister_worker(&failed_wid);
+                    drop(lease);
+                    if is_last {
+                        return Err(err);
+                    }
+                    warn!(
+                        attempt,
+                        worker_id = %failed_wid,
+                        pool = %self.pool,
+                        "worker unavailable or draining; retrying step on peer worker"
+                    );
+                }
             }
-            Err(status) => {
-                return Err(RunnerError::Remote(status.message().to_string()));
-            }
-        };
+        }
+        let resp = resp.ok_or_else(|| RunnerError::Remote("worker dispatch exhausted".into()))?;
 
         write_back_outputs(workspace_root, &resp.output_files, &resp.output_blobs)?;
 
@@ -1798,5 +1963,222 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seq2.worker_id, primary_worker);
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_finishes_inflight_and_failover_routes_to_healthy_peer() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let w1_dir = tempfile::tempdir().unwrap();
+        let w2_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("hello.txt"), "hi\n").unwrap();
+
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // Control plane gRPC registry server
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        let cp_url = format!("http://{reg_addr}");
+        let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+            WorkerRegistryGrpcService::new(registry.clone()),
+        );
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+            let _ = Server::builder()
+                .add_service(reg_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        // Start two live Pool A workers and hold references to their WorkerNodeServiceImpl
+        let spawn_live_worker = |wid: &str, dir: &Path| {
+            let wid = wid.to_string();
+            let l1 = Arc::new(L1CasStore::open(dir).unwrap());
+            let svc = Arc::new(WorkerNodeServiceImpl::new(
+                wid.clone(),
+                Arc::new(LocalIsolatedRunner),
+                l1,
+                2,
+            ));
+            let svc_ret = svc.clone();
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let grpc_svc =
+                    pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(svc);
+                tokio::spawn(async move {
+                    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                    let _ = Server::builder()
+                        .add_service(grpc_svc)
+                        .serve_with_incoming(incoming)
+                        .await;
+                });
+                (wid, format!("http://{addr}"), svc_ret)
+            }
+        };
+
+        let (w1_id, w1_ep, w1_svc) = spawn_live_worker("worker-1", w1_dir.path()).await;
+        let (w2_id, w2_ep, _w2_svc) = spawn_live_worker("worker-2", w2_dir.path()).await;
+
+        // Bind and immediately drop a port so TCP connect to worker-dead fails deterministically
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_ep = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+
+        let repo_for_dead = {
+            let ring = ConsistentHashRing::rebuild(&["worker-dead".into(), w2_id.clone()]);
+            (0..64)
+                .map(|i| format!("org/dead-pref-{i}"))
+                .find(|r| {
+                    ring.preference_order(r).first().map(String::as_str) == Some("worker-dead")
+                })
+                .expect("consistent hash ring selects worker-dead for some repo")
+        };
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "worker-dead".into(),
+            endpoint: dead_ep,
+            pool: "dead-test".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+        });
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w2_id.clone(),
+            endpoint: w2_ep.clone(),
+            pool: "dead-test".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+        });
+
+        let dead_runner =
+            RemoteWorkerPoolRunner::new(registry.clone(), "dead-test", cp_url.clone());
+        let ok_after_dead = dead_runner
+            .execute_step_with_context(
+                ws_dir.path(),
+                &mk_test_step("ping-ok", vec!["sh", "-c", "printf peer-ok"]),
+                &StepDispatchContext {
+                    repo_id: repo_for_dead,
+                    risk_level: "LOW".into(),
+                    file_hashes: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_after_dead.exit_code, 0);
+        assert_eq!(ok_after_dead.worker_id.as_deref(), Some("worker-2"));
+        assert_eq!(ok_after_dead.stdout, b"peer-ok");
+        assert!(
+            registry
+                .snapshot()
+                .workers
+                .iter()
+                .all(|w| w.worker_id != "worker-dead")
+        );
+
+        // Register worker-1 and worker-2 into the warm pool and pick a repo whose primary is worker-1
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w1_id.clone(),
+            endpoint: w1_ep.clone(),
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+        });
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w2_id.clone(),
+            endpoint: w2_ep,
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+        });
+        let repo_for_w1 = {
+            let ring = ConsistentHashRing::rebuild(&[w1_id.clone(), w2_id.clone()]);
+            (0..64)
+                .map(|i| format!("org/w1-pref-{i}"))
+                .find(|r| ring.preference_order(r).first().map(String::as_str) == Some("worker-1"))
+                .expect("consistent hash ring selects worker-1 for some repo")
+        };
+
+        // Launch an in-flight 220ms step directly on worker-1 so registry still tries it first
+        let mut w1_client =
+            pb::worker_node_service_client::WorkerNodeServiceClient::connect(w1_ep.clone())
+                .await
+                .unwrap();
+        let slow_step_json = serde_json::to_string(&mk_test_step(
+            "slow-inflight",
+            vec!["sh", "-c", "sleep 0.22 && printf drained-ok"],
+        ))
+        .unwrap();
+        let inflight_task = tokio::spawn(async move {
+            w1_client
+                .execute_remote_step(pb::ExecuteRemoteStepRequest {
+                    run_id: "r-drain".into(),
+                    workspace_token: "r-drain".into(),
+                    control_plane_endpoint: String::new(),
+                    files: vec![],
+                    step_spec_json: slow_step_json,
+                })
+                .await
+        });
+
+        for _ in 0..50 {
+            if w1_svc.active_slots_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(w1_svc.active_slots_count(), 1);
+        assert!(!w1_svc.wait_for_drain(Duration::from_millis(20)).await);
+
+        // Start drain: ping must report not-ready and warm runner must fail over to worker-2
+        w1_svc.start_drain();
+        assert!(w1_svc.is_draining());
+        let mut ping_client =
+            pb::worker_node_service_client::WorkerNodeServiceClient::connect(w1_ep)
+                .await
+                .unwrap();
+        let ping_resp = ping_client.ping(pb::WorkerPingRequest {}).await.unwrap();
+        assert!(!ping_resp.get_ref().ready);
+
+        let warm_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone());
+        let failover_out = warm_runner
+            .execute_step_with_context(
+                ws_dir.path(),
+                &mk_test_step("failover-step", vec!["sh", "-c", "cat hello.txt"]),
+                &StepDispatchContext {
+                    repo_id: repo_for_w1,
+                    risk_level: "LOW".into(),
+                    file_hashes: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(failover_out.exit_code, 0);
+        assert_eq!(failover_out.worker_id.as_deref(), Some("worker-2"));
+        assert_eq!(failover_out.stdout, b"hi\n");
+
+        // Re-register worker-1 briefly to exercise graceful_drain deregistering + waiting for inflight
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w1_id,
+            endpoint: "http://127.0.0.1:59999".into(),
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+        });
+        assert!(
+            w1_svc
+                .graceful_drain(Some(&cp_url), Duration::from_secs(3))
+                .await
+        );
+        assert!(
+            registry
+                .snapshot()
+                .workers
+                .iter()
+                .all(|w| w.worker_id != "worker-1")
+        );
+
+        let inflight_resp = inflight_task.await.unwrap().unwrap().into_inner();
+        assert_eq!(inflight_resp.exit_code, 0);
+        assert_eq!(inflight_resp.stdout, b"drained-ok");
     }
 }
