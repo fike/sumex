@@ -413,6 +413,19 @@ impl WorkerRegistry {
         }
     }
 
+    pub fn active_worker_count(&self, pool: &str) -> usize {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let Ok(mut guard) = self.workers.lock() else {
+            return 0;
+        };
+        guard.retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
+        guard
+            .values()
+            .filter(|w| pool == "*" || w.pool == pool)
+            .count()
+    }
+
     pub fn snapshot(&self) -> ClusterStatusSnapshot {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
@@ -1628,6 +1641,16 @@ impl SandboxRunner for K8sSandboxPoolRunner {
     }
 }
 
+fn step_prefers_ephemeral_vm(step: &StepSpec, risk_level: &str) -> bool {
+    match step.isolation {
+        IsolationTier::EphemeralVm => true,
+        IsolationTier::Warm => false,
+        IsolationTier::Auto => {
+            risk_level.eq_ignore_ascii_case("HIGH") || step.stage == Stage::Release
+        }
+    }
+}
+
 /// Multi-tier router combining Pool A (warm workers) and Pool B (ephemeral Kata/gVisor pods).
 pub struct TieredClusterRunner {
     pub warm_pool: Arc<dyn SandboxRunner>,
@@ -1646,19 +1669,12 @@ impl TieredClusterRunner {
     }
 
     pub fn select_tier(&self, step: &StepSpec, risk_level: &str) -> &Arc<dyn SandboxRunner> {
-        match step.isolation {
-            IsolationTier::Warm => &self.warm_pool,
-            IsolationTier::EphemeralVm => self.ephemeral_pool.as_ref().unwrap_or(&self.warm_pool),
-            IsolationTier::Auto => {
-                if let Some(ref eph) = self.ephemeral_pool
-                    && (risk_level.eq_ignore_ascii_case("HIGH") || step.stage == Stage::Release)
-                {
-                    eph
-                } else {
-                    &self.warm_pool
-                }
-            }
+        if step_prefers_ephemeral_vm(step, risk_level)
+            && let Some(ref eph) = self.ephemeral_pool
+        {
+            return eph;
         }
+        &self.warm_pool
     }
 }
 
@@ -1690,6 +1706,147 @@ impl SandboxRunner for TieredClusterRunner {
         let target = self.select_tier(step, &ctx.risk_level);
         target
             .execute_step_with_context(workspace_root, step, ctx)
+            .await
+    }
+}
+
+/// Configuration for `HybridSpilloverRunner` (`--runner hybrid`).
+#[derive(Debug, Clone)]
+pub struct HybridSpilloverConfig {
+    pub local_slots: usize,
+    pub local_vcpus: u32,
+    pub pool: String,
+    pub queue_for_autoscaler: bool,
+}
+
+/// Three-tier hybrid runner combining Tier-0 local execution with remote Pool A spillover
+/// and Zero-Trust Pool B ephemeral Kata isolation.
+pub struct HybridSpilloverRunner {
+    pub local_runner: Arc<dyn SandboxRunner>,
+    pub remote_pool_a: Arc<dyn SandboxRunner>,
+    pub ephemeral_pool_b: Option<Arc<dyn SandboxRunner>>,
+    pub registry: Arc<WorkerRegistry>,
+    pub pool: String,
+    local_slot_sem: Arc<Semaphore>,
+    local_vcpu_sem: Arc<Semaphore>,
+    local_vcpu_capacity: u32,
+    pub queue_for_autoscaler: bool,
+}
+
+impl HybridSpilloverRunner {
+    pub fn new(
+        local_runner: Arc<dyn SandboxRunner>,
+        remote_pool_a: Arc<dyn SandboxRunner>,
+        ephemeral_pool_b: Option<Arc<dyn SandboxRunner>>,
+        registry: Arc<WorkerRegistry>,
+        cfg: HybridSpilloverConfig,
+    ) -> Self {
+        let slots = cfg.local_slots.max(1);
+        let vcpus = cfg.local_vcpus.max(1);
+        Self {
+            local_runner,
+            remote_pool_a,
+            ephemeral_pool_b,
+            registry,
+            pool: cfg.pool,
+            local_slot_sem: Arc::new(Semaphore::new(slots)),
+            local_vcpu_sem: Arc::new(Semaphore::new(vcpus as usize)),
+            local_vcpu_capacity: vcpus,
+            queue_for_autoscaler: cfg.queue_for_autoscaler,
+        }
+    }
+
+    fn has_remote_capacity_path(&self) -> bool {
+        self.queue_for_autoscaler || self.registry.active_worker_count(&self.pool) > 0
+    }
+
+    async fn run_local_with_permits(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+        slot_permit: tokio::sync::OwnedSemaphorePermit,
+        vcpu_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let res = self
+            .local_runner
+            .execute_step_with_context(workspace_root, step, ctx)
+            .await;
+        drop((vcpu_permit, slot_permit));
+        res
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for HybridSpilloverRunner {
+    fn backend_name(&self) -> &'static str {
+        "hybrid_local_spillover"
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        if step_prefers_ephemeral_vm(step, &ctx.risk_level) {
+            if let Some(ref eph) = self.ephemeral_pool_b {
+                return eph
+                    .execute_step_with_context(workspace_root, step, ctx)
+                    .await;
+            }
+            if step.isolation == IsolationTier::EphemeralVm && self.has_remote_capacity_path() {
+                return self
+                    .remote_pool_a
+                    .execute_step_with_context(workspace_root, step, ctx)
+                    .await;
+            }
+        }
+
+        let req_vcpus = u32::from(step.resources.vcpus)
+            .max(1)
+            .min(self.local_vcpu_capacity);
+
+        if let Ok(slot_permit) = self.local_slot_sem.clone().try_acquire_owned()
+            && let Ok(vcpu_permit) = self
+                .local_vcpu_sem
+                .clone()
+                .try_acquire_many_owned(req_vcpus)
+        {
+            return self
+                .run_local_with_permits(workspace_root, step, ctx, slot_permit, vcpu_permit)
+                .await;
+        }
+
+        if self.has_remote_capacity_path() {
+            return self
+                .remote_pool_a
+                .execute_step_with_context(workspace_root, step, ctx)
+                .await;
+        }
+
+        let slot_permit = self
+            .local_slot_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| RunnerError::Remote(format!("local slot semaphore closed: {e}")))?;
+        let vcpu_permit = self
+            .local_vcpu_sem
+            .clone()
+            .acquire_many_owned(req_vcpus)
+            .await
+            .map_err(|e| RunnerError::Remote(format!("local vcpu semaphore closed: {e}")))?;
+        self.run_local_with_permits(workspace_root, step, ctx, slot_permit, vcpu_permit)
             .await
     }
 }
@@ -2508,5 +2665,188 @@ mod tests {
         assert_eq!(exact_big.worker_id, "worker-big");
         assert_eq!(exact_big.reserved_vcpus, 8);
         assert_eq!(exact_big.reserved_memory_mb, 8192);
+    }
+
+    struct PoolBMockRunner;
+
+    #[async_trait]
+    impl SandboxRunner for PoolBMockRunner {
+        fn backend_name(&self) -> &'static str {
+            "mock_pool_b_kata"
+        }
+
+        async fn execute_step(
+            &self,
+            _workspace_root: &Path,
+            _step: &StepSpec,
+        ) -> Result<StepExecutionOutput, RunnerError> {
+            Ok(StepExecutionOutput {
+                exit_code: 0,
+                stdout: b"kata-isolated".to_vec(),
+                stderr: Vec::new(),
+                duration_ms: 5,
+                vm_boot_ms: 22,
+                runner_backend: self.backend_name().to_string(),
+                worker_id: Some("kata-mock".into()),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_runner_uses_local_fast_path_spills_over_to_pool_a_and_isolates_high_risk() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let w_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("file.txt"), "hybrid-data\n").unwrap();
+
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // Start Control Plane WorkerRegistryServiceServer
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+        let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+            WorkerRegistryGrpcService::new(registry.clone()),
+        );
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+            let _ = Server::builder()
+                .add_service(reg_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        // Start one live Pool A worker
+        let w_l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "remote-w1".into(),
+            Arc::new(LocalIsolatedRunner),
+            w_l1,
+            2,
+        ));
+        let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+        let w_grpc = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc);
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+            let _ = Server::builder()
+                .add_service(w_grpc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "remote-w1".into(),
+            endpoint: w_ep,
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 4096,
+        });
+
+        let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(RemoteWorkerPoolRunner::new(
+            registry.clone(),
+            "warm",
+            cp_url,
+        ));
+        let hybrid = HybridSpilloverRunner::new(
+            Arc::new(LocalIsolatedRunner),
+            remote_pool_a,
+            Some(Arc::new(PoolBMockRunner)),
+            registry.clone(),
+            HybridSpilloverConfig {
+                local_slots: 2,
+                local_vcpus: 4,
+                pool: "warm".into(),
+                queue_for_autoscaler: false,
+            },
+        );
+        assert_eq!(hybrid.backend_name(), "hybrid_local_spillover");
+
+        let low_ctx = StepDispatchContext {
+            repo_id: "org/hybrid-repo".into(),
+            risk_level: "LOW".into(),
+            file_hashes: BTreeMap::new(),
+        };
+
+        // 1. Idle host takes Tier-0 local fast-path with zero network transfer
+        let idle_out = hybrid
+            .execute_step(
+                ws_dir.path(),
+                &mk_test_step("idle", vec!["cat", "file.txt"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idle_out.runner_backend, "local_isolated");
+        assert!(idle_out.worker_id.is_none());
+        assert_eq!(idle_out.stdout, b"hybrid-data\n");
+
+        // 2. Two concurrent 4-vCPU steps saturate local_vcpus=4 -> second spills immediately to Pool A
+        let mut heavy_a = mk_test_step("heavy-a", vec!["sh", "-c", "sleep 0.18 && cat file.txt"]);
+        heavy_a.resources.vcpus = 4;
+        let mut heavy_b = mk_test_step("heavy-b", vec!["sh", "-c", "sleep 0.18 && cat file.txt"]);
+        heavy_b.resources.vcpus = 4;
+        let (out_a, out_b) = tokio::join!(
+            hybrid.execute_step_with_context(ws_dir.path(), &heavy_a, &low_ctx),
+            hybrid.execute_step_with_context(ws_dir.path(), &heavy_b, &low_ctx),
+        );
+        let out_a = out_a.unwrap();
+        let out_b = out_b.unwrap();
+        assert_eq!(out_a.exit_code, 0);
+        assert_eq!(out_b.exit_code, 0);
+        let worker_ids = [out_a.worker_id.as_deref(), out_b.worker_id.as_deref()];
+        assert!(
+            worker_ids.contains(&None),
+            "expected one local fast-path step"
+        );
+        assert!(
+            worker_ids.contains(&Some("remote-w1")),
+            "expected second heavy step to spill over to remote Pool A worker"
+        );
+
+        // 3. High-risk and Release steps always route to Zero-Trust Pool B even when local is idle
+        let high_ctx = StepDispatchContext {
+            repo_id: "org/hybrid-repo".into(),
+            risk_level: "HIGH".into(),
+            file_hashes: BTreeMap::new(),
+        };
+        let high_out = hybrid
+            .execute_step_with_context(
+                ws_dir.path(),
+                &mk_test_step("high", vec!["echo", "risk"]),
+                &high_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(high_out.runner_backend, "mock_pool_b_kata");
+        assert_eq!(high_out.worker_id.as_deref(), Some("kata-mock"));
+
+        let mut release_step = mk_test_step("rel", vec!["echo", "release"]);
+        release_step.stage = Stage::Release;
+        let rel_out = hybrid
+            .execute_step_with_context(ws_dir.path(), &release_step, &low_ctx)
+            .await
+            .unwrap();
+        assert_eq!(rel_out.runner_backend, "mock_pool_b_kata");
+
+        // 4. With 0 remote workers and queue_for_autoscaler=false, overflowing steps queue cleanly locally
+        assert!(registry.deregister_worker("remote-w1"));
+        assert_eq!(registry.active_worker_count("warm"), 0);
+        let mut q_a = mk_test_step("qa", vec!["sh", "-c", "sleep 0.05 && printf ok-a"]);
+        q_a.resources.vcpus = 4;
+        let mut q_b = mk_test_step("qb", vec!["sh", "-c", "sleep 0.05 && printf ok-b"]);
+        q_b.resources.vcpus = 4;
+        let (qa_out, qb_out) = tokio::join!(
+            hybrid.execute_step_with_context(ws_dir.path(), &q_a, &low_ctx),
+            hybrid.execute_step_with_context(ws_dir.path(), &q_b, &low_ctx),
+        );
+        let qa_out = qa_out.unwrap();
+        let qb_out = qb_out.unwrap();
+        assert_eq!(qa_out.worker_id, None);
+        assert_eq!(qb_out.worker_id, None);
+        assert_eq!(qa_out.stdout, b"ok-a");
+        assert_eq!(qb_out.stdout, b"ok-b");
     }
 }

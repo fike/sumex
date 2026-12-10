@@ -8,11 +8,12 @@ use sumex_core::CasStore;
 use sumex_distill::{EvalClient, EvalConfig};
 use sumex_policy::{AuditLog, SecretVault};
 use sumex_runner::{
-    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner,
+    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner,
+    SandboxRunner, ToolchainCacheLayout,
 };
 use sumex_server::cluster::{
-    K8sSandboxConfig, K8sSandboxPoolRunner, RemoteWorkerPoolRunner, TieredClusterRunner,
-    WorkerRegistry, WorkerRegistryGrpcService,
+    HybridSpilloverConfig, HybridSpilloverRunner, K8sSandboxConfig, K8sSandboxPoolRunner,
+    RemoteWorkerPoolRunner, TieredClusterRunner, WorkerRegistry, WorkerRegistryGrpcService,
 };
 use sumex_server::engine::{SumexEngine, pb};
 use sumex_server::github::{GitHubAppAuth, GitHubConfig, GitHubPoller};
@@ -29,7 +30,14 @@ enum RunnerBackend {
     Overlay,
     Firecracker,
     Cluster,
+    Hybrid,
     K8sSandbox,
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+enum HybridLocalBackend {
+    Overlay,
+    Local,
 }
 
 #[derive(Parser, Debug)]
@@ -192,6 +200,31 @@ struct Args {
 
     #[arg(long, env = "SUMEX_K8S_WORKER_PORT", default_value_t = 50052)]
     k8s_worker_port: u16,
+
+    /// Concurrent local execution slots before spilling over when `--runner hybrid`
+    #[arg(long, env = "SUMEX_LOCAL_SLOTS", default_value_t = 4)]
+    local_slots: usize,
+
+    /// Local vCPU budget before spilling over when `--runner hybrid` (defaults to OS parallelism)
+    #[arg(long, env = "SUMEX_LOCAL_VCPUS")]
+    local_vcpus: Option<u32>,
+
+    /// Local Tier-0 backend used by `--runner hybrid`
+    #[arg(
+        long,
+        env = "SUMEX_HYBRID_LOCAL_BACKEND",
+        value_enum,
+        default_value_t = HybridLocalBackend::Overlay
+    )]
+    hybrid_local_backend: HybridLocalBackend,
+
+    /// If true, `--runner hybrid` waits for Pool A autoscaling even when 0 remote workers are online
+    #[arg(
+        long,
+        env = "SUMEX_HYBRID_QUEUE_FOR_AUTOSCALER",
+        default_value_t = false
+    )]
+    hybrid_queue_for_autoscaler: bool,
 }
 
 fn default_advertise_url(explicit: Option<String>, grpc_addr: SocketAddr) -> String {
@@ -298,6 +331,45 @@ async fn main() -> Result<()> {
             let ephemeral_pool =
                 build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?;
             Arc::new(TieredClusterRunner::new(warm_pool, ephemeral_pool))
+        }
+        RunnerBackend::Hybrid => {
+            let tc_root = args.data_dir.join("toolchains");
+            let tc_layout = ToolchainCacheLayout::initialize(&tc_root)
+                .with_context(|| format!("initialize toolchain cache at {}", tc_root.display()))?;
+            let extra_env = tc_layout.env_overrides(false);
+            let local_runner: Arc<dyn SandboxRunner> = match args.hybrid_local_backend {
+                HybridLocalBackend::Overlay => {
+                    Arc::new(OverlayIsolatedRunner::with_extra_env(extra_env))
+                }
+                HybridLocalBackend::Local => {
+                    Arc::new(LocalIsolatedRunner::with_extra_env(extra_env))
+                }
+            };
+            let local_vcpus = args.local_vcpus.filter(|&v| v > 0).unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .ok()
+                    .and_then(|n| u32::try_from(n.get()).ok())
+                    .unwrap_or((args.local_slots.max(1) as u32) * 2)
+            });
+            let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(RemoteWorkerPoolRunner::new(
+                worker_registry.clone(),
+                args.cluster_pool.clone(),
+                advertise_url.clone(),
+            ));
+            let ephemeral_pool_b =
+                build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?;
+            Arc::new(HybridSpilloverRunner::new(
+                local_runner,
+                remote_pool_a,
+                ephemeral_pool_b,
+                worker_registry.clone(),
+                HybridSpilloverConfig {
+                    local_slots: args.local_slots,
+                    local_vcpus,
+                    pool: args.cluster_pool.clone(),
+                    queue_for_autoscaler: args.hybrid_queue_for_autoscaler,
+                },
+            ))
         }
         RunnerBackend::K8sSandbox => {
             build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?.context(

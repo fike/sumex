@@ -1,0 +1,41 @@
+FROM rust:1.85-bookworm AS builder
+
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY . .
+
+RUN cargo build --release --locked -p sumex-server --bin sumex-worker
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    fuse-overlayfs \
+    git \
+    libc-bin \
+    procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig \
+    && groupadd --gid 10001 sumex \
+    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/sumex-worker --create-home --shell /bin/bash sumex \
+    && mkdir -p /var/lib/sumex-worker/toolchains \
+    && chown -R 10001:10001 /var/lib/sumex-worker
+
+COPY --from=builder /src/target/release/sumex-worker /usr/local/bin/sumex-worker
+
+ENV HOME=/var/lib/sumex-worker \
+    SUMEX_WORKER_DATA_DIR=/var/lib/sumex-worker \
+    SUMEX_WORKER_LISTEN_ADDR=0.0.0.0:50052
+
+EXPOSE 50052
+
+USER sumex
+
+WORKDIR /var/lib/sumex-worker
+
+ENTRYPOINT ["/usr/local/bin/sumex-worker"]

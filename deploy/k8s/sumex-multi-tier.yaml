@@ -74,6 +74,8 @@ spec:
       containers:
         - name: sumex-server
           image: ghcr.io/sumex-dev/sumex-server:latest
+          # Swap `--runner=cluster` for `--runner=hybrid` to run Tier-0 local steps first
+          # and automatically spill concurrent bursts over to Pool A / Pool B Kata.
           args:
             - "--grpc-addr=0.0.0.0:50051"
             - "--http-addr=0.0.0.0:8080"
@@ -133,6 +135,9 @@ spec:
       labels:
         app: sumex-worker-warm
     spec:
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        fsGroup: 10001
       containers:
         - name: sumex-worker
           image: ghcr.io/sumex-dev/sumex-worker:latest
@@ -141,6 +146,7 @@ spec:
             - "--control-plane-url=http://sumex-control-plane.sumex-system.svc.cluster.local:50051"
             - "--pool=warm"
             - "--max-slots=4"
+            - "--drain-timeout-secs=30"
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--heartbeat-secs=5"
@@ -167,6 +173,9 @@ spec:
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
           volumeMounts:
             - name: l1-cas
               mountPath: /var/lib/sumex-worker
@@ -206,6 +215,8 @@ spec:
         app: sumex-worker-kata
     spec:
       runtimeClassName: kata-clh-runtime-rs
+      securityContext:
+        fsGroup: 10001
       containers:
         - name: sumex-worker
           image: ghcr.io/sumex-dev/sumex-worker:latest
@@ -232,6 +243,9 @@ spec:
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
           volumeMounts:
             - name: l1-cas
               mountPath: /var/lib/sumex-worker
