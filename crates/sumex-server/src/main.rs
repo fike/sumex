@@ -158,6 +158,19 @@ struct Args {
     #[arg(long, env = "SUMEX_GITHUB_DRY_RUN", default_value_t = false)]
     github_dry_run: bool,
 
+    /// Publish granular live GitHub Check Runs (`Sumex CI / <step>`) with expandable console logs
+    #[arg(
+        long,
+        env = "SUMEX_GITHUB_PER_STEP_CHECKS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    github_per_step_checks: bool,
+
+    /// Optional external base URL attached as `details_url` on GitHub Check Runs
+    #[arg(long, env = "SUMEX_GITHUB_DETAILS_BASE_URL")]
+    github_details_base_url: Option<String>,
+
     /// Periodic CAS garbage collection interval in seconds (0 disables)
     #[arg(long, env = "SUMEX_GC_INTERVAL_SECS", default_value_t = 3600)]
     gc_interval_secs: u64,
@@ -420,21 +433,25 @@ async fn main() -> Result<()> {
             }
             _ => None,
         };
-        let poller = Arc::new(GitHubPoller::new(
-            GitHubConfig {
-                repos: args.github_repos.clone(),
-                token: args.github_token.clone(),
-                app_auth,
-                poll_interval_secs: args.github_poll_secs,
-                api_base_url: args.github_api_url.clone(),
-                git_clone_base_url: args.github_clone_url.clone(),
-                mirrors_dir,
-                state_path: Some(args.data_dir.join("github_poller_state.json")),
-                seed_initial_refs: true,
-                dry_run_status: args.github_dry_run,
-            },
-            engine.clone(),
-        ));
+        let poller = Arc::new(
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: args.github_repos.clone(),
+                    token: args.github_token.clone(),
+                    app_auth,
+                    poll_interval_secs: args.github_poll_secs,
+                    api_base_url: args.github_api_url.clone(),
+                    git_clone_base_url: args.github_clone_url.clone(),
+                    mirrors_dir,
+                    state_path: Some(args.data_dir.join("github_poller_state.json")),
+                    seed_initial_refs: true,
+                    dry_run_status: args.github_dry_run,
+                },
+                engine.clone(),
+            )
+            .with_per_step_checks(args.github_per_step_checks)
+            .with_details_base_url(args.github_details_base_url.clone()),
+        );
         poller.clone().spawn();
         Some(poller)
     } else {

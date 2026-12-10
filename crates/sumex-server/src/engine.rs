@@ -17,7 +17,7 @@ use sumex_policy::{
     build_slsa_provenance,
 };
 use sumex_runner::{SandboxRunner, StepDispatchContext};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::{info, warn};
 use ulid::Ulid;
 
@@ -100,6 +100,17 @@ pub fn parse_stage_filter(raw: Option<&str>) -> std::result::Result<Vec<Stage>, 
         return Ok(vec![Stage::PrePr]);
     }
     Ok(parsed)
+}
+
+fn emit_run_event(
+    tx: &broadcast::Sender<pb::RunEvent>,
+    observer: Option<&mpsc::UnboundedSender<pb::RunEvent>>,
+    ev: pb::RunEvent,
+) {
+    if let Some(obs) = observer {
+        let _ = obs.send(ev.clone());
+    }
+    let _ = tx.send(ev);
 }
 
 pub struct SumexEngine {
@@ -247,6 +258,14 @@ impl SumexEngine {
     }
 
     pub async fn execute_patch(&self, sub: PatchSubmission) -> Result<RunResult> {
+        self.execute_patch_with_events(sub, None).await
+    }
+
+    pub async fn execute_patch_with_events(
+        &self,
+        sub: PatchSubmission,
+        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+    ) -> Result<RunResult> {
         let t0 = Instant::now();
         let run_id = format!("run_{}", Ulid::new());
         let (tx, _) = broadcast::channel(128);
@@ -279,15 +298,19 @@ impl SumexEngine {
         let policy_eval =
             self.policy
                 .evaluate_patch(is_agent, &ws.touched_paths, &sub.unified_diff);
-        let _ = tx.send(pb::RunEvent {
-            run_id: run_id.clone(),
-            timestamp_unix_ms: unix_now_ms(),
-            payload: Some(pb::run_event::Payload::PolicyEvaluated(
-                pb::PolicyEvaluatedEvent {
-                    policy: Some(policy_to_pb(&policy_eval)),
-                },
-            )),
-        });
+        emit_run_event(
+            &tx,
+            observer.as_ref(),
+            pb::RunEvent {
+                run_id: run_id.clone(),
+                timestamp_unix_ms: unix_now_ms(),
+                payload: Some(pb::run_event::Payload::PolicyEvaluated(
+                    pb::PolicyEvaluatedEvent {
+                        policy: Some(policy_to_pb(&policy_eval)),
+                    },
+                )),
+            },
+        );
 
         // Hard block on critical policy violations (e.g. secret leaks) before running untrusted code
         if policy_eval.decision == PolicyDecision::Block {
@@ -415,17 +438,40 @@ impl SumexEngine {
                         if let Some(dj) = &cached.distilled_json
                             && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
                         {
+                            if !passed {
+                                emit_run_event(
+                                    &tx,
+                                    observer.as_ref(),
+                                    pb::RunEvent {
+                                        run_id: run_id.clone(),
+                                        timestamp_unix_ms: unix_now_ms(),
+                                        payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                                            pb::DiagnosticsReadyEvent {
+                                                step_id: step.id.clone(),
+                                                distilled_json: dj.clone(),
+                                                compression_ratio: diag
+                                                    .compression
+                                                    .compression_ratio,
+                                            },
+                                        )),
+                                    },
+                                );
+                            }
                             all_diagnostics.push(diag);
                         }
-                        let _ = tx.send(pb::RunEvent {
-                            run_id: run_id.clone(),
-                            timestamp_unix_ms: unix_now_ms(),
-                            payload: Some(pb::run_event::Payload::StepFinished(
-                                pb::StepFinishedEvent {
-                                    summary: Some(step_to_pb(&summary)),
-                                },
-                            )),
-                        });
+                        emit_run_event(
+                            &tx,
+                            observer.as_ref(),
+                            pb::RunEvent {
+                                run_id: run_id.clone(),
+                                timestamp_unix_ms: unix_now_ms(),
+                                payload: Some(pb::run_event::Payload::StepFinished(
+                                    pb::StepFinishedEvent {
+                                        summary: Some(step_to_pb(&summary)),
+                                    },
+                                )),
+                            },
+                        );
                         step_results.push(summary);
                         continue;
                     }
@@ -438,6 +484,7 @@ impl SumexEngine {
                 let ws_root = ws.root.clone();
                 let run_id_c = run_id.clone();
                 let tx_c = tx.clone();
+                let observer_c = observer.clone();
                 let dispatch_ctx = StepDispatchContext {
                     repo_id: sub.repo_id.clone(),
                     risk_level: policy_risk_level.clone(),
@@ -445,15 +492,21 @@ impl SumexEngine {
                 };
 
                 handles.push(tokio::spawn(async move {
-                    let _ = tx_c.send(pb::RunEvent {
-                        run_id: run_id_c.clone(),
-                        timestamp_unix_ms: unix_now_ms(),
-                        payload: Some(pb::run_event::Payload::StepStarted(pb::StepStartedEvent {
-                            step_id: step.id.clone(),
-                            runner_backend: runner.backend_name().to_string(),
-                            vm_boot_ms: 0,
-                        })),
-                    });
+                    emit_run_event(
+                        &tx_c,
+                        observer_c.as_ref(),
+                        pb::RunEvent {
+                            run_id: run_id_c.clone(),
+                            timestamp_unix_ms: unix_now_ms(),
+                            payload: Some(pb::run_event::Payload::StepStarted(
+                                pb::StepStartedEvent {
+                                    step_id: step.id.clone(),
+                                    runner_backend: runner.backend_name().to_string(),
+                                    vm_boot_ms: 0,
+                                },
+                            )),
+                        },
+                    );
 
                     let mut exec = runner
                         .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
@@ -512,17 +565,21 @@ impl SumexEngine {
                         diag.flakiness.verified_deterministic = !flaky_detected;
 
                         let dj = serde_json::to_string(&diag)?;
-                        let _ = tx_c.send(pb::RunEvent {
-                            run_id: run_id_c.clone(),
-                            timestamp_unix_ms: unix_now_ms(),
-                            payload: Some(pb::run_event::Payload::DiagnosticsReady(
-                                pb::DiagnosticsReadyEvent {
-                                    step_id: step.id.clone(),
-                                    distilled_json: dj.clone(),
-                                    compression_ratio: diag.compression.compression_ratio,
-                                },
-                            )),
-                        });
+                        emit_run_event(
+                            &tx_c,
+                            observer_c.as_ref(),
+                            pb::RunEvent {
+                                run_id: run_id_c.clone(),
+                                timestamp_unix_ms: unix_now_ms(),
+                                payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                                    pb::DiagnosticsReadyEvent {
+                                        step_id: step.id.clone(),
+                                        distilled_json: dj.clone(),
+                                        compression_ratio: diag.compression.compression_ratio,
+                                    },
+                                )),
+                            },
+                        );
                         distilled_json = Some(dj);
                         distilled_opt = Some(diag);
                     }
@@ -564,15 +621,19 @@ impl SumexEngine {
                         blobs_fetched: exec.blobs_fetched,
                     };
 
-                    let _ = tx_c.send(pb::RunEvent {
-                        run_id: run_id_c.clone(),
-                        timestamp_unix_ms: unix_now_ms(),
-                        payload: Some(pb::run_event::Payload::StepFinished(
-                            pb::StepFinishedEvent {
-                                summary: Some(step_to_pb(&summary)),
-                            },
-                        )),
-                    });
+                    emit_run_event(
+                        &tx_c,
+                        observer_c.as_ref(),
+                        pb::RunEvent {
+                            run_id: run_id_c.clone(),
+                            timestamp_unix_ms: unix_now_ms(),
+                            payload: Some(pb::run_event::Payload::StepFinished(
+                                pb::StepFinishedEvent {
+                                    summary: Some(step_to_pb(&summary)),
+                                },
+                            )),
+                        },
+                    );
 
                     Ok::<(RunStepResult, Option<DistilledDiagnostics>), anyhow::Error>((
                         summary,
@@ -681,19 +742,23 @@ impl SumexEngine {
 
         self.persist_run(&result).await?;
 
-        let _ = tx.send(pb::RunEvent {
-            run_id: result.run_id.clone(),
-            timestamp_unix_ms: unix_now_ms(),
-            payload: Some(pb::run_event::Payload::RunCompleted(
-                pb::RunCompletedEvent {
-                    final_state: state_str_to_pb(&final_state),
-                    patch_to_feedback_ms,
-                    steps: result.steps.iter().map(step_to_pb).collect(),
-                    policy: Some(policy_to_pb(&result.policy)),
-                    provenance_cas_hash,
-                },
-            )),
-        });
+        emit_run_event(
+            &tx,
+            observer.as_ref(),
+            pb::RunEvent {
+                run_id: result.run_id.clone(),
+                timestamp_unix_ms: unix_now_ms(),
+                payload: Some(pb::run_event::Payload::RunCompleted(
+                    pb::RunCompletedEvent {
+                        final_state: state_str_to_pb(&final_state),
+                        patch_to_feedback_ms,
+                        steps: result.steps.iter().map(step_to_pb).collect(),
+                        policy: Some(policy_to_pb(&result.policy)),
+                        provenance_cas_hash,
+                    },
+                )),
+            },
+        );
 
         info!(
             run_id = %result.run_id,
