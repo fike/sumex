@@ -195,8 +195,8 @@
           </ul>
 
           <div class="plate-footer">
-            <span>CHARLESCD COLD E2E: <strong>18.69 s (4.5x VS GHA)</strong></span>
-            <span>WARM STEP WORK: <strong>0.54 s TOTAL</strong></span>
+            <span>CHARLESCD 7-JOB COLD: <strong>24.43 s (3.5x VS GHA)</strong></span>
+            <span>WARM ACTIVE COMPUTE: <strong>0.54 s (VS 256 s GHA)</strong></span>
           </div>
         </aside>
       </div>
@@ -386,16 +386,16 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
       <div class="container">
         <div class="section-header">
           <h2 id="benchmarks-heading">Empirical benchmarks across a 7-job polyglot monorepo</h2>
-          <p>Controlled A/B measurements on the open-source <strong>CharlesCD</strong> repository (<code>Go 1.24</code>, <code>Node 22 / 65 Jest tests</code>, <code>Java 17 / Maven</code>, <code>Kotlin</code>, and 3,373-file SAST) comparing GitHub-hosted <code>ubuntu-latest</code> runners (~28 vCPUs) against Sumex single-node and Kubernetes topologies.</p>
+          <p>Controlled A/B measurements on the open-source <strong>CharlesCD</strong> repository (<code>Go 1.24</code>, <code>Node 22 / 65 Jest tests</code>, <code>Java 17 / Maven</code>, <code>Kotlin</code>, and 3,373-file SAST) comparing GitHub-hosted <code>ubuntu-latest</code> VMs (~28 vCPUs) against Sumex single-node, <code>4-vCPU</code> cgroup-throttled, and Kubernetes topologies across both <strong>Wall-Clock E2E</strong> (developer wait) and <strong>Total Job Time</strong> (cumulative runner-seconds).</p>
         </div>
 
         <div class="bench-charts-grid" aria-label="CharlesCD benchmark and isolation latency charts">
           <figure id="chart-e2e-wallclock" class="calibration-plate chart-plate" data-zoomable-chart>
             <div class="plate-header">
-              <span class="plate-title">CHARLESCD E2E WALL-CLOCK · GHA VS SUMEX</span>
+              <span class="plate-title">5-COMMIT A/B PROGRESSION · GHA VS SUMEX</span>
               <div class="plate-header-actions">
-                <span class="plate-status">UP TO 100.3x</span>
-                <button type="button" class="chart-zoom-btn" data-zoom-target="chart-e2e-wallclock" aria-label="Zoom chart: CharlesCD E2E Wall-Clock">
+                <span class="plate-status">PEAK 100.3x (115.3x CLEAN)</span>
+                <button type="button" class="chart-zoom-btn" data-zoom-target="chart-e2e-wallclock" aria-label="Zoom chart: 5-Commit A/B Progression">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
                     <circle cx="11" cy="11" r="7"/>
                     <path d="m20 20-3.5-3.5M11 8v6M8 11h6"/>
@@ -406,11 +406,11 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
             </div>
             <div class="chart-legend">
               <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span><span>Sumex E2E</span></span>
-              <span class="legend-item"><span class="legend-swatch legend-swatch-signal" aria-hidden="true"></span><span>GitHub Actions baseline</span></span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-muted" aria-hidden="true"></span><span>GitHub Actions baseline</span></span>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Cold Build (GHA)</span>
+                <span class="chart-row-label">PR #1 Cold · 6 svcs (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="68.97" height="18"/>
@@ -419,7 +419,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val">80.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Cold Build (Sumex)</span>
+                <span class="chart-row-label">PR #1 Cold · 6 svcs (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="17.41" height="18"/>
@@ -428,7 +428,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">20.20 s (4.0x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Incremental (GHA)</span>
+                <span class="chart-row-label">PR #1 Fix · 6 svcs (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="89.66" height="18"/>
@@ -437,7 +437,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val">104.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Incremental (Sumex)</span>
+                <span class="chart-row-label">PR #1 Fix · 6 svcs (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="2.05" height="18"/>
@@ -446,16 +446,16 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">2.38 s (43.7x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Pure Warm+AST (GHA)</span>
+                <span class="chart-row-label">PR #1 Warm+AST · 6 svcs (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-signal" fill="#b45309" x="0" y="0" width="100" height="18"/>
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="100" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-warn">116.00 s</span>
+                <span class="chart-row-val">116.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Pure Warm+AST (Sumex)</span>
+                <span class="chart-row-label">PR #1 Warm+AST · 6 svcs (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.2" height="18"/>
@@ -464,26 +464,53 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">1.16 s (100.3x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #2 Cold + SAST (Sumex)</span>
+                <span class="chart-row-label">PR #2 Cold+SAST · 7j (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="73.28" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">85.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #2 Cold+SAST · 7j (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="16.11" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">18.69 s (vs 85.0 s)</span>
+                <span class="chart-row-val delta-good">18.69 s (4.5x)</span>
               </li>
-              <li class="chart-row chart-row-total">
-                <span class="chart-row-label">PR #2 Warm + AST + SAST</span>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #2 Warm+AST · 7j (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="84.48" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">98.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #2 Warm+AST · 7j (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.54" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">1.79 s (vs 98.0 s)</span>
+                <span class="chart-row-val delta-good">1.79 s (54.7x)</span>
+              </li>
+              <li class="chart-row chart-row-total">
+                <span class="chart-row-label">5-Commit Total Wait (vs 483 s)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="9.16" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">44.22 s (10.9x)</span>
               </li>
             </ol>
             <figcaption class="plate-footer">
-              <span>5-COMMIT CUMULATIVE: 44.22 s VS 483.0 s</span>
+              <span>SEQUENTIAL PR #1 &rarr; PR #2 · MOOVE CAS HIT IN PR #2</span>
               <span><strong><a href="./docs/BENCHMARK-CHARLESCD.html">Full Study</a></strong></span>
             </figcaption>
           </figure>
@@ -569,9 +596,24 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </figure>
         </div>
 
+        <div class="crate-grid bench-decoder-grid" aria-label="Benchmark key architectural explanations">
+          <article class="crate-cell">
+            <h3>87%&ndash;96% Ephemeral VM Tax</h3>
+            <p>On warm Go services (<code>gate</code>, <code>compass</code>, <code>hermes</code>), GitHub Actions spends <code>20&ndash;22 s</code> booting VMs, checking out Git, and restoring caches for <code>1&ndash;3 s</code> of <code>go test</code>. Sumex skips unchanged services in <code>0 ms</code> via <code>EXACT_CAS</code>.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>0 ms AST Cutoff vs 0.54 s Compute</h3>
+            <p>Internal or comment edits in TypeScript (<code>butler</code>) leave normalized public signatures unchanged via <code>tree-sitter</code>, pruning <code>52 s</code> of Node/Jest to <code>0 ms</code> and leaving only <code>0.54 s</code> of live SAST work (<code>474x</code> less than GHA&rsquo;s <code>256.0 s</code>).</p>
+          </article>
+          <article class="crate-cell">
+            <h3>4-vCPU Parity &amp; 4-PR Swarms</h3>
+            <p>Cgroup-throttled to <code>8</code> total vCPUs (<code>4 vCPU</code> host + <code>1</code> K8s Pod = <code>46.38 s</code>), Sumex beats <code>~28</code> cloud vCPUs on GHA (<code>85.0 s</code>), while 4-worker K8s and Hybrid spillover cut 4-PR swarm latency by <code>1.58x&ndash;2.59x</code>.</p>
+          </article>
+        </div>
+
         <div tabindex="0" role="region" aria-labelledby="topo-caption" class="table-wrapper">
-          <div id="topo-caption" class="table-caption">Sumex deployment topologies vs GitHub Actions (7 jobs + SAST across CharlesCD)</div>
           <table class="data-table">
+            <caption id="topo-caption" class="table-caption">Clean-CAS 7-job topology comparison on CharlesCD (3,382 workspace blobs; all 7 jobs compiled cold from empty CAS; 5 EXACT_CAS + 1 AST_EARLY_CUTOFF + live SAST on Warm)</caption>
             <thead>
               <tr>
                 <th scope="col">Topology / Mode</th>
@@ -711,8 +753,8 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
 
           <div tabindex="0" role="region" aria-labelledby="verify-table-caption" class="table-wrapper">
-            <div id="verify-table-caption" class="table-caption">Self-hosted verification commands enforced in <code>.sumex/pipeline.ts</code></div>
             <table class="data-table">
+              <caption id="verify-table-caption" class="table-caption">Self-hosted verification commands enforced in <code>.sumex/pipeline.ts</code></caption>
               <thead>
                 <tr>
                   <th scope="col">Gate / Artifact</th>

@@ -515,6 +515,13 @@ kbd,
   text-wrap: balance;
 }
 
+.hero-lead,
+.section-header p,
+.panel-copy p,
+.crate-cell p {
+  text-wrap: pretty;
+}
+
 .hero-lead {
   margin: 0 0 1rem;
   max-inline-size: 58ch;
@@ -1057,6 +1064,7 @@ kbd,
 }
 
 .table-caption {
+  caption-side: top;
   padding: 0.85rem 1rem;
   text-align: start;
   font-family: var(--font-mono);
@@ -1247,6 +1255,11 @@ kbd,
 .legend-swatch-accent {
   background: var(--accent);
   border-color: var(--accent);
+}
+
+.legend-swatch-muted {
+  background: var(--ink-muted);
+  border-color: var(--ink-muted);
 }
 
 .legend-swatch-signal {
@@ -1536,7 +1549,11 @@ dialog::backdrop {
   }
 }
 
-/* Workspace Architecture Matrix */
+/* Workspace Architecture & Benchmark Decoder Grids */
+.bench-decoder-grid {
+  margin-block-end: 1.5rem;
+}
+
 .crate-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(19.5rem, 1fr));
