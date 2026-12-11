@@ -7,6 +7,16 @@ Sumex follows a strict **Test-Driven Development (TDD)** loop — optimized for 
 2. **GREEN:** Write the minimal production code required to make the test pass.
 3. **REFACTOR:** Clean up while keeping all tests green.
 
+## Atomic Commits & Pull Request Granularity
+
+Sumex maintains a bisectable, reviewable Git history using small pull requests composed of curated atomic commits:
+
+1. **One Logical Change per Commit:** Each commit should do one cohesive thing (~50–250 lines target) using Conventional Commits (`<type>(<scope>): <imperative summary>`) and DCO sign-off (`git commit -s`). If a commit subject needs `"and"` to connect two distinct subsystems, split it into separate commits.
+2. **Every Commit Must Build and Pass Tests:** Pair production code changes with their corresponding tests in the same commit rather than splitting broken code and test fixes across commits. Every commit in a series must keep `git bisect` green.
+3. **Curated Multi-Commit PRs (2–4 Commits):** Structure PRs around a single topic, ordered logically by layer (for example: core/DSL change -> CLI/deployment wiring -> user documentation) so reviewers can inspect commit by commit.
+4. **Separate PRs for Pre-Existing Bugfixes:** When working on a feature uncovers an unrelated pre-existing bug or refactor need, land that fix in its own dedicated small PR rather than bundling it into the feature PR.
+5. **No Review-Noise Commits:** During review, fold fixes into the relevant atomic commit using `git commit --fixup <sha>` and `git rebase -i --autosquash` instead of appending `"fix lint"` or `"address review"` commits.
+
 ## Mandatory Quality Gates (enforced in `.sumex/pipeline.ts`)
 Every Pull Request must pass all automated Sumex CI checks:
 - `fmt`: `cargo fmt --all -- --check`
