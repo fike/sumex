@@ -224,7 +224,11 @@ impl VirtualWorkspace {
             }
 
             let patch_file = root.join(".sumex_patch.diff");
-            std::fs::write(&patch_file, unified_diff)?;
+            let mut patch_bytes = unified_diff.as_bytes().to_vec();
+            if !unified_diff.ends_with('\n') {
+                patch_bytes.push(b'\n');
+            }
+            std::fs::write(&patch_file, patch_bytes)?;
             let out = Command::new("git")
                 .args(["apply", "--whitespace=nowarn", ".sumex_patch.diff"])
                 .current_dir(&root)
@@ -525,6 +529,16 @@ mod tests {
         assert!(ws_head.root.join(".sumex/pipeline.ts").exists());
         assert!(
             std::fs::read_to_string(ws_head.root.join("sub/src/lib.rs"))
+                .unwrap()
+                .contains("x + 2")
+        );
+
+        // Trimmed unified_diff without trailing newline must still apply cleanly
+        let trimmed_diff = diff.trim_end();
+        let ws_trimmed =
+            VirtualWorkspace::materialize(Some(repo), "HEAD", trimmed_diff, &[]).unwrap();
+        assert!(
+            std::fs::read_to_string(ws_trimmed.root.join("sub/src/lib.rs"))
                 .unwrap()
                 .contains("x + 2")
         );

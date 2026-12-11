@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
             let cwd = std::env::current_dir()?;
             let repo = repo_id.unwrap_or_else(|| cwd.to_string_lossy().to_string());
             let base_commit = git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
-            let unified_diff = git_output(&["diff", "HEAD"]).unwrap_or_default();
+            let unified_diff = git_raw_output(&["diff", "HEAD"]).unwrap_or_default();
 
             let mut client =
                 pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
             loop {
                 let base_commit =
                     git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
-                let unified_diff = git_output(&["diff", "HEAD"]).unwrap_or_default();
+                let unified_diff = git_raw_output(&["diff", "HEAD"]).unwrap_or_default();
                 let sig = format!("{base_commit}:{}", unified_diff.len());
                 if sig != last_sig {
                     last_sig = sig;
@@ -230,6 +230,14 @@ fn git_output(args: &[&str]) -> Result<String> {
         anyhow::bail!("git {:?} failed", args);
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+fn git_raw_output(args: &[&str]) -> Result<String> {
+    let out = Command::new("git").args(args).output()?;
+    if !out.status.success() {
+        anyhow::bail!("git {:?} failed", args);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
@@ -346,6 +354,10 @@ mod tests {
         let ver = git_output(&["--version"]).unwrap();
         assert!(ver.contains("git"));
         assert!(git_output(&["unknown-subcommand-xyz"]).is_err());
+
+        let raw_ver = git_raw_output(&["--version"]).unwrap();
+        assert!(raw_ver.contains("git") && raw_ver.ends_with('\n'));
+        assert!(git_raw_output(&["unknown-subcommand-xyz"]).is_err());
 
         let formatted = format_run_summary(&resp);
         assert!(formatted.contains("Sumex Run r1 => Passed"));
