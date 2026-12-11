@@ -29,9 +29,9 @@ npm --prefix "$SDK_DIR" test
 
 echo "[2/5] Packing @sumex/sdk tarball and verifying isolated ESM + CJS consumer..."
 TGZ_NAME="$(cd "$SDK_DIR" && npm pack --pack-destination "$TMP_DIR" --silent | tail -n 1)"
-mkdir -p "${TMP_DIR}/consumer"
+mkdir -p "${TMP_DIR}/consumer/node_modules/@sumex/sdk"
 printf '{"name":"sumex-sdk-consumer","version":"0.0.0","private":true}\n' > "${TMP_DIR}/consumer/package.json"
-npm --prefix "${TMP_DIR}/consumer" install --no-audit --no-fund --silent "${TMP_DIR}/${TGZ_NAME}"
+tar -xzf "${TMP_DIR}/${TGZ_NAME}" --strip-components=1 -C "${TMP_DIR}/consumer/node_modules/@sumex/sdk"
 
 node --input-type=module -e '
   import assert from "node:assert/strict";
