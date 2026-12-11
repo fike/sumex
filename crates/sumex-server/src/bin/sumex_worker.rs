@@ -137,7 +137,7 @@ fn resolve_worker_id(explicit: Option<String>) -> String {
     {
         return host;
     }
-    format!("worker-{}", Ulid::new().to_string().to_lowercase())
+    format!("worker-{}", Ulid::generate().to_string().to_lowercase())
 }
 
 fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {

@@ -267,7 +267,7 @@ impl SumexEngine {
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
         let t0 = Instant::now();
-        let run_id = format!("run_{}", Ulid::new());
+        let run_id = format!("run_{}", Ulid::generate());
         let (tx, _) = broadcast::channel(128);
         self.events.write().await.insert(run_id.clone(), tx.clone());
 

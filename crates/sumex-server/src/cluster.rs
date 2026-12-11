@@ -682,7 +682,7 @@ impl L1CasStore {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp_name = format!("{expected_hex}.tmp.{}", Ulid::new());
+        let tmp_name = format!("{expected_hex}.tmp.{}", Ulid::generate());
         let tmp_path = target.with_file_name(tmp_name);
         std::fs::write(&tmp_path, data)?;
         if std::fs::rename(&tmp_path, &target).is_err() && !target.exists() {
@@ -1288,7 +1288,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let (files, by_hash) = build_workspace_manifest(workspace_root, ctx)?;
-        let ws_token = format!("ws_{}", Ulid::new());
+        let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
 
         let step_json = serde_json::to_string(step)
@@ -1587,10 +1587,13 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let (files, by_hash) = build_workspace_manifest(workspace_root, ctx)?;
-        let ws_token = format!("ws_{}", Ulid::new());
+        let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
 
-        let claim_name = format!("sumex-claim-{}", Ulid::new().to_string().to_lowercase());
+        let claim_name = format!(
+            "sumex-claim-{}",
+            Ulid::generate().to_string().to_lowercase()
+        );
         let t_boot = Instant::now();
         self.create_claim(&claim_name).await?;
 
