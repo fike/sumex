@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/fike/sumex"
 readme = "README.md"
@@ -53,12 +53,12 @@ hex = "0.4"
 ulid = "3.0"
 
 # DSL (TypeScript -> JS -> Sandbox)
-oxc_allocator = "=0.140.0"
-oxc_parser = "=0.140.0"
-oxc_semantic = "=0.140.0"
-oxc_transformer = "=0.140.0"
-oxc_codegen = "=0.140.0"
-oxc_span = "=0.140.0"
+oxc_allocator = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_semantic = "=0.162.0"
+oxc_transformer = "=0.162.0"
+oxc_codegen = "=0.162.0"
+oxc_span = "=0.162.0"
 rquickjs = "0.15.0"
 
 # Errors, Logging & Telemetry
