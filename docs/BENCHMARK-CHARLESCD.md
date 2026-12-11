@@ -1,9 +1,6 @@
----
-title: A/B Benchmark — Sumex vs GitHub Actions (CharlesCD)
-description: Reproducible end-to-end benchmark on a real polyglot monorepo (Go, Node/TypeScript, Java, Kotlin, and SAST) comparing Sumex and GitHub Actions.
----
-
 # Sumex vs GitHub Actions — Polyglot Benchmark (CharlesCD)
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
 This document summarizes a controlled A/B benchmark between **Sumex** and **GitHub Actions** across identical commits, unit tests, and static application security analysis on a real-world polyglot monorepo (the open-source **CharlesCD** project).
 
