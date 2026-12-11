@@ -218,10 +218,10 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 | `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token for `/mcp`, `/admin/gc`, gRPC |
 | `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Control Plane secrets JSON for automatic log redaction |
 | `--runner` | `SUMEX_RUNNER` | `local` | Sandbox backend: `local`, `overlay`, `firecracker` |
-| `--fc-bin` | `SUMEX_FC_BIN` | `/tmp/sumex-bench/fc/firecracker` | Firecracker binary path |
-| `--fc-kernel` | `SUMEX_FC_KERNEL` | `/tmp/sumex-bench/fc/vmlinux` | Firecracker uncompressed Linux kernel |
-| `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/tmp/sumex-bench/fc/rootfs.ext4` | Firecracker guest ext4 rootfs |
-| `--fc-snapshot-dir` | `SUMEX_FC_SNAPSHOT_DIR` | `/tmp/sumex-fc-snaps` | Snapshot directory for warm VM restores |
+| `--fc-bin` | `SUMEX_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker binary path |
+| `--fc-kernel` | `SUMEX_FC_KERNEL` | `/var/lib/sumex/fc/vmlinux` | Firecracker uncompressed Linux kernel |
+| `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Firecracker guest ext4 rootfs |
+| `--fc-snapshot-dir` | `SUMEX_FC_SNAPSHOT_DIR` | `/var/lib/sumex/fc-snaps` | Snapshot directory for warm VM restores |
 | `--fc-slots` | `SUMEX_FC_SLOTS` | `4` | Concurrent Firecracker microVM slot pool size |
 | `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible LLM-as-a-Judge endpoint |
 | `--eval-model` | `SUMEX_EVAL_MODEL` | `default-judge` | Judge model name |

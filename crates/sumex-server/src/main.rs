@@ -71,28 +71,28 @@ struct Args {
     #[arg(
         long,
         env = "SUMEX_FC_BIN",
-        default_value = "/tmp/sumex-bench/fc/firecracker"
+        default_value = "/usr/local/bin/firecracker"
     )]
     fc_bin: PathBuf,
 
     #[arg(
         long,
         env = "SUMEX_FC_KERNEL",
-        default_value = "/tmp/sumex-bench/fc/vmlinux"
+        default_value = "/var/lib/sumex/fc/vmlinux"
     )]
     fc_kernel: PathBuf,
 
     #[arg(
         long,
         env = "SUMEX_FC_ROOTFS",
-        default_value = "/tmp/sumex-bench/fc/rootfs.ext4"
+        default_value = "/var/lib/sumex/fc/rootfs.ext4"
     )]
     fc_rootfs: PathBuf,
 
     #[arg(
         long,
         env = "SUMEX_FC_SNAPSHOT_DIR",
-        default_value = "/tmp/sumex-fc-snaps"
+        default_value = "/var/lib/sumex/fc-snaps"
     )]
     fc_snapshot_dir: PathBuf,
 
