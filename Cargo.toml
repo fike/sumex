@@ -58,7 +58,7 @@ oxc_parser = "=0.140.0"
 oxc_semantic = "=0.140.0"
 oxc_transformer = "=0.140.0"
 oxc_codegen = "=0.140.0"
-oxc_span = "=0.140.0"
+oxc_span = "=0.162.0"
 rquickjs = "0.15.0"
 
 # Errors, Logging & Telemetry
