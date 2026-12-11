@@ -1,0 +1,22 @@
+apiVersion: v2
+name: sumex
+description: Agent-native speculative CI/CD control plane, warm L1 CAS workers, and zero-trust Kata sandbox pools
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.26.0-0"
+home: https://github.com/fike/sumex
+sources:
+  - https://github.com/fike/sumex
+keywords:
+  - ci
+  - cd
+  - mcp
+  - ai-agents
+  - sandbox
+  - kata
+maintainers:
+  - name: Sumex Contributors
+    url: https://github.com/fike/sumex
+annotations:
+  licenses: Apache-2.0

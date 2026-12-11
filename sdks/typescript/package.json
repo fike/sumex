@@ -2,8 +2,57 @@
   "name": "@sumex/sdk",
   "version": "0.1.0",
   "description": "Zero-runtime TypeScript types and pure helpers for Sumex pipelines (.sumex/pipeline.ts)",
+  "license": "Apache-2.0",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
-  "license": "Apache-2.0"
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fike/sumex.git",
+    "directory": "sdks/typescript"
+  },
+  "homepage": "https://github.com/fike/sumex#readme",
+  "bugs": {
+    "url": "https://github.com/fike/sumex/issues"
+  },
+  "keywords": [
+    "sumex",
+    "ci",
+    "cd",
+    "pipeline",
+    "mcp",
+    "ai-agents"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test test/sdk.test.mjs",
+    "prepare": "npm run build",
+    "prepack": "npm run build"
+  }
 }

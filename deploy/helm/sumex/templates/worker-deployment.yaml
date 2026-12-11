@@ -1,0 +1,88 @@
+{{- if .Values.workerPool.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sumex.fullname" . }}-worker-{{ .Values.workerPool.pool }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+spec:
+  {{- if and (not .Values.workerPool.autoscaling.hpa.enabled) (not .Values.workerPool.autoscaling.keda.enabled) }}
+  replicas: {{ .Values.workerPool.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sumex.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker-pool
+  template:
+    metadata:
+      labels:
+        {{- include "sumex.labels" . | nindent 8 }}
+        app.kubernetes.io/name: {{ include "sumex.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: worker-pool
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.workerPool.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.workerPool.podSecurityContext | nindent 8 }}
+      containers:
+        - name: sumex-worker
+          image: {{ include "sumex.image" (dict "image" .Values.workerPool.image "appVersion" .Chart.AppVersion) | quote }}
+          imagePullPolicy: {{ .Values.workerPool.image.pullPolicy }}
+          args:
+            - "--listen-addr=0.0.0.0:50052"
+            - "--control-plane-url={{ include "sumex.controlPlaneGrpcUrl" . }}"
+            - "--pool={{ .Values.workerPool.pool }}"
+            - "--max-slots={{ .Values.workerPool.maxSlots }}"
+            - "--drain-timeout-secs={{ .Values.workerPool.drainTimeoutSecs }}"
+            - "--data-dir=/var/lib/sumex-worker"
+            - "--runner={{ .Values.workerPool.runner }}"
+            - "--heartbeat-secs={{ .Values.workerPool.heartbeatSecs }}"
+            {{- if .Values.workerPool.shareCargoTarget }}
+            - "--share-cargo-target"
+            {{- end }}
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: worker-grpc
+              containerPort: 50052
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: worker-grpc
+            initialDelaySeconds: 1
+            periodSeconds: 3
+          resources:
+            {{- toYaml .Values.workerPool.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.workerPool.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: l1-cas
+              mountPath: /var/lib/sumex-worker
+      volumes:
+        - name: l1-cas
+          emptyDir:
+            sizeLimit: {{ .Values.workerPool.cacheSizeLimit | quote }}
+      {{- with .Values.workerPool.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerPool.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.workerPool.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

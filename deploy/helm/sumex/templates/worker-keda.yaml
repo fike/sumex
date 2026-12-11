@@ -1,0 +1,24 @@
+{{- if and .Values.workerPool.enabled .Values.workerPool.autoscaling.keda.enabled -}}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "sumex.fullname" . }}-worker-{{ .Values.workerPool.pool }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+spec:
+  scaleTargetRef:
+    name: {{ include "sumex.fullname" . }}-worker-{{ .Values.workerPool.pool }}
+  pollingInterval: {{ .Values.workerPool.autoscaling.keda.pollingInterval }}
+  cooldownPeriod: {{ .Values.workerPool.autoscaling.keda.cooldownPeriod }}
+  minReplicaCount: {{ .Values.workerPool.autoscaling.keda.minReplicaCount }}
+  maxReplicaCount: {{ .Values.workerPool.autoscaling.keda.maxReplicaCount }}
+  triggers:
+    - type: metrics-api
+      metadata:
+        targetValue: {{ .Values.workerPool.autoscaling.keda.targetQueuedSteps | quote }}
+        url: {{ printf "http://%s-control-plane.%s.svc.cluster.local:%d/cluster/status" (include "sumex.fullname" .) .Release.Namespace (int .Values.controlPlane.service.httpPort) | quote }}
+        valueLocation: "cluster.queued_steps"
+{{- end }}
