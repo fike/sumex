@@ -37,7 +37,6 @@ futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 axum = { version = "0.8.9", features = ["macros"] }
 tower = "0.5"
-tower-http = { version = "0.7", features = ["cors", "trace"] }
 tonic = "0.14.9"
 tonic-prost = "0.14.9"
 tonic-prost-build = "0.14.9"
@@ -67,7 +66,6 @@ anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 opentelemetry = "0.33.1"
-opentelemetry_sdk = "0.33.1"
 
 # Utilities & CLI/TUI
 base64 = "0.23"
