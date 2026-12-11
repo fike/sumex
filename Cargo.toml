@@ -70,7 +70,7 @@ opentelemetry = "0.33.1"
 opentelemetry_sdk = "0.33.1"
 
 # Utilities & CLI/TUI
-base64 = "0.22"
+base64 = "0.23"
 regex = "1.11"
 globset = "0.4"
 tar = "0.4"
