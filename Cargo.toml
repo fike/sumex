@@ -55,7 +55,7 @@ ulid = "1.2"
 # DSL (TypeScript -> JS -> Sandbox)
 oxc_allocator = "=0.140.0"
 oxc_parser = "=0.140.0"
-oxc_semantic = "=0.140.0"
+oxc_semantic = "=0.162.0"
 oxc_transformer = "=0.140.0"
 oxc_codegen = "=0.140.0"
 oxc_span = "=0.140.0"
