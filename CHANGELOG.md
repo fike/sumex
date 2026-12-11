@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Verified release installer ([deploy/scripts/install.sh](deploy/scripts/install.sh)) with mandatory fail-closed SHA-256 verification, consolidated `dist/SHA256SUMS` generation in `package-release.sh`, complete workspace crate metadata, and `cargo-binstall` support for `sumex-cli` and `sumex-server`.
 - Multi-tier Kubernetes execution (`--runner cluster` and `--runner hybrid`) with Tier 0 local fast-path, Pool A L1 CAS delta sync + consistent hashing spillover, and Pool B zero-trust Kata Cloud Hypervisor `SandboxWarmPool` integration.
 - Live per-step GitHub Check Runs (`queued` -> `in_progress` -> `completed` / `skipped` / `cancelled`) with ANSI-cleaned, secret-redacted expandable console logs from CAS.
 - OpenSSF Scorecard workflow (`scorecard.yml`), Dependabot ecosystem coverage, `deny.toml` supply-chain policy, SHA-pinned container digests, and governance docs (`SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `NOTICE`).

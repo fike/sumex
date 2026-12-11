@@ -2,7 +2,14 @@
 name = "sumex-distill"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Diagnostic distillation for Cargo, rustc, and TypeScript output plus LLM-as-a-Judge evaluation"
 
 [dependencies]
 anyhow.workspace = true
