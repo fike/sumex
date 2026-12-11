@@ -1,0 +1,39 @@
+{{- if .Values.kataPool.enabled -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "sumex.fullname" . }}-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+rules:
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims", "sandboxtemplates", "sandboxwarmpools"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "sumex.fullname" . }}-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "sumex.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ include "sumex.fullname" . }}-control-plane
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

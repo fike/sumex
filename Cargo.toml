@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sumex-core",
+    "crates/sumex-dsl",
+    "crates/sumex-runner",
+    "crates/sumex-distill",
+    "crates/sumex-policy",
+    "crates/sumex-server",
+    "crates/sumex-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/fike/sumex"
+readme = "README.md"
+authors = ["Sumex Contributors"]
+keywords = ["ci", "cd", "mcp", "ai-agents", "sandbox"]
+categories = ["development-tools", "command-line-utilities"]
+
+[workspace.dependencies]
+# Internal crates
+sumex-core = { path = "crates/sumex-core" }
+sumex-dsl = { path = "crates/sumex-dsl" }
+sumex-runner = { path = "crates/sumex-runner" }
+sumex-distill = { path = "crates/sumex-distill" }
+sumex-policy = { path = "crates/sumex-policy" }
+
+# Async & Networking
+tokio = { version = "1.45", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+async-trait = "0.1"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+axum = { version = "0.8.9", features = ["macros"] }
+tower = "0.5"
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+prost = "0.14.6"
+
+# Storage & Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sha2 = "0.11"
+hex = "0.4"
+ulid = "3.0"
+
+# DSL (TypeScript -> JS -> Sandbox)
+oxc_allocator = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_semantic = "=0.162.0"
+oxc_transformer = "=0.162.0"
+oxc_codegen = "=0.162.0"
+oxc_span = "=0.162.0"
+rquickjs = "0.15.0"
+
+# Errors, Logging & Telemetry
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+opentelemetry = "0.33.1"
+
+# Utilities & CLI/TUI
+base64 = "0.23"
+regex = "1.11"
+globset = "0.4"
+tar = "0.4"
+tree-sitter = "0.27"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+walkdir = "3.0"
+tempfile = "3.20"
+clap = { version = "4.5", features = ["derive", "env"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+ratatui = "0.30.2"
+crossterm = "0.29"

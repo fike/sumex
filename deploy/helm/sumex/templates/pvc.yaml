@@ -1,0 +1,20 @@
+{{- if and .Values.controlPlane.persistence.enabled (not .Values.controlPlane.persistence.existingClaim) -}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sumex.fullname" . }}-cas-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+spec:
+  accessModes:
+    {{- toYaml .Values.controlPlane.persistence.accessModes | nindent 4 }}
+  {{- if .Values.controlPlane.persistence.storageClass }}
+  storageClassName: {{ .Values.controlPlane.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.controlPlane.persistence.size | quote }}
+{{- end }}

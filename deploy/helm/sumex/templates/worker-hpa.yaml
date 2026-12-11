@@ -1,0 +1,25 @@
+{{- if and .Values.workerPool.enabled .Values.workerPool.autoscaling.hpa.enabled (not .Values.workerPool.autoscaling.keda.enabled) -}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "sumex.fullname" . }}-worker-{{ .Values.workerPool.pool }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "sumex.fullname" . }}-worker-{{ .Values.workerPool.pool }}
+  minReplicas: {{ .Values.workerPool.autoscaling.hpa.minReplicas }}
+  maxReplicas: {{ .Values.workerPool.autoscaling.hpa.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.workerPool.autoscaling.hpa.targetCPUUtilizationPercentage }}
+{{- end }}

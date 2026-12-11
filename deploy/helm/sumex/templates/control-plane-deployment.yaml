@@ -1,0 +1,163 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sumex.fullname" . }}-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+spec:
+  replicas: {{ .Values.controlPlane.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sumex.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: control-plane
+  template:
+    metadata:
+      labels:
+        {{- include "sumex.labels" . | nindent 8 }}
+        app.kubernetes.io/name: {{ include "sumex.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: control-plane
+    spec:
+      serviceAccountName: {{ include "sumex.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.controlPlane.podSecurityContext | nindent 8 }}
+      containers:
+        - name: sumex-server
+          image: {{ include "sumex.image" (dict "image" .Values.controlPlane.image "appVersion" .Chart.AppVersion) | quote }}
+          imagePullPolicy: {{ .Values.controlPlane.image.pullPolicy }}
+          args:
+            - "--grpc-addr=0.0.0.0:{{ .Values.controlPlane.service.grpcPort }}"
+            - "--http-addr=0.0.0.0:{{ .Values.controlPlane.service.httpPort }}"
+            - "--data-dir=/var/lib/sumex"
+            - "--runner={{ .Values.controlPlane.runner }}"
+            - "--cluster-pool={{ .Values.workerPool.pool }}"
+            - "--local-slots={{ .Values.controlPlane.hybrid.localSlots }}"
+            - "--hybrid-local-backend={{ .Values.controlPlane.hybrid.localBackend }}"
+            {{- if .Values.controlPlane.hybrid.queueForAutoscaler }}
+            - "--hybrid-queue-for-autoscaler"
+            {{- end }}
+            - "--gc-interval-secs={{ .Values.controlPlane.gc.intervalSecs }}"
+            - "--gc-max-age-secs={{ .Values.controlPlane.gc.maxAgeSecs }}"
+            - "--scheduler-tick-secs={{ .Values.controlPlane.schedulerTickSecs }}"
+            - "--control-plane-advertise-url={{ include "sumex.controlPlaneGrpcUrl" . }}"
+            {{- if .Values.kataPool.enabled }}
+            - "--k8s-api-url=https://kubernetes.default.svc"
+            - "--k8s-namespace={{ .Release.Namespace }}"
+            - "--k8s-warm-pool={{ include "sumex.fullname" . }}-kata-pool"
+            - "--k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token"
+            - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            - "--k8s-worker-port={{ .Values.kataPool.workerPort }}"
+            {{- end }}
+            {{- if .Values.controlPlane.github.repos }}
+            - "--github-repo={{ join "," .Values.controlPlane.github.repos }}"
+            - "--github-poll-secs={{ .Values.controlPlane.github.pollSecs }}"
+            - "--github-per-step-checks={{ .Values.controlPlane.github.perStepChecks }}"
+            {{- if .Values.controlPlane.github.detailsBaseUrl }}
+            - "--github-details-base-url={{ .Values.controlPlane.github.detailsBaseUrl }}"
+            {{- end }}
+            {{- if .Values.controlPlane.github.appId }}
+            - "--github-app-id={{ .Values.controlPlane.github.appId }}"
+            - "--github-app-private-key=/etc/sumex/github-app/{{ .Values.controlPlane.github.appPrivateKeyKey }}"
+            {{- if .Values.controlPlane.github.appInstallationId }}
+            - "--github-app-installation-id={{ .Values.controlPlane.github.appInstallationId }}"
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.controlPlane.eval.endpoint }}
+            - "--eval-endpoint={{ .Values.controlPlane.eval.endpoint }}"
+            - "--eval-model={{ .Values.controlPlane.eval.model }}"
+            {{- end }}
+          {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token .Values.controlPlane.github.existingSecret .Values.controlPlane.eval.existingSecret }}
+          env:
+            {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
+            - name: SUMEX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.existingSecret }}
+                  key: {{ .Values.controlPlane.auth.secretKey }}
+            {{- end }}
+            {{- if .Values.controlPlane.github.existingSecret }}
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.github.existingSecret }}
+                  key: {{ .Values.controlPlane.github.tokenKey }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.controlPlane.eval.existingSecret }}
+            - name: SUMEX_EVAL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.eval.existingSecret }}
+                  key: {{ .Values.controlPlane.eval.apiKeyKey }}
+                  optional: true
+            {{- end }}
+          {{- end }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.controlPlane.service.grpcPort }}
+              protocol: TCP
+            - name: http-mcp
+              containerPort: {{ .Values.controlPlane.service.httpPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http-mcp
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http-mcp
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.controlPlane.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: cas-data
+              mountPath: /var/lib/sumex
+            {{- if and .Values.controlPlane.github.appId .Values.controlPlane.github.existingSecret }}
+            - name: github-app-key
+              mountPath: /etc/sumex/github-app
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: cas-data
+          {{- if .Values.controlPlane.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-cas-data" (include "sumex.fullname" .)) .Values.controlPlane.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if and .Values.controlPlane.github.appId .Values.controlPlane.github.existingSecret }}
+        - name: github-app-key
+          secret:
+            secretName: {{ .Values.controlPlane.github.existingSecret }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.controlPlane.github.appPrivateKeyKey }}
+                path: {{ .Values.controlPlane.github.appPrivateKeyKey }}
+        {{- end }}
+      {{- with .Values.controlPlane.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controlPlane.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controlPlane.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

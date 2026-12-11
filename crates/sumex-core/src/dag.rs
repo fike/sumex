@@ -1,0 +1,558 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DagError {
+    #[error("unsupported schema version: {0} (expected 1.0)")]
+    UnsupportedSchemaVersion(String),
+    #[error("pipeline must define at least one step")]
+    EmptySteps,
+    #[error("duplicate step id: {0}")]
+    DuplicateStepId(String),
+    #[error("step '{step}' has empty command")]
+    EmptyCommand { step: String },
+    #[error("step '{step}' depends on unknown step '{dep}'")]
+    UnknownDependency { step: String, dep: String },
+    #[error("cycle detected in pipeline DAG involving: {0:?}")]
+    CycleDetected(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    #[default]
+    PrePr,
+    #[serde(alias = "post_pr")]
+    PostMerge,
+    Release,
+    Scheduled,
+    Eval,
+}
+
+impl Stage {
+    /// Parses a stage name (e.g. `pre_pr`, `post_merge`, `release`, `scheduled`, `eval`).
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "pre_pr" => Some(Self::PrePr),
+            "post_merge" | "post_pr" => Some(Self::PostMerge),
+            "release" => Some(Self::Release),
+            "scheduled" => Some(Self::Scheduled),
+            "eval" => Some(Self::Eval),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical snake_case stage identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrePr => "pre_pr",
+            Self::PostMerge => "post_merge",
+            Self::Release => "release",
+            Self::Scheduled => "scheduled",
+            Self::Eval => "eval",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ScheduleSpec {
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CachePolicy {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DistillerKind {
+    #[default]
+    Auto,
+    Cargo,
+    Tsc,
+    Pytest,
+    Go,
+    Generic,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationTier {
+    #[default]
+    Auto,
+    Warm,
+    EphemeralVm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AstEarlyCutoffConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FlakinessConfig {
+    #[serde(default)]
+    pub retry_on_fail: bool,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u8,
+}
+
+fn default_max_retries() -> u8 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceLimits {
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u8,
+    #[serde(default = "default_memory_mb")]
+    pub memory_mb: u32,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_vcpus() -> u8 {
+    1
+}
+fn default_memory_mb() -> u32 {
+    512
+}
+fn default_timeout_ms() -> u64 {
+    60_000
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            vcpus: default_vcpus(),
+            memory_mb: default_memory_mb(),
+            timeout_ms: default_timeout_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepSpec {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub stage: Stage,
+    pub command: Vec<String>,
+    #[serde(default = "default_workdir")]
+    pub workdir: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default = "default_inputs")]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub env_allowlist: Vec<String>,
+    #[serde(default)]
+    pub cache_policy: CachePolicy,
+    #[serde(default)]
+    pub ast_early_cutoff: AstEarlyCutoffConfig,
+    #[serde(default)]
+    pub flakiness: FlakinessConfig,
+    #[serde(default)]
+    pub resources: ResourceLimits,
+    #[serde(default)]
+    pub distiller: DistillerKind,
+    #[serde(default)]
+    pub isolation: IsolationTier,
+}
+
+fn default_workdir() -> String {
+    ".".to_string()
+}
+
+fn default_inputs() -> Vec<String> {
+    vec!["**/*".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSpec {
+    pub id: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default = "default_model_profile")]
+    pub model_profile: String,
+    pub rubric: String,
+    #[serde(default)]
+    pub blocking: bool,
+}
+
+fn default_model_profile() -> String {
+    "default-judge".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DagSpec {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: String,
+    pub name: String,
+    pub steps: Vec<StepSpec>,
+    #[serde(default)]
+    pub evals: Vec<EvalSpec>,
+    #[serde(default)]
+    pub schedule: Option<ScheduleSpec>,
+}
+
+fn default_schema_version() -> String {
+    "1.0".to_string()
+}
+
+impl DagSpec {
+    /// Validates the DAG and returns parallel execution waves in topological order.
+    pub fn validate_and_plan(&self) -> Result<Vec<Vec<String>>, DagError> {
+        if self.schema_version != "1.0" {
+            return Err(DagError::UnsupportedSchemaVersion(
+                self.schema_version.clone(),
+            ));
+        }
+        if self.steps.is_empty() {
+            return Err(DagError::EmptySteps);
+        }
+
+        let mut seen = HashSet::new();
+        for step in &self.steps {
+            if !seen.insert(step.id.clone()) {
+                return Err(DagError::DuplicateStepId(step.id.clone()));
+            }
+            if step.command.is_empty() {
+                return Err(DagError::EmptyCommand {
+                    step: step.id.clone(),
+                });
+            }
+        }
+
+        let mut in_degree: HashMap<String, usize> = HashMap::new();
+        let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
+        for step in &self.steps {
+            in_degree.entry(step.id.clone()).or_insert(0);
+            for dep in &step.depends_on {
+                if !seen.contains(dep) {
+                    return Err(DagError::UnknownDependency {
+                        step: step.id.clone(),
+                        dep: dep.clone(),
+                    });
+                }
+                *in_degree.entry(step.id.clone()).or_insert(0) += 1;
+                dependents
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(step.id.clone());
+            }
+        }
+
+        let mut ready: VecDeque<String> = self
+            .steps
+            .iter()
+            .filter(|s| in_degree[&s.id] == 0)
+            .map(|s| s.id.clone())
+            .collect();
+
+        let mut waves = Vec::new();
+        let mut visited = 0usize;
+
+        while let Some(first) = ready.pop_front() {
+            let mut wave = vec![first];
+            wave.extend(ready.drain(..));
+            wave.sort();
+            visited += wave.len();
+            let mut next_ready = Vec::new();
+            for id in &wave {
+                if let Some(children) = dependents.get(id) {
+                    for child in children {
+                        if let Some(deg) = in_degree.get_mut(child) {
+                            *deg -= 1;
+                            if *deg == 0 {
+                                next_ready.push(child.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            waves.push(wave);
+            for n in next_ready {
+                ready.push_back(n);
+            }
+        }
+
+        if visited != self.steps.len() {
+            let stuck: Vec<String> = in_degree
+                .into_iter()
+                .filter(|(_, deg)| *deg > 0)
+                .map(|(k, _)| k)
+                .collect();
+            return Err(DagError::CycleDetected(stuck));
+        }
+
+        Ok(waves)
+    }
+
+    /// Plans parallel execution waves filtered to `stages` plus their transitive dependencies.
+    /// When `stages` is empty, returns all validated waves.
+    pub fn plan_for_stages(&self, stages: &[Stage]) -> Result<Vec<Vec<String>>, DagError> {
+        let waves = self.validate_and_plan()?;
+        if stages.is_empty() {
+            return Ok(waves);
+        }
+
+        let mut needed: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = self
+            .steps
+            .iter()
+            .filter(|s| stages.contains(&s.stage))
+            .map(|s| s.id.clone())
+            .collect();
+
+        while let Some(id) = queue.pop_front() {
+            if needed.insert(id.clone())
+                && let Some(step) = self.step_by_id(&id)
+            {
+                for dep in &step.depends_on {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+
+        Ok(waves
+            .into_iter()
+            .filter_map(|wave| {
+                let filtered: Vec<String> =
+                    wave.into_iter().filter(|id| needed.contains(id)).collect();
+                (!filtered.is_empty()).then_some(filtered)
+            })
+            .collect())
+    }
+
+    pub fn step_by_id(&self, id: &str) -> Option<&StepSpec> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_step(id: &str, deps: &[&str]) -> StepSpec {
+        StepSpec {
+            id: id.into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: vec!["echo".into(), id.into()],
+            workdir: ".".into(),
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            inputs: vec!["**/*".into()],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: CachePolicy::ReadWrite,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+        }
+    }
+
+    #[test]
+    fn plans_parallel_waves() {
+        let dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "test".into(),
+            steps: vec![
+                mk_step("lint", &[]),
+                mk_step("check", &[]),
+                mk_step("test", &["check"]),
+                mk_step("package", &["lint", "test"]),
+            ],
+            evals: vec![],
+            schedule: None,
+        };
+        let waves = dag.validate_and_plan().unwrap();
+        assert_eq!(
+            waves,
+            vec![vec!["check", "lint"], vec!["test"], vec!["package"]]
+        );
+    }
+
+    #[test]
+    fn rejects_cycle() {
+        let dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "cycle".into(),
+            steps: vec![
+                mk_step("root", &[]),
+                mk_step("a", &["root", "b"]),
+                mk_step("b", &["a"]),
+            ],
+            evals: vec![],
+            schedule: None,
+        };
+        let err = dag.validate_and_plan().unwrap_err();
+        match err {
+            DagError::CycleDetected(mut stuck) => {
+                stuck.sort();
+                assert_eq!(stuck, vec!["a", "b"]);
+            }
+            other => panic!("expected CycleDetected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deserializes_defaults_and_looks_up_step_by_id() {
+        let json = r#"{
+            "name": "minimal",
+            "steps": [
+                { "id": "lint", "command": ["cargo", "fmt", "--check"], "flakiness": {} }
+            ],
+            "evals": [
+                { "id": "quality", "rubric": "Check clarity" }
+            ]
+        }"#;
+        let dag: DagSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(dag.schema_version, "1.0");
+        assert!(dag.validate_and_plan().is_ok());
+
+        let step = dag.step_by_id("lint").unwrap();
+        assert_eq!(step.id, "lint");
+        assert_eq!(step.workdir, ".");
+        assert_eq!(step.inputs, vec!["**/*"]);
+        assert_eq!(step.flakiness.max_retries, 2);
+        assert_eq!(step.resources.vcpus, 1);
+        assert_eq!(step.resources.memory_mb, 512);
+        assert_eq!(step.resources.timeout_ms, 60_000);
+        assert!(dag.step_by_id("missing").is_none());
+
+        assert_eq!(dag.evals[0].model_profile, "default-judge");
+        assert!(dag.schedule.is_none());
+    }
+
+    #[test]
+    fn stage_parse_and_plan_for_stages_filters_with_transitive_deps() {
+        assert_eq!(Stage::parse_opt("pre_pr"), Some(Stage::PrePr));
+        assert_eq!(Stage::parse_opt(" post_merge "), Some(Stage::PostMerge));
+        assert_eq!(Stage::parse_opt("post_pr"), Some(Stage::PostMerge));
+        assert_eq!(Stage::parse_opt("release"), Some(Stage::Release));
+        assert_eq!(Stage::parse_opt("scheduled"), Some(Stage::Scheduled));
+        assert_eq!(Stage::parse_opt("eval"), Some(Stage::Eval));
+        assert_eq!(Stage::parse_opt(""), None);
+        assert_eq!(Stage::parse_opt("all"), None);
+        assert_eq!(Stage::parse_opt("unknown"), None);
+
+        assert_eq!(Stage::PrePr.as_str(), "pre_pr");
+        assert_eq!(Stage::PostMerge.as_str(), "post_merge");
+        assert_eq!(Stage::Release.as_str(), "release");
+        assert_eq!(Stage::Scheduled.as_str(), "scheduled");
+        assert_eq!(Stage::Eval.as_str(), "eval");
+
+        let json = r#"{
+            "name": "multi-stage",
+            "schedule": { "cron": "15 3 * * 1-5", "interval_secs": 3600 },
+            "steps": [
+                { "id": "lint", "command": ["echo", "lint"], "stage": "pre_pr" },
+                { "id": "doc", "command": ["echo", "doc"], "depends_on": ["lint"], "stage": "pre_pr" },
+                { "id": "check", "command": ["echo", "check"], "stage": "pre_pr" },
+                { "id": "deploy", "command": ["echo", "deploy"], "depends_on": ["check"], "stage": "post_pr" },
+                { "id": "sign", "command": ["echo", "sign"], "depends_on": ["deploy"], "stage": "release" },
+                { "id": "rel_standalone", "command": ["echo", "rel"], "stage": "release" }
+            ]
+        }"#;
+        let dag: DagSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            dag.schedule,
+            Some(ScheduleSpec {
+                cron: Some("15 3 * * 1-5".into()),
+                interval_secs: Some(3600),
+            })
+        );
+        assert_eq!(dag.step_by_id("deploy").unwrap().stage, Stage::PostMerge);
+
+        // Empty stage filter returns full validated waves
+        let all_waves = dag.plan_for_stages(&[]).unwrap();
+        assert_eq!(all_waves.len(), 3);
+
+        // PrePr only excludes PostMerge and Release steps
+        let pre_pr_waves = dag.plan_for_stages(&[Stage::PrePr]).unwrap();
+        assert_eq!(pre_pr_waves, vec![vec!["check", "lint"], vec!["doc"]]);
+
+        // PostMerge pulls its transitive PrePr dependency (`check`)
+        let post_merge_waves = dag.plan_for_stages(&[Stage::PostMerge]).unwrap();
+        assert_eq!(post_merge_waves, vec![vec!["check"], vec!["deploy"]]);
+
+        // Release pulls 2-hop transitive deps (`check` -> `deploy` -> `sign`) plus `rel_standalone`
+        let release_waves = dag.plan_for_stages(&[Stage::Release]).unwrap();
+        assert_eq!(
+            release_waves,
+            vec![
+                vec!["check", "rel_standalone"],
+                vec!["deploy"],
+                vec!["sign"],
+            ]
+        );
+
+        // Unmatched stage drops all empty waves cleanly
+        assert_eq!(
+            dag.plan_for_stages(&[Stage::Scheduled]).unwrap(),
+            Vec::<Vec<String>>::new()
+        );
+
+        // Standalone release-only drops wave 1 (`doc`) completely
+        let standalone_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "drop-empty-wave".into(),
+            steps: vec![
+                mk_step("lint", &[]),
+                mk_step("doc", &["lint"]),
+                StepSpec {
+                    stage: Stage::Release,
+                    ..mk_step("rel", &[])
+                },
+            ],
+            evals: vec![],
+            schedule: None,
+        };
+        assert_eq!(
+            standalone_dag.plan_for_stages(&[Stage::Release]).unwrap(),
+            vec![vec!["rel"]]
+        );
+
+        // Invalid DAG returns error even for filtered plans
+        let invalid_dag = DagSpec {
+            schema_version: "2.0".into(),
+            name: "bad".into(),
+            steps: vec![mk_step("a", &[])],
+            evals: vec![],
+            schedule: None,
+        };
+        assert!(invalid_dag.plan_for_stages(&[Stage::PrePr]).is_err());
+
+        let go_dag: DagSpec = serde_json::from_str(
+            r#"{ "name": "go-ci", "steps": [{ "id": "t", "command": ["go", "test"], "distiller": "go", "isolation": "ephemeral_vm" }] }"#,
+        )
+        .unwrap();
+        assert_eq!(go_dag.steps[0].distiller, DistillerKind::Go);
+        assert_eq!(go_dag.steps[0].isolation, IsolationTier::EphemeralVm);
+
+        let warm_dag: DagSpec = serde_json::from_str(
+            r#"{ "name": "warm-ci", "steps": [{ "id": "t", "command": ["echo", "ok"], "isolation": "warm" }] }"#,
+        )
+        .unwrap();
+        assert_eq!(warm_dag.steps[0].isolation, IsolationTier::Warm);
+        assert_eq!(mk_step("d", &[]).isolation, IsolationTier::Auto);
+    }
+}

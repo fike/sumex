@@ -1,0 +1,40 @@
+[package]
+name = "sumex-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI and Ratatui terminal interface for the Sumex speculative CI/CD engine"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/sumex-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "sumex-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[[bin]]
+name = "sumex"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+prost.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true

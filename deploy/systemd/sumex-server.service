@@ -1,0 +1,25 @@
+[Unit]
+Description=Sumex Control Plane & Runner Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sumex
+Group=kvm
+ExecStart=/usr/local/bin/sumex-server \
+  --grpc-addr 0.0.0.0:50051 \
+  --http-addr 0.0.0.0:8080 \
+  --data-dir /var/lib/sumex \
+  --runner overlay \
+  --gc-interval-secs 3600 \
+  --gc-max-age-secs 604800
+# Optional GitHub App JWT flags (or set SUMEX_GITHUB_APP_ID / SUMEX_GITHUB_APP_PRIVATE_KEY env vars):
+#   --github-app-id <APP_ID> --github-app-private-key /etc/sumex/github-app.pem
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+AmbientCapabilities=CAP_SYS_PTRACE
+
+[Install]
+WantedBy=multi-user.target

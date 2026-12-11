@@ -1,0 +1,1133 @@
+use anyhow::{Context, Result};
+use opentelemetry::metrics::Histogram;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sumex_core::cas::unix_now_ms;
+use sumex_core::{
+    ActionCacheEntry, CachePolicy, CasStore, FileDelta, QueueItemStatus, QueuedPatch,
+    SpeculativeMergeQueue, Stage, StoredRun, VirtualWorkspace,
+};
+use sumex_distill::{DistilledDiagnostics, EvalClient, EvalVerdict, distill_output};
+use sumex_dsl::evaluate_pipeline_ts;
+use sumex_policy::{
+    AuditActor, AuditLog, PolicyDecision, PolicyEngine, PolicyEvaluation, SecretVault,
+    build_slsa_provenance,
+};
+use sumex_runner::{SandboxRunner, StepDispatchContext};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tracing::{info, warn};
+use ulid::Ulid;
+
+pub mod pb {
+    tonic::include_proto!("sumex.v1");
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunStepResult {
+    pub step_id: String,
+    pub state: String,
+    pub cache_hit: String,
+    pub duration_ms: u64,
+    pub exit_code: i32,
+    pub flaky_detected: bool,
+    pub raw_log_cas_hash: String,
+    #[serde(default)]
+    pub runner_backend: String,
+    #[serde(default)]
+    pub vm_boot_ms: u64,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub l1_cache_hits: u64,
+    #[serde(default)]
+    pub blobs_fetched: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunResult {
+    pub run_id: String,
+    pub repo_id: String,
+    pub base_commit: String,
+    pub virtual_tree_hash: String,
+    pub state: String,
+    pub patch_to_feedback_ms: u64,
+    pub policy: PolicyEvaluation,
+    pub steps: Vec<RunStepResult>,
+    pub diagnostics: Vec<DistilledDiagnostics>,
+    pub eval_verdicts: Vec<EvalVerdict>,
+    pub provenance_cas_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PatchSubmission {
+    pub repo_id: String,
+    pub base_commit: String,
+    pub unified_diff: String,
+    pub extra_files: Vec<FileDelta>,
+    pub actor: AuditActor,
+    pub target_steps: Vec<String>,
+    pub stages: Vec<Stage>,
+    pub speculative_queue: bool,
+}
+
+/// Parses a stage filter string (`""` -> `[PrePr]`, `"all"`/`"*"` -> `[]`, or comma-separated stages).
+pub fn parse_stage_filter(raw: Option<&str>) -> std::result::Result<Vec<Stage>, String> {
+    let Some(s) = raw else {
+        return Ok(vec![Stage::PrePr]);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(vec![Stage::PrePr]);
+    }
+    if matches!(trimmed, "all" | "*") {
+        return Ok(vec![]);
+    }
+    let mut parsed = Vec::new();
+    for tok in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let st = Stage::parse_opt(tok).ok_or_else(|| {
+            format!(
+                "unsupported stage '{tok}' (expected pre_pr, post_merge, release, scheduled, eval, or all)"
+            )
+        })?;
+        if !parsed.contains(&st) {
+            parsed.push(st);
+        }
+    }
+    if parsed.is_empty() {
+        return Ok(vec![Stage::PrePr]);
+    }
+    Ok(parsed)
+}
+
+fn emit_run_event(
+    tx: &broadcast::Sender<pb::RunEvent>,
+    observer: Option<&mpsc::UnboundedSender<pb::RunEvent>>,
+    ev: pb::RunEvent,
+) {
+    if let Some(obs) = observer {
+        let _ = obs.send(ev.clone());
+    }
+    let _ = tx.send(ev);
+}
+
+pub struct SumexEngine {
+    pub cas: CasStore,
+    pub runner: Arc<dyn SandboxRunner>,
+    pub policy: PolicyEngine,
+    pub secrets: Arc<SecretVault>,
+    pub repo_root: Option<PathBuf>,
+    pub auth_token: Option<String>,
+    pub eval_client: Option<EvalClient>,
+    pub audit_log: Mutex<AuditLog>,
+    pub merge_queue: Mutex<SpeculativeMergeQueue>,
+    pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
+    session_attempts: Mutex<HashMap<String, u64>>,
+    events: RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
+    patch_to_feedback_hist: Histogram<f64>,
+    compression_ratio_hist: Histogram<f64>,
+    convergence_loops_hist: Histogram<f64>,
+}
+
+impl SumexEngine {
+    pub fn new(
+        cas: CasStore,
+        runner: Arc<dyn SandboxRunner>,
+        repo_root: Option<PathBuf>,
+        auth_token: Option<String>,
+        audit_log: AuditLog,
+        eval_client: Option<EvalClient>,
+        secrets: SecretVault,
+    ) -> Self {
+        let meter = opentelemetry::global::meter("sumex-server");
+        let patch_to_feedback_hist = meter
+            .f64_histogram("sumex.patch_to_feedback_ms")
+            .with_description("Latency from SubmitPatch to distilled feedback (ms)")
+            .build();
+        let compression_ratio_hist = meter
+            .f64_histogram("sumex.distillation_compression_ratio")
+            .with_description("Ratio of raw log bytes removed by sumex-distill")
+            .build();
+        let convergence_loops_hist = meter
+            .f64_histogram("sumex.agent_convergence_loops")
+            .with_description("Number of patch attempts per agent session until PASSED")
+            .build();
+
+        Self {
+            cas,
+            runner,
+            policy: PolicyEngine::default(),
+            secrets: Arc::new(secrets),
+            repo_root,
+            auth_token,
+            eval_client,
+            audit_log: Mutex::new(audit_log),
+            merge_queue: Mutex::new(SpeculativeMergeQueue::new()),
+            worker_registry: None,
+            session_attempts: Mutex::new(HashMap::new()),
+            events: RwLock::new(HashMap::new()),
+            patch_to_feedback_hist,
+            compression_ratio_hist,
+            convergence_loops_hist,
+        }
+    }
+
+    pub fn with_worker_registry(mut self, registry: Arc<crate::cluster::WorkerRegistry>) -> Self {
+        self.worker_registry = Some(registry);
+        self
+    }
+
+    /// Runs one CAS & action cache garbage collection pass.
+    pub async fn run_gc_cycle(&self, max_age_secs: u64) -> Result<sumex_core::GcStats> {
+        let stats = self.cas.gc(max_age_secs).await?;
+        info!(
+            removed_cache_entries = stats.removed_cache_entries,
+            removed_blobs = stats.removed_blobs,
+            freed_bytes = stats.freed_bytes,
+            "completed periodic CAS garbage collection"
+        );
+        Ok(stats)
+    }
+
+    /// Spawns a background periodic CAS garbage collector (no-op when `interval_secs == 0`).
+    pub fn spawn_periodic_gc(self: &Arc<Self>, interval_secs: u64, max_age_secs: u64) {
+        if interval_secs == 0 {
+            return;
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            // Skip immediate first tick at process startup.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
+                    warn!(error = %e, "periodic CAS garbage collection failed");
+                }
+            }
+        });
+    }
+
+    pub fn verify_bearer(&self, header_val: Option<&str>) -> bool {
+        let Some(expected) = &self.auth_token else {
+            return true;
+        };
+        match header_val {
+            Some(v) => v
+                .strip_prefix("Bearer ")
+                .map(|t| t == expected)
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
+    pub async fn subscribe_events(
+        &self,
+        run_id: &str,
+    ) -> Option<broadcast::Receiver<pb::RunEvent>> {
+        self.events
+            .read()
+            .await
+            .get(run_id)
+            .map(|tx| tx.subscribe())
+    }
+
+    pub async fn get_run(&self, run_id: &str) -> Result<Option<RunResult>> {
+        let Some(stored) = self.cas.get_run(run_id).await? else {
+            return Ok(None);
+        };
+        let policy: PolicyEvaluation = serde_json::from_str(&stored.policy_json)?;
+        let steps: Vec<RunStepResult> = serde_json::from_str(&stored.steps_json)?;
+        let diagnostics: Vec<DistilledDiagnostics> =
+            serde_json::from_str(&stored.diagnostics_json)?;
+        Ok(Some(RunResult {
+            run_id: stored.run_id,
+            repo_id: stored.repo_id,
+            base_commit: stored.base_commit,
+            virtual_tree_hash: stored.virtual_tree_hash,
+            state: stored.state,
+            patch_to_feedback_ms: stored.patch_to_feedback_ms,
+            policy,
+            steps,
+            diagnostics,
+            eval_verdicts: vec![],
+            provenance_cas_hash: String::new(),
+        }))
+    }
+
+    pub async fn execute_patch(&self, sub: PatchSubmission) -> Result<RunResult> {
+        self.execute_patch_with_events(sub, None).await
+    }
+
+    pub async fn execute_patch_with_events(
+        &self,
+        sub: PatchSubmission,
+        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+    ) -> Result<RunResult> {
+        let t0 = Instant::now();
+        let run_id = format!("run_{}", Ulid::generate());
+        let (tx, _) = broadcast::channel(128);
+        self.events.write().await.insert(run_id.clone(), tx.clone());
+
+        let is_agent = sub.actor.kind == "AGENT";
+        let base_repo = self.resolve_repo_path(&sub.repo_id);
+        let ws = VirtualWorkspace::materialize(
+            base_repo.as_deref(),
+            &sub.base_commit,
+            &sub.unified_diff,
+            &sub.extra_files,
+        )
+        .context("failed to materialize virtual workspace")?;
+
+        if sub.speculative_queue {
+            let mut mq = self.merge_queue.lock().await;
+            mq.enqueue(QueuedPatch {
+                patch_id: run_id.clone(),
+                base_commit: sub.base_commit.clone(),
+                touched_paths: ws.touched_paths.clone(),
+                unified_diff: sub.unified_diff.clone(),
+                extra_files: sub.extra_files.clone(),
+                status: QueueItemStatus::Pending,
+            });
+            let _ = mq.plan_speculative_batches(4);
+        }
+
+        // 1. Policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
+        let policy_eval =
+            self.policy
+                .evaluate_patch(is_agent, &ws.touched_paths, &sub.unified_diff);
+        emit_run_event(
+            &tx,
+            observer.as_ref(),
+            pb::RunEvent {
+                run_id: run_id.clone(),
+                timestamp_unix_ms: unix_now_ms(),
+                payload: Some(pb::run_event::Payload::PolicyEvaluated(
+                    pb::PolicyEvaluatedEvent {
+                        policy: Some(policy_to_pb(&policy_eval)),
+                    },
+                )),
+            },
+        );
+
+        // Hard block on critical policy violations (e.g. secret leaks) before running untrusted code
+        if policy_eval.decision == PolicyDecision::Block {
+            let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
+            let provenance_cas_hash = self
+                .emit_provenance_and_audit(
+                    &run_id,
+                    &sub,
+                    &ws.virtual_tree_hash,
+                    "BLOCKED_BY_POLICY",
+                    &policy_eval,
+                    &[],
+                )
+                .await?;
+
+            if sub.speculative_queue {
+                self.merge_queue.lock().await.report_outcome(&run_id, false);
+            }
+
+            let result = RunResult {
+                run_id,
+                repo_id: sub.repo_id,
+                base_commit: sub.base_commit,
+                virtual_tree_hash: ws.virtual_tree_hash,
+                state: "BLOCKED_BY_POLICY".to_string(),
+                patch_to_feedback_ms,
+                policy: policy_eval,
+                steps: vec![],
+                diagnostics: vec![],
+                eval_verdicts: vec![],
+                provenance_cas_hash,
+            };
+            self.persist_run(&result).await?;
+            return Ok(result);
+        }
+
+        // 2. Load and evaluate `.sumex/pipeline.ts` via oxc + rquickjs sandbox
+        let pipeline_path = ws.root.join(".sumex").join("pipeline.ts");
+        let ts_source = if pipeline_path.exists() {
+            std::fs::read_to_string(&pipeline_path).context("failed to read .sumex/pipeline.ts")?
+        } else {
+            return Err(anyhow::anyhow!(
+                "missing .sumex/pipeline.ts in workspace (run `sumex init` or include it in extra_files)"
+            ));
+        };
+
+        let dag =
+            evaluate_pipeline_ts(&ts_source).context("failed to evaluate .sumex/pipeline.ts")?;
+        let waves = if !sub.target_steps.is_empty() {
+            dag.validate_and_plan()?
+        } else {
+            dag.plan_for_stages(&sub.stages)?
+        };
+
+        let mut step_results = Vec::new();
+        let mut all_diagnostics = Vec::new();
+        let mut any_failed = false;
+        let mut file_index = ws.initial_index.clone();
+        let mut wave_had_execution = false;
+        let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
+
+        for wave in waves {
+            if wave_had_execution {
+                file_index = sumex_core::WorkspaceFileIndex::scan(&ws.root)?;
+                wave_had_execution = false;
+            }
+            let mut handles = Vec::new();
+            for step_id in wave {
+                if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
+                    continue;
+                }
+                let step = dag.step_by_id(&step_id).unwrap().clone();
+                let action_key = file_index.compute_action_key(
+                    &step.id,
+                    &step.command,
+                    &step.workdir,
+                    &step.inputs,
+                );
+                let ast_action_key = if step.ast_early_cutoff.enabled {
+                    Some(file_index.compute_ast_action_key(
+                        &ws.root,
+                        &step.id,
+                        &step.command,
+                        &step.workdir,
+                        &step.inputs,
+                        &step.ast_early_cutoff.languages,
+                    )?)
+                } else {
+                    None
+                };
+
+                // Check CAS Action Cache (Exact match first, then AST Early Cutoff)
+                if step.cache_policy != CachePolicy::Disabled {
+                    let cached_hit = if let Some(c) = self.cas.get_action_cache(&action_key).await?
+                    {
+                        Some((c, "EXACT_CAS"))
+                    } else if let Some(ref ast_key) = ast_action_key {
+                        self.cas
+                            .get_action_cache(ast_key)
+                            .await?
+                            .map(|c| (c, "AST_EARLY_CUTOFF"))
+                    } else {
+                        None
+                    };
+
+                    if let Some((cached, hit_kind)) = cached_hit {
+                        let passed = cached.exit_code == 0;
+                        if !passed {
+                            any_failed = true;
+                        }
+                        let summary = RunStepResult {
+                            step_id: step.id.clone(),
+                            state: if passed { "PASSED" } else { "FAILED" }.to_string(),
+                            cache_hit: hit_kind.to_string(),
+                            duration_ms: 0,
+                            exit_code: cached.exit_code,
+                            flaky_detected: false,
+                            raw_log_cas_hash: cached.raw_log_cas_hash.clone(),
+                            runner_backend: "cas_cache".to_string(),
+                            vm_boot_ms: 0,
+                            worker_id: None,
+                            l1_cache_hits: 0,
+                            blobs_fetched: 0,
+                        };
+                        if let Some(dj) = &cached.distilled_json
+                            && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
+                        {
+                            if !passed {
+                                emit_run_event(
+                                    &tx,
+                                    observer.as_ref(),
+                                    pb::RunEvent {
+                                        run_id: run_id.clone(),
+                                        timestamp_unix_ms: unix_now_ms(),
+                                        payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                                            pb::DiagnosticsReadyEvent {
+                                                step_id: step.id.clone(),
+                                                distilled_json: dj.clone(),
+                                                compression_ratio: diag
+                                                    .compression
+                                                    .compression_ratio,
+                                            },
+                                        )),
+                                    },
+                                );
+                            }
+                            all_diagnostics.push(diag);
+                        }
+                        emit_run_event(
+                            &tx,
+                            observer.as_ref(),
+                            pb::RunEvent {
+                                run_id: run_id.clone(),
+                                timestamp_unix_ms: unix_now_ms(),
+                                payload: Some(pb::run_event::Payload::StepFinished(
+                                    pb::StepFinishedEvent {
+                                        summary: Some(step_to_pb(&summary)),
+                                    },
+                                )),
+                            },
+                        );
+                        step_results.push(summary);
+                        continue;
+                    }
+                }
+
+                // Cache miss -> run in parallel within the wave
+                let runner = self.runner.clone();
+                let cas = self.cas.clone();
+                let secrets = self.secrets.clone();
+                let ws_root = ws.root.clone();
+                let run_id_c = run_id.clone();
+                let tx_c = tx.clone();
+                let observer_c = observer.clone();
+                let dispatch_ctx = StepDispatchContext {
+                    repo_id: sub.repo_id.clone(),
+                    risk_level: policy_risk_level.clone(),
+                    file_hashes: file_index.files().clone(),
+                };
+
+                handles.push(tokio::spawn(async move {
+                    emit_run_event(
+                        &tx_c,
+                        observer_c.as_ref(),
+                        pb::RunEvent {
+                            run_id: run_id_c.clone(),
+                            timestamp_unix_ms: unix_now_ms(),
+                            payload: Some(pb::run_event::Payload::StepStarted(
+                                pb::StepStartedEvent {
+                                    step_id: step.id.clone(),
+                                    runner_backend: runner.backend_name().to_string(),
+                                    vm_boot_ms: 0,
+                                },
+                            )),
+                        },
+                    );
+
+                    let mut exec = runner
+                        .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
+                        .await?;
+                    let mut reexecutions: u8 = 0;
+                    let mut flaky_detected = false;
+
+                    // Automatic Flakiness Detection: double re-execution on failure
+                    if exec.exit_code != 0
+                        && step.flakiness.retry_on_fail
+                        && step.flakiness.max_retries > 0
+                    {
+                        for _ in 0..step.flakiness.max_retries {
+                            reexecutions += 1;
+                            let retry_exec = runner
+                                .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
+                                .await?;
+                            if retry_exec.exit_code == 0 {
+                                flaky_detected = true;
+                                exec = retry_exec;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
+                    let clean_stdout = secrets.redact_bytes(&exec.stdout);
+                    let clean_stderr = secrets.redact_bytes(&exec.stderr);
+
+                    let mut raw_combined =
+                        Vec::with_capacity(clean_stdout.len() + clean_stderr.len() + 1);
+                    raw_combined.extend_from_slice(&clean_stdout);
+                    if !clean_stderr.is_empty() {
+                        raw_combined.push(b'\n');
+                        raw_combined.extend_from_slice(&clean_stderr);
+                    }
+                    let raw_log_hash = cas.put_blob(&raw_combined).await?;
+
+                    let passed = exec.exit_code == 0;
+                    let mut distilled_opt: Option<DistilledDiagnostics> = None;
+                    let mut distilled_json: Option<String> = None;
+
+                    if !passed {
+                        let mut diag = distill_output(
+                            &run_id_c,
+                            &step.id,
+                            &step.distiller,
+                            &clean_stdout,
+                            &clean_stderr,
+                            &raw_log_hash,
+                            Some(&ws_root),
+                            10,
+                        );
+                        diag.flakiness.reexecutions = reexecutions;
+                        diag.flakiness.flaky_detected = flaky_detected;
+                        diag.flakiness.verified_deterministic = !flaky_detected;
+
+                        let dj = serde_json::to_string(&diag)?;
+                        emit_run_event(
+                            &tx_c,
+                            observer_c.as_ref(),
+                            pb::RunEvent {
+                                run_id: run_id_c.clone(),
+                                timestamp_unix_ms: unix_now_ms(),
+                                payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                                    pb::DiagnosticsReadyEvent {
+                                        step_id: step.id.clone(),
+                                        distilled_json: dj.clone(),
+                                        compression_ratio: diag.compression.compression_ratio,
+                                    },
+                                )),
+                            },
+                        );
+                        distilled_json = Some(dj);
+                        distilled_opt = Some(diag);
+                    }
+
+                    if step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
+                        let entry = ActionCacheEntry {
+                            action_key,
+                            exit_code: exec.exit_code,
+                            raw_log_cas_hash: raw_log_hash.clone(),
+                            distilled_json: distilled_json.clone(),
+                            duration_ms: exec.duration_ms,
+                        };
+                        let _ = cas.put_action_cache(&entry).await;
+
+                        if passed && let Some(ast_key) = ast_action_key {
+                            let ast_entry = ActionCacheEntry {
+                                action_key: ast_key,
+                                exit_code: exec.exit_code,
+                                raw_log_cas_hash: raw_log_hash.clone(),
+                                distilled_json,
+                                duration_ms: exec.duration_ms,
+                            };
+                            let _ = cas.put_action_cache(&ast_entry).await;
+                        }
+                    }
+
+                    let summary = RunStepResult {
+                        step_id: step.id.clone(),
+                        state: if passed { "PASSED" } else { "FAILED" }.to_string(),
+                        cache_hit: "NONE".to_string(),
+                        duration_ms: exec.duration_ms,
+                        exit_code: exec.exit_code,
+                        flaky_detected,
+                        raw_log_cas_hash: raw_log_hash,
+                        runner_backend: exec.runner_backend,
+                        vm_boot_ms: exec.vm_boot_ms,
+                        worker_id: exec.worker_id,
+                        l1_cache_hits: exec.l1_cache_hits,
+                        blobs_fetched: exec.blobs_fetched,
+                    };
+
+                    emit_run_event(
+                        &tx_c,
+                        observer_c.as_ref(),
+                        pb::RunEvent {
+                            run_id: run_id_c.clone(),
+                            timestamp_unix_ms: unix_now_ms(),
+                            payload: Some(pb::run_event::Payload::StepFinished(
+                                pb::StepFinishedEvent {
+                                    summary: Some(step_to_pb(&summary)),
+                                },
+                            )),
+                        },
+                    );
+
+                    Ok::<(RunStepResult, Option<DistilledDiagnostics>), anyhow::Error>((
+                        summary,
+                        distilled_opt,
+                    ))
+                }));
+            }
+
+            if !handles.is_empty() {
+                wave_had_execution = true;
+            }
+            for h in handles {
+                let (summary, diag_opt) = h.await??;
+                if summary.state != "PASSED" {
+                    any_failed = true;
+                }
+                if let Some(d) = diag_opt {
+                    self.compression_ratio_hist
+                        .record(d.compression.compression_ratio, &[]);
+                    all_diagnostics.push(d);
+                }
+                step_results.push(summary);
+            }
+
+            if any_failed {
+                break;
+            }
+        }
+
+        // 3. Optional LLM-as-a-Judge Evals (OpenAI-compatible endpoint)
+        let mut eval_verdicts = Vec::new();
+        if !any_failed
+            && !dag.evals.is_empty()
+            && let Some(eval_client) = &self.eval_client
+        {
+            let summary_json = serde_json::to_string(&step_results).unwrap_or_default();
+            for eval_spec in &dag.evals {
+                match eval_client
+                    .run_eval(eval_spec, &sub.unified_diff, &summary_json)
+                    .await
+                {
+                    Ok(verdict) => {
+                        if eval_spec.blocking && !verdict.passed {
+                            any_failed = true;
+                        }
+                        eval_verdicts.push(verdict);
+                    }
+                    Err(e) => {
+                        warn!(eval_id = %eval_spec.id, error = %e, "LLM-as-a-Judge eval failed");
+                    }
+                }
+            }
+        }
+
+        let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
+        self.patch_to_feedback_hist
+            .record(patch_to_feedback_ms as f64, &[]);
+
+        let final_state = if any_failed { "FAILED" } else { "PASSED" }.to_string();
+
+        // Track agent_convergence_loops per session_id
+        if let Some(ref sid) = sub.actor.session_id
+            && !sid.is_empty()
+        {
+            let mut map = self.session_attempts.lock().await;
+            let count = map.entry(sid.clone()).or_insert(0);
+            *count += 1;
+            if !any_failed {
+                self.convergence_loops_hist.record(*count as f64, &[]);
+                map.remove(sid);
+            }
+        }
+
+        if sub.speculative_queue {
+            self.merge_queue
+                .lock()
+                .await
+                .report_outcome(&run_id, !any_failed);
+        }
+
+        // 4. Emit SLSA Provenance v1.0 attestation into CAS + append immutable Audit Trail
+        let provenance_cas_hash = self
+            .emit_provenance_and_audit(
+                &run_id,
+                &sub,
+                &ws.virtual_tree_hash,
+                &final_state,
+                &policy_eval,
+                &step_results,
+            )
+            .await?;
+
+        let result = RunResult {
+            run_id: run_id.clone(),
+            repo_id: sub.repo_id,
+            base_commit: sub.base_commit,
+            virtual_tree_hash: ws.virtual_tree_hash,
+            state: final_state.clone(),
+            patch_to_feedback_ms,
+            policy: policy_eval,
+            steps: step_results,
+            diagnostics: all_diagnostics,
+            eval_verdicts,
+            provenance_cas_hash: provenance_cas_hash.clone(),
+        };
+
+        self.persist_run(&result).await?;
+
+        emit_run_event(
+            &tx,
+            observer.as_ref(),
+            pb::RunEvent {
+                run_id: result.run_id.clone(),
+                timestamp_unix_ms: unix_now_ms(),
+                payload: Some(pb::run_event::Payload::RunCompleted(
+                    pb::RunCompletedEvent {
+                        final_state: state_str_to_pb(&final_state),
+                        patch_to_feedback_ms,
+                        steps: result.steps.iter().map(step_to_pb).collect(),
+                        policy: Some(policy_to_pb(&result.policy)),
+                        provenance_cas_hash,
+                    },
+                )),
+            },
+        );
+
+        info!(
+            run_id = %result.run_id,
+            state = %result.state,
+            patch_to_feedback_ms = result.patch_to_feedback_ms,
+            provenance = %result.provenance_cas_hash,
+            "completed speculative patch run"
+        );
+
+        Ok(result)
+    }
+
+    async fn emit_provenance_and_audit(
+        &self,
+        run_id: &str,
+        sub: &PatchSubmission,
+        virtual_tree_hash: &str,
+        run_state: &str,
+        policy_eval: &PolicyEvaluation,
+        steps: &[RunStepResult],
+    ) -> Result<String> {
+        let now = unix_now_ms();
+        let step_hashes: Vec<(String, String)> = steps
+            .iter()
+            .map(|s| (s.step_id.clone(), s.raw_log_cas_hash.clone()))
+            .collect();
+        let slsa = build_slsa_provenance(
+            run_id,
+            &sub.repo_id,
+            &sub.base_commit,
+            virtual_tree_hash,
+            self.runner.backend_name(),
+            &sub.actor,
+            &step_hashes,
+            now,
+        );
+        let slsa_bytes = serde_json::to_vec(&slsa)?;
+        let provenance_cas_hash = self.cas.put_blob(&slsa_bytes).await?;
+
+        let mut audit = self.audit_log.lock().await;
+        audit.append(
+            now,
+            sub.actor.clone(),
+            run_id.to_string(),
+            sub.repo_id.clone(),
+            sub.base_commit.clone(),
+            virtual_tree_hash.to_string(),
+            run_state.to_string(),
+            format!("{:?}", policy_eval.decision).to_uppercase(),
+            format!("{:?}", policy_eval.risk_level).to_uppercase(),
+            provenance_cas_hash.clone(),
+        )?;
+
+        Ok(provenance_cas_hash)
+    }
+
+    async fn persist_run(&self, result: &RunResult) -> Result<()> {
+        self.cas
+            .upsert_run(&StoredRun {
+                run_id: result.run_id.clone(),
+                repo_id: result.repo_id.clone(),
+                base_commit: result.base_commit.clone(),
+                virtual_tree_hash: result.virtual_tree_hash.clone(),
+                state: result.state.clone(),
+                patch_to_feedback_ms: result.patch_to_feedback_ms,
+                policy_json: serde_json::to_string(&result.policy)?,
+                steps_json: serde_json::to_string(&result.steps)?,
+                diagnostics_json: serde_json::to_string(&result.diagnostics)?,
+            })
+            .await
+    }
+
+    fn resolve_repo_path(&self, repo_id: &str) -> Option<PathBuf> {
+        let p = PathBuf::from(repo_id);
+        if p.is_absolute() && p.exists() {
+            return Some(p);
+        }
+        if let Some(root) = &self.repo_root {
+            let candidate = root.join(repo_id);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+            if let Some((_, name)) = repo_id.split_once('/') {
+                let by_name = root.join(name);
+                if by_name.exists() {
+                    return Some(by_name);
+                }
+            }
+            if root.exists() {
+                return Some(root.clone());
+            }
+        }
+        warn!(
+            repo_id,
+            "no base repo directory found; running purely from extra_files"
+        );
+        None
+    }
+}
+
+pub fn state_str_to_pb(state: &str) -> i32 {
+    match state {
+        "QUEUED" => pb::RunState::Queued as i32,
+        "RUNNING" => pb::RunState::Running as i32,
+        "PASSED" => pb::RunState::Passed as i32,
+        "FAILED" => pb::RunState::Failed as i32,
+        "BLOCKED_BY_POLICY" => pb::RunState::BlockedByPolicy as i32,
+        "CANCELLED" => pb::RunState::Cancelled as i32,
+        _ => pb::RunState::Unspecified as i32,
+    }
+}
+
+pub fn policy_to_pb(p: &PolicyEvaluation) -> pb::PolicySummary {
+    pb::PolicySummary {
+        risk_level: format!("{:?}", p.risk_level).to_uppercase(),
+        decision: format!("{:?}", p.decision).to_uppercase(),
+        violations: p.violations.clone(),
+        blast_radius_score: p.blast_radius_score,
+    }
+}
+
+pub fn step_to_pb(s: &RunStepResult) -> pb::StepSummary {
+    let cache_hit = match s.cache_hit.as_str() {
+        "EXACT_CAS" => pb::CacheHitKind::CacheHitExactCas as i32,
+        "AST_EARLY_CUTOFF" => pb::CacheHitKind::CacheHitAstEarlyCutoff as i32,
+        _ => pb::CacheHitKind::CacheHitNone as i32,
+    };
+    pb::StepSummary {
+        step_id: s.step_id.clone(),
+        state: state_str_to_pb(&s.state),
+        cache_hit,
+        duration_ms: s.duration_ms,
+        exit_code: s.exit_code,
+        flaky_detected: s.flaky_detected,
+        raw_log_cas_hash: s.raw_log_cas_hash.clone(),
+        runner_backend: s.runner_backend.clone(),
+        vm_boot_ms: s.vm_boot_ms,
+        worker_id: s.worker_id.clone().unwrap_or_default(),
+        l1_cache_hits: s.l1_cache_hits,
+        blobs_fetched: s.blobs_fetched,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumex_core::ActionCacheEntry;
+    use sumex_runner::LocalIsolatedRunner;
+
+    #[tokio::test]
+    async fn run_gc_cycle_prunes_orphan_blobs_and_preserves_live_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let live_hash = cas.put_blob(b"keep me").await.unwrap();
+        let orphan_hash = cas.put_blob(b"orphan bytes").await.unwrap();
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "live-key".into(),
+            exit_code: 0,
+            raw_log_cas_hash: live_hash.clone(),
+            distilled_json: None,
+            duration_ms: 5,
+        })
+        .await
+        .unwrap();
+
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        engine.spawn_periodic_gc(0, 3600);
+        engine.spawn_periodic_gc(3600, 3600);
+
+        let stats = engine.run_gc_cycle(3600).await.unwrap();
+        assert_eq!(stats.removed_cache_entries, 0);
+        assert_eq!(stats.removed_blobs, 1);
+        assert!(engine.cas.get_blob(&live_hash).await.is_ok());
+        assert!(engine.cas.get_blob(&orphan_hash).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_repo_path_matches_owner_slash_repo_under_root() {
+        let projects = tempfile::tempdir().unwrap();
+        let eris_dir = projects.path().join("eris");
+        std::fs::create_dir_all(&eris_dir).unwrap();
+
+        let cas = CasStore::open(projects.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(projects.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(projects.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        assert_eq!(engine.resolve_repo_path("fike/eris"), Some(eris_dir));
+        assert_eq!(
+            engine.resolve_repo_path("fike/unknown"),
+            Some(projects.path().to_path_buf())
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_stage_filter_and_execute_patch_filters_by_stage() {
+        assert_eq!(parse_stage_filter(None).unwrap(), vec![Stage::PrePr]);
+        assert_eq!(parse_stage_filter(Some("   ")).unwrap(), vec![Stage::PrePr]);
+        assert_eq!(
+            parse_stage_filter(Some("all")).unwrap(),
+            Vec::<Stage>::new()
+        );
+        assert_eq!(parse_stage_filter(Some("*")).unwrap(), Vec::<Stage>::new());
+        assert_eq!(
+            parse_stage_filter(Some("pre_pr, post_merge, pre_pr")).unwrap(),
+            vec![Stage::PrePr, Stage::PostMerge]
+        );
+        assert!(parse_stage_filter(Some("bogus")).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "staged",
+  steps: [
+    step("ci", { command: ["sh", "-c", "echo ci"] }),
+    step("cd", { stage: "post_merge", depends_on: ["ci"], command: ["sh", "-c", "echo cd"] }),
+    step("rel", { stage: "release", depends_on: ["cd"], command: ["sh", "-c", "echo rel"] })
+  ]
+});"#;
+        let extra = vec![sumex_core::FileDelta {
+            path: ".sumex/pipeline.ts".into(),
+            op: sumex_core::FileDeltaOp::Upsert,
+            content: pipeline.as_bytes().to_vec(),
+        }];
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+
+        let pre_pr = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: extra.clone(),
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        let pre_ids: Vec<&str> = pre_pr.steps.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(pre_ids, vec!["ci"]);
+
+        let rel = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: extra.clone(),
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::Release],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        let rel_ids: Vec<&str> = rel.steps.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(rel_ids, vec!["ci", "cd", "rel"]);
+
+        let targeted = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: extra,
+                actor,
+                target_steps: vec!["rel".into()],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        let target_ids: Vec<&str> = targeted.steps.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(target_ids, vec!["rel"]);
+
+        // Wave-to-wave rescan: Wave 0 modifies generated.txt which invalidates Wave 1's cache key
+        let wave_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "wave-rescan",
+  steps: [
+    step("gen", { cache_policy: "disabled", command: ["sh", "-c", "cat seed.txt > generated.txt"], inputs: ["seed.txt"] }),
+    step("consume", { depends_on: ["gen"], command: ["sh", "-c", "grep -q V2 generated.txt"], inputs: ["generated.txt"] })
+  ]
+});"#;
+        let run_gen = |seed: &str| {
+            vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: wave_pipeline.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "seed.txt".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: seed.as_bytes().to_vec(),
+                },
+            ]
+        };
+        let wave_actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let r_v1 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: run_gen("V1\n"),
+                actor: wave_actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_v1.state, "FAILED");
+
+        let r_v2 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: run_gen("V2\n"),
+                actor: wave_actor,
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_v2.state, "PASSED");
+    }
+}

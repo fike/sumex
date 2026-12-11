@@ -1,0 +1,531 @@
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use sumex_runner::{
+    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner,
+    SandboxRunner, ToolchainCacheLayout,
+};
+use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
+use sumex_server::engine::pb;
+use tonic::transport::{Endpoint, Server};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+use ulid::Ulid;
+
+const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, ValueEnum)]
+enum WorkerRunnerBackend {
+    Local,
+    Overlay,
+    Firecracker,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "sumex-worker",
+    about = "Sumex Distributed Remote Worker Node (Pool A / Pool B Kata / Firecracker)"
+)]
+struct Args {
+    /// Unique worker ID (defaults to HOSTNAME or generated ULID)
+    #[arg(long, env = "SUMEX_WORKER_ID")]
+    worker_id: Option<String>,
+
+    /// Address to bind WorkerNodeService gRPC server
+    #[arg(
+        long,
+        env = "SUMEX_WORKER_LISTEN_ADDR",
+        default_value = "0.0.0.0:50052"
+    )]
+    listen_addr: SocketAddr,
+
+    /// Advertised gRPC URL reachable by Control Plane (e.g. http://10.0.0.10:50052)
+    #[arg(long, env = "SUMEX_WORKER_ADVERTISE_ENDPOINT")]
+    advertise_endpoint: Option<String>,
+
+    /// Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode)
+    #[arg(long, env = "SUMEX_CONTROL_PLANE_URL")]
+    control_plane_url: Option<String>,
+
+    /// Execution pool name advertised to the Control Plane
+    #[arg(long, env = "SUMEX_WORKER_POOL", default_value = "warm")]
+    pool: String,
+
+    /// Maximum concurrent step execution slots
+    #[arg(long, env = "SUMEX_WORKER_MAX_SLOTS", default_value_t = 4)]
+    max_slots: usize,
+
+    /// Advertised vCPU capacity for weighted step scheduling (defaults to cgroup/OS parallelism)
+    #[arg(long, env = "SUMEX_WORKER_CAPACITY_VCPUS")]
+    capacity_vcpus: Option<u32>,
+
+    /// Advertised memory capacity in MiB for weighted step scheduling (defaults to cgroup/host RAM)
+    #[arg(long, env = "SUMEX_WORKER_CAPACITY_MEMORY_MB")]
+    capacity_memory_mb: Option<u32>,
+
+    /// Local directory for worker L1 CAS blob cache
+    #[arg(long, env = "SUMEX_WORKER_DATA_DIR", default_value = ".sumex-worker")]
+    data_dir: PathBuf,
+
+    /// Persistent toolchain cache root directory (defaults to <data_dir>/toolchains)
+    #[arg(long, env = "SUMEX_WORKER_TOOLCHAINS_DIR")]
+    toolchains_dir: Option<PathBuf>,
+
+    /// Disable automatic GOCACHE/GOMODCACHE/MAVEN_OPTS/npm_config_cache injection
+    #[arg(long, env = "SUMEX_WORKER_NO_TOOLCHAIN_CACHE", default_value_t = false)]
+    no_toolchain_cache: bool,
+
+    /// Opt-in: share CARGO_TARGET_DIR across steps executed by this worker
+    #[arg(long, env = "SUMEX_WORKER_SHARE_CARGO_TARGET", default_value_t = false)]
+    share_cargo_target: bool,
+
+    /// Heartbeat interval in seconds
+    #[arg(long, env = "SUMEX_WORKER_HEARTBEAT_SECS", default_value_t = 5)]
+    heartbeat_secs: u64,
+
+    /// Maximum seconds to wait for in-flight steps to finish after SIGTERM drain starts
+    #[arg(long, env = "SUMEX_WORKER_DRAIN_TIMEOUT_SECS", default_value_t = 30)]
+    drain_timeout_secs: u64,
+
+    #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = WorkerRunnerBackend::Local)]
+    runner: WorkerRunnerBackend,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_BIN",
+        default_value = "/usr/local/bin/firecracker"
+    )]
+    fc_bin: PathBuf,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_KERNEL",
+        default_value = "/var/lib/sumex/fc/vmlinux"
+    )]
+    fc_kernel: PathBuf,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_ROOTFS",
+        default_value = "/var/lib/sumex/fc/rootfs.ext4"
+    )]
+    fc_rootfs: PathBuf,
+
+    #[arg(
+        long,
+        env = "SUMEX_FC_SNAPSHOT_DIR",
+        default_value = "/var/lib/sumex/fc-snaps"
+    )]
+    fc_snapshot_dir: PathBuf,
+
+    #[arg(long, env = "SUMEX_FC_SLOTS", default_value_t = 4)]
+    fc_slots: usize,
+}
+
+fn resolve_worker_id(explicit: Option<String>) -> String {
+    if let Some(id) = explicit
+        && !id.trim().is_empty()
+    {
+        return id;
+    }
+    if let Ok(host) = std::env::var("HOSTNAME")
+        && !host.trim().is_empty()
+    {
+        return host;
+    }
+    format!("worker-{}", Ulid::generate().to_string().to_lowercase())
+}
+
+fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {
+    if let Some(ep) = explicit
+        && !ep.trim().is_empty()
+    {
+        return ep;
+    }
+    if let Ok(pod_ip) = std::env::var("POD_IP")
+        && !pod_ip.trim().is_empty()
+    {
+        return format!("http://{}:{}", pod_ip.trim(), listen_addr.port());
+    }
+    let ip = if listen_addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        listen_addr.ip().to_string()
+    };
+    format!("http://{ip}:{}", listen_addr.port())
+}
+
+async fn connect_registry_client(
+    url: &str,
+) -> Result<
+    pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
+> {
+    let channel = Endpoint::from_shared(url.to_string())?
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await?;
+    Ok(
+        pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+    )
+}
+
+async fn register_with_retry(
+    cp_url: &str,
+    req: &pb::RegisterWorkerRequest,
+    node: &WorkerNodeServiceImpl,
+) -> Option<
+    pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
+> {
+    let mut attempt: u64 = 0;
+    loop {
+        if node.is_draining() {
+            return None;
+        }
+        attempt = attempt.saturating_add(1);
+        match connect_registry_client(cp_url).await {
+            Ok(mut client) => match client.register_worker(req.clone()).await {
+                Ok(_) => return Some(client),
+                Err(e) => warn!(attempt, error = %e, "register_worker RPC failed"),
+            },
+            Err(e) => {
+                if attempt <= 3 || attempt.is_multiple_of(10) {
+                    warn!(attempt, error = %e, control_plane = %cp_url, "connect control plane failed");
+                }
+            }
+        }
+        if node.is_draining() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis((attempt * 150).min(1500))).await;
+    }
+}
+
+fn build_worker_extra_env(
+    data_dir: &Path,
+    toolchains_dir: Option<&Path>,
+    disable_cache: bool,
+    share_cargo_target: bool,
+) -> Result<BTreeMap<String, String>> {
+    if disable_cache {
+        return Ok(BTreeMap::new());
+    }
+    let root = toolchains_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| data_dir.join("toolchains"));
+    let layout = ToolchainCacheLayout::initialize(&root)
+        .with_context(|| format!("initialize toolchain cache at {}", root.display()))?;
+    Ok(layout.env_overrides(share_cargo_target))
+}
+
+fn resolve_capacity_vcpus(
+    explicit: Option<u32>,
+    detected_parallelism: Option<usize>,
+    max_slots: usize,
+) -> u32 {
+    explicit
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            detected_parallelism
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&v| v > 0)
+        })
+        .unwrap_or_else(|| u32::try_from(max_slots.max(1)).unwrap_or(1))
+}
+
+fn parse_memory_capacity_mb(
+    explicit: Option<u32>,
+    cgroup_max_raw: Option<&str>,
+    meminfo_raw: Option<&str>,
+    max_slots: usize,
+) -> u32 {
+    if let Some(mb) = explicit.filter(|&v| v > 0) {
+        return mb;
+    }
+    if let Some(raw) = cgroup_max_raw.map(str::trim)
+        && raw != "max"
+        && let Ok(bytes) = raw.parse::<u64>()
+        && bytes > 0
+        && bytes < (1u64 << 50)
+    {
+        return u32::try_from((bytes / (1024 * 1024)).max(256)).unwrap_or(u32::MAX);
+    }
+    if let Some(meminfo) = meminfo_raw {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(tok) = rest.split_whitespace().next()
+                && let Ok(kb) = tok.parse::<u64>()
+                && kb > 0
+            {
+                return u32::try_from((kb / 1024).max(256)).unwrap_or(u32::MAX);
+            }
+        }
+    }
+    u32::try_from(max_slots.max(1))
+        .unwrap_or(1)
+        .saturating_mul(2048)
+}
+
+fn detect_worker_capacities(
+    explicit_vcpus: Option<u32>,
+    explicit_mem_mb: Option<u32>,
+    max_slots: usize,
+) -> (u32, u32) {
+    let par = std::thread::available_parallelism().ok().map(|n| n.get());
+    let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .ok();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    (
+        resolve_capacity_vcpus(explicit_vcpus, par, max_slots),
+        parse_memory_capacity_mb(
+            explicit_mem_mb,
+            cgroup_max.as_deref(),
+            meminfo.as_deref(),
+            max_slots,
+        ),
+    )
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let worker_id = resolve_worker_id(args.worker_id);
+    let advertise_endpoint = resolve_advertise_endpoint(args.advertise_endpoint, args.listen_addr);
+    let l1_cas = Arc::new(
+        L1CasStore::open(&args.data_dir)
+            .with_context(|| format!("open L1 CAS at {}", args.data_dir.display()))?,
+    );
+
+    let extra_env = build_worker_extra_env(
+        &args.data_dir,
+        args.toolchains_dir.as_deref(),
+        args.no_toolchain_cache,
+        args.share_cargo_target,
+    )?;
+
+    let inner_runner: Arc<dyn SandboxRunner> = match args.runner {
+        WorkerRunnerBackend::Local => {
+            if extra_env.is_empty() {
+                Arc::new(LocalIsolatedRunner)
+            } else {
+                Arc::new(LocalIsolatedRunner::with_extra_env(extra_env))
+            }
+        }
+        WorkerRunnerBackend::Overlay => {
+            if extra_env.is_empty() {
+                Arc::new(OverlayIsolatedRunner)
+            } else {
+                Arc::new(OverlayIsolatedRunner::with_extra_env(extra_env))
+            }
+        }
+        WorkerRunnerBackend::Firecracker => {
+            let cfg = FirecrackerConfig {
+                firecracker_bin: args.fc_bin.clone(),
+                kernel_path: args.fc_kernel.clone(),
+                rootfs_path: args.fc_rootfs.clone(),
+                snapshot_dir: args.fc_snapshot_dir.clone(),
+                pool_slots: args.fc_slots,
+                ..FirecrackerConfig::default()
+            };
+            let fc = FirecrackerRunner::new(cfg);
+            fc.ensure_snapshot().await?;
+            Arc::new(fc)
+        }
+    };
+
+    let backend_name = inner_runner.backend_name().to_string();
+    let node_svc = Arc::new(WorkerNodeServiceImpl::new(
+        worker_id.clone(),
+        inner_runner,
+        l1_cas.clone(),
+        args.max_slots,
+    ));
+
+    let grpc_svc =
+        pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(node_svc.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let (capacity_vcpus, capacity_memory_mb) =
+        detect_worker_capacities(args.capacity_vcpus, args.capacity_memory_mb, args.max_slots);
+
+    info!(
+        worker_id = %worker_id,
+        listen_addr = %args.listen_addr,
+        advertise_endpoint = %advertise_endpoint,
+        pool = %args.pool,
+        backend = %backend_name,
+        max_slots = args.max_slots,
+        capacity_vcpus = capacity_vcpus,
+        capacity_memory_mb = capacity_memory_mb,
+        control_plane_url = ?args.control_plane_url,
+        "starting sumex-worker"
+    );
+
+    let register_req = pb::RegisterWorkerRequest {
+        worker_id: worker_id.clone(),
+        endpoint: advertise_endpoint,
+        pool: args.pool.clone(),
+        backend: backend_name,
+        max_slots: args.max_slots.max(1) as u32,
+        capacity_vcpus,
+        capacity_memory_mb,
+    };
+
+    if let Some(cp_url) = args.control_plane_url.clone() {
+        let wid = worker_id;
+        let l1 = l1_cas.clone();
+        let node = node_svc.clone();
+        let hb_secs = args.heartbeat_secs.max(1);
+        let reg_req = register_req.clone();
+
+        tokio::spawn(async move {
+            // Brief yield so gRPC server binds before Control Plane dispatches to it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let Some(mut client) = register_with_retry(&cp_url, &reg_req, &node).await else {
+                return;
+            };
+            let mut interval = tokio::time::interval(Duration::from_secs(hb_secs));
+            loop {
+                interval.tick().await;
+                if node.is_draining() {
+                    break;
+                }
+                let hb_req = pb::HeartbeatRequest {
+                    worker_id: wid.clone(),
+                    active_slots: node.active_slots_count(),
+                    l1_cached_blobs: l1.blob_count(),
+                };
+                match client.heartbeat(hb_req).await {
+                    Ok(resp) if resp.get_ref().ok => {}
+                    _ => {
+                        if node.is_draining() {
+                            break;
+                        }
+                        let Some(new_client) = register_with_retry(&cp_url, &reg_req, &node).await
+                        else {
+                            break;
+                        };
+                        client = new_client;
+                    }
+                }
+            }
+        });
+    }
+
+    let drain_timeout = Duration::from_secs(args.drain_timeout_secs);
+    let cp_down = args.control_plane_url;
+    let node_down = node_svc;
+    Server::builder()
+        .add_service(grpc_svc)
+        .serve_with_shutdown(args.listen_addr, async move {
+            shutdown_signal().await;
+            node_down
+                .graceful_drain(cp_down.as_deref(), drain_timeout)
+                .await;
+        })
+        .await?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_worker_id_and_advertise_endpoint() {
+        assert_eq!(
+            resolve_worker_id(Some("custom-w1".into())),
+            "custom-w1".to_string()
+        );
+        assert!(!resolve_worker_id(Some("   ".into())).is_empty());
+
+        assert_eq!(
+            resolve_advertise_endpoint(
+                Some("http://10.0.0.5:50052".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://10.0.0.5:50052"
+        );
+        let fallback = resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap());
+        assert!(fallback.ends_with(":50059"));
+    }
+
+    #[test]
+    fn build_worker_extra_env_initializes_toolchains_and_respects_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_env = build_worker_extra_env(dir.path(), None, false, false).unwrap();
+        assert!(dir.path().join("toolchains/go-build").is_dir());
+        assert!(default_env.contains_key("GOCACHE"));
+        assert!(default_env.contains_key("MAVEN_OPTS"));
+        assert!(!default_env.contains_key("CARGO_TARGET_DIR"));
+
+        let custom_dir = dir.path().join("custom-tc");
+        let custom_env =
+            build_worker_extra_env(dir.path(), Some(&custom_dir), false, true).unwrap();
+        assert!(custom_dir.join("cargo-target").is_dir());
+        assert!(custom_env.contains_key("CARGO_TARGET_DIR"));
+
+        let disabled = build_worker_extra_env(dir.path(), None, true, true).unwrap();
+        assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn resolves_worker_resource_capacities_from_explicit_cgroup_and_meminfo() {
+        assert_eq!(resolve_capacity_vcpus(Some(12), Some(32), 4), 12);
+        assert_eq!(resolve_capacity_vcpus(Some(0), Some(16), 4), 16);
+        assert_eq!(resolve_capacity_vcpus(None, None, 6), 6);
+
+        assert_eq!(
+            parse_memory_capacity_mb(Some(8192), Some("1073741824\n"), None, 4),
+            8192
+        );
+        // cgroup v2 byte limit: 4 GiB
+        assert_eq!(
+            parse_memory_capacity_mb(None, Some("4294967296\n"), None, 4),
+            4096
+        );
+        // cgroup "max" falls back to /proc/meminfo MemTotal (16 GiB)
+        let meminfo = "MemTotal:       16777216 kB\nMemFree:         1024000 kB\n";
+        assert_eq!(
+            parse_memory_capacity_mb(None, Some("max\n"), Some(meminfo), 4),
+            16384
+        );
+        // Huge cgroup v1 unlimited sentinel (>= 1 TiB << 50) also falls back to meminfo
+        assert_eq!(
+            parse_memory_capacity_mb(None, Some("9223372036854771712\n"), Some(meminfo), 4),
+            16384
+        );
+        // No cgroup or meminfo falls back to 2048 MiB * max_slots
+        assert_eq!(parse_memory_capacity_mb(None, None, None, 3), 6144);
+    }
+}

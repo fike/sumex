@@ -1,0 +1,15 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+.sumex-data/
+.sumex-data-bench/
+.sumex-data-self/
+node_modules/
+/dist/
+sdks/typescript/dist/
+sdks/typescript/*.tgz
+mutants.out/
+mutants.out.old/
+*.sarif
+/.site-dist/

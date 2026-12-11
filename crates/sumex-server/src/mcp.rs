@@ -1,0 +1,944 @@
+use crate::engine::{PatchSubmission, SumexEngine};
+use crate::github::GitHubPoller;
+use crate::scheduler::PipelineScheduler;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::stream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::sync::Arc;
+use sumex_core::{FileDelta, FileDeltaOp};
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: String,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct HttpState {
+    pub engine: Arc<SumexEngine>,
+    pub github_poller: Option<Arc<GitHubPoller>>,
+    pub scheduler: Option<Arc<PipelineScheduler>>,
+}
+
+pub fn build_http_router(
+    engine: Arc<SumexEngine>,
+    github_poller: Option<Arc<GitHubPoller>>,
+    scheduler: Option<Arc<PipelineScheduler>>,
+) -> Router {
+    let state = HttpState {
+        engine,
+        github_poller,
+        scheduler,
+    };
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/audit/verify", get(audit_verify))
+        .route("/queue", get(queue_snapshot))
+        .route("/github/status", get(github_status))
+        .route("/scheduler/status", get(scheduler_status))
+        .route("/cluster/status", get(cluster_status))
+        .route("/runs/{run_id}", get(get_run_http))
+        .route("/runs/{run_id}/events", get(stream_run_events_sse))
+        .route("/admin/gc", post(run_gc))
+        .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
+        .with_state(state)
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "status": "ok", "service": "sumex-server", "version": "0.1.0" }))
+}
+
+async fn audit_verify(State(state): State<HttpState>) -> Json<Value> {
+    let audit = state.engine.audit_log.lock().await;
+    match audit.verify_chain() {
+        Ok((valid, entries)) => Json(json!({ "valid": valid, "entries": entries })),
+        Err(e) => Json(json!({ "valid": false, "error": e.to_string() })),
+    }
+}
+
+async fn queue_snapshot(State(state): State<HttpState>) -> Json<Value> {
+    let mq = state.engine.merge_queue.lock().await;
+    let (active, merged, rejected) = mq.snapshot();
+    Json(json!({ "active": active, "merged": merged, "rejected": rejected }))
+}
+
+async fn github_status(State(state): State<HttpState>) -> Json<Value> {
+    match &state.github_poller {
+        Some(p) => {
+            let t = p.telemetry.read().await.clone();
+            Json(json!({ "enabled": true, "telemetry": t }))
+        }
+        None => Json(json!({ "enabled": false })),
+    }
+}
+
+async fn scheduler_status(State(state): State<HttpState>) -> Json<Value> {
+    match &state.scheduler {
+        Some(s) => {
+            let t = s.telemetry.read().await.clone();
+            Json(json!({ "enabled": true, "telemetry": t }))
+        }
+        None => Json(json!({ "enabled": false })),
+    }
+}
+
+async fn cluster_status(State(state): State<HttpState>) -> Json<Value> {
+    match &state.engine.worker_registry {
+        Some(reg) => {
+            let snap = reg.snapshot();
+            Json(json!({ "enabled": true, "cluster": snap }))
+        }
+        None => Json(json!({ "enabled": false })),
+    }
+}
+
+async fn get_run_http(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    match state.engine.get_run(&run_id).await {
+        Ok(Some(run)) => Ok(Json(json!(run))),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, String)> {
+    use crate::engine::pb::run_event::Payload;
+    let payload = ev.payload.as_ref()?;
+    let (name, val) = match payload {
+        Payload::StepStarted(s) => (
+            "step_started",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": s.step_id,
+                "runner_backend": s.runner_backend,
+                "vm_boot_ms": s.vm_boot_ms,
+            }),
+        ),
+        Payload::StepFinished(f) => (
+            "step_finished",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": f.summary.as_ref().map(|s| s.step_id.as_str()).unwrap_or(""),
+                "duration_ms": f.summary.as_ref().map(|s| s.duration_ms).unwrap_or(0),
+                "exit_code": f.summary.as_ref().map(|s| s.exit_code).unwrap_or(-1),
+            }),
+        ),
+        Payload::DiagnosticsReady(d) => (
+            "diagnostics_ready",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": d.step_id,
+                "compression_ratio": d.compression_ratio,
+            }),
+        ),
+        Payload::PolicyEvaluated(p) => (
+            "policy_evaluated",
+            json!({
+                "run_id": ev.run_id,
+                "decision": p.policy.as_ref().map(|x| x.decision.as_str()).unwrap_or(""),
+                "risk_level": p.policy.as_ref().map(|x| x.risk_level.as_str()).unwrap_or(""),
+            }),
+        ),
+        Payload::RunCompleted(c) => (
+            "run_completed",
+            json!({
+                "run_id": ev.run_id,
+                "patch_to_feedback_ms": c.patch_to_feedback_ms,
+                "provenance_cas_hash": c.provenance_cas_hash,
+            }),
+        ),
+        Payload::LogChunk(l) => (
+            "log_chunk",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": l.step_id,
+                "is_stderr": l.is_stderr,
+                "bytes": l.chunk.len(),
+            }),
+        ),
+    };
+    Some((name, val.to_string()))
+}
+
+async fn stream_run_events_sse(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Response, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if let Ok(Some(run)) = state.engine.get_run(&run_id).await {
+        let data = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
+        let sse_stream = stream::once(async move {
+            Ok::<Event, Infallible>(Event::default().event("run_completed").data(data))
+        });
+        return Ok(Sse::new(sse_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+    let Some(rx) = state.engine.subscribe_events(&run_id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let sse_stream = stream::unfold((rx, false), |(mut rx, done)| async move {
+        if done {
+            return None;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let terminal = matches!(
+                        ev.payload,
+                        Some(crate::engine::pb::run_event::Payload::RunCompleted(_))
+                    );
+                    if let Some((ev_name, data)) = run_event_to_sse(&ev) {
+                        let event = Event::default().event(ev_name).data(data);
+                        return Some((Ok::<Event, Infallible>(event), (rx, terminal)));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Ok(Sse::new(sse_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+async fn run_gc(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    match state.engine.cas.gc(7 * 24 * 3600).await {
+        Ok(stats) => Ok(Json(json!({ "status": "ok", "gc": stats }))),
+        Err(e) => Ok(Json(json!({ "status": "error", "error": e.to_string() }))),
+    }
+}
+
+async fn handle_mcp_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    let initial = stream::once(async { Ok(Event::default().event("endpoint").data("/mcp")) });
+    Sse::new(initial).keep_alive(KeepAlive::default())
+}
+
+async fn handle_mcp_post(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(req): Json<JsonRpcRequest>,
+) -> Result<Json<JsonRpcResponse>, StatusCode> {
+    let engine = &state.engine;
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let id = req.id.clone().unwrap_or(Value::Null);
+    let resp = match req.method.as_str() {
+        "initialize" => ok_resp(
+            id,
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "sumex-mcp", "version": "0.1.0" }
+            }),
+        ),
+        "notifications/initialized" => ok_resp(id, json!({})),
+        "tools/list" => ok_resp(id, json!({ "tools": mcp_tool_definitions() })),
+        "tools/call" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
+            match dispatch_tool(engine, name, args).await {
+                Ok(payload) => ok_resp(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }],
+                        "structuredContent": payload,
+                        "isError": false
+                    }),
+                ),
+                Err(msg) => ok_resp(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }),
+                ),
+            }
+        }
+        other => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(json!({ "code": -32601, "message": format!("method not found: {other}") })),
+        },
+    };
+
+    Ok(Json(resp))
+}
+
+fn ok_resp(id: Value, result: Value) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: Some(result),
+        error: None,
+    }
+}
+
+async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<Value, String> {
+    match name {
+        "submit_patch" => {
+            let repo_id = args
+                .get("repo_id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing required field: repo_id")?
+                .to_string();
+            let base_commit = args
+                .get("base_commit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("HEAD")
+                .to_string();
+            let unified_diff = args
+                .get("unified_diff")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let mut extra_files = Vec::new();
+            if let Some(arr) = args.get("extra_files").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let path = item
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .ok_or("extra_files item missing path")?
+                        .to_string();
+                    let op = match item.get("op").and_then(|v| v.as_str()) {
+                        Some("delete") => FileDeltaOp::Delete,
+                        _ => FileDeltaOp::Upsert,
+                    };
+                    let content = item
+                        .get("content_utf8")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .as_bytes()
+                        .to_vec();
+                    extra_files.push(FileDelta { path, op, content });
+                }
+            }
+
+            let target_steps = args
+                .get("target_steps")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let actor_obj = args.get("actor");
+            let actor = sumex_policy::AuditActor {
+                kind: "AGENT".into(),
+                identity: actor_obj
+                    .and_then(|a| a.get("agent_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mcp-agent")
+                    .to_string(),
+                model_name: actor_obj
+                    .and_then(|a| a.get("model"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                model_version: None,
+                session_id: actor_obj
+                    .and_then(|a| a.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                origin_ref: actor_obj
+                    .and_then(|a| a.get("origin_ref"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            let speculative_queue = args
+                .get("speculative_queue")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let stages =
+                crate::engine::parse_stage_filter(args.get("stage").and_then(|v| v.as_str()))?;
+
+            let res = engine
+                .execute_patch(PatchSubmission {
+                    repo_id,
+                    base_commit,
+                    unified_diff,
+                    extra_files,
+                    actor,
+                    target_steps,
+                    stages,
+                    speculative_queue,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+
+            Ok(json!({
+                "run_id": res.run_id,
+                "state": res.state,
+                "virtual_tree_hash": res.virtual_tree_hash,
+                "patch_to_feedback_ms": res.patch_to_feedback_ms,
+                "policy": res.policy,
+                "steps": res.steps,
+                "provenance_cas_hash": res.provenance_cas_hash,
+                "eval_verdicts": res.eval_verdicts,
+                "diagnostics_available": !res.diagnostics.is_empty(),
+                "inline_diagnostics": res.diagnostics,
+            }))
+        }
+        "get_run_status" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing required field: run_id")?;
+            let run = engine
+                .get_run(run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("run '{run_id}' not found"))?;
+            Ok(json!({
+                "run_id": run.run_id,
+                "state": run.state,
+                "patch_to_feedback_ms": run.patch_to_feedback_ms,
+                "policy": run.policy,
+                "steps": run.steps,
+                "diagnostics_available": !run.diagnostics.is_empty(),
+            }))
+        }
+        "get_distilled_diagnostics" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or("missing required field: run_id")?;
+            let step_filter = args.get("step_id").and_then(|v| v.as_str());
+            let run = engine
+                .get_run(run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("run '{run_id}' not found"))?;
+            let diags: Vec<_> = run
+                .diagnostics
+                .into_iter()
+                .filter(|d| step_filter.map(|s| d.step_id == s).unwrap_or(true))
+                .collect();
+            Ok(json!({ "run_id": run_id, "diagnostics": diags }))
+        }
+        other => Err(format!("unknown MCP tool: {other}")),
+    }
+}
+
+fn mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "submit_patch",
+            "description": "Submit a unified diff / patch over a base_commit for sub-second speculative CI validation and distilled diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["repo_id", "base_commit", "unified_diff"],
+                "properties": {
+                    "repo_id": { "type": "string" },
+                    "base_commit": { "type": "string" },
+                    "unified_diff": { "type": "string" },
+                    "extra_files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "op"],
+                            "properties": {
+                                "path": { "type": "string" },
+                                "op": { "type": "string", "enum": ["upsert", "delete"] },
+                                "content_utf8": { "type": "string" }
+                            }
+                        }
+                    },
+                    "target_steps": { "type": "array", "items": { "type": "string" } },
+                    "stage": {
+                        "type": "string",
+                        "description": "Stage filter: pre_pr (default), post_merge, release, scheduled, eval, or all"
+                    }
+                }
+            }
+        },
+        {
+            "name": "get_run_status",
+            "description": "Fetch the current execution status, cache hit telemetry, and policy decision for a run.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "get_distilled_diagnostics",
+            "description": "Retrieve token-optimized structured JSON diagnostics with code context for failed steps.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "step_id": { "type": "string" },
+                    "max_diagnostics": { "type": "integer", "default": 10 }
+                }
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use sumex_core::CasStore;
+    use sumex_policy::{AuditLog, SecretVault};
+    use sumex_runner::LocalIsolatedRunner;
+    use tower::ServiceExt;
+
+    async fn mk_test_router(token: Option<&str>) -> (Router, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            token.map(String::from),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let sched = Arc::new(PipelineScheduler::new(engine.clone(), None, None));
+        (build_http_router(engine, None, Some(sched)), dir)
+    }
+
+    #[tokio::test]
+    async fn mcp_router_handles_health_auth_tools_and_submit_patch_with_cache() {
+        let (app, _dir) = mk_test_router(Some("secret-tok")).await;
+
+        // 1. /healthz & /cluster/status
+        let res = app
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let cluster_res = app
+            .clone()
+            .oneshot(Request::get("/cluster/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cluster_res.status(), StatusCode::OK);
+
+        // 2. Unauthorized /mcp
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Authorized submit_patch (cold -> hot CAS hit -> audit verify -> gc)
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "srv-test",
+  steps: [
+    step("ok", {
+      command: ["sh", "-c", "echo hi"],
+      inputs: ["src/**/*.rs"],
+      ast_early_cutoff: { enabled: true, languages: ["rust"] }
+    })
+  ]
+});"#;
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": pipeline },
+                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { 1 }\n" }
+                    ],
+                    "speculative_queue": true,
+                    "actor": { "agent_id": "test-agent", "session_id": "s1" }
+                }
+            }
+        })
+        .to_string();
+
+        let res1 = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(call_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1.status(), StatusCode::OK);
+        let bytes1 = axum::body::to_bytes(res1.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v1: Value = serde_json::from_slice(&bytes1).unwrap();
+        let sc1 = &v1["result"]["structuredContent"];
+        assert_eq!(sc1["state"], "PASSED");
+        assert_eq!(sc1["steps"][0]["cache_hit"], "NONE");
+        let run_id = sc1["run_id"].as_str().unwrap().to_string();
+
+        // Repeat identical patch -> EXACT_CAS hit
+        let res2 = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(call_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes2 = axum::body::to_bytes(res2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(
+            v2["result"]["structuredContent"]["steps"][0]["cache_hit"],
+            "EXACT_CAS"
+        );
+
+        // get_run_status
+        let status_body = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_run_status", "arguments": { "run_id": run_id } }
+        })
+        .to_string();
+        let res3 = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(status_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res3.status(), StatusCode::OK);
+
+        // /audit/verify should confirm 2 valid chained entries
+        let res4 = app
+            .clone()
+            .oneshot(Request::get("/audit/verify").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes4 = axum::body::to_bytes(res4.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v4: Value = serde_json::from_slice(&bytes4).unwrap();
+        assert_eq!(v4["valid"], true);
+        assert_eq!(v4["entries"], 2);
+
+        // initialize, notifications/initialized, tools/list, unknown method
+        for method in [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "unknown/method",
+        ] {
+            let body = json!({"jsonrpc": "2.0", "id": 9, "method": method}).to_string();
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::post("/mcp")
+                        .header("authorization", "Bearer secret-tok")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        // Body-only edit -> AST_EARLY_CUTOFF cache hit
+        let ast_body = json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem", "base_commit": "HEAD", "unified_diff": "",
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": pipeline },
+                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { let x = 1; x }\n" }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let rast = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ast_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bast = axum::body::to_bytes(rast.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let vast: Value = serde_json::from_slice(&bast).unwrap();
+        assert_eq!(
+            vast["result"]["structuredContent"]["steps"][0]["cache_hit"],
+            "AST_EARLY_CUTOFF"
+        );
+
+        for path in ["/queue", "/github/status"] {
+            let r = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        let gc_res = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/gc")
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gc_res.status(), StatusCode::OK);
+
+        // Failing step + get_distilled_diagnostics
+        let fail_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "fail-test",
+  steps: [step("fail", { command: ["sh", "-c", "echo 'error[E0308]: bad' >&2; exit 1"], flakiness: { retry_on_fail: true, max_retries: 1 } })]
+});"#;
+        let fail_body = json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem", "base_commit": "HEAD", "unified_diff": "",
+                    "extra_files": [{ "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": fail_pipeline }]
+                }
+            }
+        })
+        .to_string();
+        let rf = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(fail_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bf = axum::body::to_bytes(rf.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let vf: Value = serde_json::from_slice(&bf).unwrap();
+        assert_eq!(vf["result"]["structuredContent"]["state"], "FAILED");
+        let fail_run_id = vf["result"]["structuredContent"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let diag_body = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "get_distilled_diagnostics", "arguments": { "run_id": fail_run_id } }
+        })
+        .to_string();
+        let rd = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(diag_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd.status(), StatusCode::OK);
+
+        // Secret leak hard block
+        let fake_key = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let sec_body = json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem", "base_commit": "HEAD",
+                    "unified_diff": format!("diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+{fake_key}\n"),
+                    "speculative_queue": true
+                }
+            }
+        })
+        .to_string();
+        let rs = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(sec_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bs = axum::body::to_bytes(rs.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let vs: Value = serde_json::from_slice(&bs).unwrap();
+        assert_eq!(
+            vs["result"]["structuredContent"]["state"],
+            "BLOCKED_BY_POLICY"
+        );
+
+        let r_sched = app
+            .clone()
+            .oneshot(
+                Request::get("/scheduler/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sched.status(), StatusCode::OK);
+        let b_sched = axum::body::to_bytes(r_sched.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v_sched: Value = serde_json::from_slice(&b_sched).unwrap();
+        assert_eq!(v_sched["enabled"], true);
+
+        // REST run lookup & SSE event stream endpoints (auth + 404 + 200)
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/runs/{fail_run_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_missing = app
+            .clone()
+            .oneshot(
+                Request::get("/runs/run_does_not_exist")
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        let r_run = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/runs/{fail_run_id}"))
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_run.status(), StatusCode::OK);
+        let b_run = axum::body::to_bytes(r_run.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v_run: Value = serde_json::from_slice(&b_run).unwrap();
+        assert_eq!(v_run["state"], "FAILED");
+
+        let r_sse = app
+            .oneshot(
+                Request::get(format!("/runs/{fail_run_id}/events"))
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sse.status(), StatusCode::OK);
+        let b_sse = axum::body::to_bytes(r_sse.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8_lossy(&b_sse);
+        assert!(sse_text.contains("event: run_completed"));
+        assert!(sse_text.contains(&fail_run_id));
+    }
+}

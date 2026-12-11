@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+services:
+  sumex-server:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.server
+    image: sumex-server:local
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${SUMEX_GRPC_PORT:-50051}:50051" # gRPC ControlPlane + WorkerRegistry
+      - "${SUMEX_HTTP_PORT:-8080}:8080"   # REST + MCP Streamable HTTP/SSE
+    environment:
+      RUST_LOG: ${RUST_LOG:-info,sumex=info}
+      SUMEX_DATA_DIR: /var/lib/sumex
+      SUMEX_REPO_ROOT: ${SUMEX_CONTAINER_REPO_ROOT:-/workspace}
+      SUMEX_GRPC_ADDR: 0.0.0.0:50051
+      SUMEX_HTTP_ADDR: 0.0.0.0:8080
+      SUMEX_RUNNER: ${SUMEX_RUNNER:-local}
+      SUMEX_HYBRID_LOCAL_BACKEND: ${SUMEX_HYBRID_LOCAL_BACKEND:-local}
+      SUMEX_CONTROL_PLANE_ADVERTISE_URL: ${SUMEX_CONTROL_PLANE_ADVERTISE_URL:-http://sumex-server:50051}
+      SUMEX_AUTH_TOKEN:
+      GITHUB_TOKEN:
+      SUMEX_GITHUB_REPOS:
+      SUMEX_GITHUB_APP_ID:
+      SUMEX_GITHUB_APP_PRIVATE_KEY:
+      SUMEX_GITHUB_APP_INSTALLATION_ID:
+      SUMEX_EVAL_ENDPOINT:
+      SUMEX_EVAL_MODEL:
+      SUMEX_EVAL_API_KEY:
+    volumes:
+      - sumex-data:/var/lib/sumex
+      - ${SUMEX_HOST_REPO_ROOT:-..}:/workspace:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  sumex-worker:
+    profiles:
+      - distributed
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.worker
+    image: sumex-worker:local
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      sumex-server:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        export POD_IP="$${POD_IP:-$$(hostname -i | awk '{print $$1}')}"
+        exec /usr/local/bin/sumex-worker "$$@"
+      - --
+    environment:
+      RUST_LOG: ${RUST_LOG:-info,sumex=info}
+      SUMEX_CONTROL_PLANE_URL: http://sumex-server:50051
+      SUMEX_WORKER_LISTEN_ADDR: 0.0.0.0:50052
+      SUMEX_WORKER_POOL: ${SUMEX_WORKER_POOL:-warm}
+      SUMEX_WORKER_MAX_SLOTS: ${SUMEX_WORKER_MAX_SLOTS:-4}
+      SUMEX_RUNNER: ${SUMEX_WORKER_RUNNER:-local}
+    volumes:
+      - /var/lib/sumex-worker
+
+volumes:
+  sumex-data:

@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY . .
+
+RUN cargo build --release --locked -p sumex-server --bin sumex-worker
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+
+LABEL org.opencontainers.image.title="sumex-worker" \
+      org.opencontainers.image.description="Sumex Distributed Remote Execution Worker (L1 CAS + Sandbox Runner)" \
+      org.opencontainers.image.source="https://github.com/fike/sumex" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    fuse-overlayfs \
+    git \
+    libc-bin \
+    procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && ldconfig \
+    && git config --system --add safe.directory '*' \
+    && groupadd --gid 10001 sumex \
+    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/sumex-worker --create-home --shell /bin/bash sumex \
+    && mkdir -p /var/lib/sumex-worker/toolchains \
+    && chown -R 10001:10001 /var/lib/sumex-worker
+
+COPY --from=builder /src/target/release/sumex-worker /usr/local/bin/sumex-worker
+
+ENV HOME=/var/lib/sumex-worker \
+    SUMEX_WORKER_DATA_DIR=/var/lib/sumex-worker \
+    SUMEX_WORKER_LISTEN_ADDR=0.0.0.0:50052
+
+EXPOSE 50052
+
+USER 10001:10001
+
+WORKDIR /var/lib/sumex-worker
+
+ENTRYPOINT ["/usr/local/bin/sumex-worker"]

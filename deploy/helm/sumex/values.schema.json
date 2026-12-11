@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "controlPlane": {
+      "type": "object",
+      "required": ["runner", "service"],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 },
+        "runner": {
+          "type": "string",
+          "enum": ["local", "overlay", "cluster", "hybrid", "k8s-sandbox"]
+        },
+        "hybrid": {
+          "type": "object",
+          "properties": {
+            "localSlots": { "type": "integer", "minimum": 1 },
+            "localBackend": { "type": "string", "enum": ["local", "overlay"] },
+            "queueForAutoscaler": { "type": "boolean" }
+          }
+        },
+        "service": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+            "grpcPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        }
+      }
+    },
+    "workerPool": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 0 },
+        "runner": { "type": "string", "enum": ["local", "overlay"] },
+        "maxSlots": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "kataPool": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "warmReplicas": { "type": "integer", "minimum": 0 },
+        "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    }
+  }
+}
