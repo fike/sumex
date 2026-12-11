@@ -152,7 +152,10 @@ impl FirecrackerRunner {
             std::fs::create_dir_all(parent)?;
         }
 
-        let api_sock = PathBuf::from(format!("/tmp/sumex-fc-init-{slot_id}-{}.sock", Ulid::new()));
+        let api_sock = PathBuf::from(format!(
+            "/tmp/sumex-fc-init-{slot_id}-{}.sock",
+            Ulid::generate()
+        ));
         let vsock_path = self.snap_vsock_path(slot_id);
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
@@ -281,7 +284,10 @@ impl SandboxRunner for FirecrackerRunner {
         let slot_id = guard.slot_id;
         self.ensure_slot_snapshot(slot_id).await?;
 
-        let api_sock = PathBuf::from(format!("/tmp/sumex-fc-run-{slot_id}-{}.sock", Ulid::new()));
+        let api_sock = PathBuf::from(format!(
+            "/tmp/sumex-fc-run-{slot_id}-{}.sock",
+            Ulid::generate()
+        ));
         let vsock_path = self.snap_vsock_path(slot_id);
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);

@@ -50,7 +50,7 @@ serde-saphyr = { version = "3.0", default-features = false, features = ["deseria
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 sha2 = "0.11"
 hex = "0.4"
-ulid = "1.2"
+ulid = "3.0"
 
 # DSL (TypeScript -> JS -> Sandbox)
 oxc_allocator = "=0.140.0"
