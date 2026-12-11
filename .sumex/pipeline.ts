@@ -65,8 +65,33 @@ export default definePipeline({
     }),
     step("sast-uirapia", {
       command: ["uirapia", "scan", "."],
-      inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
+      inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*", "site/**/*"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
+    }),
+    step("verify-site", {
+      command: ["./deploy/scripts/test-site-build.sh"],
+      inputs: [
+        "site/**/*",
+        "docs/**/*",
+        "deploy/scripts/build-site.sh",
+        "deploy/scripts/publish-gh-pages.sh",
+        "deploy/scripts/test-site-build.sh",
+      ],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
+    }),
+    step("publish-gh-pages", {
+      stage: "post_merge",
+      depends_on: ["verify-site", "sast-uirapia"],
+      cache_policy: "disabled",
+      env_allowlist: ["SUMEX_PAGES_REMOTE", "SUMEX_PAGES_BRANCH", "SSH_AUTH_SOCK"],
+      command: ["./deploy/scripts/publish-gh-pages.sh"],
+      inputs: [
+        "site/**/*",
+        "docs/**/*",
+        "deploy/scripts/build-site.sh",
+        "deploy/scripts/publish-gh-pages.sh",
+      ],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("audit-rustsec", {
       command: ["cargo", "audit"],

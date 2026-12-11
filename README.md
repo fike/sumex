@@ -242,9 +242,13 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 - **Release Packaging & Installation:** `./deploy/scripts/package-release.sh v0.1.0 && gh release create v0.1.0 dist/sumex-v0.1.0-* dist/SHA256SUMS --generate-notes` builds locked release binaries (`sumex`, `sumex-server`, `sumex-worker`) into `dist/` with consolidated `SHA256SUMS` manifests for [`deploy/scripts/install.sh`](deploy/scripts/install.sh) and `cargo-binstall`.
 
 ## Documentation & Benchmarks
+- [Documentation Hub (Diátaxis)](docs/README.md) — Quickstart tutorial, GitHub App & MCP setup, Kubernetes/Helm guides, TypeScript SDK & API references, and engine architecture.
 - [RFC-001: Architecture, Hypotheses & Protocols](docs/RFC-001.md)
+- [RFC-002: Distributed Workers & Multi-Tier Kubernetes](docs/RFC-002-DISTRIBUTED-K8S.md)
 - [CharlesCD Polyglot Benchmark: Sumex vs GitHub Actions](docs/BENCHMARK-CHARLESCD.md)
 - [Contributing & Quality Gates](CONTRIBUTING.md)
+
+Run `./deploy/scripts/build-site.sh` to assemble the static landing page (`site/`) and `mdBook` portal into `.site-dist/docs/`; Sumex automatically deploys updates to `gh-pages` in the `post_merge` stage of [`.sumex/pipeline.ts`](.sumex/pipeline.ts).
 
 ---
 Licensed under the [Apache License 2.0](LICENSE).
