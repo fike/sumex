@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+.git
+.github
+/deploy
+/docs
+/sdks
+/target
+/dist
+/node_modules
+/mutants.out
+/mutants.out.old
+.sumex-data*
+*.db
+*.db-shm
+*.db-wal
+*.sarif
+*.pem
+*.key
+.env
+.env.*

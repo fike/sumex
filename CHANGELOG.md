@@ -10,12 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Containerized server & Compose distribution: SHA-pinned multi-stage [deploy/docker/Dockerfile.server](deploy/docker/Dockerfile.server), `.dockerignore`, hardened non-root UID `10001` worker/server images, [deploy/.env.example](deploy/.env.example), and single-node + `--profile distributed` [deploy/docker-compose.yml](deploy/docker-compose.yml) verified by `deploy/scripts/test-docker-compose.sh`.
 - Verified release installer ([deploy/scripts/install.sh](deploy/scripts/install.sh)) with mandatory fail-closed SHA-256 verification, consolidated `dist/SHA256SUMS` generation in `package-release.sh`, complete workspace crate metadata, and `cargo-binstall` support for `sumex-cli` and `sumex-server`.
 - Multi-tier Kubernetes execution (`--runner cluster` and `--runner hybrid`) with Tier 0 local fast-path, Pool A L1 CAS delta sync + consistent hashing spillover, and Pool B zero-trust Kata Cloud Hypervisor `SandboxWarmPool` integration.
 - Live per-step GitHub Check Runs (`queued` -> `in_progress` -> `completed` / `skipped` / `cancelled`) with ANSI-cleaned, secret-redacted expandable console logs from CAS.
 - OpenSSF Scorecard workflow (`scorecard.yml`), Dependabot ecosystem coverage, `deny.toml` supply-chain policy, SHA-pinned container digests, and governance docs (`SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `NOTICE`).
 
 ### Fixed
+- Preserved/normalized trailing newlines in `VirtualWorkspace::materialize` and `sumex run`/`watch` so `unified_diff` patches without a trailing `\n` apply cleanly with `git apply`.
 - Migrated YAML workflow import parsing from unmaintained `serde_yaml` to `serde-saphyr` and upgraded `sqlx` to `0.9` to resolve RustSec advisories (`RUSTSEC-2026-0459`, `RUSTSEC-2024-0449`).
 
 ### Changed

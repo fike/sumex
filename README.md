@@ -90,6 +90,19 @@ cargo build --release --locked -p sumex-cli -p sumex-server
 ./target/release/sumex import-gha --workflow .github/workflows/ci.yml
 ```
 
+### Docker & Docker Compose
+Run the hardened non-root control plane (`sumex-server` + `sumex` CLI) standalone or with horizontally scaled remote workers (`--profile distributed`):
+
+```bash
+# Standalone control plane (HTTP/MCP :8080, gRPC :50051)
+docker compose -f deploy/docker-compose.yml up -d --build
+
+# Distributed cluster (1 control plane + 2 remote workers via hybrid spillover)
+SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml --profile distributed up -d --build --scale sumex-worker=2
+```
+
+See [deploy/.env.example](deploy/.env.example) for optional runtime overrides (`SUMEX_AUTH_TOKEN`, `SUMEX_GITHUB_REPOS`, `SUMEX_RUNNER`).
+
 ---
 
 ## Authoring `.sumex/pipeline.ts`
@@ -213,7 +226,7 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 
 ## Operations & Releases
 
-- **Deployment Manifests:** Production templates are provided for systemd ([deploy/systemd/sumex-server.service](deploy/systemd/sumex-server.service)), rootless OCI workers ([deploy/docker/Dockerfile.worker](deploy/docker/Dockerfile.worker)), and multi-tier Kubernetes clusters ([deploy/k8s/sumex-multi-tier.yaml](deploy/k8s/sumex-multi-tier.yaml)).
+- **Deployment Manifests:** Production templates are provided for systemd ([deploy/systemd/sumex-server.service](deploy/systemd/sumex-server.service)), hardened non-root OCI images ([deploy/docker/Dockerfile.server](deploy/docker/Dockerfile.server) and [deploy/docker/Dockerfile.worker](deploy/docker/Dockerfile.worker)), Docker Compose ([deploy/docker-compose.yml](deploy/docker-compose.yml)), and multi-tier Kubernetes clusters ([deploy/k8s/sumex-multi-tier.yaml](deploy/k8s/sumex-multi-tier.yaml)).
 - **Release Packaging & Installation:** `./deploy/scripts/package-release.sh v0.1.0 && gh release create v0.1.0 dist/sumex-v0.1.0-* dist/SHA256SUMS --generate-notes` builds locked release binaries (`sumex`, `sumex-server`, `sumex-worker`) into `dist/` with consolidated `SHA256SUMS` manifests for [`deploy/scripts/install.sh`](deploy/scripts/install.sh) and `cargo-binstall`.
 
 ## Documentation & Benchmarks
