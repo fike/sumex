@@ -1,0 +1,312 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+:root {
+  --sumex-font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --sumex-font-body: "Work Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --sumex-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html.light,
+html.rust {
+  color-scheme: light;
+  --sumex-rule-strong: #0f172a;
+  --sumex-backdrop: rgb(15 23 42 / 0.74);
+  --sumex-code-bg: #e2e8f0;
+  --bg: #f4f6f9;
+  --fg: #0f172a;
+  --sidebar-bg: #eaeef4;
+  --sidebar-fg: #0f172a;
+  --sidebar-non-existant: #475569;
+  --sidebar-active: #0369a1;
+  --sidebar-spacer: #cbd5e1;
+  --scrollbar: #64748b;
+  --icons: #334155;
+  --icons-hover: #0369a1;
+  --links: #0369a1;
+  --inline-code-color: #0369a1;
+  --theme-popup-bg: #ffffff;
+  --theme-popup-border: #cbd5e1;
+  --theme-hover: #e0f2fe;
+  --quote-bg: #ffffff;
+  --quote-border: #0369a1;
+  --table-border-color: #cbd5e1;
+  --table-header-bg: #eaeef4;
+  --table-alternate-bg: #ffffff;
+  --searchbar-border-color: #cbd5e1;
+  --searchbar-bg: #ffffff;
+  --searchbar-fg: #0f172a;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #0369a1;
+  --searchresults-border-color: #cbd5e1;
+  --searchresults-li-bg: #ffffff;
+  --search-mark-bg: #bae6fd;
+}
+
+html.coal,
+html.navy,
+html.ayu {
+  color-scheme: dark;
+  --sumex-rule-strong: #cbd5e1;
+  --sumex-backdrop: rgb(3 7 18 / 0.82);
+  --sumex-code-bg: #172033;
+  --bg: #090d16;
+  --fg: #e5edf8;
+  --sidebar-bg: #111827;
+  --sidebar-fg: #e5edf8;
+  --sidebar-non-existant: #64748b;
+  --sidebar-active: #38bdf8;
+  --sidebar-spacer: #1e293b;
+  --scrollbar: #475569;
+  --icons: #94a3b8;
+  --icons-hover: #38bdf8;
+  --links: #38bdf8;
+  --inline-code-color: #38bdf8;
+  --theme-popup-bg: #111827;
+  --theme-popup-border: #1e293b;
+  --theme-hover: #0c2438;
+  --quote-bg: #111827;
+  --quote-border: #38bdf8;
+  --table-border-color: #1e293b;
+  --table-header-bg: #172033;
+  --table-alternate-bg: #111827;
+  --searchbar-border-color: #1e293b;
+  --searchbar-bg: #111827;
+  --searchbar-fg: #e5edf8;
+  --searchbar-shadow-color: transparent;
+  --searchresults-header-fg: #38bdf8;
+  --searchresults-border-color: #1e293b;
+  --searchresults-li-bg: #111827;
+  --search-mark-bg: #0c2438;
+}
+
+body {
+  font-family: var(--sumex-font-body);
+}
+
+h1,
+h2,
+h3,
+.menu-title {
+  font-family: var(--sumex-font-display);
+  letter-spacing: -0.02em;
+}
+
+code,
+pre,
+td {
+  font-variant-numeric: tabular-nums;
+}
+
+code,
+pre {
+  font-family: var(--sumex-font-mono);
+}
+
+:not(pre) > .hljs,
+p code,
+li code,
+td code,
+th code {
+  background-color: var(--sumex-code-bg);
+  color: var(--inline-code-color);
+}
+
+.sumex-home-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2rem;
+  padding: 0.25rem 0.65rem;
+  margin-inline-end: 0.45rem;
+  border: 1px solid var(--sidebar-spacer);
+  font-family: var(--sumex-font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--links);
+  text-decoration: none;
+  vertical-align: middle;
+}
+
+.sumex-home-link:hover {
+  background: var(--theme-hover);
+  border-color: var(--links);
+}
+
+.sumex-home-link:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+/* Click-to-zoom SVG Chart Lightbox (Native <dialog>) */
+.sumex-chart-figure {
+  margin: 1.5rem 0;
+  border: 1px solid var(--sumex-rule-strong);
+  background: var(--theme-popup-bg);
+}
+
+.sumex-chart-figure:hover {
+  border-color: var(--links);
+}
+
+.sumex-chart-trigger {
+  display: block;
+  inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+  text-align: start;
+}
+
+.sumex-chart-trigger img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  margin: 0;
+}
+
+.sumex-chart-trigger:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+.sumex-chart-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.55rem 0.85rem;
+  border-block-start: 1px solid var(--sidebar-spacer);
+  background: var(--sidebar-bg);
+  font-family: var(--sumex-font-mono);
+  font-size: 0.78rem;
+  color: var(--icons);
+}
+
+.sumex-chart-hint {
+  color: var(--links);
+  font-weight: 600;
+}
+
+.sumex-zoom-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.sumex-zoom-dialog::backdrop {
+  background: var(--sumex-backdrop);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.sumex-zoom-dialog {
+  inline-size: min(95dvw, 76rem);
+  max-inline-size: 76rem;
+  max-block-size: 92dvh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--sumex-rule-strong);
+  background: var(--theme-popup-bg);
+  color: var(--fg);
+}
+
+.sumex-zoom-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.sumex-zoom-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  padding: 0.75rem 1rem;
+  border-block-end: 1px solid var(--sidebar-spacer);
+  background: var(--sidebar-bg);
+}
+
+.sumex-zoom-title {
+  margin: 0;
+  font-family: var(--sumex-font-mono);
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.sumex-zoom-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-inline-start: auto;
+}
+
+.sumex-zoom-close-form {
+  margin: 0;
+}
+
+.sumex-zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 2rem;
+  min-block-size: 2rem;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--sidebar-spacer);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--sumex-font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.sumex-zoom-btn:hover {
+  border-color: var(--sumex-rule-strong);
+  background: var(--theme-hover);
+}
+
+.sumex-zoom-btn[aria-pressed="true"] {
+  border-color: var(--links);
+  background: var(--theme-hover);
+  color: var(--links);
+}
+
+.sumex-zoom-btn:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+.sumex-zoom-stage {
+  overflow: auto;
+  flex: 1 1 auto;
+  padding: 1rem;
+  background: var(--bg);
+  cursor: zoom-in;
+}
+
+.sumex-zoom-stage[data-magnified="true"] {
+  cursor: zoom-out;
+}
+
+.sumex-zoom-img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  margin: 0 auto;
+}
+
+.sumex-zoom-stage[data-magnified="true"] .sumex-zoom-img {
+  inline-size: 150%;
+  max-inline-size: none;
+}
+
+@media (forced-colors: active) {
+  .sumex-home-link,
+  .sumex-chart-figure,
+  .sumex-zoom-dialog,
+  .sumex-zoom-btn {
+    border-color: ButtonText;
+  }
+}
