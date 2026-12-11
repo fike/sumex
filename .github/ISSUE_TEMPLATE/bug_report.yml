@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Bug Report
+description: Report a reproducible crash, caching mismatch, sandbox issue, or server/CLI bug in Sumex.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **Sumex**! Please write bug reports in **English**.
+        If this issue involves a security vulnerability in Sumex, stop and use **Private Vulnerability Reporting** per `SECURITY.md`.
+  - type: input
+    id: version
+    attributes:
+      label: Sumex Version & Environment
+      description: Output of `sumex --version`, OS, kernel version, and runner mode (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`).
+      placeholder: "sumex 0.1.0 (Linux x86_64, runner=hybrid)"
+    validations:
+      required: true
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Crate / Component
+      options:
+        - crates/sumex-core (DAG planner, CAS, AST Early Cutoff, merge queue)
+        - crates/sumex-dsl (oxc + rquickjs `.sumex/pipeline.ts` evaluator)
+        - crates/sumex-runner (local, overlay, Firecracker runners)
+        - crates/sumex-distill (compiler/test log distillers & LLM evals)
+        - crates/sumex-policy (PolicyEngine guardrails, SecretVault, SLSA, audit log)
+        - crates/sumex-server (MCP, gRPC, GitHub poller, Kubernetes cluster workers)
+        - crates/sumex-cli (CLI commands, TUI, import-gha)
+        - sdks/typescript (`@sumex/sdk`)
+        - deploy/ or docs/
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Commands, `.sumex/pipeline.ts` snippet, or patch diff triggering the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Include relevant logs or server output (redact any tokens or secrets).
+    validations:
+      required: true
+  - type: checkboxes
+    id: triage_checks
+    attributes:
+      label: Preflight Checks
+      options:
+        - label: I confirmed this is NOT an undisclosed security vulnerability (otherwise report privately per SECURITY.md).
+          required: true

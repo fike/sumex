@@ -13,9 +13,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94"
 license = "Apache-2.0"
-repository = "https://github.com/sumex-dev/sumex"
+repository = "https://github.com/fike/sumex"
+readme = "README.md"
 authors = ["Sumex Contributors"]
+keywords = ["ci", "cd", "mcp", "ai-agents", "sandbox"]
+categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal crates
@@ -41,9 +45,9 @@ prost = "0.14.6"
 
 # Storage & Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_yaml = "0.9"
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 sha2 = "0.10"
 hex = "0.4"
 ulid = "1.2"

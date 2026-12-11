@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/fike/sumex/security/advisories/new
+    about: Please DO NOT report security vulnerabilities in public issues. Report them privately via GitHub Security Advisories per SECURITY.md.
+  - name: Architecture & Benchmarks
+    url: https://github.com/fike/sumex/tree/main/docs
+    about: Read RFC-001, RFC-002 (Multi-Tier K8s), and published CharlesCD benchmarks before opening an issue.

@@ -760,7 +760,7 @@ impl GitHubPoller {
                 // Build rich Markdown evidence (table + collapsible raw logs pulled from CAS)
                 let evidence_md = self.build_evidence_markdown(&res, pr.number).await;
 
-                // Post/update a single PR evidence comment on GitHub (zero public URL required on bogano!)
+                // Post/update a single PR evidence comment on GitHub (zero public URL required on the runner host!)
                 // and use its GitHub html_url as `target_url` so "Details" works on every Commit Status.
                 let evidence_url = self
                     .upsert_pr_evidence_comment(repo, pr.number, &evidence_md)

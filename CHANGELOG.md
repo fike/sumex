@@ -1,0 +1,28 @@
+# Changelog
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+All notable changes to Sumex are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Multi-tier Kubernetes execution (`--runner cluster` and `--runner hybrid`) with Tier 0 local fast-path, Pool A L1 CAS delta sync + consistent hashing spillover, and Pool B zero-trust Kata Cloud Hypervisor `SandboxWarmPool` integration.
+- Live per-step GitHub Check Runs (`queued` -> `in_progress` -> `completed` / `skipped` / `cancelled`) with ANSI-cleaned, secret-redacted expandable console logs from CAS.
+- OpenSSF Scorecard workflow (`scorecard.yml`), Dependabot ecosystem coverage, `deny.toml` supply-chain policy, SHA-pinned container digests, and governance docs (`SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, `NOTICE`).
+
+### Fixed
+- Migrated YAML workflow import parsing from unmaintained `serde_yaml` to `serde-saphyr` and upgraded `sqlx` to `0.9` to resolve RustSec advisories (`RUSTSEC-2026-0459`, `RUSTSEC-2024-0449`).
+
+### Changed
+- Extracted host-specific operational Ansible playbooks into a separate repository (`sumex-ops`) and standardized all GitHub outputs, documentation, and benchmark SVG assets in English.
+
+## [0.1.0] - 2026-12-08
+
+### Added
+- Core speculative CI/CD engine (`sumex-core`, `sumex-dsl`, `sumex-runner`, `sumex-distill`, `sumex-policy`, `sumex-server`, `sumex-cli`, and `@sumex/sdk`).
+- Embedded `oxc` + `rquickjs` TypeScript pipeline evaluation, SHA-256 CAS + `tree-sitter` Rust/TypeScript AST Early Cutoff, speculative OCC merge queue, and SLSA v1.0 provenance + hash-chained audit logs.
+- GitHub App RS256 JWT + outbound `ETag` poller supporting PRs, default-branch CI/CD pushes, release tags, and Checks API inline diff annotations.
