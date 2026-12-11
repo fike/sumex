@@ -2,6 +2,7 @@ import { definePipeline, step } from "@sumex/sdk";
 
 export default definePipeline({
   name: "sumex-self-ci",
+  schedule: { cron: "20 14 * * 0" },
   steps: [
     step("fmt", {
       command: ["cargo", "fmt", "--all", "--", "--check"],
@@ -66,6 +67,23 @@ export default definePipeline({
       command: ["uirapia", "scan", "."],
       inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
+    }),
+    step("audit-rustsec", {
+      command: ["cargo", "audit"],
+      inputs: ["Cargo.toml", "Cargo.lock"],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
+    }),
+    step("ossf-scorecard", {
+      stage: "scheduled",
+      command: ["./deploy/scripts/run-scorecard.sh"],
+      inputs: [
+        "LICENSE",
+        "SECURITY.md",
+        ".github/dependabot.yml",
+        "deploy/**/*",
+        ".sumex/pipeline.ts",
+      ],
+      resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
     }),
     step("package-release-verify", {
       stage: "release",
