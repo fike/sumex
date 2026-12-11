@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+nameOverride: ""
+fullnameOverride: ""
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+controlPlane:
+  replicas: 1
+  image:
+    repository: ghcr.io/fike/sumex-server
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  # Execution mode: local | overlay | cluster | hybrid | k8s-sandbox
+  runner: hybrid
+  clusterPool: warm
+  hybrid:
+    localSlots: 4
+    localBackend: local
+    queueForAutoscaler: false
+
+  gc:
+    intervalSecs: 3600
+    maxAgeSecs: 604800
+  schedulerTickSecs: 30
+
+  auth:
+    # Prefer referencing an existing Kubernetes Secret with key `auth-token`.
+    existingSecret: ""
+    secretKey: auth-token
+    # Only used if existingSecret is empty and a non-empty token is supplied at install time.
+    token: ""
+
+  github:
+    repos: []
+    pollSecs: 15
+    perStepChecks: true
+    detailsBaseUrl: ""
+    existingSecret: ""
+    tokenKey: github-token
+    appId: ""
+    appInstallationId: ""
+    appPrivateKeyKey: github-app.pem
+
+  eval:
+    endpoint: ""
+    model: default-judge
+    existingSecret: ""
+    apiKeyKey: eval-api-key
+
+  service:
+    type: ClusterIP
+    grpcPort: 50051
+    httpPort: 8080
+    annotations: {}
+
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: sumex.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 20Gi
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+
+  podSecurityContext:
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    capabilities:
+      drop:
+        - ALL
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+workerPool:
+  enabled: true
+  replicas: 2
+  image:
+    repository: ghcr.io/fike/sumex-worker
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+
+  pool: warm
+  runner: local
+  maxSlots: 4
+  heartbeatSecs: 5
+  drainTimeoutSecs: 30
+  terminationGracePeriodSeconds: 45
+  shareCargoTarget: false
+  cacheSizeLimit: 10Gi
+
+  autoscaling:
+    hpa:
+      enabled: false
+      minReplicas: 2
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 75
+    keda:
+      enabled: false
+      minReplicaCount: 1
+      maxReplicaCount: 16
+      pollingInterval: 5
+      cooldownPeriod: 60
+      targetQueuedSteps: "2"
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+
+  podSecurityContext:
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    privileged: false
+    allowPrivilegeEscalation: false
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    capabilities:
+      drop:
+        - ALL
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+kataPool:
+  enabled: false
+  warmReplicas: 2
+  runtimeClassName: kata-clh-runtime-rs
+  workerPort: 50052
+  networkPolicyManagement: Managed
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+
+networkPolicy:
+  enabled: false

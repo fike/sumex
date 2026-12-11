@@ -1,0 +1,95 @@
+{{- if .Values.kataPool.enabled -}}
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: {{ include "sumex.fullname" . }}-kata-template
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: kata-pool
+spec:
+  networkPolicyManagement: {{ .Values.kataPool.networkPolicyManagement }}
+  networkPolicy:
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels:
+                app.kubernetes.io/name: {{ include "sumex.name" . }}
+                app.kubernetes.io/instance: {{ .Release.Name }}
+                app.kubernetes.io/component: control-plane
+        ports:
+          - protocol: TCP
+            port: {{ .Values.kataPool.workerPort }}
+    egress:
+      - to:
+          - podSelector:
+              matchLabels:
+                app.kubernetes.io/name: {{ include "sumex.name" . }}
+                app.kubernetes.io/instance: {{ .Release.Name }}
+                app.kubernetes.io/component: control-plane
+        ports:
+          - protocol: TCP
+            port: {{ .Values.controlPlane.service.grpcPort }}
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "sumex.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: kata-pool
+    spec:
+      runtimeClassName: {{ .Values.kataPool.runtimeClassName | quote }}
+      securityContext:
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sumex-worker
+          image: {{ include "sumex.image" (dict "image" .Values.workerPool.image "appVersion" .Chart.AppVersion) | quote }}
+          imagePullPolicy: {{ .Values.workerPool.image.pullPolicy }}
+          args:
+            - "--listen-addr=0.0.0.0:{{ .Values.kataPool.workerPort }}"
+            - "--data-dir=/var/lib/sumex-worker"
+            - "--runner=local"
+            - "--max-slots=1"
+          ports:
+            - name: worker-grpc
+              containerPort: {{ .Values.kataPool.workerPort }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: worker-grpc
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          resources:
+            {{- toYaml .Values.kataPool.resources | nindent 12 }}
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: l1-cas
+              mountPath: /var/lib/sumex-worker
+      volumes:
+        - name: l1-cas
+          emptyDir: {}
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: {{ include "sumex.fullname" . }}-kata-pool
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: kata-pool
+spec:
+  replicas: {{ .Values.kataPool.warmReplicas }}
+  sandboxTemplateRef:
+    name: {{ include "sumex.fullname" . }}-kata-template
+{{- end }}

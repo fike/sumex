@@ -1,0 +1,29 @@
+{{- if and .Values.networkPolicy.enabled .Values.workerPool.enabled -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "sumex.fullname" . }}-worker-isolation
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sumex.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker-pool
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: control-plane
+      ports:
+        - protocol: TCP
+          port: 50052
+{{- end }}

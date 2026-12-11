@@ -63,6 +63,18 @@ cargo binstall sumex-cli
 cargo binstall sumex-server
 ```
 
+For IDE autocompletion and type checking on `.sumex/pipeline.ts`:
+
+```bash
+npm install -D @sumex/sdk
+```
+
+To deploy to Kubernetes via Helm:
+
+```bash
+helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace
+```
+
 ### Prerequisites
 - Rust toolchain (1.98+ / edition 2024) + `protobuf-compiler`
 - Optional: `fuse-overlayfs` (`overlay` runner), `firecracker` + `/dev/kvm` (`firecracker` runner), `llvm-tools-preview` + `cargo-llvm-cov`, `cargo-mutants`, `uirapia`
@@ -226,7 +238,7 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 
 ## Operations & Releases
 
-- **Deployment Manifests:** Production templates are provided for systemd ([deploy/systemd/sumex-server.service](deploy/systemd/sumex-server.service)), hardened non-root OCI images ([deploy/docker/Dockerfile.server](deploy/docker/Dockerfile.server) and [deploy/docker/Dockerfile.worker](deploy/docker/Dockerfile.worker)), Docker Compose ([deploy/docker-compose.yml](deploy/docker-compose.yml)), and multi-tier Kubernetes clusters ([deploy/k8s/sumex-multi-tier.yaml](deploy/k8s/sumex-multi-tier.yaml)).
+- **Deployment Manifests:** Production templates are provided for systemd ([deploy/systemd/sumex-server.service](deploy/systemd/sumex-server.service)), hardened non-root OCI images ([deploy/docker/Dockerfile.server](deploy/docker/Dockerfile.server) and [deploy/docker/Dockerfile.worker](deploy/docker/Dockerfile.worker)), Docker Compose ([deploy/docker-compose.yml](deploy/docker-compose.yml)), Helm ([deploy/helm/sumex](deploy/helm/sumex)), and multi-tier Kubernetes clusters ([deploy/k8s/sumex-multi-tier.yaml](deploy/k8s/sumex-multi-tier.yaml)).
 - **Release Packaging & Installation:** `./deploy/scripts/package-release.sh v0.1.0 && gh release create v0.1.0 dist/sumex-v0.1.0-* dist/SHA256SUMS --generate-notes` builds locked release binaries (`sumex`, `sumex-server`, `sumex-worker`) into `dist/` with consolidated `SHA256SUMS` manifests for [`deploy/scripts/install.sh`](deploy/scripts/install.sh) and `cargo-binstall`.
 
 ## Documentation & Benchmarks

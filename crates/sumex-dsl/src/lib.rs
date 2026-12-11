@@ -45,6 +45,10 @@ function definePipeline(config) {
 function parallel(steps) {
   return steps;
 }
+
+function evalStep(id, config) {
+  return Object.assign({ id: id }, config);
+}
 "#;
 
 /// Transpiles `.sumex/pipeline.ts` in memory via `oxc` (zero external Node/Bun/Deno)
@@ -188,5 +192,37 @@ mod tests {
         "#;
         let err = evaluate_pipeline_ts(ts).unwrap_err();
         assert!(err.to_string().contains("timed out") || err.to_string().contains("interrupted"));
+    }
+
+    #[test]
+    fn evaluates_parallel_and_eval_step_helpers() {
+        let ts = r#"
+            import { definePipeline, step, parallel, evalStep } from "@sumex/sdk";
+
+            export default definePipeline({
+                name: "eval-ci",
+                steps: [
+                    ...parallel([
+                        step("a", { command: ["echo", "a"] }),
+                        step("b", { command: ["echo", "b"] }),
+                    ]),
+                ],
+                evals: [
+                    evalStep("judge", {
+                        depends_on: ["a", "b"],
+                        rubric: "Check safety",
+                        blocking: true,
+                    }),
+                ],
+            });
+        "#;
+
+        let dag = evaluate_pipeline_ts(ts).expect("parallel and evalStep should evaluate");
+        assert_eq!(dag.steps.len(), 2);
+        assert_eq!(dag.steps[0].id, "a");
+        assert_eq!(dag.steps[1].id, "b");
+        assert_eq!(dag.evals.len(), 1);
+        assert_eq!(dag.evals[0].id, "judge");
+        assert!(dag.evals[0].blocking);
     }
 }

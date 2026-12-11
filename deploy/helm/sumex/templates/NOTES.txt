@@ -1,0 +1,16 @@
+Sumex has been deployed to namespace {{ .Release.Namespace }}.
+
+1. Inspect rollout status:
+   kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "sumex.fullname" . }}-control-plane
+
+2. Port-forward the MCP/HTTP and gRPC endpoints locally:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "sumex.fullname" . }}-control-plane {{ .Values.controlPlane.service.httpPort }}:{{ .Values.controlPlane.service.httpPort }} {{ .Values.controlPlane.service.grpcPort }}:{{ .Values.controlPlane.service.grpcPort }}
+
+3. Verify health & cluster worker status:
+   curl -fsS http://127.0.0.1:{{ .Values.controlPlane.service.httpPort }}/healthz
+   curl -fsS http://127.0.0.1:{{ .Values.controlPlane.service.httpPort }}/cluster/status
+{{- if .Values.kataPool.enabled }}
+
+4. Verify Pool B Kata SandboxWarmPool:
+   kubectl -n {{ .Release.Namespace }} get sandboxwarmpool {{ include "sumex.fullname" . }}-kata-pool
+{{- end }}
