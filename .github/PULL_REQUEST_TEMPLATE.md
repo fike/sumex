@@ -12,6 +12,7 @@ Closes #
 ## Verification Checklist
 
 - [ ] Commits are signed off with Developer Certificate of Origin (`git commit -s`)
+- [ ] Each commit is an atomic logical change that builds and passes tests independently (unrelated bugfixes are in separate PRs)
 - [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass locally
 - [ ] `cargo test --workspace --locked` and line coverage (`>= 80%`) pass locally
 - [ ] No new `#[allow(...)]`, `#[ignore]`, removed assertions, or hardcoded secrets (`uirapia scan .` reports `0` findings)
