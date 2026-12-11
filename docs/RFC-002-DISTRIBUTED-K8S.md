@@ -74,17 +74,17 @@ SumexEngine (Control Plane + CAS L2 + PolicyEngine)
 
 Workload: `compass`, `gate`, `hermes` (Go 1.24), `butler` (Node/TS + 65 Jest tests, `ast_early_cutoff: typescript`), `villager` (Java 17 Maven), `moove` (Kotlin/Java Maven), and `sast-uirapia` (full repo scan). Zero shared filesystem between Control Plane and the 3 K8s `sumex-worker-warm` Pods (all files transferred over gRPC `FetchBlobs` into isolated Pod `emptyDir`).
 
-| Platform / Topology | Cold Wall-Clock | Cold Tempo total dos jobs | Warm + AST Wall-Clock | Warm + AST Tempo total dos jobs | Network / Cache Efficiency |
+| Platform / Topology | Cold Wall-Clock | Cold Total Job Time | Warm + AST Wall-Clock | Warm + AST Total Job Time | Network / Cache Efficiency |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | **GitHub Actions (`ubuntu-latest`)** | 85.0 s | 415.0 s | 98.0 s | 256.0 s | Baseline |
-| **Sumex Monolítico (`OverlayIsolatedRunner`)** | **24.43 s** (`3.5×` faster) | **60.00 s** | **0.85 s** (`115.3×` faster) | **0.61 s** | `WorkspaceFileIndex` + 5 `EXACT_CAS` + 1 `AST_EARLY_CUTOFF` |
-| **Sumex Distribuído K8s (`3` Pods × `max_slots=3`, *Least-Loaded*)** | **32.18 s** (`2.6×` faster) | **106.27 s** | **0.92 s** (`106.5×` faster) | **0.56 s** | Cold: `9,966` blobs (`2/3/2` spread, `fetch_lock`); Warm: **`1` blob / `3,381` L1 hits (99.97%)** |
+| **Sumex Monolithic (`OverlayIsolatedRunner`)** | **24.43 s** (`3.5×` faster) | **60.00 s** | **0.85 s** (`115.3×` faster) | **0.61 s** | `WorkspaceFileIndex` + 5 `EXACT_CAS` + 1 `AST_EARLY_CUTOFF` |
+| **Sumex Distributed K8s (`3` Pods × `max_slots=3`, *Least-Loaded*)** | **32.18 s** (`2.6×` faster) | **106.27 s** | **0.92 s** (`106.5×` faster) | **0.56 s** | Cold: `9,966` blobs (`2/3/2` spread, `fetch_lock`); Warm: **`1` blob / `3,381` L1 hits (99.97%)** |
 
 ### Suite C: Horizontal Concurrency Bottleneck & Multi-PR Swarm (CharlesCD, `4 vCPUs/Pod`, `max_slots=1`)
 
 #### C1 — Single-Run Cold Scaling (`1 → 2 → 4 → 7` Pods × `4 vCPUs`) vs Monolithic `4 vCPU` (`CPUQuota=400%`)
 
-| Topology | Total vCPUs | Wall-Clock (Cold) | Tempo total dos jobs | Peak In-Flight / Queued | Speedup vs K8s `1W` | Speedup vs Monolithic `4 vCPU` |
+| Topology | Total vCPUs | Wall-Clock (Cold) | Total Job Time | Peak In-Flight / Queued | Speedup vs K8s `1W` | Speedup vs Monolithic `4 vCPU` |
 | :--- | :---: | ---: | ---: | :---: | :---: | :---: |
 | **Monolithic `4 vCPU` (`CPUQuota=400%`)** | 4 | **74.48 s** | 183.43 s | — | — | 1.00× |
 | **K8s `1` Worker (`max_slots=1`)** | 4 | **92.65 s** | 90.81 s | `1 / 6` | 1.00× | 0.80× |

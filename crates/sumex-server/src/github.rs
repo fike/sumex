@@ -1445,7 +1445,7 @@ impl GitHubPoller {
             res.state
         ));
         md.push_str(&format!(
-            "- **Run ID:** `{}` | **Latência (`patch_to_feedback`):** `{} ms`\n",
+            "- **Run ID:** `{}` | **Latency (`patch_to_feedback`):** `{} ms`\n",
             res.run_id, res.patch_to_feedback_ms
         ));
         md.push_str(&format!(
@@ -1459,7 +1459,7 @@ impl GitHubPoller {
         ));
 
         if !res.policy.violations.is_empty() {
-            md.push_str("#### 🛡️ Violações de Política\n\n");
+            md.push_str("#### 🛡️ Policy Violations\n\n");
             for v in &res.policy.violations {
                 md.push_str(&format!("- `{v}`\n"));
             }
@@ -1474,7 +1474,7 @@ impl GitHubPoller {
 
         let failed_steps: Vec<_> = res.steps.iter().filter(|s| s.state != "PASSED").collect();
         if !failed_steps.is_empty() {
-            md.push_str("#### 🚨 Causa Exata da Falha\n\n");
+            md.push_str("#### 🚨 Root Cause\n\n");
             for fs in &failed_steps {
                 md.push_str(&format!(
                     "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
@@ -1504,7 +1504,7 @@ impl GitHubPoller {
             md.push('\n');
         }
 
-        md.push_str("| Step | Estado | Cache | Duração | Exit | Log CAS Hash |\n");
+        md.push_str("| Step | State | Cache | Duration | Exit | Log CAS Hash |\n");
         md.push_str("| :--- | :---: | :--- | ---: | :---: | :--- |\n");
         for s in &res.steps {
             let sicon = if s.state == "PASSED" { "✅" } else { "❌" };
@@ -1515,21 +1515,21 @@ impl GitHubPoller {
             ));
         }
 
-        md.push_str("\n#### Evidência de Logs (extraídos do CAS SHA-256)\n");
+        md.push_str("\n#### Log Evidence (extracted from SHA-256 CAS)\n");
         for s in &res.steps {
             let log_text = step_logs
                 .get(&s.step_id)
                 .map(|raw| {
                     if raw.len() > 3500 {
                         format!(
-                            "... (truncado, últimos 3500 bytes) ...\n{}",
+                            "... (truncated, showing last 3500 bytes) ...\n{}",
                             truncate_tail_utf8(raw, 3500)
                         )
                     } else {
                         raw.clone()
                     }
                 })
-                .unwrap_or_else(|| "(log não encontrado no CAS)".to_string());
+                .unwrap_or_else(|| "(log not found in CAS)".to_string());
             md.push_str(&format!(
                 "\n<details>\n<summary><strong>{}</strong> — {} ({} ms, cache: {})</summary>\n\n```text\n{}\n```\n\n</details>\n",
                 s.step_id, s.state, s.duration_ms, s.cache_hit, log_text
@@ -1630,12 +1630,12 @@ impl GitHubPoller {
             Ok(bytes) => {
                 let raw = strip_ansi_codes(String::from_utf8_lossy(&bytes).trim());
                 if raw.trim().is_empty() {
-                    "(saída vazia — exit 0)".to_string()
+                    "(empty output — exit 0)".to_string()
                 } else {
                     raw
                 }
             }
-            Err(_) => "(log não encontrado no CAS)".to_string(),
+            Err(_) => "(log not found in CAS)".to_string(),
         }
     }
 
@@ -2258,7 +2258,7 @@ fn format_console_log_section(raw_clean_log: &str, max_bytes: usize) -> String {
         let tail_budget = max_bytes.saturating_sub(head_end + 140);
         let tail_part = truncate_tail_utf8(raw_clean_log, tail_budget);
         format!(
-            "{}\n\n... [truncado no meio: total {byte_len} bytes / {line_count} linhas — exibindo início e final] ...\n\n{tail_part}",
+            "{}\n\n... [truncated in the middle: total {byte_len} bytes / {line_count} lines — showing head and tail] ...\n\n{tail_part}",
             &raw_clean_log[..head_end]
         )
     };
@@ -2277,7 +2277,7 @@ fn format_console_log_section(raw_clean_log: &str, max_bytes: usize) -> String {
     }
     let fence = "`".repeat(max_run + 1);
     format!(
-        "<details open>\n<summary><strong>📜 Console Output ({line_count} linhas, {byte_len} bytes)</strong></summary>\n\n{fence}console\n{display_text}\n{fence}\n\n</details>\n"
+        "<details open>\n<summary><strong>📜 Console Output ({line_count} lines, {byte_len} bytes)</strong></summary>\n\n{fence}console\n{display_text}\n{fence}\n\n</details>\n"
     )
 }
 
@@ -2380,7 +2380,7 @@ fn build_step_check_output(
     };
 
     let summary_md = format!(
-        "| Campo | Valor |\n\
+        "| Field | Value |\n\
          | :--- | :--- |\n\
          | **Step** | {step_label} |\n\
          | **Command** | `{cmd_line}` |\n\
@@ -2397,7 +2397,7 @@ fn build_step_check_output(
         && let Some(report) = diag_opt
         && !report.diagnostics.is_empty()
     {
-        text_md.push_str("#### 🚨 Causa Destilada da Falha\n\n");
+        text_md.push_str("#### 🚨 Distilled Failure Cause\n\n");
         append_diagnostics_markdown(&mut text_md, report, "");
         text_md.push('\n');
     }
@@ -2470,9 +2470,9 @@ fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> Str
         "<!-- sumex-ci-evidence -->\n\
          ### ❌ Sumex CI — PR #{pr_number} (`RUNNER_ERROR`)\n\n\
          - **Commit:** `{short_sha}`\n\n\
-         #### 🚨 Causa Exata da Falha\n\n\
+         #### 🚨 Root Cause\n\n\
          ```text\n{full_err}\n```\n\n\
-         > Verifique se o repositório possui `.sumex/pipeline.ts` válido, se o commit do PR pôde ser baixado pelo mirror Git ou se houve erro de sintaxe TypeScript/DAG.\n"
+         > Verify that the repository contains a valid `.sumex/pipeline.ts`, that the PR commit is reachable from the Git mirror, and that there are no TypeScript or DAG syntax errors.\n"
     )
 }
 
@@ -3207,7 +3207,7 @@ export default definePipeline({
         assert!(err_text.contains("x-access-token:[REDACTED]@github.com"));
 
         // UTF-8 safe truncation handles multi-byte characters without panicking
-        let truncated = truncate("🚨 Falha crítica no pipeline", 12);
+        let truncated = truncate("🚨 Critical pipeline failure — check logs", 12);
         assert!(truncated.ends_with("..."));
         assert!(truncated.len() <= 12);
     }
@@ -3361,7 +3361,7 @@ export default definePipeline({
         assert_eq!(comments.len(), 1);
         let body = comments[0]["body"].as_str().unwrap();
         assert!(body.contains("RUNNER_ERROR"));
-        assert!(body.contains("#### 🚨 Causa Exata da Falha"));
+        assert!(body.contains("#### 🚨 Root Cause"));
         assert!(body.contains("failed to fetch commit"));
 
         let check_runs = st.check_runs.lock().await;
@@ -3511,9 +3511,9 @@ export default definePipeline({
         };
 
         let md = poller.build_evidence_markdown(&res, 9).await;
-        assert!(md.contains("#### 🛡️ Violações de Política"));
+        assert!(md.contains("#### 🛡️ Policy Violations"));
         assert!(md.contains("TEST_ASSERTIONS_REMOVED"));
-        assert!(md.contains("#### 🚨 Causa Exata da Falha"));
+        assert!(md.contains("#### 🚨 Root Cause"));
         assert!(md.contains("`src/lib.rs:14:5`"));
         assert!(md.contains("mismatched types"));
         assert!(md.contains("Hint:* change type to &str"));
@@ -3789,7 +3789,7 @@ export default definePipeline({
         let truncated = format_console_log_section(&big, 1200);
         assert!(truncated.contains("HEAD_LINE"));
         assert!(truncated.contains("TAIL_LINE"));
-        assert!(truncated.contains("truncado no meio"));
+        assert!(truncated.contains("truncated in the middle"));
     }
 
     #[tokio::test]

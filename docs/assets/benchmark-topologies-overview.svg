@@ -1,19 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="430" viewBox="0 0 960 430">
 <rect width="960" height="430" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
-<text x="32" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Topologias de Implantação Sumex vs GitHub Actions (Cold Build)</text>
-<text x="32" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Desempenho E2E e Tempo total dos jobs em nó único, modo híbrido e cluster Kubernetes</text>
+<text x="32" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Sumex Deployment Topologies vs GitHub Actions (Cold Build)</text>
+<text x="32" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" fill="#475569">End-to-end Wall-Clock and Total Job Time across single-node, hybrid, and Kubernetes modes</text>
 <rect x="32" y="76" width="11" height="11" rx="2.5" fill="#475569"/>
 <text x="49" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">GitHub Actions</text>
 <rect x="166" y="76" width="11" height="11" rx="2.5" fill="#10b981"/>
-<text x="183" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Sumex Local / Híbrido</text>
+<text x="183" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Sumex Local / Hybrid</text>
 <rect x="352" y="76" width="11" height="11" rx="2.5" fill="#2563eb"/>
 <text x="369" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Sumex Kubernetes Pool A</text>
 <line x1="32" y1="98" x2="928" y2="98" stroke="#cbd5e1" stroke-width="1"/>
 <text x="304" y="117" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#475569">Wall-Clock E2E</text>
-<text x="564" y="117" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#475569">Tempo total dos jobs</text>
-<text x="876.0" y="117" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#475569">Ganho vs GHA</text>
+<text x="564" y="117" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#475569">Total Job Time</text>
+<text x="876.0" y="117" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#475569">Speedup vs GHA</text>
 <text x="32" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">GitHub Actions (ubuntu-latest)</text>
-<text x="32" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">7 VMs paralelas (~28 vCPUs)</text>
+<text x="32" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">7 parallel VMs (~28 vCPUs)</text>
 <rect x="304" y="142" width="174" height="14" rx="3.5" fill="#f1f5f9"/>
 <rect x="304" y="142" width="164.33" height="14" rx="3.5" fill="#475569"/>
 <text x="546" y="153" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">85.00s</text>
@@ -24,7 +24,7 @@
 <text x="876.0" y="154" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">1.0× base</text>
 <line x1="32" y1="175" x2="928" y2="175" stroke="#f1f5f9" stroke-width="1"/>
 <text x="32" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Sumex Local (Overlay CoW)</text>
-<text x="32" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Nó único Linux (32 threads)</text>
+<text x="32" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Single Linux node (32 threads)</text>
 <rect x="304" y="192" width="174" height="14" rx="3.5" fill="#f1f5f9"/>
 <rect x="304" y="192" width="47.23" height="14" rx="3.5" fill="#10b981"/>
 <text x="546" y="203" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#10b981">24.43s</text>
@@ -34,8 +34,8 @@
 <rect x="824" y="187" width="104" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
 <text x="876.0" y="204" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">3.5× | 6.9×</text>
 <line x1="32" y1="225" x2="928" y2="225" stroke="#f1f5f9" stroke-width="1"/>
-<text x="32" y="244" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Sumex Híbrido (Tier 0 + K8s)</text>
-<text x="32" y="262" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">16 vCPU local + 3 Pods Pool A</text>
+<text x="32" y="244" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Sumex Hybrid (Tier 0 + K8s)</text>
+<text x="32" y="262" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">16 local vCPUs + 3 Pool A Pods</text>
 <rect x="304" y="242" width="174" height="14" rx="3.5" fill="#f1f5f9"/>
 <rect x="304" y="242" width="48.20" height="14" rx="3.5" fill="#10b981"/>
 <text x="546" y="253" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#10b981">24.93s</text>
@@ -46,7 +46,7 @@
 <text x="876.0" y="254" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">3.4× | 6.7×</text>
 <line x1="32" y1="275" x2="928" y2="275" stroke="#f1f5f9" stroke-width="1"/>
 <text x="32" y="294" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Sumex Kubernetes (3 Pods)</text>
-<text x="32" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Pool A com L1 CAS Delta Sync</text>
+<text x="32" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Pool A with L1 CAS Delta Sync</text>
 <rect x="304" y="292" width="174" height="14" rx="3.5" fill="#f1f5f9"/>
 <rect x="304" y="292" width="62.21" height="14" rx="3.5" fill="#2563eb"/>
 <text x="546" y="303" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#2563eb">32.18s</text>
@@ -56,8 +56,8 @@
 <rect x="824" y="287" width="104" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
 <text x="876.0" y="304" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">2.6× | 3.9×</text>
 <line x1="32" y1="325" x2="928" y2="325" stroke="#f1f5f9" stroke-width="1"/>
-<text x="32" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Sumex Híbrido Compacto (8 vCPUs)</text>
-<text x="32" y="362" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Control Plane 4 vCPU + 1 Pod K8s</text>
+<text x="32" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Sumex Compact Hybrid (8 vCPUs)</text>
+<text x="32" y="362" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">4-vCPU Control Plane + 1 K8s Pod</text>
 <rect x="304" y="342" width="174" height="14" rx="3.5" fill="#f1f5f9"/>
 <rect x="304" y="342" width="89.67" height="14" rx="3.5" fill="#0d9488"/>
 <text x="546" y="353" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0d9488">46.38s</text>
@@ -67,6 +67,6 @@
 <rect x="824" y="337" width="104" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
 <text x="876.0" y="354" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">1.8× | 4.8×</text>
 <line x1="32" y1="386" x2="928" y2="386" stroke="#cbd5e1" stroke-width="1"/>
-<text x="32" y="411" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">No ciclo Warm + AST, todas as topologias Sumex acima concluem em 0.85s–0.92s (106×–115× vs GHA)</text>
-<text x="928" y="411" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#10b981">Zero filesystem compartilhado</text>
+<text x="32" y="411" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">In Warm + AST cycles, all Sumex topologies above complete in 0.85s–0.92s (106×–115× vs GHA)</text>
+<text x="928" y="411" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#10b981">Zero shared filesystem</text>
 </svg>
