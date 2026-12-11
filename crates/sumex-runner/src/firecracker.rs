@@ -31,10 +31,10 @@ pub struct FirecrackerConfig {
 impl Default for FirecrackerConfig {
     fn default() -> Self {
         Self {
-            firecracker_bin: PathBuf::from("/tmp/sumex-bench/fc/firecracker"),
-            kernel_path: PathBuf::from("/tmp/sumex-bench/fc/vmlinux"),
-            rootfs_path: PathBuf::from("/tmp/sumex-bench/fc/rootfs.ext4"),
-            snapshot_dir: PathBuf::from("/tmp/sumex-fc-snaps"),
+            firecracker_bin: PathBuf::from("/usr/local/bin/firecracker"),
+            kernel_path: PathBuf::from("/var/lib/sumex/fc/vmlinux"),
+            rootfs_path: PathBuf::from("/var/lib/sumex/fc/rootfs.ext4"),
+            snapshot_dir: PathBuf::from("/var/lib/sumex/fc-snaps"),
             vcpu_count: 1,
             mem_size_mib: 128,
             vsock_port: 5000,
@@ -710,5 +710,20 @@ mod tests {
         let (stdout, _stderr, code) = parse_framed_output(&out);
         assert_eq!(stdout, "hi\n");
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn default_firecracker_config_uses_neutral_system_paths() {
+        let cfg = FirecrackerConfig::default();
+        assert_eq!(
+            cfg.firecracker_bin,
+            PathBuf::from("/usr/local/bin/firecracker")
+        );
+        assert_eq!(cfg.kernel_path, PathBuf::from("/var/lib/sumex/fc/vmlinux"));
+        assert_eq!(
+            cfg.rootfs_path,
+            PathBuf::from("/var/lib/sumex/fc/rootfs.ext4")
+        );
+        assert_eq!(cfg.snapshot_dir, PathBuf::from("/var/lib/sumex/fc-snaps"));
     }
 }

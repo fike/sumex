@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -14,7 +15,7 @@ spec:
     spec:
       containers:
         - name: sumex-runner
-          image: ghcr.io/sumex-dev/sumex-server:latest
+          image: ghcr.io/fike/sumex-server:v0.1.0
           args:
             - "--grpc-addr=0.0.0.0:50051"
             - "--http-addr=0.0.0.0:8080"

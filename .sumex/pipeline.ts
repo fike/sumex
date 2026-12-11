@@ -63,7 +63,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
     step("sast-uirapia", {
-      command: ["/home/fike/.local/bin/uirapia", "scan", "."],
+      command: ["uirapia", "scan", "."],
       inputs: ["crates/**/*.rs", "sdks/**/*.ts", "deploy/**/*"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
     }),
