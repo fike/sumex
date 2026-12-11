@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde_yaml::Value;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -20,7 +20,7 @@ struct ImportedStep {
 pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<usize> {
     let raw = std::fs::read_to_string(workflow_path)
         .with_context(|| format!("failed to read {}", workflow_path.display()))?;
-    let doc: Value = serde_yaml::from_str(&raw)
+    let doc: Value = serde_saphyr::from_str(&raw)
         .with_context(|| format!("invalid YAML in {}", workflow_path.display()))?;
 
     let wf_name = doc
@@ -28,12 +28,10 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
         .and_then(|v| v.as_str())
         .unwrap_or("imported-gha-ci");
 
-    let on_val = doc
-        .get("on")
-        .or_else(|| doc.as_mapping().and_then(|m| m.get(Value::Bool(true))));
+    let on_val = doc.get("on").or_else(|| doc.get("true"));
     let cron_schedule = on_val
         .and_then(|o| o.get("schedule"))
-        .and_then(|s| s.as_sequence())
+        .and_then(|s| s.as_array())
         .and_then(|seq| seq.first())
         .and_then(|first| first.get("cron"))
         .and_then(|c| c.as_str())
@@ -42,21 +40,19 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
 
     let jobs = doc
         .get("jobs")
-        .and_then(|v| v.as_mapping())
+        .and_then(|v| v.as_object())
         .ok_or_else(|| anyhow::anyhow!("workflow has no 'jobs' section"))?;
 
     // First pass: map each job_id -> last step id generated for that job (for `needs`)
     let mut job_last_step: HashMap<String, String> = HashMap::new();
     let mut job_order: Vec<(String, &Value)> = Vec::new();
-    for (k, v) in jobs {
-        if let Some(job_id) = k.as_str() {
-            job_order.push((job_id.to_string(), v));
-        }
+    for (job_id, v) in jobs {
+        job_order.push((job_id.clone(), v));
     }
 
     // Pre-scan step IDs per job so `needs` can resolve regardless of YAML key order
     for (job_id, job_val) in &job_order {
-        if let Some(steps) = job_val.get("steps").and_then(|s| s.as_sequence()) {
+        if let Some(steps) = job_val.get("steps").and_then(|s| s.as_array()) {
             let mut idx = 0usize;
             let mut last_id = None;
             for s in steps {
@@ -76,7 +72,7 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
     for (job_id, job_val) in &job_order {
         let needs_deps: Vec<String> = match job_val.get("needs") {
             Some(Value::String(s)) => job_last_step.get(s).cloned().into_iter().collect(),
-            Some(Value::Sequence(seq)) => seq
+            Some(Value::Array(seq)) => seq
                 .iter()
                 .filter_map(|v| v.as_str())
                 .filter_map(|n| job_last_step.get(n).cloned())
@@ -91,7 +87,7 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
             .and_then(|w| w.as_str())
             .map(String::from);
 
-        let Some(steps) = job_val.get("steps").and_then(|s| s.as_sequence()) else {
+        let Some(steps) = job_val.get("steps").and_then(|s| s.as_array()) else {
             continue;
         };
 

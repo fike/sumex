@@ -9,3 +9,4 @@ node_modules/
 dist/
 mutants.out/
 mutants.out.old/
+*.sarif

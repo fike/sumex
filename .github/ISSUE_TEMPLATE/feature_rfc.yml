@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Feature or RFC Proposal
+description: Propose a new engine capability, isolation tier, distiller, SDK helper, or architectural RFC.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Major architectural changes in Sumex are designed via RFCs under `docs/`.
+        Please keep proposals concise and written in **English**.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Motivation
+      description: What CI/CD latency bottleneck, agentic feedback gap, or multi-tier orchestration use case does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design & Surface (CLI / MCP / Server / SDK)
+      description: Describe the proposed flags, endpoints, `.sumex/pipeline.ts` schema changes, or worker protocol updates.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security & Isolation Considerations
+      description: Explain how workspace boundaries, CAS verification, secret redaction, and sandbox constraints are preserved.

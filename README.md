@@ -193,7 +193,7 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 
 ## Operations & Releases
 
-- **Ansible Provisioning:** [deploy/ansible/README.md](deploy/ansible/README.md) automates `fuse-overlayfs`, `systemd` linger, persistent Firecracker assets (`~/.local/share/sumex/fc`), `sumex-server` user units, and GitHub branch rulesets.
+- **Deployment Manifests:** Production templates are provided for systemd ([deploy/systemd/sumex-server.service](deploy/systemd/sumex-server.service)), rootless OCI workers ([deploy/docker/Dockerfile.worker](deploy/docker/Dockerfile.worker)), and multi-tier Kubernetes clusters ([deploy/k8s/sumex-multi-tier.yaml](deploy/k8s/sumex-multi-tier.yaml)).
 - **Release Packaging:** `./deploy/scripts/package-release.sh v0.1.0 && gh release create v0.1.0 dist/sumex-v0.1.0-* --generate-notes` builds locked release binaries (`sumex` + `sumex-server`) into `dist/` with a `.sha256` checksum and publishes directly to GitHub Releases without GitHub Actions.
 
 ## Documentation & Benchmarks
