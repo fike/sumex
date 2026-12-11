@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[book]
+authors = ["Sumex Contributors"]
+language = "en"
+src = "../../docs"
+title = "Sumex Documentation"
+
+[build]
+build-dir = "../../.site-dist/docs"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/fike/sumex"
+edit-url-template = "https://github.com/fike/sumex/edit/main/docs/{path}"
+additional-css = ["theme/sumex-book.css"]
+additional-js = ["theme/sumex-book.js"]

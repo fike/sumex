@@ -12,3 +12,4 @@ sdks/typescript/*.tgz
 mutants.out/
 mutants.out.old/
 *.sarif
+/.site-dist/
