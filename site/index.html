@@ -79,13 +79,13 @@
         <div class="hero-thesis">
           <h1 id="hero-heading">Speculative CI/CD built for sub-second feedback.</h1>
           <p class="hero-lead">
-            <strong>Sumex</strong> evaluates TypeScript pipelines in an embedded Rust sandbox, prunes unaffected suites with <strong>AST Early Cutoff</strong>, and streams distilled diagnostics over <strong>MCP</strong>, <strong>gRPC</strong>, and zero-webhook <strong>GitHub Check Runs</strong>.
+            <strong>Sumex</strong> runs your CI/CD pipeline in sub-second loops <strong>before you commit</strong>&mdash;and on GitHub PRs with <strong>zero inbound webhooks</strong>. Author pipelines once in TypeScript (or import <code>.github/workflows/*.yml</code>), skip unaffected work in <code>0 ms</code> via <strong>content-addressed + AST caching</strong>, and return compact JSON diagnostics to terminals, <strong>MCP coding agents</strong>, and <strong>GitHub Check Runs</strong>.
           </p>
 
           <ul class="tolerance-strip" aria-label="Verified benchmark tolerances">
-            <li class="tolerance-pill"><strong>0.85 s</strong> warm + AST (vs 98.0 s)</li>
+            <li class="tolerance-pill"><strong>0.85 s</strong> warm + AST (vs 98.0 s GHA)</li>
             <li class="tolerance-pill"><strong>115.3x</strong> faster warm loop</li>
-            <li class="tolerance-pill"><strong>99.97%</strong> L1 K8s cache hits</li>
+            <li class="tolerance-pill"><strong>99.97%</strong> K8s worker blob reuse</li>
             <li class="tolerance-pill"><strong>&gt;80&ndash;98%</strong> log compression</li>
           </ul>
 
@@ -130,8 +130,8 @@
 
           <div class="hero-actions">
             <a id="hero-primary-cta" class="btn-primary" href="./docs/tutorials/quickstart.html">Read Quickstart</a>
-            <a class="btn-secondary" href="./docs/">Browse Documentation</a>
-            <a class="btn-secondary" href="#distribution">Deploy &amp; Helm</a>
+            <a class="btn-secondary" href="./docs/explanation/from-ci-to-sumex.html">Core CI/CD Concepts</a>
+            <a class="btn-secondary" href="./docs/">Documentation Hub</a>
           </div>
         </div>
 
@@ -209,6 +209,25 @@
           <p>Author pipelines once in TypeScript and execute them speculatively from the terminal, over MCP, or automatically against GitHub Pull Requests, branch merges, and release tags.</p>
         </div>
 
+        <div class="crate-grid mental-model-grid" aria-label="How Sumex maps to traditional CI/CD">
+          <article class="crate-cell">
+            <h3>Diff-First &amp; Zero Webhooks</h3>
+            <p>Run the exact same DAG on uncommitted local diffs (<code>sumex watch</code>), agent patches (<code>/mcp</code>), or GitHub PRs via outbound ETag <code>304</code> polling.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Hermetic TypeScript Config</h3>
+            <p>Import YAML via <code>sumex import-gha</code> into <code>.sumex/pipeline.ts</code>, evaluated in a <code>16 MiB</code> embedded Rust sandbox with no Node.js runtime.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>0 ms Action &amp; AST Caching</h3>
+            <p>Skip unchanged jobs via <code>EXACT_CAS</code> and prune comment or private-body Rust/TS edits via <code>tree-sitter</code> <code>AST_EARLY_CUTOFF</code>.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Risk-Tiered Isolation</h3>
+            <p>Execute routine <code>pre_pr</code> steps in <code>4.4&ndash;8.4 ms</code> on OverlayFS or warm <strong>Pool A</strong> Pods; route high-risk and <code>release</code> builds to Firecracker or Kata <strong>Pool B</strong> microVMs.</p>
+          </article>
+        </div>
+
         <div class="tabs">
           <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Sumex workflows">
             <button type="button" role="tab" id="tab-speculative" aria-selected="true" focusgroupstart>Local Speculative TUI</button>
@@ -225,7 +244,7 @@
                 <ul class="panel-facts">
                   <li><span>Transport</span><strong>gRPC (<code>:50051</code>) + Ratatui TUI</strong></li>
                   <li><span>Local isolation</span><strong><code>fuse-overlayfs</code> CoW + copy fallback</strong></li>
-                  <li><span>Stage selection</span><strong><code>pre_pr</code>, <code>post_merge</code>, <code>release</code>, <code>scheduled</code></strong></li>
+                  <li><span>Stage selection</span><strong><code>pre_pr</code>, <code>post_merge</code>, <code>release</code>, <code>scheduled</code>, <code>eval</code></strong></li>
                   <li><span>SDK tooling</span><strong><code>npm install -D @sumex/sdk</code></strong></li>
                 </ul>
               </div>
@@ -254,6 +273,7 @@ sumex init
 sumex run --tui
 sumex watch
 
+<span class="code-comment"># 5 unchanged skipped (EXACT_CAS), 1 private edit pruned (AST_EARLY_CUTOFF), 1 ran live</span>
 <span class="code-ok">PASSED · 0.85 s (EXACT_CAS: 5, AST_EARLY_CUTOFF: 1, LIVE: 1)</span></code></pre>
               </div>
             </div>
@@ -639,11 +659,11 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <td data-label="Architectural Highlight">Zero-network rootless CoW isolation + CAS</td>
               </tr>
               <tr>
-                <th scope="row">Sumex Hybrid (<code>Tier 0 + 3 Pool A Pods</code>)</th>
+                <th scope="row">Sumex Hybrid (<code>Local Tier 0 + 3 Pool A Pods</code>)</th>
                 <td data-label="Cold E2E" class="num delta-good">24.93 s (3.4x)</td>
                 <td data-label="Cold Job Time" class="num">62.26 s (6.7x less)</td>
                 <td data-label="Warm + AST E2E" class="num delta-good">0.88 s (111.6x)</td>
-                <td data-label="Architectural Highlight">4 local jobs + 3 in K8s on Cold; 7/7 local on Warm</td>
+                <td data-label="Architectural Highlight">4 local host jobs + 3 in K8s on Cold; 7/7 local on Warm</td>
               </tr>
               <tr>
                 <th scope="row">Sumex Distributed K8s (<code>3 Pool A Pods</code>)</th>
@@ -842,9 +862,11 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
       <p>Sumex — Agent-Native Speculative CI/CD Engine. Open-source under <a href="https://github.com/fike/sumex/blob/main/LICENSE">Apache License 2.0</a>.</p>
       <ul class="footer-links">
         <li><a href="./docs/">Docs</a></li>
+        <li><a href="./docs/explanation/from-ci-to-sumex.html">Core Concepts</a></li>
         <li><a href="./docs/tutorials/quickstart.html">Quickstart</a></li>
         <li><a href="./docs/reference/pipeline-sdk.html">Pipeline SDK</a></li>
         <li><a href="./docs/reference/cli-server-api.html">CLI &amp; API</a></li>
+        <li><a href="./docs/reference/glossary.html">Glossary</a></li>
         <li><a href="./docs/BENCHMARK-CHARLESCD.html">Benchmarks</a></li>
         <li><a href="./docs/RFC-001.html">RFC-001</a></li>
         <li><a href="./docs/RFC-002-DISTRIBUTED-K8S.html">RFC-002</a></li>

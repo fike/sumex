@@ -4,8 +4,9 @@
 
 [Documentation Hub](README.md)
 
-# Tutorials
+# Start Here
 
+- [From GitHub Actions to Sumex: Core Concepts](explanation/from-ci-to-sumex.md)
 - [Quickstart: Install, Control Plane & Speculative TUI](tutorials/quickstart.md)
 
 # How-To Guides
@@ -16,11 +17,13 @@
 # Reference
 
 - [TypeScript Pipeline DSL & @sumex/sdk](reference/pipeline-sdk.md)
-- [CLI, Control Plane API & Policy Guardrails](reference/cli-server-api.md)
+- [CLI, Control Plane, Worker & Policy Reference](reference/cli-server-api.md)
+- [Glossary of Sumex Terms](reference/glossary.md)
 
 # Explanation & Benchmarks
 
 - [Speculative Execution, AST Early Cutoff & Isolation Tiers](explanation/speculative-engine.md)
+- [Guardrails, Trust Separation, SecretVault & SLSA Provenance](explanation/policy-and-security.md)
 - [Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](BENCHMARK-CHARLESCD.md)
 
 # Architecture RFCs
