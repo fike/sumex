@@ -1,0 +1,1115 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Sumex Documentation</title>
+        <meta name="robots" content="noindex">
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="favicon-8114d1fc.png">
+        <link rel="stylesheet" href="css/variables-8adf115d.css">
+        <link rel="stylesheet" href="css/general-e96d0476.css">
+        <link rel="stylesheet" href="css/chrome-d279d366.css">
+        <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="theme/sumex-book-44e2429c.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "searchindex-7f5d5e86.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc-8e6d063b.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Sumex Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="sumex-documentation-hub"><a class="header" href="#sumex-documentation-hub">Sumex Documentation Hub</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p><strong>Sumex</strong> is an agent-native speculative CI/CD engine and distributed execution control plane written in Rust (Apache-2.0). Documentation follows the four <strong>Diátaxis</strong> quadrants alongside architectural RFCs and reproducible benchmarks.</p>
+<h2 id="1-tutorials"><a class="header" href="#1-tutorials">1. Tutorials</a></h2>
+<ul>
+<li><strong><a href="#quickstart-install-control-plane--speculative-tui">Quickstart: Install, Control Plane &amp; Speculative TUI</a></strong> — Install verified release binaries, initialize <code>.sumex/pipeline.ts</code>, start <code>sumex-server</code>, and run your first local speculative validation loop.</li>
+</ul>
+<h2 id="2-how-to-guides"><a class="header" href="#2-how-to-guides">2. How-To Guides</a></h2>
+<ul>
+<li><strong><a href="#dogfood-github-app-cicd--ai-agent-mcp-setup">Dogfood GitHub App CI/CD &amp; AI Agent MCP Setup</a></strong> — Connect Sumex to GitHub using zero inbound webhooks via outbound ETag polling, wire MCP clients (<code>/mcp</code>), and migrate legacy workflows with <code>sumex import-gha</code>.</li>
+<li><strong><a href="#docker-compose-multi-tier-kubernetes--helm">Docker Compose, Multi-Tier Kubernetes &amp; Helm</a></strong> — Run hardened non-root containers with Docker Compose or deploy the Helm chart across Pool A warm workers, Pool B Kata microVMs, and KEDA autoscaling.</li>
+</ul>
+<h2 id="3-reference"><a class="header" href="#3-reference">3. Reference</a></h2>
+<ul>
+<li><strong><a href="#typescript-pipeline-dsl--sumexsdk">TypeScript Pipeline DSL &amp; <code>@sumex/sdk</code></a></strong> — Authoring pipelines via <code>definePipeline</code>, <code>step</code>, <code>parallel</code>, and <code>evalStep</code>, stages, caching policies, AST early cutoff, and resource limits.</li>
+<li><strong><a href="#cli-control-plane-worker--policy-reference">CLI, Control Plane API &amp; Policy Guardrails</a></strong> — Exact CLI flags, <code>SUMEX_*</code> environment variables, HTTP/REST and gRPC endpoints, and two-stage <code>PolicyEngine</code> rules.</li>
+</ul>
+<h2 id="4-explanation-benchmarks--rfcs"><a class="header" href="#4-explanation-benchmarks--rfcs">4. Explanation, Benchmarks &amp; RFCs</a></h2>
+<ul>
+<li><strong><a href="#speculative-execution-ast-early-cutoff--isolation-tiers">Speculative Execution, AST Early Cutoff &amp; Isolation Tiers</a></strong> — How Sumex eliminates VM cold-start tax with CAS, <code>tree-sitter</code> AST early cutoff, OCC merge queues, diagnostic distillation, and Firecracker/Kata isolation.</li>
+<li><strong><a href="#sumex-vs-github-actions--polyglot-benchmark-charlescd">Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)</a></strong> — Empirical A/B measurements across 7 parallel jobs (<code>Go</code>, <code>Node/TS</code>, <code>Java</code>, <code>Kotlin</code>, and SAST) comparing GitHub Actions against local, hybrid, and Kubernetes Sumex topologies.</li>
+<li><strong><a href="#rfc-001-sumex--agent-native-speculative-cicd-engine">RFC-001: Agent-Native Speculative CI/CD Engine</a></strong> — Core hypotheses, client-server topology, and microVM latency rationale.</li>
+<li><strong><a href="#rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker">RFC-002: Distributed Workers &amp; Multi-Tier Kubernetes</a></strong> — Shared-nothing gRPC blob sync, Consistent Hashing with singleflight coalescing, Pool A/B routing, and multi-PR concurrency telemetry.</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="quickstart-install-control-plane--speculative-tui"><a class="header" href="#quickstart-install-control-plane--speculative-tui">Quickstart: Install, Control Plane &amp; Speculative TUI</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>This tutorial takes you from zero to your first sub-second local speculative CI run using <code>sumex-server</code> and the <code>sumex</code> CLI.</p>
+<h2 id="1-install-binaries"><a class="header" href="#1-install-binaries">1. Install Binaries</a></h2>
+<h3 id="option-a-sha-256-verified-installer"><a class="header" href="#option-a-sha-256-verified-installer">Option A: SHA-256 Verified Installer</a></h3>
+<p>The release installer verifies consolidated <code>SHA256SUMS</code> digests before extracting binaries:</p>
+<pre><code class="language-bash">curl -fsSL --proto '=https' --tlsv1.2 \
+  https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh
+bash install.sh
+
+# Or install CLI, control plane server, and worker together:
+bash install.sh --components all --install-dir /usr/local/bin
+</code></pre>
+<h3 id="option-b-cargo-binstall"><a class="header" href="#option-b-cargo-binstall">Option B: <code>cargo-binstall</code></a></h3>
+<pre><code class="language-bash">cargo binstall sumex-cli
+cargo binstall sumex-server
+</code></pre>
+<h3 id="option-c-build-from-source"><a class="header" href="#option-c-build-from-source">Option C: Build From Source</a></h3>
+<p>Requires Rust <code>1.98+</code> (edition <code>2024</code>) and <code>protobuf-compiler</code>:</p>
+<pre><code class="language-bash">cargo build --release --locked -p sumex-cli -p sumex-server
+</code></pre>
+<p>For TypeScript autocompletion and static checking on <code>.sumex/pipeline.ts</code>:</p>
+<pre><code class="language-bash">npm install -D @sumex/sdk
+</code></pre>
+<h2 id="2-start-the-control-plane-server"><a class="header" href="#2-start-the-control-plane-server">2. Start the Control Plane Server</a></h2>
+<p>Launch <code>sumex-server</code> with Copy-on-Write isolation (<code>--runner overlay</code>, which uses rootless <code>fuse-overlayfs</code> with filtered-copy fallback):</p>
+<pre><code class="language-bash">./target/release/sumex-server \
+  --repo-root . \
+  --runner overlay \
+  --data-dir .sumex-data
+</code></pre>
+<p>By default, gRPC listens on <code>0.0.0.0:50051</code> and HTTP/MCP listens on <code>0.0.0.0:8080</code>. Verify liveness at any time:</p>
+<pre><code class="language-bash">curl -s http://127.0.0.1:8080/healthz
+</code></pre>
+<h2 id="3-initialize-and-run-speculatively"><a class="header" href="#3-initialize-and-run-speculatively">3. Initialize and Run Speculatively</a></h2>
+<p>Inside your Git repository, generate a starter <code>.sumex/pipeline.ts</code> and submit uncommitted local diffs without committing or pushing:</p>
+<pre><code class="language-bash">sumex init
+sumex run --tui
+</code></pre>
+<p>Run post-merge steps locally on demand, watch file changes continuously, or inspect a completed run:</p>
+<pre><code class="language-bash">sumex run --stage post_merge
+sumex watch
+sumex status &lt;RUN_ID&gt;
+</code></pre>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="dogfood-github-app-cicd--ai-agent-mcp-setup"><a class="header" href="#dogfood-github-app-cicd--ai-agent-mcp-setup">Dogfood GitHub App CI/CD &amp; AI Agent MCP Setup</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>This guide explains how to run Sumex as a 100% self-hosted GitHub CI/CD control plane without <code>.github/workflows</code> or inbound public webhooks, and how to connect AI coding agents via MCP.</p>
+<h2 id="1-create-a-github-app-zero-inbound-ports"><a class="header" href="#1-create-a-github-app-zero-inbound-ports">1. Create a GitHub App (Zero Inbound Ports)</a></h2>
+<p>Sumex polls GitHub strictly outbound using <code>If-None-Match</code> ETags (<code>304 Not Modified</code> responses do not count against core API rate limits).</p>
+<ol>
+<li>
+<p>Create a GitHub App with <strong>Webhooks disabled</strong> and grant these repository permissions:</p>
+<ul>
+<li><strong>Checks:</strong> <code>Read &amp; write</code> (publishes per-step Check Runs, inline diff annotations, and sanitized CAS console logs)</li>
+<li><strong>Commit statuses:</strong> <code>Read &amp; write</code></li>
+<li><strong>Pull requests:</strong> <code>Read &amp; write</code></li>
+<li><strong>Contents:</strong> <code>Read-only</code></li>
+<li><strong>Metadata:</strong> <code>Read-only</code></li>
+</ul>
+</li>
+<li>
+<p>Download the RSA private key PEM and restrict permissions to owner-read-only:</p>
+<pre><code class="language-bash">chmod 0600 ~/.config/sumex/github-app.pem
+</code></pre>
+</li>
+<li>
+<p>Start <code>sumex-server</code> pointing at one or more repositories:</p>
+<pre><code class="language-bash">sumex-server \
+  --repo-root /path/to/workspaces \
+  --runner overlay \
+  --github-repo owner/repo \
+  --github-app-id &lt;GITHUB_APP_ID&gt; \
+  --github-app-private-key ~/.config/sumex/github-app.pem \
+  --github-poll-secs 15
+</code></pre>
+<p><em>(A <code>GITHUB_TOKEN</code> PAT fallback is also supported for commit statuses and PR evidence comments when GitHub App JWT credentials are not configured.)</em></p>
+</li>
+</ol>
+<h2 id="2-lifecycle-stages-triggered-automatically"><a class="header" href="#2-lifecycle-stages-triggered-automatically">2. Lifecycle Stages Triggered Automatically</a></h2>
+<p>Once polling starts, Sumex maps repository events directly to pipeline stages in <code>.sumex/pipeline.ts</code>:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">GitHub Event</th><th style="text-align: left">Stages Executed</th><th style="text-align: left">Check Run Behavior</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Open Pull Request</strong></td><td style="text-align: left"><code>pre_pr</code></td><td style="text-align: left">Live per-step Check Runs (<code>queued</code> -&gt; <code>in_progress</code> -&gt; <code>completed</code> / <code>skipped</code> / <code>cancelled</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Default Branch Push</strong></td><td style="text-align: left"><code>pre_pr</code> + <code>post_merge</code></td><td style="text-align: left">Executes CI validation and post-merge deployment steps</td></tr>
+<tr><td style="text-align: left"><strong>Release Tag (<code>v*</code>)</strong></td><td style="text-align: left"><code>release</code></td><td style="text-align: left">Runs hermetic release packaging and attestation steps</td></tr>
+<tr><td style="text-align: left"><strong>Pipeline <code>schedule</code></strong></td><td style="text-align: left"><code>scheduled</code></td><td style="text-align: left">Triggered periodically by the background cron/interval scheduler</td></tr>
+</tbody>
+</table>
+</div>
+<p>Inspect poller telemetry and ETag <code>304</code> hit counts via <code>GET /github/status</code>.</p>
+<h2 id="3-connect-ai-coding-agents-via-mcp"><a class="header" href="#3-connect-ai-coding-agents-via-mcp">3. Connect AI Coding Agents via MCP</a></h2>
+<p>Sumex exposes <strong>Model Context Protocol (MCP)</strong> over Streamable HTTP (<code>POST /mcp</code>) and SSE (<code>GET /mcp</code>):</p>
+<pre><code class="language-json">{
+  "mcpServers": {
+    "sumex": {
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+</code></pre>
+<p>If <code>--auth-token</code> (<code>SUMEX_AUTH_TOKEN</code>) is configured on <code>sumex-server</code>, pass <code>Authorization: Bearer &lt;SUMEX_AUTH_TOKEN&gt;</code> in client headers. Exposed MCP tools:</p>
+<ul>
+<li><strong><code>submit_patch</code></strong>: Materializes a virtual workspace over <code>base_commit</code> from a <code>unified_diff</code> and optional <code>extra_files</code>, evaluates <code>PolicyEngine</code> rules, runs the DAG, and returns distilled diagnostics + SLSA v1.0 provenance hash.</li>
+<li><strong><code>get_run_status</code></strong>: Queries step execution state, cache hits, latency, and policy verdict for a <code>run_id</code>.</li>
+<li><strong><code>get_distilled_diagnostics</code></strong>: Retrieves compact structured diagnostics and AST context for failed steps.</li>
+</ul>
+<h2 id="4-migrate-from-github-actions-workflows"><a class="header" href="#4-migrate-from-github-actions-workflows">4. Migrate From GitHub Actions Workflows</a></h2>
+<p>Convert an existing YAML workflow into <code>.sumex/pipeline.ts</code> and remove <code>.github/workflows</code> once parity is verified:</p>
+<pre><code class="language-bash">sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
+</code></pre>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="docker-compose-multi-tier-kubernetes--helm"><a class="header" href="#docker-compose-multi-tier-kubernetes--helm">Docker Compose, Multi-Tier Kubernetes &amp; Helm</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>Scale Sumex beyond a single host using hardened container images, Docker Compose spillover profiles, or multi-tier Kubernetes worker pools.</p>
+<h2 id="1-docker-compose-single-node--distributed-profile"><a class="header" href="#1-docker-compose-single-node--distributed-profile">1. Docker Compose (Single-Node &amp; Distributed Profile)</a></h2>
+<p>Both <a href="https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.server">Dockerfile.server</a> and <a href="https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.worker">Dockerfile.worker</a> build multi-stage images running as non-root UID <code>10001</code>. Copy <code>deploy/.env.example</code> to customize optional overrides such as <code>SUMEX_AUTH_TOKEN</code>, <code>SUMEX_GITHUB_REPOS</code>, or <code>SUMEX_RUNNER</code>.</p>
+<p>Start the standalone control plane (<code>:8080</code> HTTP/MCP, <code>:50051</code> gRPC):</p>
+<pre><code class="language-bash">docker compose -f deploy/docker-compose.yml up -d --build
+</code></pre>
+<p>Enable remote worker spillover with the <code>distributed</code> profile:</p>
+<pre><code class="language-bash">SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
+  --profile distributed up -d --build --scale sumex-worker=2
+</code></pre>
+<p>Workers register over gRPC with the control plane and synchronize missing workspace blobs on demand into isolated per-worker L1 CAS storage without shared network filesystems.</p>
+<h2 id="2-kubernetes-deployment-via-helm"><a class="header" href="#2-kubernetes-deployment-via-helm">2. Kubernetes Deployment via Helm</a></h2>
+<p>The <a href="https://github.com/fike/sumex/tree/main/deploy/helm/sumex">deploy/helm/sumex</a> Helm chart supports single-node deployments, hybrid Tier 0 spillover, and multi-tier cluster isolation:</p>
+<pre><code class="language-bash">helm install sumex ./deploy/helm/sumex \
+  --namespace sumex-system \
+  --create-namespace
+</code></pre>
+<h3 id="multi-tier-worker-pools-rfc-002"><a class="header" href="#multi-tier-worker-pools-rfc-002">Multi-Tier Worker Pools (<code>RFC-002</code>)</a></h3>
+<ul>
+<li><strong>Pool A — Warm Long-Lived Workers:</strong> Stateful/Deployment <code>sumex-worker</code> Pods backed by isolated <code>emptyDir</code> / NVMe L1 CAS and persistent toolchain caches (<code>ToolchainCacheLayout</code>: Go build/mod caches, Cargo target, Maven repository, npm cache). Consistent hashing routes repeat repository runs to warm affinity Pods, while singleflight coalescing avoids duplicate <code>FetchBlobs</code> transfers.</li>
+<li><strong>Pool B — Zero-Trust Ephemeral MicroVMs:</strong> Claims pre-warmed <code>SandboxWarmPool</code> Pods (<code>kubernetes-sigs/agent-sandbox</code>) using <code>RuntimeClass: kata-clh-runtime-rs</code> and deletes each <code>SandboxClaim</code> immediately upon step completion. Automatically selected for <code>RiskLevel::High</code> diffs, <code>Stage::Release</code> builds, or explicit <code>isolation: "ephemeral_vm"</code> steps.</li>
+<li><strong>Model C — Elastic Horizontal Autoscaling:</strong> Exposes live <code>queued_steps</code>, <code>total_workers</code>, <code>total_slots</code>, and <code>in_flight_slots</code> at <code>GET /cluster/status</code> for HPA and KEDA <code>ScaledObject</code> triggers.</li>
+</ul>
+<h3 id="hardening-options-in-chart-values"><a class="header" href="#hardening-options-in-chart-values">Hardening Options in Chart Values</a></h3>
+<ul>
+<li><strong>PVC Persistence:</strong> Retain CAS blobs, SQLite WAL state, repository mirrors, and <code>audit.jsonl</code> across control plane restarts.</li>
+<li><strong>NetworkPolicy &amp; RBAC:</strong> Restrict Pod-to-Pod traffic and scope <code>SandboxClaim</code> lifecycle permissions for Pool B dispatch.</li>
+<li><strong>Ingress &amp; Values Validation:</strong> Bundled <code>values.schema.json</code> validates chart configuration at <code>helm install</code> / <code>helm upgrade</code> time.</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="typescript-pipeline-dsl--sumexsdk"><a class="header" href="#typescript-pipeline-dsl--sumexsdk">TypeScript Pipeline DSL &amp; <code>@sumex/sdk</code></a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>Sumex pipelines live in <code>.sumex/pipeline.ts</code> and are evaluated deterministically by <code>sumex-dsl</code> using an embedded <code>oxc</code> TypeScript-to-JavaScript transpiler and an isolated <code>rquickjs</code> QuickJS sandbox (<code>16 MiB</code> heap limit, <code>512 KiB</code> max stack, <code>200 ms</code> evaluation timeout, deterministic <code>Math.random() -&gt; 0</code> and <code>Date.now() -&gt; 0</code>, zero host filesystem or network APIs). No Node.js, Bun, or Deno runtime is required on the control plane or workers.</p>
+<h2 id="sdk-helpers"><a class="header" href="#sdk-helpers">SDK Helpers</a></h2>
+<p>Install <code>@sumex/sdk</code> (<code>npm install -D @sumex/sdk</code>) for dual ESM/CJS runtime helpers and TypeScript IntelliSense:</p>
+<ul>
+<li><strong><code>definePipeline(config)</code></strong>: Produces a <code>schema_version: "1.0"</code> <code>PipelineSpec</code> from <code>PipelineInput</code> (<code>name</code>, <code>steps</code>, optional <code>evals</code>, and optional <code>schedule</code>).</li>
+<li><strong><code>step(id, config)</code></strong>: Declares an individual DAG node with command arguments, inputs, dependencies, caching, AST early cutoff, and resource bounds.</li>
+<li><strong><code>parallel(steps)</code></strong>: Groups step definitions explicitly for parallel DAG wave execution.</li>
+<li><strong><code>evalStep(id, config)</code></strong>: Declares an LLM-as-a-Judge evaluation gate (<code>depends_on</code>, optional <code>model_profile</code>, <code>rubric</code>, <code>blocking</code>).</li>
+</ul>
+<h2 id="pipelineinput-reference"><a class="header" href="#pipelineinput-reference"><code>PipelineInput</code> Reference</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Field</th><th style="text-align: left">Type</th><th style="text-align: left">Default</th><th style="text-align: left">Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>name</code></td><td style="text-align: left"><code>string</code></td><td style="text-align: left"><em>Required</em></td><td style="text-align: left">Logical pipeline identifier emitted in status and Check Run summaries</td></tr>
+<tr><td style="text-align: left"><code>steps</code></td><td style="text-align: left"><code>StepSpec[]</code></td><td style="text-align: left"><em>Required</em></td><td style="text-align: left">Ordered or DAG-linked list of executable steps</td></tr>
+<tr><td style="text-align: left"><code>evals</code></td><td style="text-align: left"><code>EvalSpec[]</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Optional post-DAG LLM-as-a-Judge evaluation gates (<code>evalStep(...)</code>)</td></tr>
+<tr><td style="text-align: left"><code>schedule</code></td><td style="text-align: left"><code>ScheduleSpec</code></td><td style="text-align: left"><code>undefined</code></td><td style="text-align: left">Optional cron or interval schedule for triggering <code>stage: "scheduled"</code> steps</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="stepinput-reference"><a class="header" href="#stepinput-reference"><code>StepInput</code> Reference</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Field</th><th style="text-align: left">Type / Values</th><th style="text-align: left">Default</th><th style="text-align: left">Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>name</code></td><td style="text-align: left"><code>string</code></td><td style="text-align: left"><code>undefined</code></td><td style="text-align: left">Human-readable display label for Check Runs</td></tr>
+<tr><td style="text-align: left"><code>stage</code></td><td style="text-align: left"><code>"pre_pr" | "post_merge" | "post_pr" | "release" | "scheduled" | "eval"</code></td><td style="text-align: left"><code>"pre_pr"</code></td><td style="text-align: left">Lifecycle filter selecting when the step runs (<code>post_pr</code> aliases <code>post_merge</code>)</td></tr>
+<tr><td style="text-align: left"><code>command</code></td><td style="text-align: left"><code>string[]</code></td><td style="text-align: left"><em>Required</em></td><td style="text-align: left">Executable and argument array (executed directly without shell interpolation)</td></tr>
+<tr><td style="text-align: left"><code>workdir</code></td><td style="text-align: left"><code>string</code></td><td style="text-align: left"><code>"."</code></td><td style="text-align: left">Relative working directory inside the materialized workspace</td></tr>
+<tr><td style="text-align: left"><code>depends_on</code></td><td style="text-align: left"><code>string[]</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Upstream step IDs forming DAG execution waves</td></tr>
+<tr><td style="text-align: left"><code>inputs</code></td><td style="text-align: left"><code>string[]</code></td><td style="text-align: left"><code>["**/*"]</code></td><td style="text-align: left">Input glob patterns hashed into exact CAS and AST action keys</td></tr>
+<tr><td style="text-align: left"><code>outputs</code></td><td style="text-align: left"><code>string[]</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Output glob patterns synced back from remote workers on live execution (<code>EXACT_CAS</code> and <code>AST_EARLY_CUTOFF</code> cache hits skip execution in <code>0 ms</code> and replay status, logs, and diagnostics without restoring build binaries)</td></tr>
+<tr><td style="text-align: left"><code>env_allowlist</code></td><td style="text-align: left"><code>string[]</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Additional environment variable names permitted inside the isolated step environment</td></tr>
+<tr><td style="text-align: left"><code>cache_policy</code></td><td style="text-align: left"><code>"read_write" | "read_only" | "disabled"</code></td><td style="text-align: left"><code>"read_write"</code></td><td style="text-align: left">Content-addressed action cache behavior</td></tr>
+<tr><td style="text-align: left"><code>ast_early_cutoff</code></td><td style="text-align: left"><code>{ enabled: boolean; languages?: ("rust" | "typescript")[] }</code></td><td style="text-align: left"><code>{ enabled: false }</code></td><td style="text-align: left">Enables <code>tree-sitter</code> structural hashing to skip unaffected downstream waves</td></tr>
+<tr><td style="text-align: left"><code>flakiness</code></td><td style="text-align: left"><code>{ retry_on_fail: boolean; max_retries?: number }</code></td><td style="text-align: left"><code>{ retry_on_fail: false, max_retries: 2 }</code></td><td style="text-align: left">Automatic bounded re-execution for flaky failures</td></tr>
+<tr><td style="text-align: left"><code>resources</code></td><td style="text-align: left"><code>{ vcpus?: number; memory_mb?: number; timeout_ms?: number }</code></td><td style="text-align: left"><code>{ vcpus: 1, memory_mb: 512, timeout_ms: 60000 }</code></td><td style="text-align: left">Compute budget and per-step execution timeout</td></tr>
+<tr><td style="text-align: left"><code>distiller</code></td><td style="text-align: left"><code>"auto" | "cargo" | "tsc" | "pytest" | "go" | "generic"</code></td><td style="text-align: left"><code>"auto"</code></td><td style="text-align: left">Output parser preset for structured JSON diagnostics</td></tr>
+<tr><td style="text-align: left"><code>isolation</code></td><td style="text-align: left"><code>"auto" | "warm" | "ephemeral_vm"</code></td><td style="text-align: left"><code>"auto"</code></td><td style="text-align: left">Execution tier selector across Pool A warm workers and Pool B microVMs</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="evalinput-reference"><a class="header" href="#evalinput-reference"><code>EvalInput</code> Reference</a></h2>
+<p>Evaluation gates defined via <code>evalStep(id, config)</code> execute after all DAG waves finish whenever <code>sumex-server</code> is started with <code>--eval-endpoint</code> (<code>SUMEX_EVAL_ENDPOINT</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Field</th><th style="text-align: left">Type</th><th style="text-align: left">Default</th><th style="text-align: left">Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>depends_on</code></td><td style="text-align: left"><code>string[]</code></td><td style="text-align: left"><em>Required in TS</em></td><td style="text-align: left">Documented upstream step IDs (optional in Rust deserialization; evals currently run post-DAG)</td></tr>
+<tr><td style="text-align: left"><code>model_profile</code></td><td style="text-align: left"><code>string</code></td><td style="text-align: left"><code>"default-judge"</code></td><td style="text-align: left">Named judge profile metadata (in <code>v0.1.0</code>, <code>EvalClient</code> sends the server’s <code>--eval-model</code> setting)</td></tr>
+<tr><td style="text-align: left"><code>rubric</code></td><td style="text-align: left"><code>string</code></td><td style="text-align: left"><em>Required</em></td><td style="text-align: left">Natural-language evaluation prompt judged over the patch diff and step summary</td></tr>
+<tr><td style="text-align: left"><code>blocking</code></td><td style="text-align: left"><code>boolean</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">When <code>true</code>, failed eval verdicts fail the overall run</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="schedulespec-reference"><a class="header" href="#schedulespec-reference"><code>ScheduleSpec</code> Reference</a></h2>
+<p>Attach a <code>schedule</code> block to <code>definePipeline</code> to trigger <code>stage: "scheduled"</code> steps on a recurring cadence:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Field</th><th style="text-align: left">Type</th><th style="text-align: left">Default</th><th style="text-align: left">Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>cron</code></td><td style="text-align: left"><code>string</code></td><td style="text-align: left"><code>undefined</code></td><td style="text-align: left">Standard 5-field UTC cron expression (e.g. <code>"20 14 * * 0"</code>)</td></tr>
+<tr><td style="text-align: left"><code>interval_secs</code></td><td style="text-align: left"><code>number</code></td><td style="text-align: left"><code>undefined</code></td><td style="text-align: left">Fixed polling/execution interval in seconds when <code>cron</code> is omitted</td></tr>
+</tbody>
+</table>
+</div>
+<pre><code class="language-ts">schedule: {
+  cron: "20 14 * * 0", // 5-field UTC cron, or interval_secs: 3600
+}
+</code></pre>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="cli-control-plane-worker--policy-reference"><a class="header" href="#cli-control-plane-worker--policy-reference">CLI, Control Plane, Worker &amp; Policy Reference</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>Reference specification for the <code>sumex</code> CLI, <code>deploy/scripts/install.sh</code> release installer, <code>sumex-server</code> flags, <code>sumex-worker</code> flags, HTTP/MCP/gRPC endpoints, and <code>PolicyEngine</code> governance checks.</p>
+<h2 id="1-sumex-cli"><a class="header" href="#1-sumex-cli">1. <code>sumex</code> CLI</a></h2>
+<p>Global flags: <code>--server &lt;URL&gt;</code> (<code>SUMEX_SERVER</code>, default <code>http://127.0.0.1:50051</code>) and <code>--token &lt;TOKEN&gt;</code> (<code>SUMEX_AUTH_TOKEN</code>).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Command</th><th style="text-align: left">Flags / Args</th><th style="text-align: left">Defaults &amp; Behavior</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>sumex init</code></td><td style="text-align: left">—</td><td style="text-align: left">Creates a starter <code>.sumex/pipeline.ts</code> in the current directory</td></tr>
+<tr><td style="text-align: left"><code>sumex run</code></td><td style="text-align: left"><code>--repo-id &lt;REPO_ID&gt;</code>, <code>--step &lt;STEP&gt;</code> <em>(repeatable)</em>, <code>--stage &lt;STAGE&gt;</code>, <code>--tui</code></td><td style="text-align: left">Submits uncommitted <code>git diff HEAD</code> over gRPC (<code>ControlPlane/SubmitPatch</code>). <code>--repo-id</code> defaults to the current working directory; <code>--stage</code> defaults to <code>pre_pr</code> and accepts comma-separated stages or <code>all</code> / <code>*</code></td></tr>
+<tr><td style="text-align: left"><code>sumex watch</code></td><td style="text-align: left"><code>--repo-id &lt;REPO_ID&gt;</code>, <code>--step &lt;STEP&gt;</code> <em>(repeatable)</em>, <code>--stage &lt;STAGE&gt;</code>, <code>--interval-ms &lt;MS&gt;</code></td><td style="text-align: left">Polls uncommitted diffs and re-runs affected DAG waves automatically (<code>--stage</code> defaults to <code>pre_pr</code>; <code>--interval-ms</code> defaults to <code>1000</code> with a <code>200 ms</code> floor)</td></tr>
+<tr><td style="text-align: left"><code>sumex status &lt;RUN_ID&gt;</code></td><td style="text-align: left"><code>&lt;RUN_ID&gt;</code></td><td style="text-align: left">Prints run state, latency, step results, and distilled failure diagnostics via <code>ControlPlane/GetRunStatus</code></td></tr>
+<tr><td style="text-align: left"><code>sumex import-gha</code></td><td style="text-align: left"><code>--workflow &lt;PATH&gt;</code>, <code>--out &lt;PATH&gt;</code></td><td style="text-align: left">Converts GitHub Actions <code>run:</code> steps, <code>needs:</code>, <code>working-directory</code>, and <code>schedule.cron</code> into <code>.sumex/pipeline.ts</code> while skipping GHA-specific <code>uses:</code> actions (<code>--workflow</code> defaults to <code>.github/workflows/ci.yml</code>; <code>--out</code> defaults to <code>.sumex/pipeline.ts</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="11-release-installer-deployscriptsinstallsh"><a class="header" href="#11-release-installer-deployscriptsinstallsh">1.1 Release Installer (<code>deploy/scripts/install.sh</code>)</a></h3>
+<p>Installs SHA-256 verified release archives (<code>sumex</code>, <code>sumex-server</code>, <code>sumex-worker</code>). Note that <code>cargo binstall sumex-server</code> also installs both the <code>sumex-server</code> and <code>sumex-worker</code> binaries.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Env Variable</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--version &lt;vX.Y.Z|latest&gt;</code></td><td style="text-align: left"><code>SUMEX_VERSION</code></td><td style="text-align: left"><code>latest</code></td><td style="text-align: left">Release tag to install</td></tr>
+<tr><td style="text-align: left"><code>--components &lt;list&gt;</code></td><td style="text-align: left"><code>SUMEX_COMPONENTS</code></td><td style="text-align: left"><code>cli</code></td><td style="text-align: left">Comma-separated components: <code>cli</code>, <code>server</code>, <code>worker</code>, <code>all</code></td></tr>
+<tr><td style="text-align: left"><code>--install-dir &lt;dir&gt;</code></td><td style="text-align: left"><code>SUMEX_INSTALL_DIR</code></td><td style="text-align: left"><code>/usr/local/bin</code> (root) or <code>~/.local/bin</code></td><td style="text-align: left">Destination binary directory</td></tr>
+<tr><td style="text-align: left"><code>--target &lt;triple&gt;</code></td><td style="text-align: left"><code>SUMEX_TARGET</code></td><td style="text-align: left">Host target triple</td><td style="text-align: left">Rust target triple override</td></tr>
+<tr><td style="text-align: left"><code>--repo &lt;owner/repo&gt;</code></td><td style="text-align: left"><code>SUMEX_REPO</code></td><td style="text-align: left"><code>fike/sumex</code></td><td style="text-align: left">Source GitHub repository</td></tr>
+<tr><td style="text-align: left"><code>--base-url &lt;url&gt;</code></td><td style="text-align: left"><code>SUMEX_RELEASE_BASE_URL</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Custom <code>https://</code> or <code>file://</code> asset base URL (requires explicit <code>--version</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="2-sumex-server-cli-flags--environment-variables"><a class="header" href="#2-sumex-server-cli-flags--environment-variables">2. <code>sumex-server</code> CLI Flags &amp; Environment Variables</a></h2>
+<h3 id="21-core-control-plane-auth--maintenance"><a class="header" href="#21-core-control-plane-auth--maintenance">2.1 Core Control Plane, Auth &amp; Maintenance</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Env Variable</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--grpc-addr</code></td><td style="text-align: left"><code>SUMEX_GRPC_ADDR</code></td><td style="text-align: left"><code>0.0.0.0:50051</code></td><td style="text-align: left">gRPC control plane listen address (<code>ControlPlane</code> &amp; <code>WorkerRegistryService</code>)</td></tr>
+<tr><td style="text-align: left"><code>--http-addr</code></td><td style="text-align: left"><code>SUMEX_HTTP_ADDR</code></td><td style="text-align: left"><code>0.0.0.0:8080</code></td><td style="text-align: left">HTTP / MCP / telemetry listen address</td></tr>
+<tr><td style="text-align: left"><code>--data-dir</code></td><td style="text-align: left"><code>SUMEX_DATA_DIR</code></td><td style="text-align: left"><code>.sumex-data</code></td><td style="text-align: left">CAS blobs, SQLite WAL, repository mirrors, and <code>audit.jsonl</code> directory</td></tr>
+<tr><td style="text-align: left"><code>--repo-root</code></td><td style="text-align: left"><code>SUMEX_REPO_ROOT</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Base repository workspace root</td></tr>
+<tr><td style="text-align: left"><code>--auth-token</code></td><td style="text-align: left"><code>SUMEX_AUTH_TOKEN</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Optional Bearer token protecting <code>POST /mcp</code>, <code>/runs/*</code>, <code>/admin/gc</code>, and gRPC <code>ControlPlane</code> RPCs</td></tr>
+<tr><td style="text-align: left"><code>--secrets-file</code></td><td style="text-align: left"><code>SUMEX_SECRETS_FILE</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Optional JSON secret map scrubbed by <code>SecretVault</code> alongside any <code>SUMEX_SECRET_&lt;NAME&gt;</code> host environment variables</td></tr>
+<tr><td style="text-align: left"><code>--gc-interval-secs</code></td><td style="text-align: left"><code>SUMEX_GC_INTERVAL_SECS</code></td><td style="text-align: left"><code>3600</code></td><td style="text-align: left">Periodic CAS &amp; action cache garbage collection interval in seconds (<code>0</code> disables)</td></tr>
+<tr><td style="text-align: left"><code>--gc-max-age-secs</code></td><td style="text-align: left"><code>SUMEX_GC_MAX_AGE_SECS</code></td><td style="text-align: left"><code>604800</code></td><td style="text-align: left">Retention window before periodic GC prunes unreferenced artifacts (7 days)</td></tr>
+<tr><td style="text-align: left"><code>--scheduler-tick-secs</code></td><td style="text-align: left"><code>SUMEX_SCHEDULER_TICK_SECS</code></td><td style="text-align: left"><code>30</code></td><td style="text-align: left">Pipeline cron/interval scheduler tick period in seconds (<code>0</code> disables)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="22-runners-firecracker-microvms--hybrid-spillover"><a class="header" href="#22-runners-firecracker-microvms--hybrid-spillover">2.2 Runners, Firecracker MicroVMs &amp; Hybrid Spillover</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Env Variable</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--runner</code></td><td style="text-align: left"><code>SUMEX_RUNNER</code></td><td style="text-align: left"><code>local</code></td><td style="text-align: left">Execution backend: <code>local</code>, <code>overlay</code>, <code>firecracker</code>, <code>cluster</code>, <code>hybrid</code>, or <code>k8s-sandbox</code></td></tr>
+<tr><td style="text-align: left"><code>--fc-bin</code></td><td style="text-align: left"><code>SUMEX_FC_BIN</code></td><td style="text-align: left"><code>/usr/local/bin/firecracker</code></td><td style="text-align: left">Firecracker binary path</td></tr>
+<tr><td style="text-align: left"><code>--fc-kernel</code></td><td style="text-align: left"><code>SUMEX_FC_KERNEL</code></td><td style="text-align: left"><code>/var/lib/sumex/fc/vmlinux</code></td><td style="text-align: left">Uncompressed Linux kernel path for Firecracker</td></tr>
+<tr><td style="text-align: left"><code>--fc-rootfs</code></td><td style="text-align: left"><code>SUMEX_FC_ROOTFS</code></td><td style="text-align: left"><code>/var/lib/sumex/fc/rootfs.ext4</code></td><td style="text-align: left">Guest ext4 root filesystem image for Firecracker</td></tr>
+<tr><td style="text-align: left"><code>--fc-snapshot-dir</code></td><td style="text-align: left"><code>SUMEX_FC_SNAPSHOT_DIR</code></td><td style="text-align: left"><code>/var/lib/sumex/fc-snaps</code></td><td style="text-align: left">Snapshot directory for warm microVM restores</td></tr>
+<tr><td style="text-align: left"><code>--fc-slots</code></td><td style="text-align: left"><code>SUMEX_FC_SLOTS</code></td><td style="text-align: left"><code>4</code></td><td style="text-align: left">Concurrent Firecracker microVM slot pool size</td></tr>
+<tr><td style="text-align: left"><code>--local-slots</code></td><td style="text-align: left"><code>SUMEX_LOCAL_SLOTS</code></td><td style="text-align: left"><code>4</code></td><td style="text-align: left">Concurrent local host execution slots before spilling over when <code>--runner hybrid</code></td></tr>
+<tr><td style="text-align: left"><code>--local-vcpus</code></td><td style="text-align: left"><code>SUMEX_LOCAL_VCPUS</code></td><td style="text-align: left">OS parallelism</td><td style="text-align: left">Local vCPU budget before spilling over when <code>--runner hybrid</code></td></tr>
+<tr><td style="text-align: left"><code>--hybrid-local-backend</code></td><td style="text-align: left"><code>SUMEX_HYBRID_LOCAL_BACKEND</code></td><td style="text-align: left"><code>overlay</code></td><td style="text-align: left">Local fast-path backend used by <code>--runner hybrid</code> (<code>overlay</code> or <code>local</code>)</td></tr>
+<tr><td style="text-align: left"><code>--hybrid-queue-for-autoscaler</code></td><td style="text-align: left"><code>SUMEX_HYBRID_QUEUE_FOR_AUTOSCALER</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">When <code>true</code>, <code>--runner hybrid</code> queues steps for remote Pool A autoscaling even when <code>0</code> workers are online</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="23-distributed-cluster--kubernetes-pool-b-agent-sandbox"><a class="header" href="#23-distributed-cluster--kubernetes-pool-b-agent-sandbox">2.3 Distributed Cluster &amp; Kubernetes Pool B (<code>agent-sandbox</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Env Variable</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--cluster-pool</code></td><td style="text-align: left"><code>SUMEX_CLUSTER_POOL</code></td><td style="text-align: left"><code>warm</code></td><td style="text-align: left">Remote Pool A worker pool name used when <code>--runner cluster</code> or <code>hybrid</code></td></tr>
+<tr><td style="text-align: left"><code>--control-plane-advertise-url</code></td><td style="text-align: left"><code>SUMEX_CONTROL_PLANE_ADVERTISE_URL</code></td><td style="text-align: left"><code>http://&lt;grpc_ip_or_127.0.0.1&gt;:&lt;grpc_port&gt;</code></td><td style="text-align: left">Control Plane gRPC URL advertised to remote workers for <code>FetchBlobs</code></td></tr>
+<tr><td style="text-align: left"><code>--k8s-api-url</code></td><td style="text-align: left"><code>SUMEX_K8S_API_URL</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Kubernetes API base URL for Pool B <code>agent-sandbox</code> ephemeral Kata pods</td></tr>
+<tr><td style="text-align: left"><code>--k8s-namespace</code></td><td style="text-align: left"><code>SUMEX_K8S_NAMESPACE</code></td><td style="text-align: left"><code>default</code></td><td style="text-align: left">Kubernetes namespace hosting <code>SandboxWarmPool</code> / <code>SandboxClaim</code> resources</td></tr>
+<tr><td style="text-align: left"><code>--k8s-warm-pool</code></td><td style="text-align: left"><code>SUMEX_K8S_WARM_POOL</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left"><code>SandboxWarmPool</code> name for ephemeral Kata microVM execution (<code>Pool B</code> / <code>--runner k8s-sandbox</code>)</td></tr>
+<tr><td style="text-align: left"><code>--k8s-token</code></td><td style="text-align: left"><code>SUMEX_K8S_TOKEN</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Inline Bearer token for Kubernetes API authentication</td></tr>
+<tr><td style="text-align: left"><code>--k8s-token-file</code></td><td style="text-align: left"><code>SUMEX_K8S_TOKEN_FILE</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Path to Kubernetes ServiceAccount token file</td></tr>
+<tr><td style="text-align: left"><code>--k8s-ca-cert</code></td><td style="text-align: left"><code>SUMEX_K8S_CA_CERT</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Path to cluster CA certificate PEM for Kubernetes TLS verification</td></tr>
+<tr><td style="text-align: left"><code>--k8s-worker-port</code></td><td style="text-align: left"><code>SUMEX_K8S_WORKER_PORT</code></td><td style="text-align: left"><code>50052</code></td><td style="text-align: left">gRPC <code>WorkerNodeService</code> port inside claimed Pool B Kata pods</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="24-outbound-github-poller--llm-as-a-judge-evals"><a class="header" href="#24-outbound-github-poller--llm-as-a-judge-evals">2.4 Outbound GitHub Poller &amp; LLM-as-a-Judge Evals</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Env Variable</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--github-repo</code></td><td style="text-align: left"><code>SUMEX_GITHUB_REPOS</code></td><td style="text-align: left"><code>[]</code></td><td style="text-align: left">Repeatable or comma-separated <code>owner/repo</code> list monitored outbound</td></tr>
+<tr><td style="text-align: left"><code>--github-token</code></td><td style="text-align: left"><code>GITHUB_TOKEN</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">GitHub PAT fallback for outbound polling, Commit Statuses, and PR comments</td></tr>
+<tr><td style="text-align: left"><code>--github-app-id</code></td><td style="text-align: left"><code>SUMEX_GITHUB_APP_ID</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">GitHub App ID for RS256 JWT authentication and native Checks API annotations</td></tr>
+<tr><td style="text-align: left"><code>--github-app-private-key</code></td><td style="text-align: left"><code>SUMEX_GITHUB_APP_PRIVATE_KEY</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Path to GitHub App RSA private key PEM</td></tr>
+<tr><td style="text-align: left"><code>--github-app-installation-id</code></td><td style="text-align: left"><code>SUMEX_GITHUB_APP_INSTALLATION_ID</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Optional explicit GitHub App installation ID (auto-discovered per repo if omitted)</td></tr>
+<tr><td style="text-align: left"><code>--github-poll-secs</code></td><td style="text-align: left"><code>SUMEX_GITHUB_POLL_SECS</code></td><td style="text-align: left"><code>15</code></td><td style="text-align: left">Outbound conditional <code>If-None-Match</code> ETag polling cadence in seconds</td></tr>
+<tr><td style="text-align: left"><code>--github-api-url</code></td><td style="text-align: left"><code>SUMEX_GITHUB_API_URL</code></td><td style="text-align: left"><code>https://api.github.com</code></td><td style="text-align: left">GitHub REST API base URL override (GitHub Enterprise or local test mocks)</td></tr>
+<tr><td style="text-align: left"><code>--github-clone-url</code></td><td style="text-align: left"><code>SUMEX_GITHUB_CLONE_URL</code></td><td style="text-align: left"><code>https://github.com</code></td><td style="text-align: left">Git clone base URL or local fixture path override</td></tr>
+<tr><td style="text-align: left"><code>--github-dry-run</code></td><td style="text-align: left"><code>SUMEX_GITHUB_DRY_RUN</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">Log GitHub Commit Status updates without posting to GitHub</td></tr>
+<tr><td style="text-align: left"><code>--github-per-step-checks</code></td><td style="text-align: left"><code>SUMEX_GITHUB_PER_STEP_CHECKS</code></td><td style="text-align: left"><code>true</code></td><td style="text-align: left">Publish granular <code>Sumex CI / &lt;step&gt;</code> Check Runs with console logs (<code>true</code> | <code>false</code>)</td></tr>
+<tr><td style="text-align: left"><code>--github-details-base-url</code></td><td style="text-align: left"><code>SUMEX_GITHUB_DETAILS_BASE_URL</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Optional external base URL attached as <code>details_url</code> on GitHub Check Runs</td></tr>
+<tr><td style="text-align: left"><code>--eval-endpoint</code></td><td style="text-align: left"><code>SUMEX_EVAL_ENDPOINT</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">OpenAI-compatible base URL (e.g. local vLLM/Ollama) for <code>evals</code> gates</td></tr>
+<tr><td style="text-align: left"><code>--eval-model</code></td><td style="text-align: left"><code>SUMEX_EVAL_MODEL</code></td><td style="text-align: left"><code>default-judge</code></td><td style="text-align: left">Judge model identifier sent to <code>--eval-endpoint</code></td></tr>
+<tr><td style="text-align: left"><code>--eval-api-key</code></td><td style="text-align: left"><code>SUMEX_EVAL_API_KEY</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Optional Bearer API key for <code>--eval-endpoint</code></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="3-sumex-worker-cli-flags--environment-variables"><a class="header" href="#3-sumex-worker-cli-flags--environment-variables">3. <code>sumex-worker</code> CLI Flags &amp; Environment Variables</a></h2>
+<p>Distributed worker node (<code>crates/sumex-server/src/bin/sumex_worker.rs</code>) used as long-lived <strong>Pool A</strong> workers (<code>--control-plane-url</code> set) or passive <strong>Pool B</strong> Kata <code>SandboxWarmPool</code> containers (<code>--control-plane-url</code> omitted). In <code>deploy/docker-compose.yml</code>, <code>SUMEX_WORKER_RUNNER</code> maps into <code>SUMEX_RUNNER</code> inside the worker container.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Flag</th><th style="text-align: left">Env Variable</th><th style="text-align: left">Default</th><th style="text-align: left">Description</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>--worker-id</code></td><td style="text-align: left"><code>SUMEX_WORKER_ID</code></td><td style="text-align: left"><code>$HOSTNAME</code> or <code>worker-&lt;ulid&gt;</code></td><td style="text-align: left">Unique worker identifier</td></tr>
+<tr><td style="text-align: left"><code>--listen-addr</code></td><td style="text-align: left"><code>SUMEX_WORKER_LISTEN_ADDR</code></td><td style="text-align: left"><code>0.0.0.0:50052</code></td><td style="text-align: left">Address bound by <code>WorkerNodeService</code> gRPC server</td></tr>
+<tr><td style="text-align: left"><code>--advertise-endpoint</code></td><td style="text-align: left"><code>SUMEX_WORKER_ADVERTISE_ENDPOINT</code></td><td style="text-align: left"><code>http://$POD_IP:&lt;port&gt;</code> or <code>http://127.0.0.1:&lt;port&gt;</code></td><td style="text-align: left">gRPC URL reachable by <code>sumex-server</code></td></tr>
+<tr><td style="text-align: left"><code>--control-plane-url</code></td><td style="text-align: left"><code>SUMEX_CONTROL_PLANE_URL</code></td><td style="text-align: left"><code>None</code></td><td style="text-align: left">Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode)</td></tr>
+<tr><td style="text-align: left"><code>--pool</code></td><td style="text-align: left"><code>SUMEX_WORKER_POOL</code></td><td style="text-align: left"><code>warm</code></td><td style="text-align: left">Pool name advertised during registration</td></tr>
+<tr><td style="text-align: left"><code>--max-slots</code></td><td style="text-align: left"><code>SUMEX_WORKER_MAX_SLOTS</code></td><td style="text-align: left"><code>4</code></td><td style="text-align: left">Maximum concurrent step execution slots</td></tr>
+<tr><td style="text-align: left"><code>--capacity-vcpus</code></td><td style="text-align: left"><code>SUMEX_WORKER_CAPACITY_VCPUS</code></td><td style="text-align: left">OS/cgroup parallelism</td><td style="text-align: left">Advertised vCPU capacity for weighted scheduling</td></tr>
+<tr><td style="text-align: left"><code>--capacity-memory-mb</code></td><td style="text-align: left"><code>SUMEX_WORKER_CAPACITY_MEMORY_MB</code></td><td style="text-align: left">Cgroup/host RAM (or <code>max_slots * 2048</code>)</td><td style="text-align: left">Advertised memory capacity in MiB for weighted scheduling</td></tr>
+<tr><td style="text-align: left"><code>--data-dir</code></td><td style="text-align: left"><code>SUMEX_WORKER_DATA_DIR</code></td><td style="text-align: left"><code>.sumex-worker</code></td><td style="text-align: left">Directory for isolated worker L1 CAS blob cache (<code>L1CasStore</code>)</td></tr>
+<tr><td style="text-align: left"><code>--toolchains-dir</code></td><td style="text-align: left"><code>SUMEX_WORKER_TOOLCHAINS_DIR</code></td><td style="text-align: left"><code>&lt;data_dir&gt;/toolchains</code></td><td style="text-align: left">Persistent toolchain cache root directory (<code>ToolchainCacheLayout</code>)</td></tr>
+<tr><td style="text-align: left"><code>--no-toolchain-cache</code></td><td style="text-align: left"><code>SUMEX_WORKER_NO_TOOLCHAIN_CACHE</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">Disable automatic <code>GOCACHE</code> / <code>GOMODCACHE</code> / <code>MAVEN_OPTS</code> / <code>npm_config_cache</code> injection</td></tr>
+<tr><td style="text-align: left"><code>--share-cargo-target</code></td><td style="text-align: left"><code>SUMEX_WORKER_SHARE_CARGO_TARGET</code></td><td style="text-align: left"><code>false</code></td><td style="text-align: left">Opt-in sharing of <code>CARGO_TARGET_DIR</code> across steps executed on this worker</td></tr>
+<tr><td style="text-align: left"><code>--heartbeat-secs</code></td><td style="text-align: left"><code>SUMEX_WORKER_HEARTBEAT_SECS</code></td><td style="text-align: left"><code>5</code></td><td style="text-align: left">Control Plane heartbeat interval in seconds</td></tr>
+<tr><td style="text-align: left"><code>--drain-timeout-secs</code></td><td style="text-align: left"><code>SUMEX_WORKER_DRAIN_TIMEOUT_SECS</code></td><td style="text-align: left"><code>30</code></td><td style="text-align: left">Maximum seconds to wait for in-flight steps on <code>SIGTERM</code> drain</td></tr>
+<tr><td style="text-align: left"><code>--runner</code></td><td style="text-align: left"><code>SUMEX_RUNNER</code></td><td style="text-align: left"><code>local</code></td><td style="text-align: left">Worker local isolation backend: <code>local</code>, <code>overlay</code>, or <code>firecracker</code></td></tr>
+<tr><td style="text-align: left"><code>--fc-bin</code></td><td style="text-align: left"><code>SUMEX_FC_BIN</code></td><td style="text-align: left"><code>/usr/local/bin/firecracker</code></td><td style="text-align: left">Firecracker binary path inside worker</td></tr>
+<tr><td style="text-align: left"><code>--fc-kernel</code></td><td style="text-align: left"><code>SUMEX_FC_KERNEL</code></td><td style="text-align: left"><code>/var/lib/sumex/fc/vmlinux</code></td><td style="text-align: left">Uncompressed Linux kernel path for Firecracker</td></tr>
+<tr><td style="text-align: left"><code>--fc-rootfs</code></td><td style="text-align: left"><code>SUMEX_FC_ROOTFS</code></td><td style="text-align: left"><code>/var/lib/sumex/fc/rootfs.ext4</code></td><td style="text-align: left">Guest ext4 root filesystem image for Firecracker</td></tr>
+<tr><td style="text-align: left"><code>--fc-snapshot-dir</code></td><td style="text-align: left"><code>SUMEX_FC_SNAPSHOT_DIR</code></td><td style="text-align: left"><code>/var/lib/sumex/fc-snaps</code></td><td style="text-align: left">Snapshot directory for warm Firecracker restores</td></tr>
+<tr><td style="text-align: left"><code>--fc-slots</code></td><td style="text-align: left"><code>SUMEX_FC_SLOTS</code></td><td style="text-align: left"><code>4</code></td><td style="text-align: left">Concurrent Firecracker microVM slot pool size</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="4-control-plane-http-mcp--grpc-endpoints"><a class="header" href="#4-control-plane-http-mcp--grpc-endpoints">4. Control Plane HTTP, MCP &amp; gRPC Endpoints</a></h2>
+<h3 id="41-http-rest--mcp-endpoints"><a class="header" href="#41-http-rest--mcp-endpoints">4.1 HTTP REST &amp; MCP Endpoints</a></h3>
+<p>When <code>--auth-token</code> (<code>SUMEX_AUTH_TOKEN</code>) is configured on <code>sumex-server</code>, protected endpoints require <code>Authorization: Bearer &lt;SUMEX_AUTH_TOKEN&gt;</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Endpoint</th><th style="text-align: center">Method</th><th style="text-align: center">Bearer Auth</th><th style="text-align: left">Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>/healthz</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">No</td><td style="text-align: left">Liveness probe and service version JSON</td></tr>
+<tr><td style="text-align: left"><code>/mcp</code></td><td style="text-align: center"><code>POST</code></td><td style="text-align: center">Yes</td><td style="text-align: left">JSON-RPC MCP tool dispatch (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>)</td></tr>
+<tr><td style="text-align: left"><code>/mcp</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">No</td><td style="text-align: left">SSE endpoint discovery stream (<code>event: endpoint</code>, <code>data: /mcp</code>)</td></tr>
+<tr><td style="text-align: left"><code>/audit/verify</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">No</td><td style="text-align: left">Verifies integrity across the entire hash-chained <code>audit.jsonl</code> ledger</td></tr>
+<tr><td style="text-align: left"><code>/queue</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">No</td><td style="text-align: left">Speculative Merge Queue snapshot (<code>active</code>, <code>merged</code>, <code>rejected</code>)</td></tr>
+<tr><td style="text-align: left"><code>/github/status</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">No</td><td style="text-align: left">Outbound poller telemetry (<code>auth_mode</code>, ETag <code>304</code> hits, PR/branch/tag counters)</td></tr>
+<tr><td style="text-align: left"><code>/scheduler/status</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">No</td><td style="text-align: left">Cron/interval scheduler telemetry (<code>total_ticks</code>, <code>triggered_runs</code>, <code>recent_runs</code>)</td></tr>
+<tr><td style="text-align: left"><code>/cluster/status</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">No</td><td style="text-align: left">Distributed worker telemetry (<code>queued_steps</code>, <code>total_workers</code>, <code>total_slots</code>, <code>in_flight_slots</code>)</td></tr>
+<tr><td style="text-align: left"><code>/runs/{run_id}</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">Yes</td><td style="text-align: left">Run verdict, step cache statuses, policy evaluation, and diagnostics JSON</td></tr>
+<tr><td style="text-align: left"><code>/runs/{run_id}/events</code></td><td style="text-align: center"><code>GET</code></td><td style="text-align: center">Yes</td><td style="text-align: left">Live or completed SSE stream of run and step lifecycle events</td></tr>
+<tr><td style="text-align: left"><code>/admin/gc</code></td><td style="text-align: center"><code>POST</code></td><td style="text-align: center">Yes</td><td style="text-align: left">Triggers an immediate CAS GC pass using a 7-day (<code>604800 s</code>) retention cutoff</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="42-exposed-mcp-tools-post-mcp"><a class="header" href="#42-exposed-mcp-tools-post-mcp">4.2 Exposed MCP Tools (<code>POST /mcp</code>)</a></h3>
+<ul>
+<li><strong><code>submit_patch</code></strong>: Evaluates a patch (<code>repo_id</code> required; optional <code>base_commit</code> defaulting to <code>"HEAD"</code>, <code>unified_diff</code> defaulting to <code>""</code>, <code>extra_files</code> array of <code>{ path, op: "upsert" | "delete", content_utf8 }</code>, <code>target_steps</code>, <code>stage</code>, <code>actor</code> <code>{ agent_id, model, session_id, origin_ref }</code>, and <code>speculative_queue</code> boolean). Returns <code>run_id</code>, <code>state</code>, <code>virtual_tree_hash</code>, <code>patch_to_feedback_ms</code>, <code>policy</code>, <code>steps</code>, <code>provenance_cas_hash</code>, <code>eval_verdicts</code>, and <code>inline_diagnostics</code>.</li>
+<li><strong><code>get_run_status</code></strong>: Queries execution status, cache hit telemetry, and policy decision for a <code>run_id</code>.</li>
+<li><strong><code>get_distilled_diagnostics</code></strong>: Retrieves structured JSON failure diagnostics for a <code>run_id</code> (optionally filtered by <code>step_id</code>).</li>
+</ul>
+<h3 id="43-grpc-services-protosumexv1proto"><a class="header" href="#43-grpc-services-protosumexv1proto">4.3 gRPC Services (<code>proto/sumex/v1/*.proto</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Service</th><th style="text-align: left">Port / Scope</th><th style="text-align: center">Bearer Auth</th><th style="text-align: left">RPC Methods</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>sumex.v1.ControlPlane</code></td><td style="text-align: left"><code>:50051</code> (Control Plane)</td><td style="text-align: center">Yes</td><td style="text-align: left"><code>SubmitPatch</code>, <code>StreamRunEvents</code>, <code>GetRunStatus</code></td></tr>
+<tr><td style="text-align: left"><code>sumex.v1.WorkerRegistryService</code></td><td style="text-align: left"><code>:50051</code> (Cluster Internal)</td><td style="text-align: center">No</td><td style="text-align: left"><code>RegisterWorker</code>, <code>Heartbeat</code>, <code>DeregisterWorker</code>, <code>FetchBlobs</code></td></tr>
+<tr><td style="text-align: left"><code>sumex.v1.WorkerNodeService</code></td><td style="text-align: left"><code>:50052</code> (Worker Node)</td><td style="text-align: center">No</td><td style="text-align: left"><code>Ping</code>, <code>ExecuteRemoteStep</code></td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="5-policyengine-guardrails--post-execution-provenance"><a class="header" href="#5-policyengine-guardrails--post-execution-provenance">5. <code>PolicyEngine</code> Guardrails &amp; Post-Execution Provenance</a></h2>
+<p>Sumex enforces deterministic governance before DAG dispatch and records tamper-evident artifacts after execution:</p>
+<ul>
+<li><strong>Pre-Execution (<code>PolicyEngine::evaluate_patch</code>):</strong>
+<ul>
+<li><strong>Stage 1 — Secret Leak Hard Block:</strong> Blocks diffs adding cloud access keys, GitHub personal access tokens, private key PEM headers, or API tokens before any step executes (<code>PolicyDecision::Block</code>).</li>
+<li><strong>Stage 1 — Trust Separation:</strong> Edits inside <code>.sumex/</code> submitted by an AI agent elevate risk to <code>High</code> and require <code>HumanReviewRequired</code>.</li>
+<li><strong>Stage 1 — Test Integrity Delta &amp; Opt-in TDD Gate:</strong> Removing test assertions or adding compiler/linter suppression or ignored-test directives escalates decisions to <code>HumanReviewRequired</code>. An optional <code>require_tests_on_src_change</code> TDD gate (library-configurable; disabled by default in <code>sumex-server</code> <code>v0.1.0</code>) flags production code changes under <code>src/</code> without accompanying test updates.</li>
+<li><strong>Stage 2 — Blast Radius Scoring:</strong> Scores touched path count and sensitive prefixes (<code>.sumex/</code>, <code>auth/</code>, <code>security/</code>, <code>deploy/</code>, <code>Cargo.toml</code>) prior to execution, driving <code>RiskLevel::High</code> routing to single-use Pool B microVMs and <code>HumanReviewRequired</code>.</li>
+</ul>
+</li>
+<li><strong>Post-Execution Scrubbing &amp; Attestation:</strong>
+<ul>
+<li><code>SecretVault</code> scrubs registered secret values (<code>--secrets-file</code> and <code>SUMEX_SECRET_*</code>) plus credential patterns from stdout/stderr before persisting logs to CAS, distilling diagnostics, or posting GitHub Check Runs.</li>
+<li>Emits an unsigned, content-addressed <strong>in-toto v1 / SLSA Provenance v1.0</strong> (<code>https://slsa.dev/provenance/v1</code>) JSON statement into CAS and appends SHA-256 hash-chained entries to <code>audit.jsonl</code> (verifiable via <code>GET /audit/verify</code>).</li>
+</ul>
+</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="speculative-execution-ast-early-cutoff--isolation-tiers"><a class="header" href="#speculative-execution-ast-early-cutoff--isolation-tiers">Speculative Execution, AST Early Cutoff &amp; Isolation Tiers</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>Sumex replaces slow commit-push-boot cycles with stateful, content-addressed speculative execution designed for both human TDD workflows and autonomous AI agent loops.</p>
+<h2 id="why-ephemeral-vm-ci-stalls-small-patches"><a class="header" href="#why-ephemeral-vm-ci-stalls-small-patches">Why Ephemeral VM CI Stalls Small Patches</a></h2>
+<p>In controlled benchmarks on the polyglot CharlesCD monorepo, even warm <code>actions/cache</code> workflows on ephemeral cloud runners spent <strong>87%–96%</strong> of wall-clock latency on Go microservices waiting for VM provisioning, Git checkout, toolchain setup, and cache serialization rather than compiling or testing code.</p>
+<p>Instead of rebuilding clean environments from scratch on every patch iteration, Sumex persists a content-addressed execution graph and dispatches only the exact affected DAG waves.</p>
+<h2 id="core-engine-mechanics"><a class="header" href="#core-engine-mechanics">Core Engine Mechanics</a></h2>
+<h3 id="1-virtual-workspaces--exact-cas-action-keys"><a class="header" href="#1-virtual-workspaces--exact-cas-action-keys">1. Virtual Workspaces &amp; Exact CAS Action Keys</a></h3>
+<p>Each patch (<code>unified_diff</code> + <code>extra_files</code>) materializes in memory-backed/ephemeral storage via <code>VirtualWorkspace</code> over a base commit mirror. <code>WorkspaceFileIndex</code> hashes regular workspace files (<code>sha256</code>) and computes an exact action cache key <code>(step_id, workdir, command, matching input digests)</code>. Unchanged waves resolve in memory via <code>EXACT_CAS</code> (<code>0 ms</code> execution time).</p>
+<h3 id="2-tree-sitter-ast-early-cutoff"><a class="header" href="#2-tree-sitter-ast-early-cutoff">2. Tree-sitter AST Early Cutoff</a></h3>
+<p>When <code>ast_early_cutoff</code> is enabled for <code>rust</code> or <code>typescript</code>, <code>sumex-distill</code> / <code>sumex-core</code> parses modified source files with <code>tree-sitter</code> to strip comments, whitespace, and non-exported internal implementation details that leave public signatures intact. If the normalized AST signature matches a previous successful build, Sumex serves <code>AST_EARLY_CUTOFF</code> without re-running expensive downstream test suites (for example skipping Node/Jest execution after comment edits in TypeScript).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Layer</th><th style="text-align: left">Cache Scope</th><th style="text-align: right">Typical Latency</th><th style="text-align: left">What Happens on Hit / Sync</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>EXACT_CAS</code></strong></td><td style="text-align: left">Control Plane L2 Action Cache</td><td style="text-align: right"><strong>0 ms</strong></td><td style="text-align: left">Inputs, command, and workdir match an exact SHA-256 key; step is skipped cleanly</td></tr>
+<tr><td style="text-align: left"><strong><code>AST_EARLY_CUTOFF</code></strong></td><td style="text-align: left"><code>tree-sitter</code> AST (<code>rust</code>, <code>typescript</code>)</td><td style="text-align: right"><strong>0 ms</strong></td><td style="text-align: left">Bytes changed, but normalized public AST signatures match; downstream suites skip</td></tr>
+<tr><td style="text-align: left"><strong>Pool A <code>L1 CAS Delta Sync</code></strong></td><td style="text-align: left">Remote K8s Pod (<code>emptyDir</code> NVMe)</td><td style="text-align: right"><strong>4.4 ms</strong></td><td style="text-align: left">On action cache miss, <code>sumex-worker</code> fetches only missing delta blobs via gRPC (<code>99.97%</code> L1 hit rate)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="3-optimistic-speculative-merge-queue-occ"><a class="header" href="#3-optimistic-speculative-merge-queue-occ">3. Optimistic Speculative Merge Queue (OCC)</a></h3>
+<p>Concurrent patches evaluate speculatively across parallel virtual workspace trees in <code>SpeculativeMergeQueue</code>, shifting merge validation throughput from sequential <code>O(N * T)</code> toward <code>O(T + log N)</code>.</p>
+<h3 id="4-structured-diagnostic-distillation"><a class="header" href="#4-structured-diagnostic-distillation">4. Structured Diagnostic Distillation</a></h3>
+<p>Rather than streaming thousands of raw build log lines back into an LLM context window, <code>sumex-distill</code> parses compiler JSON and test runner output (<code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>generic</code>) into compact JSON diagnostics with file/line AST context, reducing diagnostic payload sizes by <strong>&gt;80%–98%</strong> while preserving raw sanitized logs in CAS.</p>
+<h3 id="5-tiered-execution--sandbox-isolation"><a class="header" href="#5-tiered-execution--sandbox-isolation">5. Tiered Execution &amp; Sandbox Isolation</a></h3>
+<p>Sumex matches isolation strength to blast radius and pipeline stage:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Isolation Backend</th><th style="text-align: right">Typical Latency</th><th style="text-align: left">Primary Use Case</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Pool A Remote Worker + L1 CAS (<code>emptyDir</code>)</strong></td><td style="text-align: right"><strong>4.4 ms</strong> E2E (<code>0 ms</code> boot)</td><td style="text-align: left">Warm incremental runs with Consistent Hash affinity and delta <code>FetchBlobs</code> sync</td></tr>
+<tr><td style="text-align: left"><strong><code>OverlayIsolatedRunner</code> (<code>fuse-overlayfs</code>)</strong></td><td style="text-align: right"><strong>8.4–9.4 ms</strong> E2E</td><td style="text-align: left">Rootless Copy-on-Write local fast path (<code>copy_fallback</code> when FUSE is unavailable)</td></tr>
+<tr><td style="text-align: left"><strong><code>FirecrackerRunner</code> (<code>AF_VSOCK</code> snapshot)</strong></td><td style="text-align: right"><strong>52.6 ms</strong> E2E (<code>4.4 ms</code> restore)</td><td style="text-align: left">Hardware KVM microVM isolation on bare-metal Linux control planes</td></tr>
+<tr><td style="text-align: left"><strong>Pool B Kata Cloud Hypervisor (<code>SandboxWarmPool</code>)</strong></td><td style="text-align: right"><strong>53.6–71.0 ms</strong> E2E</td><td style="text-align: left">Single-use zero-trust ephemeral microVM Pods for <code>High</code> risk diffs and <code>release</code> stages</td></tr>
+</tbody>
+</table>
+</div>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p>Review the full empirical telemetry in <a href="#sumex-vs-github-actions--polyglot-benchmark-charlescd">Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)</a> and consistent-hash / least-loaded scheduling measurements in <a href="#rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker">RFC-002: Distributed Workers &amp; Multi-Tier Kubernetes</a>.</p>
+</blockquote>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="sumex-vs-github-actions--polyglot-benchmark-charlescd"><a class="header" href="#sumex-vs-github-actions--polyglot-benchmark-charlescd">Sumex vs GitHub Actions — Polyglot Benchmark (CharlesCD)</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>This study evaluates <strong>Sumex</strong> against <strong>GitHub Actions</strong> across identical commits, unit tests, static security scans, and multi-tier Kubernetes worker topologies on the real-world open-source <strong>CharlesCD</strong> polyglot monorepo.</p>
+<hr>
+<h2 id="1-methodology-hardware--metric-glossary"><a class="header" href="#1-methodology-hardware--metric-glossary">1. Methodology, Hardware &amp; Metric Glossary</a></h2>
+<h3 id="11-evaluated-environments"><a class="header" href="#11-evaluated-environments">1.1 Evaluated Environments</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Environment</th><th style="text-align: left">Hardware / Runtime Configuration</th><th style="text-align: left">Execution &amp; Caching Model</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>GitHub Actions (<code>ubuntu-latest</code>)</strong></td><td style="text-align: left">7 parallel GitHub-hosted ephemeral VMs (<code>~28</code> aggregate vCPUs)</td><td style="text-align: left">Fresh VM per job + <code>actions/cache</code> restore/save over HTTPS</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Host (Unthrottled Baseline)</strong></td><td style="text-align: left">Linux <code>x86_64</code> (<code>Ubuntu 26.04.1 LTS</code>, kernel <code>7.0.0-48-generic</code>, 32 threads with AMD-V/KVM, NVMe), Firecracker <code>v1.18.0</code> (guest <code>6.1.102</code>)</td><td style="text-align: left">Local Control Plane + persistent SQLite WAL &amp; SHA-256 CAS + <code>OverlayIsolatedRunner</code> (<code>fuse-overlayfs</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Sumex <code>4-vCPU</code> Cgroup Parity Profiles</strong></td><td style="text-align: left">Control Plane and/or Pods throttled via <code>CPUQuota=400%</code> (<code>4 vCPUs</code> per node)</td><td style="text-align: left">Eliminates single-host 32-thread bias when benchmarking single-PR and multi-PR scaling (<code>Suites C &amp; D</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Kubernetes Cluster</strong></td><td style="text-align: left">Kubernetes <code>v1.35.6</code> (<code>containerd 2.1.6</code>), Kata <code>kata-deploy:4.4.0</code> (<code>kata-clh-runtime-rs</code>, guest <code>6.18.62</code>), <code>kubernetes-sigs/agent-sandbox v1.0.13</code></td><td style="text-align: left">Pool A persistent Pods (<code>emptyDir</code> L1 CAS, zero shared filesystem) + Pool B ephemeral Kata microVMs</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="12-evaluated-polyglot-workload-charlescd"><a class="header" href="#12-evaluated-polyglot-workload-charlescd">1.2 Evaluated Polyglot Workload (CharlesCD)</a></h3>
+<p>Two sequential pull requests (<code>5</code> commits total) and multi-topology clean-CAS sweeps were benchmarked against the same CharlesCD snapshot:</p>
+<ul>
+<li><strong><code>PR #1</code> (<code>6</code> core application services):</strong>
+<ul>
+<li><code>compass</code> (Go 1.24): build + unit tests (<code>go test</code>)</li>
+<li><code>gate</code> (Go 1.24): build + unit tests (<code>go test</code>)</li>
+<li><code>hermes</code> (Go 1.24): build + unit tests (<code>go test</code>)</li>
+<li><code>butler</code> (Node 22 / TypeScript): <code>npm ci &amp;&amp; npm run build</code> + <code>65/65</code> Jest tests (<code>ast_early_cutoff</code> enabled for TypeScript)</li>
+<li><code>villager</code> (Java 17 / Maven): <code>mvn -B -q test</code></li>
+<li><code>moove</code> (Kotlin + Java 17 / Maven): <code>mvn -B -q test-compile</code> (<code>6</code> submodules)</li>
+</ul>
+</li>
+<li><strong><code>PR #2</code> &amp; Topology Suites (<code>7</code> parallel jobs):</strong> Adds <strong><code>sast-uirapia</code></strong> (full-repository SAST, secrets, reachable SCA, and IaC scan with OpenVEX baseline across <code>3,373</code> upstream source files — <code>3,382</code> total regular workspace blobs in <code>Suites B–D</code> once <code>.sumex/</code> configuration files are included).</li>
+</ul>
+<h3 id="13-how-to-read-the-metrics--cache-tiers"><a class="header" href="#13-how-to-read-the-metrics--cache-tiers">1.3 How to Read the Metrics &amp; Cache Tiers</a></h3>
+<blockquote class="blockquote-tag blockquote-tag-important">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>Important</p>
+<p>Understanding the distinction between <strong>Wall-Clock E2E</strong>, <strong>Total Job Time</strong>, and Sumex’s three caching layers removes apparent paradoxes when comparing Warm runs:</p>
+<ul>
+<li><strong>Wall-Clock E2E:</strong> Real elapsed latency from patch or commit submission until all DAG waves, <code>PolicyEngine</code> checks, and SLSA v1.0 provenance records finish (<code>critical-path step + control-plane orchestration</code>).</li>
+<li><strong>Total Job Time (Cumulative Runner-Seconds):</strong> Sum of active step durations across all parallel jobs — the compute budget billed per minute by cloud CI providers. On Warm commits (<code>0.54–0.64 s</code>), <code>6</code> of <code>7</code> jobs execute in <code>0.00 s</code> (skipped before worker dispatch) while only <code>sast-uirapia</code> computes; the remaining <code>~0.30–1.25 s</code> of Wall-Clock E2E is control-plane indexing, <code>oxc + rquickjs</code> DSL evaluation, <code>PolicyEngine</code> validation, and <code>tree-sitter</code> AST verification.</li>
+<li><strong><code>EXACT_CAS</code> (<code>0 ms</code> step compute):</strong> L2 Control Plane action cache hit. Inputs, command, and workdir match a prior passing SHA-256 key, so the step is pruned completely.</li>
+<li><strong><code>AST_EARLY_CUTOFF</code> (<code>0 ms</code> test compute):</strong> Semantic cache hit for <code>rust</code> and <code>typescript</code>. Source bytes changed, but <code>tree-sitter</code> confirms normalized public signatures are unchanged and skips downstream builds/suites (turning <code>butler</code>’s <code>52.0 s</code> GHA test cycle into <code>0.00 s</code>).</li>
+<li><strong><code>L1 CAS Delta Sync</code> (<code>4.4 ms</code> E2E):</strong> Remote worker materialization on a Pool A Pod when a step must execute. Instead of <code>git clone</code> or shared <code>RWX</code> NFS, <code>sumex-worker</code> reuses isolated Pod <code>emptyDir</code> CAS blobs and fetches only missing SHA-256 deltas over gRPC (<code>FetchBlobs</code> + singleflight <code>fetch_lock</code>).</li>
+</ul>
+</blockquote>
+<hr>
+<h2 id="2-5-commit-developer-workflow-ab-pr-1--pr-2"><a class="header" href="#2-5-commit-developer-workflow-ab-pr-1--pr-2">2. 5-Commit Developer Workflow A/B (<code>PR #1</code> → <code>PR #2</code>)</a></h2>
+<p>This experiment replays a realistic five-commit developer loop sequentially against the persistent Control Plane CAS without clearing cache between <code>PR #1</code> and <code>PR #2</code>.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/benchmark-sumex-vs-gha-direct.svg" alt="Direct 1x1 Comparison: GitHub Actions vs Sumex"><span class="img-wrapper"><img src="assets/benchmark-sumex-vs-gha-direct.svg" alt="Direct 1x1 Comparison: GitHub Actions vs Sumex"></span></label></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Round / Metric</th><th style="text-align: left">Scenario</th><th style="text-align: right">GitHub Actions (<code>ubuntu-latest</code>)</th><th style="text-align: right">Sumex</th><th style="text-align: center">Speedup</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>PR #1</code> · Cold Build</strong></td><td style="text-align: left">First full build (<code>6</code> services, empty CAS) — Wall-Clock E2E</td><td style="text-align: right">80.0 s</td><td style="text-align: right"><strong>20.20 s</strong></td><td style="text-align: center"><strong>4.0× faster</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>PR #1</code> · Incremental Fix</strong></td><td style="text-align: left">Targeted patch (<code>6</code> services) — Wall-Clock E2E</td><td style="text-align: right">104.0 s</td><td style="text-align: right"><strong>2.38 s</strong></td><td style="text-align: center"><strong>43.7× faster</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>PR #1</code> · Pure Warm + AST</strong></td><td style="text-align: left">100% CAS + <code>AST_EARLY_CUTOFF</code> (<code>6</code> services) — E2E</td><td style="text-align: right">116.0 s</td><td style="text-align: right"><strong>1.16 s</strong></td><td style="text-align: center"><strong>100.3× faster</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>PR #2</code> · Cold Tests + SAST</strong></td><td style="text-align: left">Adds <code>sast-uirapia</code> + unit tests (<code>7</code> jobs) — Wall-Clock E2E</td><td style="text-align: right">85.0 s</td><td style="text-align: right"><strong>18.69 s</strong></td><td style="text-align: center"><strong>4.5× faster</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>PR #2</code> · Warm + AST + SAST</strong></td><td style="text-align: left">Internal comment edit in TypeScript (<code>7</code> jobs) — E2E</td><td style="text-align: right">98.0 s</td><td style="text-align: right"><strong>1.79 s</strong></td><td style="text-align: center"><strong>54.7× faster</strong></td></tr>
+<tr><td style="text-align: left"><strong>Cumulative (<code>5</code> commits)</strong></td><td style="text-align: left"><strong>Total Wall-Clock Wait</strong></td><td style="text-align: right"><strong>483.0 s</strong> (<code>8m 03s</code>)</td><td style="text-align: right"><strong>44.22 s</strong></td><td style="text-align: center"><strong>10.9× faster</strong></td></tr>
+<tr><td style="text-align: left"><strong>Cumulative (<code>5</code> commits)</strong></td><td style="text-align: left"><strong>Total Job Time</strong> (sum of all runners/steps)</td><td style="text-align: right"><strong>~1,523 s</strong> (<code>25.4 min</code>)</td><td style="text-align: right"><strong>68.46 s</strong></td><td style="text-align: center"><strong>22.2× less</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>PR #2</code> Commit #1 (Cold)</strong></td><td style="text-align: left"><strong>Total Job Time</strong> (<code>7</code> parallel jobs)</td><td style="text-align: right"><strong>415.0 s</strong> (<code>6.9 min</code>)</td><td style="text-align: right"><strong>29.89 s</strong></td><td style="text-align: center"><strong>13.9× less</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>PR #2</code> Commit #2 (Warm)</strong></td><td style="text-align: left"><strong>Total Job Time</strong> (<code>7</code> parallel jobs)</td><td style="text-align: right"><strong>256.0 s</strong> (<code>4.3 min</code>)</td><td style="text-align: right"><strong>0.54 s</strong></td><td style="text-align: center"><strong>474× less</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Why <code>PR #2</code> Cold (<code>18.69 s</code>) is faster than <code>PR #1</code> Cold (<code>20.20 s</code>):</strong> <code>PR #2</code> built sequentially on top of <code>PR #1</code>’s active CAS. Because <code>moove</code> (Kotlin/Maven, <code>19.05 s</code> in <code>PR #1</code>) was untouched by <code>PR #2</code>, Sumex pruned <code>moove</code> via <code>EXACT_CAS</code> (<code>0.00 s</code>), making <code>butler</code> (<code>17.64 s</code>) the new critical path. For an isolated empty-CAS measurement where all <code>7</code> jobs compile from scratch, see <strong>Section 4</strong>.</p>
+<hr>
+<h2 id="3-per-service-breakdown-where-every-second-goes-on-warm-runs"><a class="header" href="#3-per-service-breakdown-where-every-second-goes-on-warm-runs">3. Per-Service Breakdown (Where Every Second Goes on Warm Runs)</a></h2>
+<p>Inspecting individual job step timestamps explains why traditional <code>actions/cache</code> leaves warm builds slow on GitHub Actions: every ephemeral cloud VM still pays fixed overhead for VM allocation, <code>actions/checkout</code>, toolchain setup, and cache restoration—even when a microservice compiles and tests in <code>1–3 s</code>.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/benchmark-services-warm-ast.svg" alt="Per-Service Breakdown — Warm + AST Cycle"><span class="img-wrapper"><img src="assets/benchmark-services-warm-ast.svg" alt="Per-Service Breakdown — Warm + AST Cycle"></span></label></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Service (Stack)</th><th style="text-align: right">GHA Cold Total</th><th style="text-align: right">Sumex Cold (<code>PR #2</code>)</th><th style="text-align: right">GHA Warm (Work + VM/Cache Overhead)</th><th style="text-align: right">Sumex Warm + AST</th><th style="text-align: left">Sumex Cache Hit</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>moove</code></strong> (Kotlin/Maven)</td><td style="text-align: right">81.0 s</td><td style="text-align: right"><strong>0.00 s</strong> <em>(19.05 s in PR #1)</em></td><td style="text-align: right">94.0 s <em>(82 s + 12 s)</em></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>butler</code></strong> (Node 22 · 65 Jest)</td><td style="text-align: right">80.0 s</td><td style="text-align: right"><strong>17.64 s</strong></td><td style="text-align: right">52.0 s <em>(42 s + 10 s)</em></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>AST_EARLY_CUTOFF</code></td></tr>
+<tr><td style="text-align: left"><strong><code>villager</code></strong> (Java 17 · Maven)</td><td style="text-align: right">65.0 s</td><td style="text-align: right"><strong>7.71 s</strong></td><td style="text-align: right">37.0 s <em>(26 s + 11 s)</em></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>gate</code></strong> (Go 1.24)</td><td style="text-align: right">66.0 s</td><td style="text-align: right"><strong>1.05 s</strong></td><td style="text-align: right">23.0 s <em>(1 s + <strong>22 s = 96%</strong>)</em></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>compass</code></strong> (Go 1.24)</td><td style="text-align: right">58.0 s</td><td style="text-align: right"><strong>1.73 s</strong></td><td style="text-align: right">23.0 s <em>(3 s + <strong>20 s = 87%</strong>)</em></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>hermes</code></strong> (Go 1.24)</td><td style="text-align: right">58.0 s</td><td style="text-align: right"><strong>1.12 s</strong></td><td style="text-align: right">21.0 s <em>(1 s + <strong>20 s = 95%</strong>)</em></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>sast-uirapia</code></strong> (<code>3,373</code> files)</td><td style="text-align: right">7.0 s*</td><td style="text-align: right"><strong>0.64 s</strong></td><td style="text-align: right">6.0 s* <em>(setup overhead)</em></td><td style="text-align: right"><strong>0.54 s</strong></td><td style="text-align: left">Live sub-second re-scan</td></tr>
+</tbody>
+</table>
+</div>
+<p><em>*Note on GitHub Actions <code>sast-uirapia</code>: In the <code>ubuntu-latest</code> reference run, the SAST tool installation step exited early after <code>6–7 s</code> without elevated permissions, slightly understating GitHub Actions Total Job Time (<code>415.0 s</code> / <code>256.0 s</code>) without altering the <code>85.0 s</code> / <code>98.0 s</code> critical path governed by <code>moove</code> and <code>butler</code>.</em></p>
+<hr>
+<h2 id="4-clean-cas-deployment-topologies-local-hybrid--kubernetes"><a class="header" href="#4-clean-cas-deployment-topologies-local-hybrid--kubernetes">4. Clean-CAS Deployment Topologies (Local, Hybrid &amp; Kubernetes)</a></h2>
+<p>To compare execution topologies head-to-head with <strong>zero cross-PR cache carry-over (<code>Suite B</code>)</strong>, CAS was wiped completely before each topology’s Cold run across all <code>7</code> jobs (<code>3,382</code> total workspace blobs, so <code>moove</code> compiled cold alongside the other <code>6</code> jobs), and then re-measured on the Warm + AST commit using direct Control Plane + <code>WorkspaceFileIndex</code> dispatch.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="assets/benchmark-topologies-overview.svg" alt="Sumex Deployment Topologies vs GitHub Actions"><span class="img-wrapper"><img src="assets/benchmark-topologies-overview.svg" alt="Sumex Deployment Topologies vs GitHub Actions"></span></label></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology / Mode</th><th style="text-align: right">Cold (Wall-Clock E2E)</th><th style="text-align: right">Cold (Total Job Time)</th><th style="text-align: right">Warm + AST (Wall-Clock E2E)</th><th style="text-align: right">Warm (Total Job Time)</th><th style="text-align: left">Architectural Highlight</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>GitHub Actions (<code>ubuntu-latest</code>)</strong></td><td style="text-align: right">85.00 s</td><td style="text-align: right">415.00 s</td><td style="text-align: right">98.00 s</td><td style="text-align: right">256.00 s</td><td style="text-align: left">7 parallel ephemeral cloud VMs (<code>~28</code> vCPUs)</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Local (<code>OverlayIsolatedRunner</code>)</strong></td><td style="text-align: right"><strong>24.43 s</strong> (<code>3.5×</code>)</td><td style="text-align: right"><strong>60.00 s</strong> (<code>6.9×</code> less)</td><td style="text-align: right"><strong>0.85 s</strong> (<code>115.3×</code>)</td><td style="text-align: right"><strong>0.61 s</strong></td><td style="text-align: left">Zero-network rootless CoW isolation + <code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong>Sumex Hybrid (<code>Tier 0 + 3 Pool A Pods</code>)</strong></td><td style="text-align: right"><strong>24.93 s</strong> (<code>3.4×</code>)</td><td style="text-align: right"><strong>62.26 s</strong> (<code>6.7×</code> less)</td><td style="text-align: right"><strong>0.88 s</strong> (<code>111.6×</code>)</td><td style="text-align: right"><strong>0.64 s</strong></td><td style="text-align: left"><code>4</code> local jobs (<code>0</code> blobs) + <code>3</code> in K8s Cold; <code>7/7</code> local Warm</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Distributed K8s (<code>3 Pool A Pods</code>)</strong></td><td style="text-align: right"><strong>32.18 s</strong> (<code>2.6×</code>)</td><td style="text-align: right"><strong>106.27 s</strong> (<code>3.9×</code> less)</td><td style="text-align: right"><strong>0.92 s</strong> (<code>106.5×</code>)</td><td style="text-align: right"><strong>0.56 s</strong></td><td style="text-align: left">Cold: <code>9,966</code> blobs (<code>2/3/2</code> spread); Warm: <strong><code>1</code> blob / <code>3,381</code> L1 hits (<code>99.97%</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>Sumex Compact Hybrid (<code>4 vCPUs + 1 Pod</code>)</strong></td><td style="text-align: right"><strong>46.38 s</strong> (<code>1.8×</code>)</td><td style="text-align: right"><strong>87.06 s</strong> (<code>4.8×</code> less)</td><td style="text-align: right">—</td><td style="text-align: right">—</td><td style="text-align: left">Just <strong><code>8</code> vCPUs</strong> total outperforming <strong><code>28</code> vCPUs</strong> on GHA</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="why-3-pod-k8s-cold-3218-s-trails-local-2443-sand-how-container-tuning-cut-it-217"><a class="header" href="#why-3-pod-k8s-cold-3218-s-trails-local-2443-sand-how-container-tuning-cut-it-217">Why 3-Pod K8s Cold (<code>32.18 s</code>) Trails Local (<code>24.43 s</code>)—and How Container Tuning Cut It <code>2.17×</code></a></h3>
+<p>On a single unthrottled 32-thread host, distributed Pods share the <em>exact same 32 CPU threads</em> as <code>OverlayIsolatedRunner</code> while paying initial container isolation and cold gRPC transfer of <code>9,966</code> blobs (<code>fetch_lock</code> singleflight coalescing across empty <code>emptyDir</code> stores). Once L1 CAS warms up (<code>3,381</code> local hits, <code>1</code> changed blob), K8s latency collapses to <strong><code>0.92 s</code> (<code>106.5×</code> faster than GHA)</strong>.</p>
+<blockquote class="blockquote-tag blockquote-tag-tip">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z"></path></svg>Tip</p>
+<p><strong>Container Cold-Start Lesson (<code>69.81 s → 32.18 s</code>):</strong> Prior to worker Pod tuning, missing <code>/etc/ld.so.cache</code> stalled JVM dynamic linker startup (<code>java -version</code> <code>11.0 s → 0.26 s</code>), while cold Maven dependencies stretched <code>villager</code> (<code>65–75 s → 7.05–9.34 s</code>) and <code>moove</code> (<code>69–96 s → 18.5–23.2 s</code>). Mounting read-only <code>/etc/ld.so.cache</code> and persistent <code>ToolchainCacheLayout</code> caches while keeping step workspaces isolated in <code>emptyDir</code> cut distributed Cold E2E by <strong><code>2.17×</code> (<code>69.81 s → 32.18 s</code>)</strong>.</p>
+</blockquote>
+<hr>
+<h2 id="5-controlled-4-vcpu-parity-amdahls-law--multi-pr-swarms-suites-a-c--d"><a class="header" href="#5-controlled-4-vcpu-parity-amdahls-law--multi-pr-swarms-suites-a-c--d">5. Controlled <code>4-vCPU</code> Parity, Amdahl’s Law &amp; Multi-PR Swarms (<code>Suites A, C &amp; D</code>)</a></h2>
+<p>To remove unthrottled workstation advantages and pinpoint when Kubernetes spillover outperforms a single host, all nodes were cgroup-throttled to <strong><code>4 vCPUs</code></strong> (<code>CPUQuota=400%</code>, <code>max_slots=1</code>).</p>
+<h3 id="51-single-pr-cold-scaling-on-4-vcpu-nodes-c1--d3"><a class="header" href="#51-single-pr-cold-scaling-on-4-vcpu-nodes-c1--d3">5.1 Single-PR Cold Scaling on <code>4-vCPU</code> Nodes (<code>C1</code> &amp; <code>D3</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology (<code>4 vCPUs/node</code>, <code>max_slots=1</code>)</th><th style="text-align: center">Total vCPUs</th><th style="text-align: right">Wall-Clock (Cold)</th><th style="text-align: right">Total Job Time</th><th style="text-align: center">Peak In-Flight / Queued</th><th style="text-align: center">Speedup vs K8s <code>1W</code></th><th style="text-align: center">Speedup vs Mono <code>4 vCPU</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Monolithic <code>4 vCPU</code> (<code>OverlayIsolatedRunner</code>)</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>74.48 s</strong></td><td style="text-align: right">183.43 s</td><td style="text-align: center">—</td><td style="text-align: center">—</td><td style="text-align: center">1.00×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>92.65 s</strong></td><td style="text-align: right">90.81 s</td><td style="text-align: center"><code>1 / 6</code></td><td style="text-align: center">1.00×</td><td style="text-align: center">0.80×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>2</code> Workers</strong></td><td style="text-align: center">8</td><td style="text-align: right"><strong>47.31 s</strong></td><td style="text-align: right">90.11 s</td><td style="text-align: center"><code>2 / 5</code></td><td style="text-align: center"><strong>1.96×</strong></td><td style="text-align: center"><strong>1.57×</strong></td></tr>
+<tr><td style="text-align: left"><strong>Hybrid <code>4 vCPU</code> Control Plane + <code>1</code> Pod</strong></td><td style="text-align: center">8</td><td style="text-align: right"><strong>46.38 s</strong></td><td style="text-align: right">87.06 s</td><td style="text-align: center">—</td><td style="text-align: center"><strong>2.00×</strong></td><td style="text-align: center"><strong>1.61×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers</strong></td><td style="text-align: center">16</td><td style="text-align: right"><strong>51.12 s</strong></td><td style="text-align: right">93.86 s</td><td style="text-align: center"><code>4 / 3</code></td><td style="text-align: center"><strong>1.81×</strong></td><td style="text-align: center"><strong>1.46×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers</strong></td><td style="text-align: center">28</td><td style="text-align: right"><strong>49.69 s</strong></td><td style="text-align: right">109.31 s</td><td style="text-align: center"><code>7 / 0</code></td><td style="text-align: center"><strong>1.86×</strong></td><td style="text-align: center"><strong>1.50×</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Amdahl’s Law on <code>butler</code>:</strong> Scaling <code>1 → 2</code> workers yields a nearly linear <strong><code>1.96×</code></strong> speedup (<code>92.65 s → 47.31 s</code>). Beyond 2 workers, single-PR Cold latency hits a <strong><code>~46–50 s</code> floor</strong> because the single <code>butler</code> step (<code>npm ci + tsc + 65 Jest</code>) requires <code>44.1–49.9 s</code> alone on 4 vCPUs. Extra workers convert directly into multi-PR throughput below.</p>
+<h3 id="52-simultaneous-4-pr-concurrency-swarm-8-concurrent-jobs--c2--d4"><a class="header" href="#52-simultaneous-4-pr-concurrency-swarm-8-concurrent-jobs--c2--d4">5.2 Simultaneous 4-PR Concurrency Swarm (<code>8</code> Concurrent Jobs — <code>C2</code> &amp; <code>D4</code>)</a></h3>
+<p>Running four concurrent microservice PRs (<code>compass</code>, <code>gate</code>, <code>hermes</code>, <code>villager</code> + <code>4 × sast-uirapia</code>) demonstrates where horizontal cluster scheduling and <code>--runner hybrid</code> spillover pay off:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology (<code>4 vCPUs</code> per node/Pod)</th><th style="text-align: right">Swarm Wall-Clock (4 PRs)</th><th style="text-align: right">Avg PR Latency</th><th style="text-align: right">Worst PR Latency</th><th style="text-align: center">Throughput / Speedup</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker (<code>4 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right">13.99 s</td><td style="text-align: right">9.42 s</td><td style="text-align: right">13.98 s</td><td style="text-align: center"><code>1.00×</code> baseline</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers (<code>16 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right"><strong>8.02 s</strong></td><td style="text-align: right"><strong>3.64 s</strong></td><td style="text-align: right"><strong>7.79 s</strong></td><td style="text-align: center"><strong><code>2.59×</code> avg PR speedup</strong> (<code>1.75×</code> swarm)</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers (<code>28 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right">11.21 s</td><td style="text-align: right">6.21 s</td><td style="text-align: right">10.97 s</td><td style="text-align: center"><code>1.52×</code> <em>(newly joined Pods had cold <code>GOCACHE</code>)</em></td></tr>
+<tr><td style="text-align: left"><strong>Monolithic <code>4 vCPU</code> (<code>--runner overlay</code>)</strong></td><td style="text-align: right">11.28 s</td><td style="text-align: right">6.15 s</td><td style="text-align: right">11.28 s</td><td style="text-align: center"><code>1.00×</code> local <code>4-vCPU</code> baseline</td></tr>
+<tr><td style="text-align: left"><strong>Hybrid <code>4 vCPU</code> + <code>3</code> Pool A Pods (<code>--runner hybrid</code>)</strong></td><td style="text-align: right"><strong>8.85 s</strong></td><td style="text-align: right"><strong>3.89 s</strong></td><td style="text-align: right"><strong>8.84 s</strong></td><td style="text-align: center"><strong><code>1.58×</code> avg PR speedup</strong> (Go PRs <strong><code>1.75–2.83 s</code></strong>)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="53-per-step-sandbox-isolation--elastic-burst-suite-a-5-runsmetric"><a class="header" href="#53-per-step-sandbox-isolation--elastic-burst-suite-a-5-runsmetric">5.3 Per-Step Sandbox Isolation &amp; Elastic Burst (<code>Suite A</code>, 5 runs/metric)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Execution Mode / Sandbox Layer</th><th style="text-align: left">Kernel / Isolation</th><th style="text-align: right">Avg E2E (Min–Max)</th><th style="text-align: right">Boot / Claim</th><th style="text-align: left">Measured Telemetry</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>K8s Pool A — Warm L1 Delta Sync</strong></td><td style="text-align: left">Pod + <code>emptyDir</code></td><td style="text-align: right"><strong>4.4 ms</strong> (4–5 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>blobs_fetched = 1</code>, <code>l1_hits = 9/10</code>, 100% hash affinity</td></tr>
+<tr><td style="text-align: left"><strong>Monolithic <code>OverlayIsolatedRunner</code></strong></td><td style="text-align: left">Host <code>fuse-overlayfs</code></td><td style="text-align: right"><strong>8.4 ms</strong> (8–9 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left">Zero-network local CoW workspace (<code>9.4 ms</code> Tier 0 hybrid)</td></tr>
+<tr><td style="text-align: left"><strong>Monolithic <code>FirecrackerRunner</code></strong></td><td style="text-align: left">Hardware KVM (<code>6.1.102</code>)</td><td style="text-align: right"><strong>52.6 ms</strong> (46–58 ms)</td><td style="text-align: right"><code>4.4 ms</code></td><td style="text-align: left">Snapshot memory restore + <code>AF_VSOCK</code> exec</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool B — Kata <code>SandboxWarmPool</code></strong></td><td style="text-align: left">Ephemeral VM (<code>6.18.62</code>)</td><td style="text-align: right"><strong>53.6–71.0 ms</strong></td><td style="text-align: right"><strong>23.6–37.0 ms</strong></td><td style="text-align: left">Persistent Rust HTTP/TLS client (<strong><code>14.3×</code></strong> faster than <code>337.1 ms</code> <code>kubectl</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Live Burst (<code>8 × 350 ms</code>)</strong></td><td style="text-align: left"><code>1 → 4</code> live auto-scale</td><td style="text-align: right"><strong>1,474 ms</strong> (vs <code>2,827 ms</code>)</td><td style="text-align: right">Live Pod join</td><td style="text-align: left"><code>queued_steps = 7</code> scaled out (<code>710 ms</code> when 4 Pods pre-warmed)</td></tr>
+</tbody>
+</table>
+</div>
+<p><em>(See <a href="#rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker">RFC-002: Distributed Workers &amp; Multi-Tier Kubernetes</a> for the consistent-hash + least-loaded algorithm and gRPC wire flow.)</em></p>
+<hr>
+<h2 id="6-ecosystem-comparison--threats-to-validity"><a class="header" href="#6-ecosystem-comparison--threats-to-validity">6. Ecosystem Comparison &amp; Threats to Validity</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Dimension</th><th style="text-align: left">GitHub Actions (Hosted)</th><th style="text-align: left">GitHub ARC (Self-Hosted K8s)</th><th style="text-align: left">Tekton / Woodpecker</th><th style="text-align: left">Sumex (<code>v0.1.0</code>)</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Operational Model</strong></td><td style="text-align: left">Zero-ops cloud SaaS</td><td style="text-align: left">Self-hosted K8s runner controller</td><td style="text-align: left">Self-hosted K8s CRDs / container steps</td><td style="text-align: left">Self-hosted Control Plane + optional Pool A/B K8s</td></tr>
+<tr><td style="text-align: left"><strong>Uncommitted Diff / MCP Loop</strong></td><td style="text-align: left">Requires commit + push</td><td style="text-align: left">Requires commit + push</td><td style="text-align: left">Primarily webhook / commit driven</td><td style="text-align: left"><strong>Sub-second local TUI (<code>sumex watch</code>) &amp; <code>/mcp</code></strong></td></tr>
+<tr><td style="text-align: left"><strong>Unchanged Warm Service Cost</strong></td><td style="text-align: left"><code>10–22 s</code> VM boot + checkout + cache restore</td><td style="text-align: left">Seconds (Pod schedule + <code>git fetch</code>)</td><td style="text-align: left">Container boot + workspace/PVC mount</td><td style="text-align: left"><strong><code>0 ms</code> (<code>EXACT_CAS</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>AST Semantic Early Cutoff</strong></td><td style="text-align: left">None</td><td style="text-align: left">None</td><td style="text-align: left">None</td><td style="text-align: left"><strong>Built-in <code>tree-sitter</code> (<code>rust</code>, <code>typescript</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>Shared Filesystem Requirement</strong></td><td style="text-align: left">None</td><td style="text-align: left">Ephemeral Pod disk / optional PVC</td><td style="text-align: left">Often relies on shared <code>RWX</code> PVCs</td><td style="text-align: left"><strong>None (<code>FetchBlobs</code> SHA-256 delta sync, <code>4.4 ms</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>Risk-Tiered Sandbox Routing</strong></td><td style="text-align: left">Dedicated cloud VM per job</td><td style="text-align: left">Uniform runner Pod / Kata scale set</td><td style="text-align: left">Container per task/step</td><td style="text-align: left"><strong>Dynamic per-step: Overlay / Pool A / Firecracker / Kata Pool B</strong></td></tr>
+<tr><td style="text-align: left"><strong>AI Agent Diagnostics</strong></td><td style="text-align: left">Raw console text</td><td style="text-align: left">Raw console text</td><td style="text-align: left">Raw console text</td><td style="text-align: left"><strong>Structured JSON (<code>&gt;80%–98%</code> token compression)</strong></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="threats-to-validity--honest-v010-limitations"><a class="header" href="#threats-to-validity--honest-v010-limitations">Threats to Validity &amp; Honest <code>v0.1.0</code> Limitations</a></h3>
+<ol>
+<li><strong>Single-Host Loopback vs. Cross-Node Network Latency:</strong> All Kubernetes topologies (<code>Suites A–D</code>) ran on one physical 32-thread host with NVMe storage. On multi-node clusters across racks or availability zones, first-time Cold <code>FetchBlobs</code> transfers (<code>9,966</code> blobs) incur physical network latency (mitigated by <code>fetch_lock</code> singleflight coalescing), whereas Warm commits sync only modified blobs (<code>1</code> blob on CharlesCD).</li>
+<li><strong>Workstation IPC vs. Multi-Tenant Cloud VMs:</strong> To prevent unthrottled single-core frequency and 32-thread differences from skewing comparisons, <code>Suites C &amp; D</code> throttled Sumex nodes via <code>CPUQuota=400%</code>, proving <strong><code>1.8×</code></strong> faster Cold builds even with <strong><code>8</code> total vCPUs vs <code>~28</code> cloud vCPUs</strong>.</li>
+<li><strong>AST Language Scope (<code>v0.1.0</code>):</strong> <code>ast_early_cutoff</code> supports <strong>Rust</strong> and <strong>TypeScript</strong>. Untouched Go, Java, Kotlin, and Python steps rely on <code>EXACT_CAS</code> (<code>0 ms</code> when inputs do not change) and persistent <code>ToolchainCacheLayout</code> directories rather than semantic AST pruning.</li>
+<li><strong>Pipeline Portability &amp; KVM Requirements:</strong> Workflows execute <code>.sumex/pipeline.ts</code> inside <code>oxc + rquickjs</code> (imported from YAML via <code>sumex import-gha</code>) rather than running third-party JavaScript Marketplace Actions natively. Hardware microVMs (<code>FirecrackerRunner</code> / Kata <code>kata-clh-runtime-rs</code>) require Linux <code>/dev/kvm</code>; environments without KVM fall back cleanly to <code>OverlayIsolatedRunner</code> or non-root containers.</li>
+</ol>
+<hr>
+<h2 id="7-key-takeaways"><a class="header" href="#7-key-takeaways">7. Key Takeaways</a></h2>
+<ol>
+<li><strong>Ephemeral VM overhead dominates microservice CI:</strong> Even with warm <code>actions/cache</code>, Go services spent <strong>87%–96%</strong> of GitHub Actions wall time provisioning VMs, checking out code, and restoring caches.</li>
+<li><strong><code>AST_EARLY_CUTOFF</code> unlocks sub-second agent loops:</strong> Comment and internal implementation edits leave normalized TypeScript AST signatures intact, pruning <code>52.0 s</code> of Node/Jest work to <code>0.00 s</code> while re-scanning <code>3,373</code> files for SAST in <code>0.54 s</code>.</li>
+<li><strong>Hybrid and K8s tiers scale when concurrency saturates:</strong> On <code>4-vCPU</code> nodes, K8s/Hybrid cuts single-PR cold time by <strong><code>1.57×–1.61×</code></strong> and slashes 4-PR swarm latency by <strong><code>1.58×–2.59×</code></strong> while keeping L1 warm delta syncs at <strong><code>4.4 ms</code></strong>.</li>
+<li><strong>Tiered isolation balances speed and zero-trust security:</strong> Trusted pre-PR iterations stay in rootless Overlay (<code>8.4 ms</code>) or Pool A warm Pods (<code>4.4 ms</code>), while <code>High</code>-risk patches and <code>release</code> builds automatically dispatch to single-use Firecracker (<code>52.6 ms</code>) or Kata (<code>53.6 ms</code>) hardware microVMs.</li>
+</ol>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="rfc-001-sumex--agent-native-speculative-cicd-engine"><a class="header" href="#rfc-001-sumex--agent-native-speculative-cicd-engine">RFC-001: Sumex — Agent-Native Speculative CI/CD Engine</a></h1>
+<ul>
+<li><strong>Status:</strong> Foundational Architecture RFC (Single-Host Prototype; distributed &amp; Kubernetes architecture expanded in <a href="#rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker">RFC-002</a>)</li>
+</ul>
+<h2 id="1-vision--problem-statement"><a class="header" href="#1-vision--problem-statement">1. Vision &amp; Problem Statement</a></h2>
+<p>Traditional CI/CD tools (GitHub Actions, Tekton, Woodpecker) were designed for human developers opening a handful of PRs per day, relying on slow cycles (<code>git push -&gt; full clone -&gt; container/VM -&gt; raw console logs</code>). In the era of autonomous AI coding agents submitting dozens of patches per hour in self-healing loops, this model introduces severe latency bottlenecks, token waste, and Git history noise.</p>
+<p><strong>Sumex</strong> is a stateful, content-addressed (CAS) speculative execution engine with an API-first design (<strong>MCP over Streamable HTTP/SSE + gRPC</strong>) capable of validating patches in sub-second feedback loops before they even become public commits.</p>
+<h2 id="2-measurable-hypotheses"><a class="header" href="#2-measurable-hypotheses">2. Measurable Hypotheses</a></h2>
+<ul>
+<li><strong>H1 (Loop Latency):</strong> Reducing warm-cache <code>patch_to_feedback_ms</code> p95 from &gt;30s to <strong>&lt;500ms</strong> improves autonomous convergence and reduces <code>agent_convergence_loops</code>.</li>
+<li><strong>H2 (Context Compression):</strong> Distilling raw build/test logs into structured JSON diagnostics with AST context cuts diagnostic token usage by <strong>&gt;80%</strong> (<code>distillation_compression_ratio</code>).</li>
+<li><strong>H3 (Speculative Merge Queue):</strong> Validating compatible patches across parallel virtual workspace trees (OCC) scales throughput from <code>O(N * T)</code> toward <code>O(T + log N)</code>.</li>
+<li><strong>H4 (Zero-External-Runtime Security):</strong> Pipeline-as-Code authored in TypeScript, transpiled via <code>oxc</code>, and evaluated inside an embedded <code>rquickjs</code> sandbox delivers Starlark-class determinism without requiring Node, Bun, or Deno on the control plane.</li>
+</ul>
+<h2 id="3-sandboxing-architecture-decision-empirical-benchmark"><a class="header" href="#3-sandboxing-architecture-decision-empirical-benchmark">3. Sandboxing Architecture Decision (Empirical Benchmark)</a></h2>
+<p>Benchmarks executed on a Linux host with hardware KVM (<code>AMD-V</code>) comparing 3 isolation strategies:</p>
+<ul>
+<li><strong>Option 3 (Selected as primary engine — <code>FirecrackerRunner</code>):</strong> Snapshot restore + <code>AF_VSOCK</code> exec in <strong>17.2 ms</strong> (cold boot: <strong>143.0 ms</strong>).</li>
+<li><strong>Option 2 (Optional cloud-native backend — <code>kubernetes-sigs/agent-sandbox</code> + <code>kata-clh-runtime-rs</code>):</strong> <code>SandboxClaim</code> in <strong>337.1 ms</strong>.</li>
+<li><strong>Option 1 (Raw Kubernetes <code>RuntimeClass</code> Kata Containers):</strong> <strong>4.01 s – 7.00 s</strong> (too slow for H1).</li>
+</ul>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p>These initial single-slot prototype measurements (<code>17.2 ms</code> synthetic Firecracker exec and <code>337.1 ms</code> <code>kubectl</code>-based <code>SandboxClaim</code>) informed the production multi-slot <code>FirecrackerRunner</code> (<code>52.6 ms</code> E2E / <code>4.4 ms</code> VM restore), persistent HTTP/TLS Kata <code>SandboxWarmPool</code> claims (<code>53.6 ms</code> E2E / <code>23.6 ms</code> claim), and non-root Helm multi-tier Pool A/B architecture documented in <a href="#rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker"><code>RFC-002</code></a>.</p>
+</blockquote>
+<h2 id="4-client-server-topology"><a class="header" href="#4-client-server-topology">4. Client-Server Topology</a></h2>
+<ul>
+<li><strong>Remote Control Plane (<code>sumex-server</code> + <code>sumex-runner</code>):</strong> Dedicated Linux host (native systemd or Kubernetes <code>DaemonSet</code> with <code>/dev/kvm</code>), managing the SHA-256 CAS store, Firecracker snapshots, and immutable policies.</li>
+<li><strong>Clients:</strong>
+<ul>
+<li><strong>AI Agents:</strong> MCP over Streamable HTTP/SSE (<code>/mcp</code>) exposing <code>submit_patch</code>, <code>get_run_status</code>, and <code>get_distilled_diagnostics</code>.</li>
+<li><strong>Human Developers:</strong> <code>sumex-cli</code> (gRPC + Ratatui TUI) streaming only local uncommitted diffs.</li>
+</ul>
+</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
+<h1 id="rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker"><a class="header" href="#rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker">RFC-002: Remote Distributed Workers &amp; Multi-Tier Kubernetes Execution (<code>Pool A + Pool B + Model C + Firecracker</code>)</a></h1>
+<ul>
+<li><strong>Status:</strong> Implemented &amp; Empirically Benchmarked</li>
+<li><strong>Components:</strong> <code>proto/sumex/v1/worker_plane.proto</code>, <code>crates/sumex-server/src/cluster.rs</code>, <code>crates/sumex-server/src/bin/sumex_worker.rs</code>, <code>deploy/k8s/sumex-multi-tier.yaml</code></li>
+</ul>
+<hr>
+<h2 id="1-context--architectural-thesis"><a class="header" href="#1-context--architectural-thesis">1. Context &amp; Architectural Thesis</a></h2>
+<p>Single-node execution scales vertically up to one host’s CPU, memory, and local <code>/dev/kvm</code> slots. To scale Sumex horizontally across Kubernetes clusters without losing sub-second speculative CI feedback, three <strong>complementary</strong> execution layers operate together:</p>
+<ol>
+<li>
+<p><strong>Pool A — Warm Long-Lived Workers (<code>RemoteWorkerPoolRunner</code>):</strong></p>
+<ul>
+<li>Persistent <code>sumex-worker</code> Pods with isolated local L1 CAS (<code>emptyDir</code> / NVMe), avoiding shared filesystems (<code>RWX</code> NFS/EFS).</li>
+<li><strong>Consistent Hashing (<code>ConsistentHashRing</code>, 64 virtual nodes) + Least-Loaded (<code>(load_milli, ring_rank)</code>):</strong> routes sequential runs for a <code>repo_id</code> back to the same affinity worker (<code>blobs_fetched = 1</code>), while spreading parallel wave steps evenly (<code>2 / 3 / 2</code>) across free peer Pods instead of packing all slots onto Pod #1.</li>
+<li><strong>Singleflight L1 Coalescing (<code>fetch_lock</code>) &amp; Atomic Slot Spillover:</strong> concurrent wave steps landing on a cold worker coalesce blob transfers (1× download instead of N×), and waves exceeding a worker’s <code>max_slots</code> spill immediately along the ring to peer Pods.</li>
+<li><strong>Firecracker Tier on Bare-Metal / Nested KVM Nodes:</strong> <code>sumex-worker --runner firecracker</code> provides hardware KVM isolation (<code>~50 ms</code> E2E, <code>~5 ms</code> snapshot boot) inside Pool A when <code>/dev/kvm</code> is exposed to the Pod.</li>
+</ul>
+</li>
+<li>
+<p><strong>Pool B — Zero-Trust Ephemeral Pods (<code>K8sSandboxPoolRunner</code>):</strong></p>
+<ul>
+<li>Integrates <code>kubernetes-sigs/agent-sandbox</code> (<code>SandboxWarmPool</code> + <code>SandboxClaim</code>) with <code>RuntimeClass: kata-clh-runtime-rs</code> via a persistent HTTP/TLS client (<code>reqwest::Client</code>) — avoiding <code>kubectl</code> subprocess overhead.</li>
+<li>Claims one pre-warmed Kata microVM Pod per step, runs <code>WorkerNodeService::ExecuteRemoteStep</code> in passive mode (<code>--control-plane-url</code> omitted), and deletes the <code>SandboxClaim</code> immediately upon completion (single-use sterile VM + dedicated Kubernetes <code>NetworkPolicy</code>).</li>
+</ul>
+</li>
+<li>
+<p><strong>Model C — Elastic Horizontal Autoscaling:</strong></p>
+<ul>
+<li><code>GET /cluster/status</code> exposes live <code>queued_steps</code>, <code>total_workers</code>, <code>total_slots</code>, <code>in_flight_slots</code>, and per-worker telemetry.</li>
+<li>When all active slots are saturated, <code>WorkerRegistry::acquire_worker_slot</code> increments <code>queued_steps</code> and suspends callers on <code>tokio::sync::Notify</code>, waking them immediately as finished slots free up or newly scaled Pods call <code>RegisterWorker</code>.</li>
+</ul>
+</li>
+</ol>
+<h3 id="automatic-multi-tier-routing-tieredclusterrunner"><a class="header" href="#automatic-multi-tier-routing-tieredclusterrunner">Automatic Multi-Tier Routing (<code>TieredClusterRunner</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Signal (<code>StepDispatchContext</code> / <code>StepSpec</code>)</th><th style="text-align: left">Selected Tier</th><th style="text-align: left">Rationale</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>isolation: "warm"</code></td><td style="text-align: left"><strong>Pool A</strong> (<code>sumex-worker-warm</code>)</td><td style="text-align: left">Explicit developer/pipeline preference for warm incremental cache</td></tr>
+<tr><td style="text-align: left"><code>isolation: "ephemeral_vm"</code></td><td style="text-align: left"><strong>Pool B</strong> (<code>SandboxWarmPool</code> Kata)</td><td style="text-align: left">Explicit hermetic single-use microVM request</td></tr>
+<tr><td style="text-align: left"><code>isolation: "auto"</code> + <code>RiskLevel::High</code></td><td style="text-align: left"><strong>Pool B</strong></td><td style="text-align: left">Untrusted / high-risk diff (e.g. removed assertions, agent <code>.sumex/</code> edits)</td></tr>
+<tr><td style="text-align: left"><code>isolation: "auto"</code> + <code>Stage::Release</code></td><td style="text-align: left"><strong>Pool B</strong></td><td style="text-align: left">Hermetic build &amp; SLSA v1.0 provenance isolation</td></tr>
+<tr><td style="text-align: left"><code>isolation: "auto"</code> + <code>Low/Medium</code> non-release</td><td style="text-align: left"><strong>Pool A</strong></td><td style="text-align: left">Sub-<code>10 ms</code> L1 delta sync for rapid pre-PR iteration</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="2-protocol--zero-shared-filesystem-data-flow"><a class="header" href="#2-protocol--zero-shared-filesystem-data-flow">2. Protocol &amp; Zero-Shared-Filesystem Data Flow</a></h2>
+<pre><code class="language-text">SumexEngine (Control Plane + CAS L2 + PolicyEngine)
+   │
+   ├─[Low Risk / Pre-PR]──▶ RemoteWorkerPoolRunner (Consistent Hash + Spillover)
+   │                             └─▶ Pool A Pod (`sumex-worker` + L1 CAS + Overlay/Local/Firecracker)
+   │                                    └── FetchBlobs(missing SHA-256) ──▶ Control Plane WorkerRegistryService
+   │
+   └─[High Risk / Release]─▶ K8sSandboxPoolRunner (`SandboxClaim` -&gt; `podIP` -&gt; `ExecuteRemoteStep` -&gt; `DELETE`)
+                                 └─▶ Pool B Pod (`SandboxWarmPool` + `kata-clh-runtime-rs` `6.18.62`)
+</code></pre>
+<ul>
+<li>Every workspace path received by <code>sumex-worker</code> is validated via <code>sanitize_rel_path</code> (rejecting empty, absolute, and <code>..</code> traversal components), and every fetched blob is SHA-256 verified via <code>L1CasStore::put_verified</code> before materialization.</li>
+<li>Workers self-heal against Control Plane restarts via bounded infinite registration retry and automatic re-registration on stale heartbeats.</li>
+</ul>
+<hr>
+<h2 id="3-empirical-benchmark-results-kubernetes-single-node-cluster"><a class="header" href="#3-empirical-benchmark-results-kubernetes-single-node-cluster">3. Empirical Benchmark Results (Kubernetes Single-Node Cluster)</a></h2>
+<h3 id="suite-a-sandboxing-l1-sync-multi-tier-routing--elastic-burst-5-runs-per-metric"><a class="header" href="#suite-a-sandboxing-l1-sync-multi-tier-routing--elastic-burst-5-runs-per-metric">Suite A: Sandboxing, L1 Sync, Multi-Tier Routing &amp; Elastic Burst (5 runs per metric)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Execution Mode / Scenario</th><th style="text-align: left">Kernel / Runtime</th><th style="text-align: right">Avg E2E (Min – Max)</th><th style="text-align: right">Boot / Claim Time</th><th style="text-align: left">Proof / Telemetry</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Monolithic <code>OverlayIsolatedRunner</code></strong></td><td style="text-align: left">Host kernel (<code>7.0.0-48</code>)</td><td style="text-align: right"><strong>8.4 ms</strong> (8–9 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left">Local CoW isolation</td></tr>
+<tr><td style="text-align: left"><strong>Monolithic <code>FirecrackerRunner</code></strong></td><td style="text-align: left">Hardware KVM (<code>6.1.102</code>)</td><td style="text-align: right"><strong>52.6 ms</strong> (46–58 ms)</td><td style="text-align: right"><code>4.4 ms</code> (4–5 ms)</td><td style="text-align: left">MicroVM snapshot restore</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — Warm L1 Delta Sync</strong></td><td style="text-align: left">K8s Pod + <code>emptyDir</code> L1</td><td style="text-align: right"><strong>4.4 ms</strong> (4–5 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>blobs_fetched = 1</code>, <code>l1_hits = 9/10</code>, 100% Consistent Hash affinity</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — Cold L1 Sync (10 blobs)</strong></td><td style="text-align: left">K8s Pod + <code>emptyDir</code> L1</td><td style="text-align: right"><strong>6.0 ms</strong></td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>blobs_fetched = 10</code>, <code>l1_hits = 0</code></td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — 3-Step Parallel Fan-Out</strong></td><td style="text-align: left">3 Pods (<code>max_slots=1</code>, 250 ms work)</td><td style="text-align: right"><strong>260.0 ms</strong></td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left">Spillover across 3 distinct Pods concurrently</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — Pod + <code>FirecrackerRunner</code></strong></td><td style="text-align: left">K8s Pod + <code>/dev/kvm</code> (<code>6.1.102</code>)</td><td style="text-align: right"><strong>49–63 ms</strong> steady <em>(108.8 ms avg incl. lazy slot)</em></td><td style="text-align: right"><code>5.6 ms</code> (4–6 ms)</td><td style="text-align: left">Hardware KVM microVM inside K8s Pod</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool B — <code>SandboxWarmPool</code> Kata</strong></td><td style="text-align: left">K8s Pod + <code>kata-clh-runtime-rs</code> (<code>6.18.62</code>)</td><td style="text-align: right"><strong>53.6 ms</strong> (49–59 ms)</td><td style="text-align: right"><strong>23.6 ms</strong> claim (<code>22–25 ms</code>)</td><td style="text-align: left">5 unique single-use Kata Pods created &amp; deleted (<code>14.3×</code> faster than <code>337.1 ms</code> via <code>kubectl</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Burst 8 × 350 ms (<code>1</code> worker fixed)</strong></td><td style="text-align: left">1 Pod (<code>max_slots=1</code>)</td><td style="text-align: right"><strong>2,827 ms</strong></td><td style="text-align: right">—</td><td style="text-align: left">Serialized across 1 Pod</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Elastic Burst (<code>1 -&gt; 4</code> live scale)</strong></td><td style="text-align: left">Auto-scale on <code>queued_steps &gt; 0</code></td><td style="text-align: right"><strong>1,474 ms</strong></td><td style="text-align: right">Cold Pod boot included</td><td style="text-align: left"><code>queued_steps = 7</code> observed; 4 Pods joined dynamically</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Pre-Warmed (<code>4</code> workers)</strong></td><td style="text-align: left">4 Pods (<code>max_slots=1</code>)</td><td style="text-align: right"><strong>710 ms</strong></td><td style="text-align: right">—</td><td style="text-align: left">Full <code>4.0×</code> parallel speedup</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="suite-b-charlescd-real-world-polyglot-benchmark-7-jobs--uirapia-sast-3382-files"><a class="header" href="#suite-b-charlescd-real-world-polyglot-benchmark-7-jobs--uirapia-sast-3382-files">Suite B: CharlesCD Real-World Polyglot Benchmark (7 Jobs + Uirapia SAST, 3,382 Files)</a></h3>
+<p>Workload: <code>compass</code>, <code>gate</code>, <code>hermes</code> (Go 1.24), <code>butler</code> (Node/TS + 65 Jest tests, <code>ast_early_cutoff: typescript</code>), <code>villager</code> (Java 17 Maven), <code>moove</code> (Kotlin/Java Maven), and <code>sast-uirapia</code> (full repo scan). Zero shared filesystem between Control Plane and the 3 K8s <code>sumex-worker-warm</code> Pods (all files transferred over gRPC <code>FetchBlobs</code> into isolated Pod <code>emptyDir</code>).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Platform / Topology</th><th style="text-align: right">Cold Wall-Clock</th><th style="text-align: right">Cold Total Job Time</th><th style="text-align: right">Warm + AST Wall-Clock</th><th style="text-align: right">Warm + AST Total Job Time</th><th style="text-align: left">Network / Cache Efficiency</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>GitHub Actions (<code>ubuntu-latest</code>)</strong></td><td style="text-align: right">85.0 s</td><td style="text-align: right">415.0 s</td><td style="text-align: right">98.0 s</td><td style="text-align: right">256.0 s</td><td style="text-align: left">Baseline</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Monolithic (<code>OverlayIsolatedRunner</code>)</strong></td><td style="text-align: right"><strong>24.43 s</strong> (<code>3.5×</code> faster)</td><td style="text-align: right"><strong>60.00 s</strong></td><td style="text-align: right"><strong>0.85 s</strong> (<code>115.3×</code> faster)</td><td style="text-align: right"><strong>0.61 s</strong></td><td style="text-align: left"><code>WorkspaceFileIndex</code> + 5 <code>EXACT_CAS</code> + 1 <code>AST_EARLY_CUTOFF</code></td></tr>
+<tr><td style="text-align: left"><strong>Sumex Distributed K8s (<code>3</code> Pods × <code>max_slots=3</code>, <em>Least-Loaded</em>)</strong></td><td style="text-align: right"><strong>32.18 s</strong> (<code>2.6×</code> faster)</td><td style="text-align: right"><strong>106.27 s</strong></td><td style="text-align: right"><strong>0.92 s</strong> (<code>106.5×</code> faster)</td><td style="text-align: right"><strong>0.56 s</strong></td><td style="text-align: left">Cold: <code>9,966</code> blobs (<code>2/3/2</code> spread, <code>fetch_lock</code>); Warm: <strong><code>1</code> blob / <code>3,381</code> L1 hits (99.97%)</strong></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="suite-c-horizontal-concurrency-bottleneck--multi-pr-swarm-charlescd-4-vcpuspod-max_slots1"><a class="header" href="#suite-c-horizontal-concurrency-bottleneck--multi-pr-swarm-charlescd-4-vcpuspod-max_slots1">Suite C: Horizontal Concurrency Bottleneck &amp; Multi-PR Swarm (CharlesCD, <code>4 vCPUs/Pod</code>, <code>max_slots=1</code>)</a></h3>
+<h4 id="c1--single-run-cold-scaling-1--2--4--7-pods--4-vcpus-vs-monolithic-4-vcpu-cpuquota400"><a class="header" href="#c1--single-run-cold-scaling-1--2--4--7-pods--4-vcpus-vs-monolithic-4-vcpu-cpuquota400">C1 — Single-Run Cold Scaling (<code>1 → 2 → 4 → 7</code> Pods × <code>4 vCPUs</code>) vs Monolithic <code>4 vCPU</code> (<code>CPUQuota=400%</code>)</a></h4>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology</th><th style="text-align: center">Total vCPUs</th><th style="text-align: right">Wall-Clock (Cold)</th><th style="text-align: right">Total Job Time</th><th style="text-align: center">Peak In-Flight / Queued</th><th style="text-align: center">Speedup vs K8s <code>1W</code></th><th style="text-align: center">Speedup vs Monolithic <code>4 vCPU</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Monolithic <code>4 vCPU</code> (<code>CPUQuota=400%</code>)</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>74.48 s</strong></td><td style="text-align: right">183.43 s</td><td style="text-align: center">—</td><td style="text-align: center">—</td><td style="text-align: center">1.00×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker (<code>max_slots=1</code>)</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>92.65 s</strong></td><td style="text-align: right">90.81 s</td><td style="text-align: center"><code>1 / 6</code></td><td style="text-align: center">1.00×</td><td style="text-align: center">0.80×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>2</code> Workers (<code>max_slots=1</code>)</strong></td><td style="text-align: center">8</td><td style="text-align: right"><strong>47.31 s</strong></td><td style="text-align: right">90.11 s</td><td style="text-align: center"><code>2 / 5</code></td><td style="text-align: center"><strong>1.96×</strong></td><td style="text-align: center"><strong>1.57×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers (<code>max_slots=1</code>)</strong></td><td style="text-align: center">16</td><td style="text-align: right"><strong>51.12 s</strong></td><td style="text-align: right">93.86 s</td><td style="text-align: center"><code>4 / 3</code></td><td style="text-align: center"><strong>1.81×</strong></td><td style="text-align: center"><strong>1.46×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers (<code>max_slots=1</code>)</strong></td><td style="text-align: center">28</td><td style="text-align: right"><strong>49.69 s</strong></td><td style="text-align: right">109.31 s</td><td style="text-align: center"><code>7 / 0</code></td><td style="text-align: center"><strong>1.86×</strong></td><td style="text-align: center"><strong>1.50×</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p><em>Amdahl’s Law in practice:</em> on a 4-vCPU worker, <code>butler</code> (<code>44.1–49.9 s</code>) sets the single-PR critical-path floor once concurrency reaches <code>2</code> workers (<code>47.31 s</code>, <code>1.57×</code> faster than a 4-vCPU monolithic node). Beyond 2 workers, extra cluster capacity converts directly into <strong>multi-PR throughput</strong> (<code>C2</code>).</p>
+<h4 id="c2--simultaneous-4-pr-swarm-compass-gate-hermes-villager--4--sast-uirapia--8-concurrent-jobs"><a class="header" href="#c2--simultaneous-4-pr-swarm-compass-gate-hermes-villager--4--sast-uirapia--8-concurrent-jobs">C2 — Simultaneous 4-PR Swarm (<code>compass</code>, <code>gate</code>, <code>hermes</code>, <code>villager</code> + 4 × <code>sast-uirapia</code> = 8 Concurrent Jobs)</a></h4>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology</th><th style="text-align: right">Swarm Wall-Clock (4 PRs)</th><th style="text-align: right">Avg Latency per PR</th><th style="text-align: right">Max PR Latency</th><th style="text-align: center">Peak Queued Steps</th><th style="text-align: center">Avg PR Speedup vs <code>1W</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker (<code>4 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right"><strong>13.99 s</strong></td><td style="text-align: right"><strong>9.42 s</strong></td><td style="text-align: right">13.98 s</td><td style="text-align: center">7</td><td style="text-align: center">1.00×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers (<code>16 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right"><strong>8.02 s</strong></td><td style="text-align: right"><strong>3.64 s</strong></td><td style="text-align: right">7.79 s</td><td style="text-align: center">4</td><td style="text-align: center"><strong>2.59×</strong> <em>(throughput <code>1.75×</code>)</em></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers (<code>28 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right"><strong>11.21 s</strong></td><td style="text-align: right"><strong>6.21 s</strong></td><td style="text-align: right">10.97 s</td><td style="text-align: center">1</td><td style="text-align: center"><strong>1.52×</strong> <em>(cold <code>GOCACHE</code> on newly joined pods)</em></td></tr>
+</tbody>
+</table>
+</div>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p>Mounting <code>/etc/ld.so.cache</code> (<code>java -version</code> <code>11.0s → 0.26s</code>) and <code>/root/.m2/repository</code> (<code>villager</code> <code>65–75s → 7.05–9.34s</code>, <code>moove</code> <code>69–96s → 18.5–23.2s</code>) eliminated container cold-start artifacts, cutting 3-Pod K8s Cold Run from <code>69.81 s</code> down to <strong><code>32.18 s</code></strong>.</p>
+</blockquote>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr-ef4e11c1.min.js"></script>
+        <script src="mark-09e88c2c.min.js"></script>
+        <script src="searcher-09f2665d.js"></script>
+
+        <script src="clipboard-1626706a.min.js"></script>
+        <script src="highlight-abc7f01d.js"></script>
+        <script src="book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="theme/sumex-book-f03d2ae7.js"></script>
+
+        <script>
+        window.addEventListener('load', function() {
+            window.setTimeout(window.print, 100);
+        });
+        </script>
+
+
+    </div>
+    </body>
+</html>

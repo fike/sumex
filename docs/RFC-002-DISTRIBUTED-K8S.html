@@ -1,0 +1,369 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>RFC-002: Distributed Workers &amp; Multi-Tier Kubernetes - Sumex Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="favicon-8114d1fc.png">
+        <link rel="stylesheet" href="css/variables-8adf115d.css">
+        <link rel="stylesheet" href="css/general-e96d0476.css">
+        <link rel="stylesheet" href="css/chrome-d279d366.css">
+        <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="theme/sumex-book-44e2429c.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "searchindex-7f5d5e86.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc-8e6d063b.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Sumex Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex/edit/main/docs/../../docs/RFC-002-DISTRIBUTED-K8S.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker"><a class="header" href="#rfc-002-remote-distributed-workers--multi-tier-kubernetes-execution-pool-a--pool-b--model-c--firecracker">RFC-002: Remote Distributed Workers &amp; Multi-Tier Kubernetes Execution (<code>Pool A + Pool B + Model C + Firecracker</code>)</a></h1>
+<ul>
+<li><strong>Status:</strong> Implemented &amp; Empirically Benchmarked</li>
+<li><strong>Components:</strong> <code>proto/sumex/v1/worker_plane.proto</code>, <code>crates/sumex-server/src/cluster.rs</code>, <code>crates/sumex-server/src/bin/sumex_worker.rs</code>, <code>deploy/k8s/sumex-multi-tier.yaml</code></li>
+</ul>
+<hr>
+<h2 id="1-context--architectural-thesis"><a class="header" href="#1-context--architectural-thesis">1. Context &amp; Architectural Thesis</a></h2>
+<p>Single-node execution scales vertically up to one host’s CPU, memory, and local <code>/dev/kvm</code> slots. To scale Sumex horizontally across Kubernetes clusters without losing sub-second speculative CI feedback, three <strong>complementary</strong> execution layers operate together:</p>
+<ol>
+<li>
+<p><strong>Pool A — Warm Long-Lived Workers (<code>RemoteWorkerPoolRunner</code>):</strong></p>
+<ul>
+<li>Persistent <code>sumex-worker</code> Pods with isolated local L1 CAS (<code>emptyDir</code> / NVMe), avoiding shared filesystems (<code>RWX</code> NFS/EFS).</li>
+<li><strong>Consistent Hashing (<code>ConsistentHashRing</code>, 64 virtual nodes) + Least-Loaded (<code>(load_milli, ring_rank)</code>):</strong> routes sequential runs for a <code>repo_id</code> back to the same affinity worker (<code>blobs_fetched = 1</code>), while spreading parallel wave steps evenly (<code>2 / 3 / 2</code>) across free peer Pods instead of packing all slots onto Pod #1.</li>
+<li><strong>Singleflight L1 Coalescing (<code>fetch_lock</code>) &amp; Atomic Slot Spillover:</strong> concurrent wave steps landing on a cold worker coalesce blob transfers (1× download instead of N×), and waves exceeding a worker’s <code>max_slots</code> spill immediately along the ring to peer Pods.</li>
+<li><strong>Firecracker Tier on Bare-Metal / Nested KVM Nodes:</strong> <code>sumex-worker --runner firecracker</code> provides hardware KVM isolation (<code>~50 ms</code> E2E, <code>~5 ms</code> snapshot boot) inside Pool A when <code>/dev/kvm</code> is exposed to the Pod.</li>
+</ul>
+</li>
+<li>
+<p><strong>Pool B — Zero-Trust Ephemeral Pods (<code>K8sSandboxPoolRunner</code>):</strong></p>
+<ul>
+<li>Integrates <code>kubernetes-sigs/agent-sandbox</code> (<code>SandboxWarmPool</code> + <code>SandboxClaim</code>) with <code>RuntimeClass: kata-clh-runtime-rs</code> via a persistent HTTP/TLS client (<code>reqwest::Client</code>) — avoiding <code>kubectl</code> subprocess overhead.</li>
+<li>Claims one pre-warmed Kata microVM Pod per step, runs <code>WorkerNodeService::ExecuteRemoteStep</code> in passive mode (<code>--control-plane-url</code> omitted), and deletes the <code>SandboxClaim</code> immediately upon completion (single-use sterile VM + dedicated Kubernetes <code>NetworkPolicy</code>).</li>
+</ul>
+</li>
+<li>
+<p><strong>Model C — Elastic Horizontal Autoscaling:</strong></p>
+<ul>
+<li><code>GET /cluster/status</code> exposes live <code>queued_steps</code>, <code>total_workers</code>, <code>total_slots</code>, <code>in_flight_slots</code>, and per-worker telemetry.</li>
+<li>When all active slots are saturated, <code>WorkerRegistry::acquire_worker_slot</code> increments <code>queued_steps</code> and suspends callers on <code>tokio::sync::Notify</code>, waking them immediately as finished slots free up or newly scaled Pods call <code>RegisterWorker</code>.</li>
+</ul>
+</li>
+</ol>
+<h3 id="automatic-multi-tier-routing-tieredclusterrunner"><a class="header" href="#automatic-multi-tier-routing-tieredclusterrunner">Automatic Multi-Tier Routing (<code>TieredClusterRunner</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Signal (<code>StepDispatchContext</code> / <code>StepSpec</code>)</th><th style="text-align: left">Selected Tier</th><th style="text-align: left">Rationale</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>isolation: "warm"</code></td><td style="text-align: left"><strong>Pool A</strong> (<code>sumex-worker-warm</code>)</td><td style="text-align: left">Explicit developer/pipeline preference for warm incremental cache</td></tr>
+<tr><td style="text-align: left"><code>isolation: "ephemeral_vm"</code></td><td style="text-align: left"><strong>Pool B</strong> (<code>SandboxWarmPool</code> Kata)</td><td style="text-align: left">Explicit hermetic single-use microVM request</td></tr>
+<tr><td style="text-align: left"><code>isolation: "auto"</code> + <code>RiskLevel::High</code></td><td style="text-align: left"><strong>Pool B</strong></td><td style="text-align: left">Untrusted / high-risk diff (e.g. removed assertions, agent <code>.sumex/</code> edits)</td></tr>
+<tr><td style="text-align: left"><code>isolation: "auto"</code> + <code>Stage::Release</code></td><td style="text-align: left"><strong>Pool B</strong></td><td style="text-align: left">Hermetic build &amp; SLSA v1.0 provenance isolation</td></tr>
+<tr><td style="text-align: left"><code>isolation: "auto"</code> + <code>Low/Medium</code> non-release</td><td style="text-align: left"><strong>Pool A</strong></td><td style="text-align: left">Sub-<code>10 ms</code> L1 delta sync for rapid pre-PR iteration</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="2-protocol--zero-shared-filesystem-data-flow"><a class="header" href="#2-protocol--zero-shared-filesystem-data-flow">2. Protocol &amp; Zero-Shared-Filesystem Data Flow</a></h2>
+<pre><code class="language-text">SumexEngine (Control Plane + CAS L2 + PolicyEngine)
+   │
+   ├─[Low Risk / Pre-PR]──▶ RemoteWorkerPoolRunner (Consistent Hash + Spillover)
+   │                             └─▶ Pool A Pod (`sumex-worker` + L1 CAS + Overlay/Local/Firecracker)
+   │                                    └── FetchBlobs(missing SHA-256) ──▶ Control Plane WorkerRegistryService
+   │
+   └─[High Risk / Release]─▶ K8sSandboxPoolRunner (`SandboxClaim` -&gt; `podIP` -&gt; `ExecuteRemoteStep` -&gt; `DELETE`)
+                                 └─▶ Pool B Pod (`SandboxWarmPool` + `kata-clh-runtime-rs` `6.18.62`)
+</code></pre>
+<ul>
+<li>Every workspace path received by <code>sumex-worker</code> is validated via <code>sanitize_rel_path</code> (rejecting empty, absolute, and <code>..</code> traversal components), and every fetched blob is SHA-256 verified via <code>L1CasStore::put_verified</code> before materialization.</li>
+<li>Workers self-heal against Control Plane restarts via bounded infinite registration retry and automatic re-registration on stale heartbeats.</li>
+</ul>
+<hr>
+<h2 id="3-empirical-benchmark-results-kubernetes-single-node-cluster"><a class="header" href="#3-empirical-benchmark-results-kubernetes-single-node-cluster">3. Empirical Benchmark Results (Kubernetes Single-Node Cluster)</a></h2>
+<h3 id="suite-a-sandboxing-l1-sync-multi-tier-routing--elastic-burst-5-runs-per-metric"><a class="header" href="#suite-a-sandboxing-l1-sync-multi-tier-routing--elastic-burst-5-runs-per-metric">Suite A: Sandboxing, L1 Sync, Multi-Tier Routing &amp; Elastic Burst (5 runs per metric)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Execution Mode / Scenario</th><th style="text-align: left">Kernel / Runtime</th><th style="text-align: right">Avg E2E (Min – Max)</th><th style="text-align: right">Boot / Claim Time</th><th style="text-align: left">Proof / Telemetry</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Monolithic <code>OverlayIsolatedRunner</code></strong></td><td style="text-align: left">Host kernel (<code>7.0.0-48</code>)</td><td style="text-align: right"><strong>8.4 ms</strong> (8–9 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left">Local CoW isolation</td></tr>
+<tr><td style="text-align: left"><strong>Monolithic <code>FirecrackerRunner</code></strong></td><td style="text-align: left">Hardware KVM (<code>6.1.102</code>)</td><td style="text-align: right"><strong>52.6 ms</strong> (46–58 ms)</td><td style="text-align: right"><code>4.4 ms</code> (4–5 ms)</td><td style="text-align: left">MicroVM snapshot restore</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — Warm L1 Delta Sync</strong></td><td style="text-align: left">K8s Pod + <code>emptyDir</code> L1</td><td style="text-align: right"><strong>4.4 ms</strong> (4–5 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>blobs_fetched = 1</code>, <code>l1_hits = 9/10</code>, 100% Consistent Hash affinity</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — Cold L1 Sync (10 blobs)</strong></td><td style="text-align: left">K8s Pod + <code>emptyDir</code> L1</td><td style="text-align: right"><strong>6.0 ms</strong></td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>blobs_fetched = 10</code>, <code>l1_hits = 0</code></td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — 3-Step Parallel Fan-Out</strong></td><td style="text-align: left">3 Pods (<code>max_slots=1</code>, 250 ms work)</td><td style="text-align: right"><strong>260.0 ms</strong></td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left">Spillover across 3 distinct Pods concurrently</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — Pod + <code>FirecrackerRunner</code></strong></td><td style="text-align: left">K8s Pod + <code>/dev/kvm</code> (<code>6.1.102</code>)</td><td style="text-align: right"><strong>49–63 ms</strong> steady <em>(108.8 ms avg incl. lazy slot)</em></td><td style="text-align: right"><code>5.6 ms</code> (4–6 ms)</td><td style="text-align: left">Hardware KVM microVM inside K8s Pod</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool B — <code>SandboxWarmPool</code> Kata</strong></td><td style="text-align: left">K8s Pod + <code>kata-clh-runtime-rs</code> (<code>6.18.62</code>)</td><td style="text-align: right"><strong>53.6 ms</strong> (49–59 ms)</td><td style="text-align: right"><strong>23.6 ms</strong> claim (<code>22–25 ms</code>)</td><td style="text-align: left">5 unique single-use Kata Pods created &amp; deleted (<code>14.3×</code> faster than <code>337.1 ms</code> via <code>kubectl</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Burst 8 × 350 ms (<code>1</code> worker fixed)</strong></td><td style="text-align: left">1 Pod (<code>max_slots=1</code>)</td><td style="text-align: right"><strong>2,827 ms</strong></td><td style="text-align: right">—</td><td style="text-align: left">Serialized across 1 Pod</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Elastic Burst (<code>1 -&gt; 4</code> live scale)</strong></td><td style="text-align: left">Auto-scale on <code>queued_steps &gt; 0</code></td><td style="text-align: right"><strong>1,474 ms</strong></td><td style="text-align: right">Cold Pod boot included</td><td style="text-align: left"><code>queued_steps = 7</code> observed; 4 Pods joined dynamically</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Pre-Warmed (<code>4</code> workers)</strong></td><td style="text-align: left">4 Pods (<code>max_slots=1</code>)</td><td style="text-align: right"><strong>710 ms</strong></td><td style="text-align: right">—</td><td style="text-align: left">Full <code>4.0×</code> parallel speedup</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="suite-b-charlescd-real-world-polyglot-benchmark-7-jobs--uirapia-sast-3382-files"><a class="header" href="#suite-b-charlescd-real-world-polyglot-benchmark-7-jobs--uirapia-sast-3382-files">Suite B: CharlesCD Real-World Polyglot Benchmark (7 Jobs + Uirapia SAST, 3,382 Files)</a></h3>
+<p>Workload: <code>compass</code>, <code>gate</code>, <code>hermes</code> (Go 1.24), <code>butler</code> (Node/TS + 65 Jest tests, <code>ast_early_cutoff: typescript</code>), <code>villager</code> (Java 17 Maven), <code>moove</code> (Kotlin/Java Maven), and <code>sast-uirapia</code> (full repo scan). Zero shared filesystem between Control Plane and the 3 K8s <code>sumex-worker-warm</code> Pods (all files transferred over gRPC <code>FetchBlobs</code> into isolated Pod <code>emptyDir</code>).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Platform / Topology</th><th style="text-align: right">Cold Wall-Clock</th><th style="text-align: right">Cold Total Job Time</th><th style="text-align: right">Warm + AST Wall-Clock</th><th style="text-align: right">Warm + AST Total Job Time</th><th style="text-align: left">Network / Cache Efficiency</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>GitHub Actions (<code>ubuntu-latest</code>)</strong></td><td style="text-align: right">85.0 s</td><td style="text-align: right">415.0 s</td><td style="text-align: right">98.0 s</td><td style="text-align: right">256.0 s</td><td style="text-align: left">Baseline</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Monolithic (<code>OverlayIsolatedRunner</code>)</strong></td><td style="text-align: right"><strong>24.43 s</strong> (<code>3.5×</code> faster)</td><td style="text-align: right"><strong>60.00 s</strong></td><td style="text-align: right"><strong>0.85 s</strong> (<code>115.3×</code> faster)</td><td style="text-align: right"><strong>0.61 s</strong></td><td style="text-align: left"><code>WorkspaceFileIndex</code> + 5 <code>EXACT_CAS</code> + 1 <code>AST_EARLY_CUTOFF</code></td></tr>
+<tr><td style="text-align: left"><strong>Sumex Distributed K8s (<code>3</code> Pods × <code>max_slots=3</code>, <em>Least-Loaded</em>)</strong></td><td style="text-align: right"><strong>32.18 s</strong> (<code>2.6×</code> faster)</td><td style="text-align: right"><strong>106.27 s</strong></td><td style="text-align: right"><strong>0.92 s</strong> (<code>106.5×</code> faster)</td><td style="text-align: right"><strong>0.56 s</strong></td><td style="text-align: left">Cold: <code>9,966</code> blobs (<code>2/3/2</code> spread, <code>fetch_lock</code>); Warm: <strong><code>1</code> blob / <code>3,381</code> L1 hits (99.97%)</strong></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="suite-c-horizontal-concurrency-bottleneck--multi-pr-swarm-charlescd-4-vcpuspod-max_slots1"><a class="header" href="#suite-c-horizontal-concurrency-bottleneck--multi-pr-swarm-charlescd-4-vcpuspod-max_slots1">Suite C: Horizontal Concurrency Bottleneck &amp; Multi-PR Swarm (CharlesCD, <code>4 vCPUs/Pod</code>, <code>max_slots=1</code>)</a></h3>
+<h4 id="c1--single-run-cold-scaling-1--2--4--7-pods--4-vcpus-vs-monolithic-4-vcpu-cpuquota400"><a class="header" href="#c1--single-run-cold-scaling-1--2--4--7-pods--4-vcpus-vs-monolithic-4-vcpu-cpuquota400">C1 — Single-Run Cold Scaling (<code>1 → 2 → 4 → 7</code> Pods × <code>4 vCPUs</code>) vs Monolithic <code>4 vCPU</code> (<code>CPUQuota=400%</code>)</a></h4>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology</th><th style="text-align: center">Total vCPUs</th><th style="text-align: right">Wall-Clock (Cold)</th><th style="text-align: right">Total Job Time</th><th style="text-align: center">Peak In-Flight / Queued</th><th style="text-align: center">Speedup vs K8s <code>1W</code></th><th style="text-align: center">Speedup vs Monolithic <code>4 vCPU</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Monolithic <code>4 vCPU</code> (<code>CPUQuota=400%</code>)</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>74.48 s</strong></td><td style="text-align: right">183.43 s</td><td style="text-align: center">—</td><td style="text-align: center">—</td><td style="text-align: center">1.00×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker (<code>max_slots=1</code>)</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>92.65 s</strong></td><td style="text-align: right">90.81 s</td><td style="text-align: center"><code>1 / 6</code></td><td style="text-align: center">1.00×</td><td style="text-align: center">0.80×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>2</code> Workers (<code>max_slots=1</code>)</strong></td><td style="text-align: center">8</td><td style="text-align: right"><strong>47.31 s</strong></td><td style="text-align: right">90.11 s</td><td style="text-align: center"><code>2 / 5</code></td><td style="text-align: center"><strong>1.96×</strong></td><td style="text-align: center"><strong>1.57×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers (<code>max_slots=1</code>)</strong></td><td style="text-align: center">16</td><td style="text-align: right"><strong>51.12 s</strong></td><td style="text-align: right">93.86 s</td><td style="text-align: center"><code>4 / 3</code></td><td style="text-align: center"><strong>1.81×</strong></td><td style="text-align: center"><strong>1.46×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers (<code>max_slots=1</code>)</strong></td><td style="text-align: center">28</td><td style="text-align: right"><strong>49.69 s</strong></td><td style="text-align: right">109.31 s</td><td style="text-align: center"><code>7 / 0</code></td><td style="text-align: center"><strong>1.86×</strong></td><td style="text-align: center"><strong>1.50×</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p><em>Amdahl’s Law in practice:</em> on a 4-vCPU worker, <code>butler</code> (<code>44.1–49.9 s</code>) sets the single-PR critical-path floor once concurrency reaches <code>2</code> workers (<code>47.31 s</code>, <code>1.57×</code> faster than a 4-vCPU monolithic node). Beyond 2 workers, extra cluster capacity converts directly into <strong>multi-PR throughput</strong> (<code>C2</code>).</p>
+<h4 id="c2--simultaneous-4-pr-swarm-compass-gate-hermes-villager--4--sast-uirapia--8-concurrent-jobs"><a class="header" href="#c2--simultaneous-4-pr-swarm-compass-gate-hermes-villager--4--sast-uirapia--8-concurrent-jobs">C2 — Simultaneous 4-PR Swarm (<code>compass</code>, <code>gate</code>, <code>hermes</code>, <code>villager</code> + 4 × <code>sast-uirapia</code> = 8 Concurrent Jobs)</a></h4>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology</th><th style="text-align: right">Swarm Wall-Clock (4 PRs)</th><th style="text-align: right">Avg Latency per PR</th><th style="text-align: right">Max PR Latency</th><th style="text-align: center">Peak Queued Steps</th><th style="text-align: center">Avg PR Speedup vs <code>1W</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker (<code>4 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right"><strong>13.99 s</strong></td><td style="text-align: right"><strong>9.42 s</strong></td><td style="text-align: right">13.98 s</td><td style="text-align: center">7</td><td style="text-align: center">1.00×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers (<code>16 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right"><strong>8.02 s</strong></td><td style="text-align: right"><strong>3.64 s</strong></td><td style="text-align: right">7.79 s</td><td style="text-align: center">4</td><td style="text-align: center"><strong>2.59×</strong> <em>(throughput <code>1.75×</code>)</em></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers (<code>28 vCPUs</code>, <code>max_slots=1</code>)</strong></td><td style="text-align: right"><strong>11.21 s</strong></td><td style="text-align: right"><strong>6.21 s</strong></td><td style="text-align: right">10.97 s</td><td style="text-align: center">1</td><td style="text-align: center"><strong>1.52×</strong> <em>(cold <code>GOCACHE</code> on newly joined pods)</em></td></tr>
+</tbody>
+</table>
+</div>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p>Mounting <code>/etc/ld.so.cache</code> (<code>java -version</code> <code>11.0s → 0.26s</code>) and <code>/root/.m2/repository</code> (<code>villager</code> <code>65–75s → 7.05–9.34s</code>, <code>moove</code> <code>69–96s → 18.5–23.2s</code>) eliminated container cold-start artifacts, cutting 3-Pod K8s Cold Run from <code>69.81 s</code> down to <strong><code>32.18 s</code></strong>.</p>
+</blockquote>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="RFC-001.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="RFC-001.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr-ef4e11c1.min.js"></script>
+        <script src="mark-09e88c2c.min.js"></script>
+        <script src="searcher-09f2665d.js"></script>
+
+        <script src="clipboard-1626706a.min.js"></script>
+        <script src="highlight-abc7f01d.js"></script>
+        <script src="book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="theme/sumex-book-f03d2ae7.js"></script>
+
+
+
+    </div>
+    </body>
+</html>
