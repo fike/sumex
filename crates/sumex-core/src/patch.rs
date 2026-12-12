@@ -125,11 +125,12 @@ impl WorkspaceFileIndex {
             vec![
                 crate::ast::AstLanguage::Rust,
                 crate::ast::AstLanguage::TypeScript,
+                crate::ast::AstLanguage::Tsx,
             ]
         } else {
             enabled_languages
                 .iter()
-                .filter_map(|n| crate::ast::AstLanguage::from_name(n))
+                .flat_map(|n| crate::ast::AstLanguage::enabled_for(n).iter().copied())
                 .collect()
         };
 
