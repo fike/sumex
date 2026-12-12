@@ -2,25 +2,28 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-**Sumex** is an agent-native speculative CI/CD engine and distributed execution control plane written in Rust (Apache-2.0). Documentation follows the four **Diátaxis** quadrants alongside architectural RFCs and reproducible benchmarks.
+**Sumex** is an agent-native speculative CI/CD engine and distributed execution control plane written in Rust (Apache-2.0). Documentation follows the four **Diátaxis** quadrants alongside conceptual onboarding guides, architectural RFCs, and reproducible benchmarks.
 
-## 1. Tutorials
+## Start Here
 
-- **[Quickstart: Install, Control Plane & Speculative TUI](./tutorials/quickstart.md)** — Install verified release binaries, initialize `.sumex/pipeline.ts`, start `sumex-server`, and run your first local speculative validation loop.
+- **[From GitHub Actions to Sumex: Core Concepts](./explanation/from-ci-to-sumex.md)** — Maps familiar CI/CD triggers, caches, YAML pipelines, and runners to Sumex's diff-first control plane, `EXACT_CAS`, `AST_EARLY_CUTOFF`, and zero-webhook GitHub polling.
+- **[Quickstart: Install, Control Plane & Speculative TUI](./tutorials/quickstart.md)** — Hands-on 4-step walkthrough: install binaries, start `sumex-server`, run an uncommitted diff cold, and observe `0 ms` CAS and AST cache hits live.
 
-## 2. How-To Guides
+## How-To Guides
 
-- **[Dogfood GitHub App CI/CD & AI Agent MCP Setup](./how-to/github-dogfood-agents.md)** — Connect Sumex to GitHub using zero inbound webhooks via outbound ETag polling, wire MCP clients (`/mcp`), and migrate legacy workflows with `sumex import-gha`.
-- **[Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md)** — Run hardened non-root containers with Docker Compose or deploy the Helm chart across Pool A warm workers, Pool B Kata microVMs, and KEDA autoscaling.
+- **[Dogfood GitHub App CI/CD & AI Agent MCP Setup](./how-to/github-dogfood-agents.md)** — Run self-hosted GitHub CI behind a firewall with zero inbound webhooks via outbound ETag polling, wire MCP clients (`/mcp`), and migrate YAML workflows with `sumex import-gha`.
+- **[Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md)** — Scale across Docker Compose `--profile distributed` or deploy Helm with Tier 0 local spillover, warm Pool A `L1CasStore` workers, zero-trust Pool B Kata microVMs, and KEDA autoscaling.
 
-## 3. Reference
+## Reference
 
-- **[TypeScript Pipeline DSL & `@sumex/sdk`](./reference/pipeline-sdk.md)** — Authoring pipelines via `definePipeline`, `step`, `parallel`, and `evalStep`, stages, caching policies, AST early cutoff, and resource limits.
-- **[CLI, Control Plane API & Policy Guardrails](./reference/cli-server-api.md)** — Exact CLI flags, `SUMEX_*` environment variables, HTTP/REST and gRPC endpoints, and two-stage `PolicyEngine` rules.
+- **[TypeScript Pipeline DSL & `@sumex/sdk`](./reference/pipeline-sdk.md)** — Full schema reference for `PipelineInput`, `StepInput`, `EvalInput`, `ScheduleSpec`, `rquickjs` sandbox bounds, stages, and caching policies.
+- **[CLI, Control Plane, Worker & Policy Reference](./reference/cli-server-api.md)** — Exact flags and environment variables for `install.sh`, `sumex`, `sumex-server`, and `sumex-worker`, HTTP/MCP/gRPC endpoints, and `PolicyEngine` rules.
+- **[Glossary of Sumex Terms](./reference/glossary.md)** — Alphabetical definitions for Sumex cache tiers, worker pools, sandboxes, and governance guardrails anchored to CI/CD analogies.
 
-## 4. Explanation, Benchmarks & RFCs
+## Explanation, Benchmarks & RFCs
 
-- **[Speculative Execution, AST Early Cutoff & Isolation Tiers](./explanation/speculative-engine.md)** — How Sumex eliminates VM cold-start tax with CAS, `tree-sitter` AST early cutoff, OCC merge queues, diagnostic distillation, and Firecracker/Kata isolation.
+- **[Speculative Execution, AST Early Cutoff & Isolation Tiers](./explanation/speculative-engine.md)** — Deep dive into `VirtualWorkspace`, L2 vs. L1 CAS, `tree-sitter` signature pruning, `SpeculativeMergeQueue`, `sumex-distill`, and all six `--runner` backends.
+- **[Guardrails, Trust Separation, SecretVault & SLSA Provenance](./explanation/policy-and-security.md)** — How Sumex isolates untrusted diffs and AI coding agent patches through `sumex-dsl`, two-stage `PolicyEngine`, `SecretVault`, SLSA v1.0 JSON provenance, and `audit.jsonl`.
 - **[Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](./BENCHMARK-CHARLESCD.md)** — Empirical A/B measurements across 7 parallel jobs (`Go`, `Node/TS`, `Java`, `Kotlin`, and SAST) comparing GitHub Actions against local, hybrid, and Kubernetes Sumex topologies.
-- **[RFC-001: Agent-Native Speculative CI/CD Engine](./RFC-001.md)** — Core hypotheses, client-server topology, and microVM latency rationale.
+- **[RFC-001: Agent-Native Speculative CI/CD Engine](./RFC-001.md)** — Foundational single-host hypotheses, protocols, and initial microVM prototype measurements.
 - **[RFC-002: Distributed Workers & Multi-Tier Kubernetes](./RFC-002-DISTRIBUTED-K8S.md)** — Shared-nothing gRPC blob sync, Consistent Hashing with singleflight coalescing, Pool A/B routing, and multi-PR concurrency telemetry.
