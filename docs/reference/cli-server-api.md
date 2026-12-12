@@ -1,68 +1,168 @@
-# CLI, Control Plane API & Policy Guardrails
+# CLI, Control Plane, Worker & Policy Reference
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Reference specification for the `sumex` CLI, `sumex-server` flags, HTTP/gRPC endpoints, and `PolicyEngine` governance checks.
+Reference specification for the `sumex` CLI, `deploy/scripts/install.sh` release installer, `sumex-server` flags, `sumex-worker` flags, HTTP/MCP/gRPC endpoints, and `PolicyEngine` governance checks.
 
 ## 1. `sumex` CLI
 
 Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`) and `--token <TOKEN>` (`SUMEX_AUTH_TOKEN`).
 
-| Command | Flags / Args | Behavior |
+| Command | Flags / Args | Defaults & Behavior |
 | :--- | :--- | :--- |
 | `sumex init` | — | Creates a starter `.sumex/pipeline.ts` in the current directory |
-| `sumex run` | `--repo-id`, `--step`, `--stage` (default `pre_pr`), `--tui` | Submits uncommitted `git diff HEAD` for remote speculative execution |
-| `sumex watch` | `--repo-id`, `--step`, `--stage`, `--interval-ms` (default `1000`) | Watches uncommitted diffs and re-runs affected DAG waves automatically |
-| `sumex status <RUN_ID>` | `<RUN_ID>` | Prints run status, step results, and distilled failure diagnostics |
-| `sumex import-gha` | `--workflow` (default `.github/workflows/ci.yml`), `--out` | Converts a GitHub Actions YAML workflow into `.sumex/pipeline.ts` |
+| `sumex run` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--tui` | Submits uncommitted `git diff HEAD` over gRPC (`ControlPlane/SubmitPatch`). `--repo-id` defaults to the current working directory; `--stage` defaults to `pre_pr` and accepts comma-separated stages or `all` / `*` |
+| `sumex watch` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--interval-ms <MS>` | Polls uncommitted diffs and re-runs affected DAG waves automatically (`--stage` defaults to `pre_pr`; `--interval-ms` defaults to `1000` with a `200 ms` floor) |
+| `sumex status <RUN_ID>` | `<RUN_ID>` | Prints run state, latency, step results, and distilled failure diagnostics via `ControlPlane/GetRunStatus` |
+| `sumex import-gha` | `--workflow <PATH>`, `--out <PATH>` | Converts GitHub Actions `run:` steps, `needs:`, `working-directory`, and `schedule.cron` into `.sumex/pipeline.ts` while skipping GHA-specific `uses:` actions (`--workflow` defaults to `.github/workflows/ci.yml`; `--out` defaults to `.sumex/pipeline.ts`) |
 
-## 2. `sumex-server` CLI Flags & Environment Variables
+### 1.1 Release Installer (`deploy/scripts/install.sh`)
+
+Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries.
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--grpc-addr` | `SUMEX_GRPC_ADDR` | `0.0.0.0:50051` | gRPC control plane listen address |
-| `--http-addr` | `SUMEX_HTTP_ADDR` | `0.0.0.0:8080` | HTTP / MCP listen address |
-| `--data-dir` | `SUMEX_DATA_DIR` | `.sumex-data` | CAS blobs, SQLite WAL, mirrors, and `audit.jsonl` directory |
+| `--version <vX.Y.Z\|latest>` | `SUMEX_VERSION` | `latest` | Release tag to install |
+| `--components <list>` | `SUMEX_COMPONENTS` | `cli` | Comma-separated components: `cli`, `server`, `worker`, `all` |
+| `--install-dir <dir>` | `SUMEX_INSTALL_DIR` | `/usr/local/bin` (root) or `~/.local/bin` | Destination binary directory |
+| `--target <triple>` | `SUMEX_TARGET` | Host target triple | Rust target triple override |
+| `--repo <owner/repo>` | `SUMEX_REPO` | `fike/sumex` | Source GitHub repository |
+| `--base-url <url>` | `SUMEX_RELEASE_BASE_URL` | `None` | Custom `https://` or `file://` asset base URL (requires explicit `--version`) |
+
+## 2. `sumex-server` CLI Flags & Environment Variables
+
+### 2.1 Core Control Plane, Auth & Maintenance
+
+| Flag | Env Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--grpc-addr` | `SUMEX_GRPC_ADDR` | `0.0.0.0:50051` | gRPC control plane listen address (`ControlPlane` & `WorkerRegistryService`) |
+| `--http-addr` | `SUMEX_HTTP_ADDR` | `0.0.0.0:8080` | HTTP / MCP / telemetry listen address |
+| `--data-dir` | `SUMEX_DATA_DIR` | `.sumex-data` | CAS blobs, SQLite WAL, repository mirrors, and `audit.jsonl` directory |
 | `--repo-root` | `SUMEX_REPO_ROOT` | `None` | Base repository workspace root |
-| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Bearer token protecting `/mcp`, `/runs/*`, `/admin/gc`, and gRPC |
-| `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Secrets JSON scrubbed from step logs by `SecretVault` |
-| `--runner` | `SUMEX_RUNNER` | `local` | Sandbox backend (`local`, `overlay`, `firecracker`, cluster/hybrid modes) |
+| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token protecting `POST /mcp`, `/runs/*`, `/admin/gc`, and gRPC `ControlPlane` RPCs |
+| `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Optional JSON secret map scrubbed by `SecretVault` alongside any `SUMEX_SECRET_<NAME>` host environment variables |
+| `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS & action cache garbage collection interval in seconds (`0` disables) |
+| `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before periodic GC prunes unreferenced artifacts (7 days) |
+| `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Pipeline cron/interval scheduler tick period in seconds (`0` disables) |
+
+### 2.2 Runners, Firecracker MicroVMs & Hybrid Spillover
+
+| Flag | Env Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--runner` | `SUMEX_RUNNER` | `local` | Execution backend: `local`, `overlay`, `firecracker`, `cluster`, `hybrid`, or `k8s-sandbox` |
 | `--fc-bin` | `SUMEX_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker binary path |
 | `--fc-kernel` | `SUMEX_FC_KERNEL` | `/var/lib/sumex/fc/vmlinux` | Uncompressed Linux kernel path for Firecracker |
 | `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Guest ext4 root filesystem image for Firecracker |
 | `--fc-snapshot-dir` | `SUMEX_FC_SNAPSHOT_DIR` | `/var/lib/sumex/fc-snaps` | Snapshot directory for warm microVM restores |
 | `--fc-slots` | `SUMEX_FC_SLOTS` | `4` | Concurrent Firecracker microVM slot pool size |
-| `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible LLM-as-a-Judge endpoint |
-| `--eval-model` | `SUMEX_EVAL_MODEL` | `default-judge` | Judge model identifier |
-| `--github-repo` | `SUMEX_GITHUB_REPOS` | `[]` | Monitored `owner/repo` entries |
-| `--github-app-id` | `SUMEX_GITHUB_APP_ID` | `None` | GitHub App ID for RS256 JWT authentication |
+| `--local-slots` | `SUMEX_LOCAL_SLOTS` | `4` | Concurrent local host execution slots before spilling over when `--runner hybrid` |
+| `--local-vcpus` | `SUMEX_LOCAL_VCPUS` | OS parallelism | Local vCPU budget before spilling over when `--runner hybrid` |
+| `--hybrid-local-backend` | `SUMEX_HYBRID_LOCAL_BACKEND` | `overlay` | Local fast-path backend used by `--runner hybrid` (`overlay` or `local`) |
+| `--hybrid-queue-for-autoscaler` | `SUMEX_HYBRID_QUEUE_FOR_AUTOSCALER` | `false` | When `true`, `--runner hybrid` queues steps for remote Pool A autoscaling even when `0` workers are online |
+
+### 2.3 Distributed Cluster & Kubernetes Pool B (`agent-sandbox`)
+
+| Flag | Env Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--cluster-pool` | `SUMEX_CLUSTER_POOL` | `warm` | Remote Pool A worker pool name used when `--runner cluster` or `hybrid` |
+| `--control-plane-advertise-url` | `SUMEX_CONTROL_PLANE_ADVERTISE_URL` | `http://<grpc_ip_or_127.0.0.1>:<grpc_port>` | Control Plane gRPC URL advertised to remote workers for `FetchBlobs` |
+| `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods |
+| `--k8s-namespace` | `SUMEX_K8S_NAMESPACE` | `default` | Kubernetes namespace hosting `SandboxWarmPool` / `SandboxClaim` resources |
+| `--k8s-warm-pool` | `SUMEX_K8S_WARM_POOL` | `None` | `SandboxWarmPool` name for ephemeral Kata microVM execution (`Pool B` / `--runner k8s-sandbox`) |
+| `--k8s-token` | `SUMEX_K8S_TOKEN` | `None` | Inline Bearer token for Kubernetes API authentication |
+| `--k8s-token-file` | `SUMEX_K8S_TOKEN_FILE` | `None` | Path to Kubernetes ServiceAccount token file |
+| `--k8s-ca-cert` | `SUMEX_K8S_CA_CERT` | `None` | Path to cluster CA certificate PEM for Kubernetes TLS verification |
+| `--k8s-worker-port` | `SUMEX_K8S_WORKER_PORT` | `50052` | gRPC `WorkerNodeService` port inside claimed Pool B Kata pods |
+
+### 2.4 Outbound GitHub Poller & LLM-as-a-Judge Evals
+
+| Flag | Env Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--github-repo` | `SUMEX_GITHUB_REPOS` | `[]` | Repeatable or comma-separated `owner/repo` list monitored outbound |
+| `--github-token` | `GITHUB_TOKEN` | `None` | GitHub PAT fallback for outbound polling, Commit Statuses, and PR comments |
+| `--github-app-id` | `SUMEX_GITHUB_APP_ID` | `None` | GitHub App ID for RS256 JWT authentication and native Checks API annotations |
 | `--github-app-private-key` | `SUMEX_GITHUB_APP_PRIVATE_KEY` | `None` | Path to GitHub App RSA private key PEM |
-| `--github-app-installation-id` | `SUMEX_GITHUB_APP_INSTALLATION_ID` | `None` | Optional explicit installation ID |
-| `--github-poll-secs` | `SUMEX_GITHUB_POLL_SECS` | `15` | Outbound ETag polling cadence in seconds |
-| `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS garbage collection interval (`0` disables) |
-| `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before GC prunes unreferenced artifacts (7 days) |
-| `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Cron/interval scheduler tick period (`0` disables) |
+| `--github-app-installation-id` | `SUMEX_GITHUB_APP_INSTALLATION_ID` | `None` | Optional explicit GitHub App installation ID (auto-discovered per repo if omitted) |
+| `--github-poll-secs` | `SUMEX_GITHUB_POLL_SECS` | `15` | Outbound conditional `If-None-Match` ETag polling cadence in seconds |
+| `--github-api-url` | `SUMEX_GITHUB_API_URL` | `https://api.github.com` | GitHub REST API base URL override (GitHub Enterprise or local test mocks) |
+| `--github-clone-url` | `SUMEX_GITHUB_CLONE_URL` | `https://github.com` | Git clone base URL or local fixture path override |
+| `--github-dry-run` | `SUMEX_GITHUB_DRY_RUN` | `false` | Log GitHub Commit Status updates without posting to GitHub |
+| `--github-per-step-checks` | `SUMEX_GITHUB_PER_STEP_CHECKS` | `true` | Publish granular `Sumex CI / <step>` Check Runs with console logs (`true` \| `false`) |
+| `--github-details-base-url` | `SUMEX_GITHUB_DETAILS_BASE_URL` | `None` | Optional external base URL attached as `details_url` on GitHub Check Runs |
+| `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible base URL (e.g. local vLLM/Ollama) for `evals` gates |
+| `--eval-model` | `SUMEX_EVAL_MODEL` | `default-judge` | Judge model identifier sent to `--eval-endpoint` |
+| `--eval-api-key` | `SUMEX_EVAL_API_KEY` | `None` | Optional Bearer API key for `--eval-endpoint` |
 
-## 3. Control Plane HTTP Endpoints
+## 3. `sumex-worker` CLI Flags & Environment Variables
 
-| Endpoint | Method | Purpose |
-| :--- | :---: | :--- |
-| `/healthz` | `GET` | Liveness probe and service version JSON |
-| `/mcp` | `POST` / `GET` | Streamable HTTP and SSE MCP transport (Bearer-protected when `--auth-token` is set) |
-| `/audit/verify` | `GET` | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
-| `/queue` | `GET` | Speculative Merge Queue state (`active`, `merged`, `rejected`) |
-| `/github/status` | `GET` | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
-| `/scheduler/status` | `GET` | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
-| `/cluster/status` | `GET` | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
-| `/runs/{run_id}` | `GET` | Run verdict, step cache statuses, policy evaluation, and diagnostics JSON |
-| `/runs/{run_id}/events` | `GET` | Live or completed SSE stream of run and step lifecycle events |
-| `/admin/gc` | `POST` | Triggers an immediate CAS and action cache GC pass (Bearer-protected when `--auth-token` is set) |
+Distributed worker node (`crates/sumex-server/src/bin/sumex_worker.rs`) used as long-lived **Pool A** workers (`--control-plane-url` set) or passive **Pool B** Kata `SandboxWarmPool` containers (`--control-plane-url` omitted). In `deploy/docker-compose.yml`, `SUMEX_WORKER_RUNNER` maps into `SUMEX_RUNNER` inside the worker container.
 
-## 4. `PolicyEngine` Two-Stage Guardrails
+| Flag | Env Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--worker-id` | `SUMEX_WORKER_ID` | `$HOSTNAME` or `worker-<ulid>` | Unique worker identifier |
+| `--listen-addr` | `SUMEX_WORKER_LISTEN_ADDR` | `0.0.0.0:50052` | Address bound by `WorkerNodeService` gRPC server |
+| `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http://$POD_IP:<port>` or `http://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` |
+| `--control-plane-url` | `SUMEX_CONTROL_PLANE_URL` | `None` | Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode) |
+| `--pool` | `SUMEX_WORKER_POOL` | `warm` | Pool name advertised during registration |
+| `--max-slots` | `SUMEX_WORKER_MAX_SLOTS` | `4` | Maximum concurrent step execution slots |
+| `--capacity-vcpus` | `SUMEX_WORKER_CAPACITY_VCPUS` | OS/cgroup parallelism | Advertised vCPU capacity for weighted scheduling |
+| `--capacity-memory-mb` | `SUMEX_WORKER_CAPACITY_MEMORY_MB` | Cgroup/host RAM (or `max_slots * 2048`) | Advertised memory capacity in MiB for weighted scheduling |
+| `--data-dir` | `SUMEX_WORKER_DATA_DIR` | `.sumex-worker` | Directory for isolated worker L1 CAS blob cache (`L1CasStore`) |
+| `--toolchains-dir` | `SUMEX_WORKER_TOOLCHAINS_DIR` | `<data_dir>/toolchains` | Persistent toolchain cache root directory (`ToolchainCacheLayout`) |
+| `--no-toolchain-cache` | `SUMEX_WORKER_NO_TOOLCHAIN_CACHE` | `false` | Disable automatic `GOCACHE` / `GOMODCACHE` / `MAVEN_OPTS` / `npm_config_cache` injection |
+| `--share-cargo-target` | `SUMEX_WORKER_SHARE_CARGO_TARGET` | `false` | Opt-in sharing of `CARGO_TARGET_DIR` across steps executed on this worker |
+| `--heartbeat-secs` | `SUMEX_WORKER_HEARTBEAT_SECS` | `5` | Control Plane heartbeat interval in seconds |
+| `--drain-timeout-secs` | `SUMEX_WORKER_DRAIN_TIMEOUT_SECS` | `30` | Maximum seconds to wait for in-flight steps on `SIGTERM` drain |
+| `--runner` | `SUMEX_RUNNER` | `local` | Worker local isolation backend: `local`, `overlay`, or `firecracker` |
+| `--fc-bin` | `SUMEX_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker binary path inside worker |
+| `--fc-kernel` | `SUMEX_FC_KERNEL` | `/var/lib/sumex/fc/vmlinux` | Uncompressed Linux kernel path for Firecracker |
+| `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Guest ext4 root filesystem image for Firecracker |
+| `--fc-snapshot-dir` | `SUMEX_FC_SNAPSHOT_DIR` | `/var/lib/sumex/fc-snaps` | Snapshot directory for warm Firecracker restores |
+| `--fc-slots` | `SUMEX_FC_SLOTS` | `4` | Concurrent Firecracker microVM slot pool size |
 
-Every patch evaluation applies deterministic governance checks before and after DAG execution:
+## 4. Control Plane HTTP, MCP & gRPC Endpoints
 
-- **Stage 1 — Secret Leak Hard Block:** Blocks diffs introducing cloud access keys, personal access tokens, private key headers, or API keys before any step runs (`PolicyDecision::Block`).
-- **Stage 1 — Trust Separation:** Modifications inside `.sumex/` submitted by an AI agent elevate risk to `High` and require `HumanReviewRequired`.
-- **Stage 1 — Test Integrity Delta & Optional TDD Gate:** Removing test assertions or adding compiler/linter suppression directives escalates decisions to `HumanReviewRequired`; when enabled, production code edits without accompanying test additions also require human review.
-- **Stage 2 — Blast Radius, Provenance & Audit Ledger:** Scores touched path count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`), attaches SLSA v1.0 provenance (`https://slsa.dev/provenance/v1`), scrubs output via `SecretVault`, and appends SHA-256 hash-chained records to `audit.jsonl`.
+### 4.1 HTTP REST & MCP Endpoints
+
+When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protected endpoints require `Authorization: Bearer <SUMEX_AUTH_TOKEN>`.
+
+| Endpoint | Method | Bearer Auth | Purpose |
+| :--- | :---: | :---: | :--- |
+| `/healthz` | `GET` | No | Liveness probe and service version JSON |
+| `/mcp` | `POST` | Yes | JSON-RPC MCP tool dispatch (`initialize`, `tools/list`, `tools/call`) |
+| `/mcp` | `GET` | No | SSE endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
+| `/audit/verify` | `GET` | No | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
+| `/queue` | `GET` | No | Speculative Merge Queue snapshot (`active`, `merged`, `rejected`) |
+| `/github/status` | `GET` | No | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
+| `/scheduler/status` | `GET` | No | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
+| `/cluster/status` | `GET` | No | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
+| `/runs/{run_id}` | `GET` | Yes | Run verdict, step cache statuses, policy evaluation, and diagnostics JSON |
+| `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
+| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS GC pass using a 7-day (`604800 s`) retention cutoff |
+
+### 4.2 Exposed MCP Tools (`POST /mcp`)
+
+- **`submit_patch`**: Evaluates a patch (`repo_id` required; optional `base_commit` defaulting to `"HEAD"`, `unified_diff` defaulting to `""`, `extra_files` array of `{ path, op: "upsert" | "delete", content_utf8 }`, `target_steps`, `stage`, `actor` `{ agent_id, model, session_id, origin_ref }`, and `speculative_queue` boolean). Returns `run_id`, `state`, `virtual_tree_hash`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `eval_verdicts`, and `inline_diagnostics`.
+- **`get_run_status`**: Queries execution status, cache hit telemetry, and policy decision for a `run_id`.
+- **`get_distilled_diagnostics`**: Retrieves structured JSON failure diagnostics for a `run_id` (optionally filtered by `step_id`).
+
+### 4.3 gRPC Services (`proto/sumex/v1/*.proto`)
+
+| Service | Port / Scope | Bearer Auth | RPC Methods |
+| :--- | :--- | :---: | :--- |
+| `sumex.v1.ControlPlane` | `:50051` (Control Plane) | Yes | `SubmitPatch`, `StreamRunEvents`, `GetRunStatus` |
+| `sumex.v1.WorkerRegistryService` | `:50051` (Cluster Internal) | No | `RegisterWorker`, `Heartbeat`, `DeregisterWorker`, `FetchBlobs` |
+| `sumex.v1.WorkerNodeService` | `:50052` (Worker Node) | No | `Ping`, `ExecuteRemoteStep` |
+
+## 5. `PolicyEngine` Guardrails & Post-Execution Provenance
+
+Sumex enforces deterministic governance before DAG dispatch and records tamper-evident artifacts after execution:
+
+- **Pre-Execution (`PolicyEngine::evaluate_patch`):**
+  - **Stage 1 — Secret Leak Hard Block:** Blocks diffs adding cloud access keys, GitHub personal access tokens, private key PEM headers, or API tokens before any step executes (`PolicyDecision::Block`).
+  - **Stage 1 — Trust Separation:** Edits inside `.sumex/` submitted by an AI agent elevate risk to `High` and require `HumanReviewRequired`.
+  - **Stage 1 — Test Integrity Delta & Opt-in TDD Gate:** Removing test assertions or adding compiler/linter suppression or ignored-test directives escalates decisions to `HumanReviewRequired`. An optional `require_tests_on_src_change` TDD gate (library-configurable; disabled by default in `sumex-server` `v0.1.0`) flags production code changes under `src/` without accompanying test updates.
+  - **Stage 2 — Blast Radius Scoring:** Scores touched path count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`) prior to execution, driving `RiskLevel::High` routing to single-use Pool B microVMs and `HumanReviewRequired`.
+- **Post-Execution Scrubbing & Attestation:**
+  - `SecretVault` scrubs registered secret values (`--secrets-file` and `SUMEX_SECRET_*`) plus credential patterns from stdout/stderr before persisting logs to CAS, distilling diagnostics, or posting GitHub Check Runs.
+  - Emits an unsigned, content-addressed **in-toto v1 / SLSA Provenance v1.0** (`https://slsa.dev/provenance/v1`) JSON statement into CAS and appends SHA-256 hash-chained entries to `audit.jsonl` (verifiable via `GET /audit/verify`).
