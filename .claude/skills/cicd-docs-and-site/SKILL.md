@@ -15,15 +15,15 @@ Many Sumex mechanisms (`VirtualWorkspace`, `EXACT_CAS`, `AST_EARLY_CUTOFF`, `Spe
 1. Anchor new concepts in familiar CI/CD analogies first and cross-link `docs/explanation/from-ci-to-sumex.md` and `docs/reference/glossary.md`.
 2. Respect **Diátaxis** boundaries:
    - `docs/tutorials/`: Guided hands-on learning (`quickstart.md`);
-   - `docs/how-to/`: Task-oriented operational guides (`github-dogfood-agents.md`, `distributed-kubernetes.md`, `agent-pack-and-skills.md`);
+   - `docs/how-to/`: Task-oriented operational guides (`github-dogfood-agents.md`, `distributed-kubernetes.md`);
    - `docs/reference/`: Complete, factual CLI, server, worker, gRPC, MCP, SDK, and glossary tables;
    - `docs/explanation/`: Architecture, caching/OCC model, security boundaries, and benchmarks.
 3. Keep `docs/SUMMARY.md` and `docs/README.md` synchronized whenever adding, renaming, or removing pages.
 
 ## 2. Zero Factual Drift Against Code
 
-1. Cross-check every CLI subcommand and flag against `crates/sumex-cli/src/main.rs` and `crates/sumex-server/src/main.rs` / `crates/sumex-server/src/bin/sumex-worker.rs`.
-2. Cross-check gRPC services against `proto/sumex/v1/sumex.proto`, MCP tools against `crates/sumex-server/src/mcp.rs`, and pipeline DSL options against `sdks/typescript/index.d.ts` and `crates/sumex-dsl/src/lib.rs`.
+1. Cross-check every CLI subcommand and flag against `crates/sumex-cli/src/main.rs` and `crates/sumex-server/src/main.rs` / `crates/sumex-server/src/bin/sumex_worker.rs`.
+2. Cross-check gRPC services against `proto/sumex/v1/*.proto`, MCP tools against `crates/sumex-server/src/mcp.rs`, and pipeline DSL options against `sdks/typescript/src/index.ts` and `crates/sumex-dsl/src/lib.rs`.
 3. Keep benchmark figures aligned with `docs/BENCHMARK-CHARLESCD.md` (always distinguishing `Wall-Clock E2E` vs. `Total Job Time` and `Cold` vs. `Warm Active Compute`).
 
 ## 3. Static Site (`site/`) Markup & DOM Safety

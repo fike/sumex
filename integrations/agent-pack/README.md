@@ -10,7 +10,7 @@ Install the full pack (starter `.sumex/pipeline.ts`, all 5 skills, the `sumex-ci
 sumex init --agents
 ```
 
-Re-running `sumex init --agents` is idempotent: existing pipeline and skill files are preserved, and existing MCP configuration files (`.agents/mcp_config.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) have the `sumex` server entry merged without clobbering other MCP servers. Pass `--force` (`sumex init --agents --force`) to overwrite installed pack files with the latest bundled versions.
+Re-running `sumex init --agents` is idempotent: existing pipeline and skill files are preserved, and existing MCP configuration files (`.agents/mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) have the `sumex` server entry merged without clobbering other MCP servers. Pass `--force` (`sumex init --agents --force`) to overwrite installed pack files with the latest bundled versions.
 
 ## Included Skills
 
