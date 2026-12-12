@@ -95,7 +95,7 @@
               <span>APACHE-2.0</span>
             </div>
             <div class="install-row">
-              <pre><code id="cmd-install-sh">curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh | bash</code></pre>
+              <pre><code id="cmd-install-sh">curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh &amp;&amp; bash install.sh</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="cmd-install-sh" aria-label="Copy shell installer command">
                   <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -303,7 +303,7 @@ sumex watch
             <div class="panel-inner">
               <div class="panel-copy">
                 <h3>100% dogfood GitHub Check Runs via outbound ETag polling</h3>
-                <p>No public webhook URL or `.github/workflows/*.yml` files needed. `sumex-server` signs short-lived GitHub App RS256 JWTs, polls with `If-None-Match` ETags (`304 Not Modified`), and publishes per-step Check Runs with redacted console logs.</p>
+                <p>No public webhook URL or <code>.github/workflows/*.yml</code> files needed. <code>sumex-server</code> signs short-lived GitHub App RS256 JWTs, polls with <code>If-None-Match</code> ETags (<code>304 Not Modified</code>), and publishes per-step Check Runs with redacted console logs.</p>
                 <ul class="panel-facts">
                   <li><span>PR events</span><strong><code>pre_pr</code> step Check Runs + inline diff annotations</strong></li>
                   <li><span>Default-branch push</span><strong><code>pre_pr</code> + <code>post_merge</code> automation</strong></li>
@@ -344,7 +344,7 @@ sumex-server \
             <div class="panel-inner">
               <div class="panel-copy">
                 <h3>Scale across warm Pool A workers and Kata Pool B microVMs</h3>
-                <p>In hybrid or cluster modes, `TieredClusterRunner` keeps fast pre-PR steps on Pool A warm Pods (delta `FetchBlobs` into isolated `emptyDir` L1 CAS) and routes high-risk diffs or `release` builds into single-use Kata `SandboxWarmPool` microVMs.</p>
+                <p>In hybrid or cluster modes, <code>TieredClusterRunner</code> keeps fast pre-PR steps on Pool A warm Pods (delta <code>FetchBlobs</code> into isolated <code>emptyDir</code> L1 CAS) and routes high-risk diffs or <code>release</code> builds into single-use Kata <code>SandboxWarmPool</code> microVMs.</p>
                 <ul class="panel-facts">
                   <li><span>Container security</span><strong>Multi-stage non-root UID <code>10001</code></strong></li>
                   <li><span>Pool A affinity</span><strong>Consistent Hash ring + singleflight coalescing</strong></li>
@@ -765,7 +765,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
               <tbody>
                 <tr>
                   <th scope="row">Type, Lint &amp; Tests</th>
-                  <td data-label="Command / Path"><code>cargo check</code>, <code>clippy -D warnings</code>, unit &amp; E2E</td>
+                  <td data-label="Command / Path"><code>cargo fmt</code>, <code>cargo check</code>, <code>clippy -D warnings</code>, unit &amp; E2E</td>
                   <td data-label="Stage"><code>pre_pr</code></td>
                 </tr>
                 <tr>
