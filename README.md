@@ -52,7 +52,7 @@ sumex-server --repo-root . --runner overlay --data-dir .sumex-data
 **Terminal 2 — Initialize `.sumex/pipeline.ts` and validate uncommitted diffs:**
 
 ```bash
-sumex init                 # Or: sumex import-gha --workflow .github/workflows/ci.yml
+sumex init --agents        # Creates .sumex/pipeline.ts + AI Agent skills & MCP configs (or: sumex import-gha ...)
 sumex run --tui            # Runs uncommitted `git diff HEAD` speculatively
 sumex watch                # Continuous <1 s re-runs as you edit files
 sumex run --stage post_merge
@@ -143,6 +143,8 @@ Point any MCP client at Streamable HTTP (`POST /mcp`) or SSE (`GET /mcp`), passi
 - `get_run_status` — inspects run state, latency, step cache hits, and policy verdict for a `run_id`.
 - `get_distilled_diagnostics` — fetches compact JSON diagnostics with source line snippets for failed steps.
 
+Run `sumex init --agents` in any repository to install the **5-skill Sumex Agent Pack** (`sumex-precommit-verify`, `sumex-pipeline-author`, `sumex-migrate-gha`, `sumex-triage-diagnostics`, `sumex-ops-and-runners`), the `sumex-ci-architect` subagent, and MCP client configs automatically (see [`integrations/agent-pack/`](integrations/agent-pack/README.md)).
+
 ### 3. Zero-Webhook GitHub CI/CD (Outbound ETag Poller)
 Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modified` responses do not consume rate limit) across open PRs (`pre_pr`), default-branch pushes (`pre_pr` + `post_merge`), and `v*` release tags (`release`), publishing live `in_progress` -> `completed` Check Runs without public webhook endpoints:
 
@@ -206,7 +208,8 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 | `crates/sumex-distill` | Compact structured diagnostics (`cargo`, `tsc`, `pytest`, `go`, generic fallback) and OpenAI-compatible LLM-as-a-Judge `EvalClient` |
 | `crates/sumex-policy` | Secret leak blocker, `.sumex/` trust boundary, Test Integrity Delta, opt-in TDD gate, `SecretVault` log redaction, hash-chained `audit.jsonl`, in-toto SLSA Provenance v1.0 |
 | `crates/sumex-server` | Axum HTTP/MCP server, Tonic gRPC server, `sumex-worker` binary + `L1CasStore`, Pool A/B cluster scheduler (`TieredClusterRunner`), and outbound GitHub App ETag poller |
-| `crates/sumex-cli` | `sumex` CLI & Ratatui TUI (`init`, `run`, `watch`, `status`, `import-gha`) |
+| `crates/sumex-cli` | `sumex` CLI & Ratatui TUI (`init [--agents] [--force]`, `run`, `watch`, `status`, `import-gha`) |
+| `integrations/agent-pack` | Distributable Apache-2.0 CI/CD skills & `sumex-ci-architect` subagent embedded in `sumex init --agents` |
 | `sdks/typescript` | `@sumex/sdk` TypeScript types & helpers for `.sumex/pipeline.ts` |
 
 See the [CLI, Control Plane, Worker & Policy Reference](docs/reference/cli-server-api.md) for all `42` `sumex-server` flags, `19` `sumex-worker` flags, gRPC RPC definitions, and environment variables.

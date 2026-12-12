@@ -47,9 +47,26 @@ Once polling starts, Sumex maps repository events directly to pipeline stages in
 
 Inspect poller telemetry and ETag `304` hit counts via `GET /github/status`.
 
-## 3. Connect AI Coding Agents via MCP
+## 3. Connect AI Coding Agents via MCP & Sumex Agent Pack
 
-Instead of giving an autonomous coding agent raw host shell access to commit WIP branches, push to remotes, and poll `gh run view`, point any MCP client at `sumex-server` over Streamable HTTP (`POST /mcp`) and SSE (`GET /mcp`):
+Instead of giving an autonomous coding agent raw host shell access to commit WIP branches, push to remotes, and poll `gh run view`, install the **Sumex Agent Pack** and Streamable HTTP MCP client configurations (`POST /mcp` and SSE `GET /mcp`) with a single command:
+
+```bash
+sumex init --agents
+```
+
+`sumex init --agents` is idempotent: it creates `.sumex/pipeline.ts` if missing, merges `"sumex"` (`http://127.0.0.1:8080/mcp`) into `.agents/mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` without clobbering other MCP servers, and installs **5 Apache-2.0 CI/CD skills** plus the **`sumex-ci-architect`** subagent across Antigravity (`.agents/`), Claude Code (`.claude/`), Cursor (`.cursor/`), and GitHub Copilot (`.github/agents/`). Pass `--force` (`sumex init --agents --force`) to refresh installed pack files after upgrading `sumex`:
+
+| Installed Skill / Subagent | Purpose |
+| :--- | :--- |
+| `sumex-precommit-verify` | Submits uncommitted `git diff HEAD` and untracked `extra_files` speculatively via MCP `submit_patch` or `sumex run` before committing |
+| `sumex-pipeline-author` | Authors and hardens `.sumex/pipeline.ts` with `@sumex/sdk` (`inputs` for `EXACT_CAS` and `AST_EARLY_CUTOFF`, `env_allowlist`, `resources`, `isolation`, `evalStep`) |
+| `sumex-migrate-gha` | Converts `.github/workflows/*.yml` via `sumex import-gha` and refines lifecycle stages (`pre_pr`, `post_merge`, `release`, `scheduled`) |
+| `sumex-triage-diagnostics` | Resolves failures using compact `sumex-distill` JSON (`get_distilled_diagnostics`) and `PolicyEngine` verdicts (*Test Integrity Delta*, secrets, trust separation) |
+| `sumex-ops-and-runners` | Configures and troubleshoots `sumex-server` / `sumex-worker` (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`, `k8s-sandbox`), ETag `304` polling, and `/mcp` |
+| `sumex-ci-architect` *(subagent)* | Specialist CI/CD architect and pipeline security reviewer |
+
+If configuring an MCP client manually, point it at `http://127.0.0.1:8080/mcp`:
 
 ```json
 {

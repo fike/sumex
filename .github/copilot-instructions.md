@@ -32,7 +32,8 @@ Sumex is an agent-native, speculative CI/CD control plane and execution engine w
 - `crates/sumex-distill`: Polyglot compiler/test failure distillers (`cargo`/JSON `rustc`, TypeScript `tsc`, Python `pytest`/`ruff`/`mypy`, Go `go build`/`go test`, plus `auto`/`generic` modes) and OpenAI-compatible `EvalClient` (`evalStep`).
 - `crates/sumex-policy`: Two-stage `PolicyEngine` (secret hard-blocking, `.sumex/` trust separation, *Test Integrity Delta* anti-reward-hacking, opt-in TDD gate, Blast Radius scoring), `SecretVault` log/output redaction, append-only SHA-256 hash-chained `AuditLog`, and SLSA v1.0 provenance statements.
 - `crates/sumex-server`: Control plane (`sumex-server`) and distributed worker (`sumex-worker`) exposing gRPC (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`), REST/SSE, Streamable HTTP MCP (`/mcp`), UTC cron scheduler, outbound GitHub ETag `304` poller, and `--runner` topologies (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`, `k8s-sandbox`).
-- `crates/sumex-cli`: Developer CLI & `ratatui` TUI (`sumex init`, `sumex run`, `sumex watch`, `sumex status`, `sumex import-gha`).
+- `crates/sumex-cli`: Developer CLI & `ratatui` TUI (`sumex init [--agents] [--force]`, `sumex run`, `sumex watch`, `sumex status`, `sumex import-gha`).
+- `integrations/agent-pack/`: Distributable Apache-2.0 CI/CD skills (`sumex-precommit-verify`, `sumex-pipeline-author`, `sumex-migrate-gha`, `sumex-triage-diagnostics`, `sumex-ops-and-runners`) and `sumex-ci-architect` subagent embedded into `sumex init --agents`.
 - `proto/sumex/v1/sumex.proto`: Canonical Protobuf contract shared by `sumex-server` and `sumex-cli`.
 - `sdks/typescript/`: `@sumex/sdk` TypeScript definitions (`definePipeline`, `step`, `evalStep`) matching `sumex-dsl`.
 - `docs/` & `site/`: Diátaxis documentation hub (`docs/SUMMARY.md`) and zero-dependency static website (`site/`) published to `gh-pages` via `.sumex/pipeline.ts`.

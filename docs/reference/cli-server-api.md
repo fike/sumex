@@ -10,7 +10,7 @@ Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`
 
 | Command | Flags / Args | Defaults & Behavior |
 | :--- | :--- | :--- |
-| `sumex init` | — | Creates a starter `.sumex/pipeline.ts` in the current directory |
+| `sumex init` | `--agents`, `--force` | Creates a starter `.sumex/pipeline.ts` in the current directory. With `--agents`, also installs the 5-skill Sumex Agent Pack, `sumex-ci-architect` subagent, and Streamable HTTP MCP configs (`.agents/`, `.claude/`, `.cursor/`, `.vscode/mcp.json`, `.mcp.json`, `.github/agents/`), preserving existing entries unless `--force` is set |
 | `sumex run` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--tui` | Submits uncommitted `git diff HEAD` over gRPC (`ControlPlane/SubmitPatch`). `--repo-id` defaults to the current working directory; `--stage` defaults to `pre_pr` and accepts comma-separated stages or `all` / `*` |
 | `sumex watch` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--interval-ms <MS>` | Polls uncommitted diffs and re-runs affected DAG waves automatically (`--stage` defaults to `pre_pr`; `--interval-ms` defaults to `1000` with a `200 ms` floor) |
 | `sumex status <RUN_ID>` | `<RUN_ID>` | Prints run state, latency, step results, and distilled failure diagnostics via `ControlPlane/GetRunStatus` |
