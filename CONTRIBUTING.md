@@ -1,6 +1,10 @@
 # Contributing to Sumex (TDD Workflow)
 
-Sumex follows a strict **Test-Driven Development (TDD)** loop — optimized for both human developers (`sumex watch`) and autonomous AI agents (MCP `submit_patch`).
+Sumex follows an **Issue-First**, strict **Test-Driven Development (TDD)** loop — optimized for both human developers (`sumex watch`) and autonomous AI agents (MCP `submit_patch`).
+
+## Issue-First Workflow
+1. **Open or Link an Issue First:** Before starting any feature, bugfix, governance, or documentation change, ensure a tracking GitHub Issue exists defining scope and acceptance criteria.
+2. **Traceable Branches & PRs:** Reference the issue in your pull request description (`Closes #N` or `Refs #N`) and keep each PR scoped to that single issue.
 
 ## Red -> Green -> Refactor Loop
 1. **RED:** Write a failing unit or integration test describing the desired behavior first. Run `cargo test --workspace --locked` (or `sumex run` / MCP `submit_patch`) and confirm it fails for the right reason.
@@ -29,7 +33,11 @@ Every Pull Request must pass all automated Sumex CI checks:
 - `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
 - `sast-uirapia`: `uirapia scan .` (0 findings `>= high`, zero hardcoded secrets/keys)
 - `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
+- `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
 - `audit-rustsec`: `cargo audit` (RustSec advisory database check)
+
+## AI Agent Harness (`AGENTS.md` & `.agents/`)
+- **Single Source of Truth:** Edit `AGENTS.md`, `crates/AGENTS.md`, or `.agents/` and run `./deploy/scripts/sync-agents.sh` to regenerate `CLAUDE.md`, `.claude/`, `.cursor/`, `.vscode/mcp.json`, `.mcp.json`, and `.github/{agents,copilot-instructions.md}`. Never hand-edit generated adapter files.
 
 ## Policy Guardrails (`sumex-policy`)
 - **Secret Leak Hard Block:** Diffs containing credential patterns (AWS keys, GitHub PATs, PEM headers, API tokens) are blocked pre-execution (`BLOCKED_BY_POLICY`). Construct dummy test tokens dynamically (e.g. via `format!`) rather than embedding literals.
