@@ -61,3 +61,39 @@ Sumex maps risk, blast radius, and pipeline stage to six explicit `--runner` mod
 
 > [!NOTE]
 > Review the full empirical telemetry in [Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](../BENCHMARK-CHARLESCD.md) and consistent-hash / least-loaded scheduling measurements in [RFC-002: Distributed Workers & Multi-Tier Kubernetes](../RFC-002-DISTRIBUTED-K8S.md).
+
+## Control Plane Topology & Workspace Crates
+
+```text
+  Human / Agent (IDE, MCP Client, CLI/TUI, GitHub PR)
+         │
+         ├── MCP Streamable HTTP/SSE (/mcp)
+         ├── gRPC ControlPlane & WorkerRegistryService (:50051)
+         └── GitHub Outbound ETag Poller (zero inbound ports)
+                   │
+                   ▼
+           ┌───────────────┐
+           │  sumex-server │  + remote sumex-worker (:50052, Pool A / Pool B Kata)
+           ├───────────────┤
+           │ sumex-policy  │  Secrets hard-block, `.sumex/` trust separation,
+           │               │  Test Integrity Delta, SecretVault, SLSA v1.0 JSON, Audit Chain
+           │ sumex-dsl     │  `oxc` TS->JS + `rquickjs` sandbox (16 MiB, 512 KiB stack, 200ms)
+           │ sumex-core    │  DAG planner, L2 CAS (SQLite WAL + SHA-256), `tree-sitter`
+           │               │  AST Early Cutoff, VirtualWorkspace, OCC Speculative Merge Queue
+           │ sumex-runner  │  `local` | `overlay` | `firecracker` | `cluster` | `hybrid` | `k8s-sandbox`
+           │ sumex-distill │  `cargo` / `tsc` / `pytest` / `go` / generic compression + LLM Evals
+           └───────────────┘
+```
+
+| Crate / Path | Role |
+| :--- | :--- |
+| `crates/sumex-core` | Multi-stage DAG wave planner, SQLite WAL + SHA-256 L2 CAS + GC, `VirtualWorkspace`, `tree-sitter` Rust/TS AST Early Cutoff, OCC `SpeculativeMergeQueue` |
+| `crates/sumex-dsl` | Zero-Node TypeScript pipeline evaluator (`oxc` transpiler + deterministic `rquickjs` sandbox) |
+| `crates/sumex-runner` | Isolation backends: `LocalIsolatedRunner`, `OverlayIsolatedRunner` (`fuse-overlayfs` rootless CoW + copy fallback), concurrent `FirecrackerRunner` (`AF_VSOCK`), and `ToolchainCacheLayout` |
+| `crates/sumex-distill` | Compact structured diagnostics (`cargo`, `tsc`, `pytest`, `go`, generic fallback) and OpenAI-compatible LLM-as-a-Judge `EvalClient` |
+| `crates/sumex-policy` | Secret leak blocker, `.sumex/` trust boundary, Test Integrity Delta, opt-in TDD gate, `SecretVault` log redaction, hash-chained `audit.jsonl`, in-toto SLSA Provenance v1.0 |
+| `crates/sumex-server` | Axum HTTP/MCP server, Tonic gRPC server, `sumex-worker` binary + `L1CasStore`, Pool A/B cluster scheduler (`TieredClusterRunner`), and outbound GitHub App ETag poller |
+| `crates/sumex-cli` | `sumex` CLI & Ratatui TUI (`init [--agents] [--force]`, `run`, `watch`, `status`, `import-gha`) |
+| `proto/sumex/v1` | Canonical gRPC Protobuf contracts (`control_plane.proto` and `worker_plane.proto`) |
+| `integrations/agent-pack` | Distributable Apache-2.0 CI/CD skills & `sumex-ci-architect` subagent embedded in `sumex init --agents` |
+| `sdks/typescript` | `@sumex/sdk` TypeScript types & helpers for `.sumex/pipeline.ts` |

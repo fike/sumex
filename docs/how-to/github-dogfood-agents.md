@@ -45,7 +45,7 @@ Once polling starts, Sumex maps repository events directly to pipeline stages in
 | **Release Tag (`v*`)** | `release` | Runs hermetic release packaging and attestation steps |
 | **Pipeline `schedule`** | `scheduled` | Triggered periodically by the background cron/interval scheduler |
 
-Inspect poller telemetry and ETag `304` hit counts via `GET /github/status`.
+Inspect poller telemetry and ETag `304` hit counts via `GET /github/status`. For example, Sumex dogfoods `post_merge` on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
 
 ## 3. Connect AI Coding Agents via MCP & Sumex Agent Pack
 
@@ -66,7 +66,7 @@ sumex init --agents
 | `sumex-ops-and-runners` | Configures and troubleshoots `sumex-server` / `sumex-worker` (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`, `k8s-sandbox`), ETag `304` polling, and `/mcp` |
 | `sumex-ci-architect` *(subagent)* | Specialist CI/CD architect and pipeline security reviewer |
 
-If configuring an MCP client manually, point it at `http://127.0.0.1:8080/mcp`:
+Source definitions live in [integrations/agent-pack/](https://github.com/fike/sumex/tree/main/integrations/agent-pack). If configuring an MCP client manually, point it at `http://127.0.0.1:8080/mcp`:
 
 ```json
 {
