@@ -104,4 +104,104 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
         .output()
         .unwrap();
     assert!(!bad_status.status.success());
+
+    // 5. `sumex init --agents` installs all 5 skills, subagent projections, and merges MCP configs idempotently
+    let agent_repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(agent_repo.path().join(".cursor")).unwrap();
+    std::fs::write(
+        agent_repo.path().join(".cursor/mcp.json"),
+        "{\n  \"mcpServers\": {\n    \"uirapia\": {\n      \"command\": \"uirapia\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n",
+    )
+    .unwrap();
+
+    let init_agents = Command::new(bin)
+        .args(["init", "--agents"])
+        .current_dir(agent_repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        init_agents.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_agents.stderr)
+    );
+    assert!(agent_repo.path().join(".sumex/pipeline.ts").exists());
+    for skill in [
+        "sumex-precommit-verify",
+        "sumex-pipeline-author",
+        "sumex-migrate-gha",
+        "sumex-triage-diagnostics",
+        "sumex-ops-and-runners",
+    ] {
+        assert!(
+            agent_repo
+                .path()
+                .join(format!(".agents/skills/{skill}/SKILL.md"))
+                .exists()
+        );
+        assert!(
+            agent_repo
+                .path()
+                .join(format!(".claude/skills/{skill}/SKILL.md"))
+                .exists()
+        );
+    }
+    assert!(
+        agent_repo
+            .path()
+            .join(".agents/subagents/sumex-ci-architect.md")
+            .exists()
+    );
+    assert!(
+        agent_repo
+            .path()
+            .join(".claude/agents/sumex-ci-architect.md")
+            .exists()
+    );
+    assert!(
+        agent_repo
+            .path()
+            .join(".cursor/agents/sumex-ci-architect.md")
+            .exists()
+    );
+    assert!(
+        agent_repo
+            .path()
+            .join(".github/agents/sumex-ci-architect.agent.md")
+            .exists()
+    );
+    assert!(agent_repo.path().join(".vscode/mcp.json").exists());
+
+    let merged_cursor_mcp =
+        std::fs::read_to_string(agent_repo.path().join(".cursor/mcp.json")).unwrap();
+    assert!(merged_cursor_mcp.contains("\"uirapia\""));
+    assert!(merged_cursor_mcp.contains("\"sumex\""));
+
+    // Customizing a skill file is preserved without `--force`, and restored with `--force`
+    let custom_skill = agent_repo
+        .path()
+        .join(".agents/skills/sumex-precommit-verify/SKILL.md");
+    std::fs::write(&custom_skill, "custom local note\n").unwrap();
+
+    let rerun = Command::new(bin)
+        .args(["init", "--agents"])
+        .current_dir(agent_repo.path())
+        .output()
+        .unwrap();
+    assert!(rerun.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&custom_skill).unwrap(),
+        "custom local note\n"
+    );
+
+    let forced = Command::new(bin)
+        .args(["init", "--agents", "--force"])
+        .current_dir(agent_repo.path())
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    assert!(
+        std::fs::read_to_string(&custom_skill)
+            .unwrap()
+            .contains("name: sumex-precommit-verify")
+    );
 }

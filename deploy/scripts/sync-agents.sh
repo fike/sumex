@@ -179,7 +179,21 @@ pack_skills = []
 if has_agent_pack:
     pack_skills = validate_skills_dir("integrations/agent-pack/skills")
     if os.path.isdir(os.path.join(root, "integrations/agent-pack/subagents")):
-        load_subagents("integrations/agent-pack/subagents")
+        pack_subs = load_subagents("integrations/agent-pack/subagents")
+    else:
+        pack_subs = []
+    cli_embed = os.path.join(root, "crates/sumex-cli/src/agent_pack.rs")
+    if os.path.isfile(cli_embed):
+        with open(cli_embed, "r", encoding="utf-8") as fh:
+            embed_src = fh.read()
+        for sk in pack_skills:
+            needle = f'integrations/agent-pack/skills/{sk["name"]}/SKILL.md'
+            if needle not in embed_src:
+                fail(f"crates/sumex-cli/src/agent_pack.rs does not embed {needle}")
+        for sb in pack_subs:
+            needle = f'integrations/agent-pack/subagents/{sb["name"]}.md'
+            if needle not in embed_src:
+                fail(f"crates/sumex-cli/src/agent_pack.rs does not embed {needle}")
 
 internal_skills_count = len(internal_skills)
 pack_skills_count = len(pack_skills)

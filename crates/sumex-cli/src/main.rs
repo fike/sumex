@@ -1,3 +1,4 @@
+mod agent_pack;
 mod import_gha;
 mod tui;
 
@@ -27,8 +28,15 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Initialize a starter .sumex/pipeline.ts in the current repository
-    Init,
+    /// Initialize a starter .sumex/pipeline.ts (and optional AI Agent skills/MCP pack) in the current repository
+    Init {
+        /// Also install the Sumex AI Agent Pack (skills, sumex-ci-architect subagent, and MCP configs)
+        #[arg(long)]
+        agents: bool,
+        /// Overwrite existing pipeline and agent pack files when already present
+        #[arg(long)]
+        force: bool,
+    },
     /// Send uncommitted local git diff to remote sumex-server for speculative execution
     Run {
         #[arg(long)]
@@ -67,12 +75,26 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init => {
-            let path = std::path::Path::new(".sumex").join("pipeline.ts");
-            if init_pipeline_in_dir(std::path::Path::new("."))? {
+        Commands::Init { agents, force } => {
+            let root = std::path::Path::new(".");
+            let path = root.join(".sumex").join("pipeline.ts");
+            let created = if force {
+                init_pipeline_with_options(root, true)?
+            } else {
+                init_pipeline_in_dir(root)?
+            };
+            if created {
                 println!("Created {}", path.display());
             } else {
                 println!(".sumex/pipeline.ts already exists");
+            }
+            if agents {
+                let report =
+                    agent_pack::install_agent_pack(root, agent_pack::DEFAULT_MCP_URL, force)?;
+                println!(
+                    "Installed Sumex Agent Pack ({} file(s) written, {} unchanged)",
+                    report.written, report.skipped
+                );
             }
         }
         Commands::Run {
@@ -191,10 +213,14 @@ async fn main() -> Result<()> {
 }
 
 fn init_pipeline_in_dir(base_dir: &std::path::Path) -> Result<bool> {
+    init_pipeline_with_options(base_dir, false)
+}
+
+fn init_pipeline_with_options(base_dir: &std::path::Path, force: bool) -> Result<bool> {
     let dir = base_dir.join(".sumex");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("pipeline.ts");
-    if path.exists() {
+    if path.exists() && !force {
         return Ok(false);
     }
     std::fs::write(
@@ -385,7 +411,22 @@ mod tests {
         assert!(!init_pipeline_in_dir(dir.path()).unwrap());
 
         let c_init = Cli::try_parse_from(["sumex", "init"]).unwrap();
-        assert!(matches!(c_init.command, Commands::Init));
+        assert!(matches!(
+            c_init.command,
+            Commands::Init {
+                agents: false,
+                force: false
+            }
+        ));
+        let c_init_agents = Cli::try_parse_from(["sumex", "init", "--agents", "--force"]).unwrap();
+        assert!(matches!(
+            c_init_agents.command,
+            Commands::Init {
+                agents: true,
+                force: true
+            }
+        ));
+        assert!(init_pipeline_with_options(dir.path(), true).unwrap());
 
         let c_run = Cli::try_parse_from([
             "sumex",
