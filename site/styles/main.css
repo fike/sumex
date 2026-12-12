@@ -1550,7 +1550,8 @@ dialog::backdrop {
 }
 
 /* Workspace Architecture & Benchmark Decoder Grids */
-.bench-decoder-grid {
+.bench-decoder-grid,
+.mental-model-grid {
   margin-block-end: 1.5rem;
 }
 
