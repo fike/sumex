@@ -1,109 +1,77 @@
 # Sumex
 
-**Agent-Native Speculative CI/CD Engine** — built in Rust for sub-second feedback loops, AST-aware caching, deterministic TypeScript pipelines, and strict kernel/filesystem isolation.
+**Agent-Native Speculative CI/CD Engine** — built in Rust to run your CI/CD pipelines in sub-second loops **before you commit**, validate AI coding agent diffs over **MCP**, and publish native **GitHub Check Runs** with **zero inbound webhooks**.
+
+- **Portal & Live Documentation:** [`https://fike.github.io/sumex/`](https://fike.github.io/sumex/) · [Documentation Hub](https://fike.github.io/sumex/docs/)
+- **New to Sumex from GitHub Actions, GitLab CI, or Tekton?** Read [From GitHub Actions to Sumex: Core Concepts](docs/explanation/from-ci-to-sumex.md)
+- **Empirical Benchmarks (CharlesCD):** `115.3x` faster warm loop (`0.85 s` vs `98.0 s`) and `3.5x` faster cold polyglot run (`24.43 s` vs `85.0 s`) — [Full Study](docs/BENCHMARK-CHARLESCD.md)
 
 ---
 
-## Architecture
+## Why Sumex? (From Traditional CI/CD to Sub-Second Loops)
 
-```text
-  Human / Agent (IDE, MCP Client, CLI/TUI, GitHub PR)
-         │
-         ├── MCP Streamable HTTP/SSE (/mcp)
-         ├── gRPC ControlPlane (:50051)
-         └── GitHub Outbound ETag Poller (zero inbound ports)
-                   │
-                   ▼
-           ┌───────────────┐
-           │  sumex-server │
-           ├───────────────┤
-           │ sumex-policy  │  Secrets hard-block, `.sumex/` trust separation,
-           │               │  Test Integrity Delta, TDD gate, SLSA v1.0, Audit Chain
-           │ sumex-dsl     │  `oxc` TS->JS + `rquickjs` sandbox (16 MiB, 200ms)
-           │ sumex-core    │  DAG planner, CAS (SQLite WAL + SHA-256), `tree-sitter`
-           │               │  AST Early Cutoff, OCC Speculative Merge Queue
-           │ sumex-runner  │  `local` | `overlay` (`fuse-overlayfs`) | `firecracker` (AF_VSOCK)
-           │ sumex-distill │  Cargo JSON / rustc / tsc compression (>80-98%) + LLM Evals
-           └───────────────┘
-```
-
-### Workspace Crates
-| Crate / Path | Role |
-| :--- | :--- |
-| `crates/sumex-core` | DAG wave planner, SQLite WAL + SHA-256 CAS + GC, `VirtualWorkspace`, `tree-sitter` Rust/TS AST Early Cutoff, OCC `SpeculativeMergeQueue` |
-| `crates/sumex-dsl` | Zero-runtime TypeScript pipeline evaluator (`oxc` transpiler + deterministic `rquickjs` sandbox) |
-| `crates/sumex-runner` | Isolation backends: `LocalIsolatedRunner`, `OverlayIsolatedRunner` (`fuse-overlayfs` rootless CoW + copy fallback), and concurrent `FirecrackerRunner` (`AF_VSOCK` + slot pool) |
-| `crates/sumex-distill` | Compact structured diagnostics (`cargo`, `rustc`, `tsc`, generic fallback) and OpenAI-compatible LLM-as-a-Judge `EvalClient` |
-| `crates/sumex-policy` | Secret leak blocker, `.sumex/` trust boundary, Test Integrity Delta, TDD gate, `SecretVault` log redaction, hash-chained JSONL audit log, SLSA Provenance v1.0 |
-| `crates/sumex-server` | Axum HTTP/MCP server + Tonic gRPC server + GitHub Outbound ETag Poller (GitHub App RS256 JWT + Checks API diff annotations) + background CAS GC |
-| `crates/sumex-cli` | `sumex` CLI & Ratatui TUI (`init`, `run`, `watch`, `status`, `import-gha`) |
-| `sdks/typescript` | `@sumex/sdk` TypeScript types & helpers for `.sumex/pipeline.ts` |
+| Traditional CI/CD (GitHub Actions / Tekton) | Sumex Equivalent | Why It Matters |
+| :--- | :--- | :--- |
+| Only runs after `git commit && git push` webhook | Local `sumex run` / `sumex watch` diffs + MCP `submit_patch` + outbound GitHub ETag `304` poller | Same DAG validates uncommitted edits locally, AI agent patches without Git spam, and PRs behind a firewall (zero open ports) |
+| `.github/workflows/*.yml` + Node/container actions | `.sumex/pipeline.ts` (`sumex import-gha` converts YAML `run:` jobs) | TypeScript ergonomics compiled via embedded `oxc` + `rquickjs` sandbox (`16 MiB`, `200 ms`); **no Node.js on the server** |
+| Fresh VM boot + `actions/checkout` + `actions/cache` tarball unpack (`10–22 s` tax) | `VirtualWorkspace` + `EXACT_CAS` (`0 ms`) + `AST_EARLY_CUTOFF` (`0 ms`) + worker `L1 CAS Delta Sync` (`4.4 ms`) | Unchanged steps skip completely (`0 ms`); `tree-sitter` skips downstream tests when Rust/TS comments or private bodies change |
+| Single slow VM/Pod per job | Risk-tiered backends: `overlay` CoW (`8.4 ms`), warm **Pool A** K8s Pods, and single-use Firecracker / Kata **Pool B** microVMs (`~53 ms`) | Fast pre-PR iteration by default; automatic microVM isolation for `HIGH`-risk diffs and `release` builds |
+| 10,000-line raw ANSI logs | Scrubbed CAS logs + `sumex-distill` JSON (`>80%–98%` smaller) + `PolicyEngine` + SLSA v1.0 | Blocks secret leaks & deleted assertions pre-run; delivers compact compiler/test JSON to agents & inline diff annotations |
 
 ---
 
 ## Quickstart
 
-### Installation
+### 1. Install Pre-Built Binaries (No Rust or Node.js Required at Runtime)
 
-Install pre-built release binaries with mandatory SHA-256 verification before extraction:
+Install SHA-256 verified release binaries (`sumex`, `sumex-server`, `sumex-worker`):
 
 ```bash
-# Inspect and run the verified installer (installs `sumex` CLI to ~/.local/bin)
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh
-bash install.sh
-
-# Or install CLI, control plane server, and distributed worker together
-bash install.sh --components all --install-dir /usr/local/bin
+bash install.sh --components all
 ```
 
-If you already use Rust and [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
+Or install via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall), `@sumex/sdk` (optional IDE TypeScript autocomplete), or Helm:
 
 ```bash
 cargo binstall sumex-cli
-cargo binstall sumex-server
-```
+cargo binstall sumex-server     # Installs both sumex-server and sumex-worker
 
-For IDE autocompletion and type checking on `.sumex/pipeline.ts`:
-
-```bash
-npm install -D @sumex/sdk
-```
-
-To deploy to Kubernetes via Helm:
-
-```bash
+npm install -D @sumex/sdk       # Optional: IDE IntelliSense for .sumex/pipeline.ts
 helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace
 ```
 
-### Prerequisites
-- Rust toolchain (1.98+ / edition 2024) + `protobuf-compiler`
-- Optional: `fuse-overlayfs` (`overlay` runner), `firecracker` + `/dev/kvm` (`firecracker` runner), `llvm-tools-preview` + `cargo-llvm-cov`, `cargo-mutants`, `uirapia`
+### 2. Run Locally (Two Terminals)
 
-### Build & Run
+**Terminal 1 — Start the persistent Control Plane** (holds CAS cache `.sumex-data`, listens on gRPC `:50051` and HTTP/MCP `:8080`):
+
 ```bash
-# Build workspace binaries reproducibly
-cargo build --release --locked -p sumex-cli -p sumex-server
-
-# Start Control Plane (gRPC :50051 + HTTP/MCP :8080)
-./target/release/sumex-server \
-  --repo-root . \
-  --runner overlay \
-  --data-dir .sumex-data
-
-# Initialize a starter pipeline & submit local diff via TUI
-./target/release/sumex init
-./target/release/sumex run --tui
-./target/release/sumex run --stage post_merge
-
-# Auto-run speculative CI while editing files
-./target/release/sumex watch
-
-# Convert an existing GitHub Actions workflow into .sumex/pipeline.ts
-./target/release/sumex import-gha --workflow .github/workflows/ci.yml
+sumex-server --repo-root . --runner overlay --data-dir .sumex-data
 ```
 
-### Docker & Docker Compose
-Run the hardened non-root control plane (`sumex-server` + `sumex` CLI) standalone or with horizontally scaled remote workers (`--profile distributed`):
+**Terminal 2 — Initialize `.sumex/pipeline.ts` and validate uncommitted diffs:**
+
+```bash
+sumex init                 # Or: sumex import-gha --workflow .github/workflows/ci.yml
+sumex run --tui            # Runs uncommitted `git diff HEAD` speculatively
+sumex watch                # Continuous <1 s re-runs as you edit files
+sumex run --stage post_merge
+```
+
+*(See the [Quickstart Tutorial](docs/tutorials/quickstart.md) to observe `CacheHitExactCas` and `CacheHitAstEarlyCutoff` at `0 ms`.)*
+
+### 3. Build From Source (Optional Contributors / Custom Builds)
+
+Requires Rust `1.98+` (edition `2024`) and `protobuf-compiler` (plus optional `fuse-overlayfs`, `firecracker` + `/dev/kvm`, `llvm-tools-preview`, `cargo-mutants`, `uirapia`):
+
+```bash
+cargo build --release --locked -p sumex-cli -p sumex-server
+./target/release/sumex-server --repo-root . --runner overlay --data-dir .sumex-data
+```
+
+### 4. Docker & Docker Compose
+
+Run the hardened non-root control plane (`sumex-server` + `sumex`) standalone or with horizontally scaled remote workers (`--profile distributed`):
 
 ```bash
 # Standalone control plane (HTTP/MCP :8080, gRPC :50051)
@@ -113,7 +81,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml --profile distributed up -d --build --scale sumex-worker=2
 ```
 
-See [deploy/.env.example](deploy/.env.example) for optional runtime overrides (`SUMEX_AUTH_TOKEN`, `SUMEX_GITHUB_REPOS`, `SUMEX_RUNNER`).
+See [deploy/.env.example](deploy/.env.example) for runtime overrides (`SUMEX_AUTH_TOKEN`, `SUMEX_GITHUB_REPOS`, `SUMEX_RUNNER`).
 
 ---
 
@@ -128,10 +96,10 @@ export default definePipeline({
   steps: [
     step("check", {
       command: ["cargo", "check", "--workspace", "--message-format=json"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs"], // Globs hashed into EXACT_CAS keys
       env_allowlist: ["CARGO_TARGET_DIR"],
-      ast_early_cutoff: { enabled: true, languages: ["rust"] },
-      distiller: "cargo",
+      ast_early_cutoff: { enabled: true, languages: ["rust"] }, // Skip unaffected runs when pub APIs stay constant
+      distiller: "cargo",                                       // Extract compact JSON diagnostics
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
     }),
     step("test-unit", {
@@ -143,7 +111,7 @@ export default definePipeline({
       distiller: "cargo",
     }),
     step("release-package", {
-      stage: "release",
+      stage: "release",                                         // Triggered on v* release tags
       depends_on: ["test-unit"],
       command: ["./deploy/scripts/package-release.sh", "v0.1.0"],
     }),
@@ -153,9 +121,13 @@ export default definePipeline({
 
 ---
 
-## MCP Integration (`/mcp`) & HTTP Endpoints
+## Three Ways to Trigger One Pipeline
 
-Configure any MCP client (Streamable HTTP on `POST /mcp` + SSE on `GET /mcp`, with optional `Authorization: Bearer <SUMEX_AUTH_TOKEN>`):
+### 1. Terminal & TUI (`sumex` CLI)
+Streams `git diff HEAD` over gRPC (`:50051`) to `sumex-server` without creating commits (`init`, `run`, `watch`, `status`, `import-gha`).
+
+### 2. AI Coding Agents via MCP (`/mcp`)
+Point any MCP client at Streamable HTTP (`POST /mcp`) or SSE (`GET /mcp`), passing `Authorization: Bearer <SUMEX_AUTH_TOKEN>` on `POST /mcp` when `--auth-token` is set:
 
 ```json
 {
@@ -167,72 +139,77 @@ Configure any MCP client (Streamable HTTP on `POST /mcp` + SSE on `GET /mcp`, wi
 }
 ```
 
-### Exposed MCP Tools
-- `submit_patch` — materialize a virtual workspace over `base_commit` (`unified_diff` + `extra_files`), evaluate policy, run the DAG with CAS/AST caching, and return distilled diagnostics + SLSA provenance hash.
-- `get_run_status` — inspect run state, latency, step cache hits, and policy verdict for a `run_id`.
-- `get_distilled_diagnostics` — fetch compact JSON diagnostics with AST snippet context for failed steps.
+- `submit_patch` — materializes a `VirtualWorkspace` over `base_commit` (`unified_diff` + `extra_files`), evaluates `PolicyEngine`, runs the DAG with CAS/AST caching, and returns distilled diagnostics + content-addressed SLSA v1.0 provenance hash.
+- `get_run_status` — inspects run state, latency, step cache hits, and policy verdict for a `run_id`.
+- `get_distilled_diagnostics` — fetches compact JSON diagnostics with source line snippets for failed steps.
 
-### Control Plane REST Endpoints
-| Endpoint | Method | Purpose |
-| :--- | :---: | :--- |
-| `/healthz` | `GET` | Liveness / service version JSON |
-| `/audit/verify` | `GET` | Verifies the entire hash-chained `audit.jsonl` integrity |
-| `/queue` | `GET` | Speculative Merge Queue snapshot (`active`, `merged`, `rejected`) |
-| `/github/status` | `GET` | Outbound poller telemetry (`auth_mode`, ETag 304 hits, PR/branch/tag runs) |
-| `/scheduler/status` | `GET` | Pipeline cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
-| `/runs/{run_id}` | `GET` | Run status, steps, policy, and diagnostics JSON (Bearer-protected if `--auth-token` set) |
-| `/runs/{run_id}/events` | `GET` | Live or completed SSE stream of run/step events (Bearer-protected if `--auth-token` set) |
-| `/admin/gc` | `POST` | Triggers immediate CAS + action cache GC (Bearer-protected if `--auth-token` set) |
+### 3. Zero-Webhook GitHub CI/CD (Outbound ETag Poller)
+Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modified` responses do not consume rate limit) across open PRs (`pre_pr`), default-branch pushes (`pre_pr` + `post_merge`), and `v*` release tags (`release`), publishing live `in_progress` -> `completed` Check Runs without public webhook endpoints:
 
----
-
-## GitHub Integration (Zero Inbound Ports + GitHub App JWT)
-
-Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modified` responses do not consume rate limit) across open PRs (`pre_pr`), default-branch pushes (`pre_pr` + `post_merge`), and `v*` release tags (`release`), publishing live `in_progress` → `completed` Check Runs — no public webhook URL is required.
-
-1. Create a GitHub App with **Webhooks disabled** and repository permissions:
-   - `Checks: Read & write` (enables `Sumex CI (Checks API)` + inline diff annotations)
-   - `Commit statuses: Read & write`
-   - `Pull requests: Read & write`
-   - `Contents: Read-only` & `Metadata: Read-only`
-2. Store the private key `.pem` with mode `0600` (e.g. `~/.config/sumex/github-app.pem`).
-3. Start `sumex-server` with:
+1. Create a GitHub App with **Webhooks disabled** (`Checks: Read & write`, `Commit statuses: Read & write`, `Pull requests: Read & write`, `Contents: Read-only`, `Metadata: Read-only`).
+2. Restrict private key permissions (`chmod 0600 ~/.config/sumex/github-app.pem`).
+3. Start `sumex-server`:
    ```bash
-   ./target/release/sumex-server \
+   sumex-server \
      --github-repo owner/repo \
      --github-app-id <APP_ID> \
      --github-app-private-key ~/.config/sumex/github-app.pem
    ```
-   *(PAT fallback via `GITHUB_TOKEN` is also supported for Commit Statuses and PR evidence comments.)*
+   *(PAT fallback via `GITHUB_TOKEN` is also supported.)*
+
+### Control Plane REST Endpoints
+
+| Endpoint | Method | Bearer Auth | Purpose |
+| :--- | :---: | :---: | :--- |
+| `/healthz` | `GET` | No | Liveness / service version JSON |
+| `/mcp` | `POST` | Yes | MCP Streamable HTTP tool dispatch (`submit_patch`, status, diagnostics) |
+| `/mcp` | `GET` | No | MCP SSE endpoint discovery stream |
+| `/audit/verify` | `GET` | No | Verifies the entire hash-chained `audit.jsonl` integrity |
+| `/queue` | `GET` | No | Speculative Merge Queue snapshot (`active`, `merged`, `rejected`) |
+| `/github/status` | `GET` | No | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag runs) |
+| `/scheduler/status` | `GET` | No | Pipeline cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
+| `/cluster/status` | `GET` | No | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
+| `/runs/{run_id}` | `GET` | Yes | Run status, steps, policy, and diagnostics JSON |
+| `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run/step lifecycle events |
+| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS + action cache GC pass (7-day cutoff) |
 
 ---
 
-## `sumex-server` CLI & Environment Reference
+## Architecture & Workspace Crates
 
-| Flag | Env Variable | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `--grpc-addr` | `SUMEX_GRPC_ADDR` | `0.0.0.0:50051` | gRPC listen address |
-| `--http-addr` | `SUMEX_HTTP_ADDR` | `0.0.0.0:8080` | HTTP / MCP listen address |
-| `--data-dir` | `SUMEX_DATA_DIR` | `.sumex-data` | CAS blobs, SQLite WAL, mirrors, audit log |
-| `--repo-root` | `SUMEX_REPO_ROOT` | `None` | Base repository directory |
-| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token for `/mcp`, `/admin/gc`, gRPC |
-| `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Control Plane secrets JSON for automatic log redaction |
-| `--runner` | `SUMEX_RUNNER` | `local` | Sandbox backend: `local`, `overlay`, `firecracker` |
-| `--fc-bin` | `SUMEX_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker binary path |
-| `--fc-kernel` | `SUMEX_FC_KERNEL` | `/var/lib/sumex/fc/vmlinux` | Firecracker uncompressed Linux kernel |
-| `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Firecracker guest ext4 rootfs |
-| `--fc-snapshot-dir` | `SUMEX_FC_SNAPSHOT_DIR` | `/var/lib/sumex/fc-snaps` | Snapshot directory for warm VM restores |
-| `--fc-slots` | `SUMEX_FC_SLOTS` | `4` | Concurrent Firecracker microVM slot pool size |
-| `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible LLM-as-a-Judge endpoint |
-| `--eval-model` | `SUMEX_EVAL_MODEL` | `default-judge` | Judge model name |
-| `--github-repo` | `SUMEX_GITHUB_REPOS` | `[]` | Comma-separated or repeatable `owner/repo` list |
-| `--github-app-id` | `SUMEX_GITHUB_APP_ID` | `None` | GitHub App ID for RS256 JWT auth |
-| `--github-app-private-key` | `SUMEX_GITHUB_APP_PRIVATE_KEY` | `None` | Path to GitHub App RSA private key PEM |
-| `--github-app-installation-id` | `SUMEX_GITHUB_APP_INSTALLATION_ID` | `None` | Optional explicit installation ID |
-| `--github-poll-secs` | `SUMEX_GITHUB_POLL_SECS` | `15` | Outbound ETag poll interval (seconds) |
-| `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS GC interval (`0` disables) |
-| `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before GC prunes cache/blobs (7d) |
-| `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Cron/interval scheduler tick period (`0` disables) |
+```text
+  Human / Agent (IDE, MCP Client, CLI/TUI, GitHub PR)
+         │
+         ├── MCP Streamable HTTP/SSE (/mcp)
+         ├── gRPC ControlPlane & WorkerRegistryService (:50051)
+         └── GitHub Outbound ETag Poller (zero inbound ports)
+                   │
+                   ▼
+           ┌───────────────┐
+           │  sumex-server │  + remote sumex-worker (:50052, Pool A / Pool B Kata)
+           ├───────────────┤
+           │ sumex-policy  │  Secrets hard-block, `.sumex/` trust separation,
+           │               │  Test Integrity Delta, SecretVault, SLSA v1.0 JSON, Audit Chain
+           │ sumex-dsl     │  `oxc` TS->JS + `rquickjs` sandbox (16 MiB, 512 KiB stack, 200ms)
+           │ sumex-core    │  DAG planner, L2 CAS (SQLite WAL + SHA-256), `tree-sitter`
+           │               │  AST Early Cutoff, VirtualWorkspace, OCC Speculative Merge Queue
+           │ sumex-runner  │  `local` | `overlay` | `firecracker` | `cluster` | `hybrid` | `k8s-sandbox`
+           │ sumex-distill │  `cargo` / `tsc` / `pytest` / `go` / generic compression + LLM Evals
+           └───────────────┘
+```
+
+| Crate / Path | Role |
+| :--- | :--- |
+| `crates/sumex-core` | DAG wave planner, SQLite WAL + SHA-256 CAS + GC, `VirtualWorkspace`, `tree-sitter` Rust/TS AST Early Cutoff, OCC `SpeculativeMergeQueue` |
+| `crates/sumex-dsl` | Zero-Node TypeScript pipeline evaluator (`oxc` transpiler + deterministic `rquickjs` sandbox) |
+| `crates/sumex-runner` | Isolation backends: `LocalIsolatedRunner`, `OverlayIsolatedRunner` (`fuse-overlayfs` rootless CoW + copy fallback), concurrent `FirecrackerRunner` (`AF_VSOCK`), and `ToolchainCacheLayout` |
+| `crates/sumex-distill` | Compact structured diagnostics (`cargo`, `tsc`, `pytest`, `go`, generic fallback) and OpenAI-compatible LLM-as-a-Judge `EvalClient` |
+| `crates/sumex-policy` | Secret leak blocker, `.sumex/` trust boundary, Test Integrity Delta, opt-in TDD gate, `SecretVault` log redaction, hash-chained `audit.jsonl`, in-toto SLSA Provenance v1.0 |
+| `crates/sumex-server` | Axum HTTP/MCP server, Tonic gRPC server, `sumex-worker` binary + `L1CasStore`, Pool A/B cluster scheduler (`TieredClusterRunner`), and outbound GitHub App ETag poller |
+| `crates/sumex-cli` | `sumex` CLI & Ratatui TUI (`init`, `run`, `watch`, `status`, `import-gha`) |
+| `sdks/typescript` | `@sumex/sdk` TypeScript types & helpers for `.sumex/pipeline.ts` |
+
+See the [CLI, Control Plane, Worker & Policy Reference](docs/reference/cli-server-api.md) for all `42` `sumex-server` flags, `19` `sumex-worker` flags, gRPC RPC definitions, and environment variables.
 
 ---
 
@@ -242,9 +219,11 @@ Sumex polls GitHub strictly outbound using `If-None-Match` ETags (`304 Not Modif
 - **Release Packaging & Installation:** `./deploy/scripts/package-release.sh v0.1.0 && gh release create v0.1.0 dist/sumex-v0.1.0-* dist/SHA256SUMS --generate-notes` builds locked release binaries (`sumex`, `sumex-server`, `sumex-worker`) into `dist/` with consolidated `SHA256SUMS` manifests for [`deploy/scripts/install.sh`](deploy/scripts/install.sh) and `cargo-binstall`.
 
 ## Documentation & Benchmarks
-- [Documentation Hub (Diátaxis)](docs/README.md) — Quickstart tutorial, GitHub App & MCP setup, Kubernetes/Helm guides, TypeScript SDK & API references, and engine architecture.
-- [RFC-001: Architecture, Hypotheses & Protocols](docs/RFC-001.md)
-- [RFC-002: Distributed Workers & Multi-Tier Kubernetes](docs/RFC-002-DISTRIBUTED-K8S.md)
+- [Documentation Hub (Diátaxis)](docs/README.md) — Central index of tutorials, how-to guides, references, explanations, and RFCs.
+- [From GitHub Actions to Sumex: Core Concepts](docs/explanation/from-ci-to-sumex.md) — Mental-model translation table and three adoption modes for CI/CD engineers.
+- [Speculative Engine, AST Early Cutoff & Isolation Tiers](docs/explanation/speculative-engine.md) & [Policy, Trust Separation & SLSA Provenance](docs/explanation/policy-and-security.md)
+- [Glossary of Sumex Terms](docs/reference/glossary.md) & [CLI, Control Plane, Worker & Policy Reference](docs/reference/cli-server-api.md)
+- [RFC-001: Architecture, Hypotheses & Protocols](docs/RFC-001.md) & [RFC-002: Distributed Workers & Multi-Tier Kubernetes](docs/RFC-002-DISTRIBUTED-K8S.md)
 - [CharlesCD Polyglot Benchmark: Sumex vs GitHub Actions](docs/BENCHMARK-CHARLESCD.md)
 - [Contributing & Quality Gates](CONTRIBUTING.md)
 
