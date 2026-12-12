@@ -21,11 +21,11 @@ SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
   --profile distributed up -d --build --scale sumex-worker=2
 ```
 
-Workers register over gRPC with the control plane and synchronize missing workspace blobs on demand into isolated per-worker L1 CAS storage without shared network filesystems.
+Workers register over gRPC (`WorkerRegistryService`) with the Control Plane and synchronize missing workspace blobs on demand from **L2 CAS** (`sumex-server`) into isolated per-worker **L1 CAS** (`L1CasStore` on local disk / `emptyDir`), eliminating `git clone` per step and shared `ReadWriteMany` NFS/EFS filesystems.
 
 ## 2. Kubernetes Deployment via Helm
 
-The [deploy/helm/sumex](https://github.com/fike/sumex/tree/main/deploy/helm/sumex) Helm chart supports single-node deployments, hybrid Tier 0 spillover, and multi-tier cluster isolation:
+The [deploy/helm/sumex](https://github.com/fike/sumex/tree/main/deploy/helm/sumex) Helm chart supports single-node deployments, hybrid spillover (**Tier 0** local slots on `sumex-server` overflowing to remote workers), and multi-tier cluster isolation (full flag specs live in the [CLI, Control Plane, Worker & Policy Reference](../reference/cli-server-api.md)):
 
 ```bash
 helm install sumex ./deploy/helm/sumex \
@@ -35,9 +35,10 @@ helm install sumex ./deploy/helm/sumex \
 
 ### Multi-Tier Worker Pools (`RFC-002`)
 
-- **Pool A — Warm Long-Lived Workers:** Stateful/Deployment `sumex-worker` Pods backed by isolated `emptyDir` / NVMe L1 CAS and persistent toolchain caches (`ToolchainCacheLayout`: Go build/mod caches, Cargo target, Maven repository, npm cache). Consistent hashing routes repeat repository runs to warm affinity Pods, while singleflight coalescing avoids duplicate `FetchBlobs` transfers.
-- **Pool B — Zero-Trust Ephemeral MicroVMs:** Claims pre-warmed `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox`) using `RuntimeClass: kata-clh-runtime-rs` and deletes each `SandboxClaim` immediately upon step completion. Automatically selected for `RiskLevel::High` diffs, `Stage::Release` builds, or explicit `isolation: "ephemeral_vm"` steps.
-- **Model C — Elastic Horizontal Autoscaling:** Exposes live `queued_steps`, `total_workers`, `total_slots`, and `in_flight_slots` at `GET /cluster/status` for HPA and KEDA `ScaledObject` triggers.
+- **Local Host Spillover ("Tier 0" via `--runner hybrid`):** Executes routine steps in local Control Plane slots (`--local-slots`, `--local-vcpus`, `--hybrid-local-backend`) and overflows excess waves automatically to Pool A workers.
+- **Pool A — Warm Long-Lived Workers (`--runner cluster` / `hybrid`):** Persistent `sumex-worker` Pods backed by isolated `emptyDir` / NVMe L1 CAS and persistent toolchain caches (`ToolchainCacheLayout`: Go build/mod caches, Cargo target, Maven repository, npm cache). A 64-virtual-node `ConsistentHashRing` routes repeat repository runs to warm affinity Pods, while singleflight `fetch_lock` coalescing avoids duplicate `FetchBlobs` transfers.
+- **Pool B — Zero-Trust Ephemeral MicroVMs (`--k8s-warm-pool` / `--runner k8s-sandbox`):** Claims pre-warmed `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox`) using `RuntimeClass: kata-clh-runtime-rs` and deletes each `SandboxClaim` immediately upon step completion. Automatically selected by `TieredClusterRunner` for `RiskLevel::High` diffs, `Stage::Release` builds, or explicit `isolation: "ephemeral_vm"` steps.
+- **Elastic Horizontal Autoscaling ("Model C" in `RFC-002`):** Exposes live `queued_steps`, `total_workers`, `total_slots`, and `in_flight_slots` at `GET /cluster/status` for Kubernetes HPA and KEDA `ScaledObject` triggers.
 
 ### Hardening Options in Chart Values
 

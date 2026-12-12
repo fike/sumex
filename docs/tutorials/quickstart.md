@@ -2,28 +2,34 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This tutorial takes you from zero to your first sub-second local speculative CI run using `sumex-server` and the `sumex` CLI.
+This 4-step hands-on tutorial takes you from installation to watching **Exact CAS (`0 ms`)** and **AST Early Cutoff (`0 ms`)** run locally against uncommitted edits.
 
-## 1. Install Binaries
+> [!NOTE]
+> Unlike single-shot CLI task runners, Sumex separates a persistent **Control Plane daemon (`sumex-server`)**—which stays warm holding your content-addressed cache (`.sumex-data`) and isolated sandboxes—from lightweight clients (`sumex` CLI/TUI, AI agents over `/mcp`, and GitHub PRs). For a conceptual comparison against GitHub Actions or Tekton, read [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md).
 
-### Option A: SHA-256 Verified Installer
+---
 
-The release installer verifies consolidated `SHA256SUMS` digests before extracting binaries:
+## Step 1 — Install Binaries
+
+Neither **Rust** nor **Node.js** is required to run pre-built Sumex binaries. Pick the installation path that matches your environment:
+
+### Option A: SHA-256 Verified Installer (Recommended)
+
+Downloads the release manifest, verifies `SHA256SUMS` digests before extracting binaries, and installs `sumex`, `sumex-server`, and `sumex-worker`:
 
 ```bash
 curl -fsSL --proto '=https' --tlsv1.2 \
   https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh
-bash install.sh
-
-# Or install CLI, control plane server, and worker together:
-bash install.sh --components all --install-dir /usr/local/bin
+bash install.sh --components all
 ```
+
+*(Omit `--components all` to install only the `sumex` CLI to `~/.local/bin`, or pass `--install-dir /usr/local/bin`.)*
 
 ### Option B: `cargo-binstall`
 
 ```bash
 cargo binstall sumex-cli
-cargo binstall sumex-server
+cargo binstall sumex-server   # Installs both sumex-server and sumex-worker
 ```
 
 ### Option C: Build From Source
@@ -34,42 +40,123 @@ Requires Rust `1.98+` (edition `2024`) and `protobuf-compiler`:
 cargo build --release --locked -p sumex-cli -p sumex-server
 ```
 
-For TypeScript autocompletion and static checking on `.sumex/pipeline.ts`:
+*Optional IDE IntelliSense:* Install `@sumex/sdk` in your project (`npm install -D @sumex/sdk`) only if you want TypeScript editor autocompletion for `.sumex/pipeline.ts`. `sumex-server` transpiles TypeScript in memory via embedded `oxc` + `rquickjs` and never spawns Node.js.
+
+---
+
+## Step 2 — Terminal 1: Start the Control Plane (`sumex-server`)
+
+Inside the Git repository you want to test, start `sumex-server` in a dedicated terminal using rootless Copy-on-Write isolation (`--runner overlay`, which uses `fuse-overlayfs` with automatic filtered-copy fallback):
 
 ```bash
-npm install -D @sumex/sdk
-```
-
-## 2. Start the Control Plane Server
-
-Launch `sumex-server` with Copy-on-Write isolation (`--runner overlay`, which uses rootless `fuse-overlayfs` with filtered-copy fallback):
-
-```bash
-./target/release/sumex-server \
+sumex-server \
   --repo-root . \
   --runner overlay \
   --data-dir .sumex-data
 ```
 
-By default, gRPC listens on `0.0.0.0:50051` and HTTP/MCP listens on `0.0.0.0:8080`. Verify liveness at any time:
+*(If you built from source, invoke `./target/release/sumex-server`.)* `sumex-server` stays running in the foreground on gRPC `:50051` and HTTP/MCP `:8080`. Open **Terminal 2** and verify liveness:
 
 ```bash
 curl -s http://127.0.0.1:8080/healthz
+# {"service":"sumex-server","status":"ok","version":"0.1.0"}
 ```
 
-## 3. Initialize and Run Speculatively
+---
 
-Inside your Git repository, generate a starter `.sumex/pipeline.ts` and submit uncommitted local diffs without committing or pushing:
+## Step 3 — Terminal 2: Initialize `.sumex/pipeline.ts` & Execute Cold
+
+Inside the same Git repository, generate a starter pipeline:
 
 ```bash
 sumex init
-sumex run --tui
 ```
 
-Run post-merge steps locally on demand, watch file changes continuously, or inspect a completed run:
+This creates `.sumex/pipeline.ts`:
+
+```ts
+import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "default-ci",
+  steps: [
+    step("check", {
+      command: ["cargo", "check", "--workspace", "--message-format=json"],
+      inputs: ["Cargo.toml", "Cargo.lock", "**/*.rs"],
+      distiller: "cargo",
+    }),
+  ],
+});
+```
+
+- **Not a Rust repo or migrating an existing project?** Either edit `command` / `inputs` for your toolchain (for example `["npm", "test"]` or `["go", "test", "./..."]`), or import an existing workflow automatically:
+
+  ```bash
+  sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
+  ```
+
+- To try **AST Early Cutoff** in the next step, add `ast_early_cutoff: { enabled: true, languages: ["rust"] }` (or `languages: ["typescript"]` for `.ts`/`.tsx` projects) inside `step("check", { ... })`.
+
+Now run your pipeline speculatively (without committing or pushing anything):
 
 ```bash
-sumex run --stage post_merge
-sumex watch
-sumex status <RUN_ID>
+sumex run
 ```
+
+Example output on the first cold run:
+
+```text
+Sumex Run run_01J... => Passed (1420 ms) | tree=8f2a9c...
+Policy: risk=LOW decision=AUTO_MERGE violations=[]
+  - check            Passed | cache=CacheHitNone | 1395 ms | exit=0
+```
+
+Behind the scenes, Sumex:
+1. Extracted your `HEAD` commit + uncommitted `git diff HEAD` into an isolated `VirtualWorkspace` without mutating your working directory or leaking `target/` / `node_modules/`.
+2. Evaluated `.sumex/pipeline.ts` in the embedded `16 MiB` `rquickjs` sandbox and cleared pre-run `PolicyEngine` checks.
+3. Executed `check` inside an isolated Copy-on-Write directory (`OverlayIsolatedRunner`) and saved the L2 action cache entry in `.sumex-data`.
+
+---
+
+## Step 4 — Witness `0 ms` Exact CAS and AST Early Cutoff
+
+1. **Observe `CacheHitExactCas` (`0 ms`):** Run `sumex run` again immediately without modifying files:
+
+   ```bash
+   sumex run
+   ```
+
+   ```text
+   Sumex Run run_01J... => Passed (12 ms) | tree=8f2a9c...
+   Policy: risk=LOW decision=AUTO_MERGE violations=[]
+     - check            Passed | cache=CacheHitExactCas | 0 ms | exit=0
+   ```
+
+   Because `workdir`, `command`, and every SHA-256 matching `inputs` matched the previous run, Sumex skipped spawning the step completely (`0 ms`).
+
+2. **Observe `CacheHitAstEarlyCutoff` (`0 ms`):** With `ast_early_cutoff: { enabled: true, languages: ["rust"] }` (or `["typescript"]`) enabled on the step, add a comment or edit a private function body in a matching `.rs` or `.ts` file without changing any `pub` / `export` signature, then re-run `sumex run`:
+
+   ```text
+   Sumex Run run_01J... => Passed (18 ms) | tree=3c41e0...
+   Policy: risk=LOW decision=AUTO_MERGE violations=[]
+     - check            Passed | cache=CacheHitAstEarlyCutoff | 0 ms | exit=0
+   ```
+
+   File bytes changed (`tree` digest changed), yet `sumex-core` confirmed via `tree-sitter` that the sorted public API surface was identical to the last passing run—skipping re-execution in `0 ms`.
+
+3. **Continuous TDD Loop & Other Stages:** Launch the interactive Ratatui TUI, watch uncommitted edits automatically as you code, run post-merge stages locally, or inspect any past run:
+
+   ```bash
+   sumex run --tui
+   sumex watch
+   sumex run --stage post_merge
+   sumex status <RUN_ID>
+   ```
+
+---
+
+## Next Steps
+
+- Connect Sumex to GitHub PRs (zero webhooks) and AI coding agents over MCP: [Dogfood GitHub App CI/CD & AI Agent MCP Setup](../how-to/github-dogfood-agents.md)
+- Scale across remote Kubernetes Pool A workers and Kata Pool B microVMs: [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md)
+- Browse exact flags and TypeScript schema definitions: [CLI, Control Plane, Worker & Policy Reference](../reference/cli-server-api.md) & [TypeScript Pipeline DSL](../reference/pipeline-sdk.md)
