@@ -11,8 +11,8 @@ Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`
 | Command | Flags / Args | Defaults & Behavior |
 | :--- | :--- | :--- |
 | `sumex init` | `--agents`, `--force` | Creates a starter `.sumex/pipeline.ts` in the current directory. With `--agents`, also installs the 5-skill Sumex Agent Pack, `sumex-ci-architect` subagent, and Streamable HTTP MCP configs (`.agents/`, `.claude/`, `.cursor/`, `.vscode/mcp.json`, `.mcp.json`, `.github/agents/`), preserving existing entries unless `--force` is set |
-| `sumex run` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--tui` | Submits uncommitted `git diff HEAD` over gRPC (`ControlPlane/SubmitPatch`). `--repo-id` defaults to the current working directory; `--stage` defaults to `pre_pr` and accepts comma-separated stages or `all` / `*` |
-| `sumex watch` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--interval-ms <MS>` | Polls uncommitted diffs and re-runs affected DAG waves automatically (`--stage` defaults to `pre_pr`; `--interval-ms` defaults to `1000` with a `200 ms` floor) |
+| `sumex run` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--tui` | Submits uncommitted `git diff HEAD` over gRPC (`ControlPlane/SubmitPatch`). `--repo-id` defaults to the current working directory; `--stage` defaults to `pre_pr` and accepts comma-separated stages or `all` / `*` *(untracked files are not collected in `v0.1.0`; tracked in [`#64`](https://github.com/fike/sumex/issues/64))* |
+| `sumex watch` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--interval-ms <MS>` | Polls uncommitted diffs and re-runs affected DAG waves automatically (`--stage` defaults to `pre_pr`; `--interval-ms` defaults to `1000` with a `200 ms` floor; `v0.1.0` detects changes via `base_commit` + `unified_diff.len()` without untracked files — SHA-256 & untracked parity tracked in [`#64`](https://github.com/fike/sumex/issues/64)) |
 | `sumex status <RUN_ID>` | `<RUN_ID>` | Prints run state, latency, step results, and distilled failure diagnostics via `ControlPlane/GetRunStatus` |
 | `sumex import-gha` | `--workflow <PATH>`, `--out <PATH>` | Converts GitHub Actions `run:` steps, `needs:`, `working-directory`, and `schedule.cron` into `.sumex/pipeline.ts` while skipping GHA-specific `uses:` actions (`--workflow` defaults to `.github/workflows/ci.yml`; `--out` defaults to `.sumex/pipeline.ts`) |
 
@@ -132,19 +132,29 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/mcp` | `POST` | Yes | JSON-RPC MCP tool dispatch (`initialize`, `tools/list`, `tools/call`) |
 | `/mcp` | `GET` | No | SSE endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
 | `/audit/verify` | `GET` | No | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
-| `/queue` | `GET` | No | Speculative Merge Queue snapshot (`active`, `merged`, `rejected`) |
+| `/queue` | `GET` | No | `SpeculativeMergeQueue` state snapshot (`active`, `merged`, `rejected`; parallel stacked execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
 | `/github/status` | `GET` | No | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
 | `/scheduler/status` | `GET` | No | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
 | `/cluster/status` | `GET` | No | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
-| `/runs/{run_id}` | `GET` | Yes | Run verdict, step cache statuses, policy evaluation, and diagnostics JSON |
+| `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, and diagnostics JSON *(in `v0.1.0`, SQLite `runs` returns empty `provenance_cas_hash` and `eval_verdicts`; persistence tracked in [`#65`](https://github.com/fike/sumex/issues/65))* |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
 | `/admin/gc` | `POST` | Yes | Triggers an immediate CAS GC pass using a 7-day (`604800 s`) retention cutoff |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
 
-- **`submit_patch`**: Evaluates a patch (`repo_id` required; optional `base_commit` defaulting to `"HEAD"`, `unified_diff` defaulting to `""`, `extra_files` array of `{ path, op: "upsert" | "delete", content_utf8 }`, `target_steps`, `stage`, `actor` `{ agent_id, model, session_id, origin_ref }`, and `speculative_queue` boolean). Returns `run_id`, `state`, `virtual_tree_hash`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `eval_verdicts`, and `inline_diagnostics`.
-- **`get_run_status`**: Queries execution status, cache hit telemetry, and policy decision for a `run_id`.
-- **`get_distilled_diagnostics`**: Retrieves structured JSON failure diagnostics for a `run_id` (optionally filtered by `step_id`).
+Tools are advertised via `tools/list` (`mcp_tool_definitions`) and executed via `tools/call` (`dispatch_tool` in `crates/sumex-server/src/mcp.rs:325-530`):
+
+- **`submit_patch`**:
+  - **Advertised `tools/list` `inputSchema` (`mcp.rs:476-504`):** Declares `required: ["repo_id", "base_commit", "unified_diff"]` and properties `repo_id` (`string`), `base_commit` (`string`), `unified_diff` (`string`), `extra_files` (array of `{ path: string, op: "upsert" | "delete", content_utf8?: string }`), `target_steps` (`string[]`), and `stage` (`string`; defaults to `"pre_pr"`, accepts `"post_merge"`, `"post_pr"`, `"release"`, `"scheduled"`, `"eval"`, comma-separated stages, or `"all"` / `"*"`).
+  - **Actual handler behavior (`mcp.rs:327-431`):** Only `repo_id` is strictly enforced (`missing required field: repo_id` if omitted); `base_commit` defaults to `"HEAD"` and `unified_diff` defaults to `""` when omitted; `extra_files[].op` treats any value other than `"delete"` as upsert with `content_utf8` defaulting to `""`. The handler also parses optional **`actor`** (`{ agent_id?: string (default "mcp-agent"), model?: string, session_id?: string, origin_ref?: string }`, always recording `kind: "AGENT"`) and **`speculative_queue`** (`boolean`, default `false`), even though `actor` and `speculative_queue` are not currently listed in `tools/list` `inputSchema`.
+  - **Response (`mcp.rs:419-430`):** Returns `run_id`, `state`, `virtual_tree_hash`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `eval_verdicts`, `diagnostics_available` (`boolean`), and `inline_diagnostics`.
+- **`get_run_status`**:
+  - **Input (`mcp.rs:506-515`):** `required: ["run_id"]` (`string`).
+  - **Response (`mcp.rs:432-449`):** Returns `run_id`, `state`, `patch_to_feedback_ms`, `policy`, `steps`, and `diagnostics_available`.
+- **`get_distilled_diagnostics`**:
+  - **Advertised `tools/list` `inputSchema` (`mcp.rs:517-528`):** `required: ["run_id"]` and properties `run_id` (`string`), `step_id` (`string`), and `max_diagnostics` (`integer`, default `10`).
+  - **Actual handler behavior (`mcp.rs:451-468`):** Requires `run_id` and filters stored step diagnostics by optional `step_id`. In `v0.1.0`, `dispatch_tool` does **not** read or apply the `max_diagnostics` argument (`SumexEngine` caps diagnostics per step to `10` at distillation time in `crates/sumex-server/src/engine.rs:561`; honoring MCP `max_diagnostics` and `max_tokens` is tracked in [`#68`](https://github.com/fike/sumex/issues/68)).
+  - **Response (`mcp.rs:467`):** Returns `{ run_id, diagnostics }`.
 
 ### 4.3 gRPC Services (`proto/sumex/v1/*.proto`)
 
@@ -165,4 +175,6 @@ Sumex enforces deterministic governance before DAG dispatch and records tamper-e
   - **Stage 2 — Blast Radius Scoring:** Scores touched path count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`) prior to execution, driving `RiskLevel::High` routing to single-use Pool B microVMs and `HumanReviewRequired`.
 - **Post-Execution Scrubbing & Attestation:**
   - `SecretVault` scrubs registered secret values (`--secrets-file` and `SUMEX_SECRET_*`) plus credential patterns from stdout/stderr before persisting logs to CAS, distilling diagnostics, or posting GitHub Check Runs.
-  - Emits an unsigned, content-addressed **in-toto v1 / SLSA Provenance v1.0** (`https://slsa.dev/provenance/v1`) JSON statement into CAS and appends SHA-256 hash-chained entries to `audit.jsonl` (verifiable via `GET /audit/verify`).
+  - Emits an unsigned, content-addressed **in-toto v1 / SLSA Provenance v1.0** (`https://slsa.dev/provenance/v1`) JSON statement into CAS (`#70` tracks optional DSSE / Cosign signing) and appends SHA-256 hash-chained entries to `audit.jsonl` (verifiable via `GET /audit/verify`).
+
+*(Note on `v0.1.0` Policy & Telemetry Scope: in `v0.1.0`, `PolicyEngine` scans `unified_diff` lines on CLI/MCP patches while outbound GitHub PR polling passes an empty `unified_diff` and MCP `extra_files` contents are not scanned yet — tracked in [`#64`](https://github.com/fike/sumex/issues/64); OTel metrics drop into a no-op meter until [`#65`](https://github.com/fike/sumex/issues/65). See [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).)*

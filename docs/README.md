@@ -24,6 +24,7 @@
 
 - **[Speculative Execution, AST Early Cutoff & Isolation Tiers](./explanation/speculative-engine.md)** — Deep dive into `VirtualWorkspace`, L2 vs. L1 CAS, `tree-sitter` signature pruning, `SpeculativeMergeQueue`, `sumex-distill`, and all six `--runner` backends.
 - **[Guardrails, Trust Separation, SecretVault & SLSA Provenance](./explanation/policy-and-security.md)** — How Sumex isolates untrusted diffs and AI coding agent patches through `sumex-dsl`, two-stage `PolicyEngine`, `SecretVault`, SLSA v1.0 JSON provenance, and `audit.jsonl`.
+- **[Project Roadmap & Maintenance Policy](./explanation/roadmap.md)** — Short-, medium-, and long-term milestones (`#63`–`#70`, `#73`, TIA, Browser Pool, Lazy VFS), explicit non-goals, and upgrade policy (mirrors root [`ROADMAP.md`](https://github.com/fike/sumex/blob/main/ROADMAP.md)).
 - **[Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](./BENCHMARK-CHARLESCD.md)** — Empirical A/B measurements across 7 parallel jobs (`Go`, `Node/TS`, `Java`, `Kotlin`, and SAST) comparing GitHub Actions against local, hybrid, and Kubernetes Sumex topologies.
 - **[RFC-001: Agent-Native Speculative CI/CD Engine](./RFC-001.md)** — Foundational single-host hypotheses, protocols, and initial microVM prototype measurements.
 - **[RFC-002: Distributed Workers & Multi-Tier Kubernetes](./RFC-002-DISTRIBUTED-K8S.md)** — Shared-nothing gRPC blob sync, Consistent Hashing with singleflight coalescing, Pool A/B routing, and multi-PR concurrency telemetry.
