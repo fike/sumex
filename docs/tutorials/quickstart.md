@@ -66,10 +66,10 @@ curl -s http://127.0.0.1:8080/healthz
 
 ## Step 3 — Terminal 2: Initialize `.sumex/pipeline.ts` & Execute Cold
 
-Inside the same Git repository, generate a starter pipeline:
+Inside the same Git repository, generate a starter pipeline (add `--agents` if you also want Sumex to install its 5 CI/CD AI agent skills, `sumex-ci-architect` subagent, and MCP client configs for Antigravity, Claude Code, Cursor, VS Code, and GitHub Copilot):
 
 ```bash
-sumex init
+sumex init --agents
 ```
 
 This creates `.sumex/pipeline.ts`:

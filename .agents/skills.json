@@ -2,6 +2,9 @@
   "entries": [
     {
       "path": ".agents/skills"
+    },
+    {
+      "path": "integrations/agent-pack/skills"
     }
   ]
 }

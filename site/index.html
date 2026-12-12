@@ -268,8 +268,8 @@
                 <pre><code id="code-speculative"><span class="code-comment"># Start control plane with rootless Copy-on-Write isolation</span>
 sumex-server --repo-root . --runner overlay --data-dir .sumex-data
 
-<span class="code-comment"># Initialize .sumex/pipeline.ts and stream uncommitted diffs</span>
-sumex init
+<span class="code-comment"># Initialize .sumex/pipeline.ts (+ AI Agent skills & MCP config) and stream diffs</span>
+sumex init --agents
 sumex run --tui
 sumex watch
 
@@ -285,6 +285,7 @@ sumex watch
                 <h3>API-first MCP feedback with compact distilled diagnostics</h3>
                 <p>Autonomous agents call <code>submit_patch</code> over Streamable HTTP/SSE (<code>/mcp</code>) without polluting Git branches. <code>sumex-distill</code> compresses noisy build output by &gt;80&ndash;98% while <code>PolicyEngine</code> enforces trust separation and SLSA provenance.</p>
                 <ul class="panel-facts">
+                  <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
                   <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code></strong></li>
                   <li><span>Built-in distillers</span><strong><code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>generic</code></strong></li>
                   <li><span>Attestation</span><strong>SLSA v1.0 + hash-chained <code>audit.jsonl</code></strong></li>
