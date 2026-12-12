@@ -24,6 +24,7 @@
 
 - [Speculative Execution, AST Early Cutoff & Isolation Tiers](explanation/speculative-engine.md)
 - [Guardrails, Trust Separation, SecretVault & SLSA Provenance](explanation/policy-and-security.md)
+- [Project Roadmap & Maintenance Policy](explanation/roadmap.md)
 - [Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](BENCHMARK-CHARLESCD.md)
 
 # Architecture RFCs
