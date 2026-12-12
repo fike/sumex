@@ -23,14 +23,16 @@ Every Pull Request must pass all automated Sumex CI checks:
 - `check`: `cargo check --workspace --message-format=json` (with AST Early Cutoff)
 - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
 - `test-unit`: `cargo test --workspace --lib`
-- `test-e2e`: `cargo test -p sumex-server --test e2e`
+- `test-e2e`: `cargo test --workspace --tests`
 - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
 - `test-mutation-core`: `cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
 - `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
 - `sast-uirapia`: `uirapia scan .` (0 findings `>= high`, zero hardcoded secrets/keys)
+- `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
+- `audit-rustsec`: `cargo audit` (RustSec advisory database check)
 
 ## Policy Guardrails (`sumex-policy`)
 - **Secret Leak Hard Block:** Diffs containing credential patterns (AWS keys, GitHub PATs, PEM headers, API tokens) are blocked pre-execution (`BLOCKED_BY_POLICY`). Construct dummy test tokens dynamically (e.g. via `format!`) rather than embedding literals.
 - **Test Integrity Delta:** Removing assertions (`assert*`, `expect`) or adding lint/test suppressions (`#[allow(...)]`, `#[ignore]`) escalates the PR to `HUMAN_REVIEW_REQUIRED`.
-- **TDD Gate (`require_tests_on_src_change`):** Production code changes under `src/` without accompanying tests are flagged with `MISSING_TESTS_FOR_CODE_CHANGE`.
+- **Opt-in TDD Gate (`require_tests_on_src_change`):** When enabled on `PolicyEngine` (library-configurable; disabled by default in `sumex-server` `v0.1.0`), production code changes under `src/` without accompanying tests are flagged with `MISSING_TESTS_FOR_CODE_CHANGE`, complemented in CI by `>= 80%` line coverage and mutation testing.
 - **Trust Separation:** Edits to `.sumex/pipeline.ts` by AI agents always require human review.

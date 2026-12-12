@@ -19,13 +19,13 @@ Initial public open-source release of Sumex — a speculative, AST-aware CI/CD e
 
 - **Core Speculative Engine (`sumex-core`)**: Content-addressable storage (CAS), speculative optimistic concurrency control (OCC) merge queue, DAG scheduler with early cutoff, and virtual workspace materialization with clean unified-diff handling.
 - **TypeScript Pipeline DSL & SDK (`sumex-dsl`, `@sumex/sdk`)**: Zero-Node runtime evaluation via embedded `oxc` + `rquickjs` and publish-ready dual ESM/CJS `@sumex/sdk` (`definePipeline`, `step`, `evalStep`, `parallel`) with prelude parity.
-- **AST Early Cutoff & Distillation (`sumex-distill`)**: `tree-sitter`-based Rust and TypeScript AST structural hashing to skip unaffected downstream pipeline stages.
+- **AST Early Cutoff & Distillation (`sumex-core`, `sumex-distill`)**: `tree-sitter`-based Rust and TypeScript public-signature hashing in `sumex-core` to skip unaffected downstream pipeline stages, paired with structured diagnostic distillation (`cargo`, `tsc`, `pytest`, `go`, generic) and OpenAI-compatible LLM evals in `sumex-distill`.
 - **Multi-Tier Execution & Runners (`sumex-runner`, `sumex-server`)**:
   - Tier 0 local fast-path execution and distributed `--runner cluster` / `--runner hybrid` spillover.
   - Pool A warm workers with L1 CAS delta sync, consistent hashing, and autoscaling readiness.
   - Pool B zero-trust isolation with Kata / Cloud Hypervisor `SandboxWarmPool` integration.
   - Live per-step GitHub Check Runs (`queued` -> `in_progress` -> `completed` / `skipped` / `cancelled`) with ANSI-cleaned, secret-redacted logs from CAS.
-- **Control Plane, MCP & CLI (`sumex-cli`, `sumex-server`)**: GitHub App RS256 JWT authentication with outbound `ETag` polling (PRs, default-branch CI/CD pushes, release tags), inline diff annotations, CLI (`run`, `watch`, `import`), and MCP server capabilities.
+- **Control Plane, MCP & CLI (`sumex-cli`, `sumex-server`)**: GitHub App RS256 JWT authentication with outbound `ETag` polling (PRs, default-branch CI/CD pushes, release tags), inline diff annotations, CLI (`init`, `run`, `watch`, `status`, `import-gha`), and MCP server capabilities.
 - **Security, Provenance & Supply Chain (`sumex-policy`)**: Deterministic policy guardrails, SLSA v1.0 provenance generation, hash-chained audit logs, `deny.toml` supply-chain rules, `rustsec` auditing, SAST integration, and OpenSSF Scorecard gating.
 - **Distribution & Deployment (`deploy/`)**:
   - Verified release installer (`deploy/scripts/install.sh`) with mandatory fail-closed SHA-256 checksums (`SHA256SUMS`) and `cargo-binstall` metadata for `sumex-cli` and `sumex-server`.

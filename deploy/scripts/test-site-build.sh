@@ -26,14 +26,33 @@ import sys
 root_dir, dist_dir = sys.argv[1:3]
 
 class LinkCollector(HTMLParser):
+    IGNORED_TEXT_TAGS = {"script", "style", "code", "pre"}
+
     def __init__(self):
         super().__init__()
         self.refs = []
+        self.ignored_depth = 0
+        self.raw_backticks = []
 
     def handle_starttag(self, tag, attrs):
+        if tag in self.IGNORED_TEXT_TAGS:
+            self.ignored_depth += 1
         for k, v in attrs:
             if k in ("href", "src") and v:
                 self.refs.append((tag, k, v))
+
+    def handle_startendtag(self, tag, attrs):
+        for k, v in attrs:
+            if k in ("href", "src") and v:
+                self.refs.append((tag, k, v))
+
+    def handle_endtag(self, tag):
+        if tag in self.IGNORED_TEXT_TAGS and self.ignored_depth > 0:
+            self.ignored_depth -= 1
+
+    def handle_data(self, data):
+        if self.ignored_depth == 0 and "`" in data:
+            self.raw_backticks.append(data.strip())
 
 for page in ("index.html", "404.html"):
     page_path = os.path.join(dist_dir, page)
@@ -47,6 +66,8 @@ for page in ("index.html", "404.html"):
 
     parser = LinkCollector()
     parser.feed(html)
+    if parser.raw_backticks:
+        raise SystemExit(f"unrendered markdown backtick in {page}: {parser.raw_backticks[0]!r}")
     for tag, attr, ref in parser.refs:
         if ref.startswith(("#", "http://", "https://", "mailto:")):
             continue
