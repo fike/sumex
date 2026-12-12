@@ -54,7 +54,7 @@ Evaluation gates defined via `evalStep(id, config)` execute after all DAG waves 
 | Field | Type | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `depends_on` | `string[]` | *Required in TS* | Documented upstream step IDs (optional in Rust deserialization; evals currently run post-DAG) |
-| `model_profile` | `string` | `"default-judge"` | Named judge profile metadata (in `v0.1.0`, `EvalClient` sends the server's `--eval-model` setting) |
+| `model_profile` | `string` | `"default-judge"` | Named judge profile metadata (in `v0.1.0`, `EvalClient` sends the server's `--eval-model` setting; tracked in [`#73`](https://github.com/fike/sumex/issues/73)) |
 | `rubric` | `string` | *Required* | Natural-language evaluation prompt judged over the patch diff and step summary |
 | `blocking` | `boolean` | `false` | When `true`, failed eval verdicts fail the overall run |
 

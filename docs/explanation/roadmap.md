@@ -17,7 +17,7 @@ For current `v0.1.0` boundaries and architectural background, see [Speculative E
 
 ---
 
-## 2. Short-Term (`#63`–`#66` — Soundness, Security Parity, Observability & Delta Performance)
+## 2. Short-Term / P0 (`#63`–`#66`, `#73` — Soundness, Security Parity, Observability, Delta Performance & Shell-Free Ergonomics)
 
 1. **Sound `AST_EARLY_CUTOFF` & Rust/TSX Extraction Fixes ([`#63`](https://github.com/fike/sumex/issues/63)):**
    Separate a step's own inputs (exact byte hashing on compile/unit-test steps) from upstream `depends_on` public interfaces so broken internal bodies never hit a `0 ms` green cache; parse `.tsx` with `LANGUAGE_TSX`; fix TypeScript class public methods, arrow-function initializers, and `export default` / re-exports; and include Rust `impl Trait for Type`, `pub use`, `pub static`, `pub union`, and exported macros.
@@ -27,6 +27,8 @@ For current `v0.1.0` boundaries and architectural background, see [Speculative E
    Wire `opentelemetry_sdk`, `--otlp-endpoint`, and Prometheus `/metrics` so `sumex.patch_to_feedback_ms`, `sumex.distillation_compression_ratio`, and `sumex.agent_convergence_loops` export live metrics instead of dropping into a no-op meter; extend SQLite `runs` to persist actor/session metadata, `provenance_cas_hash`, `eval_verdicts`, `tokens_saved`, and `compute_vcpu_ms`; and expose `GET /finops`.
 4. **Worker Manifest `step.inputs` Filtering & Hardlink/Reflink Materialization ([`#66`](https://github.com/fike/sumex/issues/66)):**
    Filter remote worker manifests by `step.inputs` (plus required lockfiles/manifests and step `workdir`) before `ExecuteRemoteStep`; materialize immutable `L1CasStore` blobs on workers via reflink/hardlink (with `fs::copy` cross-device fallback); and cache immutable `base_commit` trees and `WorkspaceFileIndex` entries on the Control Plane (`WorkspaceProvider` groundwork).
+5. **Shell-Free `@sumex/sdk` Multi-Command & Static `env`, Bun/Python/Playwright `ToolchainCacheLayout`, and `evals.rs` Fixes ([`#73`](https://github.com/fike/sumex/issues/73), coordinated with [`fike/uirapia#58`](https://github.com/fike/uirapia/issues/58)):**
+   Extend `@sumex/sdk` (`StepInput` / `StepSpec`), `sumex-core`, and `sumex-runner` with ordered shell-free multi-command execution (`commands: string[][]` or equivalent multi-argv step execution) and declarative static `env: Record<string, string>` (alongside `env_allowlist`) without shell interpolation—unblocking `UIRAPIA-SUMEX-001` in `fike/uirapia#58` so pipelines can remove `["sh", "-c", ...]` wrappers; add Bun (`BUN_INSTALL_CACHE_DIR`), Python (`UV_CACHE_DIR` / `PIP_CACHE_DIR`), and Playwright (`PLAYWRIGHT_BROWSERS_PATH`) directories to `ToolchainCacheLayout` without host-specific hardcoded paths; and fix `crates/sumex-distill/src/evals.rs` (`EvalClient`) to truncate `unified_diff` on UTF-8 char boundaries (`floor_char_boundary` / safe char slicing instead of raw byte slicing at `8000`) and honor `spec.model_profile` (falling back to the server `--eval-model` default).
 
 ---
 
