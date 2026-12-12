@@ -34,7 +34,7 @@ cargo binstall sumex-server   # Installs both sumex-server and sumex-worker
 
 ### Option C: Build From Source
 
-Requires Rust `1.98+` (edition `2024`) and `protobuf-compiler`:
+Requires Rust `1.98+` (edition `2024`) and `protobuf-compiler` (plus optional `fuse-overlayfs` for native Copy-on-Write `--runner overlay`, `firecracker` + `/dev/kvm` for `--runner firecracker`, and contributor gate tools `llvm-tools-preview` / `cargo-llvm-cov`, `cargo-mutants`, and `uirapia`):
 
 ```bash
 cargo build --release --locked -p sumex-cli -p sumex-server

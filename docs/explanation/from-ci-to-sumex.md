@@ -89,4 +89,4 @@ Traditional merge-queue tools (GitHub Merge Queue, Bors, Aviator) use *speculati
 ```
 
 > [!TIP]
-> Ready to see `ExactCas` (`0 ms`) and `AstEarlyCutoff` (`0 ms`) live on your own machine? Continue with [Quickstart: First Local & Cached Run in 3 Minutes](../tutorials/quickstart.md) or browse the [Glossary of Sumex Terms](../reference/glossary.md).
+> Ready to see `ExactCas` (`0 ms`) and `AstEarlyCutoff` (`0 ms`) live on your own machine? Continue with [Quickstart: Install, Control Plane & Speculative TUI](../tutorials/quickstart.md) or browse the [Glossary of Sumex Terms](../reference/glossary.md).

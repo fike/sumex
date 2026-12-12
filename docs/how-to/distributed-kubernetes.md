@@ -45,3 +45,11 @@ helm install sumex ./deploy/helm/sumex \
 - **PVC Persistence:** Retain CAS blobs, SQLite WAL state, repository mirrors, and `audit.jsonl` across control plane restarts.
 - **NetworkPolicy & RBAC:** Restrict Pod-to-Pod traffic and scope `SandboxClaim` lifecycle permissions for Pool B dispatch.
 - **Ingress & Values Validation:** Bundled `values.schema.json` validates chart configuration at `helm install` / `helm upgrade` time.
+
+## 3. Bare-Metal `systemd` & Raw Kubernetes Manifests
+
+For environments that prefer declarative raw manifests or host-level service units over Helm:
+
+- **`systemd` Control Plane Unit:** [deploy/systemd/sumex-server.service](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service) (hardened service template for Linux hosts running `overlay` or `firecracker` runners).
+- **Multi-Tier Kubernetes Reference Manifest:** [deploy/k8s/sumex-multi-tier.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-multi-tier.yaml) (`sumex-server` Control Plane, Pool A warm `sumex-worker` Deployment, and Pool B Kata `SandboxWarmPool`).
+- **Node-Level Worker DaemonSet:** [deploy/k8s/sumex-daemonset.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-daemonset.yaml) (schedules one warm `sumex-worker` per node to maximize local NVMe L1 CAS affinity).

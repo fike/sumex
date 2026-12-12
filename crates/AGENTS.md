@@ -20,5 +20,5 @@ These rules apply whenever reading, adding, or modifying code under `crates/` or
 
 - **Single-Pass Workspace Indexing:** Compute file SHA-256 digests and `tree-sitter` AST hashes once per run in `WorkspaceFileIndex` and share across DAG steps—never re-walk or re-parse the workspace per step.
 - **Atomic Persistence:** Write state files (`github_poller_state.json`, CAS blobs, hash-chained `audit.jsonl`) atomically (temp file + rename or append-verified hash link) so crashes never corrupt server state.
-- **Protobuf & API Compatibility:** Keep `proto/sumex/v1/sumex.proto` field numbers backward-compatible; update `sumex-server`, `sumex-cli`, and `docs/reference/cli-server-api.md` in lockstep when adding RPCs, CLI flags, or MCP tool fields.
+- **Protobuf & API Compatibility:** Keep `proto/sumex/v1/{control_plane,worker_plane}.proto` field numbers backward-compatible; update `sumex-server`, `sumex-cli`, and `docs/reference/cli-server-api.md` in lockstep when adding RPCs, CLI flags, or MCP tool fields.
 - **License & Supply Chain:** Only permissive dependencies compatible with `Apache-2.0` (`deny.toml`) and `rustls-tls` (no OpenSSL system coupling) are allowed; run `cargo audit` whenever `Cargo.toml` or `Cargo.lock` changes.

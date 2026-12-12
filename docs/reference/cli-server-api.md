@@ -16,9 +16,9 @@ Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`
 | `sumex status <RUN_ID>` | `<RUN_ID>` | Prints run state, latency, step results, and distilled failure diagnostics via `ControlPlane/GetRunStatus` |
 | `sumex import-gha` | `--workflow <PATH>`, `--out <PATH>` | Converts GitHub Actions `run:` steps, `needs:`, `working-directory`, and `schedule.cron` into `.sumex/pipeline.ts` while skipping GHA-specific `uses:` actions (`--workflow` defaults to `.github/workflows/ci.yml`; `--out` defaults to `.sumex/pipeline.ts`) |
 
-### 1.1 Release Installer (`deploy/scripts/install.sh`)
+### 1.1 Release Installer & Packaging (`deploy/scripts/install.sh` & `package-release.sh`)
 
-Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries.
+Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries. Maintainers produce release tarballs and consolidated `SHA256SUMS` manifests via `./deploy/scripts/package-release.sh v0.1.0 && gh release create v0.1.0 dist/sumex-v0.1.0-* dist/SHA256SUMS --generate-notes`.
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |

@@ -25,7 +25,7 @@ Inspect `policy.decision` and `policy.violations` on the run status:
 1. **`PolicyDecision::BLOCK` (`SECRET_LEAK_*`):**
    - Stage 1 hard-blocks diffs adding AWS keys, GitHub tokens, OpenAI-style API keys, or private key PEM blocks before any step executes.
    - Remove the secret immediately and load credentials from environment variables or `--secrets-file` (`SUMEX_SECRET_<NAME>`). For unit tests, construct synthetic dummy strings dynamically at runtime (e.g. `format!("{}_{}", "ghp", "a".repeat(36))`).
-2. **`HUMAN_REVIEW_REQUIRED` (`TEST_ASSERTION_REMOVED` / `LINT_OR_TEST_SUPPRESSION_ADDED`):**
+2. **`HUMAN_REVIEW_REQUIRED` (`TEST_ASSERTIONS_REMOVED` / `LINT_OR_TEST_SUPPRESSION_ADDED`):**
    - Triggered by *Test Integrity Delta* anti-reward-hacking rules. Never silence a failing check by deleting `assert*` / `expect` calls or adding `#[allow(...)]`, `#[ignore]`, `eslint-disable`, `@ts-ignore`, or `# noqa`—fix the underlying bug instead.
 3. **`HUMAN_REVIEW_REQUIRED` (`PIPELINE_MODIFIED_BY_AGENT`):**
    - Expected whenever `.sumex/pipeline.ts` changes (trust separation). Keep the pipeline diff minimal and document the rationale clearly in the PR description.
