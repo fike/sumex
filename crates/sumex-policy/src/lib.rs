@@ -860,6 +860,16 @@ mod tests {
         let (added2, removed2) = diff_lines("x\nx\nx\n", "x\nz\n");
         assert_eq!(added2, vec!["z".to_string()]);
         assert_eq!(removed2, vec!["x".to_string(), "x".to_string()]);
+
+        // Diff file headers (`--- a/...` / `+++ b/...`) must not be scanned as removed/added lines
+        let engine = PolicyEngine::default();
+        let fake_key_name = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let header_diff = format!(
+            "--- a/src/expect(old).rs\n+++ b/src/{fake_key_name}.rs\n@@ -1 +1 @@\n-let x = 1;\n+let x = 2;\n"
+        );
+        let header_eval = engine.evaluate_patch(true, &["src/a.rs".into()], &header_diff, &[]);
+        assert!(header_eval.violations.is_empty());
+        assert_eq!(header_eval.decision, PolicyDecision::AutoMerge);
     }
 
     #[test]
