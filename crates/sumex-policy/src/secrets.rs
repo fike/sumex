@@ -105,7 +105,17 @@ mod tests {
 
     #[test]
     fn loads_secrets_from_json_and_env_and_redacts_bytes() {
-        let path = std::env::temp_dir().join("sumex_policy_test_secrets.json");
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = format!(
+            "sumex_policy_test_secrets_{}_{}_{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let path = std::env::temp_dir().join(unique);
         std::fs::write(&path, r#"{"DB_PASS":"db_secret_val_999"}"#).unwrap();
 
         let vault_from_load = SecretVault::load(Some(&path)).unwrap();

@@ -341,6 +341,7 @@ impl PipelineScheduler {
                     target_steps: vec![],
                     stages,
                     speculative_queue: false,
+                    preapplied_diff: false,
                 })
                 .await
             {

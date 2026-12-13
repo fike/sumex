@@ -412,6 +412,7 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
                     target_steps,
                     stages,
                     speculative_queue,
+                    preapplied_diff: false,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -953,5 +954,165 @@ export default definePipeline({
         let sse_text = String::from_utf8_lossy(&b_sse);
         assert!(sse_text.contains("event: run_completed"));
         assert!(sse_text.contains(&fail_run_id));
+    }
+
+    #[tokio::test]
+    async fn mcp_submit_patch_extra_files_cannot_bypass_policy_engine() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let root = repo_dir.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "mcp-test@example.com"]);
+        run_git(&["config", "user.name", "MCP Test"]);
+        std::fs::create_dir_all(root.join(".sumex")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        let ok_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mcp-policy",
+  steps: [step("ok", { command: ["sh", "-c", "true"] })]
+});"#;
+        std::fs::write(root.join(".sumex/pipeline.ts"), ok_pipeline).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn f() -> u32 { 1 }\n#[test]\nfn it_works() { assert_eq!(f(), 1); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tests/unit_test.rs"),
+            "#[test]\nfn unit() { assert!(true); }\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(data_dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(data_dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                Some(root.to_path_buf()),
+                Some("tok".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_policy(sumex_policy::PolicyEngine {
+                require_tests_on_src_change: true,
+                ..Default::default()
+            }),
+        );
+        let app = build_http_router(engine, None, None);
+        let repo_id = root.to_string_lossy().to_string();
+
+        let call_submit = |id: u64, extra: Value| {
+            let app = app.clone();
+            let repo_id = repo_id.clone();
+            async move {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "submit_patch",
+                        "arguments": {
+                            "repo_id": repo_id,
+                            "base_commit": "HEAD",
+                            "unified_diff": "",
+                            "extra_files": extra
+                        }
+                    }
+                })
+                .to_string();
+                let resp = app
+                    .oneshot(
+                        Request::post("/mcp")
+                            .header("authorization", "Bearer tok")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                parsed["result"]["structuredContent"].clone()
+            }
+        };
+
+        // 1. Secret leak via extra_files with empty unified_diff -> BLOCKED_BY_POLICY
+        let gh_tok = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let sc_secret = call_submit(
+            1,
+            json!([{ "path": "src/leak.rs", "op": "upsert", "content_utf8": format!("pub const TOK: &str = \"{gh_tok}\";\n") }]),
+        )
+        .await;
+        assert_eq!(sc_secret["state"], "BLOCKED_BY_POLICY");
+        assert_eq!(sc_secret["policy"]["decision"], "BLOCK");
+        assert!(
+            sc_secret["policy"]["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "SECRET_LEAK_GITHUB_TOKEN")
+        );
+
+        // 2. Overwriting src/lib.rs via extra_files dropping assertions + adding #[allow(...)]
+        let sc_assert = call_submit(
+            2,
+            json!([{ "path": "src/lib.rs", "op": "upsert", "content_utf8": "#[allow(dead_code)]\npub fn f() -> u32 { 2 }\n" }]),
+        )
+        .await;
+        assert_eq!(sc_assert["policy"]["decision"], "HUMAN_REVIEW_REQUIRED");
+        assert_eq!(sc_assert["policy"]["risk_level"], "HIGH");
+        let viols: Vec<&str> = sc_assert["policy"]["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(viols.contains(&"TEST_ASSERTIONS_REMOVED"));
+        assert!(viols.contains(&"LINT_OR_TEST_SUPPRESSION_ADDED"));
+        assert!(viols.contains(&"MISSING_TESTS_FOR_CODE_CHANGE"));
+
+        // 3. Deleting tests/unit_test.rs via extra_files (without content_utf8)
+        let sc_del =
+            call_submit(3, json!([{ "path": "tests/unit_test.rs", "op": "delete" }])).await;
+        assert_eq!(sc_del["policy"]["risk_level"], "HIGH");
+        assert_eq!(sc_del["policy"]["decision"], "HUMAN_REVIEW_REQUIRED");
+        assert!(
+            sc_del["policy"]["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "TEST_ASSERTIONS_REMOVED")
+        );
+
+        // 4. Modifying ./.sumex/pipeline.ts via extra_files
+        let sc_pipe = call_submit(
+            4,
+            json!([{ "path": "./.sumex/pipeline.ts", "op": "upsert", "content_utf8": ok_pipeline }]),
+        )
+        .await;
+        assert_eq!(sc_pipe["policy"]["risk_level"], "HIGH");
+        assert!(
+            sc_pipe["policy"]["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "PIPELINE_MODIFIED_BY_AGENT")
+        );
     }
 }

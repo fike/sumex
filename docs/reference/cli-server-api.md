@@ -11,8 +11,8 @@ Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`
 | Command | Flags / Args | Defaults & Behavior |
 | :--- | :--- | :--- |
 | `sumex init` | `--agents`, `--force` | Creates a starter `.sumex/pipeline.ts` in the current directory. With `--agents`, also installs the 5-skill Sumex Agent Pack, `sumex-ci-architect` subagent, and Streamable HTTP MCP configs (`.agents/`, `.claude/`, `.cursor/`, `.vscode/mcp.json`, `.mcp.json`, `.github/agents/`), preserving existing entries unless `--force` is set |
-| `sumex run` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--tui` | Submits uncommitted `git diff HEAD` over gRPC (`ControlPlane/SubmitPatch`). `--repo-id` defaults to the current working directory; `--stage` defaults to `pre_pr` and accepts comma-separated stages or `all` / `*` *(untracked files are not collected in `v0.1.0`; tracked in [`#64`](https://github.com/fike/sumex/issues/64))* |
-| `sumex watch` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--interval-ms <MS>` | Polls uncommitted diffs and re-runs affected DAG waves automatically (`--stage` defaults to `pre_pr`; `--interval-ms` defaults to `1000` with a `200 ms` floor; `v0.1.0` detects changes via `base_commit` + `unified_diff.len()` without untracked files — SHA-256 & untracked parity tracked in [`#64`](https://github.com/fike/sumex/issues/64)) |
+| `sumex run` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--tui` | Submits uncommitted `git diff HEAD` plus non-ignored untracked files (`extra_files`, respecting `.gitignore`, `1 MiB`/file & `2 MiB` total caps) over gRPC (`ControlPlane/SubmitPatch`). `--repo-id` defaults to the repository root; `--stage` defaults to `pre_pr` and accepts comma-separated stages or `all` / `*` |
+| `sumex watch` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--interval-ms <MS>` | Polls uncommitted `git diff HEAD` and non-ignored untracked files using a SHA-256 digest of `base_commit` + `unified_diff` + `extra_files` and re-runs affected DAG waves automatically (`--stage` defaults to `pre_pr`; `--interval-ms` defaults to `1000` with a `200 ms` floor) |
 | `sumex status <RUN_ID>` | `<RUN_ID>` | Prints run state, latency, step results, and distilled failure diagnostics via `ControlPlane/GetRunStatus` |
 | `sumex import-gha` | `--workflow <PATH>`, `--out <PATH>` | Converts GitHub Actions `run:` steps, `needs:`, `working-directory`, and `schedule.cron` into `.sumex/pipeline.ts` while skipping GHA-specific `uses:` actions (`--workflow` defaults to `.github/workflows/ci.yml`; `--out` defaults to `.sumex/pipeline.ts`) |
 
@@ -89,9 +89,20 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--github-dry-run` | `SUMEX_GITHUB_DRY_RUN` | `false` | Log GitHub Commit Status updates without posting to GitHub |
 | `--github-per-step-checks` | `SUMEX_GITHUB_PER_STEP_CHECKS` | `true` | Publish granular `Sumex CI / <step>` Check Runs with console logs (`true` \| `false`) |
 | `--github-details-base-url` | `SUMEX_GITHUB_DETAILS_BASE_URL` | `None` | Optional external base URL attached as `details_url` on GitHub Check Runs |
+| `--github-bot-actor` | `SUMEX_GITHUB_BOT_ACTORS` | `[]` | Repeatable or comma-separated GitHub logins or glob patterns treated as `AGENT` actors alongside `[bot]` and `type=Bot` |
 | `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible base URL (e.g. local vLLM/Ollama) for `evals` gates |
 | `--eval-model` | `SUMEX_EVAL_MODEL` | `default-judge` | Judge model identifier sent to `--eval-endpoint` |
 | `--eval-api-key` | `SUMEX_EVAL_API_KEY` | `None` | Optional Bearer API key for `--eval-endpoint` |
+
+### 2.5 `PolicyEngine` Guardrail Flags
+
+| Flag | Env Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--require-tests-on-src-change` | `SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE` | `false` | Require accompanying test updates or inline tests when production files under `src/` change |
+| `--policy-block-pipeline-edits-by-agent` | `SUMEX_POLICY_BLOCK_PIPELINE_EDITS_BY_AGENT` | `true` | Enforce `.sumex/` trust separation when patches are authored by `AGENT` actors (`true` \| `false`) |
+| `--policy-detect-reward-hacking` | `SUMEX_POLICY_DETECT_REWARD_HACKING` | `true` | Detect removed test assertions and added lint/test suppressions (`true` \| `false`) |
+| `--policy-block-secrets` | `SUMEX_POLICY_BLOCK_SECRETS` | `true` | Hard-block patches adding credential/secret patterns (`true` \| `false`) |
+| `--policy-sensitive-path-prefix` | `SUMEX_POLICY_SENSITIVE_PATH_PREFIXES` | `.sumex/,auth/,security/,deploy/,Cargo.toml` | Repeatable or comma-separated Blast Radius sensitive path prefixes |
 
 ## 3. `sumex-worker` CLI Flags & Environment Variables
 
@@ -169,12 +180,12 @@ Tools are advertised via `tools/list` (`mcp_tool_definitions`) and executed via 
 Sumex enforces deterministic governance before DAG dispatch and records tamper-evident artifacts after execution:
 
 - **Pre-Execution (`PolicyEngine::evaluate_patch`):**
-  - **Stage 1 — Secret Leak Hard Block:** Blocks diffs adding cloud access keys, GitHub personal access tokens, private key PEM headers, or API tokens before any step executes (`PolicyDecision::Block`).
-  - **Stage 1 — Trust Separation:** Edits inside `.sumex/` submitted by an AI agent elevate risk to `High` and require `HumanReviewRequired`.
-  - **Stage 1 — Test Integrity Delta & Opt-in TDD Gate:** Removing test assertions or adding compiler/linter suppression or ignored-test directives escalates decisions to `HumanReviewRequired`. An optional `require_tests_on_src_change` TDD gate (library-configurable; disabled by default in `sumex-server` `v0.1.0`) flags production code changes under `src/` without accompanying test updates.
-  - **Stage 2 — Blast Radius Scoring:** Scores touched path count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`) prior to execution, driving `RiskLevel::High` routing to single-use Pool B microVMs and `HumanReviewRequired`.
+  - **Stage 1 — Secret Leak Hard Block:** Blocks diffs and upserted `extra_files` adding cloud access keys, GitHub personal access tokens, private key PEM headers, or API tokens before any step executes (`PolicyDecision::Block`).
+  - **Stage 1 — Trust Separation:** Edits inside `.sumex/` submitted by an AI agent (`mcp`, `--github-bot-actor`, `[bot]`, or `type=Bot`) elevate risk to `High` and require `HumanReviewRequired`.
+  - **Stage 1 — Test Integrity Delta & Opt-in TDD Gate:** Removing test assertions (via `unified_diff`, overwriting `extra_files` relative to `base_commit`, or deleting test files) or adding compiler/linter suppression or ignored-test directives escalates decisions to `HumanReviewRequired`. An optional `--require-tests-on-src-change` (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE`) TDD gate flags production code changes under `src/` without accompanying test updates.
+  - **Stage 2 — Blast Radius Scoring:** Scores normalized, deduplicated touched path count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`, configurable via `--policy-sensitive-path-prefix`) prior to execution, driving `RiskLevel::High` routing to single-use Pool B microVMs and `HumanReviewRequired`.
 - **Post-Execution Scrubbing & Attestation:**
   - `SecretVault` scrubs registered secret values (`--secrets-file` and `SUMEX_SECRET_*`) plus credential patterns from stdout/stderr before persisting logs to CAS, distilling diagnostics, or posting GitHub Check Runs.
   - Emits an unsigned, content-addressed **in-toto v1 / SLSA Provenance v1.0** (`https://slsa.dev/provenance/v1`) JSON statement into CAS (`#70` tracks optional DSSE / Cosign signing) and appends SHA-256 hash-chained entries to `audit.jsonl` (verifiable via `GET /audit/verify`).
 
-*(Note on `v0.1.0` Policy & Telemetry Scope: in `v0.1.0`, `PolicyEngine` scans `unified_diff` lines on CLI/MCP patches while outbound GitHub PR polling passes an empty `unified_diff` and MCP `extra_files` contents are not scanned yet — tracked in [`#64`](https://github.com/fike/sumex/issues/64); OTel metrics drop into a no-op meter until [`#65`](https://github.com/fike/sumex/issues/65). See [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).)*
+*(Note on Policy & Telemetry Scope: [`#64`](https://github.com/fike/sumex/issues/64) landed `PolicyEngine` scanning of `extra_files` contents and outbound GitHub PR `git diff <base_sha>...<head_sha>` + bot/agent actor detection; OTel metrics drop into a no-op meter until [`#65`](https://github.com/fike/sumex/issues/65). See [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).)*

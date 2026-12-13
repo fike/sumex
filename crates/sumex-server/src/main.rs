@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use sumex_core::CasStore;
 use sumex_distill::{EvalClient, EvalConfig};
-use sumex_policy::{AuditLog, SecretVault};
+use sumex_policy::{AuditLog, PolicyEngine, SecretVault};
 use sumex_runner::{
     FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner,
     SandboxRunner, ToolchainCacheLayout,
@@ -171,6 +171,59 @@ struct Args {
     #[arg(long, env = "SUMEX_GITHUB_DETAILS_BASE_URL")]
     github_details_base_url: Option<String>,
 
+    /// GitHub user logins or glob patterns (repeatable/comma-separated) treated as AGENT actors alongside `[bot]` and `type=Bot`
+    #[arg(
+        long = "github-bot-actor",
+        visible_alias = "github-agent-actor",
+        env = "SUMEX_GITHUB_BOT_ACTORS",
+        value_delimiter = ','
+    )]
+    github_bot_actors: Vec<String>,
+
+    /// Require accompanying test updates when production source files under `src/` change
+    #[arg(
+        long = "require-tests-on-src-change",
+        visible_alias = "policy-require-tests-on-src-change",
+        env = "SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE",
+        default_value_t = false
+    )]
+    require_tests_on_src_change: bool,
+
+    /// Enforce `.sumex/` trust separation when patches are authored by AI agents (`true` | `false`)
+    #[arg(
+        long = "policy-block-pipeline-edits-by-agent",
+        env = "SUMEX_POLICY_BLOCK_PIPELINE_EDITS_BY_AGENT",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    policy_block_pipeline_edits_by_agent: bool,
+
+    /// Detect removed test assertions and added lint/test suppressions (`true` | `false`)
+    #[arg(
+        long = "policy-detect-reward-hacking",
+        env = "SUMEX_POLICY_DETECT_REWARD_HACKING",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    policy_detect_reward_hacking: bool,
+
+    /// Hard-block patches adding credential/secret patterns (`true` | `false`)
+    #[arg(
+        long = "policy-block-secrets",
+        env = "SUMEX_POLICY_BLOCK_SECRETS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    policy_block_secrets: bool,
+
+    /// Override Blast Radius sensitive path prefixes (repeatable or comma-separated)
+    #[arg(
+        long = "policy-sensitive-path-prefix",
+        env = "SUMEX_POLICY_SENSITIVE_PATH_PREFIXES",
+        value_delimiter = ','
+    )]
+    policy_sensitive_path_prefixes: Vec<String>,
+
     /// Periodic CAS garbage collection interval in seconds (0 disables)
     #[arg(long, env = "SUMEX_GC_INTERVAL_SECS", default_value_t = 3600)]
     gc_interval_secs: u64,
@@ -238,6 +291,26 @@ struct Args {
         default_value_t = false
     )]
     hybrid_queue_for_autoscaler: bool,
+}
+
+fn build_policy_engine(args: &Args) -> PolicyEngine {
+    let mut policy = PolicyEngine {
+        block_pipeline_edits_by_agent: args.policy_block_pipeline_edits_by_agent,
+        detect_reward_hacking: args.policy_detect_reward_hacking,
+        block_secrets: args.policy_block_secrets,
+        require_tests_on_src_change: args.require_tests_on_src_change,
+        ..PolicyEngine::default()
+    };
+    let custom_prefixes: Vec<String> = args
+        .policy_sensitive_path_prefixes
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !custom_prefixes.is_empty() {
+        policy.sensitive_path_prefixes = custom_prefixes;
+    }
+    policy
 }
 
 fn default_advertise_url(explicit: Option<String>, grpc_addr: SocketAddr) -> String {
@@ -391,6 +464,7 @@ async fn main() -> Result<()> {
         }
     };
 
+    let policy = build_policy_engine(&args);
     let engine = Arc::new(
         SumexEngine::new(
             cas,
@@ -401,6 +475,7 @@ async fn main() -> Result<()> {
             eval_client,
             secrets,
         )
+        .with_policy(policy)
         .with_worker_registry(worker_registry.clone()),
     );
     engine.spawn_periodic_gc(args.gc_interval_secs, args.gc_max_age_secs);
@@ -450,7 +525,8 @@ async fn main() -> Result<()> {
                 engine.clone(),
             )
             .with_per_step_checks(args.github_per_step_checks)
-            .with_details_base_url(args.github_details_base_url.clone()),
+            .with_details_base_url(args.github_details_base_url.clone())
+            .with_bot_actors(args.github_bot_actors.clone()),
         );
         poller.clone().spawn();
         Some(poller)
@@ -492,4 +568,54 @@ async fn main() -> Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_policy_and_bot_actor_flags_with_defaults_and_overrides() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        let def_policy = build_policy_engine(&defaults);
+        assert!(!def_policy.require_tests_on_src_change);
+        assert!(def_policy.block_pipeline_edits_by_agent);
+        assert!(def_policy.detect_reward_hacking);
+        assert!(def_policy.block_secrets);
+        assert!(
+            def_policy
+                .sensitive_path_prefixes
+                .contains(&".sumex/".into())
+        );
+        assert!(defaults.github_bot_actors.is_empty());
+
+        let custom = Args::try_parse_from([
+            "sumex-server",
+            "--require-tests-on-src-change",
+            "--policy-block-pipeline-edits-by-agent",
+            "false",
+            "--policy-detect-reward-hacking",
+            "false",
+            "--policy-block-secrets",
+            "false",
+            "--policy-sensitive-path-prefix",
+            "infra/,db/migrations/",
+            "--github-bot-actor",
+            "claude-bot,devin-*",
+        ])
+        .unwrap();
+        let policy = build_policy_engine(&custom);
+        assert!(policy.require_tests_on_src_change);
+        assert!(!policy.block_pipeline_edits_by_agent);
+        assert!(!policy.detect_reward_hacking);
+        assert!(!policy.block_secrets);
+        assert_eq!(
+            policy.sensitive_path_prefixes,
+            vec!["infra/".to_string(), "db/migrations/".to_string()]
+        );
+        assert_eq!(
+            custom.github_bot_actors,
+            vec!["claude-bot".to_string(), "devin-*".to_string()]
+        );
+    }
 }

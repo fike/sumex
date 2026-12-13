@@ -4,7 +4,8 @@ mod tui;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tonic::Request;
 use tonic::metadata::MetadataValue;
@@ -104,33 +105,16 @@ async fn main() -> Result<()> {
             tui,
         } => {
             let cwd = std::env::current_dir()?;
-            let repo = repo_id.unwrap_or_else(|| cwd.to_string_lossy().to_string());
-            let base_commit = git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
-            let unified_diff = git_raw_output(&["diff", "HEAD"]).unwrap_or_default();
+            let repo_root = resolve_git_repo_root(&cwd);
+            let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
+            let patch = collect_workspace_patch(&repo_root);
 
             let mut client =
                 pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
                     .await
                     .with_context(|| format!("failed to connect to {}", cli.server))?;
 
-            let mut req = Request::new(pb::SubmitPatchRequest {
-                repo_id: repo,
-                base_commit,
-                unified_diff,
-                extra_files: vec![],
-                actor: Some(pb::Actor {
-                    kind: pb::actor::Kind::Human as i32,
-                    identity: std::env::var("USER").unwrap_or_else(|_| "human".into()),
-                    model_name: String::new(),
-                    model_version: String::new(),
-                    session_id: String::new(),
-                    origin_ref: String::new(),
-                }),
-                target_steps: step,
-                stage,
-                speculative_queue: false,
-                wait_for_completion: true,
-            });
+            let mut req = build_submit_patch_request(repo, patch, step, stage);
             attach_auth(&mut req, cli.token.as_deref())?;
 
             let resp = client.submit_patch(req).await?.into_inner();
@@ -159,37 +143,28 @@ async fn main() -> Result<()> {
             interval_ms,
         } => {
             let cwd = std::env::current_dir()?;
-            let repo = repo_id.unwrap_or_else(|| cwd.to_string_lossy().to_string());
+            let repo_root = resolve_git_repo_root(&cwd);
+            let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
             println!("Watching {} (polling every {}ms)...", repo, interval_ms);
             let mut last_sig = String::new();
             loop {
-                let base_commit =
-                    git_output(&["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
-                let unified_diff = git_raw_output(&["diff", "HEAD"]).unwrap_or_default();
-                let sig = format!("{base_commit}:{}", unified_diff.len());
+                let patch = collect_workspace_patch(&repo_root);
+                let sig = compute_watch_signature(
+                    &patch.base_commit,
+                    &patch.unified_diff,
+                    &patch.extra_files,
+                );
                 if sig != last_sig {
                     last_sig = sig;
                     let mut client =
                         pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
                             .await?;
-                    let mut req = Request::new(pb::SubmitPatchRequest {
-                        repo_id: repo.clone(),
-                        base_commit,
-                        unified_diff,
-                        extra_files: vec![],
-                        actor: Some(pb::Actor {
-                            kind: pb::actor::Kind::Human as i32,
-                            identity: std::env::var("USER").unwrap_or_else(|_| "human".into()),
-                            model_name: String::new(),
-                            model_version: String::new(),
-                            session_id: String::new(),
-                            origin_ref: String::new(),
-                        }),
-                        target_steps: step.clone(),
-                        stage: stage.clone(),
-                        speculative_queue: false,
-                        wait_for_completion: true,
-                    });
+                    let mut req = build_submit_patch_request(
+                        repo.clone(),
+                        patch,
+                        step.clone(),
+                        stage.clone(),
+                    );
                     attach_auth(&mut req, cli.token.as_deref())?;
                     match client.submit_patch(req).await {
                         Ok(resp) => print_run_summary(&resp.into_inner()),
@@ -250,20 +225,227 @@ fn attach_auth<T>(req: &mut Request<T>, token: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn git_output(args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).output()?;
+const MAX_UNTRACKED_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_UNTRACKED_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UNTRACKED_FILES: usize = 512;
+
+struct LocalWorkspacePatch {
+    base_commit: String,
+    unified_diff: String,
+    extra_files: Vec<pb::FileDelta>,
+}
+
+fn resolve_git_repo_root(cwd: &Path) -> PathBuf {
+    git_output_in(cwd, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+fn collect_workspace_patch(repo_root: &Path) -> LocalWorkspacePatch {
+    let base_commit =
+        git_output_in(repo_root, &["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
+    let unified_diff = git_raw_output_in(repo_root, &["diff", "HEAD"]).unwrap_or_default();
+    let extra_files = collect_untracked_files(repo_root);
+    LocalWorkspacePatch {
+        base_commit,
+        unified_diff,
+        extra_files,
+    }
+}
+
+fn build_submit_patch_request(
+    repo_id: String,
+    patch: LocalWorkspacePatch,
+    target_steps: Vec<String>,
+    stage: String,
+) -> Request<pb::SubmitPatchRequest> {
+    Request::new(pb::SubmitPatchRequest {
+        repo_id,
+        base_commit: patch.base_commit,
+        unified_diff: patch.unified_diff,
+        extra_files: patch.extra_files,
+        actor: Some(pb::Actor {
+            kind: pb::actor::Kind::Human as i32,
+            identity: std::env::var("USER").unwrap_or_else(|_| "human".into()),
+            model_name: String::new(),
+            model_version: String::new(),
+            session_id: String::new(),
+            origin_ref: String::new(),
+        }),
+        target_steps,
+        stage,
+        speculative_queue: false,
+        wait_for_completion: true,
+    })
+}
+
+fn compute_watch_signature(
+    base_commit: &str,
+    unified_diff: &str,
+    extra_files: &[pb::FileDelta],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"base\0");
+    hasher.update((base_commit.len() as u64).to_le_bytes());
+    hasher.update(base_commit.as_bytes());
+    hasher.update(b"diff\0");
+    hasher.update((unified_diff.len() as u64).to_le_bytes());
+    hasher.update(unified_diff.as_bytes());
+    for f in extra_files {
+        hasher.update(b"file\0");
+        hasher.update((f.path.len() as u64).to_le_bytes());
+        hasher.update(f.path.as_bytes());
+        hasher.update(f.op.to_le_bytes());
+        hasher.update(f.mode.to_le_bytes());
+        hasher.update((f.content.len() as u64).to_le_bytes());
+        hasher.update(&f.content);
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn is_safe_untracked_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut first = true;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".git" || s == "node_modules" {
+                    return false;
+                }
+                if first && (s == "target" || s == ".sumex-data" || s.starts_with(".sumex-data-")) {
+                    return false;
+                }
+                first = false;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn collect_untracked_files(repo_root: &Path) -> Vec<pb::FileDelta> {
+    let Ok(out) = Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .current_dir(repo_root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(canon_root) = std::fs::canonicalize(repo_root) else {
+        return Vec::new();
+    };
+
+    let mut rel_paths: Vec<String> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .filter_map(|slice| std::str::from_utf8(slice).ok().map(String::from))
+        .filter(|rel| is_safe_untracked_rel_path(rel))
+        .collect();
+    rel_paths.sort();
+    rel_paths.dedup();
+
+    let mut deltas = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for rel in rel_paths {
+        if deltas.len() >= MAX_UNTRACKED_FILES {
+            eprintln!(
+                "sumex: untracked file limit ({MAX_UNTRACKED_FILES}) reached; skipping remaining files"
+            );
+            break;
+        }
+        let full = repo_root.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(canon_file) = std::fs::canonicalize(&full) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        if meta.len() > MAX_UNTRACKED_FILE_BYTES {
+            eprintln!(
+                "sumex: skipping oversized untracked file {rel} ({} bytes > {MAX_UNTRACKED_FILE_BYTES} limit)",
+                meta.len()
+            );
+            continue;
+        }
+        let Ok(content) = std::fs::read(&canon_file) else {
+            continue;
+        };
+        if (content.len() as u64) > MAX_UNTRACKED_FILE_BYTES {
+            continue;
+        }
+        if total_bytes.saturating_add(content.len()) > MAX_UNTRACKED_TOTAL_BYTES {
+            eprintln!(
+                "sumex: skipping untracked file {rel} (total payload would exceed {MAX_UNTRACKED_TOTAL_BYTES} bytes)"
+            );
+            continue;
+        }
+        total_bytes += content.len();
+
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                0o100755
+            } else {
+                0o100644
+            }
+        };
+        #[cfg(not(unix))]
+        let mode = 0o100644;
+
+        deltas.push(pb::FileDelta {
+            path: rel,
+            op: pb::file_delta::Op::Upsert as i32,
+            content,
+            mode,
+        });
+    }
+
+    deltas
+}
+
+fn git_output_in(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git").args(args).current_dir(dir).output()?;
     if !out.status.success() {
         anyhow::bail!("git {:?} failed", args);
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-fn git_raw_output(args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).output()?;
+fn git_raw_output_in(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git").args(args).current_dir(dir).output()?;
     if !out.status.success() {
         anyhow::bail!("git {:?} failed", args);
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+fn git_output(args: &[&str]) -> Result<String> {
+    git_output_in(Path::new("."), args)
+}
+
+#[cfg(test)]
+fn git_raw_output(args: &[&str]) -> Result<String> {
+    git_raw_output_in(Path::new("."), args)
 }
 
 fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
@@ -494,5 +676,122 @@ mod tests {
             Commands::Status { run_id } => assert_eq!(run_id, "run_abc"),
             other => panic!("unexpected command {other:?}"),
         }
+    }
+
+    #[test]
+    fn watch_signature_detects_equal_length_edits_and_untracked_files() {
+        let sig_a = compute_watch_signature("abc123", "+let x = 1;\n", &[]);
+        let sig_b = compute_watch_signature("abc123", "+let x = 2;\n", &[]);
+        assert!(sig_a.starts_with("sha256:"));
+        assert_ne!(sig_a, sig_b);
+
+        let file_v1 = vec![pb::FileDelta {
+            path: "src/new.rs".into(),
+            op: pb::file_delta::Op::Upsert as i32,
+            content: b"pub fn n() -> u32 { 1 }\n".to_vec(),
+            mode: 0o100644,
+        }];
+        let file_v2 = vec![pb::FileDelta {
+            path: "src/new.rs".into(),
+            op: pb::file_delta::Op::Upsert as i32,
+            content: b"pub fn n() -> u32 { 2 }\n".to_vec(),
+            mode: 0o100644,
+        }];
+        let sig_u1 = compute_watch_signature("abc123", "", &file_v1);
+        let sig_u2 = compute_watch_signature("abc123", "", &file_v2);
+        assert_ne!(sig_u1, sig_u2);
+        assert_ne!(sig_u1, compute_watch_signature("abc123", "", &[]));
+    }
+
+    #[test]
+    fn collect_untracked_files_respects_gitignore_containment_and_size_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "cli@sumex.dev"]);
+        git(&["config", "user.name", "Sumex CLI"]);
+        std::fs::write(root.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        std::fs::write(root.join("tracked.rs"), "pub fn t() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Untracked non-ignored files
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/untracked.rs"), "pub fn u() -> u32 { 7 }\n").unwrap();
+        std::fs::create_dir_all(root.join(".sumex")).unwrap();
+        std::fs::write(root.join(".sumex/pipeline.ts"), "// local\n").unwrap();
+
+        // Ignored files must be excluded
+        std::fs::write(root.join("debug.log"), "secret log\n").unwrap();
+        std::fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        std::fs::write(root.join("ignored_dir/data.txt"), "skip\n").unwrap();
+
+        // Internal build/data dirs even without .gitignore must be excluded
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/bin"), "bin").unwrap();
+
+        // Oversized untracked file (> 1 MiB) must be skipped safely
+        std::fs::write(root.join("big.bin"), vec![b'x'; 1024 * 1024 + 10]).unwrap();
+
+        // Symlink outside repo must be rejected
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(outside.path(), "outside secret").unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("escape_link.txt")).unwrap();
+        }
+
+        let collected = collect_untracked_files(root);
+        let paths: Vec<&str> = collected.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(paths, vec![".sumex/pipeline.ts", "src/untracked.rs"]);
+        assert_eq!(collected[1].content, b"pub fn u() -> u32 { 7 }\n");
+        assert_eq!(collected[1].op, pb::file_delta::Op::Upsert as i32);
+
+        // Resolving from subdirectory finds repo root and collects repo-relative untracked files
+        let sub_root = resolve_git_repo_root(&root.join("src"));
+        assert_eq!(
+            std::fs::canonicalize(&sub_root).unwrap(),
+            std::fs::canonicalize(root).unwrap()
+        );
+        let patch = collect_workspace_patch(&sub_root);
+        assert_eq!(patch.extra_files.len(), 2);
+
+        // Total payload cap (2 MiB): three 900 KiB untracked files -> only first 2 collected
+        let chunk_dir = tempfile::tempdir().unwrap();
+        let croot = chunk_dir.path();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(croot)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(croot.join(name), vec![b'a'; 900 * 1024]).unwrap();
+        }
+        let capped = collect_untracked_files(croot);
+        assert_eq!(capped.len(), 2);
+        let total_size: usize = capped.iter().map(|d| d.content.len()).sum();
+        assert!(total_size <= MAX_UNTRACKED_TOTAL_BYTES);
+
+        // Path containment helper rejections
+        assert!(!is_safe_untracked_rel_path(""));
+        assert!(!is_safe_untracked_rel_path("/etc/passwd"));
+        assert!(!is_safe_untracked_rel_path("../secret"));
+        assert!(!is_safe_untracked_rel_path("src/../secret"));
+        assert!(!is_safe_untracked_rel_path(".git/HEAD"));
+        assert!(!is_safe_untracked_rel_path("pkg/node_modules/x.js"));
+        assert!(!is_safe_untracked_rel_path(".sumex-data-self/cas.db"));
+        assert!(!is_safe_untracked_rel_path("target/debug/x"));
+        assert!(is_safe_untracked_rel_path("src/target_utils.rs"));
     }
 }
