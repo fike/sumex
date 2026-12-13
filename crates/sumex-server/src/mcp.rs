@@ -599,6 +599,12 @@ export default definePipeline({
       command: ["sh", "-c", "echo hi"],
       inputs: ["src/**/*.rs"],
       ast_early_cutoff: { enabled: true, languages: ["rust"] }
+    }),
+    step("downstream", {
+      depends_on: ["ok"],
+      command: ["sh", "-c", "echo downstream"],
+      inputs: ["app/**/*.rs"],
+      ast_early_cutoff: { enabled: true, languages: ["rust"] }
     })
   ]
 });"#;
@@ -614,7 +620,8 @@ export default definePipeline({
                     "unified_diff": "",
                     "extra_files": [
                         { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": pipeline },
-                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { 1 }\n" }
+                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { 1 }\n" },
+                        { "path": "app/main.rs", "op": "upsert", "content_utf8": "pub fn main() {}\n" }
                     ],
                     "speculative_queue": true,
                     "actor": { "agent_id": "test-agent", "session_id": "s1" }
@@ -721,7 +728,8 @@ export default definePipeline({
             assert_eq!(r.status(), StatusCode::OK);
         }
 
-        // Body-only edit -> AST_EARLY_CUTOFF cache hit
+        // Body-only edit in `src/lib.rs`: `ok` (self inputs) MUST run (`NONE`), while `downstream`
+        // (upstream dependency interface `src/**/*.rs`) hits `AST_EARLY_CUTOFF`!
         let ast_body = json!({
             "jsonrpc": "2.0", "id": 15, "method": "tools/call",
             "params": {
@@ -730,7 +738,8 @@ export default definePipeline({
                     "repo_id": "mem", "base_commit": "HEAD", "unified_diff": "",
                     "extra_files": [
                         { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": pipeline },
-                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { let x = 1; x }\n" }
+                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": "pub fn f() -> u32 { let x = 1; x }\n" },
+                        { "path": "app/main.rs", "op": "upsert", "content_utf8": "pub fn main() {}\n" }
                     ]
                 }
             }
@@ -753,6 +762,10 @@ export default definePipeline({
         let vast: Value = serde_json::from_slice(&bast).unwrap();
         assert_eq!(
             vast["result"]["structuredContent"]["steps"][0]["cache_hit"],
+            "NONE"
+        );
+        assert_eq!(
+            vast["result"]["structuredContent"]["steps"][1]["cache_hit"],
             "AST_EARLY_CUTOFF"
         );
 

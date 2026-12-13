@@ -472,6 +472,7 @@ mod tests {
             workdir: ".".into(),
             depends_on: vec![],
             inputs: vec![],
+            interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec!["SUMEX_TEST_VAR".into()],
             cache_policy: CachePolicy::Disabled,

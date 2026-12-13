@@ -1877,6 +1877,7 @@ mod tests {
             workdir: ".".into(),
             depends_on: vec![],
             inputs: vec![],
+            interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec![],
             cache_policy: CachePolicy::Disabled,

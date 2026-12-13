@@ -16,7 +16,13 @@ const pkgRoot = resolve(testDir, "..");
 
 test("ESM exports build a valid v1.0 pipeline DAG", () => {
   const s1 = step("lint", { command: ["cargo", "fmt", "--check"] });
-  const s2 = step("test", { command: ["cargo", "test", "--lib"] });
+  const s2 = step("test", {
+    depends_on: ["lint"],
+    command: ["cargo", "test", "--lib"],
+    inputs: ["crates/app/**/*.rs"],
+    interface_inputs: ["crates/core/**/*.rs"],
+    ast_early_cutoff: { enabled: true, languages: ["rust"] },
+  });
   const e1 = evalStep("judge", {
     depends_on: ["lint", "test"],
     rubric: "Verify policy invariants",
@@ -36,6 +42,7 @@ test("ESM exports build a valid v1.0 pipeline DAG", () => {
     pipeline.steps.map((s) => s.id),
     ["lint", "test"],
   );
+  assert.deepEqual(pipeline.steps[1].interface_inputs, ["crates/core/**/*.rs"]);
   assert.equal(pipeline.evals?.length, 1);
   assert.equal(pipeline.evals?.[0].id, "judge");
   assert.equal(pipeline.evals?.[0].blocking, true);
@@ -69,6 +76,7 @@ test("generated TypeScript declaration files export all SDK symbols", () => {
       "DistillerKind",
       "IsolationTier",
       "StepInput",
+      "interface_inputs",
       "StepSpec",
       "EvalInput",
       "EvalSpec",

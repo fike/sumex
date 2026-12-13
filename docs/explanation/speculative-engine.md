@@ -27,18 +27,22 @@ Sumex separates global Control Plane cache state from worker-local blob storage:
 
 ### 3. Tree-sitter AST Early Cutoff (`sumex-core`)
 
-When `ast_early_cutoff` is enabled for `rust` or `typescript`, **`sumex-core`** (`crates/sumex-core/src/ast.rs`) parses matching `.rs` and `.ts` / `.tsx` source files with `tree-sitter` to extract and sort public API signatures (`pub` items in Rust; `export` declarations in TypeScript), ignoring comments, whitespace, and private implementation bodies. If the normalized AST action key matches a previous **passing** (`exit_code == 0`) build, Sumex serves `AST_EARLY_CUTOFF` in `0 ms` without spawning the step (for example skipping `52 s` of Node/Jest execution after comment edits in TypeScript).
+When `ast_early_cutoff` is enabled for `rust` or `typescript` on a downstream step (`depends_on`), **`sumex-core`** (`crates/sumex-core/src/ast.rs`, `crates/sumex-core/src/patch.rs`) enforces a strict boundary between **self-step inputs** and **upstream dependency interfaces**:
+
+- **Self-step `inputs` (always exact bytes):** Every file matching the executing step's own `inputs` globs is always hashed by exact SHA-256 bytes in both `EXACT_CAS` and `AST_EARLY_CUTOFF` keys (even if the same path also matches `interface_inputs` or an upstream step's `inputs`). Root steps with no `depends_on` or steps whose transitive dependencies did not pass in the current run never receive an `AST_EARLY_CUTOFF` key, so breaking an internal function body in a step's own inputs can never trigger a `0 ms` passing hit.
+- **Upstream interface inputs (eligible for `AST_EARLY_CUTOFF`):** Files matched exclusively by `interface_inputs` (or by transitive `depends_on` steps' `inputs` when `interface_inputs` is omitted) are parsed with `tree-sitter` to extract and sort public API signatures:
+  - **Rust (`.rs`):** `pub fn`, `pub struct` / `enum` / `trait` / `type` / `const` / `static` / `union`, `pub use` re-exports, `pub mod` (recursing into inline modules), `#[macro_export] macro_rules!`, inherent `impl` `pub` methods/consts/types, and `impl Trait for Type` implementations (stripping function bodies and comments).
+  - **TypeScript & TSX (`.ts` via `LANGUAGE_TYPESCRIPT`, `.tsx` via `LANGUAGE_TSX`):** `export` / `export default` functions, classes/abstract classes (retaining public/protected method and property signatures while stripping method/arrow bodies and skipping `private` / `#private` members), arrow-function and function-expression initializers, `export { ... } from ...` / `export * from ...` / `export * as ns from ...` re-exports, interfaces, type aliases, enums, and namespaces.
+- **Verification before skip:** If all transitive `depends_on` ancestors pass in earlier DAG waves, self-step `inputs` match exact bytes, and the upstream `ast_v2` action key matches a previous **passing** (`exit_code == 0`) run, Sumex serves `AST_EARLY_CUTOFF` in `0 ms` without spawning the downstream step.
 
 | Layer | Cache Scope | Typical Latency | What Happens on Hit / Sync |
 | :--- | :--- | ---: | :--- |
-| **`EXACT_CAS`** | Control Plane L2 Action Cache | **0 ms** | Inputs, command, and `workdir` match an exact SHA-256 key; step is skipped cleanly |
-| **`AST_EARLY_CUTOFF`** | `sumex-core` `tree-sitter` (`rust`, `typescript`) | **0 ms** | Bytes changed, but sorted public `pub`/`export` signatures match a passing run; step skips |
+| **`EXACT_CAS`** | Control Plane L2 Action Cache | **0 ms** | Self inputs, upstream interface inputs, command, and `workdir` match exact SHA-256 digests; step skips |
+| **`AST_EARLY_CUTOFF`** | `sumex-core` `tree-sitter` (`rust`, `typescript`) | **0 ms** | Self inputs match exact bytes, upstream dependencies passed, and sorted upstream public `pub`/`export` signatures match a passing run; downstream step skips |
 | **Pool A `L1 CAS Delta Sync`** | Remote K8s Pod (`emptyDir` NVMe) | **4.4 ms** | On action cache miss, `sumex-worker` fetches only missing delta blobs via gRPC (`99.97%` L1 hit rate) |
 
-> [!WARNING]
-> **`v0.1.0` `AST_EARLY_CUTOFF` Scope ([`#63`](https://github.com/fike/sumex/issues/63), [`#68`](https://github.com/fike/sumex/issues/68)):**
-> - **Step-input boundary (`crates/sumex-server/src/engine.rs:392-418`):** In `v0.1.0`, `ast_action_key` is computed over the executing step's **own `inputs`** rather than exclusively over upstream `depends_on` public interfaces. If `ast_early_cutoff` is enabled directly on a compilation or unit-test step, breaking an internal function body without changing its public signature can trigger a `0 ms` `AST_EARLY_CUTOFF` green hit and skip re-testing that body change. Until `#63` separates self inputs from upstream dependency interfaces, restrict `ast_early_cutoff` to downstream consumer steps (or disable it on steps that must re-verify private bodies).
-> - **Extraction blind spots (`crates/sumex-core/src/ast.rs`):** In `v0.1.0`, `.tsx` files parse with `LANGUAGE_TYPESCRIPT` rather than `LANGUAGE_TSX`, TypeScript `class_declaration` strips the entire `class_body` (ignoring public method changes), `export const` arrow-function bodies and `export default` / `export ... from` re-exports are not yet normalized, and Rust extraction skips `impl Trait for Type` methods, `pub use` re-exports, `pub static`, `pub union`, and `#[macro_export]` macros (`#63`). Polyglot `.scm` query packs (Python, Go, Java) are tracked in [`#68`](https://github.com/fike/sumex/issues/68) and currently fall back to byte-level hashing.
+> [!NOTE]
+> **AST Language Scope ([`#68`](https://github.com/fike/sumex/issues/68)):** Sound upstream-interface `AST_EARLY_CUTOFF` and full Rust/TypeScript/TSX extraction are active for `.rs`, `.ts`, and `.tsx` (`#63`). Other languages (Python, Go, Java, Kotlin) fall back to exact SHA-256 byte hashing until polyglot `.scm` query packs ship in [`#68`](https://github.com/fike/sumex/issues/68).
 
 ### 4. Two Speculative Modes: Pre-Commit Patching & `SpeculativeMergeQueue` (OCC)
 

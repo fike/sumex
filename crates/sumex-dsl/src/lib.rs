@@ -225,4 +225,49 @@ mod tests {
         assert_eq!(dag.evals[0].id, "judge");
         assert!(dag.evals[0].blocking);
     }
+
+    #[test]
+    fn evaluates_interface_inputs_and_rejects_missing_depends_on() {
+        let ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+
+            export default definePipeline({
+                name: "interface-ci",
+                steps: [
+                    step("core", {
+                        command: ["cargo", "test", "-p", "core"],
+                        inputs: ["crates/core/**/*.rs"],
+                    }),
+                    step("app", {
+                        depends_on: ["core"],
+                        command: ["cargo", "test", "-p", "app"],
+                        inputs: ["crates/app/**/*.rs"],
+                        interface_inputs: ["crates/core/**/*.rs"],
+                        ast_early_cutoff: { enabled: true, languages: ["rust"] },
+                    }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(ts).expect("pipeline with interface_inputs should evaluate");
+        assert_eq!(dag.steps[1].interface_inputs, vec!["crates/core/**/*.rs"]);
+        assert_eq!(
+            dag.upstream_interface_inputs("app"),
+            vec!["crates/core/**/*.rs"]
+        );
+
+        let bad_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "bad",
+                steps: [
+                    step("app", {
+                        command: ["cargo", "test", "-p", "app"],
+                        inputs: ["crates/app/**/*.rs"],
+                        interface_inputs: ["crates/core/**/*.rs"],
+                    }),
+                ],
+            });
+        "#;
+        assert!(evaluate_pipeline_ts(bad_ts).is_err());
+    }
 }
