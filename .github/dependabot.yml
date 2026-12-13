@@ -7,9 +7,9 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 10
     groups:
-      oxc:
+      cargo-dependencies:
         patterns:
-          - "oxc*"
+          - "*"
     labels:
       - "area:dependencies"
       - "kind:security"
@@ -36,7 +36,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 10
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     labels:
       - "area:governance"
       - "kind:security"
