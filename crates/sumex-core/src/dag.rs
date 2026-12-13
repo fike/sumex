@@ -14,6 +14,8 @@ pub enum DagError {
     EmptyCommand { step: String },
     #[error("step '{step}' depends on unknown step '{dep}'")]
     UnknownDependency { step: String, dep: String },
+    #[error("step '{step}' declares interface_inputs without any depends_on upstream step")]
+    InterfaceInputsWithoutDependency { step: String },
     #[error("cycle detected in pipeline DAG involving: {0:?}")]
     CycleDetected(Vec<String>),
 }
@@ -158,6 +160,8 @@ pub struct StepSpec {
     #[serde(default = "default_inputs")]
     pub inputs: Vec<String>,
     #[serde(default)]
+    pub interface_inputs: Vec<String>,
+    #[serde(default)]
     pub outputs: Vec<String>,
     #[serde(default)]
     pub env_allowlist: Vec<String>,
@@ -243,6 +247,11 @@ impl DagSpec {
         let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
         for step in &self.steps {
             in_degree.entry(step.id.clone()).or_insert(0);
+            if !step.interface_inputs.is_empty() && step.depends_on.is_empty() {
+                return Err(DagError::InterfaceInputsWithoutDependency {
+                    step: step.id.clone(),
+                });
+            }
             for dep in &step.depends_on {
                 if !seen.contains(dep) {
                     return Err(DagError::UnknownDependency {
@@ -343,6 +352,61 @@ impl DagSpec {
     pub fn step_by_id(&self, id: &str) -> Option<&StepSpec> {
         self.steps.iter().find(|s| s.id == id)
     }
+
+    /// Returns all transitive `depends_on` step IDs for `step_id` in deterministic traversal order.
+    pub fn transitive_dependencies(&self, step_id: &str) -> Vec<String> {
+        let Some(start) = self.step_by_id(step_id) else {
+            return vec![];
+        };
+        let mut visited: HashSet<String> = HashSet::from([step_id.to_string()]);
+        let mut queue: VecDeque<String> = start.depends_on.iter().cloned().collect();
+        let mut deps = Vec::new();
+        while let Some(dep_id) = queue.pop_front() {
+            if visited.insert(dep_id.clone()) {
+                deps.push(dep_id.clone());
+                if let Some(dep_step) = self.step_by_id(&dep_id) {
+                    for parent in &dep_step.depends_on {
+                        queue.push_back(parent.clone());
+                    }
+                }
+            }
+        }
+        deps
+    }
+
+    /// Resolves upstream dependency interface input globs for `step_id`.
+    /// Returns explicit `interface_inputs` when set, otherwise collects transitive `depends_on`
+    /// step inputs when `ast_early_cutoff.enabled` is true. Always returns empty for root steps.
+    pub fn upstream_interface_inputs(&self, step_id: &str) -> Vec<String> {
+        let Some(step) = self.step_by_id(step_id) else {
+            return vec![];
+        };
+        if step.depends_on.is_empty() {
+            return vec![];
+        }
+        if !step.interface_inputs.is_empty() {
+            return step.interface_inputs.clone();
+        }
+        if !step.ast_early_cutoff.enabled {
+            return vec![];
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for dep_id in self.transitive_dependencies(step_id) {
+            if let Some(dep_step) = self.step_by_id(&dep_id) {
+                for glob in dep_step
+                    .inputs
+                    .iter()
+                    .chain(dep_step.interface_inputs.iter())
+                {
+                    if seen.insert(glob.clone()) {
+                        out.push(glob.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +422,7 @@ mod tests {
             workdir: ".".into(),
             depends_on: deps.iter().map(|s| s.to_string()).collect(),
             inputs: vec!["**/*".into()],
+            interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec![],
             cache_policy: CachePolicy::ReadWrite,
@@ -554,5 +619,110 @@ mod tests {
         .unwrap();
         assert_eq!(warm_dag.steps[0].isolation, IsolationTier::Warm);
         assert_eq!(mk_step("d", &[]).isolation, IsolationTier::Auto);
+    }
+
+    #[test]
+    fn resolves_upstream_interface_inputs_and_rejects_interface_inputs_without_dependency() {
+        let valid_json = r#"{
+            "name": "ast-boundary",
+            "steps": [
+                { "id": "fmt", "command": ["echo", "fmt"], "inputs": ["**/*.rs"] },
+                { "id": "core", "command": ["echo", "core"], "inputs": ["crates/core/**/*.rs"], "ast_early_cutoff": { "enabled": true, "languages": ["rust"] } },
+                {
+                    "id": "mid",
+                    "depends_on": ["core"],
+                    "command": ["echo", "mid"],
+                    "inputs": ["crates/mid/**/*.rs"],
+                    "ast_early_cutoff": { "enabled": true, "languages": ["rust"] }
+                },
+                {
+                    "id": "app",
+                    "depends_on": ["fmt", "mid"],
+                    "command": ["echo", "app"],
+                    "inputs": ["crates/app/**/*.rs"],
+                    "interface_inputs": ["crates/mid/**/*.rs"],
+                    "ast_early_cutoff": { "enabled": true, "languages": ["rust"] }
+                },
+                {
+                    "id": "leaf",
+                    "depends_on": ["core", "app"],
+                    "command": ["echo", "leaf"],
+                    "inputs": ["crates/leaf/**/*.rs"],
+                    "ast_early_cutoff": { "enabled": true, "languages": ["rust"] }
+                },
+                {
+                    "id": "plain",
+                    "depends_on": ["core"],
+                    "command": ["echo", "plain"],
+                    "inputs": ["crates/plain/**/*.rs"]
+                }
+            ]
+        }"#;
+        let dag: DagSpec = serde_json::from_str(valid_json).unwrap();
+        assert!(dag.validate_and_plan().is_ok());
+
+        // Root steps have no upstream dependencies or interface inputs even when ast_early_cutoff is enabled.
+        assert!(dag.transitive_dependencies("core").is_empty());
+        assert!(dag.upstream_interface_inputs("core").is_empty());
+
+        // `mid` has `ast_early_cutoff` enabled and inherits transitive `depends_on` inputs (`core`).
+        assert_eq!(dag.transitive_dependencies("mid"), vec!["core"]);
+        assert_eq!(
+            dag.upstream_interface_inputs("mid"),
+            vec!["crates/core/**/*.rs"]
+        );
+
+        // `app` overrides transitive deps (`fmt`'s `**/*.rs`) via explicit `interface_inputs`.
+        let mut app_deps = dag.transitive_dependencies("app");
+        app_deps.sort();
+        assert_eq!(app_deps, vec!["core", "fmt", "mid"]);
+        assert_eq!(
+            dag.upstream_interface_inputs("app"),
+            vec!["crates/mid/**/*.rs"]
+        );
+
+        // `leaf` inherits deduplicated inputs + interface_inputs from transitive deps (`core`, `app`, `fmt`, `mid`).
+        let leaf_up = dag.upstream_interface_inputs("leaf");
+        assert_eq!(
+            leaf_up,
+            vec![
+                "crates/core/**/*.rs",
+                "crates/app/**/*.rs",
+                "crates/mid/**/*.rs",
+                "**/*.rs",
+                "crates/mid/**/*.rs",
+            ]
+            .into_iter()
+            .fold(Vec::<String>::new(), |mut acc, s| {
+                if !acc.contains(&s.to_string()) {
+                    acc.push(s.to_string());
+                }
+                acc
+            })
+        );
+
+        // `plain` has `ast_early_cutoff` disabled and no `interface_inputs`, so upstream is empty.
+        assert!(dag.upstream_interface_inputs("plain").is_empty());
+        assert!(dag.upstream_interface_inputs("missing").is_empty());
+
+        // `interface_inputs` without `depends_on` MUST fail validation.
+        let invalid_json = r#"{
+            "name": "bad-interface-inputs",
+            "steps": [
+                {
+                    "id": "orphan",
+                    "command": ["echo", "orphan"],
+                    "inputs": ["crates/app/**/*.rs"],
+                    "interface_inputs": ["crates/core/**/*.rs"],
+                    "ast_early_cutoff": { "enabled": true, "languages": ["rust"] }
+                }
+            ]
+        }"#;
+        let bad_dag: DagSpec = serde_json::from_str(invalid_json).unwrap();
+        let err = bad_dag.validate_and_plan().unwrap_err();
+        assert!(matches!(
+            err,
+            DagError::InterfaceInputsWithoutDependency { ref step } if step == "orphan"
+        ));
     }
 }

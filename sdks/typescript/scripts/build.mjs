@@ -98,6 +98,7 @@ export interface StepInput {
   workdir?: string;
   depends_on?: string[];
   inputs?: string[];
+  interface_inputs?: string[];
   outputs?: string[];
   env_allowlist?: string[];
   cache_policy?: CachePolicy;

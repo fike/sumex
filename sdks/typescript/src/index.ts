@@ -18,7 +18,7 @@ export interface ScheduleSpec {
   interval_secs?: number;
 }
 
-/** Language-aware AST early cutoff configuration. */
+/** Sound upstream-interface AST early cutoff configuration (`depends_on` / `interface_inputs`). */
 export interface AstEarlyCutoffConfig {
   enabled: boolean;
   languages?: Array<"rust" | "typescript">;
@@ -44,7 +44,10 @@ export interface StepInput {
   command: string[];
   workdir?: string;
   depends_on?: string[];
+  /** Self-step input globs (always hashed by exact file bytes). */
   inputs?: string[];
+  /** Optional upstream dependency interface globs eligible for `AST_EARLY_CUTOFF` (requires `depends_on`). */
+  interface_inputs?: string[];
   outputs?: string[];
   env_allowlist?: string[];
   cache_policy?: CachePolicy;

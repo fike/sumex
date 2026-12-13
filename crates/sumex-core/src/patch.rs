@@ -32,6 +32,17 @@ pub struct FileDelta {
     pub content: Vec<u8>,
 }
 
+/// Scoped step input globs separating self-step inputs (always exact-byte hashed)
+/// from upstream dependency interface inputs (eligible for `AST_EARLY_CUTOFF`).
+#[derive(Debug, Clone, Copy)]
+pub struct ActionKeyInputs<'a> {
+    pub step_id: &'a str,
+    pub command: &'a [String],
+    pub workdir: &'a str,
+    pub self_inputs: &'a [String],
+    pub upstream_inputs: &'a [String],
+}
+
 /// Pre-scanned SHA-256 index of regular workspace files for fast action/AST key computation.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceFileIndex {
@@ -89,18 +100,35 @@ impl WorkspaceFileIndex {
         workdir: &str,
         input_globs: &[String],
     ) -> String {
-        let globset = build_globset(input_globs);
-        let mut hasher = Sha256::new();
-        hasher.update(step_id.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(workdir.as_bytes());
-        hasher.update(b"\0");
-        for arg in command {
-            hasher.update(arg.as_bytes());
-            hasher.update(b"\0");
-        }
+        self.compute_scoped_action_key(&ActionKeyInputs {
+            step_id,
+            command,
+            workdir,
+            self_inputs: input_globs,
+            upstream_inputs: &[],
+        })
+    }
+
+    /// Computes a deterministic exact action cache key over self-step inputs and any
+    /// upstream dependency interface inputs (both hashed by exact file bytes).
+    pub fn compute_scoped_action_key(&self, inputs: &ActionKeyInputs<'_>) -> String {
+        let self_globset = build_globset(inputs.self_inputs);
+        let upstream_globset = build_globset(inputs.upstream_inputs);
+        let mut hasher = init_action_hasher(None, inputs);
+        let mut upstream_entries: Vec<(&str, &str)> = Vec::new();
         for (path, fhash) in &self.files {
-            if input_globs.is_empty() || globset.is_match(path) {
+            if inputs.self_inputs.is_empty() || self_globset.is_match(path) {
+                hasher.update(path.as_bytes());
+                hasher.update(b"=");
+                hasher.update(fhash.as_bytes());
+                hasher.update(b"\n");
+            } else if !inputs.upstream_inputs.is_empty() && upstream_globset.is_match(path) {
+                upstream_entries.push((path.as_str(), fhash.as_str()));
+            }
+        }
+        if !upstream_entries.is_empty() {
+            hasher.update(b"\0upstream\0");
+            for (path, fhash) in upstream_entries {
                 hasher.update(path.as_bytes());
                 hasher.update(b"=");
                 hasher.update(fhash.as_bytes());
@@ -108,6 +136,63 @@ impl WorkspaceFileIndex {
             }
         }
         format!("sha256:{}", hex::encode(hasher.finalize()))
+    }
+
+    /// Computes a sound AST Early Cutoff action key separating self-step inputs
+    /// (always hashed by exact file bytes) from upstream dependency interface inputs
+    /// (hashed by `public_api_hash` when `enabled_languages` matches).
+    /// Returns `Ok(None)` when no upstream-only AST-eligible interface files exist.
+    pub fn compute_scoped_ast_action_key(
+        &mut self,
+        root: &Path,
+        inputs: &ActionKeyInputs<'_>,
+        enabled_languages: &[String],
+    ) -> Result<Option<String>, PatchError> {
+        if inputs.upstream_inputs.is_empty() {
+            return Ok(None);
+        }
+
+        let self_globset = build_globset(inputs.self_inputs);
+        let upstream_globset = build_globset(inputs.upstream_inputs);
+        let allowed_langs = resolve_allowed_languages(enabled_languages);
+
+        let mut hasher = init_action_hasher(Some(b"ast_v2\0"), inputs);
+        let mut upstream_entries: Vec<(String, String)> = Vec::new();
+        let mut has_ast_upstream = false;
+
+        for (rel_str, exact_hash) in &self.files {
+            if inputs.self_inputs.is_empty() || self_globset.is_match(rel_str) {
+                hasher.update(rel_str.as_bytes());
+                hasher.update(b"=");
+                hasher.update(exact_hash.as_bytes());
+                hasher.update(b"\n");
+            } else if upstream_globset.is_match(rel_str) {
+                let fhash = match crate::ast::AstLanguage::from_path(Path::new(rel_str)) {
+                    Some(lang) if allowed_langs.contains(&lang) => {
+                        has_ast_upstream = true;
+                        cached_or_compute_ast_hash(&mut self.ast_cache, root, rel_str, lang)?
+                    }
+                    _ => exact_hash.clone(),
+                };
+                upstream_entries.push((rel_str.clone(), fhash));
+            }
+        }
+
+        if !has_ast_upstream {
+            return Ok(None);
+        }
+
+        hasher.update(b"\0upstream\0");
+        for (rel_str, fhash) in upstream_entries {
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"=");
+            hasher.update(fhash.as_bytes());
+            hasher.update(b"\n");
+        }
+        Ok(Some(format!(
+            "ast_sha256:{}",
+            hex::encode(hasher.finalize())
+        )))
     }
 
     /// Computes an AST Early Cutoff action key, reusing cached public-API hashes across steps.
@@ -121,44 +206,25 @@ impl WorkspaceFileIndex {
         enabled_languages: &[String],
     ) -> Result<String, PatchError> {
         let globset = build_globset(input_globs);
-        let allowed_langs: Vec<crate::ast::AstLanguage> = if enabled_languages.is_empty() {
-            vec![
-                crate::ast::AstLanguage::Rust,
-                crate::ast::AstLanguage::TypeScript,
-                crate::ast::AstLanguage::Tsx,
-            ]
-        } else {
-            enabled_languages
-                .iter()
-                .flat_map(|n| crate::ast::AstLanguage::enabled_for(n).iter().copied())
-                .collect()
-        };
+        let allowed_langs = resolve_allowed_languages(enabled_languages);
 
-        let mut hasher = Sha256::new();
-        hasher.update(b"ast_v1\0");
-        hasher.update(step_id.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(workdir.as_bytes());
-        hasher.update(b"\0");
-        for arg in command {
-            hasher.update(arg.as_bytes());
-            hasher.update(b"\0");
-        }
+        let mut hasher = init_action_hasher(
+            Some(b"ast_v1\0"),
+            &ActionKeyInputs {
+                step_id,
+                command,
+                workdir,
+                self_inputs: input_globs,
+                upstream_inputs: &[],
+            },
+        );
         for (rel_str, exact_hash) in &self.files {
             if !input_globs.is_empty() && !globset.is_match(rel_str) {
                 continue;
             }
             let fhash = match crate::ast::AstLanguage::from_path(Path::new(rel_str)) {
                 Some(lang) if allowed_langs.contains(&lang) => {
-                    if let Some(cached) = self.ast_cache.get(rel_str) {
-                        cached.clone()
-                    } else {
-                        let bytes = std::fs::read(root.join(rel_str))?;
-                        let src = String::from_utf8_lossy(&bytes);
-                        let computed = format!("ast:{}", crate::ast::public_api_hash(lang, &src));
-                        self.ast_cache.insert(rel_str.clone(), computed.clone());
-                        computed
-                    }
+                    cached_or_compute_ast_hash(&mut self.ast_cache, root, rel_str, lang)?
                 }
                 _ => exact_hash.clone(),
             };
@@ -168,6 +234,53 @@ impl WorkspaceFileIndex {
             hasher.update(b"\n");
         }
         Ok(format!("ast_sha256:{}", hex::encode(hasher.finalize())))
+    }
+}
+
+fn cached_or_compute_ast_hash(
+    ast_cache: &mut BTreeMap<String, String>,
+    root: &Path,
+    rel_str: &str,
+    lang: crate::ast::AstLanguage,
+) -> Result<String, PatchError> {
+    if let Some(cached) = ast_cache.get(rel_str) {
+        return Ok(cached.clone());
+    }
+    let bytes = std::fs::read(root.join(rel_str))?;
+    let src = String::from_utf8_lossy(&bytes);
+    let computed = format!("ast:{}", crate::ast::public_api_hash(lang, &src));
+    ast_cache.insert(rel_str.to_string(), computed.clone());
+    Ok(computed)
+}
+
+fn init_action_hasher(domain_tag: Option<&[u8]>, inputs: &ActionKeyInputs<'_>) -> Sha256 {
+    let mut hasher = Sha256::new();
+    if let Some(tag) = domain_tag {
+        hasher.update(tag);
+    }
+    hasher.update(inputs.step_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(inputs.workdir.as_bytes());
+    hasher.update(b"\0");
+    for arg in inputs.command {
+        hasher.update(arg.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher
+}
+
+fn resolve_allowed_languages(enabled_languages: &[String]) -> Vec<crate::ast::AstLanguage> {
+    if enabled_languages.is_empty() {
+        vec![
+            crate::ast::AstLanguage::Rust,
+            crate::ast::AstLanguage::TypeScript,
+            crate::ast::AstLanguage::Tsx,
+        ]
+    } else {
+        enabled_languages
+            .iter()
+            .flat_map(|n| crate::ast::AstLanguage::enabled_for(n).iter().copied())
+            .collect()
     }
 }
 
@@ -290,6 +403,28 @@ impl VirtualWorkspace {
             workdir,
             input_globs,
         ))
+    }
+
+    /// Computes a deterministic exact action cache key separating self and upstream inputs.
+    pub fn compute_scoped_action_key(
+        &self,
+        inputs: &ActionKeyInputs<'_>,
+    ) -> Result<String, PatchError> {
+        Ok(WorkspaceFileIndex::scan(&self.root)?.compute_scoped_action_key(inputs))
+    }
+
+    /// Computes a sound AST Early Cutoff action key separating self-step inputs
+    /// (exact bytes) from upstream dependency interface inputs (AST public API signatures).
+    pub fn compute_scoped_ast_action_key(
+        &self,
+        inputs: &ActionKeyInputs<'_>,
+        enabled_languages: &[String],
+    ) -> Result<Option<String>, PatchError> {
+        WorkspaceFileIndex::scan(&self.root)?.compute_scoped_ast_action_key(
+            &self.root,
+            inputs,
+            enabled_languages,
+        )
     }
 
     /// Computes an AST Early Cutoff action key that hashes supported source files
@@ -713,5 +848,211 @@ mod tests {
         assert!(is_git_repo(bare.path()));
         assert!(!ws_bare.initial_index.files().is_empty());
         assert!(ws_bare.initial_index.files().contains_key("sub/src/lib.rs"));
+    }
+
+    #[test]
+    fn ast_action_key_enforces_exact_bytes_on_self_inputs_and_ast_on_upstream_only() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("crates/core/src")).unwrap();
+        std::fs::create_dir_all(base.path().join("crates/app/src")).unwrap();
+        std::fs::write(
+            base.path().join("crates/core/src/lib.rs"),
+            "pub fn add(a: u32, b: u32) -> u32 { a + b }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.path().join("crates/app/src/lib.rs"),
+            "pub fn run() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(base.path().join("crates/core/README.txt"), "v1\n").unwrap();
+
+        let ws1 = VirtualWorkspace::materialize(Some(base.path()), "", "", &[]).unwrap();
+
+        // 1. Self inputs only (empty upstream): ast_action_key MUST be None!
+        let self_only_inputs = ActionKeyInputs {
+            step_id: "core-test",
+            command: &["cargo".into(), "test".into()],
+            workdir: ".",
+            self_inputs: &["crates/core/**/*.rs".into()],
+            upstream_inputs: &[],
+        };
+        assert_eq!(
+            ws1.compute_scoped_ast_action_key(&self_only_inputs, &["rust".into()])
+                .unwrap(),
+            None
+        );
+
+        // 2. Overlapping self + upstream on the same file: self wins -> ast_action_key MUST be None!
+        let overlap_inputs = ActionKeyInputs {
+            step_id: "overlap",
+            command: &["cargo".into(), "test".into()],
+            workdir: ".",
+            self_inputs: &["crates/**/*.rs".into()],
+            upstream_inputs: &["crates/core/**/*.rs".into()],
+        };
+        assert_eq!(
+            ws1.compute_scoped_ast_action_key(&overlap_inputs, &["rust".into()])
+                .unwrap(),
+            None
+        );
+
+        // 3. Disjoint self (`crates/app/**/*.rs`) + upstream (`crates/core/**`):
+        let app_inputs = ActionKeyInputs {
+            step_id: "app-test",
+            command: &["cargo".into(), "test".into()],
+            workdir: ".",
+            self_inputs: &["crates/app/**/*.rs".into()],
+            upstream_inputs: &["crates/core/**".into()],
+        };
+        let exact1 = ws1.compute_scoped_action_key(&app_inputs).unwrap();
+        let ast1 = ws1
+            .compute_scoped_ast_action_key(&app_inputs, &["rust".into()])
+            .unwrap()
+            .expect("upstream .rs file should yield AST key");
+        assert!(ast1.starts_with("ast_sha256:"));
+
+        // 3a. Upstream Rust body-only change: exact key changes, AST key stays identical!
+        let ws_upstream_body = VirtualWorkspace::materialize(
+            Some(base.path()),
+            "",
+            "",
+            &[FileDelta {
+                path: "crates/core/src/lib.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"pub fn add(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            ws_upstream_body
+                .compute_scoped_action_key(&app_inputs)
+                .unwrap(),
+            exact1
+        );
+        assert_eq!(
+            ws_upstream_body
+                .compute_scoped_ast_action_key(&app_inputs, &["rust".into()])
+                .unwrap(),
+            Some(ast1.clone())
+        );
+
+        // 3b. Self Rust body-only change (broken body!): BOTH exact key AND AST key MUST change!
+        let ws_self_body = VirtualWorkspace::materialize(
+            Some(base.path()),
+            "",
+            "",
+            &[FileDelta {
+                path: "crates/app/src/lib.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"pub fn run() -> u32 { BROKEN_BODY }\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            ws_self_body.compute_scoped_action_key(&app_inputs).unwrap(),
+            exact1
+        );
+        assert_ne!(
+            ws_self_body
+                .compute_scoped_ast_action_key(&app_inputs, &["rust".into()])
+                .unwrap(),
+            Some(ast1.clone())
+        );
+
+        // 3c. Upstream Rust public signature change: BOTH exact key AND AST key MUST change!
+        let ws_upstream_sig = VirtualWorkspace::materialize(
+            Some(base.path()),
+            "",
+            "",
+            &[FileDelta {
+                path: "crates/core/src/lib.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"pub fn add(a: u64, b: u64) -> u64 { a + b }\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            ws_upstream_sig
+                .compute_scoped_ast_action_key(&app_inputs, &["rust".into()])
+                .unwrap(),
+            Some(ast1.clone())
+        );
+
+        // 3d. Upstream non-AST file (`README.txt`) change: AST key MUST change!
+        let ws_upstream_txt = VirtualWorkspace::materialize(
+            Some(base.path()),
+            "",
+            "",
+            &[FileDelta {
+                path: "crates/core/README.txt".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"v2\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            ws_upstream_txt
+                .compute_scoped_ast_action_key(&app_inputs, &["rust".into()])
+                .unwrap(),
+            Some(ast1)
+        );
+
+        // 4. Upstream with only non-AST files returns Ok(None)
+        let txt_only_inputs = ActionKeyInputs {
+            step_id: "txt-only",
+            command: &["cat".into()],
+            workdir: ".",
+            self_inputs: &["crates/app/**/*.rs".into()],
+            upstream_inputs: &["crates/core/README.txt".into()],
+        };
+        assert_eq!(
+            ws1.compute_scoped_ast_action_key(&txt_only_inputs, &["rust".into()])
+                .unwrap(),
+            None
+        );
+
+        // 5. TypeScript & TSX upstream files under `languages: ["typescript"]`
+        std::fs::create_dir_all(base.path().join("packages/ui/src")).unwrap();
+        std::fs::write(
+            base.path().join("packages/ui/src/Button.tsx"),
+            "export const Button = ({ label }: { label: string }): JSX.Element => <button>{label}</button>;\n",
+        )
+        .unwrap();
+        let ws_tsx1 = VirtualWorkspace::materialize(Some(base.path()), "", "", &[]).unwrap();
+        let tsx_inputs = ActionKeyInputs {
+            step_id: "web-e2e",
+            command: &["npm".into(), "test".into()],
+            workdir: ".",
+            self_inputs: &["crates/app/**/*.rs".into()],
+            upstream_inputs: &["packages/ui/**/*.tsx".into()],
+        };
+        let tsx_exact1 = ws_tsx1.compute_scoped_action_key(&tsx_inputs).unwrap();
+        let tsx_ast1 = ws_tsx1
+            .compute_scoped_ast_action_key(&tsx_inputs, &["typescript".into()])
+            .unwrap()
+            .expect("upstream .tsx under typescript language should yield AST key");
+
+        let ws_tsx2 = VirtualWorkspace::materialize(
+            Some(base.path()),
+            "",
+            "",
+            &[FileDelta {
+                path: "packages/ui/src/Button.tsx".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"export const Button = ({ label }: { label: string }): JSX.Element => <span className=\"btn\">{label}</span>;\n".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            ws_tsx2.compute_scoped_action_key(&tsx_inputs).unwrap(),
+            tsx_exact1
+        );
+        assert_eq!(
+            ws_tsx2
+                .compute_scoped_ast_action_key(&tsx_inputs, &["typescript".into()])
+                .unwrap(),
+            Some(tsx_ast1)
+        );
     }
 }
