@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Default code owners for pull requests targeting main.
+# https://docs.github.com/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+* @fike

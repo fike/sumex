@@ -31,3 +31,12 @@ updates:
     labels:
       - "area:containers"
       - "kind:security"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "area:governance"
+      - "kind:security"

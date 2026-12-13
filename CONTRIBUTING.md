@@ -1,17 +1,36 @@
 # Contributing to Sumex (TDD Workflow)
 
-Sumex follows an **Issue-First**, strict **Test-Driven Development (TDD)** loop — optimized for both human developers (`sumex watch`) and autonomous AI agents (MCP `submit_patch`).
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
-## Issue-First Workflow
-1. **Open or Link an Issue First:** Before starting any feature, bugfix, governance, or documentation change, ensure a tracking GitHub Issue exists defining scope and acceptance criteria.
-2. **Traceable Branches & PRs:** Reference the issue in your pull request description (`Closes #N` or `Refs #N`) and keep each PR scoped to that single issue.
+Welcome! Sumex follows **The Apache Way**, **OpenSSF Best Practices**, an **Issue-First**, strict **Test-Driven Development (TDD)** loop, and an **Agentic-First Software Engineering** workflow compatible with all major AI Code Agents (Antigravity/Gemini CLI, Claude Code, Cursor, GitHub Copilot, OpenAI Codex, OpenCode, and others).
 
-## Red -> Green -> Refactor Loop
+## 1. Licensing & Developer Certificate of Origin (DCO)
+
+All contributions—whether authored by humans, AI Code Agents, or both—are licensed under the **Apache License, Version 2.0** ([LICENSE](./LICENSE)).
+- Every source file, script, workflow, and `SKILL.md` must carry `SPDX-License-Identifier: Apache-2.0` (or `license: Apache-2.0` in YAML frontmatter).
+- Sign off every commit (`git commit -s`) certifying compliance with the [Developer Certificate of Origin (DCO) v1.1](https://developercertificate.org/).
+- Dependencies must pass `cargo deny check` ([`deny.toml`](./deny.toml)); copyleft (`GPL`, `AGPL`, `LGPL`) or source-available (`SSPL`, `Elastic-2.0`, `BSL`) crates are strictly forbidden.
+
+## 2. Issue-First Workflow & RFCs
+
+Follow [`GOVERNANCE.md`](./GOVERNANCE.md) and [`ROADMAP.md`](./ROADMAP.md) for project-wide governance and issue tracking:
+1. **Open or Link an English Issue First:** Open or claim an issue via [`.github/ISSUE_TEMPLATE/`](./.github/ISSUE_TEMPLATE/) before starting non-trivial feature, bugfix, governance, or documentation work. *(Never report suspected security vulnerabilities in public issues—follow [`SECURITY.md`](./SECURITY.md).)*
+2. **RFCs for Design Decisions:** Major architectural additions, runner tiers, protocol/DSL changes, or policy shifts require updating or authoring an RFC in [`docs/`](./docs/) before or alongside implementation.
+3. **Traceable Branches & PRs:** Reference the issue in your pull request description (`Closes #<id>` or `Refs #<id>`) using [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) and keep each PR scoped to that single topic.
+
+## 3. Red -> Green -> Refactor Loop
+
 1. **RED:** Write a failing unit or integration test describing the desired behavior first. Run `cargo test --workspace --locked` (or `sumex run` / MCP `submit_patch`) and confirm it fails for the right reason.
 2. **GREEN:** Write the minimal production code required to make the test pass.
 3. **REFACTOR:** Clean up while keeping all tests green.
 
-## Atomic Commits & Pull Request Granularity
+## 4. Mandatory Automated Testing & Coverage Policy
+
+- **New Functionality Policy:** Every contribution adding functionality, DSL options, runner backends, distillers, policy checks, or server endpoints **MUST** include automated unit or integration tests in the same PR.
+- **Bug-Fix Regression Policy:** Every bug fix **MUST** include an automated regression test reproducing the defect.
+- **Statement Coverage Gate (`>= 80%`):** Workspace line coverage measured by `cargo llvm-cov --workspace --summary-only --fail-under-lines 80` **MUST** remain at or above `80%`.
+
+## 5. Atomic Commits & Pull Request Granularity
 
 Sumex maintains a bisectable, reviewable Git history using small pull requests composed of curated atomic commits:
 
@@ -21,25 +40,31 @@ Sumex maintains a bisectable, reviewable Git history using small pull requests c
 4. **Separate PRs for Pre-Existing Bugfixes:** When working on a feature uncovers an unrelated pre-existing bug or refactor need, land that fix in its own dedicated small PR rather than bundling it into the feature PR.
 5. **No Review-Noise Commits:** During review, fold fixes into the relevant atomic commit using `git commit --fixup <sha>` and `git rebase -i --autosquash` instead of appending `"fix lint"` or `"address review"` commits.
 
-## Mandatory Quality Gates (enforced in `.sumex/pipeline.ts`)
-Every Pull Request must pass all automated Sumex CI checks:
-- `fmt`: `cargo fmt --all -- --check`
-- `check`: `cargo check --workspace --message-format=json` (with AST Early Cutoff)
-- `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
-- `test-unit`: `cargo test --workspace --lib`
-- `test-e2e`: `cargo test --workspace --tests`
-- `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
-- `test-mutation-core`: `cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
-- `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
-- `sast-uirapia`: `uirapia scan .` (0 findings `>= high`, zero hardcoded secrets/keys)
-- `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
-- `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
-- `audit-rustsec`: `cargo audit` (RustSec advisory database check)
+## 6. Mandatory Quality Gates & Two-Plane Hybrid CI/CD Architecture
 
-## AI Agent Harness (`AGENTS.md` & `.agents/`)
+Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
+- **Sumex Speculative Plane ([`.sumex/pipeline.ts`](./.sumex/pipeline.ts)):** Executes every PR and scheduled/release gate via `sumex run`, `sumex watch`, MCP `submit_patch`, and the `sumex-server` GitHub App poller:
+  - `fmt`: `cargo fmt --all -- --check`
+  - `check`: `cargo check --workspace --message-format=json` (with AST Early Cutoff)
+  - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
+  - `test-unit`: `cargo test --workspace --lib`
+  - `test-e2e`: `cargo test --workspace --tests`
+  - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
+  - `test-mutation-core`: `cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
+  - `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
+  - `sast-uirapia`: `uirapia scan .` (`0` findings `>= high`, zero hardcoded secrets/keys)
+  - `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
+  - `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
+  - `audit-rustsec`: `cargo audit` (alongside `cargo deny check` via [`deny.toml`](./deny.toml))
+  - `ossf-scorecard` *(scheduled)*: `./deploy/scripts/run-scorecard.sh`
+- **Thin GitHub-Hosted OIDC Attestation Plane ([`.github/workflows/`](./.github/workflows/)):** Runs SHA-pinned OpenSSF Scorecard (`scorecard.yml`) and CodeQL (`codeql.yml`) workflows for GitHub Security tab & Scorecard OIDC integration without duplicating Rust build/test minutes.
+
+## 7. AI Agent Harness (`AGENTS.md` & `.agents/`)
+
 - **Single Source of Truth:** Edit `AGENTS.md`, `crates/AGENTS.md`, or `.agents/` and run `./deploy/scripts/sync-agents.sh` to regenerate `CLAUDE.md`, `.claude/`, `.cursor/`, `.vscode/mcp.json`, `.mcp.json`, and `.github/{agents,copilot-instructions.md}`. Never hand-edit generated adapter files.
 
-## Policy Guardrails (`sumex-policy`)
+## 8. Policy Guardrails (`sumex-policy`)
+
 - **Secret Leak Hard Block:** Diffs containing credential patterns (AWS keys, GitHub PATs, PEM headers, API tokens) are blocked pre-execution (`BLOCKED_BY_POLICY`). Construct dummy test tokens dynamically (e.g. via `format!`) rather than embedding literals.
 - **Test Integrity Delta:** Removing assertions (`assert*`, `expect`) or adding lint/test suppressions (`#[allow(...)]`, `#[ignore]`) escalates the PR to `HUMAN_REVIEW_REQUIRED`.
 - **Opt-in TDD Gate (`require_tests_on_src_change`):** When enabled on `PolicyEngine` (library-configurable; disabled by default in `sumex-server` `v0.1.0`), production code changes under `src/` without accompanying tests are flagged with `MISSING_TESTS_FOR_CODE_CHANGE`, complemented in CI by `>= 80%` line coverage and mutation testing.
