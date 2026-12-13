@@ -702,6 +702,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn wait_for_pid_reaped_or_zombie(pid: u32) -> bool {
+        let proc_path = PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..40 {
+            if !proc_path.exists() {
+                return true;
+            }
+            if let Ok(stat) = std::fs::read_to_string(proc_path.join("stat"))
+                && stat.contains(") Z ")
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn process_group_cleanup_kills_background_daemon_and_prevents_pipe_hang() {
         let dir = tempfile::tempdir().unwrap();
@@ -729,23 +746,8 @@ mod tests {
             .expect("background pid printed");
         assert!(bg_pid > 1);
 
-        let proc_path = PathBuf::from(format!("/proc/{bg_pid}"));
-        let mut reaped_or_dead = false;
-        for _ in 0..40 {
-            if !proc_path.exists() {
-                reaped_or_dead = true;
-                break;
-            }
-            if let Ok(stat) = std::fs::read_to_string(proc_path.join("stat"))
-                && stat.contains(") Z ")
-            {
-                reaped_or_dead = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         assert!(
-            reaped_or_dead,
+            wait_for_pid_reaped_or_zombie(bg_pid).await,
             "background daemon pid {bg_pid} survived step completion"
         );
 
@@ -797,14 +799,10 @@ mod tests {
         if let Ok(raw) = std::fs::read_to_string(&pid_file)
             && let Ok(timed_bg) = raw.trim().parse::<u32>()
         {
-            let timed_proc = PathBuf::from(format!("/proc/{timed_bg}"));
-            for _ in 0..40 {
-                if !timed_proc.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(!timed_proc.exists());
+            assert!(
+                wait_for_pid_reaped_or_zombie(timed_bg).await,
+                "timed-out background pid {timed_bg} survived timeout cleanup"
+            );
         }
     }
 }
