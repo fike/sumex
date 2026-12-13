@@ -9,6 +9,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REMOTE="${SUMEX_PAGES_REMOTE:-git@github.com:fike/sumex.git}"
 BRANCH="${SUMEX_PAGES_BRANCH:-gh-pages}"
+GIT_AUTHOR_NAME="${SUMEX_GIT_AUTHOR_NAME:-Sumex CI}"
+GIT_AUTHOR_EMAIL="${SUMEX_GIT_AUTHOR_EMAIL:-sumex-ci@users.noreply.github.com}"
 DRY_RUN=false
 
 for arg in "$@"; do
@@ -32,8 +34,9 @@ STAGE_DIR="${TMP_DIR}/site"
 
 cd "$STAGE_DIR"
 git init -q -b "$BRANCH"
-git config user.name "Sumex CI"
-git config user.email "sumex-ci@users.noreply.github.com"
+git config user.name "$GIT_AUTHOR_NAME"
+git config user.email "$GIT_AUTHOR_EMAIL"
+git config commit.gpgsign false
 git add -A
 NEW_TREE="$(git write-tree)"
 

@@ -126,11 +126,20 @@ if [[ "$dry_out" != *"dry-run: built gh-pages tree "* ]]; then
 fi
 
 git init -q --bare "$BARE_REMOTE"
-SUMEX_PAGES_REMOTE="$BARE_REMOTE" "${ROOT_DIR}/deploy/scripts/publish-gh-pages.sh"
+SUMEX_PAGES_REMOTE="$BARE_REMOTE" \
+  SUMEX_GIT_AUTHOR_NAME="Test Bot" \
+  SUMEX_GIT_AUTHOR_EMAIL="12345+test[bot]@users.noreply.github.com" \
+  "${ROOT_DIR}/deploy/scripts/publish-gh-pages.sh"
 
 COMMIT_COUNT="$(git --git-dir="$BARE_REMOTE" rev-list --count refs/heads/gh-pages)"
 if [[ "$COMMIT_COUNT" != "1" ]]; then
   echo "error: expected 1 orphan commit on gh-pages, got ${COMMIT_COUNT}" >&2
+  exit 1
+fi
+
+COMMIT_AUTHOR="$(git --git-dir="$BARE_REMOTE" log -1 --format="%an <%ae>" refs/heads/gh-pages)"
+if [[ "$COMMIT_AUTHOR" != "Test Bot <12345+test[bot]@users.noreply.github.com>" ]]; then
+  echo "error: expected gh-pages author 'Test Bot <12345+test[bot]@users.noreply.github.com>', got '${COMMIT_AUTHOR}'" >&2
   exit 1
 fi
 
@@ -140,7 +149,7 @@ grep -qx "index.html" <<< "$PAGES_FILES"
 grep -qx "docs/index.html" <<< "$PAGES_FILES"
 
 FIRST_SHA="$(git --git-dir="$BARE_REMOTE" rev-parse refs/heads/gh-pages)"
-SECOND_OUT="$(SUMEX_PAGES_REMOTE="$BARE_REMOTE" "${ROOT_DIR}/deploy/scripts/publish-gh-pages.sh")"
+SECOND_OUT="$(SUMEX_PAGES_REMOTE="$BARE_REMOTE" SUMEX_GIT_AUTHOR_NAME="Test Bot" SUMEX_GIT_AUTHOR_EMAIL="12345+test[bot]@users.noreply.github.com" "${ROOT_DIR}/deploy/scripts/publish-gh-pages.sh")"
 echo "$SECOND_OUT"
 SECOND_SHA="$(git --git-dir="$BARE_REMOTE" rev-parse refs/heads/gh-pages)"
 
