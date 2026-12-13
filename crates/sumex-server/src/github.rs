@@ -99,6 +99,8 @@ struct GhPullRequest {
     number: u64,
     title: String,
     head: GhPrHead,
+    #[serde(default)]
+    base: Option<GhPrBase>,
     user: Option<GhUser>,
 }
 
@@ -110,8 +112,17 @@ struct GhPrHead {
 }
 
 #[derive(Debug, Deserialize)]
+struct GhPrBase {
+    sha: String,
+    #[serde(default, rename = "ref")]
+    git_ref: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GhUser {
     login: String,
+    #[serde(default, rename = "type")]
+    user_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +223,7 @@ pub struct GitHubPoller {
     installation_tokens: RwLock<HashMap<String, CachedInstallationToken>>,
     per_step_checks: bool,
     details_base_url: Option<String>,
+    bot_actors: Vec<String>,
     pub telemetry: RwLock<PollerTelemetry>,
 }
 
@@ -249,6 +261,7 @@ impl GitHubPoller {
             installation_tokens: RwLock::new(HashMap::new()),
             per_step_checks: false,
             details_base_url: None,
+            bot_actors: Vec::new(),
             telemetry: RwLock::new(PollerTelemetry {
                 auth_mode,
                 monitored_repos: monitored,
@@ -268,6 +281,12 @@ impl GitHubPoller {
         self.details_base_url = base_url
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
+        self
+    }
+
+    /// Configures GitHub login patterns (exact or glob) treated as AI agent/bot actors.
+    pub fn with_bot_actors(mut self, actors: Vec<String>) -> Self {
+        self.bot_actors = actors;
         self
     }
 
@@ -705,30 +724,36 @@ impl GitHubPoller {
             .await;
 
         let token = self.resolve_auth_token(repo).await.ok().flatten();
-        let mirror_path =
-            match self.sync_repo_mirror(repo, pr.number, &pr.head.sha, token.as_deref()) {
-                Ok(p) => p,
-                Err(e) => {
-                    // Allow retry on next poll if mirror fetch failed transiently
-                    self.seen_shas
-                        .write()
-                        .await
-                        .remove(&(repo.to_string(), pr.head.sha.clone()));
-                    self.persist_cursors().await;
-                    self.report_runner_error(repo, pr.number, &pr.head.sha, check_run_id, &e)
-                        .await;
-                    return Err(e);
-                }
-            };
+        let prep_res: Result<(PathBuf, String)> = (|| {
+            let mirror_path =
+                self.sync_repo_mirror(repo, pr.number, &pr.head.sha, token.as_deref())?;
+            let diff = self.compute_pr_diff(repo, pr, &mirror_path, token.as_deref())?;
+            Ok((mirror_path, diff))
+        })();
+        let (mirror_path, unified_diff) = match prep_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Allow retry on next poll if mirror fetch or PR diff computation failed transiently
+                self.seen_shas
+                    .write()
+                    .await
+                    .remove(&(repo.to_string(), pr.head.sha.clone()));
+                self.persist_cursors().await;
+                self.report_runner_error(repo, pr.number, &pr.head.sha, check_run_id, &e)
+                    .await;
+                return Err(e);
+            }
+        };
 
         let author = pr
             .user
             .as_ref()
             .map(|u| u.login.clone())
             .unwrap_or_else(|| "github-user".into());
+        let actor_kind = classify_pr_actor(pr.user.as_ref(), &self.bot_actors);
 
         let actor = AuditActor {
-            kind: "HUMAN".into(),
+            kind: actor_kind.into(),
             identity: author,
             model_name: None,
             model_version: None,
@@ -745,13 +770,13 @@ impl GitHubPoller {
                 PatchSubmission {
                     repo_id: mirror_path.to_string_lossy().to_string(),
                     base_commit: pr.head.sha.clone(),
-                    unified_diff: String::new(),
+                    unified_diff,
                     extra_files: vec![],
                     actor,
                     target_steps: vec![],
                     stages: vec![sumex_core::Stage::PrePr],
                     speculative_queue: false,
-                    preapplied_diff: false,
+                    preapplied_diff: true,
                 },
             )
             .await;
@@ -1367,6 +1392,125 @@ impl GitHubPoller {
         }
 
         Ok(mirror_dir)
+    }
+
+    fn ensure_commit_in_mirror(
+        &self,
+        repo: &str,
+        mirror_dir: &Path,
+        sha: &str,
+        git_ref: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<()> {
+        if !is_safe_git_rev(sha) {
+            anyhow::bail!("unsafe git revision '{sha}' for {repo}");
+        }
+        let commit_obj = format!("{sha}^{{commit}}");
+        let check = Command::new("git")
+            .args(["cat-file", "-e", &commit_obj])
+            .current_dir(mirror_dir)
+            .output()?;
+        if check.status.success() {
+            return Ok(());
+        }
+
+        let (_, auth_url) = build_remote_urls(&self.config.git_clone_base_url, repo, token);
+        let mut last_stderr = Vec::new();
+        let fetch_sha = Command::new("git")
+            .args(["fetch", "--quiet", &auth_url, sha])
+            .current_dir(mirror_dir)
+            .output()?;
+        if !fetch_sha.status.success() {
+            last_stderr = fetch_sha.stderr;
+            if let Some(branch) = git_ref.filter(|r| is_safe_git_rev(r)) {
+                let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+                let fetch_branch = Command::new("git")
+                    .args(["fetch", "--quiet", &auth_url, &refspec])
+                    .current_dir(mirror_dir)
+                    .output()?;
+                if !fetch_branch.status.success() {
+                    last_stderr = fetch_branch.stderr;
+                }
+            }
+            let recheck = Command::new("git")
+                .args(["cat-file", "-e", &commit_obj])
+                .current_dir(mirror_dir)
+                .output()?;
+            if !recheck.status.success() {
+                let fetch_heads = Command::new("git")
+                    .args([
+                        "fetch",
+                        "--quiet",
+                        &auth_url,
+                        "+refs/heads/*:refs/remotes/origin/*",
+                    ])
+                    .current_dir(mirror_dir)
+                    .output()?;
+                if !fetch_heads.status.success() {
+                    last_stderr = fetch_heads.stderr;
+                }
+            }
+        }
+
+        let verify = Command::new("git")
+            .args(["cat-file", "-e", &commit_obj])
+            .current_dir(mirror_dir)
+            .output()?;
+        if !verify.status.success() {
+            let err_msg = sanitize_git_stderr(&last_stderr, &self.engine.secrets);
+            anyhow::bail!("failed to fetch base commit {sha} for {repo}: {err_msg}");
+        }
+        Ok(())
+    }
+
+    fn compute_pr_diff(
+        &self,
+        repo: &str,
+        pr: &GhPullRequest,
+        mirror_dir: &Path,
+        token: Option<&str>,
+    ) -> Result<String> {
+        let Some(base) = &pr.base else {
+            return Ok(String::new());
+        };
+        if base.sha.trim().is_empty() || base.sha == pr.head.sha {
+            return Ok(String::new());
+        }
+        if !is_safe_git_rev(&pr.head.sha) {
+            anyhow::bail!("unsafe PR head revision '{}' for {repo}", pr.head.sha);
+        }
+        self.ensure_commit_in_mirror(
+            repo,
+            mirror_dir,
+            &base.sha,
+            (!base.git_ref.is_empty()).then_some(base.git_ref.as_str()),
+            token,
+        )?;
+
+        let range = format!("{}...{}", base.sha, pr.head.sha);
+        let out = Command::new("git")
+            .args(["diff", &range])
+            .current_dir(mirror_dir)
+            .output()
+            .context("failed to spawn git diff for PR")?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+
+        // Unrelated histories have no merge-base for `A...B`; fall back to direct `A` vs `B`.
+        let fallback = Command::new("git")
+            .args(["diff", &base.sha, &pr.head.sha])
+            .current_dir(mirror_dir)
+            .output()
+            .context("failed to spawn fallback git diff for PR")?;
+        if fallback.status.success() {
+            return Ok(String::from_utf8_lossy(&fallback.stdout).into_owned());
+        }
+        let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets);
+        anyhow::bail!(
+            "git diff failed for PR #{} ({range}) in {repo}: {err_msg}",
+            pr.number
+        )
     }
 
     async fn post_commit_status(
@@ -2587,6 +2731,52 @@ fn truncate(s: &str, max_len: usize) -> String {
         .last()
         .unwrap_or(0);
     format!("{}...", &s[..end])
+}
+
+fn is_safe_git_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.contains("..")
+        && !rev.contains("@{")
+        && rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
+fn classify_pr_actor(user: Option<&GhUser>, configured_patterns: &[String]) -> &'static str {
+    let patterns: Vec<String> = configured_patterns
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if patterns.iter().any(|p| p == "*") {
+        return "AGENT";
+    }
+    let Some(u) = user else {
+        return "HUMAN";
+    };
+    if u.user_type
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("bot"))
+    {
+        return "AGENT";
+    }
+    let login_lower = u.login.trim().to_ascii_lowercase();
+    if login_lower.ends_with("[bot]") {
+        return "AGENT";
+    }
+    for pat in &patterns {
+        if pat.contains('*') || pat.contains('?') {
+            if let Ok(glob) = globset::Glob::new(pat)
+                && glob.compile_matcher().is_match(&login_lower)
+            {
+                return "AGENT";
+            }
+        } else if login_lower == *pat {
+            return "AGENT";
+        }
+    }
+    "HUMAN"
 }
 
 #[cfg(test)]
@@ -4084,6 +4274,520 @@ export default definePipeline({
             fallback_statuses
                 .iter()
                 .any(|s| s["context"] == "Sumex CI / lint" && s["state"] == "success")
+        );
+    }
+
+    #[tokio::test]
+    async fn github_pr_poller_enforces_policy_and_routes_high_risk_to_pool_b() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use sumex_runner::{RunnerError, SandboxRunner, StepExecutionOutput};
+
+        struct RecordingPoolRunner {
+            name: &'static str,
+            hits: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxRunner for RecordingPoolRunner {
+            fn backend_name(&self) -> &'static str {
+                self.name
+            }
+
+            async fn execute_step(
+                &self,
+                _workspace_root: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: b"ok\n".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: self.name.to_string(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/sec");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        let base_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "gh-sec",
+  steps: [step("check", { cache_policy: "disabled", command: ["sh", "-c", "true"] })]
+});"#;
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), base_pipeline).unwrap();
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn f() -> u32 { 1 }\n#[test]\nfn ok() { assert_eq!(f(), 1); }\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git_rev();
+
+        // PR 1: clean human PR -> Pool A warm runner, AUTO_MERGE
+        git(&["checkout", "-q", "-b", "pr-clean"]);
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn f() -> u32 { 1 + 0 }\n#[test]\nfn ok() { assert_eq!(f(), 1); }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "clean change"]);
+        let clean_sha = git_rev();
+
+        // PR 2: bot/agent PR touching `.sumex/pipeline.ts` -> PIPELINE_MODIFIED_BY_AGENT -> Pool B!
+        git(&["checkout", "-q", "-b", "pr-pipeline", &base_sha]);
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            format!("{base_pipeline}\n// modified by bot\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "bot edits pipeline"]);
+        let pipeline_sha = git_rev();
+
+        // PR 3: custom configured agent PR removing test assertions -> TEST_ASSERTIONS_REMOVED -> Pool B!
+        git(&["checkout", "-q", "-b", "pr-drop-assert", &base_sha]);
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "drop assertion"]);
+        let assert_sha = git_rev();
+
+        // PR 4: secret leak PR -> BLOCKED_BY_POLICY (0 Pool A and 0 Pool B executions!)
+        git(&["checkout", "-q", "-b", "pr-secret", &base_sha]);
+        let fake_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        std::fs::write(
+            repo_dir.join("src/secrets.rs"),
+            format!("pub const K: &str = \"{fake_aws}\";\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "leak key"]);
+        let secret_sha = git_rev();
+        git(&["checkout", "-q", "main"]);
+
+        let prs_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let comments: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+
+        let prs_r = prs_payload.clone();
+        let comments_r1 = comments.clone();
+        let comments_r2 = comments.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/sec/pulls",
+                get(move || {
+                    let prs = prs_r.clone();
+                    async move { Json(prs.lock().await.clone()) }
+                }),
+            )
+            .route(
+                "/repos/acme/sec/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({"id": 1}))) }),
+            )
+            .route(
+                "/repos/acme/sec/issues/{pr}/comments",
+                get(move || {
+                    let c = comments_r1.clone();
+                    async move { Json(c.lock().await.clone()) }
+                })
+                .post(move |Json(mut v): Json<Value>| {
+                    let c = comments_r2.clone();
+                    async move {
+                        v["id"] = serde_json::json!(1);
+                        v["html_url"] =
+                            serde_json::json!("https://github.com/acme/sec/pull/1#issuecomment-1");
+                        c.lock().await.push(v.clone());
+                        (StatusCode::CREATED, Json(v))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/sec/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({"id": 1}))) }),
+            )
+            .route(
+                "/repos/acme/sec/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({"id": 1}))) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pool_a_hits = Arc::new(AtomicUsize::new(0));
+        let pool_b_hits = Arc::new(AtomicUsize::new(0));
+        let tiered_runner = Arc::new(crate::cluster::TieredClusterRunner::new(
+            Arc::new(RecordingPoolRunner {
+                name: "pool_a_warm",
+                hits: pool_a_hits.clone(),
+            }),
+            Some(Arc::new(RecordingPoolRunner {
+                name: "pool_b_kata",
+                hits: pool_b_hits.clone(),
+            })),
+        ));
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            tiered_runner,
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/sec".into()],
+                token: Some("pat_sec".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        )
+        .with_bot_actors(vec!["custom-agent-*".into()]);
+
+        // 1. Clean human PR -> Pool A (1 hit), Pool B (0 hits), AUTO_MERGE
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 10,
+            "title": "Clean PR",
+            "head": { "sha": clean_sha, "ref": "pr-clean" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "fike", "type": "User" }
+        })];
+        poller.poll_repo("acme/sec").await.unwrap();
+        let tel1 = poller.telemetry.read().await.clone();
+        assert_eq!(
+            tel1.evaluated_prs.len(),
+            1,
+            "comments={:?}",
+            *comments.lock().await
+        );
+        assert_eq!(pool_a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pool_b_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Bot PR touching `.sumex/pipeline.ts` -> PIPELINE_MODIFIED_BY_AGENT -> Pool B!
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 11,
+            "title": "Bot pipeline edit",
+            "head": { "sha": pipeline_sha, "ref": "pr-pipeline" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "dependabot[bot]", "type": "Bot" }
+        })];
+        poller.poll_repo("acme/sec").await.unwrap();
+        assert_eq!(pool_b_hits.load(Ordering::SeqCst), 1);
+        let run11_id = poller.telemetry.read().await.evaluated_prs[1]
+            .run_id
+            .clone();
+        let run11 = engine.get_run(&run11_id).await.unwrap().unwrap();
+        assert!(
+            run11
+                .policy
+                .violations
+                .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
+        );
+        assert_eq!(run11.policy.risk_level, sumex_policy::RiskLevel::High);
+
+        // 3. Configured agent PR removing assertions -> TEST_ASSERTIONS_REMOVED -> Pool B!
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 12,
+            "title": "Drop assertion PR",
+            "head": { "sha": assert_sha, "ref": "pr-drop-assert" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "custom-agent-1", "type": "User" }
+        })];
+        poller.poll_repo("acme/sec").await.unwrap();
+        assert_eq!(pool_b_hits.load(Ordering::SeqCst), 2);
+        let run12_id = poller.telemetry.read().await.evaluated_prs[2]
+            .run_id
+            .clone();
+        let run12 = engine.get_run(&run12_id).await.unwrap().unwrap();
+        assert!(
+            run12
+                .policy
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 4. Secret leak PR -> BLOCKED_BY_POLICY (no Pool A or Pool B execution!)
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 13,
+            "title": "Secret leak PR",
+            "head": { "sha": secret_sha, "ref": "pr-secret" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "fike", "type": "User" }
+        })];
+        poller.poll_repo("acme/sec").await.unwrap();
+        assert_eq!(pool_a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pool_b_hits.load(Ordering::SeqCst), 2);
+        let tel = poller.telemetry.read().await.clone();
+        assert_eq!(tel.evaluated_prs[3].state, "BLOCKED_BY_POLICY");
+        let run13 = engine
+            .get_run(&tel.evaluated_prs[3].run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run13.policy.decision, sumex_policy::PolicyDecision::Block);
+        assert!(
+            run13
+                .policy
+                .violations
+                .contains(&"SECRET_LEAK_AWS_KEY".to_string())
+        );
+    }
+
+    #[test]
+    fn classify_pr_actor_and_git_rev_safety_work() {
+        assert!(!is_safe_git_rev(""));
+        assert!(!is_safe_git_rev("--upload-pack=evil"));
+        assert!(!is_safe_git_rev("main..feat"));
+        assert!(!is_safe_git_rev("HEAD@{0}"));
+        assert!(!is_safe_git_rev("feat branch"));
+        assert!(is_safe_git_rev("0123456789abcdef"));
+        assert!(is_safe_git_rev("feat/issue-64_fix.1"));
+
+        let human = GhUser {
+            login: "fike".into(),
+            user_type: Some("User".into()),
+        };
+        let gh_bot_type = GhUser {
+            login: "ci-runner".into(),
+            user_type: Some("Bot".into()),
+        };
+        let gh_bot_suffix = GhUser {
+            login: "renovate[bot]".into(),
+            user_type: None,
+        };
+        let custom_agent = GhUser {
+            login: "Claude-Code-Bot".into(),
+            user_type: Some("User".into()),
+        };
+
+        assert_eq!(classify_pr_actor(Some(&human), &[]), "HUMAN");
+        assert_eq!(classify_pr_actor(None, &[]), "HUMAN");
+        assert_eq!(classify_pr_actor(Some(&gh_bot_type), &[]), "AGENT");
+        assert_eq!(classify_pr_actor(Some(&gh_bot_suffix), &[]), "AGENT");
+        assert_eq!(
+            classify_pr_actor(Some(&custom_agent), &["claude-code-bot".into()]),
+            "AGENT"
+        );
+        assert_eq!(
+            classify_pr_actor(Some(&custom_agent), &["claude-*".into()]),
+            "AGENT"
+        );
+        assert_eq!(classify_pr_actor(None, &["*".into()]), "AGENT");
+    }
+
+    #[tokio::test]
+    async fn compute_pr_diff_handles_unrelated_histories_missing_base_and_new_remote_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/hist");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "hist",
+  steps: [step("ok", { command: ["sh", "-c", "true"] })]
+});"#,
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "main-1"]);
+        let main_sha1 = git_rev();
+
+        // Create an orphan branch with unrelated history (`git diff base...head` fails -> fallback `git diff base head`)
+        git(&["checkout", "--orphan", "orphan-pr"]);
+        std::fs::write(repo_dir.join("orphan.txt"), "hello orphan\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "orphan"]);
+        let orphan_sha = git_rev();
+        git(&["checkout", "-q", "main"]);
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/hist".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        let mirror = poller
+            .sync_repo_mirror("acme/hist", 1, &orphan_sha, None)
+            .unwrap();
+
+        // Same base and head -> empty diff
+        let same_pr = GhPullRequest {
+            number: 1,
+            title: "same".into(),
+            head: GhPrHead {
+                sha: orphan_sha.clone(),
+                git_ref: "orphan-pr".into(),
+            },
+            base: Some(GhPrBase {
+                sha: orphan_sha.clone(),
+                git_ref: "orphan-pr".into(),
+            }),
+            user: None,
+        };
+        assert_eq!(
+            poller
+                .compute_pr_diff("acme/hist", &same_pr, &mirror, None)
+                .unwrap(),
+            ""
+        );
+
+        // Unrelated history fallback diff still captures `orphan.txt`
+        let orphan_pr = GhPullRequest {
+            number: 2,
+            title: "orphan".into(),
+            head: GhPrHead {
+                sha: orphan_sha.clone(),
+                git_ref: "orphan-pr".into(),
+            },
+            base: Some(GhPrBase {
+                sha: main_sha1.clone(),
+                git_ref: "main".into(),
+            }),
+            user: None,
+        };
+        let diff = poller
+            .compute_pr_diff("acme/hist", &orphan_pr, &mirror, None)
+            .unwrap();
+        assert!(diff.contains("orphan.txt"));
+
+        // New commit pushed to `main` after mirror clone must be fetched on demand when referenced as base_sha
+        std::fs::write(repo_dir.join("main2.txt"), "second commit\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "main-2"]);
+        let main_sha2 = git_rev();
+
+        let new_base_pr = GhPullRequest {
+            number: 3,
+            title: "new base".into(),
+            head: GhPrHead {
+                sha: orphan_sha.clone(),
+                git_ref: "orphan-pr".into(),
+            },
+            base: Some(GhPrBase {
+                sha: main_sha2,
+                git_ref: "main".into(),
+            }),
+            user: None,
+        };
+        let diff2 = poller
+            .compute_pr_diff("acme/hist", &new_base_pr, &mirror, None)
+            .unwrap();
+        assert!(diff2.contains("main2.txt"));
+
+        // Missing base_sha must fail closed (error rather than empty diff bypass)
+        let missing_base_pr = GhPullRequest {
+            number: 4,
+            title: "missing base".into(),
+            head: GhPrHead {
+                sha: orphan_sha,
+                git_ref: "orphan-pr".into(),
+            },
+            base: Some(GhPrBase {
+                sha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+                git_ref: "nonexistent".into(),
+            }),
+            user: None,
+        };
+        assert!(
+            poller
+                .compute_pr_diff("acme/hist", &missing_base_pr, &mirror, None)
+                .is_err()
         );
     }
 }
