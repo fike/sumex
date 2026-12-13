@@ -33,6 +33,7 @@ pub struct StepDispatchContext {
     pub repo_id: String,
     pub risk_level: String,
     pub file_hashes: BTreeMap<String, String>,
+    pub symlinks: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]

@@ -43,17 +43,19 @@ pub struct ActionKeyInputs<'a> {
     pub upstream_inputs: &'a [String],
 }
 
-/// Pre-scanned SHA-256 index of regular workspace files for fast action/AST key computation.
+/// Pre-scanned SHA-256 index of workspace regular files and relative symlinks for fast action/AST key computation.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceFileIndex {
     files: BTreeMap<String, String>,
+    symlinks: BTreeMap<String, String>,
     ast_cache: BTreeMap<String, String>,
 }
 
 impl WorkspaceFileIndex {
-    /// Walks `root` once (excluding `.git`, `target`, and `node_modules`) and hashes each file.
+    /// Walks `root` once (excluding `.git`, `target`, and `node_modules`) and indexes regular files and symlinks.
     pub fn scan(root: &Path) -> Result<Self, std::io::Error> {
         let mut files = BTreeMap::new();
+        let mut symlinks = BTreeMap::new();
         for entry in WalkDir::new(root)
             .into_iter()
             .filter_entry(|e| {
@@ -62,15 +64,23 @@ impl WorkspaceFileIndex {
             })
             .flatten()
         {
-            if entry.file_type().is_file()
-                && let Ok(rel) = entry.path().strip_prefix(root)
-            {
+            let Ok(rel) = entry.path().strip_prefix(root) else {
+                continue;
+            };
+            if entry.file_type().is_symlink() {
+                let target = std::fs::read_link(entry.path())?;
+                symlinks.insert(
+                    rel.to_string_lossy().to_string(),
+                    target.to_string_lossy().to_string(),
+                );
+            } else if entry.file_type().is_file() {
                 let bytes = std::fs::read(entry.path())?;
                 files.insert(rel.to_string_lossy().to_string(), sha256_hex(&bytes));
             }
         }
         Ok(Self {
             files,
+            symlinks,
             ast_cache: BTreeMap::new(),
         })
     }
@@ -80,6 +90,11 @@ impl WorkspaceFileIndex {
         &self.files
     }
 
+    /// Returns the indexed mapping of relative symlink paths to their raw link targets.
+    pub fn symlinks(&self) -> &BTreeMap<String, String> {
+        &self.symlinks
+    }
+
     /// Computes a canonical SHA-256 digest of the indexed tree.
     pub fn tree_hash(&self) -> String {
         let mut hasher = Sha256::new();
@@ -87,6 +102,13 @@ impl WorkspaceFileIndex {
             hasher.update(p.as_bytes());
             hasher.update(b":");
             hasher.update(h.as_bytes());
+            hasher.update(b"\n");
+        }
+        for (p, target) in &self.symlinks {
+            hasher.update(b"symlink:");
+            hasher.update(p.as_bytes());
+            hasher.update(b"->");
+            hasher.update(target.as_bytes());
             hasher.update(b"\n");
         }
         hex::encode(hasher.finalize())
@@ -110,21 +132,34 @@ impl WorkspaceFileIndex {
     }
 
     /// Computes a deterministic exact action cache key over self-step inputs and any
-    /// upstream dependency interface inputs (both hashed by exact file bytes).
+    /// upstream dependency interface inputs (both hashed by exact file bytes / symlink target).
     pub fn compute_scoped_action_key(&self, inputs: &ActionKeyInputs<'_>) -> String {
         let self_globset = build_globset(inputs.self_inputs);
         let upstream_globset = build_globset(inputs.upstream_inputs);
         let mut hasher = init_action_hasher(None, inputs);
-        let mut upstream_entries: Vec<(&str, &str)> = Vec::new();
+        let mut upstream_entries: Vec<(&str, String)> = Vec::new();
         for (path, fhash) in &self.files {
-            if inputs.self_inputs.is_empty() || self_globset.is_match(path) {
-                hasher.update(path.as_bytes());
-                hasher.update(b"=");
-                hasher.update(fhash.as_bytes());
-                hasher.update(b"\n");
-            } else if !inputs.upstream_inputs.is_empty() && upstream_globset.is_match(path) {
-                upstream_entries.push((path.as_str(), fhash.as_str()));
-            }
+            partition_scoped_entry(
+                &mut hasher,
+                &mut upstream_entries,
+                inputs,
+                &self_globset,
+                &upstream_globset,
+                path,
+                fhash.as_str(),
+            );
+        }
+        for (path, target) in &self.symlinks {
+            let val = format!("symlink:{target}");
+            partition_scoped_entry(
+                &mut hasher,
+                &mut upstream_entries,
+                inputs,
+                &self_globset,
+                &upstream_globset,
+                path,
+                &val,
+            );
         }
         if !upstream_entries.is_empty() {
             hasher.update(b"\0upstream\0");
@@ -182,6 +217,17 @@ impl WorkspaceFileIndex {
             return Ok(None);
         }
 
+        for (path, target) in &self.symlinks {
+            if inputs.self_inputs.is_empty() || self_globset.is_match(path) {
+                hasher.update(path.as_bytes());
+                hasher.update(b"=symlink:");
+                hasher.update(target.as_bytes());
+                hasher.update(b"\n");
+            } else if upstream_globset.is_match(path) {
+                upstream_entries.push((path.clone(), format!("symlink:{target}")));
+            }
+        }
+
         hasher.update(b"\0upstream\0");
         for (rel_str, fhash) in upstream_entries {
             hasher.update(rel_str.as_bytes());
@@ -193,6 +239,25 @@ impl WorkspaceFileIndex {
             "ast_sha256:{}",
             hex::encode(hasher.finalize())
         )))
+    }
+}
+
+fn partition_scoped_entry<'a>(
+    hasher: &mut Sha256,
+    upstream_entries: &mut Vec<(&'a str, String)>,
+    inputs: &ActionKeyInputs<'_>,
+    self_globset: &globset::GlobSet,
+    upstream_globset: &globset::GlobSet,
+    path: &'a str,
+    digest: &str,
+) {
+    if inputs.self_inputs.is_empty() || self_globset.is_match(path) {
+        hasher.update(path.as_bytes());
+        hasher.update(b"=");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    } else if !inputs.upstream_inputs.is_empty() && upstream_globset.is_match(path) {
+        upstream_entries.push((path, digest.to_string()));
     }
 }
 
@@ -1269,5 +1334,129 @@ mod tests {
         assert!(ws_head.touched_paths.contains(&"old.rs".to_string()));
         assert!(ws_head.touched_paths.contains(&"new_name.rs".to_string()));
         assert!(!ws_head.touched_paths.contains(&String::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_file_index_captures_symlinks_in_tree_and_scoped_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".agents/skills/demo")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".agents/skills/demo/SKILL.md"), "name: demo\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn helper() -> i32 { 1 }\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        std::os::unix::fs::symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink("lib.rs", root.join("src/alias.rs")).unwrap();
+
+        let idx1 = WorkspaceFileIndex::scan(root).unwrap();
+        assert_eq!(
+            idx1.symlinks().get(".claude/skills").map(String::as_str),
+            Some("../.agents/skills")
+        );
+        assert_eq!(
+            idx1.symlinks().get("src/alias.rs").map(String::as_str),
+            Some("lib.rs")
+        );
+        assert!(!idx1.files().contains_key(".claude/skills"));
+        assert!(!idx1.files().contains_key("src/alias.rs"));
+
+        let cmd = vec!["cargo".to_string(), "test".to_string()];
+        let all_inputs = ActionKeyInputs {
+            step_id: "sync",
+            command: &cmd,
+            workdir: ".",
+            self_inputs: &[],
+            upstream_inputs: &[],
+        };
+        let scoped_self = ActionKeyInputs {
+            step_id: "sync",
+            command: &cmd,
+            workdir: ".",
+            self_inputs: &[".claude/**/*".to_string()],
+            upstream_inputs: &[],
+        };
+        let scoped_unrelated = ActionKeyInputs {
+            step_id: "sync",
+            command: &cmd,
+            workdir: ".",
+            self_inputs: &["src/*.rs".to_string()],
+            upstream_inputs: &[],
+        };
+        let scoped_upstream = ActionKeyInputs {
+            step_id: "downstream",
+            command: &cmd,
+            workdir: ".",
+            self_inputs: &["src/main.rs".to_string()],
+            upstream_inputs: &[".claude/**/*".to_string()],
+        };
+        let ast_inputs = ActionKeyInputs {
+            step_id: "downstream",
+            command: &cmd,
+            workdir: ".",
+            self_inputs: &[".claude/**/*".to_string()],
+            upstream_inputs: &["src/lib.rs".to_string()],
+        };
+        let ast_upstream_sym = ActionKeyInputs {
+            step_id: "downstream",
+            command: &cmd,
+            workdir: ".",
+            self_inputs: &["src/main.rs".to_string()],
+            upstream_inputs: &["src/lib.rs".to_string(), ".claude/**/*".to_string()],
+        };
+
+        let tree_before = idx1.tree_hash();
+        let all_before = idx1.compute_scoped_action_key(&all_inputs);
+        let self_before = idx1.compute_scoped_action_key(&scoped_self);
+        let unrelated_before = idx1.compute_scoped_action_key(&scoped_unrelated);
+        let upstream_before = idx1.compute_scoped_action_key(&scoped_upstream);
+        let ast_before = {
+            let mut idx_mut = idx1.clone();
+            idx_mut
+                .compute_ast_action_key(root, &ast_inputs, &[])
+                .unwrap()
+        };
+        let ast_up_before = {
+            let mut idx_mut = idx1.clone();
+            idx_mut
+                .compute_ast_action_key(root, &ast_upstream_sym, &[])
+                .unwrap()
+        };
+
+        // Retarget `.claude/skills` to a sibling target.
+        std::fs::create_dir_all(root.join(".agents/skills_v2")).unwrap();
+        std::fs::remove_file(root.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink("../.agents/skills_v2", root.join(".claude/skills")).unwrap();
+
+        let idx2 = WorkspaceFileIndex::scan(root).unwrap();
+        assert_ne!(idx2.tree_hash(), tree_before);
+        assert_ne!(idx2.compute_scoped_action_key(&all_inputs), all_before);
+        assert_ne!(idx2.compute_scoped_action_key(&scoped_self), self_before);
+        assert_ne!(
+            idx2.compute_scoped_action_key(&scoped_upstream),
+            upstream_before
+        );
+        // Unrelated `src/*.rs` ignores `.claude/skills`
+        assert_eq!(
+            idx2.compute_scoped_action_key(&scoped_unrelated),
+            unrelated_before
+        );
+
+        let ast_after = {
+            let mut idx_mut = idx2.clone();
+            idx_mut
+                .compute_ast_action_key(root, &ast_inputs, &[])
+                .unwrap()
+        };
+        let ast_up_after = {
+            let mut idx_mut = idx2;
+            idx_mut
+                .compute_ast_action_key(root, &ast_upstream_sym, &[])
+                .unwrap()
+        };
+        assert_ne!(ast_after, ast_before);
+        assert_ne!(ast_up_after, ast_up_before);
     }
 }

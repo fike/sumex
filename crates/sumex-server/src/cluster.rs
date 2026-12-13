@@ -599,6 +599,8 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
     }
 }
 
+const SYMLINK_UNIX_MODE: u32 = 0o120000;
+
 /// Validates and normalizes a workspace-relative path, rejecting traversal or absolute paths.
 pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf, RunnerError> {
     if raw.is_empty() || raw.contains('\0') {
@@ -622,6 +624,69 @@ pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf, RunnerError> {
         return Err(RunnerError::Remote(format!("empty relative path '{raw}'")));
     }
     Ok(clean)
+}
+
+/// Validates that a symlink's target is non-empty, relative, and lexically confined within `workspace_root`.
+pub fn sanitize_symlink_target(
+    link_rel_path: &Path,
+    raw_target: &str,
+) -> Result<PathBuf, RunnerError> {
+    if raw_target.is_empty() || raw_target.contains('\0') {
+        return Err(RunnerError::Remote(format!(
+            "invalid symlink target '{raw_target}' for '{}'",
+            link_rel_path.display()
+        )));
+    }
+    let mut depth: usize = link_rel_path
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    for comp in Path::new(raw_target).components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return Err(RunnerError::Remote(format!(
+                        "symlink target '{raw_target}' for '{}' escapes workspace root",
+                        link_rel_path.display()
+                    )));
+                };
+                depth = next;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(RunnerError::Remote(format!(
+                    "absolute symlink target '{raw_target}' not permitted for '{}'",
+                    link_rel_path.display()
+                )));
+            }
+        }
+    }
+    Ok(PathBuf::from(raw_target))
+}
+
+fn ensure_no_symlink_ancestors(ws_root: &Path, rel: &Path) -> Result<(), RunnerError> {
+    let mut cur = ws_root.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(RunnerError::Remote(format!(
+                        "refusing to traverse symlink parent component '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn strip_sha256_prefix(digest: &str) -> &str {
@@ -901,12 +966,41 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         let step: StepSpec = serde_json::from_str(&req.step_spec_json)
             .map_err(|e| Status::invalid_argument(format!("invalid step_spec_json: {e}")))?;
 
+        enum MaterializedEntry {
+            File {
+                rel: PathBuf,
+                hex: String,
+                mode: u32,
+            },
+            Symlink {
+                rel: PathBuf,
+                target: PathBuf,
+            },
+        }
+
         let mut sanitized_entries = Vec::with_capacity(req.files.len());
+        let mut seen_paths = HashSet::with_capacity(req.files.len());
         for entry in &req.files {
             let rel = sanitize_rel_path(&entry.path)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            let hex = strip_sha256_prefix(&entry.sha256).to_string();
-            sanitized_entries.push((rel, hex, entry.mode));
+            if !seen_paths.insert(rel.clone()) {
+                return Err(Status::invalid_argument(format!(
+                    "duplicate workspace entry path '{}'",
+                    rel.display()
+                )));
+            }
+            if !entry.symlink_target.is_empty() || entry.mode == SYMLINK_UNIX_MODE {
+                let target = sanitize_symlink_target(&rel, &entry.symlink_target)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                sanitized_entries.push(MaterializedEntry::Symlink { rel, target });
+            } else {
+                let hex = strip_sha256_prefix(&entry.sha256).to_string();
+                sanitized_entries.push(MaterializedEntry::File {
+                    rel,
+                    hex,
+                    mode: entry.mode,
+                });
+            }
         }
 
         let (l1_cache_hits, blobs_fetched) = {
@@ -915,15 +1009,17 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             let mut seen_missing = HashSet::new();
             let mut hits = 0u64;
 
-            for (_, hex, _) in &sanitized_entries {
-                let exists = self
-                    .l1_cas
-                    .has(hex)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                if exists {
-                    hits += 1;
-                } else if seen_missing.insert(hex.clone()) {
-                    missing_digests.push(hex.clone());
+            for item in &sanitized_entries {
+                if let MaterializedEntry::File { hex, .. } = item {
+                    let exists = self
+                        .l1_cas
+                        .has(hex)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    if exists {
+                        hits += 1;
+                    } else if seen_missing.insert(hex.clone()) {
+                        missing_digests.push(hex.clone());
+                    }
                 }
             }
 
@@ -974,22 +1070,45 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             (hits, fetched)
         };
 
-        // Materialize isolated step workspace from L1 CAS
+        // Materialize isolated step workspace from L1 CAS: regular files first, then relative symlinks.
         let ws_dir = tempfile::tempdir().map_err(|e| Status::internal(e.to_string()))?;
         let mut created_dirs: HashSet<PathBuf> = HashSet::new();
-        for (rel, hex, mode) in &sanitized_entries {
-            let src = self
-                .l1_cas
-                .object_path(hex)
-                .map_err(|e| Status::internal(e.to_string()))?;
-            let dst = ws_dir.path().join(rel);
-            if let Some(parent) = dst.parent()
-                && created_dirs.insert(parent.to_path_buf())
-            {
-                std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+        for item in &sanitized_entries {
+            if let MaterializedEntry::File { rel, hex, mode } = item {
+                ensure_no_symlink_ancestors(ws_dir.path(), rel)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let src = self
+                    .l1_cas
+                    .object_path(hex)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                let dst = ws_dir.path().join(rel);
+                if let Some(parent) = dst.parent()
+                    && created_dirs.insert(parent.to_path_buf())
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+                }
+                std::fs::copy(&src, &dst).map_err(|e| Status::internal(e.to_string()))?;
+                set_unix_mode(&dst, *mode)?;
             }
-            std::fs::copy(&src, &dst).map_err(|e| Status::internal(e.to_string()))?;
-            set_unix_mode(&dst, *mode)?;
+        }
+        for item in &sanitized_entries {
+            if let MaterializedEntry::Symlink { rel, target } = item {
+                ensure_no_symlink_ancestors(ws_dir.path(), rel)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let dst = ws_dir.path().join(rel);
+                if std::fs::symlink_metadata(&dst).is_ok() {
+                    return Err(Status::invalid_argument(format!(
+                        "symlink destination '{}' already exists",
+                        rel.display()
+                    )));
+                }
+                if let Some(parent) = dst.parent()
+                    && created_dirs.insert(parent.to_path_buf())
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+                }
+                create_relative_symlink(target, &dst)?;
+            }
         }
 
         let _permit = self
@@ -1064,6 +1183,7 @@ fn collect_declared_outputs(
                     path: rel_str,
                     sha256: sha.clone(),
                     mode,
+                    symlink_target: String::new(),
                 });
                 if seen_hashes.insert(sha.clone()) {
                     blobs.push(pb::BlobChunk { sha256: sha, data });
@@ -1102,33 +1222,60 @@ fn set_unix_mode(_path: &Path, _mode: u32) -> Result<(), Status> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn create_relative_symlink(target: &Path, dst: &Path) -> Result<(), Status> {
+    std::os::unix::fs::symlink(target, dst)
+        .map_err(|e| Status::internal(format!("create symlink {}: {e}", dst.display())))
+}
+
+#[cfg(not(unix))]
+fn create_relative_symlink(_target: &Path, _dst: &Path) -> Result<(), Status> {
+    Ok(())
+}
+
 fn build_workspace_manifest(
     workspace_root: &Path,
     ctx: &StepDispatchContext,
 ) -> Result<(Vec<pb::WorkspaceFileEntry>, HashMap<String, PathBuf>), RunnerError> {
-    let owned_map;
-    let file_hashes: &BTreeMap<String, String> = if ctx.file_hashes.is_empty() {
-        owned_map = WorkspaceFileIndex::scan(workspace_root)?.files().clone();
-        &owned_map
-    } else {
-        &ctx.file_hashes
-    };
+    let owned_index;
+    let (file_hashes, symlinks): (&BTreeMap<String, String>, &BTreeMap<String, String>) =
+        if ctx.file_hashes.is_empty() && ctx.symlinks.is_empty() {
+            owned_index = WorkspaceFileIndex::scan(workspace_root)?;
+            (owned_index.files(), owned_index.symlinks())
+        } else {
+            (&ctx.file_hashes, &ctx.symlinks)
+        };
 
-    let mut entries = Vec::with_capacity(file_hashes.len());
+    let mut entries = Vec::with_capacity(file_hashes.len() + symlinks.len());
     let mut by_hash = HashMap::with_capacity(file_hashes.len());
 
     for (rel_path, digest) in file_hashes {
         let abs = workspace_root.join(rel_path);
-        if abs.is_file() {
+        let is_regular = std::fs::symlink_metadata(&abs)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if is_regular {
             let clean_hex = strip_sha256_prefix(digest).to_string();
             let mode = read_unix_mode(&abs);
             entries.push(pb::WorkspaceFileEntry {
                 path: rel_path.clone(),
                 sha256: clean_hex.clone(),
                 mode,
+                symlink_target: String::new(),
             });
             by_hash.insert(clean_hex, abs);
         }
+    }
+
+    for (rel_path, target) in symlinks {
+        let rel = sanitize_rel_path(rel_path)?;
+        sanitize_symlink_target(&rel, target)?;
+        entries.push(pb::WorkspaceFileEntry {
+            path: rel_path.clone(),
+            sha256: String::new(),
+            mode: SYMLINK_UNIX_MODE,
+            symlink_target: target.clone(),
+        });
     }
 
     Ok((entries, by_hash))
@@ -1920,6 +2067,26 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_symlink_target_allows_confined_relative_and_blocks_escapes() {
+        assert_eq!(
+            sanitize_symlink_target(Path::new(".claude/skills"), "../.agents/skills").unwrap(),
+            PathBuf::from("../.agents/skills")
+        );
+        assert_eq!(
+            sanitize_symlink_target(Path::new("src/alias.rs"), "./lib.rs").unwrap(),
+            PathBuf::from("./lib.rs")
+        );
+        assert!(sanitize_symlink_target(Path::new("top"), "").is_err());
+        assert!(sanitize_symlink_target(Path::new("top"), "a\0b").is_err());
+        assert!(sanitize_symlink_target(Path::new(".claude/skills"), "/etc/passwd").is_err());
+        assert!(sanitize_symlink_target(Path::new("top"), "../outside").is_err());
+        assert!(
+            sanitize_symlink_target(Path::new(".claude/skills"), "../.agents/../../outside")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn tiered_runner_selects_pool_by_risk_stage_and_explicit_override() {
         let warm: Arc<dyn SandboxRunner> = Arc::new(LocalIsolatedRunner);
         struct MockEph;
@@ -2084,7 +2251,7 @@ mod tests {
         let ctx = StepDispatchContext {
             repo_id: "org/repo-multi".into(),
             risk_level: "LOW".into(),
-            file_hashes: BTreeMap::new(),
+            ..StepDispatchContext::default()
         };
         let (r1, r2) = tokio::join!(
             warm_runner.execute_step_with_context(ws_dir.path(), &slow_step, &ctx),
@@ -2167,7 +2334,7 @@ mod tests {
         let high_risk_ctx = StepDispatchContext {
             repo_id: "org/repo-multi".into(),
             risk_level: "HIGH".into(),
-            file_hashes: BTreeMap::new(),
+            ..StepDispatchContext::default()
         };
         let rel_step = mk_test_step("eph", vec!["sh", "-c", "cat a.txt"]);
         let eph_out = tiered
@@ -2346,7 +2513,7 @@ mod tests {
                 &StepDispatchContext {
                     repo_id: repo_for_dead,
                     risk_level: "LOW".into(),
-                    file_hashes: BTreeMap::new(),
+                    ..StepDispatchContext::default()
                 },
             )
             .await
@@ -2438,7 +2605,7 @@ mod tests {
                 &StepDispatchContext {
                     repo_id: repo_for_w1,
                     risk_level: "LOW".into(),
-                    file_hashes: BTreeMap::new(),
+                    ..StepDispatchContext::default()
                 },
             )
             .await
@@ -2772,7 +2939,7 @@ mod tests {
         let low_ctx = StepDispatchContext {
             repo_id: "org/hybrid-repo".into(),
             risk_level: "LOW".into(),
-            file_hashes: BTreeMap::new(),
+            ..StepDispatchContext::default()
         };
 
         // 1. Idle host takes Tier-0 local fast-path with zero network transfer
@@ -2814,7 +2981,7 @@ mod tests {
         let high_ctx = StepDispatchContext {
             repo_id: "org/hybrid-repo".into(),
             risk_level: "HIGH".into(),
-            file_hashes: BTreeMap::new(),
+            ..StepDispatchContext::default()
         };
         let high_out = hybrid
             .execute_step_with_context(
@@ -2852,5 +3019,183 @@ mod tests {
         assert_eq!(qb_out.worker_id, None);
         assert_eq!(qa_out.stdout, b"ok-a");
         assert_eq!(qb_out.stdout, b"ok-b");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_worker_preserves_confined_relative_symlinks_and_rejects_escapes() {
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_url = format!("http://{cp_addr}");
+        let reg_svc = WorkerRegistryGrpcService::new(registry.clone());
+        tokio::spawn(async move {
+            Server::builder()
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg_svc),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(cp_listener))
+                .await
+                .unwrap();
+        });
+
+        let w_dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = WorkerNodeServiceImpl::new(
+            "symlink-worker".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            4,
+        );
+        let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_addr = w_listener.local_addr().unwrap();
+        let w_ep = format!("http://{w_addr}");
+        tokio::spawn(async move {
+            Server::builder()
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(w_svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_listener))
+                .await
+                .unwrap();
+        });
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "symlink-worker".into(),
+            endpoint: w_ep.clone(),
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 4,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 2048,
+        });
+
+        // 1. Positive E2E: directory symlink `.claude/skills -> ../.agents/skills` and file symlink
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_dir.path().join(".agents/skills/demo")).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join(".claude")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".agents/skills/demo/SKILL.md"),
+            "name: demo-skill\n",
+        )
+        .unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "hello-sym\n").unwrap();
+        std::os::unix::fs::symlink("../.agents/skills", ws_dir.path().join(".claude/skills"))
+            .unwrap();
+        std::os::unix::fs::symlink("README.md", ws_dir.path().join("GUIDE.md")).unwrap();
+
+        let index = WorkspaceFileIndex::scan(ws_dir.path()).unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: "org/uirapia".into(),
+            risk_level: "LOW".into(),
+            file_hashes: index.files().clone(),
+            symlinks: index.symlinks().clone(),
+        };
+
+        let runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url);
+        let step = mk_test_step(
+            "verify-links",
+            vec![
+                "sh",
+                "-c",
+                "test -L .claude/skills && printf '%s|%s\\n' \"$(readlink .claude/skills)\" \"$(cat .claude/skills/demo/SKILL.md)\" && test -L GUIDE.md && cat GUIDE.md",
+            ],
+        );
+        let out = runner
+            .execute_step_with_context(ws_dir.path(), &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, "../.agents/skills|name: demo-skill\nhello-sym\n");
+
+        // 2. Negative RPC: worker rejects escaping and absolute symlink entries before execution
+        let mut client = pb::worker_node_service_client::WorkerNodeServiceClient::connect(w_ep)
+            .await
+            .unwrap();
+        let bad_step_json =
+            serde_json::to_string(&mk_test_step("noop", vec!["echo", "should-not-run"])).unwrap();
+        for bad_target in ["../../etc/passwd", "/etc/passwd"] {
+            let err = client
+                .execute_remote_step(pb::ExecuteRemoteStepRequest {
+                    run_id: "bad-run".into(),
+                    workspace_token: "bad-ws".into(),
+                    control_plane_endpoint: String::new(),
+                    files: vec![pb::WorkspaceFileEntry {
+                        path: ".claude/skills".into(),
+                        sha256: String::new(),
+                        mode: SYMLINK_UNIX_MODE,
+                        symlink_target: bad_target.into(),
+                    }],
+                    step_spec_json: bad_step_json.clone(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // Also test fallback scan (`StepDispatchContext::default()`), nested symlink ancestor rejection, and duplicate path rejection
+        let fallback_out = runner
+            .execute_step(
+                ws_dir.path(),
+                &mk_test_step(
+                    "verify-fallback",
+                    vec!["sh", "-c", "readlink .claude/skills"],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback_out.exit_code, 0);
+        assert_eq!(fallback_out.stdout, b"../.agents/skills\n");
+
+        let nested_err = client
+            .execute_remote_step(pb::ExecuteRemoteStepRequest {
+                run_id: "bad-nested".into(),
+                workspace_token: "bad-nested".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![
+                    pb::WorkspaceFileEntry {
+                        path: "linkdir".into(),
+                        sha256: String::new(),
+                        mode: SYMLINK_UNIX_MODE,
+                        symlink_target: ".".into(),
+                    },
+                    pb::WorkspaceFileEntry {
+                        path: "linkdir/sub".into(),
+                        sha256: String::new(),
+                        mode: SYMLINK_UNIX_MODE,
+                        symlink_target: "file.txt".into(),
+                    },
+                ],
+                step_spec_json: bad_step_json.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(nested_err.code(), tonic::Code::InvalidArgument);
+
+        let dup_err = client
+            .execute_remote_step(pb::ExecuteRemoteStepRequest {
+                run_id: "bad-dup".into(),
+                workspace_token: "bad-dup".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![
+                    pb::WorkspaceFileEntry {
+                        path: "dup".into(),
+                        sha256: String::new(),
+                        mode: SYMLINK_UNIX_MODE,
+                        symlink_target: "README.md".into(),
+                    },
+                    pb::WorkspaceFileEntry {
+                        path: "./dup".into(),
+                        sha256: String::new(),
+                        mode: SYMLINK_UNIX_MODE,
+                        symlink_target: "GUIDE.md".into(),
+                    },
+                ],
+                step_spec_json: bad_step_json,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dup_err.code(), tonic::Code::InvalidArgument);
     }
 }
