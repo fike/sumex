@@ -31,3 +31,8 @@
 
 - [RFC-001: Agent-Native Speculative CI/CD Engine](RFC-001.md)
 - [RFC-002: Distributed Workers & Multi-Tier Kubernetes](RFC-002-DISTRIBUTED-K8S.md)
+
+# Security & Governance
+
+- [Security Threat Model (STRIDE)](security/threat-model.md)
+- [Security Assurance Case & Requirements](security/assurance-case.md)
