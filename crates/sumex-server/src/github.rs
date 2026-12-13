@@ -751,6 +751,7 @@ impl GitHubPoller {
                     target_steps: vec![],
                     stages: vec![sumex_core::Stage::PrePr],
                     speculative_queue: false,
+                    preapplied_diff: false,
                 },
             )
             .await;
@@ -948,6 +949,7 @@ impl GitHubPoller {
                     target_steps: vec![],
                     stages: vec![Stage::PrePr, Stage::PostMerge],
                     speculative_queue: false,
+                    preapplied_diff: false,
                 },
             )
             .await;
@@ -1127,6 +1129,7 @@ impl GitHubPoller {
                     target_steps: vec![],
                     stages: vec![Stage::Release],
                     speculative_queue: false,
+                    preapplied_diff: false,
                 },
             )
             .await;

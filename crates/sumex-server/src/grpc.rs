@@ -86,6 +86,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             target_steps: req.target_steps,
             stages,
             speculative_queue: req.speculative_queue,
+            preapplied_diff: false,
         };
 
         let result = self

@@ -250,6 +250,7 @@ pub struct VirtualWorkspace {
     pub virtual_tree_hash: String,
     pub touched_paths: Vec<String>,
     pub initial_index: WorkspaceFileIndex,
+    pub extra_file_preimages: BTreeMap<String, Vec<u8>>,
 }
 
 impl VirtualWorkspace {
@@ -262,9 +263,24 @@ impl VirtualWorkspace {
         unified_diff: &str,
         extra_files: &[FileDelta],
     ) -> Result<Self, PatchError> {
+        Self::materialize_with_options(base_repo, base_commit, unified_diff, extra_files, true)
+    }
+
+    /// Materializes a virtual workspace with optional `unified_diff` application (`apply_unified_diff = false`
+    /// extracts `base_commit` directly when `base_commit` already includes the diff, e.g. PR head SHAs, while
+    /// still parsing `touched_paths` from `unified_diff`).
+    pub fn materialize_with_options(
+        base_repo: Option<&Path>,
+        base_commit: &str,
+        unified_diff: &str,
+        extra_files: &[FileDelta],
+        apply_unified_diff: bool,
+    ) -> Result<Self, PatchError> {
         let dir = TempDir::new()?;
         let root = dir.path().to_path_buf();
         let mut touched_paths = Vec::new();
+        let mut extra_file_preimages = BTreeMap::new();
+        let mut extracted_git_base: Option<&Path> = None;
 
         if let Some(base) = base_repo
             && base.exists()
@@ -275,41 +291,29 @@ impl VirtualWorkspace {
             if !extracted_via_git {
                 copy_tree(base, &root)?;
             } else {
-                // Carry over untracked `.sumex/pipeline.ts` if present locally but not yet committed
-                let local_pipeline = base.join(".sumex").join("pipeline.ts");
-                let target_pipeline = root.join(".sumex").join("pipeline.ts");
-                if local_pipeline.exists() && !target_pipeline.exists() {
-                    if let Some(p) = target_pipeline.parent() {
-                        std::fs::create_dir_all(p)?;
-                    }
-                    std::fs::copy(&local_pipeline, &target_pipeline)?;
-                }
+                extracted_git_base = Some(base);
             }
         }
 
         if !unified_diff.trim().is_empty() {
-            for line in unified_diff.lines() {
-                if let Some(p) = line.strip_prefix("+++ b/") {
-                    touched_paths.push(p.trim().to_string());
-                } else if let Some(p) = line.strip_prefix("--- a/") {
-                    touched_paths.push(p.trim().to_string());
-                }
-            }
+            touched_paths.extend(extract_touched_paths_from_diff(unified_diff));
 
-            let patch_file = root.join(".sumex_patch.diff");
-            let mut patch_bytes = unified_diff.as_bytes().to_vec();
-            if !unified_diff.ends_with('\n') {
-                patch_bytes.push(b'\n');
-            }
-            std::fs::write(&patch_file, patch_bytes)?;
-            let out = Command::new("git")
-                .args(["apply", "--whitespace=nowarn", ".sumex_patch.diff"])
-                .current_dir(&root)
-                .output()?;
-            let _ = std::fs::remove_file(&patch_file);
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                return Err(PatchError::GitApplyFailed(stderr));
+            if apply_unified_diff {
+                let patch_file = root.join(".sumex_patch.diff");
+                let mut patch_bytes = unified_diff.as_bytes().to_vec();
+                if !unified_diff.ends_with('\n') {
+                    patch_bytes.push(b'\n');
+                }
+                std::fs::write(&patch_file, patch_bytes)?;
+                let out = Command::new("git")
+                    .args(["apply", "--whitespace=nowarn", ".sumex_patch.diff"])
+                    .current_dir(&root)
+                    .output()?;
+                let _ = std::fs::remove_file(&patch_file);
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                    return Err(PatchError::GitApplyFailed(stderr));
+                }
             }
         }
 
@@ -318,6 +322,12 @@ impl VirtualWorkspace {
                 return Err(PatchError::UnsafePath(delta.path.clone()));
             }
             let target = root.join(&delta.path);
+            if !extra_file_preimages.contains_key(&delta.path)
+                && let Ok(meta) = std::fs::symlink_metadata(&target)
+                && meta.is_file()
+            {
+                extra_file_preimages.insert(delta.path.clone(), std::fs::read(&target)?);
+            }
             touched_paths.push(delta.path.clone());
             match delta.op {
                 FileDeltaOp::Upsert => {
@@ -334,6 +344,22 @@ impl VirtualWorkspace {
             }
         }
 
+        // Carry over untracked `.sumex/pipeline.ts` if present locally but not yet committed or supplied in deltas
+        if let Some(base) = extracted_git_base
+            && !touched_paths
+                .iter()
+                .any(|p| p.trim_start_matches("./") == ".sumex/pipeline.ts")
+        {
+            let local_pipeline = base.join(".sumex").join("pipeline.ts");
+            let target_pipeline = root.join(".sumex").join("pipeline.ts");
+            if local_pipeline.exists() && !target_pipeline.exists() {
+                if let Some(p) = target_pipeline.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                std::fs::copy(&local_pipeline, &target_pipeline)?;
+            }
+        }
+
         touched_paths.sort();
         touched_paths.dedup();
         let initial_index = WorkspaceFileIndex::scan(&root)?;
@@ -345,6 +371,7 @@ impl VirtualWorkspace {
             virtual_tree_hash,
             touched_paths,
             initial_index,
+            extra_file_preimages,
         })
     }
 
@@ -385,6 +412,27 @@ impl VirtualWorkspace {
             enabled_languages,
         )
     }
+}
+
+fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in unified_diff.lines() {
+        if let Some(p) = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("--- a/"))
+            .or_else(|| line.strip_prefix("rename from "))
+            .or_else(|| line.strip_prefix("rename to "))
+        {
+            paths.push(p.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("diff --git a/")
+            && let Some((left, right)) = rest.split_once(" b/")
+            && left == right
+            && !left.is_empty()
+        {
+            paths.push(left.to_string());
+        }
+    }
+    paths
 }
 
 fn build_globset(input_globs: &[String]) -> globset::GlobSet {
@@ -1091,5 +1139,135 @@ mod tests {
                 .unwrap(),
             Some(tsx_ast1)
         );
+    }
+
+    #[test]
+    fn materialize_captures_extra_file_preimages_and_supports_preapplied_diff() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "patch-test@example.com"]);
+        git(&["config", "user.name", "Patch Test"]);
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("tests_old.rs"), "assert!(true);\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c1"]);
+        let c1 = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        // Untracked local `.sumex/pipeline.ts` must NOT become a base_commit preimage when sent in extra_files
+        std::fs::create_dir_all(repo.join(".sumex")).unwrap();
+        std::fs::write(repo.join(".sumex/pipeline.ts"), "// untracked\n").unwrap();
+
+        let ws_pre = VirtualWorkspace::materialize(
+            Some(repo),
+            "HEAD",
+            "",
+            &[
+                FileDelta {
+                    path: "src/lib.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"pub fn a() -> i32 { 2 }\n".to_vec(),
+                },
+                FileDelta {
+                    path: "tests_old.rs".into(),
+                    op: FileDeltaOp::Delete,
+                    content: vec![],
+                },
+                FileDelta {
+                    path: "src/new_file.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"pub fn b() {}\n".to_vec(),
+                },
+                FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"// untracked\n".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            ws_pre.extra_file_preimages.get("src/lib.rs").unwrap(),
+            b"pub fn a() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            ws_pre.extra_file_preimages.get("tests_old.rs").unwrap(),
+            b"assert!(true);\n"
+        );
+        assert!(!ws_pre.extra_file_preimages.contains_key("src/new_file.rs"));
+        assert!(
+            !ws_pre
+                .extra_file_preimages
+                .contains_key(".sumex/pipeline.ts")
+        );
+
+        // Preapplied diff mode: c2 already has the edit, so apply_unified_diff=false extracts c2 cleanly
+        // without double-applying the diff while preserving touched_paths (including renames & empty files)
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        git(&["add", "src/lib.rs"]);
+        git(&["commit", "-m", "c2"]);
+        let c2 = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let diff_c1_c2 = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["diff", &format!("{c1}...{c2}")])
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .to_string();
+        let synthetic_diff = format!(
+            "{diff_c1_c2}diff --git a/.sumex/empty.ts b/.sumex/empty.ts\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/ b/\ndiff --git a/old.rs b/new_name.rs\nrename from old.rs\nrename to new_name.rs\n"
+        );
+
+        let ws_head = VirtualWorkspace::materialize_with_options(
+            Some(repo),
+            &c2,
+            &synthetic_diff,
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws_head.root.join("src/lib.rs")).unwrap(),
+            "pub fn a() -> i32 { 2 }\n"
+        );
+        assert!(ws_head.touched_paths.contains(&"src/lib.rs".to_string()));
+        assert!(
+            ws_head
+                .touched_paths
+                .contains(&".sumex/empty.ts".to_string())
+        );
+        assert!(ws_head.touched_paths.contains(&"old.rs".to_string()));
+        assert!(ws_head.touched_paths.contains(&"new_name.rs".to_string()));
+        assert!(!ws_head.touched_paths.contains(&String::new()));
     }
 }

@@ -13,8 +13,8 @@ use sumex_core::{
 use sumex_distill::{DistilledDiagnostics, EvalClient, EvalVerdict, distill_output};
 use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::{
-    AuditActor, AuditLog, PolicyDecision, PolicyEngine, PolicyEvaluation, SecretVault,
-    build_slsa_provenance,
+    AuditActor, AuditLog, PolicyDecision, PolicyEngine, PolicyEvaluation, PolicyFileDelta,
+    PolicyFileOp, SecretVault, build_slsa_provenance,
 };
 use sumex_runner::{SandboxRunner, StepDispatchContext};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
@@ -71,6 +71,7 @@ pub struct PatchSubmission {
     pub target_steps: Vec<String>,
     pub stages: Vec<Stage>,
     pub speculative_queue: bool,
+    pub preapplied_diff: bool,
 }
 
 /// Parses a stage filter string (`""` -> `[PrePr]`, `"all"`/`"*"` -> `[]`, or comma-separated stages).
@@ -179,6 +180,11 @@ impl SumexEngine {
         self
     }
 
+    pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
+        self.policy = policy;
+        self
+    }
+
     /// Runs one CAS & action cache garbage collection pass.
     pub async fn run_gc_cycle(&self, max_age_secs: u64) -> Result<sumex_core::GcStats> {
         let stats = self.cas.gc(max_age_secs).await?;
@@ -273,11 +279,12 @@ impl SumexEngine {
 
         let is_agent = sub.actor.kind == "AGENT";
         let base_repo = self.resolve_repo_path(&sub.repo_id);
-        let ws = VirtualWorkspace::materialize(
+        let ws = VirtualWorkspace::materialize_with_options(
             base_repo.as_deref(),
             &sub.base_commit,
             &sub.unified_diff,
             &sub.extra_files,
+            !sub.preapplied_diff,
         )
         .context("failed to materialize virtual workspace")?;
 
@@ -295,9 +302,36 @@ impl SumexEngine {
         }
 
         // 1. Policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
-        let policy_eval =
-            self.policy
-                .evaluate_patch(is_agent, &ws.touched_paths, &sub.unified_diff);
+        let mut preimages = ws.extra_file_preimages.clone();
+        let policy_files: Vec<PolicyFileDelta> = sub
+            .extra_files
+            .iter()
+            .map(|d| {
+                let prev = preimages.get(&d.path).cloned();
+                let op = match d.op {
+                    sumex_core::FileDeltaOp::Upsert => {
+                        preimages.insert(d.path.clone(), d.content.clone());
+                        PolicyFileOp::Upsert
+                    }
+                    sumex_core::FileDeltaOp::Delete => {
+                        preimages.remove(&d.path);
+                        PolicyFileOp::Delete
+                    }
+                };
+                PolicyFileDelta {
+                    path: d.path.clone(),
+                    op,
+                    content: d.content.clone(),
+                    previous_content: prev,
+                }
+            })
+            .collect();
+        let policy_eval = self.policy.evaluate_patch(
+            is_agent,
+            &ws.touched_paths,
+            &sub.unified_diff,
+            &policy_files,
+        );
         emit_run_event(
             &tx,
             observer.as_ref(),
@@ -1042,6 +1076,7 @@ export default definePipeline({
                 target_steps: vec![],
                 stages: vec![Stage::PrePr],
                 speculative_queue: false,
+                preapplied_diff: false,
             })
             .await
             .unwrap();
@@ -1058,6 +1093,7 @@ export default definePipeline({
                 target_steps: vec![],
                 stages: vec![Stage::Release],
                 speculative_queue: false,
+                preapplied_diff: false,
             })
             .await
             .unwrap();
@@ -1074,6 +1110,7 @@ export default definePipeline({
                 target_steps: vec!["rel".into()],
                 stages: vec![Stage::PrePr],
                 speculative_queue: false,
+                preapplied_diff: false,
             })
             .await
             .unwrap();
@@ -1121,6 +1158,7 @@ export default definePipeline({
                 target_steps: vec![],
                 stages: vec![Stage::PrePr],
                 speculative_queue: false,
+                preapplied_diff: false,
             })
             .await
             .unwrap();
@@ -1136,6 +1174,7 @@ export default definePipeline({
                 target_steps: vec![],
                 stages: vec![Stage::PrePr],
                 speculative_queue: false,
+                preapplied_diff: false,
             })
             .await
             .unwrap();
@@ -1229,6 +1268,7 @@ export default definePipeline({
                 target_steps: target,
                 stages: vec![Stage::PrePr],
                 speculative_queue: false,
+                preapplied_diff: false,
             }
         };
 
@@ -1393,6 +1433,7 @@ export default definePipeline({
             target_steps: vec![],
             stages: vec![Stage::PrePr],
             speculative_queue: false,
+            preapplied_diff: false,
         };
         let pkg_v1 = r#"
             export class Api { fetch(id: string): string { return id; } }
