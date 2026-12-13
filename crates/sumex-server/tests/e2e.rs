@@ -340,6 +340,36 @@ async fn server_mcp_and_control_plane_e2e() {
             .expect("run sumex status");
         assert!(cli_status.status.success());
         assert!(String::from_utf8_lossy(&cli_status.stdout).contains(run_id));
+
+        // 9. `sumex run` collects non-ignored untracked files and PolicyEngine blocks secrets inside them
+        let fake_gh = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        std::fs::write(
+            repo_dir.path().join("untracked_leak.rs"),
+            format!("pub const T: &str = \"{fake_gh}\";\n"),
+        )
+        .expect("write untracked leak");
+        let cli_leak = Command::new(&sumex_cli_bin)
+            .args([
+                "--server",
+                &grpc_url,
+                "--token",
+                token,
+                "run",
+                "--repo-id",
+                repo_id,
+                "--stage",
+                "pre_pr",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run sumex cli with untracked secret");
+        assert!(!cli_leak.status.success());
+        let leak_out = String::from_utf8_lossy(&cli_leak.stdout);
+        assert!(
+            leak_out.contains("BlockedByPolicy"),
+            "expected BlockedByPolicy for untracked secret, got: {leak_out}"
+        );
+        assert!(leak_out.contains("SECRET_LEAK_GITHUB_TOKEN"));
     }
 }
 
