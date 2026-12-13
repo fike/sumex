@@ -442,9 +442,15 @@ impl SumexEngine {
                     None
                 };
 
-                // Check CAS Action Cache (Exact match first, then sound upstream-interface AST Early Cutoff)
+                // Check CAS Action Cache (Exact match first, then sound upstream-interface AST Early Cutoff).
+                // Only cache/replay passing (exit_code == 0) outcomes so transient or pre-fix failures
+                // cannot poison subsequent runs across identical step inputs.
                 if step.cache_policy != CachePolicy::Disabled {
-                    let cached_hit = if let Some(c) = self.cas.get_action_cache(&action_key).await?
+                    let cached_hit = if let Some(c) = self
+                        .cas
+                        .get_action_cache(&action_key)
+                        .await?
+                        .filter(|c| c.exit_code == 0)
                     {
                         Some((c, "EXACT_CAS"))
                     } else if let Some(ref ast_key) = ast_action_key {
@@ -458,15 +464,10 @@ impl SumexEngine {
                     };
 
                     if let Some((cached, hit_kind)) = cached_hit {
-                        let passed = cached.exit_code == 0;
-                        if passed {
-                            passed_steps.insert(step.id.clone());
-                        } else {
-                            any_failed = true;
-                        }
+                        passed_steps.insert(step.id.clone());
                         let summary = RunStepResult {
                             step_id: step.id.clone(),
-                            state: if passed { "PASSED" } else { "FAILED" }.to_string(),
+                            state: "PASSED".to_string(),
                             cache_hit: hit_kind.to_string(),
                             duration_ms: 0,
                             exit_code: cached.exit_code,
@@ -481,25 +482,6 @@ impl SumexEngine {
                         if let Some(dj) = &cached.distilled_json
                             && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
                         {
-                            if !passed {
-                                emit_run_event(
-                                    &tx,
-                                    observer.as_ref(),
-                                    pb::RunEvent {
-                                        run_id: run_id.clone(),
-                                        timestamp_unix_ms: unix_now_ms(),
-                                        payload: Some(pb::run_event::Payload::DiagnosticsReady(
-                                            pb::DiagnosticsReadyEvent {
-                                                step_id: step.id.clone(),
-                                                distilled_json: dj.clone(),
-                                                compression_ratio: diag
-                                                    .compression
-                                                    .compression_ratio,
-                                            },
-                                        )),
-                                    },
-                                );
-                            }
                             all_diagnostics.push(diag);
                         }
                         emit_run_event(
@@ -627,7 +609,7 @@ impl SumexEngine {
                         distilled_opt = Some(diag);
                     }
 
-                    if step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
+                    if passed && step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
                         let entry = ActionCacheEntry {
                             action_key,
                             exit_code: exec.exit_code,
@@ -637,7 +619,7 @@ impl SumexEngine {
                         };
                         let _ = cas.put_action_cache(&entry).await;
 
-                        if passed && let Some(ast_key) = ast_action_key {
+                        if let Some(ast_key) = ast_action_key {
                             let ast_entry = ActionCacheEntry {
                                 action_key: ast_key,
                                 exit_code: exec.exit_code,
@@ -1480,5 +1462,158 @@ export default definePipeline({
         assert_eq!(tr4.state, "FAILED");
         assert_eq!(tr4.steps[1].cache_hit, "NONE");
         assert_eq!(tr4.steps[1].state, "FAILED");
+    }
+
+    #[tokio::test]
+    async fn exact_cas_does_not_cache_or_replay_failed_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker_path = marker_dir.path().join("ready.flag");
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let pipeline = format!(
+            r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "exact-cas-no-neg-cache",
+  steps: [
+    step("gate", {{
+      command: ["sh", "-c", "test -f '{marker}'"],
+      inputs: ["src/**/*.rs"]
+    }})
+  ]
+}});"#,
+            marker = marker_path.display()
+        );
+        let src_rs = "pub fn ok() -> u32 { 1 }\n";
+
+        // Compute the exact step action_key using an identical workspace snapshot.
+        let ws_probe = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_probe.path().join(".sumex")).unwrap();
+        std::fs::create_dir_all(ws_probe.path().join("src")).unwrap();
+        std::fs::write(ws_probe.path().join(".sumex/pipeline.ts"), &pipeline).unwrap();
+        std::fs::write(ws_probe.path().join("src/lib.rs"), src_rs).unwrap();
+        let probe_index = sumex_core::WorkspaceFileIndex::scan(ws_probe.path()).unwrap();
+        let dag = evaluate_pipeline_ts(&pipeline).unwrap();
+        let step = dag.step_by_id("gate").unwrap();
+        let upstream_inputs = dag.upstream_interface_inputs(&step.id);
+        let action_key = probe_index.compute_scoped_action_key(&sumex_core::ActionKeyInputs {
+            step_id: &step.id,
+            command: &step.command,
+            workdir: &step.workdir,
+            self_inputs: &step.inputs,
+            upstream_inputs: &upstream_inputs,
+        });
+
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let make_sub = || PatchSubmission {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipeline.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "src/lib.rs".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: src_rs.as_bytes().to_vec(),
+                },
+            ],
+            actor: actor.clone(),
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+
+        // Run 1: marker absent -> fails, and failure MUST NOT be persisted into EXACT_CAS.
+        let r1 = engine.execute_patch(make_sub()).await.unwrap();
+        assert_eq!(r1.state, "FAILED");
+        assert_eq!(r1.steps[0].cache_hit, "NONE");
+        assert_ne!(r1.steps[0].exit_code, 0);
+        assert!(
+            engine
+                .cas
+                .get_action_cache(&action_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Run 2: create external marker with identical workspace inputs -> executes & passes,
+        // persisting exit_code == 0 in EXACT_CAS.
+        std::fs::write(&marker_path, b"ok").unwrap();
+        let r2 = engine.execute_patch(make_sub()).await.unwrap();
+        assert_eq!(r2.state, "PASSED");
+        assert_eq!(r2.steps[0].cache_hit, "NONE");
+        assert_eq!(r2.steps[0].exit_code, 0);
+        assert_eq!(
+            engine
+                .cas
+                .get_action_cache(&action_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .exit_code,
+            0
+        );
+
+        // Run 3: identical run -> hits EXACT_CAS.
+        let r3 = engine.execute_patch(make_sub()).await.unwrap();
+        assert_eq!(r3.state, "PASSED");
+        assert_eq!(r3.steps[0].cache_hit, "EXACT_CAS");
+
+        // Run 4: simulate a pre-existing poisoned row (exit_code != 0) in SQLite CAS -> MUST be
+        // ignored on read, re-executed, and healed back to exit_code == 0.
+        let stale_hash = engine.cas.put_blob(b"stale-failed-log").await.unwrap();
+        engine
+            .cas
+            .put_action_cache(&ActionCacheEntry {
+                action_key: action_key.clone(),
+                exit_code: 101,
+                raw_log_cas_hash: stale_hash,
+                distilled_json: None,
+                duration_ms: 1,
+            })
+            .await
+            .unwrap();
+        let r4 = engine.execute_patch(make_sub()).await.unwrap();
+        assert_eq!(r4.state, "PASSED");
+        assert_eq!(r4.steps[0].cache_hit, "NONE");
+        assert_eq!(
+            engine
+                .cas
+                .get_action_cache(&action_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .exit_code,
+            0
+        );
+
+        // Run 5: healed entry hits EXACT_CAS cleanly.
+        let r5 = engine.execute_patch(make_sub()).await.unwrap();
+        assert_eq!(r5.state, "PASSED");
+        assert_eq!(r5.steps[0].cache_hit, "EXACT_CAS");
     }
 }
