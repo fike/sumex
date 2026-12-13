@@ -456,7 +456,17 @@ mod tests {
 
     #[test]
     fn audit_log_chain_verifies_and_slsa_builds() {
-        let tmp = std::env::temp_dir().join("sumex_test_audit.jsonl");
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = format!(
+            "sumex_test_audit_{}_{}_{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let tmp = std::env::temp_dir().join(unique);
         let _ = std::fs::remove_file(&tmp);
         let mut log = AuditLog::open(&tmp).unwrap();
         let actor = AuditActor {
