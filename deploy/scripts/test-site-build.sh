@@ -134,9 +134,10 @@ if [[ "$COMMIT_COUNT" != "1" ]]; then
   exit 1
 fi
 
-git --git-dir="$BARE_REMOTE" ls-tree -r --name-only refs/heads/gh-pages | grep -qx ".nojekyll"
-git --git-dir="$BARE_REMOTE" ls-tree -r --name-only refs/heads/gh-pages | grep -qx "index.html"
-git --git-dir="$BARE_REMOTE" ls-tree -r --name-only refs/heads/gh-pages | grep -qx "docs/index.html"
+PAGES_FILES="$(git --git-dir="$BARE_REMOTE" ls-tree -r --name-only refs/heads/gh-pages)"
+grep -qx ".nojekyll" <<< "$PAGES_FILES"
+grep -qx "index.html" <<< "$PAGES_FILES"
+grep -qx "docs/index.html" <<< "$PAGES_FILES"
 
 FIRST_SHA="$(git --git-dir="$BARE_REMOTE" rev-parse refs/heads/gh-pages)"
 SECOND_OUT="$(SUMEX_PAGES_REMOTE="$BARE_REMOTE" "${ROOT_DIR}/deploy/scripts/publish-gh-pages.sh")"
