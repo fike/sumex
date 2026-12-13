@@ -370,6 +370,7 @@ impl SumexEngine {
         let mut any_failed = false;
         let mut file_index = ws.initial_index.clone();
         let mut wave_had_execution = false;
+        let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
 
         for wave in waves {
@@ -383,26 +384,31 @@ impl SumexEngine {
                     continue;
                 }
                 let step = dag.step_by_id(&step_id).unwrap().clone();
-                let action_key = file_index.compute_action_key(
-                    &step.id,
-                    &step.command,
-                    &step.workdir,
-                    &step.inputs,
-                );
-                let ast_action_key = if step.ast_early_cutoff.enabled {
-                    Some(file_index.compute_ast_action_key(
+                let upstream_inputs = dag.upstream_interface_inputs(&step.id);
+                let key_inputs = sumex_core::ActionKeyInputs {
+                    step_id: &step.id,
+                    command: &step.command,
+                    workdir: &step.workdir,
+                    self_inputs: &step.inputs,
+                    upstream_inputs: &upstream_inputs,
+                };
+                let action_key = file_index.compute_scoped_action_key(&key_inputs);
+                let all_deps_passed = !step.depends_on.is_empty()
+                    && dag
+                        .transitive_dependencies(&step.id)
+                        .iter()
+                        .all(|dep| passed_steps.contains(dep));
+                let ast_action_key = if step.ast_early_cutoff.enabled && all_deps_passed {
+                    file_index.compute_ast_action_key(
                         &ws.root,
-                        &step.id,
-                        &step.command,
-                        &step.workdir,
-                        &step.inputs,
+                        &key_inputs,
                         &step.ast_early_cutoff.languages,
-                    )?)
+                    )?
                 } else {
                     None
                 };
 
-                // Check CAS Action Cache (Exact match first, then AST Early Cutoff)
+                // Check CAS Action Cache (Exact match first, then sound upstream-interface AST Early Cutoff)
                 if step.cache_policy != CachePolicy::Disabled {
                     let cached_hit = if let Some(c) = self.cas.get_action_cache(&action_key).await?
                     {
@@ -411,6 +417,7 @@ impl SumexEngine {
                         self.cas
                             .get_action_cache(ast_key)
                             .await?
+                            .filter(|c| c.exit_code == 0)
                             .map(|c| (c, "AST_EARLY_CUTOFF"))
                     } else {
                         None
@@ -418,7 +425,9 @@ impl SumexEngine {
 
                     if let Some((cached, hit_kind)) = cached_hit {
                         let passed = cached.exit_code == 0;
-                        if !passed {
+                        if passed {
+                            passed_steps.insert(step.id.clone());
+                        } else {
                             any_failed = true;
                         }
                         let summary = RunStepResult {
@@ -647,7 +656,9 @@ impl SumexEngine {
             }
             for h in handles {
                 let (summary, diag_opt) = h.await??;
-                if summary.state != "PASSED" {
+                if summary.state == "PASSED" {
+                    passed_steps.insert(summary.step_id.clone());
+                } else {
                     any_failed = true;
                 }
                 if let Some(d) = diag_opt {
@@ -1129,5 +1140,304 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(r_v2.state, "PASSED");
+    }
+
+    #[tokio::test]
+    async fn ast_early_cutoff_enforces_sound_self_vs_upstream_interface_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sound-ast-boundary",
+  steps: [
+    step("fmt", {
+      command: ["sh", "-c", "true"],
+      inputs: ["unrelated/**/*.txt"]
+    }),
+    step("core", {
+      command: ["sh", "-c", "! grep -q BROKEN_BODY core/src/lib.rs && ! grep -q BROKEN_TS ui/src/Button.tsx"],
+      inputs: ["core/**/*.rs", "ui/**/*.tsx"],
+      ast_early_cutoff: { enabled: true, languages: ["rust", "typescript"] }
+    }),
+    step("consumer", {
+      depends_on: ["fmt", "core"],
+      command: ["sh", "-c", "! grep -q BROKEN_APP app/src/main.rs"],
+      inputs: ["app/**/*.rs"],
+      interface_inputs: ["core/**/*.rs", "ui/**/*.tsx"],
+      ast_early_cutoff: { enabled: true, languages: ["rust", "typescript"] }
+    })
+  ]
+});"#;
+
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let submit = |core_rs: &str,
+                      ui_tsx: &str,
+                      app_rs: &str,
+                      unrelated_txt: &str,
+                      target: Vec<String>| {
+            let files = vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipeline.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "core/src/lib.rs".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: core_rs.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "ui/src/Button.tsx".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: ui_tsx.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "app/src/main.rs".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: app_rs.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "unrelated/note.txt".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: unrelated_txt.as_bytes().to_vec(),
+                },
+            ];
+            PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: files,
+                actor: actor.clone(),
+                target_steps: target,
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+            }
+        };
+
+        let core_v1 = r#"
+            pub struct Item;
+            pub trait Tag { fn tag(&self) -> u32; }
+            impl Tag for Item { fn tag(&self) -> u32 { 1 } }
+        "#;
+        let ui_v1 = r#"export const Button = ({ label }: { label: string }): JSX.Element => <button>{label}</button>;"#;
+        let app_v1 = "pub fn main_entry() -> u32 { 42 }\n";
+
+        // 1. Cold run: all steps execute and pass.
+        let r1 = engine
+            .execute_patch(submit(core_v1, ui_v1, app_v1, "v1", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(r1.state, "PASSED");
+        assert!(r1.steps.iter().all(|s| s.cache_hit == "NONE"));
+
+        // 2. Break an internal function body inside `core`'s OWN inputs (same public signature!):
+        //    `core` MUST NOT hit AST_EARLY_CUTOFF — it must execute and FAIL!
+        let core_broken = r#"
+            pub struct Item;
+            pub trait Tag { fn tag(&self) -> u32; }
+            impl Tag for Item { fn tag(&self) -> u32 { BROKEN_BODY } }
+        "#;
+        let r2 = engine
+            .execute_patch(submit(core_broken, ui_v1, app_v1, "v1", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(r2.state, "FAILED");
+        let core_step = r2.steps.iter().find(|s| s.step_id == "core").unwrap();
+        assert_eq!(core_step.cache_hit, "NONE");
+        assert_eq!(core_step.state, "FAILED");
+
+        // 3. Valid body-only refactor in `core` + `ui/src/Button.tsx` + unrelated change in `fmt`:
+        //    - `core` MUST execute (`NONE`) because its own inputs changed.
+        //    - `consumer` MUST hit `AST_EARLY_CUTOFF` because its own `inputs` (`app/**/*.rs`) are
+        //      unchanged and its `interface_inputs` (`core/**/*.rs`, `ui/**/*.tsx`) preserved signatures
+        //      (ignoring `fmt`'s `unrelated/note.txt` via `interface_inputs`).
+        let core_body_v2 = r#"
+            pub struct Item;
+            pub trait Tag { fn tag(&self) -> u32; }
+            impl Tag for Item { fn tag(&self) -> u32 { 1 + 0 } }
+        "#;
+        let ui_body_v2 = r#"export const Button = ({ label }: { label: string }): JSX.Element => <span className="btn">{label}</span>;"#;
+        let r3 = engine
+            .execute_patch(submit(core_body_v2, ui_body_v2, app_v1, "v2", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(r3.state, "PASSED");
+        assert_eq!(
+            r3.steps
+                .iter()
+                .find(|s| s.step_id == "core")
+                .unwrap()
+                .cache_hit,
+            "NONE"
+        );
+        assert_eq!(
+            r3.steps
+                .iter()
+                .find(|s| s.step_id == "consumer")
+                .unwrap()
+                .cache_hit,
+            "AST_EARLY_CUTOFF"
+        );
+
+        // 4. Break an internal body in `consumer`'s OWN inputs (`app/src/main.rs`) with unchanged signature:
+        //    `consumer` MUST NOT hit `AST_EARLY_CUTOFF` — it must execute and FAIL!
+        let app_broken = "pub fn main_entry() -> u32 { BROKEN_APP }\n";
+        let r4 = engine
+            .execute_patch(submit(core_body_v2, ui_body_v2, app_broken, "v2", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(r4.state, "FAILED");
+        let cons_r4 = r4.steps.iter().find(|s| s.step_id == "consumer").unwrap();
+        assert_eq!(cons_r4.cache_hit, "NONE");
+        assert_eq!(cons_r4.state, "FAILED");
+
+        // 5. Upstream public API change (`impl Tag for Item` signature change):
+        //    `consumer` MUST miss `AST_EARLY_CUTOFF` and re-execute (`NONE`)!
+        let core_sig_v3 = r#"
+            pub struct Item;
+            pub trait Tag { fn tag(&self, radix: u8) -> u32; }
+            impl Tag for Item { fn tag(&self, _radix: u8) -> u32 { 1 } }
+        "#;
+        let r5 = engine
+            .execute_patch(submit(core_sig_v3, ui_body_v2, app_v1, "v2", vec![]))
+            .await
+            .unwrap();
+        assert_eq!(r5.state, "PASSED");
+        assert_eq!(
+            r5.steps
+                .iter()
+                .find(|s| s.step_id == "consumer")
+                .unwrap()
+                .cache_hit,
+            "NONE"
+        );
+
+        // 6. Targeted run skipping upstream `core` (`target_steps: ["consumer"]`) on a new
+        //    body-only upstream change MUST NOT serve `AST_EARLY_CUTOFF` because `core` did not run.
+        let core_body_v4 = r#"
+            pub struct Item;
+            pub trait Tag { fn tag(&self, radix: u8) -> u32; }
+            impl Tag for Item { fn tag(&self, _radix: u8) -> u32 { 2 } }
+        "#;
+        let r6 = engine
+            .execute_patch(submit(
+                core_body_v4,
+                ui_body_v2,
+                app_v1,
+                "v2",
+                vec!["consumer".into()],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r6.state, "PASSED");
+        assert_eq!(r6.steps.len(), 1);
+        assert_eq!(r6.steps[0].cache_hit, "NONE");
+
+        // 7. Automatic `depends_on` inheritance (without explicit `interface_inputs`) for TypeScript:
+        let ts_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "auto-depends-ts",
+  steps: [
+    step("pkg", {
+      command: ["sh", "-c", "! grep -q BROKEN_PKG pkg/src/index.ts"],
+      inputs: ["pkg/**/*.ts"]
+    }),
+    step("web", {
+      depends_on: ["pkg"],
+      command: ["sh", "-c", "! grep -q BROKEN_WEB web/src/app.ts"],
+      inputs: ["web/**/*.ts"],
+      ast_early_cutoff: { enabled: true, languages: ["typescript"] }
+    })
+  ]
+});"#;
+        let run_ts = |pkg_ts: &str, web_ts: &str| PatchSubmission {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: ts_pipeline.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "pkg/src/index.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pkg_ts.as_bytes().to_vec(),
+                },
+                sumex_core::FileDelta {
+                    path: "web/src/app.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: web_ts.as_bytes().to_vec(),
+                },
+            ],
+            actor: actor.clone(),
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+        };
+        let pkg_v1 = r#"
+            export class Api { fetch(id: string): string { return id; } }
+            export const make = (x: number): number => { return x + 1; };
+            export * from "./shared";
+        "#;
+        let web_v1 = "export const boot = (): string => \"ok\";\n";
+        let tr1 = engine.execute_patch(run_ts(pkg_v1, web_v1)).await.unwrap();
+        assert_eq!(tr1.state, "PASSED");
+
+        // Upstream TS body-only edit -> `pkg` runs (`NONE`), `web` prunes via `AST_EARLY_CUTOFF`!
+        let pkg_v2_body = r#"
+            export class Api { fetch(id: string): string { return "v2:" + id; } }
+            export const make = (x: number): number => { const y = x + 1; return y; };
+            export * from "./shared";
+        "#;
+        let tr2 = engine
+            .execute_patch(run_ts(pkg_v2_body, web_v1))
+            .await
+            .unwrap();
+        assert_eq!(tr2.state, "PASSED");
+        assert_eq!(tr2.steps[0].cache_hit, "NONE");
+        assert_eq!(tr2.steps[1].cache_hit, "AST_EARLY_CUTOFF");
+
+        // Upstream TS class method signature edit -> `web` MUST miss `AST_EARLY_CUTOFF`!
+        let pkg_v3_sig = r#"
+            export class Api { fetch(id: string, strict: boolean): string { return id; } }
+            export const make = (x: number): number => { const y = x + 1; return y; };
+            export * from "./shared";
+        "#;
+        let tr3 = engine
+            .execute_patch(run_ts(pkg_v3_sig, web_v1))
+            .await
+            .unwrap();
+        assert_eq!(tr3.state, "PASSED");
+        assert_eq!(tr3.steps[1].cache_hit, "NONE");
+
+        // Self TS arrow-function body break in `web` -> `web` MUST execute and FAIL!
+        let web_broken = "export const boot = (): string => { return \"BROKEN_WEB\"; };\n";
+        let tr4 = engine
+            .execute_patch(run_ts(pkg_v3_sig, web_broken))
+            .await
+            .unwrap();
+        assert_eq!(tr4.state, "FAILED");
+        assert_eq!(tr4.steps[1].cache_hit, "NONE");
+        assert_eq!(tr4.steps[1].state, "FAILED");
     }
 }
