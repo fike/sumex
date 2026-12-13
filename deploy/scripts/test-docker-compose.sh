@@ -74,8 +74,10 @@ SUMEX_GRPC_PORT="$GRPC_PORT" \
   docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --profile distributed up -d --scale sumex-worker=2
 
 echo "[5/6] Waiting for control plane health and 2 registered workers..."
-curl --retry 15 --retry-delay 1 --retry-connrefused -fsS "http://127.0.0.1:${HTTP_PORT}/healthz" | grep -q '"status":"ok"'
-curl -fsS "http://127.0.0.1:${HTTP_PORT}/audit/verify" | grep -q '"valid":true'
+health_body="$(curl --retry 15 --retry-delay 1 --retry-connrefused -fsS "http://127.0.0.1:${HTTP_PORT}/healthz")"
+grep -q '"status":"ok"' <<< "$health_body"
+audit_body="$(curl -fsS "http://127.0.0.1:${HTTP_PORT}/audit/verify")"
+grep -q '"valid":true' <<< "$audit_body"
 
 registered=0
 for _ in $(seq 1 20); do
@@ -106,7 +108,7 @@ run_output="$(
     sumex --server http://127.0.0.1:50051 run
 )"
 printf '%s\n' "$run_output"
-if ! printf '%s\n' "$run_output" | grep -qi "passed"; then
+if ! grep -qi "passed" <<< "$run_output"; then
   echo "error: expected PASSED state in sumex run output" >&2
   exit 1
 fi

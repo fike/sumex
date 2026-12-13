@@ -58,9 +58,9 @@ run_helm lint --strict "$CHART_REL"
 
 echo "[4/5] Rendering and verifying Helm deployment topologies..."
 DEFAULT_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system)"
-printf '%s\n' "$DEFAULT_YAML" | grep -q "kind: PersistentVolumeClaim"
-printf '%s\n' "$DEFAULT_YAML" | grep -q "sumex-worker-warm"
-printf '%s\n' "$DEFAULT_YAML" | grep -q "\-\-runner=hybrid"
+grep -q "kind: PersistentVolumeClaim" <<< "$DEFAULT_YAML"
+grep -q "sumex-worker-warm" <<< "$DEFAULT_YAML"
+grep -q -- "--runner=hybrid" <<< "$DEFAULT_YAML"
 
 FULL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set controlPlane.runner=cluster \
@@ -75,7 +75,7 @@ for expected in \
   "kind: Role" \
   "kind: NetworkPolicy" \
   "kind: Ingress"; do
-  if ! printf '%s\n' "$FULL_YAML" | grep -q "$expected"; then
+  if ! grep -q "$expected" <<< "$FULL_YAML"; then
     echo "error: expected '${expected}' in multi-tier Helm template output" >&2
     exit 1
   fi
@@ -85,7 +85,7 @@ EPHEMERAL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system 
   --set workerPool.enabled=false \
   --set controlPlane.persistence.enabled=false \
   --set controlPlane.runner=local)"
-if printf '%s\n' "$EPHEMERAL_YAML" | grep -qE "kind: PersistentVolumeClaim|worker-warm"; then
+if grep -qE "kind: PersistentVolumeClaim|worker-warm" <<< "$EPHEMERAL_YAML"; then
   echo "error: ephemeral single-node profile rendered PVC or worker deployment" >&2
   exit 1
 fi
