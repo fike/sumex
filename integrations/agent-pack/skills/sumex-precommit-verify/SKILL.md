@@ -12,7 +12,7 @@ Use this workflow before creating a Git commit or opening a pull request wheneve
 
 1. Read `base_commit` via `git rev-parse HEAD`.
 2. Capture tracked modifications via `git diff HEAD`.
-3. Note that `git diff HEAD` omits untracked files (`git status --porcelain` lines starting with `??`). When calling MCP `submit_patch`, pass untracked files in `extra_files` (`{"path": "<rel-path>", "op": "upsert", "content_utf8": "<contents>"}`)—or stage files (`git add -N <path>`) when running `sumex run` from the CLI.
+3. Note that `git diff HEAD` omits untracked files (`git status --porcelain` lines starting with `??`). When calling MCP `submit_patch`, pass untracked files in `extra_files` (`{"path": "<rel-path>", "op": "upsert", "content_utf8": "<contents>"}`); when invoking `sumex run` or `sumex watch` from the CLI, non-ignored untracked files are collected automatically alongside `git diff HEAD`.
 
 ## 2. Submit the Patch Speculatively
 
