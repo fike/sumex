@@ -514,6 +514,7 @@ impl SumexEngine {
                     repo_id: sub.repo_id.clone(),
                     risk_level: policy_risk_level.clone(),
                     file_hashes: file_index.files().clone(),
+                    symlinks: file_index.symlinks().clone(),
                 };
 
                 handles.push(tokio::spawn(async move {
