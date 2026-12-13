@@ -20,7 +20,7 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
 
 1. **Zero Shell Interpolation (`command`):** Always pass explicit executable + argument arrays (`command: ["cargo", "test", "--workspace"]`), never `["sh", "-c", "..."]` or `["bash", "-c", "..."]`.
 2. **Tight `inputs` Globs for `0 ms` Cache Hits:** Replace default `["**/*"]` with narrow globs per step (e.g. `["Cargo.toml", "Cargo.lock", "crates/**/*.rs"]` for Rust, `["site/**/*", "docs/**/*"]` for docs) so docs edits never invalidate Rust compilation.
-3. **`ast_early_cutoff`:** Enable `ast_early_cutoff: { enabled: true, languages: ["rust"] }` (or `["typescript"]`) on compile/check gates so comment-only edits short-circuit downstream test waves.
+3. **`ast_early_cutoff` (Upstream Interface Boundary):** Enable `ast_early_cutoff: { enabled: true, languages: ["rust"] }` (or `["typescript"]`) on downstream consumer steps (`depends_on`, with optional `interface_inputs`) so upstream comment or private-body edits short-circuit downstream waves once upstream checks pass, while keeping self-step `inputs` exact-hashed.
 4. **Least-Privilege `env_allowlist` & Side-Effect `cache_policy`:**
    - Runners scrub host environment variables by default; list only required non-secret variables in `env_allowlist` (e.g. `["CARGO_TARGET_DIR"]`).
    - Set `cache_policy: "disabled"` on `stage: "post_merge"` or `stage: "release"` deployment/publishing steps that perform external side effects.

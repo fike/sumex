@@ -25,7 +25,7 @@ In GitHub Actions, `actions/cache` restores directories (`~/.cargo`, `node_modul
 Sumex combines three complementary layers:
 
 - **`EXACT_CAS` (`0 ms` step skip):** A Bazel/Nx-style Control Plane **L2 Action Cache**. Sumex hashes `(step_id, workdir, command, matching input file SHA-256s)`. If inputs and command match a prior run, Sumex replays the outcome without spawning a process at all.
-- **`AST_EARLY_CUTOFF` (`0 ms` semantic skip):** For `rust` (`.rs`) and `typescript` (`.ts` / `.tsx`), `sumex-core` uses `tree-sitter` to hash sorted public API signatures (`pub` / `export` items). If an edit only changes comments, formatting, or private function internals while tests passed previously, downstream steps with `ast_early_cutoff` skip in `0 ms`.
+- **`AST_EARLY_CUTOFF` (`0 ms` semantic skip):** For `rust` (`.rs`) and `typescript` (`.ts` / `.tsx`), `sumex-core` uses `tree-sitter` to hash sorted upstream public API signatures (`pub` / `export` items) across `depends_on` / `interface_inputs` boundaries while always hashing a step's own `inputs` by exact bytes. When upstream steps pass after comment, formatting, or private-body edits without changing upstream public signatures, downstream steps with `ast_early_cutoff` skip in `0 ms`.
 - **`L1 CAS Delta Sync` (`~4.4 ms` remote materialization):** When an uncached step runs on a remote Kubernetes Pod (`Pool A`), the worker reuses its isolated local `emptyDir` / NVMe blob cache (`L1CasStore`) and fetches only changed SHA-256 file blobs over gRPC (`FetchBlobs`)—no `git clone` and no shared `ReadWriteMany` NFS/EFS volumes.
 
 ### Shift 3 — Pipeline Config & Output: Hermetic TypeScript + Distilled JSON vs. YAML + Raw Logs

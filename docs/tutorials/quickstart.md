@@ -95,7 +95,7 @@ export default definePipeline({
   sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
   ```
 
-- To try **AST Early Cutoff** in the next step, add `ast_early_cutoff: { enabled: true, languages: ["rust"] }` (or `languages: ["typescript"]` for `.ts`/`.tsx` projects) inside `step("check", { ... })`.
+- To try **AST Early Cutoff** in the next step, add a downstream consumer step (for example `app-test` with `depends_on: ["check"]`, `inputs: ["Cargo.toml", "crates/app/**/*.rs"]`, `interface_inputs: ["crates/core/**/*.rs"]`, and `ast_early_cutoff: { enabled: true, languages: ["rust"] }`, or `languages: ["typescript"]` for `.ts`/`.tsx` projects). Self-step `inputs` always hash exact bytes; `AST_EARLY_CUTOFF` prunes the downstream step once `check` passes when upstream public signatures stay identical.
 
 Now run your pipeline speculatively (without committing or pushing anything):
 
@@ -134,15 +134,16 @@ Behind the scenes, Sumex:
 
    Because `workdir`, `command`, and every SHA-256 matching `inputs` matched the previous run, Sumex skipped spawning the step completely (`0 ms`).
 
-2. **Observe `CacheHitAstEarlyCutoff` (`0 ms`):** With `ast_early_cutoff: { enabled: true, languages: ["rust"] }` (or `["typescript"]`) enabled on the step, add a comment or edit a private function body in a matching `.rs` or `.ts` file without changing any `pub` / `export` signature, then re-run `sumex run`:
+2. **Observe `CacheHitAstEarlyCutoff` (`0 ms`):** With a downstream step (`app-test`, `depends_on: ["core-test"]`) enabling `ast_early_cutoff: { enabled: true, languages: ["rust"] }` (or `["typescript"]`), add a comment or edit a private function body in an upstream `.rs` / `.ts` / `.tsx` file without changing any `pub` / `export` signature, then re-run `sumex run`:
 
    ```text
    Sumex Run run_01J... => Passed (18 ms) | tree=3c41e0...
    Policy: risk=LOW decision=AUTO_MERGE violations=[]
-     - check            Passed | cache=CacheHitAstEarlyCutoff | 0 ms | exit=0
+     - core-test        Passed | cache=CacheHitNone | 14 ms | exit=0
+     - app-test         Passed | cache=CacheHitAstEarlyCutoff | 0 ms | exit=0
    ```
 
-   File bytes changed (`tree` digest changed), yet `sumex-core` confirmed via `tree-sitter` that the sorted public API surface was identical to the last passing run—skipping re-execution in `0 ms`.
+   Upstream bytes changed (`core-test` re-ran to verify the private body edit), yet `sumex-core` confirmed via `tree-sitter` that the sorted upstream public API surface was identical to the last passing run—skipping the downstream consumer in `0 ms`.
 
 3. **Continuous TDD Loop & Other Stages:** Launch the interactive Ratatui TUI, watch uncommitted edits automatically as you code, run post-merge stages locally, or inspect any past run:
 

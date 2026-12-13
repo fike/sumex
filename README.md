@@ -63,16 +63,17 @@ import { definePipeline, step } from "@sumex/sdk";
 export default definePipeline({
   name: "service-ci",
   steps: [
-    step("check", {
-      command: ["cargo", "check", "--workspace", "--message-format=json"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs"],
-      ast_early_cutoff: { enabled: true, languages: ["rust"] },
+    step("core-test", {
+      command: ["cargo", "test", "-p", "my-core"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/my-core/**/*.rs"],
       distiller: "cargo",
     }),
-    step("test-unit", {
-      depends_on: ["check"],
-      command: ["cargo", "test", "--workspace", "--lib"],
-      inputs: ["Cargo.toml", "Cargo.lock", "crates/**/*.rs"],
+    step("app-test", {
+      depends_on: ["core-test"],
+      command: ["cargo", "test", "-p", "my-app"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/my-app/**/*.rs"],
+      interface_inputs: ["crates/my-core/**/*.rs"],
+      ast_early_cutoff: { enabled: true, languages: ["rust"] },
       flakiness: { retry_on_fail: true, max_retries: 2 },
       distiller: "cargo",
     }),

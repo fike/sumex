@@ -10,7 +10,7 @@ Quick reference for Sumex terminology and how each concept maps to conventional 
 Control Plane SQLite WAL table mapping `(step_id, workdir, command, input_digest)` to a cached execution result (`exit_code`, secret-scrubbed logs, distilled diagnostics, and optional AST signature). Unlike GitHub `actions/cache` directory tarballs, an Action Cache hit skips spawning the step completely (`0 ms`).
 
 ### AST Early Cutoff (`AST_EARLY_CUTOFF`)
-Semantic cache optimization computed in `sumex-core` via `tree-sitter` for Rust (`.rs`) and TypeScript (`.ts` / `.tsx`). Enabled per step with `ast_early_cutoff: { enabled: true }`. When a file changes only in comments, whitespace, or private implementation details while preserving its sorted public `pub` / `export` signatures—and the step passed on that AST signature previously—Sumex skips re-running the step in `0 ms`.
+Semantic cache optimization computed in `sumex-core` via `tree-sitter` for Rust (`.rs`) and TypeScript (`.ts` / `.tsx`). Enabled on downstream steps (`depends_on`) with `ast_early_cutoff: { enabled: true }` (and optional `interface_inputs`). Self-step `inputs` always hash exact file bytes; when upstream dependencies pass and only upstream comments, formatting, or private implementation bodies change while sorted upstream public `pub` / `export` signatures match a prior passing run, Sumex skips re-running the downstream step in `0 ms`.
 
 ### Blast Radius
 Pre-execution risk heuristic scored by `PolicyEngine` from the number of touched files and whether diffs touch sensitive paths (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`). High scores escalate patches to `RiskLevel::High`, `HumanReviewRequired`, and single-use Pool B microVM isolation.

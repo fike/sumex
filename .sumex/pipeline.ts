@@ -13,7 +13,6 @@ export default definePipeline({
       command: ["cargo", "check", "--workspace", "--message-format=json"],
       inputs: ["Cargo.toml", "crates/**/*.rs", "proto/**/*.proto"],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      ast_early_cutoff: { enabled: true, languages: ["rust"] },
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
     }),
