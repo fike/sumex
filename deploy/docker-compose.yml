@@ -10,8 +10,8 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "${SUMEX_GRPC_PORT:-50051}:50051" # gRPC ControlPlane + WorkerRegistry
-      - "${SUMEX_HTTP_PORT:-8080}:8080"   # REST + MCP Streamable HTTP/SSE
+      - "${SUMEX_BIND_ADDR:-127.0.0.1}:${SUMEX_GRPC_PORT:-50051}:50051" # gRPC ControlPlane + WorkerRegistry
+      - "${SUMEX_BIND_ADDR:-127.0.0.1}:${SUMEX_HTTP_PORT:-8080}:8080"   # REST + MCP Streamable HTTP/SSE
     environment:
       RUST_LOG: ${RUST_LOG:-info,sumex=info}
       SUMEX_DATA_DIR: /var/lib/sumex
@@ -55,10 +55,13 @@ services:
       sumex-server:
         condition: service_healthy
     entrypoint:
+      - /usr/bin/tini
+      - --
       - /bin/sh
       - -ec
       - |
-        export POD_IP="$${POD_IP:-$$(hostname -i | awk '{print $$1}')}"
+        export POD_IP="$${POD_IP:-$$(getent ahostsv4 "$$(hostname)" 2>/dev/null | awk 'NR==1{print $$1}' || true)}"
+        export POD_IP="$${POD_IP:-$$(hostname -i 2>/dev/null | awk '{print $$1}' || true)}"
         exec /usr/local/bin/sumex-worker "$$@"
       - --
     environment:
@@ -68,8 +71,16 @@ services:
       SUMEX_WORKER_POOL: ${SUMEX_WORKER_POOL:-warm}
       SUMEX_WORKER_MAX_SLOTS: ${SUMEX_WORKER_MAX_SLOTS:-4}
       SUMEX_RUNNER: ${SUMEX_WORKER_RUNNER:-local}
+      SUMEX_AUTH_TOKEN:
     volumes:
-      - /var/lib/sumex-worker
+      - sumex-worker-data:/var/lib/sumex-worker
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/50052'"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
 
 volumes:
   sumex-data:
+  sumex-worker-data:

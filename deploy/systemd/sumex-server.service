@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=sumex
 Group=kvm
+EnvironmentFile=-/etc/sumex/sumex.env
 ExecStart=/usr/local/bin/sumex-server \
   --grpc-addr 0.0.0.0:50051 \
   --http-addr 0.0.0.0:8080 \
@@ -18,8 +19,14 @@ ExecStart=/usr/local/bin/sumex-server \
 #   --github-app-id <APP_ID> --github-app-private-key /etc/sumex/github-app.pem
 Restart=on-failure
 RestartSec=2s
+TimeoutStopSec=45
 LimitNOFILE=65536
-AmbientCapabilities=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StateDirectory=sumex
+ReadWritePaths=/var/lib/sumex
 
 [Install]
 WantedBy=multi-user.target

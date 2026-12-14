@@ -75,8 +75,9 @@ spec:
             - "--eval-endpoint={{ .Values.controlPlane.eval.endpoint }}"
             - "--eval-model={{ .Values.controlPlane.eval.model }}"
             {{- end }}
-          {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token .Values.controlPlane.github.existingSecret .Values.controlPlane.eval.existingSecret }}
           env:
+            - name: TMPDIR
+              value: /tmp
             {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
             - name: SUMEX_AUTH_TOKEN
               valueFrom:
@@ -100,7 +101,6 @@ spec:
                   key: {{ .Values.controlPlane.eval.apiKeyKey }}
                   optional: true
             {{- end }}
-          {{- end }}
           ports:
             - name: grpc
               containerPort: {{ .Values.controlPlane.service.grpcPort }}
@@ -127,6 +127,8 @@ spec:
           volumeMounts:
             - name: cas-data
               mountPath: /var/lib/sumex
+            - name: tmp
+              mountPath: /tmp
             {{- if and .Values.controlPlane.github.appId .Values.controlPlane.github.existingSecret }}
             - name: github-app-key
               mountPath: /etc/sumex/github-app
@@ -140,6 +142,9 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.controlPlane.tmpSizeLimit | quote }}
         {{- if and .Values.controlPlane.github.appId .Values.controlPlane.github.existingSecret }}
         - name: github-app-key
           secret:

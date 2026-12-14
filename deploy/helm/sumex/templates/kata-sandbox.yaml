@@ -38,6 +38,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: kata-pool
     spec:
+      automountServiceAccountToken: false
       runtimeClassName: {{ .Values.kataPool.runtimeClassName | quote }}
       securityContext:
         fsGroup: 10001
@@ -52,6 +53,17 @@ spec:
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
+          env:
+            - name: TMPDIR
+              value: /tmp
+            {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
+            - name: SUMEX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.existingSecret }}
+                  key: {{ .Values.controlPlane.auth.secretKey }}
+                  optional: false
+            {{- end }}
           ports:
             - name: worker-grpc
               containerPort: {{ .Values.kataPool.workerPort }}
@@ -66,6 +78,7 @@ spec:
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 10001
             runAsGroup: 10001
@@ -75,9 +88,15 @@ spec:
           volumeMounts:
             - name: l1-cas
               mountPath: /var/lib/sumex-worker
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: l1-cas
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.kataPool.cacheSizeLimit | quote }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.kataPool.tmpSizeLimit | quote }}
 ---
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
