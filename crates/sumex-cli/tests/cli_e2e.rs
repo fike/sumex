@@ -72,6 +72,25 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
     assert!(imported_src.contains("distiller: \"go\""));
     assert!(imported_src.contains("0 4 * * *"));
 
+    // 2b. `sumex import-gha --out pipeline.ts` (relative path with empty parent) succeeds
+    let imp_rel = Command::new(bin)
+        .args([
+            "import-gha",
+            "--workflow",
+            ".github/workflows/ci.yml",
+            "--out",
+            "pipeline.ts",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        imp_rel.status.success(),
+        "expected --out pipeline.ts to succeed, stderr: {}",
+        String::from_utf8_lossy(&imp_rel.stderr)
+    );
+    assert!(repo.path().join("pipeline.ts").exists());
+
     // 3. Help output exposes `--stage` on `run` and `watch`
     let help_run = Command::new(bin).args(["run", "--help"]).output().unwrap();
     assert!(help_run.status.success());
