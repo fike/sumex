@@ -468,7 +468,9 @@ mod tests {
         );
         let tmp = std::env::temp_dir().join(unique);
         let _ = std::fs::remove_file(&tmp);
+        assert_eq!(AuditLog::verify_chain_at(&tmp).unwrap(), (true, 0));
         let mut log = AuditLog::open(&tmp).unwrap();
+        assert_eq!(log.path(), tmp.as_path());
         let actor = AuditActor {
             kind: "AGENT".into(),
             identity: "claude-code".into(),
@@ -527,6 +529,7 @@ mod tests {
         let (valid, count) = log.verify_chain().unwrap();
         assert!(valid);
         assert_eq!(count, 2);
+        assert_eq!(AuditLog::verify_chain_at(&tmp).unwrap(), (true, 2));
 
         // Tampering with stored audit log breaks hash chain verification
         let raw = std::fs::read_to_string(&tmp).unwrap();
@@ -534,6 +537,7 @@ mod tests {
         let (tampered_valid, tampered_count) = log.verify_chain().unwrap();
         assert!(!tampered_valid);
         assert_eq!(tampered_count, 0);
+        assert_eq!(AuditLog::verify_chain_at(&tmp).unwrap(), (false, 0));
         let _ = std::fs::remove_file(&tmp);
     }
 
