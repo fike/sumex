@@ -65,51 +65,89 @@ pub fn build_http_router(
         .with_state(state)
 }
 
+fn require_bearer(engine: &SumexEngine, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if engine.verify_bearer(auth) {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
 async fn healthz() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "sumex-server", "version": "0.1.0" }))
 }
 
-async fn audit_verify(State(state): State<HttpState>) -> Json<Value> {
-    let audit = state.engine.audit_log.lock().await;
-    match audit.verify_chain() {
-        Ok((valid, entries)) => Json(json!({ "valid": valid, "entries": entries })),
-        Err(e) => Json(json!({ "valid": false, "error": e.to_string() })),
+async fn audit_verify(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_bearer(&state.engine, &headers)?;
+    let audit_path = {
+        let audit = state.engine.audit_log.lock().await;
+        audit.path().to_path_buf()
+    };
+    let verified =
+        tokio::task::spawn_blocking(move || sumex_policy::AuditLog::verify_chain_at(&audit_path))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match verified {
+        Ok((valid, entries)) => Ok(Json(json!({ "valid": valid, "entries": entries }))),
+        Err(e) => Ok(Json(json!({ "valid": false, "error": e.to_string() }))),
     }
 }
 
-async fn queue_snapshot(State(state): State<HttpState>) -> Json<Value> {
+async fn queue_snapshot(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_bearer(&state.engine, &headers)?;
     let mq = state.engine.merge_queue.lock().await;
     let (active, merged, rejected) = mq.snapshot();
-    Json(json!({ "active": active, "merged": merged, "rejected": rejected }))
+    Ok(Json(
+        json!({ "active": active, "merged": merged, "rejected": rejected }),
+    ))
 }
 
-async fn github_status(State(state): State<HttpState>) -> Json<Value> {
+async fn github_status(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_bearer(&state.engine, &headers)?;
     match &state.github_poller {
         Some(p) => {
             let t = p.telemetry.read().await.clone();
-            Json(json!({ "enabled": true, "telemetry": t }))
+            Ok(Json(json!({ "enabled": true, "telemetry": t })))
         }
-        None => Json(json!({ "enabled": false })),
+        None => Ok(Json(json!({ "enabled": false }))),
     }
 }
 
-async fn scheduler_status(State(state): State<HttpState>) -> Json<Value> {
+async fn scheduler_status(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_bearer(&state.engine, &headers)?;
     match &state.scheduler {
         Some(s) => {
             let t = s.telemetry.read().await.clone();
-            Json(json!({ "enabled": true, "telemetry": t }))
+            Ok(Json(json!({ "enabled": true, "telemetry": t })))
         }
-        None => Json(json!({ "enabled": false })),
+        None => Ok(Json(json!({ "enabled": false }))),
     }
 }
 
-async fn cluster_status(State(state): State<HttpState>) -> Json<Value> {
+async fn cluster_status(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_bearer(&state.engine, &headers)?;
     match &state.engine.worker_registry {
         Some(reg) => {
             let snap = reg.snapshot();
-            Json(json!({ "enabled": true, "cluster": snap }))
+            Ok(Json(json!({ "enabled": true, "cluster": snap })))
         }
-        None => Json(json!({ "enabled": false })),
+        None => Ok(Json(json!({ "enabled": false }))),
     }
 }
 
@@ -118,10 +156,7 @@ async fn get_run_http(
     headers: HeaderMap,
     Path(run_id): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if !state.engine.verify_bearer(auth) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_bearer(&state.engine, &headers)?;
     match state.engine.get_run(&run_id).await {
         Ok(Some(run)) => Ok(Json(json!(run))),
         Ok(None) => Err(StatusCode::NOT_FOUND),
@@ -193,10 +228,7 @@ async fn stream_run_events_sse(
     headers: HeaderMap,
     Path(run_id): Path<String>,
 ) -> Result<Response, StatusCode> {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if !state.engine.verify_bearer(auth) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_bearer(&state.engine, &headers)?;
     if let Ok(Some(run)) = state.engine.get_run(&run_id).await {
         let data = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
         let sse_stream = stream::once(async move {
@@ -239,31 +271,30 @@ async fn run_gc(
     State(state): State<HttpState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if !state.engine.verify_bearer(auth) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_bearer(&state.engine, &headers)?;
     match state.engine.cas.gc(7 * 24 * 3600).await {
         Ok(stats) => Ok(Json(json!({ "status": "ok", "gc": stats }))),
         Err(e) => Ok(Json(json!({ "status": "error", "error": e.to_string() }))),
     }
 }
 
-async fn handle_mcp_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+async fn handle_mcp_sse(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    require_bearer(&state.engine, &headers)?;
     let initial = stream::once(async { Ok(Event::default().event("endpoint").data("/mcp")) });
-    Sse::new(initial).keep_alive(KeepAlive::default())
+    Ok(Sse::new(initial).keep_alive(KeepAlive::default()))
 }
 
 async fn handle_mcp_post(
     State(state): State<HttpState>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
+    body: axum::body::Bytes,
 ) -> Result<Json<JsonRpcResponse>, StatusCode> {
     let engine = &state.engine;
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if !engine.verify_bearer(auth) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_bearer(engine, &headers)?;
+    let req: JsonRpcRequest = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let id = req.id.clone().unwrap_or(Value::Null);
     let resp = match req.method.as_str() {
@@ -569,9 +600,21 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        let cluster_res = app
+        let cluster_unauth = app
             .clone()
             .oneshot(Request::get("/cluster/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cluster_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let cluster_res = app
+            .clone()
+            .oneshot(
+                Request::get("/cluster/status")
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(cluster_res.status(), StatusCode::OK);
@@ -697,9 +740,15 @@ export default definePipeline({
         // /audit/verify should confirm 2 valid chained entries
         let res4 = app
             .clone()
-            .oneshot(Request::get("/audit/verify").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/audit/verify")
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
+        assert_eq!(res4.status(), StatusCode::OK);
         let bytes4 = axum::body::to_bytes(res4.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -773,7 +822,12 @@ export default definePipeline({
         for path in ["/queue", "/github/status"] {
             let r = app
                 .clone()
-                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .oneshot(
+                    Request::get(path)
+                        .header("authorization", "Bearer secret-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK);
@@ -885,6 +939,7 @@ export default definePipeline({
             .clone()
             .oneshot(
                 Request::get("/scheduler/status")
+                    .header("authorization", "Bearer secret-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1114,5 +1169,94 @@ export default definePipeline({
                 .iter()
                 .any(|v| v == "PIPELINE_MODIFIED_BY_AGENT")
         );
+    }
+
+    #[tokio::test]
+    async fn http_auth_matrix_protects_all_non_health_routes() {
+        let (app, _dir) = mk_test_router(Some("secret-tok")).await;
+
+        // Public liveness probe remains accessible without auth
+        let health = app
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // Every non-health route must deny missing, wrong, and malformed Authorization headers
+        let protected: Vec<(&str, &str, Option<&str>)> = vec![
+            ("GET", "/audit/verify", None),
+            ("GET", "/queue", None),
+            ("GET", "/github/status", None),
+            ("GET", "/scheduler/status", None),
+            ("GET", "/cluster/status", None),
+            ("GET", "/runs/run_missing", None),
+            ("GET", "/runs/run_missing/events", None),
+            ("POST", "/admin/gc", None),
+            ("GET", "/mcp", None),
+            ("POST", "/mcp", Some("{not-json")),
+            (
+                "POST",
+                "/mcp",
+                Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+            ),
+        ];
+
+        for (method, path, body_opt) in &protected {
+            for bad_auth in [None, Some("Bearer wrong-tok"), Some("Basic secret-tok")] {
+                let mut builder = Request::builder().method(*method).uri(*path);
+                if let Some(h) = bad_auth {
+                    builder = builder.header("authorization", h);
+                }
+                if *method == "POST" && *path == "/mcp" {
+                    builder = builder.header("content-type", "application/json");
+                }
+                let body = body_opt
+                    .map(|s| Body::from(s.to_string()))
+                    .unwrap_or_else(Body::empty);
+                let resp = app
+                    .clone()
+                    .oneshot(builder.body(body).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "expected 401 for {method} {path} with auth={bad_auth:?}"
+                );
+            }
+        }
+
+        // Valid bearer token passes authentication on all protected endpoints
+        for (method, path, body_opt) in &protected {
+            let mut builder = Request::builder()
+                .method(*method)
+                .uri(*path)
+                .header("authorization", "Bearer secret-tok");
+            if *method == "POST" && *path == "/mcp" {
+                builder = builder.header("content-type", "application/json");
+            }
+            let body = body_opt
+                .map(|s| Body::from(s.to_string()))
+                .unwrap_or_else(Body::empty);
+            let resp = app
+                .clone()
+                .oneshot(builder.body(body).unwrap())
+                .await
+                .unwrap();
+            if *path == "/mcp" && *body_opt == Some("{not-json") {
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST,
+                    "authenticated invalid JSON should return 400 after passing auth"
+                );
+            } else {
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "unexpected 401 with valid bearer token for {method} {path}"
+                );
+            }
+        }
     }
 }

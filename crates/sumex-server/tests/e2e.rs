@@ -266,9 +266,17 @@ async fn server_mcp_and_control_plane_e2e() {
         Value::String("BLOCK".into())
     );
 
-    // 6. Audit log hash chain and speculative merge queue endpoints.
+    // 6. Audit log hash chain and speculative merge queue endpoints require auth.
+    let unauth_audit = client
+        .get(format!("{base_url}/audit/verify"))
+        .send()
+        .await
+        .expect("unauthenticated GET /audit/verify");
+    assert_eq!(unauth_audit.status(), reqwest::StatusCode::UNAUTHORIZED);
+
     let audit_resp = client
         .get(format!("{base_url}/audit/verify"))
+        .bearer_auth(token)
         .send()
         .await
         .expect("GET /audit/verify");
@@ -277,12 +285,33 @@ async fn server_mcp_and_control_plane_e2e() {
     assert_eq!(audit_json["valid"], Value::Bool(true));
     assert!(audit_json["entries"].as_u64().unwrap_or(0) >= 4);
 
+    let unauth_queue = client
+        .get(format!("{base_url}/queue"))
+        .send()
+        .await
+        .expect("unauthenticated GET /queue");
+    assert_eq!(unauth_queue.status(), reqwest::StatusCode::UNAUTHORIZED);
+
     let queue_resp = client
         .get(format!("{base_url}/queue"))
+        .bearer_auth(token)
         .send()
         .await
         .expect("GET /queue");
     assert_eq!(queue_resp.status(), reqwest::StatusCode::OK);
+
+    // WorkerRegistryService must NOT be mounted when --runner is local.
+    let mut reg_client =
+        sumex_server::engine::pb::worker_registry_service_client::WorkerRegistryServiceClient::connect(
+            format!("http://{grpc_addr}"),
+        )
+        .await
+        .expect("connect gRPC server");
+    let reg_err = reg_client
+        .register_worker(sumex_server::engine::pb::RegisterWorkerRequest::default())
+        .await
+        .expect_err("WorkerRegistryService should not be mounted in local mode");
+    assert_eq!(reg_err.code(), tonic::Code::Unimplemented);
 
     // 7. REST run lookup + SSE event stream endpoints.
     let run_id = pass_body_1["run_id"].as_str().expect("pass run_id");
@@ -454,6 +483,7 @@ export default definePipeline({
     let worker_bin = Path::new(env!("CARGO_BIN_EXE_sumex-server")).with_file_name("sumex-worker");
     let mut _worker_guards = Vec::new();
     let mut _worker_dirs = Vec::new();
+    let mut worker_endpoints = Vec::new();
 
     for i in 1..=3 {
         let wdir = TempDir::new().expect("worker data dir");
@@ -471,6 +501,8 @@ export default definePipeline({
                 &w_adv,
                 "--control-plane-url",
                 &cp_url,
+                "--auth-token",
+                token,
                 "--pool",
                 "warm",
                 "--max-slots",
@@ -486,13 +518,22 @@ export default definePipeline({
             .expect("spawn sumex-worker");
         _worker_guards.push(ChildGuard { child });
         _worker_dirs.push(wdir);
+        worker_endpoints.push(w_adv);
     }
+
+    let unauth_cluster = client
+        .get(format!("{base_url}/cluster/status"))
+        .send()
+        .await
+        .expect("unauthenticated GET /cluster/status");
+    assert_eq!(unauth_cluster.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // Wait until all 3 workers appear in GET /cluster/status
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(resp) = client
             .get(format!("{base_url}/cluster/status"))
+            .bearer_auth(token)
             .send()
             .await
             && resp.status().is_success()
@@ -508,6 +549,36 @@ export default definePipeline({
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // Verify gRPC WorkerRegistryService and WorkerNodeService reject unauthenticated RPCs.
+    let mut cp_reg_client =
+        sumex_server::engine::pb::worker_registry_service_client::WorkerRegistryServiceClient::connect(
+            cp_url.clone(),
+        )
+        .await
+        .expect("connect WorkerRegistryService");
+    let unauth_reg = cp_reg_client
+        .register_worker(sumex_server::engine::pb::RegisterWorkerRequest::default())
+        .await
+        .expect_err("RegisterWorker without bearer token must fail");
+    assert_eq!(unauth_reg.code(), tonic::Code::Unauthenticated);
+    let unauth_fetch = cp_reg_client
+        .fetch_blobs(sumex_server::engine::pb::FetchBlobsRequest::default())
+        .await
+        .expect_err("FetchBlobs without bearer token must fail");
+    assert_eq!(unauth_fetch.code(), tonic::Code::Unauthenticated);
+
+    let mut worker_client =
+        sumex_server::engine::pb::worker_node_service_client::WorkerNodeServiceClient::connect(
+            worker_endpoints[0].clone(),
+        )
+        .await
+        .expect("connect WorkerNodeService");
+    let unauth_ping = worker_client
+        .ping(sumex_server::engine::pb::WorkerPingRequest {})
+        .await
+        .expect_err("WorkerNodeService::Ping without bearer token must fail");
+    assert_eq!(unauth_ping.code(), tonic::Code::Unauthenticated);
 
     let mcp_url = format!("{base_url}/mcp");
     let repo_str = root.to_str().unwrap();
