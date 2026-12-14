@@ -18,6 +18,12 @@ pub enum DagError {
     InterfaceInputsWithoutDependency { step: String },
     #[error("cycle detected in pipeline DAG involving: {0:?}")]
     CycleDetected(Vec<String>),
+    #[error("step '{step}' has unsafe path in {field}: '{path}'")]
+    UnsafePath {
+        step: String,
+        field: &'static str,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -241,6 +247,28 @@ impl DagSpec {
                     step: step.id.clone(),
                 });
             }
+            if !is_safe_relative_path(&step.workdir, true) {
+                return Err(DagError::UnsafePath {
+                    step: step.id.clone(),
+                    field: "workdir",
+                    path: step.workdir.clone(),
+                });
+            }
+            for (field, paths) in [
+                ("inputs", &step.inputs),
+                ("interface_inputs", &step.interface_inputs),
+                ("outputs", &step.outputs),
+            ] {
+                for p in paths {
+                    if !is_safe_relative_path(p, false) {
+                        return Err(DagError::UnsafePath {
+                            step: step.id.clone(),
+                            field,
+                            path: p.clone(),
+                        });
+                    }
+                }
+            }
         }
 
         let mut in_degree: HashMap<String, usize> = HashMap::new();
@@ -407,6 +435,23 @@ impl DagSpec {
         }
         out
     }
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_safe_relative_path(raw: &str, allow_empty: bool) -> bool {
+    if (!allow_empty && raw.is_empty())
+        || raw.contains('\0')
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || has_windows_drive_prefix(raw)
+    {
+        return false;
+    }
+    !raw.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 #[cfg(test)]
@@ -724,5 +769,132 @@ mod tests {
             err,
             DagError::InterfaceInputsWithoutDependency { ref step } if step == "orphan"
         ));
+    }
+
+    #[test]
+    fn validates_step_workdir_inputs_interface_inputs_and_outputs() {
+        // Valid paths: `""` and `"."` workdir, `src/range..test.rs`, `1:foo` (digit prefix, not drive letter), `a` (1-char), globs.
+        let mut valid_step = mk_step("build", &["prep"]);
+        valid_step.workdir = "".into();
+        valid_step.inputs = vec!["src/range..test.rs".into(), "1:foo".into(), "a".into()];
+        valid_step.interface_inputs = vec!["crates/core/**/range..api.rs".into()];
+        valid_step.outputs = vec!["dist/app..bundle.js".into()];
+
+        let valid_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "valid-paths".into(),
+            steps: vec![mk_step("prep", &[]), valid_step],
+            evals: vec![],
+            schedule: None,
+        };
+        assert!(valid_dag.validate_and_plan().is_ok());
+
+        let mut dot_workdir = mk_step("dot", &[]);
+        dot_workdir.workdir = ".".into();
+        let dot_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "dot-workdir".into(),
+            steps: vec![dot_workdir],
+            evals: vec![],
+            schedule: None,
+        };
+        assert!(dot_dag.validate_and_plan().is_ok());
+
+        // Reject unsafe `workdir` values.
+        for bad_wd in [
+            "/etc",
+            "\\etc",
+            "../outside",
+            "a/../../b",
+            "a\\..\\b",
+            "C:",
+            "C:foo",
+            "c:\\bar",
+            "sub\0dir",
+        ] {
+            let mut s = mk_step("bad_wd", &[]);
+            s.workdir = bad_wd.into();
+            let dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-wd".into(),
+                steps: vec![s],
+                evals: vec![],
+                schedule: None,
+            };
+            let err = dag.validate_and_plan().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DagError::UnsafePath { ref step, field: "workdir", ref path }
+                    if step == "bad_wd" && path == bad_wd
+                ),
+                "expected UnsafePath workdir for {bad_wd:?}, got {err:?}"
+            );
+        }
+
+        // Reject unsafe `inputs`, `interface_inputs`, and `outputs`.
+        let unsafe_patterns = [
+            "",
+            "src\0lib.rs",
+            "/etc/passwd",
+            "\\Windows\\System32",
+            "C:",
+            "C:\\secret",
+            "../escape.txt",
+            "a/../../b.rs",
+            "a\\..\\b.rs",
+        ];
+        for bad in unsafe_patterns {
+            let mut s_in = mk_step("s_in", &[]);
+            s_in.inputs = vec![bad.into()];
+            let err_in = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-in".into(),
+                steps: vec![s_in],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(matches!(
+                err_in,
+                DagError::UnsafePath { ref step, field: "inputs", ref path }
+                if step == "s_in" && path == bad
+            ));
+
+            let mut s_iface = mk_step("s_iface", &["prep"]);
+            s_iface.interface_inputs = vec![bad.into()];
+            let err_iface = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-iface".into(),
+                steps: vec![mk_step("prep", &[]), s_iface],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(matches!(
+                err_iface,
+                DagError::UnsafePath { ref step, field: "interface_inputs", ref path }
+                if step == "s_iface" && path == bad
+            ));
+
+            let mut s_out = mk_step("s_out", &[]);
+            s_out.outputs = vec![bad.into()];
+            let err_out = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-out".into(),
+                steps: vec![s_out],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(matches!(
+                err_out,
+                DagError::UnsafePath { ref step, field: "outputs", ref path }
+                if step == "s_out" && path == bad
+            ));
+        }
     }
 }
