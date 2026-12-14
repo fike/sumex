@@ -11,6 +11,14 @@ All contributions—whether authored by humans, AI Code Agents, or both—are li
 - Sign off every commit (`git commit -s`) certifying compliance with the [Developer Certificate of Origin (DCO) v1.1](https://developercertificate.org/).
 - Dependencies must pass `cargo deny check` ([`deny.toml`](./deny.toml)); copyleft (`GPL`, `AGPL`, `LGPL`) or source-available (`SSPL`, `Elastic-2.0`, `BSL`) crates are strictly forbidden.
 
+### Commit Identity, Signing & Agent Authorship Policy
+
+Sumex separates commit attribution across three explicit roles so DCO accountability and cryptographic provenance stay intact:
+
+1. **Humans & AI Code Agents Acting in a Contributor Workspace:** AI agents have no legal standing under the DCO v1.1, so `Author`, `Committer`, and `Signed-off-by` **must** belong to the responsible human contributor's verified GitHub email (optionally adding an informational `Assisted-by:` trailer). Enable local SSH or GPG commit signing (`commit.gpgsign = true`) so commits appear `Verified`.
+2. **Automated CI/CD Bots (GitHub Apps):** Automation accounts (such as documentation publishers or merge queues) use the official GitHub App bot address (`<bot-user-id>+<app-slug>[bot]@users.noreply.github.com`) and should prefer GitHub's GraphQL/REST commit APIs where feasible so commits receive native GitHub `Verified` signatures without storing signing private keys inside CI clusters.
+3. **No Fictional or Placeholder Addresses:** Unverified or fictional email domains (for example, `ci@sumex.dev` or `example.com`) are not permitted in commit headers or DCO trailers.
+
 ## 2. Issue-First Workflow & RFCs
 
 Follow [`GOVERNANCE.md`](./GOVERNANCE.md) and [`ROADMAP.md`](./ROADMAP.md) for project-wide governance and issue tracking:
