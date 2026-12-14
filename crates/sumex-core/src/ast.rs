@@ -80,7 +80,8 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
             );
         }
         AstLanguage::TypeScript | AstLanguage::Tsx => {
-            collect_ts_public(root, bytes, "", &mut signatures);
+            let scope = TsScope::default();
+            collect_ts_public(root, bytes, "", &scope, &mut signatures, &mut needs_exact);
         }
     }
     ExtractedApi {
@@ -567,12 +568,173 @@ fn has_export_symbol_attr(attrs: &[Node<'_>], src: &[u8]) -> bool {
     })
 }
 
-fn collect_ts_public(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<String>) {
+#[derive(Default, Clone)]
+struct TsScope {
+    all_names: HashSet<String>,
+    type_names: HashSet<String>,
+}
+
+impl TsScope {
+    fn extend_from_block(&self, node: Node<'_>, src: &[u8]) -> Self {
+        let mut next = self.clone();
+        let mut cursor = node.walk();
+        for raw_child in node.children(&mut cursor) {
+            let child = if raw_child.kind() == "expression_statement" {
+                raw_child.named_child(0).unwrap_or(raw_child)
+            } else {
+                raw_child
+            };
+            match child.kind() {
+                "function_declaration"
+                | "generator_function_declaration"
+                | "function_signature" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        next.all_names.insert(node_code(name, src));
+                    }
+                }
+                "class_declaration" | "abstract_class_declaration" | "enum_declaration" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        let text = node_code(name, src);
+                        next.all_names.insert(text.clone());
+                        next.type_names.insert(text);
+                    }
+                }
+                "interface_declaration" | "type_alias_declaration" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        let text = node_code(name, src);
+                        next.all_names.insert(text.clone());
+                        next.type_names.insert(text);
+                    }
+                }
+                "internal_module" | "module" => {
+                    if let Some(name) = child.child_by_field_name("name")
+                        && let Some(root_id) = leftmost_identifier(name, src)
+                    {
+                        next.all_names.insert(root_id.clone());
+                        next.type_names.insert(root_id);
+                    }
+                }
+                "import_alias" => {
+                    if let Some(id) = child.named_child(0) {
+                        let text = node_code(id, src);
+                        next.all_names.insert(text.clone());
+                        next.type_names.insert(text);
+                    }
+                }
+                "lexical_declaration" | "variable_declaration" => {
+                    let mut dcursor = child.walk();
+                    for item in child.children(&mut dcursor) {
+                        if item.kind() == "variable_declarator"
+                            && let Some(name) = item.child_by_field_name("name")
+                        {
+                            collect_ts_pattern_names(name, src, &mut next.all_names);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        next
+    }
+}
+
+fn leftmost_identifier(node: Node<'_>, src: &[u8]) -> Option<String> {
+    if node.kind() == "identifier" {
+        return Some(node_code(node, src));
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
+        if let Some(found) = leftmost_identifier(child, src) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_ts_pattern_names(node: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            out.insert(node_code(node, src));
+        }
+        "pair_pattern" => {
+            if let Some(val) = node.child_by_field_name("value") {
+                collect_ts_pattern_names(val, src, out);
+            }
+        }
+        "assignment_pattern" | "object_assignment_pattern" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                collect_ts_pattern_names(left, src, out);
+            }
+        }
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_ts_pattern_names(child, src, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_ts_local_ref_before(node: Node<'_>, src: &[u8], scope: &TsScope, stop_byte: usize) -> bool {
+    if scope.all_names.is_empty() || node.start_byte() >= stop_byte {
+        return false;
+    }
+    match node.kind() {
+        "type_identifier" => scope.type_names.contains(&node_code(node, src)),
+        "nested_type_identifier" => node
+            .child_by_field_name("module")
+            .and_then(|m| leftmost_identifier(m, src))
+            .is_some_and(|id| scope.all_names.contains(&id)),
+        "extends_clause" | "type_query" => contains_any_identifier_in(node, src, &scope.all_names),
+        _ => {
+            let mut cursor = node.walk();
+            node.children(&mut cursor)
+                .any(|c| has_ts_local_ref_before(c, src, scope, stop_byte))
+        }
+    }
+}
+
+fn contains_any_identifier_in(node: Node<'_>, src: &[u8], names: &HashSet<String>) -> bool {
+    if node.kind() == "identifier" {
+        return names.contains(&node_code(node, src));
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|c| contains_any_identifier_in(c, src, names))
+}
+
+fn collect_ts_public(
+    node: Node<'_>,
+    src: &[u8],
+    prefix: &str,
+    outer_scope: &TsScope,
+    out: &mut Vec<String>,
+    needs_exact: &mut bool,
+) {
+    let scope = outer_scope.extend_from_block(node, src);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "ambient_declaration" {
+            if has_ts_local_ref_before(child, src, &scope, usize::MAX) {
+                *needs_exact = true;
+            }
+            out.push(apply_ts_prefix(
+                prefix,
+                &strip_trailing_semi(&node_code(child, src)),
+            ));
+            continue;
+        }
         if child.kind() != "export_statement" {
             continue;
         }
+        let export_decos: Vec<Node<'_>> = {
+            let mut dcursor = child.walk();
+            child
+                .children(&mut dcursor)
+                .filter(|c| c.kind() == "decorator")
+                .collect()
+        };
         let is_default = has_token_child(child, "default");
         let export_kw = if is_default {
             "export default"
@@ -580,13 +742,34 @@ fn collect_ts_public(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<Str
             "export"
         };
 
-        if let Some(decl) = child.child_by_field_name("declaration") {
-            collect_ts_exported_decl(decl, src, prefix, export_kw, out);
+        if has_token_child(child, "=") {
+            *needs_exact = true;
+            out.push(apply_ts_prefix(
+                prefix,
+                &strip_trailing_semi(&node_code(child, src)),
+            ));
+        } else if let Some(decl) = child.child_by_field_name("declaration") {
+            collect_ts_exported_decl(
+                decl,
+                src,
+                prefix,
+                export_kw,
+                &export_decos,
+                &scope,
+                out,
+                needs_exact,
+            );
         } else if let Some(val) = child.child_by_field_name("value") {
             let inner = unwrap_parens(val);
             match inner.kind() {
                 "arrow_function" | "function_expression" | "generator_function" => {
+                    if inner.child_by_field_name("return_type").is_none() {
+                        *needs_exact = true;
+                    }
                     if let Some(body) = inner.child_by_field_name("body") {
+                        if has_ts_local_ref_before(child, src, &scope, body.start_byte()) {
+                            *needs_exact = true;
+                        }
                         let sig = signature_before_node(child, src, body);
                         out.push(apply_ts_prefix(prefix, &sig));
                     } else {
@@ -596,14 +779,35 @@ fn collect_ts_public(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<Str
                         ));
                     }
                 }
-                "class" => collect_ts_class(inner, src, prefix, export_kw, out),
-                _ => out.push(apply_ts_prefix(
+                "class" => collect_ts_class(
+                    inner,
+                    src,
                     prefix,
-                    &strip_trailing_semi(&node_code(child, src)),
-                )),
+                    export_kw,
+                    &export_decos,
+                    &scope,
+                    out,
+                    needs_exact,
+                ),
+                _ => {
+                    if inner.kind() != "identifier"
+                        || scope.all_names.contains(&node_code(inner, src))
+                    {
+                        *needs_exact = true;
+                    }
+                    out.push(apply_ts_prefix(
+                        prefix,
+                        &strip_trailing_semi(&node_code(child, src)),
+                    ));
+                }
             }
         } else {
-            // Re-exports and export clauses: `export { ... } from ...`, `export * from ...`, etc.
+            // Re-exports and export clauses: `export { ... }`, `export { ... } from ...`, `export * from ...`, etc.
+            if child.child_by_field_name("source").is_none()
+                && export_clause_references_local(child, src, &scope.all_names)
+            {
+                *needs_exact = true;
+            }
             out.push(apply_ts_prefix(
                 prefix,
                 &strip_trailing_semi(&node_code(child, src)),
@@ -612,15 +816,53 @@ fn collect_ts_public(node: Node<'_>, src: &[u8], prefix: &str, out: &mut Vec<Str
     }
 }
 
+fn export_clause_references_local(
+    export_stmt: Node<'_>,
+    src: &[u8],
+    local_names: &HashSet<String>,
+) -> bool {
+    if local_names.is_empty() {
+        return false;
+    }
+    let mut cursor = export_stmt.walk();
+    for child in export_stmt.children(&mut cursor) {
+        if child.kind() == "export_clause" {
+            let mut scursor = child.walk();
+            for spec in child.children(&mut scursor) {
+                if spec.kind() == "export_specifier"
+                    && let Some(name) = spec.child_by_field_name("name")
+                    && local_names.contains(&node_code(name, src))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_ts_exported_decl(
     decl: Node<'_>,
     src: &[u8],
     prefix: &str,
     export_kw: &str,
+    export_decos: &[Node<'_>],
+    scope: &TsScope,
     out: &mut Vec<String>,
+    needs_exact: &mut bool,
 ) {
     match decl.kind() {
         "function_declaration" | "generator_function_declaration" => {
+            if decl.child_by_field_name("return_type").is_none() {
+                *needs_exact = true;
+            }
+            let stop_byte = decl
+                .child_by_field_name("body")
+                .map_or(usize::MAX, |b| b.start_byte());
+            if has_ts_local_ref_before(decl, src, scope, stop_byte) {
+                *needs_exact = true;
+            }
             let sig = signature_without_body(decl, src, "statement_block");
             out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
         }
@@ -629,11 +871,32 @@ fn collect_ts_exported_decl(
         | "type_alias_declaration"
         | "enum_declaration"
         | "ambient_declaration" => {
+            if has_ts_local_ref_before(decl, src, scope, usize::MAX) {
+                *needs_exact = true;
+            }
+            let sig = strip_trailing_semi(&node_code(decl, src));
+            out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
+        }
+        "import_alias" => {
+            if let Some(target) = decl.named_child(1)
+                && leftmost_identifier(target, src).is_some_and(|id| scope.all_names.contains(&id))
+            {
+                *needs_exact = true;
+            }
             let sig = strip_trailing_semi(&node_code(decl, src));
             out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
         }
         "class_declaration" | "abstract_class_declaration" => {
-            collect_ts_class(decl, src, prefix, export_kw, out);
+            collect_ts_class(
+                decl,
+                src,
+                prefix,
+                export_kw,
+                export_decos,
+                scope,
+                out,
+                needs_exact,
+            );
         }
         "lexical_declaration" | "variable_declaration" => {
             let kw = decl
@@ -644,58 +907,170 @@ fn collect_ts_exported_decl(
             let mut dcursor = decl.walk();
             for item in decl.children(&mut dcursor) {
                 if item.kind() == "variable_declarator" {
+                    let has_type = item.child_by_field_name("type").is_some();
+                    if let Some(val) = item.child_by_field_name("value") {
+                        let inner = unwrap_parens(val);
+                        if matches!(
+                            inner.kind(),
+                            "arrow_function" | "function_expression" | "generator_function"
+                        ) {
+                            if !has_type && inner.child_by_field_name("return_type").is_none() {
+                                *needs_exact = true;
+                            }
+                            let stop_byte = inner
+                                .child_by_field_name("body")
+                                .map_or(usize::MAX, |b| b.start_byte());
+                            if has_ts_local_ref_before(item, src, scope, stop_byte) {
+                                *needs_exact = true;
+                            }
+                        } else if !has_type {
+                            *needs_exact = true;
+                        } else if let Some(type_node) = item.child_by_field_name("type")
+                            && has_ts_local_ref_before(type_node, src, scope, usize::MAX)
+                        {
+                            *needs_exact = true;
+                        }
+                    } else if !has_type {
+                        *needs_exact = true;
+                    }
                     let sig = extract_ts_declarator(item, src);
                     out.push(apply_ts_prefix(prefix, &format!("{export_kw} {kw} {sig}")));
                 }
             }
         }
-        "internal_module" => {
-            let header = signature_without_body(decl, src, "statement_block");
-            let full_header = apply_ts_prefix(prefix, &format!("{export_kw} {header}"));
-            out.push(full_header.clone());
+        "internal_module" | "module" => {
             if let Some(body) = decl.child_by_field_name("body") {
-                collect_ts_public(body, src, &full_header, out);
+                let header = signature_without_body(decl, src, "statement_block");
+                let full_header = apply_ts_prefix(prefix, &format!("{export_kw} {header}"));
+                out.push(full_header.clone());
+                collect_ts_public(body, src, &full_header, scope, out, needs_exact);
+            } else {
+                let sig = strip_trailing_semi(&node_code(decl, src));
+                out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
             }
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ts_class(
     class_node: Node<'_>,
     src: &[u8],
     prefix: &str,
     export_kw: &str,
+    export_decos: &[Node<'_>],
+    scope: &TsScope,
     out: &mut Vec<String>,
+    needs_exact: &mut bool,
 ) {
+    let body_opt = class_node.child_by_field_name("body");
+    let stop_byte = body_opt.map_or(usize::MAX, |b| b.start_byte());
+    if has_ts_local_ref_before(class_node, src, scope, stop_byte) {
+        *needs_exact = true;
+    }
     let header = signature_without_body(class_node, src, "class_body");
-    let full_header = apply_ts_prefix(prefix, &format!("{export_kw} {header}"));
+    let full_header = apply_ts_prefix(
+        prefix,
+        &prepend_ts_decos(export_decos, &format!("{export_kw} {header}"), src),
+    );
     out.push(full_header.clone());
 
-    let Some(body) = class_node.child_by_field_name("body") else {
+    let Some(body) = body_opt else {
         return;
     };
+    let mut pending_decos = Vec::new();
     let mut cursor = body.walk();
     for member in body.children(&mut cursor) {
+        if is_comment_kind(member.kind()) {
+            continue;
+        }
+        if member.kind() == "decorator" {
+            pending_decos.push(member);
+            continue;
+        }
+        let decs = std::mem::take(&mut pending_decos);
         if is_private_ts_member(member, src) {
             continue;
         }
         match member.kind() {
             "method_definition" => {
-                let sig = signature_without_body(member, src, "statement_block");
+                let is_ctor = is_ts_constructor(member, src);
+                let is_setter = has_token_child(member, "set");
+                if !is_ctor && !is_setter && member.child_by_field_name("return_type").is_none() {
+                    *needs_exact = true;
+                }
+                let mstop = member
+                    .child_by_field_name("body")
+                    .map_or(usize::MAX, |b| b.start_byte());
+                if has_ts_local_ref_before(member, src, scope, mstop) {
+                    *needs_exact = true;
+                }
+                let sig = prepend_ts_decos(
+                    &decs,
+                    &signature_without_body(member, src, "statement_block"),
+                    src,
+                );
                 out.push(format!("{full_header} :: {sig}"));
             }
             "abstract_method_signature" | "method_signature" | "index_signature" => {
-                let sig = strip_trailing_semi(&node_code(member, src));
+                if has_ts_local_ref_before(member, src, scope, usize::MAX) {
+                    *needs_exact = true;
+                }
+                let sig =
+                    prepend_ts_decos(&decs, &strip_trailing_semi(&node_code(member, src)), src);
                 out.push(format!("{full_header} :: {sig}"));
             }
             "public_field_definition" => {
-                let sig = extract_ts_field_signature(member, src);
+                let has_type = member.child_by_field_name("type").is_some();
+                if let Some(val) = member.child_by_field_name("value") {
+                    let inner = unwrap_parens(val);
+                    if matches!(
+                        inner.kind(),
+                        "arrow_function" | "function_expression" | "generator_function"
+                    ) {
+                        if !has_type && inner.child_by_field_name("return_type").is_none() {
+                            *needs_exact = true;
+                        }
+                        let fstop = inner
+                            .child_by_field_name("body")
+                            .map_or(usize::MAX, |b| b.start_byte());
+                        if has_ts_local_ref_before(member, src, scope, fstop) {
+                            *needs_exact = true;
+                        }
+                    } else if !has_type && !is_ts_simple_literal(inner) {
+                        *needs_exact = true;
+                    } else if let Some(type_node) = member.child_by_field_name("type")
+                        && has_ts_local_ref_before(type_node, src, scope, usize::MAX)
+                    {
+                        *needs_exact = true;
+                    }
+                } else if has_ts_local_ref_before(member, src, scope, usize::MAX) {
+                    *needs_exact = true;
+                }
+                let sig = prepend_ts_decos(&decs, &extract_ts_field_signature(member, src), src);
                 out.push(format!("{full_header} :: {sig}"));
             }
             _ => {}
         }
     }
+}
+
+fn prepend_ts_decos(decos: &[Node<'_>], item_sig: &str, src: &[u8]) -> String {
+    with_attrs(decos, item_sig, src)
+}
+
+fn is_ts_constructor(member: Node<'_>, src: &[u8]) -> bool {
+    member
+        .child_by_field_name("name")
+        .is_some_and(|n| node_code(n, src) == "constructor")
+}
+
+fn is_ts_simple_literal(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "string" | "number" | "true" | "false" | "null" | "undefined"
+    )
 }
 
 fn extract_ts_declarator(decl: Node<'_>, src: &[u8]) -> String {
@@ -739,6 +1114,9 @@ fn is_private_ts_member(member: Node<'_>, src: &[u8]) -> bool {
         && name.kind() == "private_property_identifier"
     {
         return true;
+    }
+    if is_ts_constructor(member, src) {
+        return false;
     }
     let mut cursor = member.walk();
     for child in member.children(&mut cursor) {
@@ -1940,5 +2318,522 @@ mod tests {
             public_api_hash(AstLanguage::Rust, mod_v1),
             public_api_hash(AstLanguage::Rust, mod_empty_renamed)
         );
+    }
+
+    #[test]
+    fn typescript_falls_back_to_exact_for_inferred_types_and_indirect_exports() {
+        // 1. Exported function without explicit return_type
+        let fn_inferred_v1 = r#"export function calc(x: number) { return x + 1; }"#;
+        let fn_inferred_v2 = r#"export function calc(x: number) { return String(x); }"#;
+        assert!(public_api_hash(AstLanguage::TypeScript, fn_inferred_v1).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, fn_inferred_v1),
+            public_api_hash(AstLanguage::TypeScript, fn_inferred_v2)
+        );
+
+        let gen_inferred = r#"export function* seq(n: number) { yield n; }"#;
+        assert!(public_api_hash(AstLanguage::TypeScript, gen_inferred).starts_with("exact:"));
+
+        // 2. Exported arrow functions and default functions without return_type
+        let arrow_inferred_v1 = r#"export const fnArrow = (x: number) => x + 1;"#;
+        let arrow_inferred_v2 = r#"export const fnArrow = (x: number) => String(x);"#;
+        assert!(public_api_hash(AstLanguage::TypeScript, arrow_inferred_v1).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, arrow_inferred_v1),
+            public_api_hash(AstLanguage::TypeScript, arrow_inferred_v2)
+        );
+
+        let default_arrow_inferred = r#"export default (x: number) => x * 2;"#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, default_arrow_inferred).starts_with("exact:")
+        );
+
+        let default_fn_inferred = r#"export default function(x: number) { return x; }"#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, default_fn_inferred).starts_with("exact:")
+        );
+
+        let tsx_inferred = r#"export const Tag = ({ n }: { n: number }) => <span>{n}</span>;"#;
+        assert!(public_api_hash(AstLanguage::Tsx, tsx_inferred).starts_with("exact:"));
+
+        // Explicit declarator type annotation on arrow function stays AST-cuttable
+        let typed_var_arrow_v1 =
+            r#"export const fnTyped: (x: number) => number = (x) => { return x + 1; };"#;
+        let typed_var_arrow_v2 = r#"export const fnTyped: (x: number) => number = (x) => { const y = x + 2; return y; };"#;
+        assert!(
+            !public_api_hash(AstLanguage::TypeScript, typed_var_arrow_v1).starts_with("exact:")
+        );
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, typed_var_arrow_v1),
+            public_api_hash(AstLanguage::TypeScript, typed_var_arrow_v2)
+        );
+
+        // 3. Class methods without return_type (but constructors & setters must NOT force exact)
+        let method_inferred_v1 = r#"
+            export class Store {
+                get count() { return 1; }
+                compute(x: number) { return x; }
+            }
+        "#;
+        let method_inferred_v2 = r#"
+            export class Store {
+                get count() { return "one"; }
+                compute(x: number) { return x; }
+            }
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, method_inferred_v1).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, method_inferred_v1),
+            public_api_hash(AstLanguage::TypeScript, method_inferred_v2)
+        );
+
+        let field_arrow_inferred = r#"
+            export class Handler {
+                onEvent = (x: number) => x + 1;
+            }
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, field_arrow_inferred).starts_with("exact:")
+        );
+
+        let field_call_inferred_v1 = r#"
+            function makeVal() { return 1; }
+            export class Box {
+                public value = makeVal();
+            }
+        "#;
+        let field_call_inferred_v2 = r#"
+            function makeVal() { return "changed"; }
+            export class Box {
+                public value = makeVal();
+            }
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, field_call_inferred_v1).starts_with("exact:")
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, field_call_inferred_v1),
+            public_api_hash(AstLanguage::TypeScript, field_call_inferred_v2)
+        );
+
+        // Constructors and setters cannot have return types in TS; private unannotated methods are internal
+        let ctor_setter_priv_v1 = r#"
+            export class Account {
+                private _bal: number = 0;
+                constructor(init: number) { this._bal = init; }
+                set balance(v: number) { this._bal = v; }
+                get balance(): number { return this._bal; }
+                private helper(x: number) { return x + 1; }
+            }
+        "#;
+        let ctor_setter_priv_v2 = r#"
+            export class Account {
+                private _bal: number = 0;
+                constructor(init: number) { this._bal = init * 2; }
+                set balance(v: number) { this._bal = Math.max(0, v); }
+                get balance(): number { return this._bal + 0; }
+                private helper(x: number) { return String(x); }
+            }
+        "#;
+        assert!(
+            !public_api_hash(AstLanguage::TypeScript, ctor_setter_priv_v1).starts_with("exact:")
+        );
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, ctor_setter_priv_v1),
+            public_api_hash(AstLanguage::TypeScript, ctor_setter_priv_v2)
+        );
+
+        // 4. Exported variables without/with explicit type annotations (including no-initializer `let`)
+        let typed_no_init = r#"export let uninitializedTyped: number;"#;
+        assert!(!public_api_hash(AstLanguage::TypeScript, typed_no_init).starts_with("exact:"));
+        let untyped_no_init = r#"export let uninitializedUntyped;"#;
+        assert!(public_api_hash(AstLanguage::TypeScript, untyped_no_init).starts_with("exact:"));
+
+        let var_inferred_v1 = r#"
+            function makeCfg() { return { port: 8080 }; }
+            export const CFG = makeCfg();
+        "#;
+        let var_inferred_v2 = r#"
+            function makeCfg() { return { port: "8080" }; }
+            export const CFG = makeCfg();
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, var_inferred_v1).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, var_inferred_v1),
+            public_api_hash(AstLanguage::TypeScript, var_inferred_v2)
+        );
+
+        // 5. Indirect exports where local non-exported symbol may change
+        let export_clause_v1 = r#"
+            interface Foo { a: number; }
+            export { Foo };
+        "#;
+        let export_clause_v2 = r#"
+            interface Foo { a: string; }
+            export { Foo };
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, export_clause_v1).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, export_clause_v1),
+            public_api_hash(AstLanguage::TypeScript, export_clause_v2)
+        );
+
+        let local_fn_indirect = r#"
+            function localFn(): number { return 1; }
+            export { localFn };
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, local_fn_indirect).starts_with("exact:"));
+
+        let local_import_alias_indirect = r#"
+            import LocalAlias = External.Thing;
+            export { LocalAlias };
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, local_import_alias_indirect)
+                .starts_with("exact:")
+        );
+
+        let local_var_default = r#"
+            const localVal = 1;
+            export default localVal;
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, local_var_default).starts_with("exact:"));
+
+        let destructured_renamed = r#"
+            const { a: renamedVar } = make();
+            export { renamedVar };
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, destructured_renamed).starts_with("exact:")
+        );
+        let destructured_shorthand_default = r#"
+            const { shorthandVar = 1 } = make();
+            export { shorthandVar };
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, destructured_shorthand_default)
+                .starts_with("exact:")
+        );
+        let destructured_array_default = r#"
+            const [firstVar = 1] = list();
+            export { firstVar };
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, destructured_array_default)
+                .starts_with("exact:")
+        );
+        let destructured_rest = r#"
+            const [...restVars] = list();
+            export { restVars };
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, destructured_rest).starts_with("exact:"));
+
+        let export_type_clause_v1 = r#"
+            type Bar = { ok: boolean };
+            export type { Bar as PublicBar };
+        "#;
+        let export_type_clause_v2 = r#"
+            type Bar = { ok: number };
+            export type { Bar as PublicBar };
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, export_type_clause_v1).starts_with("exact:")
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, export_type_clause_v1),
+            public_api_hash(AstLanguage::TypeScript, export_type_clause_v2)
+        );
+
+        let export_default_local_v1 = r#"
+            class LocalWidget { id(): number { return 1; } }
+            export default LocalWidget;
+        "#;
+        let export_default_local_v2 = r#"
+            class LocalWidget { id(): string { return "1"; } }
+            export default LocalWidget;
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, export_default_local_v1).starts_with("exact:")
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, export_default_local_v1),
+            public_api_hash(AstLanguage::TypeScript, export_default_local_v2)
+        );
+
+        let export_default_expr = r#"export default createApp();"#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, export_default_expr).starts_with("exact:")
+        );
+
+        let export_eq_v1 = r#"
+            const Api = { version: 1 };
+            export = Api;
+        "#;
+        let export_eq_v2 = r#"
+            const Api = { version: "1" };
+            export = Api;
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, export_eq_v1).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, export_eq_v1),
+            public_api_hash(AstLanguage::TypeScript, export_eq_v2)
+        );
+        let export_eq_sigs =
+            extract_public_signatures(AstLanguage::TypeScript, export_eq_v1).join("\n");
+        assert!(export_eq_sigs.contains("export = Api"));
+
+        // Local non-exported type / namespace / base class / typeof value referenced in exported signature
+        let local_type_ref_v1 = r#"
+            type SecretId = string;
+            export function lookup(id: SecretId): void {}
+        "#;
+        let local_type_ref_v2 = r#"
+            type SecretId = number;
+            export function lookup(id: SecretId): void {}
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, local_type_ref_v1).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, local_type_ref_v1),
+            public_api_hash(AstLanguage::TypeScript, local_type_ref_v2)
+        );
+
+        let local_nested_type_ref = r#"
+            namespace PrivNs { export type T = string; }
+            export function fnNs(x: PrivNs.T): void {}
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, local_nested_type_ref).starts_with("exact:")
+        );
+
+        let local_extends_ref = r#"
+            class PrivBase {}
+            export class PubSub extends PrivBase {}
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, local_extends_ref).starts_with("exact:"));
+
+        let local_typeof_ref = r#"
+            const privCfg = { k: 1 };
+            export function fnTypeof(x: typeof privCfg): void {}
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, local_typeof_ref).starts_with("exact:"));
+
+        // Unreferenced local types (even used inside function body!) and external base classes stay AST-cuttable
+        let unref_local_v1 = r#"
+            interface UnusedInternal { x: number; }
+            type BodyOnly = { a: number };
+            class UnusedBase {}
+            const val = 1;
+            export class PubExt extends ExternalBase {
+                public check(val: string): number {
+                    const b: BodyOnly = { a: val.length };
+                    return b.a;
+                }
+            }
+            export function pubFn(val: string): number { return val.length; }
+        "#;
+        let unref_local_v2 = r#"
+            interface UnusedInternal { x: string; }
+            type BodyOnly = { a: string };
+            class UnusedBase {}
+            const val = 2;
+            export class PubExt extends ExternalBase {
+                public check(val: string): number {
+                    const b: BodyOnly = { a: String(val.length) };
+                    return b.a.length;
+                }
+            }
+            export function pubFn(val: string): number { return val.length + 1; }
+        "#;
+        assert!(!public_api_hash(AstLanguage::TypeScript, unref_local_v1).starts_with("exact:"));
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, unref_local_v1),
+            public_api_hash(AstLanguage::TypeScript, unref_local_v2)
+        );
+    }
+
+    #[test]
+    fn typescript_preserves_private_ctor_decorators_modules_import_alias_and_dts() {
+        // 1. private constructor(...) MUST NOT be stripped
+        let priv_ctor_v1 = r#"
+            export class Singleton {
+                private secret: number = 1;
+                private constructor(seed: number) { this.secret = seed; }
+                private helper(): void {}
+            }
+        "#;
+        let priv_ctor_v2_body = r#"
+            export class Singleton {
+                private secret: number = 99;
+                private constructor(seed: number) { this.secret = seed + 1; }
+                private helper(): void { console.log("hi"); }
+            }
+        "#;
+        let priv_ctor_v3_public = r#"
+            export class Singleton {
+                private secret: number = 1;
+                public constructor(seed: number) { this.secret = seed; }
+                private helper(): void {}
+            }
+        "#;
+        let ctor_sigs = extract_public_signatures(AstLanguage::TypeScript, priv_ctor_v1).join("\n");
+        assert!(ctor_sigs.contains("private constructor(seed: number)"));
+        assert!(!ctor_sigs.contains("secret"));
+        assert!(!ctor_sigs.contains("helper"));
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, priv_ctor_v1),
+            public_api_hash(AstLanguage::TypeScript, priv_ctor_v2_body)
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, priv_ctor_v1),
+            public_api_hash(AstLanguage::TypeScript, priv_ctor_v3_public)
+        );
+
+        // 2. Decorators on exported classes, class methods, and class fields
+        let deco_v1 = r#"
+            @Controller("/v1")
+            export class Api {
+                @Inject("db")
+                public readonly db: string = "a";
+
+                @Get("/users")
+                public list(): string[] { return []; }
+
+                @InternalOnly
+                private secretMethod(): void {}
+            }
+            export @Sealed class Alt {
+                @Memoize
+                compute(): number { return 1; }
+            }
+        "#;
+        let deco_sigs = extract_public_signatures(AstLanguage::TypeScript, deco_v1).join("\n");
+        assert!(deco_sigs.contains("@Controller(\"/v1\")"));
+        assert!(deco_sigs.contains("@Inject(\"db\")"));
+        assert!(deco_sigs.contains("@Get(\"/users\")"));
+        assert!(deco_sigs.contains("@Sealed"));
+        assert!(deco_sigs.contains("@Memoize"));
+        assert!(!deco_sigs.contains("@InternalOnly"));
+
+        let base_deco_h = public_api_hash(AstLanguage::TypeScript, deco_v1);
+        assert!(!base_deco_h.starts_with("exact:"));
+        for variant in [
+            deco_v1.replace("@Controller(\"/v1\")", "@Controller(\"/v2\")"),
+            deco_v1.replace("@Inject(\"db\")", "@Inject(\"cache\")"),
+            deco_v1.replace("@Get(\"/users\")", "@Post(\"/users\")"),
+            deco_v1.replace("@Sealed", "@Frozen"),
+            deco_v1.replace("@Memoize", "@Deprecated"),
+        ] {
+            assert_ne!(
+                base_deco_h,
+                public_api_hash(AstLanguage::TypeScript, &variant)
+            );
+        }
+
+        // Private method decorator edits must NOT change public_api_hash
+        let deco_priv_changed = deco_v1.replace("@InternalOnly", "@ChangedInternal");
+        assert_eq!(
+            base_deco_h,
+            public_api_hash(AstLanguage::TypeScript, &deco_priv_changed)
+        );
+
+        // 3. `export module Foo` and `export import X = Y.Z`
+        let mod_alias_v1 = r#"
+            namespace OtherLocalNs { export const z = 1; }
+            export module Legacy {
+                export function ping(): string { return "pong"; }
+            }
+            export import Alias = External.Sub.Item;
+        "#;
+        let mod_alias_v2_body = r#"
+            namespace OtherLocalNs { export const z = 2; }
+            export module Legacy {
+                export function ping(): string { return "pong2"; }
+            }
+            export import Alias = External.Sub.Item;
+        "#;
+        let ma_sigs = extract_public_signatures(AstLanguage::TypeScript, mod_alias_v1).join("\n");
+        assert!(ma_sigs.contains("export module Legacy :: export function ping(): string"));
+        assert!(ma_sigs.contains("export import Alias = External.Sub.Item"));
+        assert!(!public_api_hash(AstLanguage::TypeScript, mod_alias_v1).starts_with("exact:"));
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, mod_alias_v1),
+            public_api_hash(AstLanguage::TypeScript, mod_alias_v2_body)
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, mod_alias_v1),
+            public_api_hash(
+                AstLanguage::TypeScript,
+                &mod_alias_v1.replace("External.Sub.Item", "External.Sub.Other")
+            )
+        );
+
+        // Local namespace import alias falls back to exact
+        let local_import_alias = r#"
+            namespace InternalNs { export const x = 1; }
+            export import Pub = InternalNs.x;
+        "#;
+        assert!(public_api_hash(AstLanguage::TypeScript, local_import_alias).starts_with("exact:"));
+
+        // 4. `.d.ts` / top-level ambient `declare` declarations
+        let dts_v1 = r#"
+            declare function boot(mode: string): void;
+            declare interface Config { port: number; }
+            declare class Runtime {
+                private constructor();
+                run(): Promise<void>;
+            }
+            declare type Mode = "dev" | "prod";
+            declare const BUILD_ID: string;
+            declare let counter: number;
+            declare var legacyFlag: boolean;
+            declare module "custom-sdk" {
+                export function init(): void;
+            }
+            declare namespace LegacyGlobal {
+                export interface Opts { strict: boolean; }
+            }
+            declare global {
+                interface Window { __sumex?: boolean; }
+            }
+        "#;
+        let dts_v2_comments = format!("// header comment\n{dts_v1}\n/* footer */");
+        let dts_sigs = extract_public_signatures(AstLanguage::TypeScript, dts_v1).join("\n");
+        for expected in [
+            "declare function boot(mode: string): void",
+            "declare interface Config",
+            "declare class Runtime",
+            "declare type Mode",
+            "declare const BUILD_ID: string",
+            "declare let counter: number",
+            "declare var legacyFlag: boolean",
+            "declare module \"custom-sdk\"",
+            "declare namespace LegacyGlobal",
+            "declare global",
+        ] {
+            assert!(
+                dts_sigs.contains(expected),
+                "missing {expected} in:\n{dts_sigs}"
+            );
+        }
+        let dts_h = public_api_hash(AstLanguage::TypeScript, dts_v1);
+        assert!(!dts_h.starts_with("exact:"));
+        assert_eq!(
+            dts_h,
+            public_api_hash(AstLanguage::TypeScript, &dts_v2_comments)
+        );
+        for variant in [
+            dts_v1.replace("mode: string", "mode: number"),
+            dts_v1.replace("port: number", "port: string"),
+            dts_v1.replace("private constructor();", "constructor();"),
+            dts_v1.replace("\"prod\"", "\"staging\""),
+            dts_v1.replace("BUILD_ID: string", "BUILD_ID: number"),
+            dts_v1.replace("counter: number", "counter: bigint"),
+            dts_v1.replace("legacyFlag: boolean", "legacyFlag: string"),
+            dts_v1.replace("init(): void", "init(opt: boolean): void"),
+            dts_v1.replace("strict: boolean", "strict: number"),
+            dts_v1.replace("__sumex?: boolean", "__sumex?: string"),
+        ] {
+            assert_ne!(dts_h, public_api_hash(AstLanguage::TypeScript, &variant));
+        }
     }
 }
