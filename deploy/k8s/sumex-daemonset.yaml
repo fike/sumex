@@ -27,8 +27,12 @@ spec:
               name: http-mcp
           securityContext:
             privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
             capabilities:
-              add: ["SYS_PTRACE"]
+              drop: ["ALL"]
           volumeMounts:
             - name: dev-kvm
               mountPath: /dev/kvm
