@@ -1173,22 +1173,32 @@ fn is_comment_kind(kind: &str) -> bool {
     )
 }
 
-fn collect_comment_ranges(
-    node: Node<'_>,
-    start: usize,
-    end: usize,
-    ranges: &mut Vec<(usize, usize)>,
-) {
+enum RangeSpan {
+    Comment(usize, usize),
+    Verbatim(usize, usize),
+}
+
+fn collect_special_ranges(node: Node<'_>, start: usize, end: usize, ranges: &mut Vec<RangeSpan>) {
     if node.end_byte() <= start || node.start_byte() >= end {
         return;
     }
     if is_comment_kind(node.kind()) {
-        ranges.push((node.start_byte().max(start), node.end_byte().min(end)));
+        ranges.push(RangeSpan::Comment(
+            node.start_byte().max(start),
+            node.end_byte().min(end),
+        ));
+        return;
+    }
+    if node.kind() == "string" {
+        ranges.push(RangeSpan::Verbatim(
+            node.start_byte().max(start),
+            node.end_byte().min(end),
+        ));
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_comment_ranges(child, start, end, ranges);
+        collect_special_ranges(child, start, end, ranges);
     }
 }
 
@@ -1197,21 +1207,30 @@ fn normalized_range(node: Node<'_>, src: &[u8], start: usize, end: usize) -> Str
     if start >= end {
         return String::new();
     }
-    let mut comments = Vec::new();
-    collect_comment_ranges(node, start, end, &mut comments);
-    if comments.is_empty() {
+    let mut spans = Vec::new();
+    collect_special_ranges(node, start, end, &mut spans);
+    if spans.is_empty() {
         let slice = std::str::from_utf8(&src[start..end]).unwrap_or("");
         return normalize_ws(slice);
     }
-    let mut buf = String::with_capacity(end - start);
+    let mut w = WsNormalizer::with_capacity(end - start);
     let mut pos = start;
-    for (cs, ce) in comments {
-        buf.push_str(std::str::from_utf8(&src[pos..cs]).unwrap_or(""));
-        buf.push(' ');
-        pos = ce;
+    for span in spans {
+        match span {
+            RangeSpan::Comment(cs, ce) => {
+                w.push_code(std::str::from_utf8(&src[pos..cs]).unwrap_or(""));
+                w.push_comment();
+                pos = ce;
+            }
+            RangeSpan::Verbatim(vs, ve) => {
+                w.push_code(std::str::from_utf8(&src[pos..vs]).unwrap_or(""));
+                w.push_verbatim(std::str::from_utf8(&src[vs..ve]).unwrap_or(""));
+                pos = ve;
+            }
+        }
     }
-    buf.push_str(std::str::from_utf8(&src[pos..end]).unwrap_or(""));
-    normalize_ws(&buf)
+    w.push_code(std::str::from_utf8(&src[pos..end]).unwrap_or(""));
+    w.finish()
 }
 
 fn node_code(node: Node<'_>, src: &[u8]) -> String {
@@ -1236,7 +1255,203 @@ fn signature_without_body(node: Node<'_>, src: &[u8], body_kind: &str) -> String
 }
 
 fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut w = WsNormalizer::with_capacity(s.len());
+    w.push_code(s);
+    w.finish()
+}
+
+struct WsNormalizer {
+    out: String,
+    pending_space: bool,
+}
+
+impl WsNormalizer {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(cap),
+            pending_space: false,
+        }
+    }
+
+    fn flush_space(&mut self) {
+        if self.pending_space {
+            if !self.out.is_empty() {
+                self.out.push(' ');
+            }
+            self.pending_space = false;
+        }
+    }
+
+    fn push_comment(&mut self) {
+        if !self.out.is_empty() {
+            self.pending_space = true;
+        }
+    }
+
+    fn push_verbatim(&mut self, text: &str) {
+        self.flush_space();
+        self.out.push_str(text);
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if ch.is_whitespace() {
+            if !self.out.is_empty() {
+                self.pending_space = true;
+            }
+        } else {
+            self.flush_space();
+            self.out.push(ch);
+        }
+    }
+
+    fn push_code(&mut self, s: &str) {
+        self.push_segment(s, false);
+    }
+
+    fn push_segment<'a>(&mut self, mut rest: &'a str, stop_at_rbrace: bool) -> &'a str {
+        let mut brace_depth = 0usize;
+        let mut prev_ident = false;
+        while let Some(ch) = rest.chars().next() {
+            if stop_at_rbrace {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    if brace_depth == 0 {
+                        return rest;
+                    }
+                    brace_depth -= 1;
+                }
+            }
+            if let Some(after_open) = rest.strip_prefix('"') {
+                let (body, next) = split_quoted_literal(after_open);
+                self.push_verbatim("\"");
+                self.push_verbatim(body);
+                rest = next;
+                prev_ident = false;
+            } else if !prev_ident
+                && let Some((prefix, after_prefix)) = strip_raw_prefix(rest)
+                && let Some((body, next)) = split_raw_string_body(after_prefix)
+            {
+                self.push_verbatim(prefix);
+                self.push_verbatim(body);
+                rest = next;
+                prev_ident = false;
+            } else if let Some(after_open) = rest.strip_prefix('\'')
+                && let Some((body, next)) = split_char_literal(after_open)
+            {
+                self.push_verbatim("'");
+                self.push_verbatim(body);
+                rest = next;
+                prev_ident = false;
+            } else if let Some(after_open) = rest.strip_prefix('`') {
+                rest = self.push_template_literal(after_open);
+                prev_ident = false;
+            } else {
+                self.push_char(ch);
+                prev_ident = ch.is_ascii_alphanumeric() || ch == '_';
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        rest
+    }
+
+    fn push_template_literal<'a>(&mut self, mut tail: &'a str) -> &'a str {
+        self.push_verbatim("`");
+        while let Some(pos) = tail.find(['\\', '`', '$']) {
+            let (before, at_delim) = tail.split_at(pos);
+            self.push_verbatim(before);
+            if let Some(after_bs) = at_delim.strip_prefix('\\') {
+                self.push_verbatim("\\");
+                if let Some(ch) = after_bs.chars().next() {
+                    let (esc, next) = after_bs.split_at(ch.len_utf8());
+                    self.push_verbatim(esc);
+                    tail = next;
+                } else {
+                    tail = after_bs;
+                }
+            } else if let Some(after_bt) = at_delim.strip_prefix('`') {
+                self.push_verbatim("`");
+                return after_bt;
+            } else if let Some(after_open) = at_delim.strip_prefix("${") {
+                self.push_verbatim("${");
+                let after_expr = self.push_segment(after_open, true);
+                if let Some(after_close) = after_expr.strip_prefix('}') {
+                    self.push_verbatim("}");
+                    tail = after_close;
+                } else {
+                    tail = after_expr;
+                }
+            } else {
+                let after_dollar = at_delim.strip_prefix('$').unwrap();
+                self.push_verbatim("$");
+                tail = after_dollar;
+            }
+        }
+        self.push_verbatim(tail);
+        ""
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+}
+
+fn split_quoted_literal(after_open: &str) -> (&str, &str) {
+    let mut chars = after_open.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == '"' {
+            return after_open.split_at(idx + 1);
+        }
+    }
+    (after_open, "")
+}
+
+fn strip_raw_prefix(rest: &str) -> Option<(&str, &str)> {
+    if let Some(s) = rest.strip_prefix("br") {
+        Some(("br", s))
+    } else if let Some(s) = rest.strip_prefix("cr") {
+        Some(("cr", s))
+    } else {
+        rest.strip_prefix('r').map(|s| ("r", s))
+    }
+}
+
+fn split_raw_string_body(after_prefix: &str) -> Option<(&str, &str)> {
+    let hashes = after_prefix.bytes().take_while(|&b| b == b'#').count();
+    if !after_prefix[hashes..].starts_with('"') {
+        return None;
+    }
+    let open_len = hashes + 1;
+    let close = format!("\"{}", "#".repeat(hashes));
+    let total_len = match after_prefix[open_len..].find(&close) {
+        Some(pos) => open_len + pos + close.len(),
+        None => after_prefix.len(),
+    };
+    Some(after_prefix.split_at(total_len))
+}
+
+fn split_char_literal(after_open: &str) -> Option<(&str, &str)> {
+    let mut ci = after_open.char_indices();
+    let (_, first) = ci.next()?;
+    if first == '\\' {
+        ci.next()?;
+        for (idx, ch) in ci {
+            if ch == '\'' {
+                return Some(after_open.split_at(idx + 1));
+            }
+            if ch == '\n' {
+                return None;
+            }
+        }
+        None
+    } else if first != '\'' {
+        let (idx, second) = ci.next()?;
+        (second == '\'').then(|| after_open.split_at(idx + 1))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2835,5 +3050,169 @@ mod tests {
         ] {
             assert_ne!(dts_h, public_api_hash(AstLanguage::TypeScript, &variant));
         }
+    }
+
+    #[test]
+    fn normalize_ws_preserves_literal_whitespace_and_normalizes_code() {
+        // Direct normalize_ws unit checks (including comments, escaped quotes, unclosed literals, idents)
+        assert_eq!(
+            normalize_ws("pub  const   S: &str  =  \"a  b\";"),
+            "pub const S: &str = \"a  b\";"
+        );
+        assert_ne!(
+            normalize_ws("pub const S: &str = \"a  b\";"),
+            normalize_ws("pub const S: &str = \"a b\";")
+        );
+        assert_eq!(
+            normalize_ws("pub  const  ESC: &str  =  \"a  \\\"  \\\\\";"),
+            "pub const ESC: &str = \"a  \\\"  \\\\\";"
+        );
+        assert_eq!(
+            normalize_ws("let  s  =  \"unclosed  tail"),
+            "let s = \"unclosed  tail"
+        );
+        assert_eq!(
+            normalize_ws("pub  const  RAW: &str  =  r##\"a  \"#  b\"##;"),
+            "pub const RAW: &str = r##\"a  \"#  b\"##;"
+        );
+        assert_eq!(
+            normalize_ws(
+                "let  r0  =  r\"x  y\";  let  cr0  =  cr#\"p  q\"#;  let  un  =  r#\"a  b"
+            ),
+            "let r0 = r\"x  y\"; let cr0 = cr#\"p  q\"#; let un = r#\"a  b"
+        );
+        assert_eq!(
+            normalize_ws("cr\"a  b\"   cr#\"x  \\\"  y\"#"),
+            "cr\"a  b\" cr#\"x  \\\"  y\"#"
+        );
+        assert_eq!(
+            normalize_ws("ident_r\"a  \\\"  b\"  ident_2"),
+            "ident_r\"a  \\\"  b\" ident_2"
+        );
+        assert_eq!(
+            normalize_ws("pub  const  C: char  =  ' ';"),
+            "pub const C: char = ' ';"
+        );
+        assert_eq!(normalize_ws("'🦀'   x"), "'🦀' x");
+        assert_eq!(normalize_ws("'🦀'\t'"), "'🦀' '");
+        assert_eq!(normalize_ws("'''\t'"), "'''\t'");
+        assert_eq!(normalize_ws("'\\x\n  ' '"), "'\\x ' '");
+        assert_eq!(normalize_ws("'\\u{20}'\t'"), "'\\u{20}' '");
+        assert_ne!(
+            normalize_ws("pub const C: char = ' ';"),
+            normalize_ws("pub const C: char = '\t';")
+        );
+        assert_eq!(
+            normalize_ws("pub  const  ESC_C: char  =  '\\'';"),
+            "pub const ESC_C: char = '\\'';"
+        );
+        assert_eq!(
+            normalize_ws("'\\x\n  'a  '\n  'b  ''  '\\u{20}'  '\\"),
+            "'\\x 'a ' 'b '' '\\u{20}' '\\"
+        );
+        assert_eq!(
+            normalize_ws("export  const  T: string  =  `a  b`   +   `c  d`;"),
+            "export const T: string = `a  b` + `c  d`;"
+        );
+        assert_eq!(normalize_ws("`\\`  a`   +   `b`"), "`\\`  a` + `b`");
+        assert_ne!(
+            normalize_ws("export const T: string = `a  b`;"),
+            normalize_ws("export const T: string = `a b`;")
+        );
+        assert_eq!(
+            normalize_ws(
+                "export  const  T2: string  =  `a  \\`  $z  ${  x  +  {  k:  1  }  }  b`;"
+            ),
+            "export const T2: string = `a  \\`  $z  ${ x + { k: 1 } }  b`;"
+        );
+        assert_eq!(
+            normalize_ws("`unclosed  ${  a  +  b"),
+            "`unclosed  ${ a + b"
+        );
+        assert_eq!(
+            normalize_ws("pub  fn  r#match<'a,  'b>(x: &'a  str,  y: &'b  str) -> &'a  str"),
+            "pub fn r#match<'a, 'b>(x: &'a str, y: &'b str) -> &'a str"
+        );
+
+        // Leading comment and comment between adjacent tokens with no spaces
+        assert_eq!(
+            public_api_hash(AstLanguage::Rust, "/* lead */pub fn/*mid*/ok() {}"),
+            public_api_hash(AstLanguage::Rust, "pub fn ok() {}")
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, "pub fn/*mid*/ok() {}"),
+            public_api_hash(AstLanguage::Rust, "pub fnok() {}")
+        );
+
+        // End-to-end public_api_hash checks for Rust literals + lifetimes + raw idents
+        let rust_str_a = r#"pub const MSG: &str = "a  b";"#;
+        let rust_str_b = r#"pub const MSG: &str = "a b";"#;
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, rust_str_a),
+            public_api_hash(AstLanguage::Rust, rust_str_b)
+        );
+
+        let rust_raw_a = r##"pub const RAW: &str = r#"a  /* keep */  b"#;"##;
+        let rust_raw_b = r##"pub const RAW: &str = r#"a /* keep */ b"#;"##;
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, rust_raw_a),
+            public_api_hash(AstLanguage::Rust, rust_raw_b)
+        );
+
+        let rust_bytes_a =
+            r##"pub const BYTES: &[u8] = br#"x  y"#; pub const C: &CStr = c"p  q";"##;
+        let rust_bytes_b = r##"pub const BYTES: &[u8] = br#"x y"#; pub const C: &CStr = c"p  q";"##;
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, rust_bytes_a),
+            public_api_hash(AstLanguage::Rust, rust_bytes_b)
+        );
+
+        let rust_char_space = "pub const SP: char = ' ';";
+        let rust_char_tab = "pub const SP: char = '\t';";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, rust_char_space),
+            public_api_hash(AstLanguage::Rust, rust_char_tab)
+        );
+
+        let rust_lt_v1 = "pub fn r#type<'a,  'b>(x: &'a  str,  y: &'b  str) -> &'a str { x }";
+        let rust_lt_v2 = "pub fn r#type<'a, 'b>(x: &'a str, y: &'b str) -> &'a str { y; x }";
+        assert_eq!(
+            public_api_hash(AstLanguage::Rust, rust_lt_v1),
+            public_api_hash(AstLanguage::Rust, rust_lt_v2)
+        );
+
+        // End-to-end public_api_hash checks for TypeScript literals + template literal types
+        let ts_dq_a = r#"export const GREETING: string = "a  b";"#;
+        let ts_dq_b = r#"export const GREETING: string = "a b";"#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, ts_dq_a),
+            public_api_hash(AstLanguage::TypeScript, ts_dq_b)
+        );
+
+        let ts_sq_a = r#"export type Tag = 'a  b';"#;
+        let ts_sq_b = r#"export type Tag = 'a b';"#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, ts_sq_a),
+            public_api_hash(AstLanguage::TypeScript, ts_sq_b)
+        );
+
+        let ts_tpl_a = "export type Route = `GET  /${string}`;";
+        let ts_tpl_b = "export type Route = `GET /${string}`;";
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, ts_tpl_a),
+            public_api_hash(AstLanguage::TypeScript, ts_tpl_b)
+        );
+
+        let ts_tpl_val_a = "export const MSG: string = `hi  ${ /* c1 */ \"a  b\" }  bye`;";
+        let ts_tpl_val_b = "export const MSG: string = `hi  ${ /* c2 */ \"a  b\" }  bye`;";
+        let ts_tpl_val_c = "export const MSG: string = `hi ${ \"a  b\" } bye`;";
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, ts_tpl_val_a),
+            public_api_hash(AstLanguage::TypeScript, ts_tpl_val_b)
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, ts_tpl_val_a),
+            public_api_hash(AstLanguage::TypeScript, ts_tpl_val_c)
+        );
     }
 }
