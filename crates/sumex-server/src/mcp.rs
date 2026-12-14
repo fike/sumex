@@ -2,7 +2,7 @@ use crate::engine::{PatchSubmission, SumexEngine};
 use crate::github::GitHubPoller;
 use crate::scheduler::PipelineScheduler;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -51,8 +51,7 @@ pub fn build_http_router(
         github_poller,
         scheduler,
     };
-    Router::new()
-        .route("/healthz", get(healthz))
+    let protected = Router::new()
         .route("/audit/verify", get(audit_verify))
         .route("/queue", get(queue_snapshot))
         .route("/github/status", get(github_status))
@@ -62,13 +61,27 @@ pub fn build_http_router(
         .route("/runs/{run_id}/events", get(stream_run_events_sse))
         .route("/admin/gc", post(run_gc))
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_middleware,
+        ));
+    Router::new()
+        .route("/healthz", get(healthz))
+        .merge(protected)
         .with_state(state)
 }
 
-fn require_bearer(engine: &SumexEngine, headers: &HeaderMap) -> Result<(), StatusCode> {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if engine.verify_bearer(auth) {
-        Ok(())
+async fn require_bearer_middleware(
+    State(state): State<HttpState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, StatusCode> {
+    let auth = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    if state.engine.verify_bearer(auth) {
+        Ok(next.run(request).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -78,11 +91,7 @@ async fn healthz() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "sumex-server", "version": "0.1.0" }))
 }
 
-async fn audit_verify(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
+async fn audit_verify(State(state): State<HttpState>) -> Result<Json<Value>, StatusCode> {
     let audit_path = {
         let audit = state.engine.audit_log.lock().await;
         audit.path().to_path_buf()
@@ -97,66 +106,46 @@ async fn audit_verify(
     }
 }
 
-async fn queue_snapshot(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
+async fn queue_snapshot(State(state): State<HttpState>) -> Json<Value> {
     let mq = state.engine.merge_queue.lock().await;
     let (active, merged, rejected) = mq.snapshot();
-    Ok(Json(
-        json!({ "active": active, "merged": merged, "rejected": rejected }),
-    ))
+    Json(json!({ "active": active, "merged": merged, "rejected": rejected }))
 }
 
-async fn github_status(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
+async fn github_status(State(state): State<HttpState>) -> Json<Value> {
     match &state.github_poller {
         Some(p) => {
             let t = p.telemetry.read().await.clone();
-            Ok(Json(json!({ "enabled": true, "telemetry": t })))
+            Json(json!({ "enabled": true, "telemetry": t }))
         }
-        None => Ok(Json(json!({ "enabled": false }))),
+        None => Json(json!({ "enabled": false })),
     }
 }
 
-async fn scheduler_status(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
+async fn scheduler_status(State(state): State<HttpState>) -> Json<Value> {
     match &state.scheduler {
         Some(s) => {
             let t = s.telemetry.read().await.clone();
-            Ok(Json(json!({ "enabled": true, "telemetry": t })))
+            Json(json!({ "enabled": true, "telemetry": t }))
         }
-        None => Ok(Json(json!({ "enabled": false }))),
+        None => Json(json!({ "enabled": false })),
     }
 }
 
-async fn cluster_status(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
+async fn cluster_status(State(state): State<HttpState>) -> Json<Value> {
     match &state.engine.worker_registry {
         Some(reg) => {
             let snap = reg.snapshot();
-            Ok(Json(json!({ "enabled": true, "cluster": snap })))
+            Json(json!({ "enabled": true, "cluster": snap }))
         }
-        None => Ok(Json(json!({ "enabled": false }))),
+        None => Json(json!({ "enabled": false })),
     }
 }
 
 async fn get_run_http(
     State(state): State<HttpState>,
-    headers: HeaderMap,
     Path(run_id): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
     match state.engine.get_run(&run_id).await {
         Ok(Some(run)) => Ok(Json(json!(run))),
         Ok(None) => Err(StatusCode::NOT_FOUND),
@@ -225,10 +214,8 @@ fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, S
 
 async fn stream_run_events_sse(
     State(state): State<HttpState>,
-    headers: HeaderMap,
     Path(run_id): Path<String>,
 ) -> Result<Response, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
     if let Ok(Some(run)) = state.engine.get_run(&run_id).await {
         let data = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
         let sse_stream = stream::once(async move {
@@ -267,34 +254,23 @@ async fn stream_run_events_sse(
         .into_response())
 }
 
-async fn run_gc(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
+async fn run_gc(State(state): State<HttpState>) -> Json<Value> {
     match state.engine.cas.gc(7 * 24 * 3600).await {
-        Ok(stats) => Ok(Json(json!({ "status": "ok", "gc": stats }))),
-        Err(e) => Ok(Json(json!({ "status": "error", "error": e.to_string() }))),
+        Ok(stats) => Json(json!({ "status": "ok", "gc": stats })),
+        Err(e) => Json(json!({ "status": "error", "error": e.to_string() })),
     }
 }
 
-async fn handle_mcp_sse(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    require_bearer(&state.engine, &headers)?;
+async fn handle_mcp_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     let initial = stream::once(async { Ok(Event::default().event("endpoint").data("/mcp")) });
-    Ok(Sse::new(initial).keep_alive(KeepAlive::default()))
+    Sse::new(initial).keep_alive(KeepAlive::default())
 }
 
 async fn handle_mcp_post(
     State(state): State<HttpState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<Json<JsonRpcResponse>, StatusCode> {
+    Json(req): Json<JsonRpcRequest>,
+) -> Json<JsonRpcResponse> {
     let engine = &state.engine;
-    require_bearer(engine, &headers)?;
-    let req: JsonRpcRequest = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let id = req.id.clone().unwrap_or(Value::Null);
     let resp = match req.method.as_str() {
@@ -341,7 +317,7 @@ async fn handle_mcp_post(
         },
     };
 
-    Ok(Json(resp))
+    Json(resp)
 }
 
 fn ok_resp(id: Value, result: Value) -> JsonRpcResponse {
