@@ -41,6 +41,20 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sumex-cas-data
+  namespace: sumex-system
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+# Optional bearer auth Secret (uncomment or create imperatively before enabling auth):
+#   kubectl -n sumex-system create secret generic sumex-auth --from-literal=auth-token="$(openssl rand -hex 32)"
+apiVersion: v1
 kind: Service
 metadata:
   name: sumex-control-plane
@@ -72,6 +86,10 @@ spec:
         app: sumex-control-plane
     spec:
       serviceAccountName: sumex-control-plane
+      securityContext:
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: sumex-server
           image: ghcr.io/fike/sumex-server:v0.1.0
@@ -90,11 +108,26 @@ spec:
             - "--k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token"
             - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
             - "--k8s-worker-port=50052"
+          env:
+            - name: TMPDIR
+              value: /tmp
+            - name: SUMEX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sumex-auth
+                  key: auth-token
+                  optional: true
           ports:
             - containerPort: 50051
               name: grpc
             - containerPort: 8080
               name: http-mcp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
           readinessProbe:
             httpGet:
               path: /healthz
@@ -111,12 +144,24 @@ spec:
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: cas-data
               mountPath: /var/lib/sumex
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: cas-data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: sumex-cas-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
 ---
 # Pool A: Warm long-lived workers with isolated local L1 CAS (sub-10ms delta sync + Consistent Hashing).
 # Pair with a KEDA ScaledObject polling GET http://sumex-control-plane:8080/cluster/status (`cluster.queued_steps`)
@@ -136,9 +181,12 @@ spec:
       labels:
         app: sumex-worker-warm
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
       securityContext:
         fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: sumex-worker
           image: ghcr.io/fike/sumex-worker:v0.1.0
@@ -156,9 +204,29 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: TMPDIR
+              value: /tmp
+            - name: SUMEX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sumex-auth
+                  key: auth-token
+                  optional: true
           ports:
             - containerPort: 50052
               name: worker-grpc
+          startupProbe:
+            tcpSocket:
+              port: 50052
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            failureThreshold: 15
+          livenessProbe:
+            tcpSocket:
+              port: 50052
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
           readinessProbe:
             tcpSocket:
               port: 50052
@@ -174,15 +242,24 @@ spec:
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 10001
             runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: l1-cas
               mountPath: /var/lib/sumex-worker
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: l1-cas
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi
 ---
 # Pool B: Zero-Trust Ephemeral Hardware-VM SandboxWarmPool via kubernetes-sigs/agent-sandbox + Kata.
 # TieredClusterRunner routes RiskLevel::High, Stage::Release, and isolation="ephemeral_vm" here.
@@ -215,9 +292,12 @@ spec:
       labels:
         app: sumex-worker-kata
     spec:
+      automountServiceAccountToken: false
       runtimeClassName: kata-clh-runtime-rs
       securityContext:
         fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: sumex-worker
           image: ghcr.io/fike/sumex-worker:v0.1.0
@@ -226,6 +306,15 @@ spec:
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
+          env:
+            - name: TMPDIR
+              value: /tmp
+            - name: SUMEX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sumex-auth
+                  key: auth-token
+                  optional: true
           ports:
             - containerPort: 50052
               name: worker-grpc
@@ -244,15 +333,24 @@ spec:
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 10001
             runAsGroup: 10001
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: l1-cas
               mountPath: /var/lib/sumex-worker
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: l1-cas
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
 ---
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool

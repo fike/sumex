@@ -51,7 +51,43 @@ chmod 0755 "$TMP_DIR"
 chmod -R a+rX "$TMP_REPO"
 
 echo "[2/6] Validating Docker Compose manifest..."
-docker compose -f "$COMPOSE_FILE" --profile distributed config >/dev/null
+compose_cfg="$(docker compose -f "$COMPOSE_FILE" --profile distributed config)"
+python3 - "$compose_cfg" <<'PY'
+import sys
+
+try:
+    import yaml
+except ImportError as exc:
+    raise SystemExit(f"PyYAML is required for Docker Compose config validation: {exc}")
+
+cfg = yaml.safe_load(sys.argv[1])
+services = cfg.get("services", {})
+server = services["sumex-server"]
+worker = services["sumex-worker"]
+
+ports = server.get("ports", [])
+assert len(ports) >= 2, f"expected >=2 published ports on sumex-server: {ports}"
+for p in ports:
+    assert p.get("host_ip") == "127.0.0.1", f"expected 127.0.0.1 localhost binding, got: {p}"
+
+assert "sumex-worker-data" in cfg.get("volumes", {}), "missing top-level sumex-worker-data volume"
+worker_vols = worker.get("volumes", [])
+assert any(
+    v.get("type") == "volume"
+    and v.get("source") == "sumex-worker-data"
+    and v.get("target") == "/var/lib/sumex-worker"
+    for v in worker_vols
+), f"sumex-worker must mount named volume sumex-worker-data: {worker_vols}"
+
+assert worker.get("entrypoint", [])[:2] == ["/usr/bin/tini", "--"], (
+    f"sumex-worker entrypoint must keep /usr/bin/tini as PID 1: {worker.get('entrypoint')}"
+)
+assert "SUMEX_AUTH_TOKEN" in worker.get("environment", {}), (
+    "sumex-worker must forward SUMEX_AUTH_TOKEN"
+)
+hc_test = " ".join(worker.get("healthcheck", {}).get("test", []))
+assert "127.0.0.1/50052" in hc_test, f"sumex-worker missing port 50052 healthcheck: {hc_test}"
+PY
 
 echo "[3/6] Building sumex-server and sumex-worker images..."
 SUMEX_HOST_REPO_ROOT="$TMP_REPO" \
