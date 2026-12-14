@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+{{ if and .Values.workerPool.enabled .Values.workerPool.pdb.enabled -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "sumex.fullname" . }}-worker-{{ .Values.workerPool.pool }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+spec:
+  {{- if not (kindIs "invalid" .Values.workerPool.pdb.maxUnavailable) }}
+  maxUnavailable: {{ .Values.workerPool.pdb.maxUnavailable }}
+  {{- else if not (kindIs "invalid" .Values.workerPool.pdb.minAvailable) }}
+  minAvailable: {{ .Values.workerPool.pdb.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sumex.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker-pool
+{{- end }}

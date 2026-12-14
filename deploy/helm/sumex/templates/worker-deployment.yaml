@@ -25,6 +25,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: worker-pool
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.workerPool.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -53,10 +54,35 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: TMPDIR
+              value: /tmp
+            {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
+            - name: SUMEX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.existingSecret }}
+                  key: {{ .Values.controlPlane.auth.secretKey }}
+                  optional: false
+            {{- end }}
+            {{- with .Values.workerPool.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: worker-grpc
               containerPort: 50052
               protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: worker-grpc
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            failureThreshold: 15
+          livenessProbe:
+            tcpSocket:
+              port: worker-grpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
           readinessProbe:
             tcpSocket:
               port: worker-grpc
@@ -69,10 +95,21 @@ spec:
           volumeMounts:
             - name: l1-cas
               mountPath: /var/lib/sumex-worker
+            - name: tmp
+              mountPath: /tmp
+            {{- with .Values.workerPool.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: l1-cas
           emptyDir:
             sizeLimit: {{ .Values.workerPool.cacheSizeLimit | quote }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.workerPool.tmpSizeLimit | quote }}
+        {{- with .Values.workerPool.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- with .Values.workerPool.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

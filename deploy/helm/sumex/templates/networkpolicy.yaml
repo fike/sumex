@@ -1,4 +1,70 @@
-{{- if and .Values.networkPolicy.enabled .Values.workerPool.enabled -}}
+{{- if .Values.networkPolicy.enabled -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "sumex.fullname" . }}-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sumex.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: control-plane
+  policyTypes:
+    - Ingress
+    {{- if .Values.networkPolicy.controlPlane.egressEnabled }}
+    - Egress
+    {{- end }}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: worker-pool
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: kata-pool
+        {{- with .Values.networkPolicy.controlPlane.extraGrpcFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.grpcPort }}
+    {{- if .Values.networkPolicy.controlPlane.httpFrom }}
+    - from:
+        {{- toYaml .Values.networkPolicy.controlPlane.httpFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.httpPort }}
+    {{- else }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.httpPort }}
+    {{- end }}
+  {{- if .Values.networkPolicy.controlPlane.egressEnabled }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.workerEgress.dnsNamespace | quote }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- with .Values.networkPolicy.controlPlane.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- if .Values.workerPool.enabled }}
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -16,6 +82,7 @@ spec:
       app.kubernetes.io/component: worker-pool
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     - from:
         - podSelector:
@@ -26,4 +93,50 @@ spec:
       ports:
         - protocol: TCP
           port: 50052
+  egress:
+    # Allow DNS resolution only; cloud metadata (169.254.169.254/32) and arbitrary destinations are denied by default.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.workerEgress.dnsNamespace | quote }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: control-plane
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.grpcPort }}
+    {{- if .Values.networkPolicy.workerEgress.allowPublicEgress }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- with .Values.networkPolicy.workerEgress.denyCidrs }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+    {{- end }}
+    {{- range .Values.networkPolicy.workerEgress.allowCidrs }}
+    - to:
+        - ipBlock:
+            {{- if kindIs "string" . }}
+            cidr: {{ . | quote }}
+            {{- if and (or (eq . "0.0.0.0/0") (eq . "169.254.0.0/16")) $.Values.networkPolicy.workerEgress.denyCidrs }}
+            except:
+              {{- toYaml $.Values.networkPolicy.workerEgress.denyCidrs | nindent 14 }}
+            {{- end }}
+            {{- else }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.workerEgress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
 {{- end }}

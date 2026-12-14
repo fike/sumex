@@ -1,4 +1,7 @@
 {{- if and .Values.workerPool.enabled .Values.workerPool.autoscaling.keda.enabled -}}
+{{- $authEnabled := or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token -}}
+{{- $existingTriggerAuth := .Values.workerPool.autoscaling.keda.existingTriggerAuthentication -}}
+{{- $triggerAuthName := default (printf "%s-worker-keda-auth" (include "sumex.fullname" .)) $existingTriggerAuth -}}
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -21,4 +24,28 @@ spec:
         targetValue: {{ .Values.workerPool.autoscaling.keda.targetQueuedSteps | quote }}
         url: {{ printf "http://%s-control-plane.%s.svc.cluster.local:%d/cluster/status" (include "sumex.fullname" .) .Release.Namespace (int .Values.controlPlane.service.httpPort) | quote }}
         valueLocation: "cluster.queued_steps"
+        {{- if or $authEnabled $existingTriggerAuth }}
+        authMode: "bearer"
+        {{- end }}
+      {{- if or $authEnabled $existingTriggerAuth }}
+      authenticationRef:
+        name: {{ $triggerAuthName }}
+      {{- end }}
+{{- if and $authEnabled (not $existingTriggerAuth) }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ $triggerAuthName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+spec:
+  secretTargetRef:
+    - parameter: bearerToken
+      name: {{ default (printf "%s-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.existingSecret }}
+      key: {{ .Values.controlPlane.auth.secretKey }}
+{{- end }}
 {{- end }}
