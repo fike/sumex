@@ -77,6 +77,7 @@ controlPlane:
     accessModes:
       - ReadWriteOnce
     size: 20Gi
+  tmpSizeLimit: 1Gi
 
   resources:
     requests:
@@ -94,6 +95,7 @@ controlPlane:
   securityContext:
     privileged: false
     allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
     runAsNonRoot: true
     runAsUser: 10001
     runAsGroup: 10001
@@ -122,6 +124,15 @@ workerPool:
   terminationGracePeriodSeconds: 45
   shareCargoTarget: false
   cacheSizeLimit: 10Gi
+  tmpSizeLimit: 2Gi
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  pdb:
+    enabled: false
+    minAvailable: 1
+    # maxUnavailable: 1
 
   autoscaling:
     hpa:
@@ -136,6 +147,7 @@ workerPool:
       pollingInterval: 5
       cooldownPeriod: 60
       targetQueuedSteps: "2"
+      existingTriggerAuthentication: ""
 
   resources:
     requests:
@@ -153,6 +165,7 @@ workerPool:
   securityContext:
     privileged: false
     allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
     runAsNonRoot: true
     runAsUser: 10001
     runAsGroup: 10001
@@ -169,6 +182,8 @@ kataPool:
   warmReplicas: 2
   runtimeClassName: kata-clh-runtime-rs
   workerPort: 50052
+  cacheSizeLimit: 2Gi
+  tmpSizeLimit: 1Gi
   networkPolicyManagement: Managed
   resources:
     requests:
@@ -180,3 +195,15 @@ kataPool:
 
 networkPolicy:
   enabled: false
+  controlPlane:
+    extraGrpcFrom: []
+    httpFrom: []
+    egressEnabled: false
+    extraEgress: []
+  workerEgress:
+    dnsNamespace: kube-system
+    allowPublicEgress: false
+    allowCidrs: []
+    denyCidrs:
+      - 169.254.169.254/32
+    extraRules: []
