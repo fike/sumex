@@ -204,4 +204,42 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
             .unwrap()
             .contains("name: sumex-precommit-verify")
     );
+
+    // 6. `sumex init --agents` invoked from a subdirectory installs at the git repository root
+    let sub_repo = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "cli@sumex.dev"],
+        vec!["config", "user.name", "Sumex CLI"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(sub_repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let nested = sub_repo.path().join("crates/pkg");
+    std::fs::create_dir_all(&nested).unwrap();
+    let sub_init = Command::new(bin)
+        .args(["init", "--agents"])
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    assert!(
+        sub_init.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sub_init.stderr)
+    );
+    assert!(sub_repo.path().join(".sumex/pipeline.ts").exists());
+    assert!(
+        sub_repo
+            .path()
+            .join(".agents/skills/sumex-precommit-verify/SKILL.md")
+            .exists()
+    );
+    assert!(!nested.join(".sumex/pipeline.ts").exists());
+    assert!(!nested.join(".agents").exists());
 }
