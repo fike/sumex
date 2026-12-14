@@ -99,11 +99,16 @@ impl CasStore {
     }
 
     pub async fn get_blob(&self, hash: &str) -> Result<Vec<u8>> {
-        let hex = hash.strip_prefix("sha256:").unwrap_or(hash);
-        let path = self.objects_dir.join(&hex[..2]).join(hex);
-        fs::read(&path)
+        let hex = validate_sha256_hex(hash)?;
+        let path = self.objects_dir.join(&hex[..2]).join(&hex);
+        let bytes = fs::read(&path)
             .await
-            .with_context(|| format!("missing CAS blob {hash}"))
+            .with_context(|| format!("missing CAS blob {hash}"))?;
+        let actual = sha256_hex(&bytes);
+        if actual != hex {
+            anyhow::bail!("corrupted CAS blob {hash}: digest mismatch (actual sha256:{actual})");
+        }
+        Ok(bytes)
     }
 
     pub async fn get_action_cache(&self, action_key: &str) -> Result<Option<ActionCacheEntry>> {
@@ -248,6 +253,15 @@ impl CasStore {
     }
 }
 
+/// Validates a SHA-256 hex digest (with optional `sha256:` prefix) and returns lowercase 64-char hex.
+pub fn validate_sha256_hex(hash: &str) -> Result<String> {
+    let raw = hash.strip_prefix("sha256:").unwrap_or(hash);
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid sha256 digest '{hash}'");
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -324,5 +338,70 @@ mod tests {
         assert!(cas.get_blob(&run_blob_hash).await.is_ok());
         assert!(cas.get_blob(&orphan_hash_1).await.is_err());
         assert!(cas.get_blob(&orphan_hash_2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cas_get_blob_rejects_traversal_malformed_hashes_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let outside_file = dir.path().join("outside_secret.txt");
+        std::fs::write(&outside_file, b"top-secret").unwrap();
+
+        let payload = b"valid cas content";
+        let hash = cas.put_blob(payload).await.unwrap();
+        let hex = hash.strip_prefix("sha256:").unwrap();
+
+        // Uppercase digest is accepted and normalized to lowercase path lookup
+        let upper_hash = format!("sha256:{}", hex.to_uppercase());
+        assert_eq!(validate_sha256_hex(&hex.to_uppercase()).unwrap(), hex);
+        assert_eq!(validate_sha256_hex(&upper_hash).unwrap(), hex);
+        assert_eq!(cas.get_blob(&upper_hash).await.unwrap(), payload);
+
+        // Reject path traversal, absolute paths, short/long lengths, non-ASCII UTF-8, and non-hex
+        let mut invalid_inputs = vec![
+            "sha256:/etc/passwd".to_string(),
+            "/etc/passwd".to_string(),
+            "sha256:../sumex.db".to_string(),
+            format!(
+                "sha256:../../{}",
+                outside_file.file_name().unwrap().to_str().unwrap()
+            ),
+            "..".repeat(32),
+            String::new(),
+            "a".to_string(),
+            "sha256:a".to_string(),
+            "aé".to_string(),
+            "a".repeat(63),
+            "a".repeat(65),
+            format!("{}z", "a".repeat(63)),
+        ];
+        if let Some(abs_str) = outside_file.to_str() {
+            invalid_inputs.push(abs_str.to_string());
+            invalid_inputs.push(format!("sha256:{abs_str}"));
+        }
+        for bad in invalid_inputs {
+            let err = cas
+                .get_blob(&bad)
+                .await
+                .expect_err(&format!("expected invalid digest '{bad}' to be rejected"));
+            assert!(
+                err.to_string().contains("invalid sha256 digest"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+
+        // Tamper blob on disk and verify digest integrity failure
+        let blob_path = dir
+            .path()
+            .join("cas")
+            .join("objects")
+            .join(&hex[..2])
+            .join(hex);
+        std::fs::write(&blob_path, b"corrupted payload").unwrap();
+        let err = cas.get_blob(&hash).await.unwrap_err();
+        assert!(
+            err.to_string().contains("digest mismatch"),
+            "expected digest mismatch error, got: {err}"
+        );
     }
 }
