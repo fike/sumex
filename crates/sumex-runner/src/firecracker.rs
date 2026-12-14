@@ -279,6 +279,7 @@ impl SandboxRunner for FirecrackerRunner {
         if step.command.is_empty() {
             return Err(RunnerError::EmptyCommand(step.id.clone()));
         }
+        let _ = validate_guest_workdir(&step.workdir)?;
 
         let guard = self.pool.acquire().await?;
         let slot_id = guard.slot_id;
@@ -293,8 +294,7 @@ impl SandboxRunner for FirecrackerRunner {
         let _ = std::fs::remove_file(&vsock_path);
 
         let tar_b64 = pack_workspace_base64(workspace_root)?;
-        let cmd_str = shell_join(&step.command);
-        let workdir = shell_escape(&step.workdir);
+        let script = build_guest_script(&tar_b64, step)?;
 
         let t0 = Instant::now();
         let mut child = spawn_firecracker(&self.config.firecracker_bin, &api_sock).await?;
@@ -317,22 +317,6 @@ impl SandboxRunner for FirecrackerRunner {
 
             let vm_boot_ms = t0.elapsed().as_millis() as u64;
             debug!(step_id = %step.id, slot_id, vm_boot_ms, "Firecracker snapshot restored");
-
-            let script = format!(
-                "mount -t tmpfs tmpfs /tmp 2>/dev/null || true\n\
-                 mkdir -p /tmp/ws && cd /tmp/ws\n\
-                 base64 -d <<'__SUMEX_TAR__' | tar -xf -\n\
-                 {tar_b64}\n\
-                 __SUMEX_TAR__\n\
-                 cd {workdir}\n\
-                 {cmd_str} >/tmp/_sout 2>/tmp/_serr\n\
-                 EC=$?\n\
-                 echo '__SUMEX_OUT__'\n\
-                 cat /tmp/_sout\n\
-                 echo '__SUMEX_ERR__'\n\
-                 cat /tmp/_serr\n\
-                 echo \"__SUMEX_EXIT__:$EC\"\n"
-            );
 
             let timeout = Duration::from_millis(step.resources.timeout_ms);
             let raw = vsock_exec(
@@ -569,6 +553,60 @@ fn parse_framed_output(raw: &str) -> (String, String, i32) {
     (stdout.to_string(), stderr.to_string(), exit_code)
 }
 
+fn validate_guest_workdir(raw: &str) -> Result<String, RunnerError> {
+    if raw.contains('\0')
+        || raw.starts_with('\\')
+        || crate::has_windows_drive_prefix(raw)
+        || raw.split('\\').any(|s| s == "..")
+    {
+        return Err(RunnerError::InvalidWorkdir(raw.to_string()));
+    }
+    let mut clean_parts: Vec<String> = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if clean_parts.is_empty() && s.starts_with('-') {
+                    return Err(RunnerError::InvalidWorkdir(raw.to_string()));
+                }
+                clean_parts.push(s.into_owned());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(RunnerError::InvalidWorkdir(raw.to_string()));
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        Ok(".".to_string())
+    } else {
+        Ok(clean_parts.join("/"))
+    }
+}
+
+fn build_guest_script(tar_b64: &str, step: &StepSpec) -> Result<String, RunnerError> {
+    let rel_workdir = validate_guest_workdir(&step.workdir)?;
+    let workdir = shell_escape(&rel_workdir);
+    let cmd_str = shell_join(&step.command);
+    Ok(format!(
+        "mount -t tmpfs tmpfs /tmp 2>/dev/null || true\n\
+         mkdir -p /tmp/ws && cd /tmp/ws\n\
+         base64 -d <<'__SUMEX_TAR__' | tar -xf -\n\
+         {tar_b64}\n\
+         __SUMEX_TAR__\n\
+         cd -- {workdir} || exit 1\n\
+         {cmd_str} >/tmp/_sout 2>/tmp/_serr\n\
+         EC=$?\n\
+         echo '__SUMEX_OUT__'\n\
+         cat /tmp/_sout\n\
+         echo '__SUMEX_ERR__'\n\
+         cat /tmp/_serr\n\
+         echo \"__SUMEX_EXIT__:$EC\"\n"
+    ))
+}
+
 fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -725,5 +763,70 @@ mod tests {
             PathBuf::from("/var/lib/sumex/fc/rootfs.ext4")
         );
         assert_eq!(cfg.snapshot_dir, PathBuf::from("/var/lib/sumex/fc-snaps"));
+    }
+
+    #[tokio::test]
+    async fn firecracker_rejects_unsafe_workdir_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = FirecrackerConfig {
+            snapshot_dir: dir.path().join("snaps"),
+            ..Default::default()
+        };
+        let runner = FirecrackerRunner::new(cfg);
+
+        for bad_wd in ["/etc", "../..", "a\\..\\b", "sub\0dir", "-P", "./-L"] {
+            let step = StepSpec {
+                id: "fc".into(),
+                name: None,
+                stage: sumex_core::Stage::PrePr,
+                command: vec!["pwd".into()],
+                workdir: bad_wd.into(),
+                depends_on: vec![],
+                inputs: vec![],
+                interface_inputs: vec![],
+                outputs: vec![],
+                env_allowlist: vec![],
+                cache_policy: sumex_core::CachePolicy::Disabled,
+                ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+                flakiness: sumex_core::FlakinessConfig::default(),
+                resources: sumex_core::ResourceLimits::default(),
+                distiller: sumex_core::DistillerKind::Auto,
+                isolation: sumex_core::IsolationTier::Auto,
+            };
+            let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
+            assert!(
+                matches!(err, RunnerError::InvalidWorkdir(_)),
+                "expected InvalidWorkdir for {bad_wd:?}, got {err:?}"
+            );
+            assert!(matches!(
+                build_guest_script("dGVzdA==", &step),
+                Err(RunnerError::InvalidWorkdir(_))
+            ));
+        }
+
+        let mut step_empty_wd = StepSpec {
+            id: "fc".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["pwd".into()],
+            workdir: "".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        let s_empty = build_guest_script("dGVzdA==", &step_empty_wd).unwrap();
+        assert!(s_empty.contains("cd -- '.' || exit 1"));
+
+        step_empty_wd.workdir = "./crates/range..app".into();
+        let s_sub = build_guest_script("dGVzdA==", &step_empty_wd).unwrap();
+        assert!(s_sub.contains("cd -- 'crates/range..app' || exit 1"));
     }
 }
