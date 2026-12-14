@@ -152,8 +152,12 @@ resolve_binaries() {
   local raw="$1"
   local -a bins=()
   local item
+  if [[ -z "$raw" ]]; then
+    echo "error: no valid components requested" >&2
+    exit 1
+  fi
   IFS=',' read -r -a parts <<< "$raw"
-  for item in "${parts[@]}"; do
+  for item in "${parts[@]+"${parts[@]}"}"; do
     item="${item//[[:space:]]/}"
     case "$item" in
       cli)
@@ -207,7 +211,13 @@ if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1
   exit 1
 fi
 
-mapfile -t BINARIES < <(resolve_binaries "$COMPONENTS")
+BINARIES=()
+while IFS= read -r bin; do
+  [[ -n "$bin" ]] && BINARIES+=("$bin")
+done < <(resolve_binaries "$COMPONENTS")
+if [[ ${#BINARIES[@]} -eq 0 ]]; then
+  exit 1
+fi
 
 if [[ -n "$BASE_URL" ]]; then
   validate_url "$BASE_URL"
