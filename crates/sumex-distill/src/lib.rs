@@ -548,13 +548,36 @@ fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
     diags
 }
 
+const MAX_SNIPPET_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 fn extract_snippet(
     workspace_root: Option<&Path>,
     file: Option<&str>,
     line: Option<usize>,
 ) -> Option<AstContext> {
     let (root, rel, line_no) = (workspace_root?, file?, line?);
-    let content = std::fs::read_to_string(root.join(rel)).ok()?;
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if !rel_path.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_file = std::fs::canonicalize(root.join(rel_path)).ok()?;
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon_file).ok()?;
+    if meta.len() > MAX_SNIPPET_FILE_BYTES {
+        return None;
+    }
+    let content = std::fs::read_to_string(&canon_file).ok()?;
     let lines: Vec<&str> = content.lines().collect();
     if line_no == 0 || line_no > lines.len() {
         return None;
@@ -826,5 +849,87 @@ mod tests {
         );
         assert_eq!(auto_go.diagnostics.len(), 1);
         assert_eq!(auto_go.diagnostics[0].category, "compile_error");
+    }
+
+    #[test]
+    fn extract_snippet_enforces_workspace_containment_and_size_limit() {
+        let outer = tempfile::tempdir().unwrap();
+        let ws = outer.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+
+        let outside_file = outer.path().join("outside_secret.txt");
+        std::fs::write(&outside_file, "SECRET_TOKEN_LINE_1\n").unwrap();
+
+        // Valid relative file containing `..` in filename must succeed.
+        std::fs::write(
+            ws.join("src/range..test.rs"),
+            "pub fn ok() -> u32 {\n    7\n}\n",
+        )
+        .unwrap();
+        let ok_ctx = extract_snippet(Some(&ws), Some("src/range..test.rs"), Some(2))
+            .expect("valid filename containing `..` should be allowed");
+        assert!(ok_ctx.snippet.contains("7"));
+        assert_eq!(
+            ok_ctx.enclosing_symbol.as_deref(),
+            Some("pub fn ok() -> u32")
+        );
+
+        // Valid `./` CurDir prefix must succeed.
+        assert!(extract_snippet(Some(&ws), Some("./src/range..test.rs"), Some(1)).is_some());
+
+        // Reject empty, NUL byte, absolute path, and parent traversal.
+        assert!(extract_snippet(Some(&ws), Some(""), Some(1)).is_none());
+        assert!(extract_snippet(Some(&ws), Some("src/range..test.rs\0"), Some(1)).is_none());
+        assert!(extract_snippet(Some(&ws), Some("/proc/self/environ"), Some(1)).is_none());
+        assert!(
+            extract_snippet(Some(&ws), Some(&outside_file.to_string_lossy()), Some(1)).is_none()
+        );
+        assert!(extract_snippet(Some(&ws), Some("../outside_secret.txt"), Some(1)).is_none());
+        assert!(extract_snippet(Some(&ws), Some("../../../../etc/passwd"), Some(1)).is_none());
+
+        // Reject workspace symlink pointing outside `root`.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, ws.join("src/leak_link.rs")).unwrap();
+            assert!(extract_snippet(Some(&ws), Some("src/leak_link.rs"), Some(1)).is_none());
+
+            // Also verify via full `distill_output` call.
+            let cargo_json = serde_json::json!({
+                "reason": "compiler-message",
+                "message": {
+                    "level": "error",
+                    "message": "bad",
+                    "spans": [{
+                        "file_name": "src/leak_link.rs",
+                        "line_start": 1,
+                        "column_start": 1,
+                        "line_end": 1,
+                        "is_primary": true
+                    }]
+                }
+            })
+            .to_string();
+            let rep = distill_output(
+                "run_leak",
+                "check",
+                &DistillerKind::Cargo,
+                cargo_json.as_bytes(),
+                b"",
+                "sha256:000",
+                Some(&ws),
+                10,
+            );
+            assert_eq!(rep.diagnostics.len(), 1);
+            assert!(rep.diagnostics[0].ast_context.is_none());
+        }
+
+        // Reject oversized file (> 2 MiB) while allowing exact 2 MiB boundary.
+        let exact_limit = "a\n".repeat(1024 * 1024); // 2 * 1024 * 1024 bytes
+        std::fs::write(ws.join("src/exact_2mb.rs"), &exact_limit).unwrap();
+        assert!(extract_snippet(Some(&ws), Some("src/exact_2mb.rs"), Some(1)).is_some());
+
+        let over_limit = format!("{exact_limit}x");
+        std::fs::write(ws.join("src/over_2mb.rs"), &over_limit).unwrap();
+        assert!(extract_snippet(Some(&ws), Some("src/over_2mb.rs"), Some(1)).is_none());
     }
 }
