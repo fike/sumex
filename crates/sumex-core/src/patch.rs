@@ -341,6 +341,10 @@ impl VirtualWorkspace {
         extra_files: &[FileDelta],
         apply_unified_diff: bool,
     ) -> Result<Self, PatchError> {
+        if !base_commit.is_empty() {
+            validate_base_commit(base_commit)?;
+        }
+
         let dir = TempDir::new()?;
         let root = dir.path().to_path_buf();
         let mut touched_paths = Vec::new();
@@ -383,10 +387,9 @@ impl VirtualWorkspace {
         }
 
         for delta in extra_files {
-            if delta.path.contains("..") || Path::new(&delta.path).is_absolute() {
-                return Err(PatchError::UnsafePath(delta.path.clone()));
-            }
-            let target = root.join(&delta.path);
+            let rel = validate_rel_workspace_path(&delta.path)?;
+            ensure_no_symlink_in_path(&root, &rel, matches!(delta.op, FileDeltaOp::Upsert))?;
+            let target = root.join(&rel);
             if !extra_file_preimages.contains_key(&delta.path)
                 && let Ok(meta) = std::fs::symlink_metadata(&target)
                 && meta.is_file()
@@ -402,7 +405,9 @@ impl VirtualWorkspace {
                     std::fs::write(&target, &delta.content)?;
                 }
                 FileDeltaOp::Delete => {
-                    if target.exists() {
+                    if let Ok(meta) = std::fs::symlink_metadata(&target)
+                        && !meta.file_type().is_dir()
+                    {
                         std::fs::remove_file(&target)?;
                     }
                 }
@@ -417,11 +422,14 @@ impl VirtualWorkspace {
         {
             let local_pipeline = base.join(".sumex").join("pipeline.ts");
             let target_pipeline = root.join(".sumex").join("pipeline.ts");
-            if local_pipeline.exists() && !target_pipeline.exists() {
-                if let Some(p) = target_pipeline.parent() {
-                    std::fs::create_dir_all(p)?;
+            if local_pipeline.exists() {
+                ensure_no_symlink_in_path(&root, Path::new(".sumex/pipeline.ts"), true)?;
+                if std::fs::symlink_metadata(&target_pipeline).is_err() {
+                    if let Some(p) = target_pipeline.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::copy(&local_pipeline, &target_pipeline)?;
                 }
-                std::fs::copy(&local_pipeline, &target_pipeline)?;
             }
         }
 
@@ -512,13 +520,92 @@ fn build_globset(input_globs: &[String]) -> globset::GlobSet {
         .unwrap_or_else(|_| globset::GlobSet::empty())
 }
 
+fn validate_rel_workspace_path(raw: &str) -> Result<PathBuf, PatchError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(PatchError::UnsafePath(raw.to_string()));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(PatchError::UnsafePath(raw.to_string()));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(PatchError::UnsafePath(raw.to_string()));
+    }
+    Ok(clean)
+}
+
+fn ensure_no_symlink_in_path(root: &Path, rel: &Path, check_leaf: bool) -> Result<(), PatchError> {
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        let is_leaf = comps.peek().is_none();
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            if (!is_leaf || check_leaf)
+                && let Ok(meta) = std::fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                return Err(PatchError::UnsafePath(rel.to_string_lossy().to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_base_commit(commit: &str) -> Result<(), PatchError> {
+    if commit.is_empty()
+        || commit.starts_with('-')
+        || commit
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(PatchError::UnsafePath(format!(
+            "unsafe base_commit: {commit}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_valid_git_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_verified_tree_oid(output: &std::process::Output) -> Result<String, PatchError> {
+    if !output.status.success() {
+        return Err(
+            std::io::Error::other(String::from_utf8_lossy(&output.stderr).to_string()).into(),
+        );
+    }
+    let tree_oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !is_valid_git_oid(&tree_oid) {
+        return Err(std::io::Error::other(format!("unexpected git tree oid: {tree_oid}")).into());
+    }
+    Ok(tree_oid)
+}
+
 fn is_git_repo(p: &Path) -> bool {
     p.join(".git").exists() || (p.join("HEAD").is_file() && p.join("objects").is_dir())
 }
 
-fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), std::io::Error> {
+fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), PatchError> {
+    validate_base_commit(commit)?;
+    let tree_spec = format!("{commit}^{{tree}}");
+    let rev_out = Command::new("git")
+        .args(["rev-parse", "--verify", "--end-of-options", &tree_spec])
+        .current_dir(repo)
+        .output()?;
+    let tree_oid = parse_verified_tree_oid(&rev_out)?;
+
     let mut git_child = Command::new("git")
-        .args(["archive", "--format=tar", commit])
+        .args(["archive", "--format=tar", &tree_oid, "--"])
         .current_dir(repo)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -535,12 +622,12 @@ fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), std::
         .status()?;
     let git_out = git_child.wait_with_output()?;
     if !git_out.status.success() {
-        return Err(std::io::Error::other(
-            String::from_utf8_lossy(&git_out.stderr).to_string(),
-        ));
+        return Err(
+            std::io::Error::other(String::from_utf8_lossy(&git_out.stderr).to_string()).into(),
+        );
     }
     if !tar_status.success() {
-        return Err(std::io::Error::other("tar extract failed"));
+        return Err(std::io::Error::other("tar extract failed").into());
     }
     Ok(())
 }
@@ -1458,5 +1545,279 @@ mod tests {
         };
         assert_ne!(ast_after, ast_before);
         assert_ne!(ast_up_after, ast_up_before);
+    }
+
+    #[test]
+    fn materialize_hardens_paths_symlinks_deletes_and_base_commit() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside_dir = outer.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_victim = outside_dir.join("victim.txt");
+        std::fs::write(&outside_victim, "do-not-touch").unwrap();
+
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "patch-test@example.com"]);
+        git(&["config", "user.name", "Patch Test"]);
+        std::fs::write(repo.join("src/init.rs"), "pub fn init() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // 1. Valid filename containing `..` (like `src/range..test.rs`) and `./` prefix must work.
+        let ws_dots = VirtualWorkspace::materialize(
+            Some(&repo),
+            "HEAD",
+            "",
+            &[
+                FileDelta {
+                    path: "src/range..test.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"pub fn range_ok() {}\n".to_vec(),
+                },
+                FileDelta {
+                    path: "./src/curdir.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"pub fn cur() {}\n".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(ws_dots.root.join("src/range..test.rs").is_file());
+        assert!(ws_dots.root.join("src/curdir.rs").is_file());
+
+        // 2. Reject empty, NUL, absolute, `.`, and `..` segment deltas.
+        for bad_path in [
+            "",
+            "src/a\0b.rs",
+            "/etc/passwd",
+            "../escape.txt",
+            "a/../../b",
+            ".",
+        ] {
+            let err = VirtualWorkspace::materialize(
+                None,
+                "",
+                "",
+                &[FileDelta {
+                    path: bad_path.into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"bad".to_vec(),
+                }],
+            );
+            assert!(
+                matches!(err, Err(PatchError::UnsafePath(_))),
+                "expected UnsafePath for {bad_path:?}"
+            );
+        }
+
+        // 3. Reject unsafe `base_commit` flags and control chars without creating files or falling back to copy_tree.
+        let forbidden_out = outer.path().join("forbidden.tar");
+        let output_flag = format!("--output={}", forbidden_out.display());
+        for bad_commit in [
+            output_flag.as_str(),
+            "--output=/tmp/sumex-should-not-create.tar",
+            "--remote=https://example.com/repo.git",
+            "-v",
+            "HEAD bad",
+            "HEAD\0x",
+            "HEAD\n",
+            "HEAD\x07",
+        ] {
+            let err = VirtualWorkspace::materialize(Some(&repo), bad_commit, "", &[]);
+            assert!(
+                matches!(err, Err(PatchError::UnsafePath(_))),
+                "expected UnsafePath for base_commit {bad_commit:?}"
+            );
+            assert!(!forbidden_out.exists());
+            let err_none = VirtualWorkspace::materialize(None, bad_commit, "", &[]);
+            assert!(matches!(err_none, Err(PatchError::UnsafePath(_))));
+        }
+
+        // 4. Symlink created by `git apply` cannot be written, deleted, or overwritten through.
+        #[cfg(unix)]
+        {
+            let diff_escape_dir = format!(
+                "diff --git a/escape_dir b/escape_dir\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/escape_dir\n@@ -0,0 +1 @@\n+{}\n\\ No newline at end of file\n",
+                outside_dir.display()
+            );
+            let err_upsert_dir = VirtualWorkspace::materialize(
+                Some(&repo),
+                "HEAD",
+                &diff_escape_dir,
+                &[FileDelta {
+                    path: "escape_dir/pwn.txt".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"pwn".to_vec(),
+                }],
+            );
+            assert!(matches!(err_upsert_dir, Err(PatchError::UnsafePath(_))));
+            assert!(!outside_dir.join("pwn.txt").exists());
+
+            let err_delete_dir = VirtualWorkspace::materialize(
+                Some(&repo),
+                "HEAD",
+                &diff_escape_dir,
+                &[FileDelta {
+                    path: "escape_dir/victim.txt".into(),
+                    op: FileDeltaOp::Delete,
+                    content: vec![],
+                }],
+            );
+            assert!(matches!(err_delete_dir, Err(PatchError::UnsafePath(_))));
+            assert!(outside_victim.exists());
+
+            let diff_escape_file = format!(
+                "diff --git a/escape_leaf b/escape_leaf\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/escape_leaf\n@@ -0,0 +1 @@\n+{}\n\\ No newline at end of file\n",
+                outside_victim.display()
+            );
+            let err_upsert_leaf = VirtualWorkspace::materialize(
+                Some(&repo),
+                "HEAD",
+                &diff_escape_file,
+                &[FileDelta {
+                    path: "escape_leaf".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"overwritten".to_vec(),
+                }],
+            );
+            assert!(matches!(err_upsert_leaf, Err(PatchError::UnsafePath(_))));
+            assert_eq!(
+                std::fs::read_to_string(&outside_victim).unwrap(),
+                "do-not-touch"
+            );
+
+            // Dangling symlink in `root` is safely unlinked by `FileDeltaOp::Delete`,
+            // while existing directories are preserved without error.
+            let diff_dangling = "diff --git a/dangling_link b/dangling_link\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/dangling_link\n@@ -0,0 +1 @@\n+does_not_exist_target\n\\ No newline at end of file\n";
+            let ws_del = VirtualWorkspace::materialize(
+                Some(&repo),
+                "HEAD",
+                diff_dangling,
+                &[
+                    FileDelta {
+                        path: "dangling_link".into(),
+                        op: FileDeltaOp::Delete,
+                        content: vec![],
+                    },
+                    FileDelta {
+                        path: "src".into(),
+                        op: FileDeltaOp::Delete,
+                        content: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+            assert!(std::fs::symlink_metadata(ws_del.root.join("dangling_link")).is_err());
+            assert!(ws_del.root.join("src").is_dir());
+
+            // Untracked `.sumex/pipeline.ts` carry-over must reject symlink `.sumex` or `.sumex/pipeline.ts`.
+            std::fs::create_dir_all(repo.join(".sumex")).unwrap();
+            std::fs::write(repo.join(".sumex/pipeline.ts"), "// local untracked\n").unwrap();
+
+            let diff_sumex_dir = format!(
+                "diff --git a/.sumex b/.sumex\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/.sumex\n@@ -0,0 +1 @@\n+{}\n\\ No newline at end of file\n",
+                outside_dir.display()
+            );
+            let err_sumex_dir =
+                VirtualWorkspace::materialize(Some(&repo), "HEAD", &diff_sumex_dir, &[]);
+            assert!(matches!(err_sumex_dir, Err(PatchError::UnsafePath(_))));
+            assert!(!outside_dir.join("pipeline.ts").exists());
+
+            let outside_pwn_pipeline = outside_dir.join("pwn_pipeline.ts");
+            std::fs::remove_file(repo.join(".sumex/pipeline.ts")).unwrap();
+            std::os::unix::fs::symlink(&outside_pwn_pipeline, repo.join(".sumex/pipeline.ts"))
+                .unwrap();
+            git(&["add", ".sumex/pipeline.ts"]);
+            git(&["commit", "-m", "commit dangling pipeline symlink"]);
+            let symlink_commit = String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            // Replace symlink locally with a regular file and run against `symlink_commit`.
+            std::fs::remove_file(repo.join(".sumex/pipeline.ts")).unwrap();
+            std::fs::write(repo.join(".sumex/pipeline.ts"), "// local untracked\n").unwrap();
+            let err_sumex_file =
+                VirtualWorkspace::materialize(Some(&repo), &symlink_commit, "", &[]);
+            assert!(matches!(err_sumex_file, Err(PatchError::UnsafePath(_))));
+            assert!(!outside_pwn_pipeline.exists());
+
+            // `ensure_no_symlink_in_path` direct check: leaf symlink allowed only when `check_leaf == false`.
+            let sym_dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&outside_victim, sym_dir.path().join("leaf_link")).unwrap();
+            assert!(
+                ensure_no_symlink_in_path(sym_dir.path(), Path::new("leaf_link"), false).is_ok()
+            );
+            assert!(matches!(
+                ensure_no_symlink_in_path(sym_dir.path(), Path::new("leaf_link"), true),
+                Err(PatchError::UnsafePath(_))
+            ));
+        }
+
+        // 5. Direct helper checks for git OID verification and empty commit rejection.
+        let tmp_dst = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            extract_git_commit(&repo, "", tmp_dst.path()),
+            Err(PatchError::UnsafePath(_))
+        ));
+        let oid40 = "a".repeat(40);
+        let oid64 = "b".repeat(64);
+        assert!(is_valid_git_oid(&oid40));
+        assert!(is_valid_git_oid(&oid64));
+        assert!(!is_valid_git_oid(&"a".repeat(39)));
+        assert!(!is_valid_git_oid(&"a".repeat(41)));
+        assert!(!is_valid_git_oid(&"a".repeat(63)));
+        assert!(!is_valid_git_oid(&"a".repeat(65)));
+        assert!(!is_valid_git_oid(&format!("{}g", "a".repeat(39))));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let ok_40 = std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: format!("{oid40}\n").into_bytes(),
+                stderr: vec![],
+            };
+            assert_eq!(parse_verified_tree_oid(&ok_40).unwrap(), oid40);
+
+            let ok_64 = std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: format!("{oid64}\n").into_bytes(),
+                stderr: vec![],
+            };
+            assert_eq!(parse_verified_tree_oid(&ok_64).unwrap(), oid64);
+
+            let nonzero_with_hex = std::process::Output {
+                status: std::process::ExitStatus::from_raw(256),
+                stdout: format!("{oid40}\n").into_bytes(),
+                stderr: b"bad rev".to_vec(),
+            };
+            assert!(parse_verified_tree_oid(&nonzero_with_hex).is_err());
+
+            let zero_with_bad_stdout = std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: b"not-hex\n".to_vec(),
+                stderr: vec![],
+            };
+            assert!(parse_verified_tree_oid(&zero_with_bad_stdout).is_err());
+        }
     }
 }

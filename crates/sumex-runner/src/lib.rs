@@ -18,6 +18,8 @@ use tokio::process::Command;
 pub enum RunnerError {
     #[error("empty command for step {0}")]
     EmptyCommand(String),
+    #[error("invalid workdir '{0}'")]
+    InvalidWorkdir(String),
     #[error("failed to spawn process: {0}")]
     SpawnFailed(#[from] std::io::Error),
     #[error("step '{step}' timed out after {timeout_ms}ms")]
@@ -187,6 +189,46 @@ pub struct EnvLocalRunner {
     extra_env: BTreeMap<String, String>,
 }
 
+pub(crate) fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validates that `raw_workdir` is relative and resolves inside canonical `workspace_root` to an existing directory.
+pub fn resolve_contained_workdir(
+    workspace_root: &Path,
+    raw_workdir: &str,
+) -> Result<PathBuf, RunnerError> {
+    if raw_workdir.contains('\0')
+        || raw_workdir.starts_with('\\')
+        || has_windows_drive_prefix(raw_workdir)
+        || raw_workdir.split('\\').any(|s| s == "..")
+    {
+        return Err(RunnerError::InvalidWorkdir(raw_workdir.to_string()));
+    }
+    let rel = Path::new(raw_workdir);
+    if !rel.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return Err(RunnerError::InvalidWorkdir(raw_workdir.to_string()));
+    }
+    let canon_root = std::fs::canonicalize(workspace_root)?;
+    let joined = if raw_workdir.is_empty() {
+        canon_root.clone()
+    } else {
+        workspace_root.join(rel)
+    };
+    let canon_wd = std::fs::canonicalize(&joined)
+        .map_err(|_| RunnerError::InvalidWorkdir(raw_workdir.to_string()))?;
+    if !canon_wd.starts_with(&canon_root) || !canon_wd.is_dir() {
+        return Err(RunnerError::InvalidWorkdir(raw_workdir.to_string()));
+    }
+    Ok(canon_wd)
+}
+
 #[async_trait]
 impl SandboxRunner for LocalIsolatedRunner {
     fn backend_name(&self) -> &'static str {
@@ -198,7 +240,7 @@ impl SandboxRunner for LocalIsolatedRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let workdir = workspace_root.join(&step.workdir);
+        let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
         execute_in_dir_with_env(self.backend_name(), &workdir, step, &BTreeMap::new()).await
     }
 }
@@ -214,7 +256,7 @@ impl SandboxRunner for EnvLocalRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let workdir = workspace_root.join(&step.workdir);
+        let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
         execute_in_dir_with_env(self.backend_name(), &workdir, step, &self.extra_env).await
     }
 }
@@ -249,7 +291,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
-        let workdir = overlay.merged_dir.join(&step.workdir);
+        let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
         execute_in_dir_with_env(self.backend_name(), &workdir, step, &BTreeMap::new()).await
     }
 }
@@ -266,7 +308,7 @@ impl SandboxRunner for EnvOverlayRunner {
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
-        let workdir = overlay.merged_dir.join(&step.workdir);
+        let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
         execute_in_dir_with_env(self.backend_name(), &workdir, step, &self.extra_env).await
     }
 }
@@ -804,6 +846,59 @@ mod tests {
                 wait_for_pid_reaped_or_zombie(timed_bg).await,
                 "timed-out background pid {timed_bg} survived timeout cleanup"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn runners_enforce_contained_workdir_and_reject_escapes() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let ws = outer.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub/dir")).unwrap();
+        std::fs::write(ws.join("plain_file"), "not a dir").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+
+        let runners: Vec<Box<dyn SandboxRunner>> = vec![
+            Box::new(LocalIsolatedRunner),
+            Box::new(LocalIsolatedRunner::with_extra_env(BTreeMap::new())),
+            Box::new(OverlayIsolatedRunner),
+            Box::new(OverlayIsolatedRunner::with_extra_env(BTreeMap::new())),
+        ];
+
+        for runner in &runners {
+            // Valid workdir variants succeed (`"."`, `""`, `"sub/dir"`).
+            for ok_wd in [".", "", "sub/dir"] {
+                let mut step = mk_step(vec!["pwd"], 5000);
+                step.workdir = ok_wd.into();
+                let out = runner.execute_step(&ws, &step).await.unwrap();
+                assert_eq!(out.exit_code, 0);
+            }
+
+            // Reject absolute, traversal, NUL, file-as-workdir, and symlink escape workdir.
+            let mut bad_workdirs = vec![
+                "/etc",
+                "../..",
+                "..",
+                "sub/../../outside",
+                "sub\0dir",
+                "plain_file",
+            ];
+            #[cfg(unix)]
+            bad_workdirs.push("escape_link");
+
+            for bad_wd in bad_workdirs {
+                let mut step = mk_step(vec!["pwd"], 5000);
+                step.workdir = bad_wd.into();
+                let err = runner.execute_step(&ws, &step).await.unwrap_err();
+                assert!(
+                    matches!(err, RunnerError::InvalidWorkdir(_)),
+                    "backend {} should reject workdir {bad_wd:?} with InvalidWorkdir, got {err:?}",
+                    runner.backend_name()
+                );
+            }
         }
     }
 }

@@ -3,7 +3,7 @@ use opentelemetry::metrics::Histogram;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sumex_core::cas::unix_now_ms;
@@ -264,13 +264,41 @@ impl SumexEngine {
         sub: PatchSubmission,
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
+        let base_repo = self.resolve_repo_path(&sub.repo_id);
+        self.execute_patch_inner(sub, base_repo, observer).await
+    }
+
+    pub(crate) async fn execute_patch_in_dir(
+        &self,
+        sub: PatchSubmission,
+        trusted_base_repo: PathBuf,
+    ) -> Result<RunResult> {
+        self.execute_patch_with_events_in_dir(sub, trusted_base_repo, None)
+            .await
+    }
+
+    pub(crate) async fn execute_patch_with_events_in_dir(
+        &self,
+        sub: PatchSubmission,
+        trusted_base_repo: PathBuf,
+        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+    ) -> Result<RunResult> {
+        self.execute_patch_inner(sub, Some(trusted_base_repo), observer)
+            .await
+    }
+
+    async fn execute_patch_inner(
+        &self,
+        sub: PatchSubmission,
+        base_repo: Option<PathBuf>,
+        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+    ) -> Result<RunResult> {
         let t0 = Instant::now();
         let run_id = format!("run_{}", Ulid::generate());
         let (tx, _) = broadcast::channel(128);
         self.events.write().await.insert(run_id.clone(), tx.clone());
 
         let is_agent = sub.actor.kind == "AGENT";
-        let base_repo = self.resolve_repo_path(&sub.repo_id);
         let ws = VirtualWorkspace::materialize_with_options(
             base_repo.as_deref(),
             &sub.base_commit,
@@ -581,6 +609,7 @@ impl SumexEngine {
                         diag.flakiness.reexecutions = reexecutions;
                         diag.flakiness.flaky_detected = flaky_detected;
                         diag.flakiness.verified_deterministic = !flaky_detected;
+                        redact_diagnostics(&mut diag, &secrets);
 
                         let dj = serde_json::to_string(&diag)?;
                         emit_run_event(
@@ -852,25 +881,54 @@ impl SumexEngine {
     }
 
     fn resolve_repo_path(&self, repo_id: &str) -> Option<PathBuf> {
-        let p = PathBuf::from(repo_id);
-        if p.is_absolute() && p.exists() {
-            return Some(p);
+        let root = self.repo_root.as_ref()?;
+        let canonical_root = std::fs::canonicalize(root).ok()?;
+        if !canonical_root.is_dir() || repo_id.is_empty() || repo_id.contains('\0') {
+            return None;
         }
-        if let Some(root) = &self.repo_root {
-            let candidate = root.join(repo_id);
-            if candidate.exists() {
-                return Some(candidate);
+        let p = Path::new(repo_id);
+        if p.is_absolute() {
+            if let Ok(canon_p) = std::fs::canonicalize(p)
+                && canon_p.is_dir()
+                && canon_p.starts_with(&canonical_root)
+            {
+                return Some(canon_p);
             }
-            if let Some((_, name)) = repo_id.split_once('/') {
-                let by_name = root.join(name);
-                if by_name.exists() {
-                    return Some(by_name);
-                }
-            }
-            if root.exists() {
-                return Some(root.clone());
+            return None;
+        }
+
+        let mut normal_count = 0usize;
+        for comp in p.components() {
+            match comp {
+                std::path::Component::Normal(_) => normal_count += 1,
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
             }
         }
+        if normal_count == 0 {
+            return Some(canonical_root);
+        }
+
+        if let Ok(canon_cand) = std::fs::canonicalize(canonical_root.join(p))
+            && canon_cand.is_dir()
+            && canon_cand.starts_with(&canonical_root)
+        {
+            return Some(canon_cand);
+        }
+
+        if let Some((owner, name)) = repo_id.split_once('/')
+            && !name.contains('/')
+            && is_single_normal_component(owner)
+            && is_single_normal_component(name)
+            && let Ok(canon_name) = std::fs::canonicalize(canonical_root.join(name))
+            && canon_name.is_dir()
+            && canon_name.starts_with(&canonical_root)
+        {
+            return Some(canon_name);
+        }
+
         warn!(
             repo_id,
             "no base repo directory found; running purely from extra_files"
@@ -899,6 +957,32 @@ pub fn verify_bearer_token(expected: Option<&str>, header_val: Option<&str>) -> 
         return false;
     };
     constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+fn is_single_normal_component(seg: &str) -> bool {
+    let mut comps = Path::new(seg).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn redact_diagnostics(diag: &mut DistilledDiagnostics, secrets: &SecretVault) {
+    for d in &mut diag.diagnostics {
+        d.message = secrets.redact_str(&d.message);
+        if let Some(ref hint) = d.hint {
+            d.hint = Some(secrets.redact_str(hint));
+        }
+        if let Some(ref sig) = d.symbol_signature {
+            d.symbol_signature = Some(secrets.redact_str(sig));
+        }
+        for line in &mut d.clean_stack_trace {
+            *line = secrets.redact_str(line);
+        }
+        if let Some(ref mut ctx) = d.ast_context {
+            ctx.snippet = secrets.redact_str(&ctx.snippet);
+            if let Some(ref sym) = ctx.enclosing_symbol {
+                ctx.enclosing_symbol = Some(secrets.redact_str(sym));
+            }
+        }
+    }
 }
 
 pub fn state_str_to_pb(state: &str) -> i32 {
@@ -1016,27 +1100,56 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_repo_path_matches_owner_slash_repo_under_root() {
-        let projects = tempfile::tempdir().unwrap();
-        let eris_dir = projects.path().join("eris");
-        std::fs::create_dir_all(&eris_dir).unwrap();
+        let outer = tempfile::tempdir().unwrap();
+        let outside_dir = outer.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
 
-        let cas = CasStore::open(projects.path().join("cas")).await.unwrap();
-        let audit = AuditLog::open(projects.path().join("audit.jsonl")).unwrap();
+        let projects = outer.path().join("projects");
+        let eris_dir = projects.join("eris");
+        std::fs::create_dir_all(&eris_dir).unwrap();
+        std::fs::write(projects.join("not_a_dir.txt"), "file").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, projects.join("escape_link")).unwrap();
+
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
         let engine = SumexEngine::new(
             cas,
             Arc::new(LocalIsolatedRunner),
-            Some(projects.path().to_path_buf()),
+            Some(projects.clone()),
             None,
             audit,
             None,
             SecretVault::new(),
         );
 
-        assert_eq!(engine.resolve_repo_path("fike/eris"), Some(eris_dir));
+        let canon_projects = std::fs::canonicalize(&projects).unwrap();
+        let canon_eris = std::fs::canonicalize(&eris_dir).unwrap();
+
         assert_eq!(
-            engine.resolve_repo_path("fike/unknown"),
-            Some(projects.path().to_path_buf())
+            engine.resolve_repo_path("fike/eris"),
+            Some(canon_eris.clone())
         );
+        assert_eq!(engine.resolve_repo_path("eris"), Some(canon_eris.clone()));
+        assert_eq!(
+            engine.resolve_repo_path(&eris_dir.to_string_lossy()),
+            Some(canon_eris)
+        );
+        assert_eq!(engine.resolve_repo_path("."), Some(canon_projects));
+
+        // Unknown repos and escaping/invalid inputs must return None (never fall back to `root`).
+        assert_eq!(engine.resolve_repo_path("fike/unknown"), None);
+        assert_eq!(engine.resolve_repo_path("/etc"), None);
+        assert_eq!(
+            engine.resolve_repo_path(&outside_dir.to_string_lossy()),
+            None
+        );
+        assert_eq!(engine.resolve_repo_path("../.."), None);
+        assert_eq!(engine.resolve_repo_path(""), None);
+        assert_eq!(engine.resolve_repo_path("eris\0bad"), None);
+        assert_eq!(engine.resolve_repo_path("not_a_dir.txt"), None);
+        #[cfg(unix)]
+        assert_eq!(engine.resolve_repo_path("escape_link"), None);
     }
 
     #[tokio::test]
@@ -1657,5 +1770,225 @@ export default definePipeline({{
         let r5 = engine.execute_patch(make_sub()).await.unwrap();
         assert_eq!(r5.state, "PASSED");
         assert_eq!(r5.steps[0].cache_hit, "EXACT_CAS");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_redacts_secrets_from_events_and_persisted_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+
+        let vault_secret = format!("sumex_vault_{}", "z".repeat(24));
+        let mut vault = SecretVault::new();
+        vault.insert("TEST_SECRET", &vault_secret);
+
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault,
+        );
+
+        let pipeline_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "diag-redact",
+  steps: [
+    step("check", {
+      cache_policy: "disabled",
+      distiller: "cargo",
+      command: ["sh", "-c", "cat err.json && exit 1"]
+    })
+  ]
+});"#;
+        let source_rs = format!(
+            "pub fn helper_{vault_secret}() -> &'static str {{\n    \"{vault_secret}\"\n}}\n"
+        );
+        let cargo_json = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "message": "mismatched types",
+                "code": { "code": "E0308" },
+                "spans": [{
+                    "file_name": "src/lib.rs",
+                    "line_start": 2,
+                    "column_start": 5,
+                    "line_end": 2,
+                    "is_primary": true
+                }],
+                "children": [{ "level": "help", "message": "return an integer" }]
+            }
+        })
+        .to_string();
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let res = engine
+            .execute_patch_with_events(
+                PatchSubmission {
+                    repo_id: "mem".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![
+                        sumex_core::FileDelta {
+                            path: ".sumex/pipeline.ts".into(),
+                            op: sumex_core::FileDeltaOp::Upsert,
+                            content: pipeline_ts.as_bytes().to_vec(),
+                        },
+                        sumex_core::FileDelta {
+                            path: "src/lib.rs".into(),
+                            op: sumex_core::FileDeltaOp::Upsert,
+                            content: source_rs.into_bytes(),
+                        },
+                        sumex_core::FileDelta {
+                            path: "err.json".into(),
+                            op: sumex_core::FileDeltaOp::Upsert,
+                            content: format!("{cargo_json}\n").into_bytes(),
+                        },
+                    ],
+                    actor: AuditActor {
+                        kind: "HUMAN".into(),
+                        identity: "tester".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    target_steps: vec![],
+                    stages: vec![Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: false,
+                },
+                Some(ev_tx),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.state, "FAILED");
+        assert!(!res.diagnostics.is_empty());
+        let res_json = serde_json::to_string(&res.diagnostics).unwrap();
+        assert!(
+            !res_json.contains(&vault_secret),
+            "res diagnostics leaked vault secret: {res_json}"
+        );
+
+        let stored = engine.get_run(&res.run_id).await.unwrap().unwrap();
+        let stored_json = serde_json::to_string(&stored.diagnostics).unwrap();
+        assert!(!stored_json.contains(&vault_secret));
+
+        let mut saw_diag_event = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let Some(pb::run_event::Payload::DiagnosticsReady(d)) = ev.payload {
+                saw_diag_event = true;
+                assert!(!d.distilled_json.contains(&vault_secret));
+            }
+        }
+        assert!(saw_diag_event);
+
+        // Also test `redact_diagnostics` across every diagnostic field.
+        let mut synthetic = DistilledDiagnostics {
+            schema_version: "1.0".into(),
+            run_id: "r".into(),
+            step_id: "s".into(),
+            flakiness: sumex_distill::FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: sumex_distill::CompressionStats {
+                raw_bytes: 10,
+                distilled_bytes: 10,
+                compression_ratio: 0.0,
+                estimated_tokens_saved: 0,
+            },
+            raw_log_cas_hash: "sha256:0".into(),
+            diagnostics: vec![sumex_distill::DistilledDiagnostic {
+                id: "1".into(),
+                severity: "error".into(),
+                category: "compile_error".into(),
+                code: None,
+                file: Some("src/lib.rs".into()),
+                line: Some(1),
+                column: None,
+                end_line: None,
+                symbol_signature: Some(format!("fn {vault_secret}()")),
+                ast_context: Some(sumex_distill::AstContext {
+                    enclosing_symbol: Some(format!("fn {vault_secret}()")),
+                    snippet: format!("let x = \"{vault_secret}\";"),
+                }),
+                message: format!("err {vault_secret}"),
+                clean_stack_trace: vec![format!("at {vault_secret}")],
+                hint: Some(format!("try {vault_secret}")),
+            }],
+            truncated_count: 0,
+        };
+        redact_diagnostics(&mut synthetic, &engine.secrets);
+        let red_json = serde_json::to_string(&synthetic).unwrap();
+        assert!(!red_json.contains(&vault_secret));
+    }
+
+    #[tokio::test]
+    async fn execute_patch_in_dir_runs_trusted_mirror_outside_repo_root() {
+        let outer = tempfile::tempdir().unwrap();
+        let configured_root = outer.path().join("repos");
+        let mirror_dir = outer.path().join("mirrors/acme__demo.git");
+        std::fs::create_dir_all(&configured_root).unwrap();
+        std::fs::create_dir_all(mirror_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            mirror_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mirror-test",
+  steps: [step("check", { cache_policy: "disabled", command: ["cat", "mirror_marker.txt"] })]
+});"#,
+        )
+        .unwrap();
+        std::fs::write(mirror_dir.join("mirror_marker.txt"), "trusted-mirror\n").unwrap();
+
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(configured_root),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let sub = PatchSubmission {
+            repo_id: mirror_dir.to_string_lossy().to_string(),
+            base_commit: String::new(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: AuditActor {
+                kind: "SYSTEM".into(),
+                identity: "mirror-test".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+
+        // Untrusted `execute_patch` must NOT resolve mirror outside `repo_root`.
+        assert!(engine.resolve_repo_path(&sub.repo_id).is_none());
+        let untrusted_err = engine.execute_patch(sub.clone()).await.unwrap_err();
+        assert!(
+            untrusted_err
+                .to_string()
+                .contains("missing .sumex/pipeline.ts")
+        );
+
+        // Trusted `execute_patch_in_dir` executes the mirror explicitly.
+        let res = engine.execute_patch_in_dir(sub, mirror_dir).await.unwrap();
+        assert_eq!(res.state, "PASSED");
     }
 }
