@@ -72,6 +72,25 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
     assert!(imported_src.contains("distiller: \"go\""));
     assert!(imported_src.contains("0 4 * * *"));
 
+    // 2b. `sumex import-gha --out pipeline.ts` (relative path with empty parent) succeeds
+    let imp_rel = Command::new(bin)
+        .args([
+            "import-gha",
+            "--workflow",
+            ".github/workflows/ci.yml",
+            "--out",
+            "pipeline.ts",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        imp_rel.status.success(),
+        "expected --out pipeline.ts to succeed, stderr: {}",
+        String::from_utf8_lossy(&imp_rel.stderr)
+    );
+    assert!(repo.path().join("pipeline.ts").exists());
+
     // 3. Help output exposes `--stage` on `run` and `watch`
     let help_run = Command::new(bin).args(["run", "--help"]).output().unwrap();
     assert!(help_run.status.success());
@@ -204,4 +223,42 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
             .unwrap()
             .contains("name: sumex-precommit-verify")
     );
+
+    // 6. `sumex init --agents` invoked from a subdirectory installs at the git repository root
+    let sub_repo = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "cli@sumex.dev"],
+        vec!["config", "user.name", "Sumex CLI"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(sub_repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let nested = sub_repo.path().join("crates/pkg");
+    std::fs::create_dir_all(&nested).unwrap();
+    let sub_init = Command::new(bin)
+        .args(["init", "--agents"])
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    assert!(
+        sub_init.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sub_init.stderr)
+    );
+    assert!(sub_repo.path().join(".sumex/pipeline.ts").exists());
+    assert!(
+        sub_repo
+            .path()
+            .join(".agents/skills/sumex-precommit-verify/SKILL.md")
+            .exists()
+    );
+    assert!(!nested.join(".sumex/pipeline.ts").exists());
+    assert!(!nested.join(".agents").exists());
 }

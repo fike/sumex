@@ -77,12 +77,13 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { agents, force } => {
-            let root = std::path::Path::new(".");
+            let cwd = std::env::current_dir()?;
+            let root = resolve_git_repo_root(&cwd);
             let path = root.join(".sumex").join("pipeline.ts");
             let created = if force {
-                init_pipeline_with_options(root, true)?
+                init_pipeline_with_options(&root, true)?
             } else {
-                init_pipeline_in_dir(root)?
+                init_pipeline_in_dir(&root)?
             };
             if created {
                 println!("Created {}", path.display());
@@ -91,7 +92,7 @@ async fn main() -> Result<()> {
             }
             if agents {
                 let report =
-                    agent_pack::install_agent_pack(root, agent_pack::DEFAULT_MCP_URL, force)?;
+                    agent_pack::install_agent_pack(&root, agent_pack::DEFAULT_MCP_URL, force)?;
                 println!(
                     "Installed Sumex Agent Pack ({} file(s) written, {} unchanged)",
                     report.written, report.skipped
@@ -107,7 +108,7 @@ async fn main() -> Result<()> {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
             let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
-            let patch = collect_workspace_patch(&repo_root);
+            let patch = collect_workspace_patch(&repo_root)?;
 
             let mut client =
                 pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
@@ -145,30 +146,31 @@ async fn main() -> Result<()> {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
             let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
+            // Validate static auth token formatting upfront before entering the watch loop.
+            attach_auth(&mut Request::new(()), cli.token.as_deref())?;
             println!("Watching {} (polling every {}ms)...", repo, interval_ms);
             let mut last_sig = String::new();
             loop {
-                let patch = collect_workspace_patch(&repo_root);
-                let sig = compute_watch_signature(
-                    &patch.base_commit,
-                    &patch.unified_diff,
-                    &patch.extra_files,
-                );
-                if sig != last_sig {
-                    last_sig = sig;
-                    let mut client =
-                        pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
-                            .await?;
-                    let mut req = build_submit_patch_request(
-                        repo.clone(),
-                        patch,
-                        step.clone(),
-                        stage.clone(),
-                    );
-                    attach_auth(&mut req, cli.token.as_deref())?;
-                    match client.submit_patch(req).await {
-                        Ok(resp) => print_run_summary(&resp.into_inner()),
-                        Err(e) => eprintln!("sumex watch error: {e}"),
+                if let Some(outcome) =
+                    watch_once(&repo_root, &repo, &step, &stage, &mut last_sig, |raw_req| {
+                        let server = cli.server.clone();
+                        let token = cli.token.clone();
+                        async move {
+                            let mut client = pb::control_plane_client::ControlPlaneClient::connect(
+                                server.clone(),
+                            )
+                            .await
+                            .with_context(|| format!("failed to connect to {server}"))?;
+                            let mut req = Request::new(raw_req);
+                            attach_auth(&mut req, token.as_deref())?;
+                            Ok(client.submit_patch(req).await?.into_inner())
+                        }
+                    })
+                    .await
+                {
+                    match outcome {
+                        Ok(resp) => print_run_summary(&resp),
+                        Err(e) => eprintln!("sumex watch error (will retry): {e:#}"),
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(200))).await;
@@ -176,7 +178,9 @@ async fn main() -> Result<()> {
         }
         Commands::Status { run_id } => {
             let mut client =
-                pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone()).await?;
+                pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
+                    .await
+                    .with_context(|| format!("failed to connect to {}", cli.server))?;
             let mut req = Request::new(pb::GetRunStatusRequest { run_id });
             attach_auth(&mut req, cli.token.as_deref())?;
             let resp = client.get_run_status(req).await?.into_inner();
@@ -235,21 +239,89 @@ struct LocalWorkspacePatch {
     extra_files: Vec<pb::FileDelta>,
 }
 
+fn git_diff_in(repo_root: &Path, extra_args: &[&str]) -> Result<String> {
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--binary",
+    ];
+    args.extend_from_slice(extra_args);
+    git_raw_output_in(repo_root, &args)
+}
+
 fn resolve_git_repo_root(cwd: &Path) -> PathBuf {
     git_output_in(cwd, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
         .unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-fn collect_workspace_patch(repo_root: &Path) -> LocalWorkspacePatch {
-    let base_commit =
-        git_output_in(repo_root, &["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
-    let unified_diff = git_raw_output_in(repo_root, &["diff", "HEAD"]).unwrap_or_default();
-    let extra_files = collect_untracked_files(repo_root);
-    LocalWorkspacePatch {
+fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
+    let (base_commit, unified_diff) =
+        match git_output_in(repo_root, &["rev-parse", "--verify", "HEAD"]) {
+            Ok(head_sha) => (head_sha, git_diff_in(repo_root, &["HEAD"])?),
+            Err(head_err) => {
+                let in_tree = git_output_in(repo_root, &["rev-parse", "--is-inside-work-tree"])
+                    .map(|s| s.trim() == "true")
+                    .unwrap_or(false);
+                if !in_tree {
+                    return Err(head_err)
+                        .context("failed to resolve git HEAD (not inside a git working tree)");
+                }
+                if git_output_in(repo_root, &["symbolic-ref", "-q", "HEAD"]).is_err() {
+                    return Err(head_err).context("failed to verify git HEAD");
+                }
+                let mut diff = git_diff_in(repo_root, &["--cached"])?;
+                let unstaged = git_diff_in(repo_root, &[])?;
+                if !unstaged.is_empty() {
+                    if !diff.is_empty() && !diff.ends_with('\n') {
+                        diff.push('\n');
+                    }
+                    diff.push_str(&unstaged);
+                }
+                (String::new(), diff)
+            }
+        };
+    let extra_files = collect_untracked_files(repo_root)?;
+    Ok(LocalWorkspacePatch {
         base_commit,
         unified_diff,
         extra_files,
+    })
+}
+
+/// Runs a single watch polling cycle and updates `last_sig` only when submission succeeds.
+async fn watch_once<F, Fut>(
+    repo_root: &Path,
+    repo_id: &str,
+    step: &[String],
+    stage: &str,
+    last_sig: &mut String,
+    mut submit_fn: F,
+) -> Option<Result<pb::SubmitPatchResponse>>
+where
+    F: FnMut(pb::SubmitPatchRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<pb::SubmitPatchResponse>>,
+{
+    let patch = match collect_workspace_patch(repo_root) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    let sig = compute_watch_signature(&patch.base_commit, &patch.unified_diff, &patch.extra_files);
+    if sig == *last_sig {
+        return None;
+    }
+    let req =
+        build_submit_patch_request(repo_id.to_string(), patch, step.to_vec(), stage.to_string())
+            .into_inner();
+    match submit_fn(req).await {
+        Ok(resp) => {
+            *last_sig = sig;
+            Some(Ok(resp))
+        }
+        Err(e) => Some(Err(e)),
     }
 }
 
@@ -330,20 +402,18 @@ fn is_safe_untracked_rel_path(rel: &str) -> bool {
     true
 }
 
-fn collect_untracked_files(repo_root: &Path) -> Vec<pb::FileDelta> {
-    let Ok(out) = Command::new("git")
+fn collect_untracked_files(repo_root: &Path) -> Result<Vec<pb::FileDelta>> {
+    let out = Command::new("git")
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .current_dir(repo_root)
         .output()
-    else {
-        return Vec::new();
-    };
+        .with_context(|| format!("failed running git ls-files in {}", repo_root.display()))?;
     if !out.status.success() {
-        return Vec::new();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("git ls-files failed: {stderr}");
     }
-    let Ok(canon_root) = std::fs::canonicalize(repo_root) else {
-        return Vec::new();
-    };
+    let canon_root = std::fs::canonicalize(repo_root)
+        .with_context(|| format!("failed canonicalizing {}", repo_root.display()))?;
 
     let mut rel_paths: Vec<String> = out
         .stdout
@@ -419,13 +489,17 @@ fn collect_untracked_files(repo_root: &Path) -> Vec<pb::FileDelta> {
         });
     }
 
-    deltas
+    Ok(deltas)
 }
 
 fn git_output_in(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git").args(args).current_dir(dir).output()?;
     if !out.status.success() {
-        anyhow::bail!("git {:?} failed", args);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            anyhow::bail!("git {:?} failed with status {}", args, out.status);
+        }
+        anyhow::bail!("git {:?} failed: {}", args, stderr);
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
@@ -433,9 +507,19 @@ fn git_output_in(dir: &Path, args: &[&str]) -> Result<String> {
 fn git_raw_output_in(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git").args(args).current_dir(dir).output()?;
     if !out.status.success() {
-        anyhow::bail!("git {:?} failed", args);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            anyhow::bail!("git {:?} failed with status {}", args, out.status);
+        }
+        anyhow::bail!("git {:?} failed: {}", args, stderr);
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8(out.stdout).map_err(|e| {
+        anyhow::anyhow!(
+            "git {:?} produced non-UTF-8 bytes at offset {}: commit binary/non-UTF-8 changes or mark path binary in .gitattributes",
+            args,
+            e.utf8_error().valid_up_to()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -448,6 +532,24 @@ fn git_raw_output(args: &[&str]) -> Result<String> {
     git_raw_output_in(Path::new("."), args)
 }
 
+fn write_policy_summary(out: &mut String, policy: Option<&pb::PolicySummary>) {
+    use std::fmt::Write as _;
+    if let Some(pol) = policy {
+        let _ = writeln!(
+            out,
+            "Policy: risk={} decision={} violations={:?}",
+            pol.risk_level, pol.decision, pol.violations
+        );
+    }
+}
+
+fn write_distilled_diagnostics(out: &mut String, diagnostics: &[String]) {
+    use std::fmt::Write as _;
+    for dj in diagnostics {
+        let _ = writeln!(out, "\nDistilled Diagnostics:\n{dj}");
+    }
+}
+
 fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -457,13 +559,7 @@ fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
         "Sumex Run {} => {:?} ({} ms) | tree={}",
         resp.run_id, state, resp.patch_to_feedback_ms, resp.virtual_tree_hash
     );
-    if let Some(pol) = &resp.policy {
-        let _ = writeln!(
-            out,
-            "Policy: risk={} decision={} violations={:?}",
-            pol.risk_level, pol.decision, pol.violations
-        );
-    }
+    write_policy_summary(&mut out, resp.policy.as_ref());
     for s in &resp.steps {
         let _ = writeln!(
             out,
@@ -475,9 +571,7 @@ fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
             s.exit_code
         );
     }
-    for dj in &resp.distilled_diagnostics_json {
-        let _ = writeln!(out, "\nDistilled Diagnostics:\n{dj}");
-    }
+    write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
     out
 }
 
@@ -491,6 +585,7 @@ fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
         pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified),
         resp.patch_to_feedback_ms
     );
+    write_policy_summary(&mut out, resp.policy.as_ref());
     for s in &resp.steps {
         let _ = writeln!(
             out,
@@ -502,6 +597,7 @@ fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
             s.exit_code
         );
     }
+    write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
     out
 }
 
@@ -578,10 +674,163 @@ mod tests {
             patch_to_feedback_ms: 15,
             steps: resp.steps.clone(),
             policy: resp.policy.clone(),
-            distilled_diagnostics_json: vec![],
+            distilled_diagnostics_json: vec![r#"{"error":"E0308"}"#.into()],
         });
         assert!(st.contains("Run: r1 | State: Passed | patch_to_feedback: 15 ms"));
         assert!(st.contains("check"));
+        assert!(st.contains("AUTO_MERGE"));
+        assert!(st.contains("LOW"));
+        assert!(st.contains("Distilled Diagnostics"));
+        assert!(st.contains("E0308"));
+    }
+
+    #[test]
+    fn collect_workspace_patch_handles_git_config_binary_unborn_head_and_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Unborn HEAD with staged file + staged+modified file + untracked file
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "cli@sumex.dev"]);
+        git(&["config", "user.name", "Sumex CLI"]);
+        std::fs::write(root.join("staged.rs"), "pub fn s() -> u32 { 1 }\n").unwrap();
+        git(&["add", "staged.rs"]);
+        std::fs::write(root.join("staged_dirty.rs"), "pub fn d() -> u32 { 1 }\n").unwrap();
+        git(&["add", "staged_dirty.rs"]);
+        std::fs::write(root.join("staged_dirty.rs"), "pub fn d() -> u32 { 2 }\n").unwrap();
+        std::fs::write(root.join("untracked.rs"), "pub fn u() {}\n").unwrap();
+
+        let unborn = collect_workspace_patch(root).unwrap();
+        assert!(
+            unborn.unified_diff.contains("+++ b/staged.rs"),
+            "expected staged.rs in unborn diff, got: {}",
+            unborn.unified_diff
+        );
+        assert!(
+            unborn.unified_diff.contains("pub fn d() -> u32 { 2 }"),
+            "expected unstaged edit on staged file in unborn diff, got: {}",
+            unborn.unified_diff
+        );
+        assert!(
+            unborn.extra_files.iter().any(|f| f.path == "untracked.rs"),
+            "expected untracked.rs in extra_files"
+        );
+
+        // 2. Repo with commit and hostile git diff config (`diff.external`, `color.diff`, `mnemonicPrefix`) + binary
+        git(&["add", "staged.rs", "staged_dirty.rs", "untracked.rs"]);
+        git(&["commit", "-q", "-m", "initial"]);
+        git(&["config", "diff.external", "false"]);
+        git(&["config", "color.diff", "always"]);
+        git(&["config", "diff.mnemonicPrefix", "true"]);
+
+        std::fs::write(root.join("staged.rs"), "pub fn s() -> u32 { 42 }\n").unwrap();
+        std::fs::write(root.join("icon.bin"), [0u8, 1, 2, 0xff, 0xfe]).unwrap();
+        git(&["add", "icon.bin"]);
+
+        let normal = collect_workspace_patch(root).unwrap();
+        assert_ne!(normal.base_commit, "HEAD");
+        assert!(normal.base_commit.len() >= 40);
+        assert!(normal.unified_diff.contains("--- a/staged.rs"));
+        assert!(normal.unified_diff.contains("+++ b/staged.rs"));
+        assert!(normal.unified_diff.contains("GIT binary patch"));
+        assert!(!normal.unified_diff.contains('\x1b'));
+
+        // 3. Non-UTF-8 bytes in diff must fail loudly rather than corrupting with U+FFFD
+        std::fs::write(root.join("latin1.txt"), b"hello\n").unwrap();
+        git(&["add", "latin1.txt"]);
+        git(&["commit", "-q", "-m", "add text"]);
+        std::fs::write(root.join("latin1.txt"), b"bad\xff\xfe\n").unwrap();
+        let bad_patch = collect_workspace_patch(root);
+        assert!(bad_patch.is_err(), "expected non-UTF-8 diff to be rejected");
+
+        // 4. Non-git directory fails loudly instead of returning empty patch
+        let non_git = tempfile::tempdir().unwrap();
+        assert!(collect_workspace_patch(non_git.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn watch_once_retries_transient_failures_and_updates_last_sig_only_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "cli@sumex.dev"]);
+        git(&["config", "user.name", "Sumex CLI"]);
+        std::fs::write(root.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+
+        let mut last_sig = String::new();
+        let mut attempts = 0usize;
+
+        // Attempt 1: transient connect error -> Err, last_sig stays empty
+        let out1 = watch_once(root, "repo", &[], "pre_pr", &mut last_sig, |_| {
+            attempts += 1;
+            async { anyhow::bail!("connection refused") }
+        })
+        .await;
+        assert!(out1.unwrap().is_err());
+        assert!(last_sig.is_empty());
+
+        // Attempt 2: transient submit_patch RPC error -> Err, last_sig still empty
+        let out2 = watch_once(root, "repo", &[], "pre_pr", &mut last_sig, |_| {
+            attempts += 1;
+            async { anyhow::bail!("service unavailable") }
+        })
+        .await;
+        assert!(out2.unwrap().is_err());
+        assert!(last_sig.is_empty());
+
+        // Attempt 3: succeeds -> Ok, last_sig updated
+        let out3 = watch_once(root, "repo", &[], "pre_pr", &mut last_sig, |_| {
+            attempts += 1;
+            async {
+                Ok(pb::SubmitPatchResponse {
+                    run_id: "r_ok".into(),
+                    virtual_tree_hash: "sha256:1".into(),
+                    state: pb::RunState::Passed as i32,
+                    policy: None,
+                    accepted_at_unix_ms: 0,
+                    patch_to_feedback_ms: 5,
+                    steps: vec![],
+                    distilled_diagnostics_json: vec![],
+                })
+            }
+        })
+        .await;
+        assert_eq!(out3.unwrap().unwrap().run_id, "r_ok");
+        assert!(!last_sig.is_empty());
+
+        // Attempt 4: unchanged workspace -> no submission triggered
+        let out4 = watch_once(root, "repo", &[], "pre_pr", &mut last_sig, |_| {
+            attempts += 1;
+            async { anyhow::bail!("should not be called") }
+        })
+        .await;
+        assert!(out4.is_none());
+        assert_eq!(attempts, 3);
     }
 
     #[test]
@@ -749,7 +998,7 @@ mod tests {
             std::os::unix::fs::symlink(outside.path(), root.join("escape_link.txt")).unwrap();
         }
 
-        let collected = collect_untracked_files(root);
+        let collected = collect_untracked_files(root).unwrap();
         let paths: Vec<&str> = collected.iter().map(|d| d.path.as_str()).collect();
         assert_eq!(paths, vec![".sumex/pipeline.ts", "src/untracked.rs"]);
         assert_eq!(collected[1].content, b"pub fn u() -> u32 { 7 }\n");
@@ -761,7 +1010,7 @@ mod tests {
             std::fs::canonicalize(&sub_root).unwrap(),
             std::fs::canonicalize(root).unwrap()
         );
-        let patch = collect_workspace_patch(&sub_root);
+        let patch = collect_workspace_patch(&sub_root).unwrap();
         assert_eq!(patch.extra_files.len(), 2);
 
         // Total payload cap (2 MiB): three 900 KiB untracked files -> only first 2 collected
@@ -778,7 +1027,7 @@ mod tests {
         for name in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(croot.join(name), vec![b'a'; 900 * 1024]).unwrap();
         }
-        let capped = collect_untracked_files(croot);
+        let capped = collect_untracked_files(croot).unwrap();
         assert_eq!(capped.len(), 2);
         let total_size: usize = capped.iter().map(|d| d.content.len()).sum();
         assert!(total_size <= MAX_UNTRACKED_TOTAL_BYTES);
