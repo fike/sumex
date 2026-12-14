@@ -1939,7 +1939,12 @@ impl GitHubPoller {
         sub: PatchSubmission,
     ) -> (Result<crate::engine::RunResult>, HashMap<String, String>) {
         if !self.per_step_checks || self.config.dry_run_status {
-            return (self.engine.execute_patch(sub).await, HashMap::new());
+            return (
+                self.engine
+                    .execute_patch_in_dir(sub, mirror_path.to_path_buf())
+                    .await,
+                HashMap::new(),
+            );
         }
 
         let planned_steps = load_planned_steps_for_commit(mirror_path, sha, &sub.stages);
@@ -1969,7 +1974,12 @@ impl GitHubPoller {
                 }
                 None if idx == 0 => {
                     // Token lacks Checks API write permission (or transient error); fall back cleanly.
-                    return (self.engine.execute_patch(sub).await, HashMap::new());
+                    return (
+                        self.engine
+                            .execute_patch_in_dir(sub, mirror_path.to_path_buf())
+                            .await,
+                        HashMap::new(),
+                    );
                 }
                 None => {}
             }
@@ -2084,7 +2094,11 @@ impl GitHubPoller {
         };
 
         let (run_res, ()) = tokio::join!(
-            self.engine.execute_patch_with_events(sub, Some(ev_tx)),
+            self.engine.execute_patch_with_events_in_dir(
+                sub,
+                mirror_path.to_path_buf(),
+                Some(ev_tx)
+            ),
             consume_events
         );
 

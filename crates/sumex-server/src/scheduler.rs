@@ -197,6 +197,7 @@ fn civil_from_days(z: i64) -> (i64, u8, u8) {
 struct ScheduledTarget {
     key: String,
     repo_id: String,
+    repo_path: PathBuf,
     base_commit: String,
     pipeline_ts: String,
 }
@@ -325,24 +326,27 @@ impl PipelineScheduler {
 
             match self
                 .engine
-                .execute_patch(PatchSubmission {
-                    repo_id: target.repo_id.clone(),
-                    base_commit: target.base_commit.clone(),
-                    unified_diff: String::new(),
-                    extra_files: vec![],
-                    actor: AuditActor {
-                        kind: "SYSTEM".into(),
-                        identity: "sumex-scheduler".into(),
-                        model_name: None,
-                        model_version: None,
-                        session_id: Some(format!("cron-{}-{now_unix_secs}", target.key)),
-                        origin_ref: Some("schedule".into()),
+                .execute_patch_in_dir(
+                    PatchSubmission {
+                        repo_id: target.repo_id.clone(),
+                        base_commit: target.base_commit.clone(),
+                        unified_diff: String::new(),
+                        extra_files: vec![],
+                        actor: AuditActor {
+                            kind: "SYSTEM".into(),
+                            identity: "sumex-scheduler".into(),
+                            model_name: None,
+                            model_version: None,
+                            session_id: Some(format!("cron-{}-{now_unix_secs}", target.key)),
+                            origin_ref: Some("schedule".into()),
+                        },
+                        target_steps: vec![],
+                        stages,
+                        speculative_queue: false,
+                        preapplied_diff: false,
                     },
-                    target_steps: vec![],
-                    stages,
-                    speculative_queue: false,
-                    preapplied_diff: false,
-                })
+                    target.repo_path,
+                )
                 .await
             {
                 Ok(res) => {
@@ -389,6 +393,7 @@ impl PipelineScheduler {
                 targets.push(ScheduledTarget {
                     key,
                     repo_id: root.to_string_lossy().to_string(),
+                    repo_path: root.clone(),
                     base_commit: git_rev_parse_head(root),
                     pipeline_ts: ts,
                 });
@@ -407,6 +412,7 @@ impl PipelineScheduler {
                         targets.push(ScheduledTarget {
                             key: name.to_string(),
                             repo_id: path.to_string_lossy().to_string(),
+                            repo_path: path.clone(),
                             base_commit: git_rev_parse_head(&path),
                             pipeline_ts: ts,
                         });
@@ -438,6 +444,7 @@ impl PipelineScheduler {
                     targets.push(ScheduledTarget {
                         key: slug.to_string(),
                         repo_id: path.to_string_lossy().to_string(),
+                        repo_path: path.clone(),
                         base_commit: git_rev_parse_head(&path),
                         pipeline_ts: ts,
                     });

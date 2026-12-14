@@ -5,7 +5,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -727,6 +727,72 @@ pub fn sanitize_symlink_target(
     Ok(PathBuf::from(raw_target))
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Validates the manifest-level symlink graph across all relative symlinks before materialization,
+/// following chained symlink hops up to `MAX_SYMLINK_HOPS` (40) and rejecting cycles or any chain
+/// whose resolved depth drops below workspace root `0`.
+pub fn validate_workspace_symlink_graph(
+    symlinks: &HashMap<PathBuf, PathBuf>,
+) -> Result<(), RunnerError> {
+    for link_rel in symlinks.keys() {
+        let Some(initial_target) = symlinks.get(link_rel) else {
+            continue;
+        };
+        let mut cur: Vec<std::ffi::OsString> = link_rel
+            .parent()
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(seg) => Some(seg.to_os_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut pending: VecDeque<Component<'_>> = initial_target.components().collect();
+        let mut hops = 1usize;
+
+        while let Some(comp) = pending.pop_front() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur.pop().is_none() {
+                        return Err(RunnerError::Remote(format!(
+                            "chained symlink '{}' escapes workspace root",
+                            link_rel.display()
+                        )));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(RunnerError::Remote(format!(
+                        "symlink '{}' resolves to absolute path",
+                        link_rel.display()
+                    )));
+                }
+                Component::Normal(seg) => {
+                    cur.push(seg.to_os_string());
+                    let cur_path: PathBuf = cur.iter().collect();
+                    if let Some(next_target) = symlinks.get(&cur_path) {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(RunnerError::Remote(format!(
+                                "symlink loop or excessive chain depth (> {MAX_SYMLINK_HOPS}) resolving '{}'",
+                                link_rel.display()
+                            )));
+                        }
+                        cur.pop();
+                        for c in next_target.components().rev() {
+                            pending.push_front(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ensure_no_symlink_ancestors(ws_root: &Path, rel: &Path) -> Result<(), RunnerError> {
     let mut cur = ws_root.to_path_buf();
     if let Some(parent) = rel.parent() {
@@ -989,66 +1055,11 @@ impl WorkerNodeServiceImpl {
             .insert(endpoint.to_string(), client.clone());
         Ok(client)
     }
-}
 
-struct ActiveSlotCounterGuard<'a> {
-    counter: &'a AtomicU32,
-    drain_notify: &'a Notify,
-}
-
-impl<'a> ActiveSlotCounterGuard<'a> {
-    fn enter(counter: &'a AtomicU32, drain_notify: &'a Notify) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self {
-            counter,
-            drain_notify,
-        }
-    }
-}
-
-impl Drop for ActiveSlotCounterGuard<'_> {
-    fn drop(&mut self) {
-        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.drain_notify.notify_waiters();
-        }
-    }
-}
-
-#[tonic::async_trait]
-impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl {
-    async fn ping(
+    async fn materialize_workspace(
         &self,
-        request: Request<pb::WorkerPingRequest>,
-    ) -> Result<Response<pb::WorkerPingResponse>, Status> {
-        self.check_auth(&request)?;
-        let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-        Ok(Response::new(pb::WorkerPingResponse {
-            worker_id: self.worker_id.clone(),
-            backend: self.inner_runner.backend_name().to_string(),
-            kernel_release,
-            ready: !self.is_draining(),
-        }))
-    }
-
-    async fn execute_remote_step(
-        &self,
-        request: Request<pb::ExecuteRemoteStepRequest>,
-    ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
-        self.check_auth(&request)?;
-        let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots, &self.drain_notify);
-        if self.is_draining() {
-            return Err(Status::unavailable(format!(
-                "worker '{}' is draining",
-                self.worker_id
-            )));
-        }
-
-        let req = request.into_inner();
-        let step: StepSpec = serde_json::from_str(&req.step_spec_json)
-            .map_err(|e| Status::invalid_argument(format!("invalid step_spec_json: {e}")))?;
-
+        req: &pb::ExecuteRemoteStepRequest,
+    ) -> Result<(tempfile::TempDir, u64, u64), Status> {
         enum MaterializedEntry {
             File {
                 rel: PathBuf,
@@ -1063,6 +1074,7 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
 
         let mut sanitized_entries = Vec::with_capacity(req.files.len());
         let mut seen_paths = HashSet::with_capacity(req.files.len());
+        let mut symlink_graph: HashMap<PathBuf, PathBuf> = HashMap::new();
         for entry in &req.files {
             let rel = sanitize_rel_path(&entry.path)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -1075,6 +1087,7 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             if !entry.symlink_target.is_empty() || entry.mode == SYMLINK_UNIX_MODE {
                 let target = sanitize_symlink_target(&rel, &entry.symlink_target)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                symlink_graph.insert(rel.clone(), target.clone());
                 sanitized_entries.push(MaterializedEntry::Symlink { rel, target });
             } else {
                 let hex = strip_sha256_prefix(&entry.sha256).to_string();
@@ -1085,6 +1098,9 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
                 });
             }
         }
+
+        validate_workspace_symlink_graph(&symlink_graph)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let (l1_cache_hits, blobs_fetched) = {
             let _fetch_guard = self.fetch_lock.lock().await;
@@ -1195,6 +1211,86 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
                 create_relative_symlink(target, &dst)?;
             }
         }
+
+        let canon_ws_root =
+            std::fs::canonicalize(ws_dir.path()).map_err(|e| Status::internal(e.to_string()))?;
+        for item in &sanitized_entries {
+            if let MaterializedEntry::Symlink { rel, .. } = item {
+                let link_path = ws_dir.path().join(rel);
+                if let Ok(canon_target) = std::fs::canonicalize(&link_path)
+                    && !canon_target.starts_with(&canon_ws_root)
+                {
+                    return Err(Status::invalid_argument(format!(
+                        "symlink '{}' resolves outside workspace root",
+                        rel.display()
+                    )));
+                }
+            }
+        }
+
+        Ok((ws_dir, l1_cache_hits, blobs_fetched))
+    }
+}
+
+struct ActiveSlotCounterGuard<'a> {
+    counter: &'a AtomicU32,
+    drain_notify: &'a Notify,
+}
+
+impl<'a> ActiveSlotCounterGuard<'a> {
+    fn enter(counter: &'a AtomicU32, drain_notify: &'a Notify) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter,
+            drain_notify,
+        }
+    }
+}
+
+impl Drop for ActiveSlotCounterGuard<'_> {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drain_notify.notify_waiters();
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl {
+    async fn ping(
+        &self,
+        request: Request<pb::WorkerPingRequest>,
+    ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+        self.check_auth(&request)?;
+        let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        Ok(Response::new(pb::WorkerPingResponse {
+            worker_id: self.worker_id.clone(),
+            backend: self.inner_runner.backend_name().to_string(),
+            kernel_release,
+            ready: !self.is_draining(),
+        }))
+    }
+
+    async fn execute_remote_step(
+        &self,
+        request: Request<pb::ExecuteRemoteStepRequest>,
+    ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+        self.check_auth(&request)?;
+        let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots, &self.drain_notify);
+        if self.is_draining() {
+            return Err(Status::unavailable(format!(
+                "worker '{}' is draining",
+                self.worker_id
+            )));
+        }
+
+        let req = request.into_inner();
+        let step: StepSpec = serde_json::from_str(&req.step_spec_json)
+            .map_err(|e| Status::invalid_argument(format!("invalid step_spec_json: {e}")))?;
+
+        let (ws_dir, l1_cache_hits, blobs_fetched) = self.materialize_workspace(&req).await?;
 
         let _permit = self
             .slot_sem
@@ -1374,18 +1470,55 @@ fn write_back_outputs(
     if files.is_empty() {
         return Ok(());
     }
-    let blob_map: HashMap<&str, &[u8]> = blobs
+    let blob_map: HashMap<String, &[u8]> = blobs
         .iter()
-        .map(|b| (b.sha256.as_str(), b.data.as_slice()))
+        .map(|b| {
+            (
+                strip_sha256_prefix(b.sha256.as_str()).to_ascii_lowercase(),
+                b.data.as_slice(),
+            )
+        })
         .collect();
     for f in files {
         let rel = sanitize_rel_path(&f.path)?;
-        if let Some(bytes) = blob_map.get(f.sha256.as_str()) {
-            let dst = workspace_root.join(rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&dst, bytes)?;
+        let expected_hex = strip_sha256_prefix(&f.sha256).to_ascii_lowercase();
+        if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RunnerError::Remote(format!(
+                "invalid output sha256 digest '{}'",
+                f.sha256
+            )));
+        }
+        let Some(bytes) = blob_map.get(&expected_hex) else {
+            return Err(RunnerError::Remote(format!(
+                "missing output blob for '{}' ({expected_hex})",
+                f.path
+            )));
+        };
+        let actual_hex = hex::encode(Sha256::digest(bytes));
+        if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+            return Err(RunnerError::Remote(format!(
+                "output sha256 mismatch for '{}': expected {expected_hex}, got {actual_hex}",
+                f.path
+            )));
+        }
+        ensure_no_symlink_ancestors(workspace_root, &rel)?;
+        let dst = workspace_root.join(&rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&dst)
+            && meta.file_type().is_symlink()
+        {
+            return Err(RunnerError::Remote(format!(
+                "refusing to write output over symlink '{}'",
+                rel.display()
+            )));
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dst, bytes)?;
+        #[cfg(unix)]
+        if f.mode != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(f.mode & 0o777))?;
         }
     }
     Ok(())
@@ -3302,6 +3435,171 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(dup_err.code(), tonic::Code::InvalidArgument);
+
+        // 3. Chained symlink escapes and loops must be rejected before materialization.
+        for bad_chain in [
+            vec![("a/b/root", "../.."), ("a/b/esc", "root/..")],
+            vec![("a/b/d1", ".."), ("a/b/d2", "d1/.."), ("a/b/d3", "d2/..")],
+            vec![("loop_a", "loop_b"), ("loop_b", "loop_a")],
+        ] {
+            let entries = bad_chain
+                .into_iter()
+                .map(|(path, target)| pb::WorkspaceFileEntry {
+                    path: path.into(),
+                    sha256: String::new(),
+                    mode: SYMLINK_UNIX_MODE,
+                    symlink_target: target.into(),
+                })
+                .collect();
+            let err = client
+                .execute_remote_step(pb::ExecuteRemoteStepRequest {
+                    run_id: "bad-chain".into(),
+                    workspace_token: "bad-chain".into(),
+                    control_plane_endpoint: String::new(),
+                    files: entries,
+                    step_spec_json: serde_json::to_string(&mk_test_step(
+                        "noop",
+                        vec!["echo", "no"],
+                    ))
+                    .unwrap(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // Depth 40 symlink chain is allowed; depth 41 is rejected.
+        let mut chain_40 = HashMap::new();
+        for i in 0..39 {
+            chain_40.insert(
+                PathBuf::from(format!("s{i}")),
+                PathBuf::from(format!("s{}", i + 1)),
+            );
+        }
+        chain_40.insert(PathBuf::from("s39"), PathBuf::from("README.md"));
+        assert!(validate_workspace_symlink_graph(&chain_40).is_ok());
+
+        let mut chain_41 = chain_40;
+        chain_41.insert(PathBuf::from("s39"), PathBuf::from("s40"));
+        chain_41.insert(PathBuf::from("s40"), PathBuf::from("README.md"));
+        assert!(validate_workspace_symlink_graph(&chain_41).is_err());
+
+        // Confined chained symlink (`a/b/root -> ../..` + `a/b/ok -> root/README.md`) is allowed.
+        let mut ok_chain = HashMap::new();
+        ok_chain.insert(PathBuf::from("a/b/root"), PathBuf::from("../.."));
+        ok_chain.insert(PathBuf::from("a/b/ok"), PathBuf::from("root/README.md"));
+        assert!(validate_workspace_symlink_graph(&ok_chain).is_ok());
+    }
+
+    #[test]
+    fn write_back_outputs_enforces_symlink_integrity_sha256_and_mode() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside_dir = outer.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_victim = outside_dir.join("victim.txt");
+        std::fs::write(&outside_victim, "intact").unwrap();
+
+        let ws = outer.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let payload = b"#!/bin/sh\necho hi\n";
+        let valid_sha = hex::encode(Sha256::digest(payload));
+
+        // 1. Valid output write-back preserves executable mode 0o755.
+        write_back_outputs(
+            &ws,
+            &[pb::WorkspaceFileEntry {
+                path: "bin/run.sh".into(),
+                sha256: valid_sha.clone(),
+                mode: 0o100755,
+                symlink_target: String::new(),
+            }],
+            &[pb::BlobChunk {
+                sha256: valid_sha.clone(),
+                data: payload.to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(ws.join("bin/run.sh")).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(ws.join("bin/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // 2. Reject SHA-256 mismatch and invalid hex digest.
+        let mismatch = write_back_outputs(
+            &ws,
+            &[pb::WorkspaceFileEntry {
+                path: "bin/bad.sh".into(),
+                sha256: valid_sha,
+                mode: 0o644,
+                symlink_target: String::new(),
+            }],
+            &[pb::BlobChunk {
+                sha256: hex::encode(Sha256::digest(payload)),
+                data: b"tampered".to_vec(),
+            }],
+        );
+        assert!(mismatch.is_err());
+        assert!(!ws.join("bin/bad.sh").exists());
+
+        let invalid_hex = write_back_outputs(
+            &ws,
+            &[pb::WorkspaceFileEntry {
+                path: "bin/badhex.sh".into(),
+                sha256: "not-a-sha256".into(),
+                mode: 0o644,
+                symlink_target: String::new(),
+            }],
+            &[],
+        );
+        assert!(invalid_hex.is_err());
+
+        // 3. Reject symlink ancestor and symlink leaf in `write_back_outputs`.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, ws.join("out_link_dir")).unwrap();
+            let pwn_bytes = b"pwn";
+            let pwn_sha = hex::encode(Sha256::digest(pwn_bytes));
+            let err_anc = write_back_outputs(
+                &ws,
+                &[pb::WorkspaceFileEntry {
+                    path: "out_link_dir/pwn.txt".into(),
+                    sha256: pwn_sha.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                }],
+                &[pb::BlobChunk {
+                    sha256: pwn_sha.clone(),
+                    data: pwn_bytes.to_vec(),
+                }],
+            );
+            assert!(err_anc.is_err());
+            assert!(!outside_dir.join("pwn.txt").exists());
+
+            std::os::unix::fs::symlink(&outside_victim, ws.join("leaf_link.txt")).unwrap();
+            let err_leaf = write_back_outputs(
+                &ws,
+                &[pb::WorkspaceFileEntry {
+                    path: "leaf_link.txt".into(),
+                    sha256: pwn_sha.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                }],
+                &[pb::BlobChunk {
+                    sha256: pwn_sha,
+                    data: pwn_bytes.to_vec(),
+                }],
+            );
+            assert!(err_leaf.is_err());
+            assert_eq!(std::fs::read_to_string(&outside_victim).unwrap(), "intact");
+        }
     }
 
     #[tokio::test]
