@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use opentelemetry::metrics::Histogram;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -217,16 +218,7 @@ impl SumexEngine {
     }
 
     pub fn verify_bearer(&self, header_val: Option<&str>) -> bool {
-        let Some(expected) = &self.auth_token else {
-            return true;
-        };
-        match header_val {
-            Some(v) => v
-                .strip_prefix("Bearer ")
-                .map(|t| t == expected)
-                .unwrap_or(false),
-            None => false,
-        }
+        verify_bearer_token(self.auth_token.as_deref(), header_val)
     }
 
     pub async fn subscribe_events(
@@ -887,6 +879,28 @@ impl SumexEngine {
     }
 }
 
+/// Constant-time comparison of byte slices via fixed-length SHA-256 digests.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let ha = sha2::Sha256::digest(a);
+    let hb = sha2::Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Verifies an optional `Authorization: Bearer <token>` header against `expected` in constant time.
+pub fn verify_bearer_token(expected: Option<&str>, header_val: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let Some(token) = header_val.and_then(|v| v.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
 pub fn state_str_to_pb(state: &str) -> i32 {
     match state {
         "QUEUED" => pb::RunState::Queued as i32,
@@ -935,6 +949,33 @@ mod tests {
     use super::*;
     use sumex_core::ActionCacheEntry;
     use sumex_runner::LocalIsolatedRunner;
+
+    #[test]
+    fn constant_time_eq_and_bearer_verification_behave_strictly() {
+        assert!(constant_time_eq(b"secret-tok", b"secret-tok"));
+        assert!(!constant_time_eq(b"secret-tok", b"secret-tox"));
+        assert!(!constant_time_eq(b"secret-tok", b"secret-tok-extra"));
+        assert!(!constant_time_eq(b"secret-tok", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+
+        assert!(verify_bearer_token(None, None));
+        assert!(verify_bearer_token(None, Some("anything")));
+        assert!(!verify_bearer_token(Some("secret-tok"), None));
+        assert!(!verify_bearer_token(Some("secret-tok"), Some("secret-tok")));
+        assert!(!verify_bearer_token(
+            Some("secret-tok"),
+            Some("Basic secret-tok")
+        ));
+        assert!(!verify_bearer_token(
+            Some("secret-tok"),
+            Some("Bearer secret-tok-2")
+        ));
+        assert!(!verify_bearer_token(Some("secret-tok"), Some("Bearer sec")));
+        assert!(verify_bearer_token(
+            Some("secret-tok"),
+            Some("Bearer secret-tok")
+        ));
+    }
 
     #[tokio::test]
     async fn run_gc_cycle_prunes_orphan_blobs_and_preserves_live_cache() {

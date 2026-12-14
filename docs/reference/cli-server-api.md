@@ -35,11 +35,11 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--grpc-addr` | `SUMEX_GRPC_ADDR` | `0.0.0.0:50051` | gRPC control plane listen address (`ControlPlane` & `WorkerRegistryService`) |
+| `--grpc-addr` | `SUMEX_GRPC_ADDR` | `0.0.0.0:50051` | gRPC control plane listen address (`ControlPlane`, plus `WorkerRegistryService` when `--runner` is `cluster`, `hybrid`, or `k8s-sandbox`) |
 | `--http-addr` | `SUMEX_HTTP_ADDR` | `0.0.0.0:8080` | HTTP / MCP / telemetry listen address |
 | `--data-dir` | `SUMEX_DATA_DIR` | `.sumex-data` | CAS blobs, SQLite WAL, repository mirrors, and `audit.jsonl` directory |
 | `--repo-root` | `SUMEX_REPO_ROOT` | `None` | Base repository workspace root |
-| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token protecting `POST /mcp`, `/runs/*`, `/admin/gc`, and gRPC `ControlPlane` RPCs |
+| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token protecting all non-`/healthz` HTTP/SSE/MCP routes and all gRPC services (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`) |
 | `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Optional JSON secret map scrubbed by `SecretVault` alongside any `SUMEX_SECRET_<NAME>` host environment variables |
 | `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS & action cache garbage collection interval in seconds (`0` disables) |
 | `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before periodic GC prunes unreferenced artifacts (7 days) |
@@ -114,6 +114,7 @@ Distributed worker node (`crates/sumex-server/src/bin/sumex_worker.rs`) used as 
 | `--listen-addr` | `SUMEX_WORKER_LISTEN_ADDR` | `0.0.0.0:50052` | Address bound by `WorkerNodeService` gRPC server |
 | `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http://$POD_IP:<port>` or `http://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` |
 | `--control-plane-url` | `SUMEX_CONTROL_PLANE_URL` | `None` | Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode) |
+| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token sent to Control Plane (`WorkerRegistryService`) and required on incoming `WorkerNodeService` RPCs |
 | `--pool` | `SUMEX_WORKER_POOL` | `warm` | Pool name advertised during registration |
 | `--max-slots` | `SUMEX_WORKER_MAX_SLOTS` | `4` | Maximum concurrent step execution slots |
 | `--capacity-vcpus` | `SUMEX_WORKER_CAPACITY_VCPUS` | OS/cgroup parallelism | Advertised vCPU capacity for weighted scheduling |
@@ -141,12 +142,12 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | :--- | :---: | :---: | :--- |
 | `/healthz` | `GET` | No | Liveness probe and service version JSON |
 | `/mcp` | `POST` | Yes | JSON-RPC MCP tool dispatch (`initialize`, `tools/list`, `tools/call`) |
-| `/mcp` | `GET` | No | SSE endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
-| `/audit/verify` | `GET` | No | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
-| `/queue` | `GET` | No | `SpeculativeMergeQueue` state snapshot (`active`, `merged`, `rejected`; parallel stacked execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
-| `/github/status` | `GET` | No | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
-| `/scheduler/status` | `GET` | No | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
-| `/cluster/status` | `GET` | No | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
+| `/mcp` | `GET` | Yes | SSE endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
+| `/audit/verify` | `GET` | Yes | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
+| `/queue` | `GET` | Yes | `SpeculativeMergeQueue` state snapshot (`active`, `merged`, `rejected`; parallel stacked execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
+| `/github/status` | `GET` | Yes | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
+| `/scheduler/status` | `GET` | Yes | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
+| `/cluster/status` | `GET` | Yes | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
 | `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, and diagnostics JSON *(in `v0.1.0`, SQLite `runs` returns empty `provenance_cas_hash` and `eval_verdicts`; persistence tracked in [`#65`](https://github.com/fike/sumex/issues/65))* |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
 | `/admin/gc` | `POST` | Yes | Triggers an immediate CAS GC pass using a 7-day (`604800 s`) retention cutoff |
@@ -172,8 +173,8 @@ Tools are advertised via `tools/list` (`mcp_tool_definitions`) and executed via 
 | Service | Port / Scope | Bearer Auth | RPC Methods |
 | :--- | :--- | :---: | :--- |
 | `sumex.v1.ControlPlane` | `:50051` (Control Plane) | Yes | `SubmitPatch`, `StreamRunEvents`, `GetRunStatus` |
-| `sumex.v1.WorkerRegistryService` | `:50051` (Cluster Internal) | No | `RegisterWorker`, `Heartbeat`, `DeregisterWorker`, `FetchBlobs` |
-| `sumex.v1.WorkerNodeService` | `:50052` (Worker Node) | No | `Ping`, `ExecuteRemoteStep` |
+| `sumex.v1.WorkerRegistryService` | `:50051` (Cluster / Hybrid / K8sSandbox only) | Yes | `RegisterWorker`, `Heartbeat`, `DeregisterWorker`, `FetchBlobs` |
+| `sumex.v1.WorkerNodeService` | `:50052` (Worker Node) | Yes | `Ping`, `ExecuteRemoteStep` |
 
 ## 5. `PolicyEngine` Guardrails & Post-Execution Provenance
 

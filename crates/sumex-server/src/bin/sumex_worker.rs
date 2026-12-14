@@ -124,6 +124,10 @@ struct Args {
 
     #[arg(long, env = "SUMEX_FC_SLOTS", default_value_t = 4)]
     fc_slots: usize,
+
+    /// Optional Bearer token authenticating Control Plane <-> Worker gRPC RPCs
+    #[arg(long, env = "SUMEX_AUTH_TOKEN")]
+    auth_token: Option<String>,
 }
 
 fn resolve_worker_id(explicit: Option<String>) -> String {
@@ -179,6 +183,7 @@ async fn register_with_retry(
     cp_url: &str,
     req: &pb::RegisterWorkerRequest,
     node: &WorkerNodeServiceImpl,
+    auth_token: Option<&str>,
 ) -> Option<
     pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
 > {
@@ -189,10 +194,18 @@ async fn register_with_retry(
         }
         attempt = attempt.saturating_add(1);
         match connect_registry_client(cp_url).await {
-            Ok(mut client) => match client.register_worker(req.clone()).await {
-                Ok(_) => return Some(client),
-                Err(e) => warn!(attempt, error = %e, "register_worker RPC failed"),
-            },
+            Ok(mut client) => {
+                match sumex_server::cluster::with_bearer_auth(req.clone(), auth_token) {
+                    Ok(auth_req) => match client.register_worker(auth_req).await {
+                        Ok(_) => return Some(client),
+                        Err(e) => warn!(attempt, error = %e, "register_worker RPC failed"),
+                    },
+                    Err(e) => {
+                        warn!(attempt, error = %e, "register_worker auth metadata invalid");
+                        return None;
+                    }
+                }
+            }
             Err(e) => {
                 if attempt <= 3 || attempt.is_multiple_of(10) {
                     warn!(attempt, error = %e, control_plane = %cp_url, "connect control plane failed");
@@ -362,12 +375,15 @@ async fn main() -> Result<()> {
     };
 
     let backend_name = inner_runner.backend_name().to_string();
-    let node_svc = Arc::new(WorkerNodeServiceImpl::new(
-        worker_id.clone(),
-        inner_runner,
-        l1_cas.clone(),
-        args.max_slots,
-    ));
+    let node_svc = Arc::new(
+        WorkerNodeServiceImpl::new(
+            worker_id.clone(),
+            inner_runner,
+            l1_cas.clone(),
+            args.max_slots,
+        )
+        .with_auth_token(args.auth_token.clone()),
+    );
 
     let grpc_svc =
         pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(node_svc.clone())
@@ -406,11 +422,14 @@ async fn main() -> Result<()> {
         let node = node_svc.clone();
         let hb_secs = args.heartbeat_secs.max(1);
         let reg_req = register_req.clone();
+        let auth_tok = args.auth_token.clone();
 
         tokio::spawn(async move {
             // Brief yield so gRPC server binds before Control Plane dispatches to it.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let Some(mut client) = register_with_retry(&cp_url, &reg_req, &node).await else {
+            let Some(mut client) =
+                register_with_retry(&cp_url, &reg_req, &node, auth_tok.as_deref()).await
+            else {
                 return;
             };
             let mut interval = tokio::time::interval(Duration::from_secs(hb_secs));
@@ -424,13 +443,20 @@ async fn main() -> Result<()> {
                     active_slots: node.active_slots_count(),
                     l1_cached_blobs: l1.blob_count(),
                 };
-                match client.heartbeat(hb_req).await {
+                let hb_res =
+                    match sumex_server::cluster::with_bearer_auth(hb_req, auth_tok.as_deref()) {
+                        Ok(auth_hb) => client.heartbeat(auth_hb).await,
+                        Err(e) => Err(e),
+                    };
+                match hb_res {
                     Ok(resp) if resp.get_ref().ok => {}
                     _ => {
                         if node.is_draining() {
                             break;
                         }
-                        let Some(new_client) = register_with_retry(&cp_url, &reg_req, &node).await
+                        let Some(new_client) =
+                            register_with_retry(&cp_url, &reg_req, &node, auth_tok.as_deref())
+                                .await
                         else {
                             break;
                         };
@@ -527,5 +553,15 @@ mod tests {
         );
         // No cgroup or meminfo falls back to 2048 MiB * max_slots
         assert_eq!(parse_memory_capacity_mb(None, None, None, 3), 6144);
+    }
+
+    #[test]
+    fn parses_optional_worker_auth_token_flag() {
+        let default_args = Args::try_parse_from(["sumex-worker"]).unwrap();
+        assert!(default_args.auth_token.is_none());
+
+        let authed_args =
+            Args::try_parse_from(["sumex-worker", "--auth-token", "worker-tok"]).unwrap();
+        assert_eq!(authed_args.auth_token.as_deref(), Some("worker-tok"));
     }
 }

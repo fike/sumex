@@ -112,12 +112,23 @@ impl AuditLog {
         Ok(entry)
     }
 
+    /// Returns the filesystem path of the audit log file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Verifies the entire hash chain from genesis to head.
     pub fn verify_chain(&self) -> std::io::Result<(bool, usize)> {
-        if !self.path.exists() {
+        Self::verify_chain_at(&self.path)
+    }
+
+    /// Verifies an audit log file at `path` from genesis to head.
+    pub fn verify_chain_at(path: impl AsRef<Path>) -> std::io::Result<(bool, usize)> {
+        let path = path.as_ref();
+        if !path.exists() {
             return Ok((true, 0));
         }
-        let file = File::open(&self.path)?;
+        let file = File::open(path)?;
         let mut expected_prev =
             "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
         let mut count = 0usize;
