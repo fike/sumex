@@ -196,6 +196,33 @@ mod tests {
             svc.get_run_status(unauth_req).await.unwrap_err().code(),
             tonic::Code::Unauthenticated
         );
+        let unauth_submit = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: None,
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: true,
+        });
+        assert_eq!(
+            svc.submit_patch(unauth_submit).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+        let unauth_stream = Request::new(pb::StreamRunEventsRequest {
+            run_id: "r1".into(),
+            include_raw_logs: false,
+        });
+        assert_eq!(
+            svc.stream_run_events(unauth_stream)
+                .await
+                .err()
+                .expect("expected unauthenticated error")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
 
         let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
 export default definePipeline({

@@ -235,8 +235,17 @@ impl WorkerRegistry {
         token: String,
         files_by_hash: HashMap<String, PathBuf>,
     ) -> WorkspaceGuard {
+        let normalized: HashMap<String, PathBuf> = files_by_hash
+            .into_iter()
+            .map(|(k, v)| (strip_sha256_prefix(&k).to_ascii_lowercase(), v))
+            .collect();
         if let Ok(mut guard) = self.active_workspaces.write() {
-            guard.insert(token.clone(), WorkspaceBlobSource { files_by_hash });
+            guard.insert(
+                token.clone(),
+                WorkspaceBlobSource {
+                    files_by_hash: normalized,
+                },
+            );
         }
         WorkspaceGuard {
             registry: self.clone(),
@@ -249,34 +258,42 @@ impl WorkerRegistry {
         workspace_token: &str,
         digests: &[String],
     ) -> Result<Vec<pb::BlobChunk>, Status> {
-        let paths: Vec<(String, Option<PathBuf>)> = {
+        if workspace_token.trim().is_empty() {
+            return Err(Status::permission_denied(
+                "invalid or expired workspace_token",
+            ));
+        }
+
+        let mut normalized_digests = Vec::with_capacity(digests.len());
+        for digest in digests {
+            let hex = sumex_core::cas::validate_sha256_hex(digest)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            normalized_digests.push(hex);
+        }
+
+        let paths: Vec<(String, PathBuf)> = {
             let guard = self
                 .active_workspaces
                 .read()
                 .map_err(|_| Status::internal("workspace registry lock poisoned"))?;
-            let source = guard.get(workspace_token);
-            digests
-                .iter()
-                .map(|digest| {
-                    let clean = strip_sha256_prefix(digest).to_string();
-                    let path = source.and_then(|s| s.files_by_hash.get(&clean).cloned());
-                    (clean, path)
-                })
-                .collect()
+            let source = guard
+                .get(workspace_token)
+                .ok_or_else(|| Status::permission_denied("invalid or expired workspace_token"))?;
+            let mut resolved = Vec::with_capacity(normalized_digests.len());
+            for hex in normalized_digests {
+                let path = source.files_by_hash.get(&hex).cloned().ok_or_else(|| {
+                    Status::not_found(format!("digest '{hex}' is not authorized for workspace"))
+                })?;
+                resolved.push((hex, path));
+            }
+            resolved
         };
 
         let mut chunks = Vec::with_capacity(paths.len());
-        for (hex_digest, path_opt) in paths {
-            let bytes = match path_opt {
-                Some(path) => match tokio::fs::read(&path).await {
-                    Ok(data) => data,
-                    Err(_) => self
-                        .cas
-                        .get_blob(&format!("sha256:{hex_digest}"))
-                        .await
-                        .map_err(|e| Status::not_found(e.to_string()))?,
-                },
-                None => self
+        for (hex_digest, path) in paths {
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(data) => data,
+                Err(_) => self
                     .cas
                     .get_blob(&format!("sha256:{hex_digest}"))
                     .await
@@ -529,14 +546,51 @@ impl Drop for QueueCounterGuard<'_> {
     }
 }
 
+/// Attaches an `Authorization: Bearer <token>` header to an outgoing tonic `Request`.
+pub fn with_bearer_auth<T>(msg: T, token: Option<&str>) -> Result<Request<T>, Status> {
+    let mut req = Request::new(msg);
+    if let Some(tok) = token {
+        let header = format!("Bearer {tok}")
+            .parse()
+            .map_err(|e| Status::invalid_argument(format!("invalid bearer token metadata: {e}")))?;
+        req.metadata_mut().insert("authorization", header);
+    }
+    Ok(req)
+}
+
+fn check_grpc_bearer_auth<T>(expected: Option<&str>, req: &Request<T>) -> Result<(), Status> {
+    let auth = req
+        .metadata()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    if crate::engine::verify_bearer_token(expected, auth) {
+        Ok(())
+    } else {
+        Err(Status::unauthenticated("invalid or missing bearer token"))
+    }
+}
+
 /// gRPC service exposed by `sumex-server` for worker registration, heartbeats, and CAS blob sync.
 pub struct WorkerRegistryGrpcService {
     registry: Arc<WorkerRegistry>,
+    auth_token: Option<String>,
 }
 
 impl WorkerRegistryGrpcService {
     pub fn new(registry: Arc<WorkerRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            auth_token: None,
+        }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        check_grpc_bearer_auth(self.auth_token.as_deref(), req)
     }
 }
 
@@ -546,6 +600,7 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         &self,
         request: Request<pb::RegisterWorkerRequest>,
     ) -> Result<Response<pb::RegisterWorkerResponse>, Status> {
+        self.check_auth(&request)?;
         let req = request.into_inner();
         if req.worker_id.trim().is_empty() || req.endpoint.trim().is_empty() {
             return Err(Status::invalid_argument(
@@ -571,6 +626,7 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         &self,
         request: Request<pb::HeartbeatRequest>,
     ) -> Result<Response<pb::HeartbeatResponse>, Status> {
+        self.check_auth(&request)?;
         let req = request.into_inner();
         let ok = self.registry.heartbeat(&req);
         Ok(Response::new(pb::HeartbeatResponse { ok }))
@@ -580,6 +636,7 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         &self,
         request: Request<pb::DeregisterWorkerRequest>,
     ) -> Result<Response<pb::DeregisterWorkerResponse>, Status> {
+        self.check_auth(&request)?;
         let req = request.into_inner();
         let ok = self.registry.deregister_worker(&req.worker_id);
         info!(worker_id = %req.worker_id, existed = ok, "deregistered remote worker");
@@ -590,6 +647,7 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         &self,
         request: Request<pb::FetchBlobsRequest>,
     ) -> Result<Response<pb::FetchBlobsResponse>, Status> {
+        self.check_auth(&request)?;
         let req = request.into_inner();
         let blobs = self
             .registry
@@ -775,6 +833,7 @@ pub struct WorkerNodeServiceImpl {
     control_plane_clients: tokio::sync::Mutex<
         HashMap<String, pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>>,
     >,
+    auth_token: Option<String>,
 }
 
 impl WorkerNodeServiceImpl {
@@ -794,7 +853,17 @@ impl WorkerNodeServiceImpl {
             drain_notify: Arc::new(Notify::new()),
             fetch_lock: tokio::sync::Mutex::new(()),
             control_plane_clients: tokio::sync::Mutex::new(HashMap::new()),
+            auth_token: None,
         }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        check_grpc_bearer_auth(self.auth_token.as_deref(), req)
     }
 
     pub fn active_slots_count(&self) -> u32 {
@@ -847,17 +916,29 @@ impl WorkerNodeServiceImpl {
         if let Some(cp_url) = control_plane_url.map(str::trim).filter(|s| !s.is_empty()) {
             match self.get_registry_client(cp_url).await {
                 Ok(mut client) => {
-                    if let Err(err) = client
-                        .deregister_worker(pb::DeregisterWorkerRequest {
+                    let dereg_req = with_bearer_auth(
+                        pb::DeregisterWorkerRequest {
                             worker_id: self.worker_id.clone(),
-                        })
-                        .await
-                    {
-                        warn!(
-                            worker_id = %self.worker_id,
-                            error = %err,
-                            "deregister_worker failed during graceful drain"
-                        );
+                        },
+                        self.auth_token.as_deref(),
+                    );
+                    match dereg_req {
+                        Ok(req) => {
+                            if let Err(err) = client.deregister_worker(req).await {
+                                warn!(
+                                    worker_id = %self.worker_id,
+                                    error = %err,
+                                    "deregister_worker failed during graceful drain"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                worker_id = %self.worker_id,
+                                error = %err,
+                                "deregister_worker auth header invalid during graceful drain"
+                            );
+                        }
                     }
                 }
                 Err(err) => {
@@ -937,8 +1018,9 @@ impl Drop for ActiveSlotCounterGuard<'_> {
 impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl {
     async fn ping(
         &self,
-        _request: Request<pb::WorkerPingRequest>,
+        request: Request<pb::WorkerPingRequest>,
     ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+        self.check_auth(&request)?;
         let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string());
@@ -954,6 +1036,7 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         &self,
         request: Request<pb::ExecuteRemoteStepRequest>,
     ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+        self.check_auth(&request)?;
         let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots, &self.drain_notify);
         if self.is_draining() {
             return Err(Status::unavailable(format!(
@@ -1034,13 +1117,14 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
                     let mut client = self
                         .get_registry_client(&req.control_plane_endpoint)
                         .await?;
-                    let resp = match client
-                        .fetch_blobs(pb::FetchBlobsRequest {
+                    let fetch_req = with_bearer_auth(
+                        pb::FetchBlobsRequest {
                             workspace_token: req.workspace_token.clone(),
                             sha256_digests: batch.to_vec(),
-                        })
-                        .await
-                    {
+                        },
+                        self.auth_token.as_deref(),
+                    )?;
+                    let resp = match client.fetch_blobs(fetch_req).await {
                         Ok(r) => r.into_inner(),
                         Err(_) => {
                             self.control_plane_clients
@@ -1050,13 +1134,14 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
                             let mut retry_client = self
                                 .get_registry_client(&req.control_plane_endpoint)
                                 .await?;
-                            retry_client
-                                .fetch_blobs(pb::FetchBlobsRequest {
+                            let retry_req = with_bearer_auth(
+                                pb::FetchBlobsRequest {
                                     workspace_token: req.workspace_token.clone(),
                                     sha256_digests: batch.to_vec(),
-                                })
-                                .await?
-                                .into_inner()
+                                },
+                                self.auth_token.as_deref(),
+                            )?;
+                            retry_client.fetch_blobs(retry_req).await?.into_inner()
                         }
                     };
                     for chunk in resp.blobs {
@@ -1313,6 +1398,7 @@ pub struct RemoteWorkerPoolRunner {
     pub control_plane_advertise_url: String,
     pub wait_timeout: Duration,
     pub max_dispatch_attempts: usize,
+    pub auth_token: Option<String>,
     channels: tokio::sync::Mutex<
         HashMap<String, pb::worker_node_service_client::WorkerNodeServiceClient<Channel>>,
     >,
@@ -1335,8 +1421,14 @@ impl RemoteWorkerPoolRunner {
             control_plane_advertise_url: control_plane_advertise_url.into(),
             wait_timeout: Duration::from_secs(300),
             max_dispatch_attempts: 3,
+            auth_token: None,
             channels: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
     }
 
     async fn dispatch_once_or_recover_stale(
@@ -1352,16 +1444,22 @@ impl RemoteWorkerPoolRunner {
             }
         };
 
-        match client.execute_remote_step(req.clone()).await {
+        let first_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
+            .map_err(|e| DispatchFailure::Fatal(RunnerError::Remote(e.to_string())))?;
+        match client.execute_remote_step(first_req).await {
             Ok(resp) => Ok(resp.into_inner()),
             Err(status) if status.code() == tonic::Code::Unavailable => {
                 self.channels.lock().await.remove(endpoint);
                 if !status.message().contains("is draining")
                     && let Ok(mut fresh) = self.get_worker_client(endpoint).await
-                    && let Ok(ping) = fresh.ping(pb::WorkerPingRequest {}).await
+                    && let Ok(ping_req) =
+                        with_bearer_auth(pb::WorkerPingRequest {}, self.auth_token.as_deref())
+                    && let Ok(ping) = fresh.ping(ping_req).await
                     && ping.get_ref().ready
                 {
-                    match fresh.execute_remote_step(req.clone()).await {
+                    let retry_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
+                        .map_err(|e| DispatchFailure::Fatal(RunnerError::Remote(e.to_string())))?;
+                    match fresh.execute_remote_step(retry_req).await {
                         Ok(r) => return Ok(r.into_inner()),
                         Err(s) if s.code() == tonic::Code::Unavailable => {
                             self.channels.lock().await.remove(endpoint);
@@ -1512,6 +1610,7 @@ pub struct K8sSandboxConfig {
     pub worker_port: u16,
     pub control_plane_advertise_url: String,
     pub claim_timeout: Duration,
+    pub worker_auth_token: Option<String>,
 }
 
 /// Claims an ephemeral hardware-isolated Pod (`SandboxClaim`) per step and deletes it right after.
@@ -1752,14 +1851,19 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
 
             let mut client = self.connect_ephemeral_worker(&pod_ip).await?;
-            let resp = client
-                .execute_remote_step(pb::ExecuteRemoteStepRequest {
+            let rpc_req = with_bearer_auth(
+                pb::ExecuteRemoteStepRequest {
                     run_id: ws_token.clone(),
                     workspace_token: ws_token,
                     control_plane_endpoint: self.cfg.control_plane_advertise_url.clone(),
                     files,
                     step_spec_json: step_json,
-                })
+                },
+                self.cfg.worker_auth_token.as_deref(),
+            )
+            .map_err(|e| RunnerError::Remote(e.to_string()))?;
+            let resp = client
+                .execute_remote_step(rpc_req)
                 .await
                 .map_err(|e| RunnerError::Remote(e.message().to_string()))?
                 .into_inner();
@@ -2324,6 +2428,7 @@ mod tests {
                     worker_port: eph_port,
                     control_plane_advertise_url: cp_url,
                     claim_timeout: Duration::from_secs(5),
+                    worker_auth_token: None,
                 },
                 registry.clone(),
             )
@@ -3197,5 +3302,278 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(dup_err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn fetch_blobs_requires_valid_workspace_token_valid_digest_and_listed_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let outside = dir.path().join("host_secret.txt");
+        std::fs::write(&outside, b"host-secret-bytes").unwrap();
+
+        let unlisted_hash = cas.put_blob(b"unlisted-cas-blob").await.unwrap();
+        let unlisted_hex = strip_sha256_prefix(&unlisted_hash).to_string();
+
+        let listed_file = dir.path().join("allowed.txt");
+        let listed_bytes = b"allowed-workspace-file";
+        std::fs::write(&listed_file, listed_bytes).unwrap();
+        let listed_hex = sumex_core::cas::sha256_hex(listed_bytes);
+
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let mut by_hash = HashMap::new();
+        by_hash.insert(listed_hex.clone(), listed_file);
+        let _guard = registry.register_workspace("ws_valid".into(), by_hash);
+
+        // 1. Empty or unknown workspace_token must fail with PermissionDenied
+        for bad_tok in ["", "ws_unknown"] {
+            let err = registry
+                .fetch_blobs(bad_tok, std::slice::from_ref(&listed_hex))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        }
+
+        // 2. Traversal / malformed digests must fail with InvalidArgument
+        for bad_digest in [
+            "/etc/passwd",
+            "../../host_secret.txt",
+            "a",
+            "aé",
+            outside.to_str().unwrap(),
+        ] {
+            let err = registry
+                .fetch_blobs("ws_valid", &[bad_digest.to_string()])
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // 3. Unlisted CAS digest (even if present in CAS) must fail with NotFound
+        let err = registry
+            .fetch_blobs("ws_valid", &[unlisted_hex])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // 4. Authorized listed digest succeeds (even if uppercase)
+        let chunks = registry
+            .fetch_blobs(
+                "ws_valid",
+                &[format!("sha256:{}", listed_hex.to_uppercase())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].sha256, listed_hex);
+        assert_eq!(chunks[0].data, listed_bytes);
+    }
+
+    #[tokio::test]
+    async fn grpc_worker_services_enforce_bearer_auth_and_dispatch_end_to_end() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let w_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("src.txt"), "auth-payload\n").unwrap();
+
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let token = "cluster-auth-token";
+
+        // Start authenticated WorkerRegistryGrpcService
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+        let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+            WorkerRegistryGrpcService::new(registry.clone()).with_auth_token(Some(token.into())),
+        );
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+            let _ = Server::builder()
+                .add_service(reg_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        // Start authenticated WorkerNodeServiceImpl
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(
+            WorkerNodeServiceImpl::new("auth-w1".into(), Arc::new(LocalIsolatedRunner), l1, 2)
+                .with_auth_token(Some(token.into())),
+        );
+        let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+        let w_grpc =
+            pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc.clone());
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+            let _ = Server::builder()
+                .add_service(w_grpc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        // Unauthenticated and wrong-token calls to WorkerRegistryGrpcService must fail with Unauthenticated
+        let mut reg_client =
+            pb::worker_registry_service_client::WorkerRegistryServiceClient::connect(
+                cp_url.clone(),
+            )
+            .await
+            .unwrap();
+        let reg_req = pb::RegisterWorkerRequest {
+            worker_id: "auth-w1".into(),
+            endpoint: w_ep.clone(),
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+        };
+        assert_eq!(
+            reg_client
+                .register_worker(reg_req.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            reg_client
+                .register_worker(with_bearer_auth(reg_req.clone(), Some("wrong-token")).unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let hb_req = pb::HeartbeatRequest {
+            worker_id: "auth-w1".into(),
+            active_slots: 0,
+            l1_cached_blobs: 0,
+        };
+        assert_eq!(
+            reg_client
+                .heartbeat(hb_req.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let dereg_req = pb::DeregisterWorkerRequest {
+            worker_id: "auth-w1".into(),
+        };
+        assert_eq!(
+            reg_client
+                .deregister_worker(dereg_req.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let fetch_req = pb::FetchBlobsRequest {
+            workspace_token: "ws".into(),
+            sha256_digests: vec![],
+        };
+        assert_eq!(
+            reg_client.fetch_blobs(fetch_req).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+
+        // Authenticated registration & heartbeat succeed
+        assert!(
+            reg_client
+                .register_worker(with_bearer_auth(reg_req, Some(token)).unwrap())
+                .await
+                .unwrap()
+                .into_inner()
+                .accepted
+        );
+        assert!(
+            reg_client
+                .heartbeat(with_bearer_auth(hb_req, Some(token)).unwrap())
+                .await
+                .unwrap()
+                .into_inner()
+                .ok
+        );
+
+        // Unauthenticated calls to WorkerNodeServiceImpl must fail with Unauthenticated
+        let mut node_client =
+            pb::worker_node_service_client::WorkerNodeServiceClient::connect(w_ep)
+                .await
+                .unwrap();
+        assert_eq!(
+            node_client
+                .ping(pb::WorkerPingRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            node_client
+                .ping(with_bearer_auth(pb::WorkerPingRequest {}, Some("wrong")).unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let step_json = serde_json::to_string(&mk_test_step("ok", vec!["cat", "src.txt"])).unwrap();
+        assert_eq!(
+            node_client
+                .execute_remote_step(pb::ExecuteRemoteStepRequest {
+                    run_id: "r1".into(),
+                    workspace_token: "ws1".into(),
+                    control_plane_endpoint: cp_url.clone(),
+                    files: vec![],
+                    step_spec_json: step_json,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        // Authenticated ping succeeds
+        assert!(
+            node_client
+                .ping(with_bearer_auth(pb::WorkerPingRequest {}, Some(token)).unwrap())
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        );
+
+        // RemoteWorkerPoolRunner without token fails with Unauthenticated; with token succeeds including FetchBlobs
+        let unauth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone());
+        let err = unauth_runner
+            .execute_step(
+                ws_dir.path(),
+                &mk_test_step("unauth", vec!["cat", "src.txt"]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid or missing bearer token"),
+            "unexpected error: {err}"
+        );
+
+        let auth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
+            .with_auth_token(Some(token.into()));
+        let out = auth_runner
+            .execute_step(
+                ws_dir.path(),
+                &mk_test_step("auth-ok", vec!["cat", "src.txt"]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"auth-payload\n");
+        assert_eq!(out.blobs_fetched, 1);
+
+        // Authenticated graceful_drain deregisters from registry
+        assert!(
+            w_svc
+                .graceful_drain(Some(&cp_url), Duration::from_secs(2))
+                .await
+        );
+        assert_eq!(registry.active_worker_count("warm"), 0);
     }
 }

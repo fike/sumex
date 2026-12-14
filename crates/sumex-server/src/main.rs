@@ -327,6 +327,13 @@ fn default_advertise_url(explicit: Option<String>, grpc_addr: SocketAddr) -> Str
     format!("http://{host}:{}", grpc_addr.port())
 }
 
+fn should_expose_worker_registry(runner: &RunnerBackend) -> bool {
+    matches!(
+        runner,
+        RunnerBackend::Cluster | RunnerBackend::Hybrid | RunnerBackend::K8sSandbox
+    )
+}
+
 fn build_optional_k8s_runner(
     args: &Args,
     advertise_url: &str,
@@ -361,6 +368,7 @@ fn build_optional_k8s_runner(
             worker_port: args.k8s_worker_port,
             control_plane_advertise_url: advertise_url.to_string(),
             claim_timeout: Duration::from_secs(30),
+            worker_auth_token: args.auth_token.clone(),
         },
         registry.clone(),
     )?;
@@ -388,6 +396,7 @@ async fn main() -> Result<()> {
         })
     });
 
+    let cluster_enabled = should_expose_worker_registry(&args.runner);
     let worker_registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
     let advertise_url =
         default_advertise_url(args.control_plane_advertise_url.clone(), args.grpc_addr);
@@ -409,11 +418,14 @@ async fn main() -> Result<()> {
             Arc::new(fc)
         }
         RunnerBackend::Cluster => {
-            let warm_pool: Arc<dyn SandboxRunner> = Arc::new(RemoteWorkerPoolRunner::new(
-                worker_registry.clone(),
-                args.cluster_pool.clone(),
-                advertise_url.clone(),
-            ));
+            let warm_pool: Arc<dyn SandboxRunner> = Arc::new(
+                RemoteWorkerPoolRunner::new(
+                    worker_registry.clone(),
+                    args.cluster_pool.clone(),
+                    advertise_url.clone(),
+                )
+                .with_auth_token(args.auth_token.clone()),
+            );
             let ephemeral_pool =
                 build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?;
             Arc::new(TieredClusterRunner::new(warm_pool, ephemeral_pool))
@@ -437,11 +449,14 @@ async fn main() -> Result<()> {
                     .and_then(|n| u32::try_from(n.get()).ok())
                     .unwrap_or((args.local_slots.max(1) as u32) * 2)
             });
-            let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(RemoteWorkerPoolRunner::new(
-                worker_registry.clone(),
-                args.cluster_pool.clone(),
-                advertise_url.clone(),
-            ));
+            let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(
+                RemoteWorkerPoolRunner::new(
+                    worker_registry.clone(),
+                    args.cluster_pool.clone(),
+                    advertise_url.clone(),
+                )
+                .with_auth_token(args.auth_token.clone()),
+            );
             let ephemeral_pool_b =
                 build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?;
             Arc::new(HybridSpilloverRunner::new(
@@ -465,19 +480,20 @@ async fn main() -> Result<()> {
     };
 
     let policy = build_policy_engine(&args);
-    let engine = Arc::new(
-        SumexEngine::new(
-            cas,
-            runner.clone(),
-            args.repo_root.clone(),
-            args.auth_token.clone(),
-            audit_log,
-            eval_client,
-            secrets,
-        )
-        .with_policy(policy)
-        .with_worker_registry(worker_registry.clone()),
-    );
+    let mut engine_builder = SumexEngine::new(
+        cas,
+        runner.clone(),
+        args.repo_root.clone(),
+        args.auth_token.clone(),
+        audit_log,
+        eval_client,
+        secrets,
+    )
+    .with_policy(policy);
+    if cluster_enabled {
+        engine_builder = engine_builder.with_worker_registry(worker_registry.clone());
+    }
+    let engine = Arc::new(engine_builder);
     engine.spawn_periodic_gc(args.gc_interval_secs, args.gc_max_age_secs);
 
     let mirrors_dir = args.data_dir.join("mirrors");
@@ -536,12 +552,14 @@ async fn main() -> Result<()> {
 
     let grpc_service =
         pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()));
-    let worker_registry_service =
+    let worker_registry_service = cluster_enabled.then(|| {
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
-            WorkerRegistryGrpcService::new(worker_registry),
+            WorkerRegistryGrpcService::new(worker_registry)
+                .with_auth_token(args.auth_token.clone()),
         )
         .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024);
+        .max_encoding_message_size(64 * 1024 * 1024)
+    });
     let http_router = mcp::build_http_router(engine.clone(), github_poller, Some(scheduler));
 
     info!(
@@ -556,7 +574,7 @@ async fn main() -> Result<()> {
 
     let grpc_fut = Server::builder()
         .add_service(grpc_service)
-        .add_service(worker_registry_service)
+        .add_optional_service(worker_registry_service)
         .serve(args.grpc_addr);
 
     let listener = tokio::net::TcpListener::bind(args.http_addr).await?;
@@ -617,5 +635,15 @@ mod tests {
             custom.github_bot_actors,
             vec!["claude-bot".to_string(), "devin-*".to_string()]
         );
+    }
+
+    #[test]
+    fn worker_registry_only_exposed_in_cluster_modes() {
+        assert!(!should_expose_worker_registry(&RunnerBackend::Local));
+        assert!(!should_expose_worker_registry(&RunnerBackend::Overlay));
+        assert!(!should_expose_worker_registry(&RunnerBackend::Firecracker));
+        assert!(should_expose_worker_registry(&RunnerBackend::Cluster));
+        assert!(should_expose_worker_registry(&RunnerBackend::Hybrid));
+        assert!(should_expose_worker_registry(&RunnerBackend::K8sSandbox));
     }
 }
