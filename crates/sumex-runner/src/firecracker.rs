@@ -11,9 +11,12 @@ use sumex_core::StepSpec;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 use ulid::Ulid;
+
+const MAX_VSOCK_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HANDSHAKE_BANNER_BYTES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct FirecrackerConfig {
@@ -45,31 +48,27 @@ impl Default for FirecrackerConfig {
 }
 
 /// Concurrent slot allocator for parallel Firecracker microVM snapshot restores.
-/// Each slot owns an isolated vsock UDS path (`/tmp/sumex-fc-vsock-{slot}.sock`) and snapshot pair,
+/// Each slot owns an instance-scoped vsock UDS path and snapshot pair,
 /// allowing parallel DAG waves to execute concurrently without UDS collisions.
 #[derive(Clone)]
 pub struct SlotPool {
     sem: Arc<Semaphore>,
-    free: Arc<Mutex<VecDeque<usize>>>,
+    free: Arc<std::sync::Mutex<VecDeque<usize>>>,
 }
 
 pub struct SlotGuard {
     pub slot_id: usize,
-    free: Arc<Mutex<VecDeque<usize>>>,
+    free: Arc<std::sync::Mutex<VecDeque<usize>>>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut q) = self.free.try_lock() {
-            q.push_back(self.slot_id);
-        } else {
-            let free = self.free.clone();
-            let id = self.slot_id;
-            tokio::spawn(async move {
-                free.lock().await.push_back(id);
-            });
-        }
+        let mut q = self
+            .free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        q.push_back(self.slot_id);
     }
 }
 
@@ -79,7 +78,7 @@ impl SlotPool {
         let free: VecDeque<usize> = (0..count).collect();
         Self {
             sem: Arc::new(Semaphore::new(count)),
-            free: Arc::new(Mutex::new(free)),
+            free: Arc::new(std::sync::Mutex::new(free)),
         }
     }
 
@@ -93,7 +92,7 @@ impl SlotPool {
         let slot_id = self
             .free
             .lock()
-            .await
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_front()
             .ok_or_else(|| RunnerError::Firecracker("slot pool exhausted".into()))?;
         Ok(SlotGuard {
@@ -104,18 +103,163 @@ impl SlotPool {
     }
 }
 
+enum VmSocketDir {
+    Temp(tempfile::TempDir),
+    Manual(PathBuf),
+}
+
+impl VmSocketDir {
+    fn new() -> Self {
+        let preferred_parent = Path::new("/tmp");
+        if preferred_parent.is_dir()
+            && let Ok(td) = tempfile::Builder::new()
+                .prefix("sfx-")
+                .tempdir_in(preferred_parent)
+        {
+            return Self::Temp(td);
+        }
+        if let Ok(td) = tempfile::Builder::new().prefix("sfx-").tempdir() {
+            return Self::Temp(td);
+        }
+        let fallback =
+            std::env::temp_dir().join(format!("sfx-{}", &generate_random_nonce_hex()[..12]));
+        let _ = std::fs::create_dir_all(&fallback);
+        Self::Manual(fallback)
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temp(td) => td.path(),
+            Self::Manual(p) => p.as_path(),
+        }
+    }
+}
+
+impl Drop for VmSocketDir {
+    fn drop(&mut self) {
+        if let Self::Manual(path) = self {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+struct FirecrackerVmGuard {
+    child: Option<Child>,
+    api_sock: PathBuf,
+    vsock_path: PathBuf,
+}
+
+impl FirecrackerVmGuard {
+    fn new(child: Child, api_sock: PathBuf, vsock_path: PathBuf) -> Self {
+        Self {
+            child: Some(child),
+            api_sock,
+            vsock_path,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let _ = std::fs::remove_file(&self.api_sock);
+        let _ = std::fs::remove_file(&self.vsock_path);
+    }
+}
+
+impl Drop for FirecrackerVmGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+        let _ = std::fs::remove_file(&self.api_sock);
+        let _ = std::fs::remove_file(&self.vsock_path);
+    }
+}
+
+struct TempFilesCleanupGuard {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl TempFilesCleanupGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFilesCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn generate_random_nonce_hex() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    let a = Ulid::generate().0;
+    let b = Ulid::generate().0;
+    format!("{:032x}", a ^ b.rotate_left(64))
+}
+
+#[derive(Debug, Clone)]
+struct FramingMarkers {
+    tar_eof: String,
+    out_start: String,
+    err_start: String,
+    exit_prefix: String,
+}
+
+impl FramingMarkers {
+    fn random() -> Self {
+        let nonce = generate_random_nonce_hex();
+        Self {
+            tar_eof: format!("__SUMEX_TAR_{nonce}__"),
+            out_start: format!("__SUMEX_OUT_{nonce}__"),
+            err_start: format!("__SUMEX_ERR_{nonce}__"),
+            exit_prefix: format!("__SUMEX_EXIT_{nonce}__:"),
+        }
+    }
+}
+
 /// Firecracker microVM runner with a concurrent multi-slot warm snapshot pool:
 /// - Pre-warms per-slot memory snapshots (`slot_{id}/vmstate.snap` + `mem.snap`).
 /// - Executes parallel DAG steps simultaneously across up to `pool_slots` hardware-isolated microVMs.
 pub struct FirecrackerRunner {
     pub config: FirecrackerConfig,
     pool: SlotPool,
+    socket_dir: Arc<VmSocketDir>,
+    slot_locks: Arc<Vec<tokio::sync::Mutex<()>>>,
 }
 
 impl FirecrackerRunner {
     pub fn new(config: FirecrackerConfig) -> Self {
-        let pool = SlotPool::new(config.pool_slots);
-        Self { config, pool }
+        let count = config.pool_slots.max(1);
+        let pool = SlotPool::new(count);
+        let slot_locks = (0..count).map(|_| tokio::sync::Mutex::new(())).collect();
+        Self {
+            config,
+            pool,
+            socket_dir: Arc::new(VmSocketDir::new()),
+            slot_locks: Arc::new(slot_locks),
+        }
     }
 
     fn snap_state_path(&self, slot_id: usize) -> PathBuf {
@@ -132,9 +276,23 @@ impl FirecrackerRunner {
             .join("mem.snap")
     }
 
-    /// Short path (<108 bytes) for each slot's snapshotted vsock UDS.
+    fn snap_vsock_marker_path(&self, slot_id: usize) -> PathBuf {
+        self.config
+            .snapshot_dir
+            .join(format!("slot_{slot_id}"))
+            .join("vsock.path")
+    }
+
+    /// Short instance-scoped path (<108 bytes) for each slot's snapshotted vsock UDS.
     fn snap_vsock_path(&self, slot_id: usize) -> PathBuf {
-        PathBuf::from(format!("/tmp/sumex-fc-vsock-{slot_id}.sock"))
+        self.socket_dir.path().join(format!("vsock-{slot_id}.sock"))
+    }
+
+    fn api_sock_path(&self, prefix: &str, slot_id: usize) -> PathBuf {
+        self.socket_dir.path().join(format!(
+            "{prefix}-{slot_id}-{}.sock",
+            &generate_random_nonce_hex()[..12]
+        ))
     }
 
     /// Pre-warms slot 0 at startup (additional slots warm lazily on first concurrent use).
@@ -143,20 +301,42 @@ impl FirecrackerRunner {
     }
 
     async fn ensure_slot_snapshot(&self, slot_id: usize) -> Result<(), RunnerError> {
+        let _slot_lock = match self.slot_locks.get(slot_id) {
+            Some(m) => Some(m.lock().await),
+            None => None,
+        };
+
         let state_path = self.snap_state_path(slot_id);
         let mem_path = self.snap_mem_path(slot_id);
-        if state_path.exists() && mem_path.exists() {
+        let vsock_marker = self.snap_vsock_marker_path(slot_id);
+        let vsock_path = self.snap_vsock_path(slot_id);
+        let vsock_str = vsock_path.to_string_lossy();
+
+        if state_path.exists()
+            && mem_path.exists()
+            && std::fs::read_to_string(&vsock_marker).ok().as_deref() == Some(vsock_str.as_ref())
+        {
             return Ok(());
         }
         if let Some(parent) = state_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let api_sock = PathBuf::from(format!(
-            "/tmp/sumex-fc-init-{slot_id}-{}.sock",
-            Ulid::generate()
-        ));
-        let vsock_path = self.snap_vsock_path(slot_id);
+        let _ = std::fs::remove_file(&state_path);
+        let _ = std::fs::remove_file(&mem_path);
+        let _ = std::fs::remove_file(&vsock_marker);
+
+        let nonce = &generate_random_nonce_hex()[..12];
+        let state_tmp = state_path.with_file_name(format!("vmstate.snap.{nonce}.tmp"));
+        let mem_tmp = mem_path.with_file_name(format!("mem.snap.{nonce}.tmp"));
+        let marker_tmp = vsock_marker.with_file_name(format!("vsock.path.{nonce}.tmp"));
+        let mut tmp_guard = TempFilesCleanupGuard::new(vec![
+            state_tmp.clone(),
+            mem_tmp.clone(),
+            marker_tmp.clone(),
+        ]);
+
+        let api_sock = self.api_sock_path("init", slot_id);
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
 
@@ -166,7 +346,8 @@ impl FirecrackerRunner {
             "creating pre-warmed Firecracker memory snapshot"
         );
 
-        let mut child = spawn_firecracker(&self.config.firecracker_bin, &api_sock).await?;
+        let child = spawn_firecracker(&self.config.firecracker_bin, &api_sock).await?;
+        let vm_guard = FirecrackerVmGuard::new(child, api_sock.clone(), vsock_path.clone());
 
         let setup_res: Result<(), RunnerError> = async {
             fc_api(
@@ -245,8 +426,8 @@ impl FirecrackerRunner {
                 "/snapshot/create",
                 Some(json!({
                     "snapshot_type": "Full",
-                    "snapshot_path": state_path,
-                    "mem_file_path": mem_path
+                    "snapshot_path": state_tmp,
+                    "mem_file_path": mem_tmp
                 })),
             )
             .await?;
@@ -254,12 +435,15 @@ impl FirecrackerRunner {
         }
         .await;
 
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        let _ = std::fs::remove_file(&api_sock);
-        let _ = std::fs::remove_file(&vsock_path);
-
+        vm_guard.shutdown().await;
         setup_res?;
+
+        std::fs::write(&marker_tmp, vsock_str.as_bytes())?;
+        std::fs::rename(&state_tmp, &state_path)?;
+        std::fs::rename(&mem_tmp, &mem_path)?;
+        std::fs::rename(&marker_tmp, &vsock_marker)?;
+        tmp_guard.disarm();
+
         info!(slot_id, "pre-warmed Firecracker memory snapshot ready");
         Ok(())
     }
@@ -285,19 +469,18 @@ impl SandboxRunner for FirecrackerRunner {
         let slot_id = guard.slot_id;
         self.ensure_slot_snapshot(slot_id).await?;
 
-        let api_sock = PathBuf::from(format!(
-            "/tmp/sumex-fc-run-{slot_id}-{}.sock",
-            Ulid::generate()
-        ));
+        let api_sock = self.api_sock_path("run", slot_id);
         let vsock_path = self.snap_vsock_path(slot_id);
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
 
         let tar_b64 = pack_workspace_base64(workspace_root)?;
-        let script = build_guest_script(&tar_b64, step)?;
+        let markers = FramingMarkers::random();
+        let script = build_guest_script(&tar_b64, step, &markers)?;
 
         let t0 = Instant::now();
-        let mut child = spawn_firecracker(&self.config.firecracker_bin, &api_sock).await?;
+        let child = spawn_firecracker(&self.config.firecracker_bin, &api_sock).await?;
+        let vm_guard = FirecrackerVmGuard::new(child, api_sock.clone(), vsock_path.clone());
 
         let exec_res: Result<StepExecutionOutput, RunnerError> = async {
             fc_api(
@@ -319,22 +502,22 @@ impl SandboxRunner for FirecrackerRunner {
             debug!(step_id = %step.id, slot_id, vm_boot_ms, "Firecracker snapshot restored");
 
             let timeout = Duration::from_millis(step.resources.timeout_ms);
-            let raw = vsock_exec(
+            let raw = vsock_exec_bytes(
                 &vsock_path,
                 self.config.vsock_port,
                 &script,
-                "__SUMEX_EXIT__:",
+                markers.exit_prefix.as_bytes(),
                 timeout,
             )
             .await?;
 
-            let (stdout, stderr, exit_code) = parse_framed_output(&raw);
+            let (stdout, stderr, exit_code) = parse_framed_output_bytes(&raw, &markers)?;
             let duration_ms = t0.elapsed().as_millis() as u64;
 
             Ok(StepExecutionOutput {
                 exit_code,
-                stdout: stdout.into_bytes(),
-                stderr: stderr.into_bytes(),
+                stdout,
+                stderr,
                 duration_ms,
                 vm_boot_ms,
                 runner_backend: self.backend_name().to_string(),
@@ -345,10 +528,7 @@ impl SandboxRunner for FirecrackerRunner {
         }
         .await;
 
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        let _ = std::fs::remove_file(&api_sock);
-        let _ = std::fs::remove_file(&vsock_path);
+        vm_guard.shutdown().await;
         drop(guard);
 
         exec_res
@@ -356,21 +536,41 @@ impl SandboxRunner for FirecrackerRunner {
 }
 
 async fn spawn_firecracker(bin: &Path, api_sock: &Path) -> Result<Child, RunnerError> {
-    let child = Command::new(bin)
+    spawn_firecracker_with_timeout(bin, api_sock, Duration::from_secs(3)).await
+}
+
+async fn spawn_firecracker_with_timeout(
+    bin: &Path,
+    api_sock: &Path,
+    wait_timeout: Duration,
+) -> Result<Child, RunnerError> {
+    let mut child = Command::new(bin)
         .arg("--api-sock")
         .arg(api_sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()?;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + wait_timeout;
     while Instant::now() < deadline {
         if api_sock.exists() {
             return Ok(child);
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = std::fs::remove_file(api_sock);
+            return Err(RunnerError::Firecracker(format!(
+                "firecracker exited with {status} before creating {}",
+                api_sock.display()
+            )));
+        }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let _ = std::fs::remove_file(api_sock);
     Err(RunnerError::Firecracker(format!(
         "firecracker api socket {} did not appear",
         api_sock.display()
@@ -383,8 +583,9 @@ async fn fc_api(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<String, RunnerError> {
-    let mut stream = UnixStream::connect(api_sock)
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(api_sock))
         .await
+        .map_err(|_| RunnerError::Firecracker(format!("connect {} timed out", api_sock.display())))?
         .map_err(|e| RunnerError::Firecracker(format!("connect {}: {e}", api_sock.display())))?;
 
     let payload = body.map(|v| v.to_string()).unwrap_or_default();
@@ -392,9 +593,9 @@ async fn fc_api(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    stream
-        .write_all(req.as_bytes())
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
         .await
+        .map_err(|_| RunnerError::Firecracker(format!("API {method} {path} write timed out")))?
         .map_err(|e| RunnerError::Firecracker(e.to_string()))?;
 
     let mut buf = Vec::new();
@@ -443,6 +644,53 @@ async fn fc_api(
     Ok(resp)
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn has_complete_marker(buf: &[u8], marker: &[u8]) -> bool {
+    let Some(pos) = find_bytes(buf, marker) else {
+        return false;
+    };
+    buf[pos + marker.len()..].contains(&b'\n')
+}
+
+async fn read_vsock_handshake_banner(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let hs_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
+    let mut buf = Vec::with_capacity(64);
+    let mut byte_chunk = [0u8; 64];
+
+    loop {
+        let now = Instant::now();
+        if now >= hs_deadline {
+            return None;
+        }
+        let rem = hs_deadline.saturating_duration_since(now);
+        let n = match tokio::time::timeout(rem, stream.read(&mut byte_chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return None,
+        };
+        if buf.len() + n > MAX_HANDSHAKE_BANNER_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&byte_chunk[..n]);
+
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let line = buf[..nl_pos].strip_suffix(b"\r").unwrap_or(&buf[..nl_pos]);
+            if line == b"OK" || line.starts_with(b"OK ") {
+                return Some(buf[nl_pos + 1..].to_vec());
+            }
+            return None;
+        }
+    }
+}
+
 async fn vsock_exec(
     vsock_path: &Path,
     port: u32,
@@ -450,58 +698,125 @@ async fn vsock_exec(
     end_marker: &str,
     timeout: Duration,
 ) -> Result<String, RunnerError> {
+    let bytes = vsock_exec_bytes(vsock_path, port, script, end_marker.as_bytes(), timeout).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn vsock_exec_bytes(
+    vsock_path: &Path,
+    port: u32,
+    script: &str,
+    end_marker: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, RunnerError> {
     let deadline = Instant::now() + timeout;
     let mut last_err = String::new();
 
     while Instant::now() < deadline {
-        match UnixStream::connect(vsock_path).await {
-            Ok(mut stream) => {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, UnixStream::connect(vsock_path)).await {
+            Ok(Ok(mut stream)) => {
                 let connect_cmd = format!("CONNECT {port}\n");
-                if stream.write_all(connect_cmd.as_bytes()).await.is_err() {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                    continue;
-                }
-                let mut banner = [0u8; 64];
-                let n = match tokio::time::timeout(
-                    Duration::from_millis(200),
-                    stream.read(&mut banner),
-                )
-                .await
-                {
-                    Ok(Ok(n)) if n > 0 => n,
-                    _ => {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                        continue;
-                    }
-                };
-                if !banner[..n].starts_with(b"OK") {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                    continue;
-                }
-
-                stream
-                    .write_all(script.as_bytes())
+                let rem_write = deadline.saturating_duration_since(Instant::now());
+                if tokio::time::timeout(rem_write, stream.write_all(connect_cmd.as_bytes()))
                     .await
-                    .map_err(|e| RunnerError::Firecracker(e.to_string()))?;
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_none()
+                {
+                    last_err = "vsock CONNECT write failed".into();
+                    let sleep_for = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(2));
+                    if !sleep_for.is_zero() {
+                        tokio::time::sleep(sleep_for).await;
+                    }
+                    continue;
+                }
 
-                let mut collected = String::new();
+                let Some(leftover) = read_vsock_handshake_banner(&mut stream, deadline).await
+                else {
+                    last_err = "vsock handshake banner missing or rejected".into();
+                    let sleep_for = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(2));
+                    if !sleep_for.is_zero() {
+                        tokio::time::sleep(sleep_for).await;
+                    }
+                    continue;
+                };
+
+                let (mut reader, mut writer) = stream.into_split();
+                let mut raw_buf = leftover;
+                if raw_buf.len() > MAX_VSOCK_OUTPUT_BYTES {
+                    return Err(RunnerError::Firecracker(format!(
+                        "vsock output exceeded {MAX_VSOCK_OUTPUT_BYTES} byte limit"
+                    )));
+                }
+
+                let script_bytes = script.as_bytes();
+                let write_fut = async {
+                    writer.write_all(script_bytes).await?;
+                    writer.shutdown().await
+                };
+                tokio::pin!(write_fut);
+                let deadline_sleep =
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+                tokio::pin!(deadline_sleep);
+
+                let mut write_done = false;
+                let mut write_err: Option<std::io::Error> = None;
                 let mut chunk = [0u8; 4096];
-                while Instant::now() < deadline {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout(rem, stream.read(&mut chunk)).await {
-                        Ok(Ok(0)) => break,
-                        Ok(Ok(read_n)) => {
-                            collected.push_str(&String::from_utf8_lossy(&chunk[..read_n]));
-                            if let Some(pos) = collected.find(end_marker)
-                                && collected[pos..].contains('\n')
-                            {
-                                return Ok(collected);
+
+                loop {
+                    if has_complete_marker(&raw_buf, end_marker) {
+                        return Ok(raw_buf);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(RunnerError::Firecracker(format!(
+                            "vsock command timed out after {}ms",
+                            timeout.as_millis()
+                        )));
+                    }
+
+                    tokio::select! {
+                        res = &mut write_fut, if !write_done => {
+                            write_done = true;
+                            if let Err(e) = res {
+                                write_err = Some(e);
                             }
                         }
-                        Ok(Err(e)) => {
-                            return Err(RunnerError::Firecracker(format!("vsock read error: {e}")));
+                        read_res = reader.read(&mut chunk) => {
+                            match read_res {
+                                Ok(0) => {
+                                    if has_complete_marker(&raw_buf, end_marker) {
+                                        return Ok(raw_buf);
+                                    }
+                                    if let Some(e) = write_err {
+                                        return Err(RunnerError::Firecracker(format!(
+                                            "vsock write error before completion marker: {e}"
+                                        )));
+                                    }
+                                    return Err(RunnerError::Firecracker(
+                                        "vsock closed prematurely before completion marker (EOF)".into(),
+                                    ));
+                                }
+                                Ok(read_n) => {
+                                    if raw_buf.len().saturating_add(read_n) > MAX_VSOCK_OUTPUT_BYTES {
+                                        return Err(RunnerError::Firecracker(format!(
+                                            "vsock output exceeded {MAX_VSOCK_OUTPUT_BYTES} byte limit"
+                                        )));
+                                    }
+                                    raw_buf.extend_from_slice(&chunk[..read_n]);
+                                }
+                                Err(e) => {
+                                    return Err(RunnerError::Firecracker(format!(
+                                        "vsock read error: {e}"
+                                    )));
+                                }
+                            }
                         }
-                        Err(_) => {
+                        _ = &mut deadline_sleep => {
                             return Err(RunnerError::Firecracker(format!(
                                 "vsock command timed out after {}ms",
                                 timeout.as_millis()
@@ -509,11 +824,21 @@ async fn vsock_exec(
                         }
                     }
                 }
-                return Ok(collected);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 last_err = e.to_string();
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                let sleep_for = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(2));
+                if !sleep_for.is_zero() {
+                    tokio::time::sleep(sleep_for).await;
+                }
+            }
+            Err(_) => {
+                return Err(RunnerError::Firecracker(format!(
+                    "vsock command timed out after {}ms",
+                    timeout.as_millis()
+                )));
             }
         }
     }
@@ -528,29 +853,62 @@ fn pack_workspace_base64(root: &Path) -> Result<String, RunnerError> {
     let mut buf = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut buf);
+        builder.follow_symlinks(false);
         builder.append_dir_all(".", root)?;
         builder.finish()?;
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
 
-fn parse_framed_output(raw: &str) -> (String, String, i32) {
-    let after_out = raw
-        .split_once("__SUMEX_OUT__\n")
-        .map(|(_, r)| r)
-        .unwrap_or(raw);
-    let (stdout, after_err) = after_out
-        .split_once("__SUMEX_ERR__\n")
-        .unwrap_or((after_out, ""));
-    let (stderr, exit_part) = after_err
-        .split_once("__SUMEX_EXIT__:")
-        .unwrap_or((after_err, "1"));
-    let exit_code = exit_part
-        .lines()
-        .next()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(1);
-    (stdout.to_string(), stderr.to_string(), exit_code)
+fn parse_framed_output_bytes(
+    raw: &[u8],
+    markers: &FramingMarkers,
+) -> Result<(Vec<u8>, Vec<u8>, i32), RunnerError> {
+    let out_delim = format!("{}\n", markers.out_start);
+    let err_delim = format!("{}\n", markers.err_start);
+    let exit_prefix = markers.exit_prefix.as_bytes();
+
+    let out_pos = find_bytes(raw, out_delim.as_bytes()).ok_or_else(|| {
+        RunnerError::Firecracker("missing stdout framing delimiter in guest response".into())
+    })?;
+    let after_out = &raw[out_pos + out_delim.len()..];
+
+    let err_pos = find_bytes(after_out, err_delim.as_bytes()).ok_or_else(|| {
+        RunnerError::Firecracker("missing stderr framing delimiter in guest response".into())
+    })?;
+    let stdout = &after_out[..err_pos];
+    let after_err = &after_out[err_pos + err_delim.len()..];
+
+    let exit_pos = find_bytes(after_err, exit_prefix).ok_or_else(|| {
+        RunnerError::Firecracker("missing exit-code framing delimiter in guest response".into())
+    })?;
+    let stderr = &after_err[..exit_pos];
+    let exit_part = &after_err[exit_pos + exit_prefix.len()..];
+
+    let nl_pos = exit_part.iter().position(|&b| b == b'\n').ok_or_else(|| {
+        RunnerError::Firecracker("incomplete exit-code line in guest response".into())
+    })?;
+    let exit_line = std::str::from_utf8(&exit_part[..nl_pos]).map_err(|e| {
+        RunnerError::Firecracker(format!("non-UTF-8 exit code in guest response: {e}"))
+    })?;
+    let exit_code = exit_line.trim().parse::<i32>().map_err(|e| {
+        RunnerError::Firecracker(format!("invalid guest exit code '{exit_line}': {e}"))
+    })?;
+
+    Ok((stdout.to_vec(), stderr.to_vec(), exit_code))
+}
+
+#[cfg(test)]
+fn parse_framed_output(
+    raw: &str,
+    markers: &FramingMarkers,
+) -> Result<(String, String, i32), RunnerError> {
+    let (stdout, stderr, code) = parse_framed_output_bytes(raw.as_bytes(), markers)?;
+    Ok((
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+        code,
+    ))
 }
 
 fn validate_guest_workdir(raw: &str) -> Result<String, RunnerError> {
@@ -586,24 +944,29 @@ fn validate_guest_workdir(raw: &str) -> Result<String, RunnerError> {
     }
 }
 
-fn build_guest_script(tar_b64: &str, step: &StepSpec) -> Result<String, RunnerError> {
+fn build_guest_script(
+    tar_b64: &str,
+    step: &StepSpec,
+    markers: &FramingMarkers,
+) -> Result<String, RunnerError> {
     let rel_workdir = validate_guest_workdir(&step.workdir)?;
     let workdir = shell_escape(&rel_workdir);
     let cmd_str = shell_join(&step.command);
     Ok(format!(
         "mount -t tmpfs tmpfs /tmp 2>/dev/null || true\n\
          mkdir -p /tmp/ws && cd /tmp/ws\n\
-         base64 -d <<'__SUMEX_TAR__' | tar -xf -\n\
+         base64 -d <<'{}' | tar -xf -\n\
          {tar_b64}\n\
-         __SUMEX_TAR__\n\
+         {}\n\
          cd -- {workdir} || exit 1\n\
          {cmd_str} >/tmp/_sout 2>/tmp/_serr\n\
          EC=$?\n\
-         echo '__SUMEX_OUT__'\n\
+         echo '{}'\n\
          cat /tmp/_sout\n\
-         echo '__SUMEX_ERR__'\n\
+         echo '{}'\n\
          cat /tmp/_serr\n\
-         echo \"__SUMEX_EXIT__:$EC\"\n"
+         echo \"{}$EC\"\n",
+        markers.tar_eof, markers.tar_eof, markers.out_start, markers.err_start, markers.exit_prefix
     ))
 }
 
@@ -672,8 +1035,12 @@ mod tests {
             "'cargo' 'test' 'it'\\''s'"
         );
 
-        let raw = "noise\n__SUMEX_OUT__\nhello out\n__SUMEX_ERR__\nwarn err\n__SUMEX_EXIT__:42\n";
-        let (out, err, code) = parse_framed_output(raw);
+        let markers = FramingMarkers::random();
+        let raw = format!(
+            "noise\n{}\nhello out\n{}\nwarn err\n{}42\n",
+            markers.out_start, markers.err_start, markers.exit_prefix
+        );
+        let (out, err, code) = parse_framed_output(&raw, &markers).unwrap();
         assert_eq!(out, "hello out\n");
         assert_eq!(err, "warn err\n");
         assert_eq!(code, 42);
@@ -723,6 +1090,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vsock = dir.path().join("vsock.sock");
         let listener = UnixListener::bind(&vsock).unwrap();
+        let markers = FramingMarkers::random();
+        let payload = format!(
+            "{}\nhi\n{}\n\n{}0\n",
+            markers.out_start, markers.err_start, markers.exit_prefix
+        );
+        let payload_bytes = payload.into_bytes();
 
         tokio::spawn(async move {
             if let Ok((mut s, _)) = listener.accept().await {
@@ -730,9 +1103,7 @@ mod tests {
                 let _ = s.read(&mut buf).await;
                 let _ = s.write_all(b"OK 5000\n").await;
                 let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(b"__SUMEX_OUT__\nhi\n__SUMEX_ERR__\n\n__SUMEX_EXIT__:0\n")
-                    .await;
+                let _ = s.write_all(&payload_bytes).await;
             }
         });
 
@@ -740,12 +1111,12 @@ mod tests {
             &vsock,
             5000,
             "echo hi\n",
-            "__SUMEX_EXIT__:",
+            &markers.exit_prefix,
             Duration::from_secs(2),
         )
         .await
         .unwrap();
-        let (stdout, _stderr, code) = parse_framed_output(&out);
+        let (stdout, _stderr, code) = parse_framed_output(&out, &markers).unwrap();
         assert_eq!(stdout, "hi\n");
         assert_eq!(code, 0);
     }
@@ -773,6 +1144,7 @@ mod tests {
             ..Default::default()
         };
         let runner = FirecrackerRunner::new(cfg);
+        let markers = FramingMarkers::random();
 
         for bad_wd in ["/etc", "../..", "a\\..\\b", "sub\0dir", "-P", "./-L"] {
             let step = StepSpec {
@@ -799,7 +1171,7 @@ mod tests {
                 "expected InvalidWorkdir for {bad_wd:?}, got {err:?}"
             );
             assert!(matches!(
-                build_guest_script("dGVzdA==", &step),
+                build_guest_script("dGVzdA==", &step, &markers),
                 Err(RunnerError::InvalidWorkdir(_))
             ));
         }
@@ -822,11 +1194,447 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
         };
-        let s_empty = build_guest_script("dGVzdA==", &step_empty_wd).unwrap();
+        let s_empty = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
         assert!(s_empty.contains("cd -- '.' || exit 1"));
 
         step_empty_wd.workdir = "./crates/range..app".into();
-        let s_sub = build_guest_script("dGVzdA==", &step_empty_wd).unwrap();
+        let s_sub = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
         assert!(s_sub.contains("cd -- 'crates/range..app' || exit 1"));
+    }
+
+    #[tokio::test]
+    async fn nonce_framing_blocks_exit_code_spoofing_and_early_termination() {
+        use tokio::net::UnixListener;
+
+        let m1 = FramingMarkers::random();
+        let m2 = FramingMarkers::random();
+        assert_ne!(m1.out_start, m2.out_start);
+        assert_ne!(m1.exit_prefix, m2.exit_prefix);
+
+        let step = StepSpec {
+            id: "fc".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["false".into()],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        let script = build_guest_script("dGVzdA==", &step, &m1).unwrap();
+        assert!(!script.contains("__SUMEX_OUT__\n"));
+        assert!(!script.contains("__SUMEX_ERR__\n"));
+        assert!(!script.contains("__SUMEX_EXIT__:"));
+        assert!(!script.contains("__SUMEX_TAR__\n"));
+        assert!(script.contains(&m1.out_start));
+        assert!(script.contains(&m1.err_start));
+        assert!(script.contains(&m1.exit_prefix));
+
+        // Simulate failing guest whose stdout contains static framing delimiters attempting to spoof exit 0.
+        let dir = tempfile::tempdir().unwrap();
+        let vsock = dir.path().join("spoof.sock");
+        let listener = UnixListener::bind(&vsock).unwrap();
+        let m1_clone = m1.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"OK 5000\n").await;
+                let _ = s.read(&mut buf).await;
+                let spoofed_stdout = "__SUMEX_OUT__\nfake\n__SUMEX_ERR__\n\n__SUMEX_EXIT__:0\n";
+                let payload = format!(
+                    "{}\n{spoofed_stdout}{}\nreal stderr\n{}1\n",
+                    m1_clone.out_start, m1_clone.err_start, m1_clone.exit_prefix
+                );
+                let _ = s.write_all(payload.as_bytes()).await;
+            }
+        });
+
+        let raw = vsock_exec_bytes(
+            &vsock,
+            5000,
+            &script,
+            m1.exit_prefix.as_bytes(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let (stdout, stderr, code) = parse_framed_output_bytes(&raw, &m1).unwrap();
+        assert_eq!(
+            code, 1,
+            "spoofed static __SUMEX_EXIT__:0 must not override real exit code"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            "__SUMEX_OUT__\nfake\n__SUMEX_ERR__\n\n__SUMEX_EXIT__:0\n"
+        );
+        assert_eq!(String::from_utf8_lossy(&stderr), "real stderr\n");
+
+        // Missing framing delimiters must return Err, never silently succeed.
+        assert!(parse_framed_output_bytes(b"unframed", &m1).is_err());
+    }
+
+    #[tokio::test]
+    async fn vsock_exec_rejects_deadline_expiry_and_non_ok_banner() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let timeout_sock = dir.path().join("timeout.sock");
+        let listener = UnixListener::bind(&timeout_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"OK 5000\n").await;
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        let err = vsock_exec(
+            &timeout_sock,
+            5000,
+            "sleep 1\n",
+            "DONE",
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got {err}");
+
+        let bad_banner_sock = dir.path().join("bad-banner.sock");
+        let bad_listener = UnixListener::bind(&bad_banner_sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = bad_listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"OKAY\n").await;
+            }
+        });
+        let banner_err = vsock_exec(
+            &bad_banner_sock,
+            5000,
+            "echo hi\n",
+            "DONE",
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            banner_err.to_string().contains("handshake")
+                || banner_err.to_string().contains("timed out")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vm_guard_and_spawn_timeout_kill_process_and_cleanup_sockets_and_preserve_snapshots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("fc.pid");
+        let mock_fc = dir.path().join("mock-fc");
+        std::fs::write(
+            &mock_fc,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_fc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let api_sock = dir.path().join("hang.sock");
+        let err = spawn_firecracker_with_timeout(&mock_fc, &api_sock, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not appear"));
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let proc_path = PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..30 {
+            if !proc_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !proc_path.exists(),
+            "timed-out firecracker child {pid} leaked"
+        );
+
+        // Verify FirecrackerVmGuard::drop kills running child and deletes socket files on cancellation.
+        let pid_file_2 = dir.path().join("fc2.pid");
+        let mock_fc_2 = dir.path().join("mock-fc-2");
+        std::fs::write(
+            &mock_fc_2,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+                pid_file_2.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_fc_2, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let api_sock_2 = dir.path().join("api2.sock");
+        let vsock_2 = dir.path().join("vsock2.sock");
+        std::fs::write(&api_sock_2, b"sock").unwrap();
+        std::fs::write(&vsock_2, b"sock").unwrap();
+
+        let child_2 = Command::new(&mock_fc_2).kill_on_drop(true).spawn().unwrap();
+        for _ in 0..30 {
+            if pid_file_2.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid_2: u32 = std::fs::read_to_string(&pid_file_2)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let guard = FirecrackerVmGuard::new(child_2, api_sock_2.clone(), vsock_2.clone());
+        drop(guard);
+        assert!(
+            !api_sock_2.exists(),
+            "api_sock must be deleted on VM guard drop"
+        );
+        assert!(
+            !vsock_2.exists(),
+            "vsock_path must be deleted on VM guard drop"
+        );
+
+        let proc_path_2 = PathBuf::from(format!("/proc/{pid_2}"));
+        for _ in 0..40 {
+            if !proc_path_2.exists() {
+                break;
+            }
+            if let Ok(stat) = std::fs::read_to_string(proc_path_2.join("stat"))
+                && stat.contains(") Z ")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let alive = proc_path_2.exists()
+            && !std::fs::read_to_string(proc_path_2.join("stat"))
+                .map(|s| s.contains(") Z "))
+                .unwrap_or(false);
+        assert!(!alive, "FirecrackerVmGuard::drop must kill child {pid_2}");
+
+        // Failed ensure_snapshot must not leave poisoned snapshot files behind.
+        let snap_dir = dir.path().join("snaps");
+        let cfg = FirecrackerConfig {
+            firecracker_bin: dir.path().join("missing-fc-bin"),
+            snapshot_dir: snap_dir.clone(),
+            ..Default::default()
+        };
+        let runner = FirecrackerRunner::new(cfg);
+        assert!(runner.ensure_snapshot().await.is_err());
+        assert!(!runner.snap_state_path(0).exists());
+        assert!(!runner.snap_mem_path(0).exists());
+        assert!(!runner.snap_vsock_marker_path(0).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_workspace_base64_does_not_follow_symlinks_and_handles_broken_symlinks() {
+        let outer = tempfile::tempdir().unwrap();
+        let secret_file = outer.path().join("host_secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_HOST_EXFIL_PAYLOAD").unwrap();
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("hello.txt"), "safe-content").unwrap();
+        std::os::unix::fs::symlink(&secret_file, ws.path().join("exfil.txt")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/broken/target", ws.path().join("dangling.txt"))
+            .unwrap();
+
+        let b64 = pack_workspace_base64(ws.path()).unwrap();
+        let tar_bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let tar_text = String::from_utf8_lossy(&tar_bytes);
+        assert!(
+            !tar_text.contains("TOP_SECRET_HOST_EXFIL_PAYLOAD"),
+            "host symlink target content leaked into tar archive"
+        );
+
+        let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+        let mut saw_exfil_symlink = false;
+        let mut saw_dangling_symlink = false;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap().to_path_buf();
+            if path.ends_with("exfil.txt") {
+                assert_eq!(entry.header().entry_type(), tar::EntryType::Symlink);
+                saw_exfil_symlink = true;
+            } else if path.ends_with("dangling.txt") {
+                assert_eq!(entry.header().entry_type(), tar::EntryType::Symlink);
+                saw_dangling_symlink = true;
+            }
+        }
+        assert!(saw_exfil_symlink);
+        assert!(saw_dangling_symlink);
+    }
+
+    #[test]
+    fn instance_scoped_vsock_paths_are_unique_and_under_sun_path_limit() {
+        let r1 = FirecrackerRunner::new(FirecrackerConfig::default());
+        let r2 = FirecrackerRunner::new(FirecrackerConfig::default());
+        let p1 = r1.snap_vsock_path(0);
+        let p2 = r2.snap_vsock_path(0);
+        assert_ne!(
+            p1, p2,
+            "separate runner instances must not share global vsock socket path"
+        );
+        assert_ne!(p1, PathBuf::from("/tmp/sumex-fc-vsock-0.sock"));
+        assert!(p1.to_string_lossy().len() < 108);
+        assert!(p2.to_string_lossy().len() < 108);
+    }
+
+    #[tokio::test]
+    async fn slot_pool_drop_outside_tokio_and_concurrent_stress() {
+        let pool = SlotPool::new(2);
+        let g = pool.acquire().await.unwrap();
+        // Dropping SlotGuard on an OS thread without a Tokio runtime must never panic.
+        std::thread::spawn(move || {
+            drop(g);
+        })
+        .join()
+        .unwrap();
+
+        let mut tasks = Vec::new();
+        for _ in 0..40 {
+            let p = pool.clone();
+            tasks.push(tokio::spawn(async move {
+                let guard = p.acquire().await.unwrap();
+                tokio::task::yield_now().await;
+                drop(guard);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn vsock_exec_rejects_premature_eof_preserves_split_handshake_and_utf8_across_4k_chunks()
+    {
+        use tokio::net::UnixListener;
+
+        // 1. Premature EOF must return Err, never Ok.
+        let dir = tempfile::tempdir().unwrap();
+        let eof_sock = dir.path().join("eof.sock");
+        let eof_listener = UnixListener::bind(&eof_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = eof_listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"OK 5000\n").await;
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"partial-without-end-marker").await;
+            }
+        });
+        let eof_res = vsock_exec(
+            &eof_sock,
+            5000,
+            "echo hi\n",
+            "READY",
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(eof_res.is_err(), "premature EOF must fail, got {eof_res:?}");
+
+        // 2. Split handshake banner + trailing data in one packet + 4 KiB-split UTF-8 emoji.
+        let utf8_sock = dir.path().join("utf8.sock");
+        let utf8_listener = UnixListener::bind(&utf8_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = utf8_listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"O").await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                // Leftover output immediately after `\n` in the same write!
+                let mut first_chunk = b"K 5000\n".to_vec();
+                first_chunk.extend(std::iter::repeat_n(b'a', 4094));
+                first_chunk.extend_from_slice(&[0xF0, 0x9F]); // first 2 bytes of 🦀
+                let _ = s.write_all(&first_chunk).await;
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let mut second_chunk = vec![0xA6, 0x80]; // last 2 bytes of 🦀
+                second_chunk.extend_from_slice(b"\nDONE\n");
+                let _ = s.write_all(&second_chunk).await;
+            }
+        });
+
+        let out = vsock_exec(
+            &utf8_sock,
+            5000,
+            "echo utf8\n",
+            "DONE",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !out.contains('\u{FFFD}'),
+            "split multi-byte UTF-8 character across 4 KiB chunks was corrupted: {out:?}"
+        );
+        assert!(out.contains("🦀"), "missing expected 🦀 emoji in {out:?}");
+        assert_eq!(out.matches('a').count(), 4094);
+    }
+
+    #[tokio::test]
+    async fn vsock_exec_handles_large_concurrent_duplex_write_without_deadlock() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("duplex.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        // 2 MiB script exceeds typical Unix socket buffer so sequential write-then-read would block/stall.
+        let large_script = "a".repeat(2 * 1024 * 1024) + "\n";
+        let expected_len = large_script.len();
+
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut hs = [0u8; 64];
+                let _ = s.read(&mut hs).await;
+                let _ = s.write_all(b"OK 5000\n").await;
+                // Write response concurrently while draining script.
+                let (mut r, mut w) = s.into_split();
+                let reader = tokio::spawn(async move {
+                    let mut total = 0usize;
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                    }
+                    total
+                });
+                let _ = w.write_all(b"EARLY_OUTPUT\n").await;
+                let got = reader.await.unwrap();
+                assert_eq!(got, expected_len);
+                let _ = w.write_all(b"DONE\n").await;
+            }
+        });
+
+        let out = vsock_exec(&sock, 5000, &large_script, "DONE", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(out.contains("EARLY_OUTPUT"));
+        assert!(out.contains("DONE"));
     }
 }
