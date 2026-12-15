@@ -170,17 +170,24 @@ impl PolicyEngine {
                 Regex::new(r"(?:\b(?:debug_)?assert\w*!|\bexpect\(|#\s*\[\s*(?:tokio::)?test\b)")
                     .unwrap()
             });
-            static SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(
-                    r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b|eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)",
-                )
-                .unwrap()
+            static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b)").unwrap()
+            });
+            static COMMENT_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)")
+                    .unwrap()
             });
 
+            let code_hunks: Vec<&DiffHunk> = signals
+                .hunks
+                .iter()
+                .filter(|h| !h.is_doc_or_non_code())
+                .collect();
+
             let assert_removed = signals.deleted_test_file
-                || signals.hunks.iter().any(|h| {
-                    let rem = ASSERT_RE.find_iter(&h.removed_lines.join("\n")).count();
-                    let add = ASSERT_RE.find_iter(&h.added_lines.join("\n")).count();
+                || code_hunks.iter().any(|h| {
+                    let rem = ASSERT_RE.find_iter(&h.removed_code).count();
+                    let add = ASSERT_RE.find_iter(&h.added_code).count();
                     rem > add
                 });
 
@@ -192,9 +199,11 @@ impl PolicyEngine {
                 }
             }
 
-            let suppress_added = signals.hunks.iter().any(|h| {
-                let add = SUPPRESS_RE.find_iter(&h.added_lines.join("\n")).count();
-                let rem = SUPPRESS_RE.find_iter(&h.removed_lines.join("\n")).count();
+            let suppress_added = code_hunks.iter().any(|h| {
+                let add = ATTR_SUPPRESS_RE.find_iter(&h.added_code).count()
+                    + COMMENT_SUPPRESS_RE.find_iter(&h.added_comments).count();
+                let rem = ATTR_SUPPRESS_RE.find_iter(&h.removed_code).count()
+                    + COMMENT_SUPPRESS_RE.find_iter(&h.removed_comments).count();
                 add > rem
             });
             if suppress_added {
@@ -213,7 +222,7 @@ impl PolicyEngine {
             let touches_prod_src = signals.all_touched_paths.iter().any(|p| {
                 (p.contains("/src/") || p.starts_with("src/"))
                     && !is_test_path(p)
-                    && !p.ends_with(".md")
+                    && !is_doc_or_non_code_path(p)
             });
             let touches_test_file = signals.non_deleted_paths.iter().any(|p| is_test_path(p));
             let adds_inline_test = !signals.added_text.is_empty()
@@ -263,10 +272,59 @@ impl PolicyEngine {
     }
 }
 
-#[derive(Default)]
 struct DiffHunk {
-    added_lines: Vec<String>,
-    removed_lines: Vec<String>,
+    old_path: Option<String>,
+    new_path: Option<String>,
+    added_code: String,
+    removed_code: String,
+    added_comments: String,
+    removed_comments: String,
+}
+
+impl DiffHunk {
+    fn is_doc_or_non_code(&self) -> bool {
+        (self.old_path.is_some() || self.new_path.is_some())
+            && self.old_path.as_deref().is_none_or(is_doc_or_non_code_path)
+            && self.new_path.as_deref().is_none_or(is_doc_or_non_code_path)
+    }
+
+    fn from_texts(
+        old_path: Option<String>,
+        new_path: Option<String>,
+        old_text: &str,
+        new_text: &str,
+    ) -> Self {
+        let old_is_rust = old_path
+            .as_deref()
+            .or(new_path.as_deref())
+            .is_some_and(is_rust_path);
+        let new_is_rust = new_path
+            .as_deref()
+            .or(old_path.as_deref())
+            .is_some_and(is_rust_path);
+        let old_masked = mask_strings_and_comments(old_text, old_is_rust);
+        let new_masked = mask_strings_and_comments(new_text, new_is_rust);
+        Self {
+            old_path,
+            new_path,
+            added_code: new_masked.code,
+            removed_code: old_masked.code,
+            added_comments: new_masked.comments,
+            removed_comments: old_masked.comments,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingHunk {
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+    has_changes: bool,
+}
+
+struct MaskedText {
+    code: String,
+    comments: String,
 }
 
 struct PatchSignals {
@@ -285,19 +343,25 @@ fn collect_patch_signals(
 ) -> PatchSignals {
     let mut all_touched_paths = std::collections::BTreeSet::new();
     let mut deleted_map = std::collections::BTreeMap::new();
+    let mut unique_touched = std::collections::BTreeSet::new();
     for path in touched_paths {
         let norm = normalize_policy_path(path);
         if !norm.is_empty() {
             all_touched_paths.insert(norm.clone());
-            deleted_map.entry(norm).or_insert(false);
+            deleted_map.entry(norm.clone()).or_insert(false);
+            unique_touched.insert(norm);
         }
     }
+    let fallback_path = (unique_touched.len() == 1)
+        .then(|| unique_touched.into_iter().next())
+        .flatten();
 
     let mut added_lines: Vec<String> = Vec::new();
     let mut hunks: Vec<DiffHunk> = Vec::new();
     let mut deleted_test_file = false;
     parse_unified_diff(
         unified_diff,
+        fallback_path.as_deref(),
         &mut all_touched_paths,
         &mut deleted_map,
         &mut added_lines,
@@ -311,24 +375,23 @@ fn collect_patch_signals(
             all_touched_paths.insert(norm.clone());
             deleted_map.insert(norm.clone(), delta.op == PolicyFileOp::Delete);
         }
+        let hunk_path = (!norm.is_empty()).then(|| norm.clone());
         match delta.op {
             PolicyFileOp::Upsert => {
                 let new_text = String::from_utf8_lossy(&delta.content);
                 if let Some(prev_bytes) = &delta.previous_content {
                     let prev_text = String::from_utf8_lossy(prev_bytes);
-                    let (added, removed) = diff_lines(&prev_text, &new_text);
-                    added_lines.extend(added.iter().cloned());
-                    hunks.push(DiffHunk {
-                        added_lines: added,
-                        removed_lines: removed,
-                    });
+                    let (added, _) = diff_lines(&prev_text, &new_text);
+                    added_lines.extend(added);
+                    hunks.push(DiffHunk::from_texts(
+                        hunk_path.clone(),
+                        hunk_path,
+                        &prev_text,
+                        &new_text,
+                    ));
                 } else {
-                    let added: Vec<String> = new_text.lines().map(String::from).collect();
-                    added_lines.extend(added.iter().cloned());
-                    hunks.push(DiffHunk {
-                        added_lines: added,
-                        removed_lines: Vec::new(),
-                    });
+                    added_lines.extend(new_text.lines().map(String::from));
+                    hunks.push(DiffHunk::from_texts(None, hunk_path, "", &new_text));
                 }
             }
             PolicyFileOp::Delete => {
@@ -338,11 +401,7 @@ fn collect_patch_signals(
                 let effective_deleted = delta.previous_content.as_deref().unwrap_or(&delta.content);
                 if !effective_deleted.is_empty() {
                     let del_text = String::from_utf8_lossy(effective_deleted);
-                    let removed: Vec<String> = del_text.lines().map(String::from).collect();
-                    hunks.push(DiffHunk {
-                        added_lines: Vec::new(),
-                        removed_lines: removed,
-                    });
+                    hunks.push(DiffHunk::from_texts(hunk_path, None, &del_text, ""));
                 }
             }
         }
@@ -396,14 +455,33 @@ fn matches_sensitive_prefix(norm_path: &str, raw_prefix: &str) -> bool {
     !had_trailing_slash && !clean.contains('/') && norm_path.ends_with(&format!("/{clean}"))
 }
 
-fn flush_hunk(hunks: &mut Vec<DiffHunk>, current: &mut DiffHunk) {
-    if !current.added_lines.is_empty() || !current.removed_lines.is_empty() {
-        hunks.push(std::mem::take(current));
+fn flush_pending_hunk(
+    hunks: &mut Vec<DiffHunk>,
+    pending: &mut PendingHunk,
+    seen_file_header: bool,
+    fallback_path: Option<&str>,
+    current_old_path: &Option<String>,
+    current_new_path: &Option<String>,
+) {
+    if pending.has_changes {
+        let (old_path, new_path) = if seen_file_header {
+            (current_old_path.clone(), current_new_path.clone())
+        } else {
+            let fb = fallback_path.map(str::to_string);
+            (fb.clone(), fb)
+        };
+        let old_text = pending.old_lines.join("\n");
+        let new_text = pending.new_lines.join("\n");
+        hunks.push(DiffHunk::from_texts(
+            old_path, new_path, &old_text, &new_text,
+        ));
     }
+    *pending = PendingHunk::default();
 }
 
 fn parse_unified_diff(
     unified_diff: &str,
+    fallback_path: Option<&str>,
     all_touched_paths: &mut std::collections::BTreeSet<String>,
     deleted_map: &mut std::collections::BTreeMap<String, bool>,
     added_lines: &mut Vec<String>,
@@ -414,43 +492,78 @@ fn parse_unified_diff(
     let mut new_rem = 0usize;
     let mut expect_plus_plus_plus = false;
     let mut seen_any_hunk = false;
+    let mut seen_file_header = false;
     let mut current_old_path: Option<String> = None;
+    let mut current_new_path: Option<String> = None;
     let mut current_diff_paths: Vec<String> = Vec::new();
-    let mut current_hunk = DiffHunk::default();
+    let mut pending = PendingHunk::default();
 
     for raw_line in unified_diff.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if old_rem > 0 || new_rem > 0 {
             if line.starts_with("diff --git ") {
-                flush_hunk(hunks, &mut current_hunk);
+                flush_pending_hunk(
+                    hunks,
+                    &mut pending,
+                    seen_file_header,
+                    fallback_path,
+                    &current_old_path,
+                    &current_new_path,
+                );
                 old_rem = 0;
                 new_rem = 0;
             } else if let Some((o, n)) = parse_hunk_header(line) {
-                flush_hunk(hunks, &mut current_hunk);
+                flush_pending_hunk(
+                    hunks,
+                    &mut pending,
+                    seen_file_header,
+                    fallback_path,
+                    &current_old_path,
+                    &current_new_path,
+                );
                 old_rem = o;
                 new_rem = n;
                 continue;
             } else {
                 if let Some(added) = line.strip_prefix('+') {
                     added_lines.push(added.to_string());
-                    current_hunk.added_lines.push(added.to_string());
+                    pending.new_lines.push(added.to_string());
+                    pending.has_changes = true;
                     new_rem = new_rem.saturating_sub(1);
                 } else if let Some(removed) = line.strip_prefix('-') {
-                    current_hunk.removed_lines.push(removed.to_string());
+                    pending.old_lines.push(removed.to_string());
+                    pending.has_changes = true;
                     old_rem = old_rem.saturating_sub(1);
                 } else if line.starts_with(' ') || line.is_empty() {
+                    let ctx = line.strip_prefix(' ').unwrap_or("");
+                    pending.old_lines.push(ctx.to_string());
+                    pending.new_lines.push(ctx.to_string());
                     old_rem = old_rem.saturating_sub(1);
                     new_rem = new_rem.saturating_sub(1);
                 }
                 if old_rem == 0 && new_rem == 0 {
-                    flush_hunk(hunks, &mut current_hunk);
+                    flush_pending_hunk(
+                        hunks,
+                        &mut pending,
+                        seen_file_header,
+                        fallback_path,
+                        &current_old_path,
+                        &current_new_path,
+                    );
                 }
                 continue;
             }
         }
 
         if let Some((o, n)) = parse_hunk_header(line) {
-            flush_hunk(hunks, &mut current_hunk);
+            flush_pending_hunk(
+                hunks,
+                &mut pending,
+                seen_file_header,
+                fallback_path,
+                &current_old_path,
+                &current_new_path,
+            );
             expect_plus_plus_plus = false;
             seen_any_hunk = true;
             old_rem = o;
@@ -459,9 +572,18 @@ fn parse_unified_diff(
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_hunk(hunks, &mut current_hunk);
+            flush_pending_hunk(
+                hunks,
+                &mut pending,
+                seen_file_header,
+                fallback_path,
+                &current_old_path,
+                &current_new_path,
+            );
             expect_plus_plus_plus = false;
+            seen_file_header = true;
             current_old_path = None;
+            current_new_path = None;
             current_diff_paths.clear();
             for raw_p in parse_diff_git_paths(rest) {
                 let norm = normalize_policy_path(&raw_p);
@@ -471,8 +593,13 @@ fn parse_unified_diff(
                     current_diff_paths.push(norm);
                 }
             }
+            if let Some(first) = current_diff_paths.first() {
+                current_old_path = Some(first.clone());
+                current_new_path = current_diff_paths.last().cloned();
+            }
         } else if line.starts_with("deleted file mode ") {
             expect_plus_plus_plus = false;
+            current_new_path = None;
             for norm in &current_diff_paths {
                 deleted_map.insert(norm.clone(), true);
                 if is_test_path(norm) {
@@ -481,19 +608,40 @@ fn parse_unified_diff(
             }
         } else if let Some(rest) = line
             .strip_prefix("rename from ")
-            .or_else(|| line.strip_prefix("rename to "))
             .or_else(|| line.strip_prefix("copy from "))
-            .or_else(|| line.strip_prefix("copy to "))
         {
             expect_plus_plus_plus = false;
+            seen_file_header = true;
             let norm = normalize_policy_path(&parse_diff_header_path(rest));
             if !norm.is_empty() {
                 all_touched_paths.insert(norm.clone());
-                deleted_map.entry(norm).or_insert(false);
+                deleted_map.entry(norm.clone()).or_insert(false);
+                current_old_path = Some(norm);
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            expect_plus_plus_plus = false;
+            seen_file_header = true;
+            let norm = normalize_policy_path(&parse_diff_header_path(rest));
+            if !norm.is_empty() {
+                all_touched_paths.insert(norm.clone());
+                deleted_map.entry(norm.clone()).or_insert(false);
+                current_new_path = Some(norm);
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            flush_hunk(hunks, &mut current_hunk);
+            flush_pending_hunk(
+                hunks,
+                &mut pending,
+                seen_file_header,
+                fallback_path,
+                &current_old_path,
+                &current_new_path,
+            );
             expect_plus_plus_plus = true;
+            seen_file_header = true;
+            current_new_path = None;
             let raw_path = parse_diff_header_path(rest);
             if let Some(stripped) = strip_p1_prefix(&raw_path) {
                 let norm = normalize_policy_path(stripped);
@@ -511,11 +659,13 @@ fn parse_unified_diff(
             && (expect_plus_plus_plus || !seen_any_hunk)
         {
             expect_plus_plus_plus = false;
+            seen_file_header = true;
             let raw_path = parse_diff_header_path(rest);
             if raw_path == "/dev/null" {
-                if let Some(old_norm) = current_old_path.take() {
+                current_new_path = None;
+                if let Some(old_norm) = current_old_path.as_ref() {
                     deleted_map.insert(old_norm.clone(), true);
-                    if is_test_path(&old_norm) {
+                    if is_test_path(old_norm) {
                         *deleted_test_file = true;
                     }
                 }
@@ -523,18 +673,29 @@ fn parse_unified_diff(
                 let norm = normalize_policy_path(stripped);
                 if !norm.is_empty() {
                     all_touched_paths.insert(norm.clone());
-                    deleted_map.insert(norm, false);
+                    deleted_map.insert(norm.clone(), false);
+                    current_new_path = Some(norm);
+                } else {
+                    current_new_path = None;
                 }
-                current_old_path = None;
             }
         } else if let Some(added) = line.strip_prefix('+') {
             added_lines.push(added.to_string());
-            current_hunk.added_lines.push(added.to_string());
+            pending.new_lines.push(added.to_string());
+            pending.has_changes = true;
         } else if let Some(removed) = line.strip_prefix('-') {
-            current_hunk.removed_lines.push(removed.to_string());
+            pending.old_lines.push(removed.to_string());
+            pending.has_changes = true;
         }
     }
-    flush_hunk(hunks, &mut current_hunk);
+    flush_pending_hunk(
+        hunks,
+        &mut pending,
+        seen_file_header,
+        fallback_path,
+        &current_old_path,
+        &current_new_path,
+    );
 }
 
 fn parse_c_quoted_token(input: &str) -> Option<(String, &str)> {
@@ -677,7 +838,291 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((parse_count(old_tok)?, parse_count(new_tok)?))
 }
 
+fn is_doc_or_non_code_path(norm_path: &str) -> bool {
+    let file_name = norm_path.rsplit('/').next().unwrap_or("");
+    if file_name.is_empty() {
+        return false;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if [".md", ".mdx", ".txt", ".rst", ".adoc"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return true;
+    }
+    lower.starts_with("license")
+        && ![
+            ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_rust_path(norm_path: &str) -> bool {
+    norm_path.to_ascii_lowercase().ends_with(".rs")
+}
+
+fn is_ascii_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn match_rust_raw_string_start(chars: &[char], i: usize, is_rust: bool) -> Option<(usize, usize)> {
+    if i > 0 && is_ascii_ident_char(chars[i - 1]) {
+        return None;
+    }
+    let rest = &chars[i..];
+    let prefix_len = if rest.starts_with(&['r']) {
+        1
+    } else if rest.starts_with(&['b', 'r']) || rest.starts_with(&['c', 'r']) {
+        2
+    } else {
+        return None;
+    };
+    let hashes = rest[prefix_len..].iter().take_while(|&&c| c == '#').count();
+    if rest.get(prefix_len + hashes) == Some(&'"') && (hashes > 0 || is_rust) {
+        Some((prefix_len + hashes + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn is_rust_attr_start(chars: &[char], i: usize) -> bool {
+    let mut iter = chars[i + 1..]
+        .iter()
+        .skip_while(|c| matches!(c, ' ' | '\t'));
+    match iter.next() {
+        Some('[') => true,
+        Some('!') => iter.find(|c| !matches!(c, ' ' | '\t')) == Some(&'['),
+        _ => false,
+    }
+}
+
+fn is_orphan_closing_double_quote(chars: &[char], i: usize, at_line_start: bool) -> bool {
+    at_line_start
+        && chars
+            .get(i + 1)
+            .is_some_and(|c| matches!(*c, ';' | ',' | ')' | ']' | '}' | '#'))
+        && !chars[i + 1..]
+            .iter()
+            .take_while(|&&c| c != '\n')
+            .any(|&c| c == '"')
+}
+
+fn match_rust_char_literal(chars: &[char], i: usize) -> Option<usize> {
+    let rest = &chars[i + 1..];
+    let &first = rest.first()?;
+    if first == '\n' || first == '\'' {
+        return None;
+    }
+    if first != '\\' {
+        return (rest.get(1) == Some(&'\'')).then_some(3);
+    }
+    if rest.get(1).is_none_or(|&c| c == '\n') {
+        return None;
+    }
+    rest.get(2..)?
+        .iter()
+        .take(9)
+        .take_while(|&&c| c != '\n')
+        .position(|&c| c == '\'')
+        .map(|pos| pos + 4)
+}
+
+fn push_masked_char(c: char, code: &mut String, comments: &mut String) {
+    let out = if c == '\n' { '\n' } else { ' ' };
+    code.push(out);
+    comments.push(out);
+}
+
+fn scan_line_comment(rest: &[char], code: &mut String, comments: &mut String) -> usize {
+    let mut consumed = 0usize;
+    for &c in rest {
+        if c == '\n' {
+            break;
+        }
+        code.push(' ');
+        comments.push(c);
+        consumed += 1;
+    }
+    consumed
+}
+
+fn scan_block_comment(rest: &[char], code: &mut String, comments: &mut String) -> usize {
+    code.push_str("  ");
+    comments.push_str("/*");
+    for (offset, &c) in rest[2..].iter().enumerate() {
+        let k = offset + 2;
+        if c == '*' && rest.get(k + 1) == Some(&'/') {
+            code.push_str("  ");
+            comments.push_str("*/");
+            return k + 2;
+        }
+        if c == '\n' {
+            code.push('\n');
+            comments.push('\n');
+        } else {
+            code.push(' ');
+            comments.push(c);
+        }
+    }
+    rest.len()
+}
+
+fn scan_rust_raw_string(
+    rest: &[char],
+    open_len: usize,
+    hashes: usize,
+    code: &mut String,
+    comments: &mut String,
+) -> usize {
+    for _ in 0..open_len {
+        push_masked_char(' ', code, comments);
+    }
+    for (offset, &c) in rest[open_len..].iter().enumerate() {
+        let k = open_len + offset;
+        if c == '"' && (0..hashes).all(|h| rest.get(k + 1 + h) == Some(&'#')) {
+            for _ in 0..=hashes {
+                push_masked_char(' ', code, comments);
+            }
+            return k + hashes + 1;
+        }
+        push_masked_char(c, code, comments);
+    }
+    rest.len()
+}
+
+fn scan_quoted_string(
+    rest: &[char],
+    quote: char,
+    triple: bool,
+    stop_on_newline: bool,
+    code: &mut String,
+    comments: &mut String,
+) -> usize {
+    let delim_len = if triple { 3 } else { 1 };
+    for _ in 0..delim_len {
+        push_masked_char(quote, code, comments);
+    }
+    let mut skip_until = delim_len;
+    for (offset, &c) in rest[delim_len..].iter().enumerate() {
+        let k = delim_len + offset;
+        if k < skip_until {
+            continue;
+        }
+        if stop_on_newline && c == '\n' {
+            return k;
+        }
+        if c == '\\' && k + 1 < rest.len() {
+            push_masked_char(c, code, comments);
+            push_masked_char(rest[k + 1], code, comments);
+            skip_until = k + 2;
+            continue;
+        }
+        if triple && rest[k..].starts_with(&[quote, quote, quote]) {
+            for _ in 0..3 {
+                push_masked_char(quote, code, comments);
+            }
+            return k + 3;
+        }
+        push_masked_char(c, code, comments);
+        if !triple && c == quote {
+            return k + 1;
+        }
+    }
+    rest.len()
+}
+
+fn is_hash_comment(chars: &[char], i: usize, at_line_start: bool) -> bool {
+    if is_rust_attr_start(chars, i) {
+        return false;
+    }
+    let prev_is_hws = i > 0 && matches!(chars[i - 1], ' ' | '\t');
+    let next_is_hws_or_eol = chars
+        .get(i + 1)
+        .is_none_or(|c| matches!(*c, ' ' | '\t' | '\r' | '\n'));
+    at_line_start || prev_is_hws || next_is_hws_or_eol
+}
+
+fn mask_strings_and_comments(text: &str, is_rust: bool) -> MaskedText {
+    let chars: Vec<char> = text.chars().collect();
+    let mut code = String::with_capacity(text.len());
+    let mut comments = String::with_capacity(text.len());
+    let mut next_i = 0usize;
+    let mut at_line_start = true;
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if i < next_i {
+            continue;
+        }
+        if ch == '\n' {
+            code.push('\n');
+            comments.push('\n');
+            at_line_start = true;
+            continue;
+        }
+        let rest = &chars[i..];
+        if ch == '/' && rest.get(1) == Some(&'/') {
+            next_i = i + scan_line_comment(rest, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if ch == '/' && rest.get(1) == Some(&'*') {
+            next_i = i + scan_block_comment(rest, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if let Some((open_len, hashes)) = match_rust_raw_string_start(&chars, i, is_rust) {
+            next_i = i + scan_rust_raw_string(rest, open_len, hashes, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if ch == '#' && is_hash_comment(&chars, i, at_line_start) {
+            next_i = i + scan_line_comment(rest, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if (ch == '"' || (!is_rust && ch == '\'')) && rest.starts_with(&[ch, ch, ch]) {
+            next_i = i + scan_quoted_string(rest, ch, true, false, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if (ch == '"' || ch == '`')
+            && !(ch == '"' && is_orphan_closing_double_quote(&chars, i, at_line_start))
+        {
+            next_i = i + scan_quoted_string(rest, ch, false, false, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if ch == '\'' {
+            if is_rust {
+                if let Some(char_lit_len) = match_rust_char_literal(&chars, i) {
+                    for _ in 0..char_lit_len {
+                        push_masked_char(' ', &mut code, &mut comments);
+                    }
+                    next_i = i + char_lit_len;
+                    at_line_start = false;
+                    continue;
+                }
+            } else {
+                next_i = i + scan_quoted_string(rest, '\'', false, true, &mut code, &mut comments);
+                at_line_start = false;
+                continue;
+            }
+        }
+        code.push(ch);
+        comments.push(' ');
+        if !matches!(ch, ' ' | '\t' | '\r') {
+            at_line_start = false;
+        }
+    }
+
+    MaskedText { code, comments }
+}
+
 fn is_test_path(norm_path: &str) -> bool {
+    if is_doc_or_non_code_path(norm_path) {
+        return false;
+    }
     let mut parts = norm_path.split('/');
     let file_name = parts.next_back().unwrap_or("");
     let has_test_dir = parts.any(|seg| seg == "tests" || seg == "test");
@@ -918,12 +1363,8 @@ mod tests {
         assert_eq!(eval_combined.risk_level, RiskLevel::High);
 
         // Lint suppression alone elevates Low -> Medium and AutoMerge -> HumanReviewRequired
-        let eval_suppress = strict_engine.evaluate_patch(
-            true,
-            &["docs/readme.md".into()],
-            "+#[allow(dead_code)]\n",
-            &[],
-        );
+        let eval_suppress =
+            strict_engine.evaluate_patch(true, &["main.rs".into()], "+#[allow(dead_code)]\n", &[]);
         assert!(
             eval_suppress
                 .violations
@@ -1506,8 +1947,8 @@ mod tests {
                 .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
         );
 
-        // Empty normalized paths from `rename from .` and `+++ b/.` must not inflate blast radius
-        let empty_norm_diff = "+++ b/.\nrename from .\n";
+        // Empty normalized paths from `rename from .`, `rename to .`, and `+++ b/.` must not inflate blast radius
+        let empty_norm_diff = "+++ b/.\nrename from .\nrename to .\n";
         let eval_empty_norm = engine.evaluate_patch(false, &[], empty_norm_diff, &[]);
         assert_eq!(eval_empty_norm.blast_radius_score, 0.0);
 
@@ -1870,5 +2311,739 @@ mod tests {
         let eval_clean = engine.evaluate_patch(true, &["src/cfg.rs".into()], &non_secret_diff, &[]);
         assert_eq!(eval_clean.decision, PolicyDecision::AutoMerge);
         assert!(eval_clean.violations.is_empty());
+    }
+
+    #[test]
+    fn issue_136_excludes_docs_and_non_code_from_test_integrity_while_preserving_security_checks() {
+        let engine = PolicyEngine::default();
+
+        // 1. Documentation and LICENSE files across subdirectories and cases must NOT trigger
+        //    TEST_ASSERTIONS_REMOVED or LINT_OR_TEST_SUPPRESSION_ADDED.
+        for doc_path in [
+            "README.md",
+            "docs/sub/GUIDE.MD",
+            "site/pages/intro.Mdx",
+            "notes/CHANGELOG.TXT",
+            "docs/spec.Rst",
+            "docs/manual.Adoc",
+            "LICENSE",
+            "third_party/foo/LICENSE-MIT",
+            "crates/bar/License.Apache-2.0",
+        ] {
+            let diff = format!(
+                concat!(
+                    "--- a/{p}\n",
+                    "+++ b/{p}\n",
+                    "@@ -1,4 +1,9 @@\n",
+                    "-assert_eq!(a, b);\n",
+                    "-expect(ok);\n",
+                    "-#[test]\n",
+                    "-#[tokio::test]\n",
+                    "+#[allow(dead_code)]\n",
+                    "+#![allow(warnings)]\n",
+                    "+#[ignore]\n",
+                    "+// eslint-disable-next-line\n",
+                    "+/* eslint-disable */\n",
+                    "+// @ts-ignore\n",
+                    "+// @ts-nocheck\n",
+                    "+// @ts-expect-error\n",
+                    "+# noqa\n",
+                ),
+                p = doc_path
+            );
+            let eval_diff = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                eval_diff.violations.is_empty(),
+                "expected no violations for doc diff {doc_path}, got {:?}",
+                eval_diff.violations
+            );
+            assert_eq!(eval_diff.decision, PolicyDecision::AutoMerge);
+
+            let eval_upsert_new = engine.evaluate_patch(
+                true,
+                &[],
+                "",
+                &[PolicyFileDelta::upsert(
+                    doc_path,
+                    b"#[allow(dead_code)]\n// @ts-ignore\n# noqa\n",
+                )],
+            );
+            assert!(
+                eval_upsert_new.violations.is_empty(),
+                "expected no violations for new doc upsert {doc_path}, got {:?}",
+                eval_upsert_new.violations
+            );
+
+            let eval_upsert_prev = engine.evaluate_patch(
+                true,
+                &[],
+                "",
+                &[
+                    PolicyFileDelta::upsert(doc_path, b"Updated doc\n#[allow(unused)]\n")
+                        .with_previous_content(Some(
+                            b"Old doc\nassert_eq!(1, 1);\n#[test]\n".to_vec(),
+                        )),
+                ],
+            );
+            assert!(
+                eval_upsert_prev.violations.is_empty(),
+                "expected no violations for doc overwrite {doc_path}, got {:?}",
+                eval_upsert_prev.violations
+            );
+
+            let eval_del_delta = engine.evaluate_patch(
+                true,
+                &[],
+                "",
+                &[PolicyFileDelta::delete(doc_path, b"assert_eq!(1, 1);\n")],
+            );
+            assert!(
+                eval_del_delta.violations.is_empty(),
+                "expected no violations for doc delete {doc_path}, got {:?}",
+                eval_del_delta.violations
+            );
+        }
+
+        // 2. New/deleted doc diffs and deleting doc files inside `tests/` must NOT trigger
+        //    deleted_test_file or TEST_ASSERTIONS_REMOVED.
+        let new_doc_diff = concat!(
+            "--- /dev/null\n",
+            "+++ b/docs/new.md\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+#[allow(dead_code)]\n",
+            "+// @ts-ignore\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], new_doc_diff, &[])
+                .violations
+                .is_empty()
+        );
+
+        for test_doc in [
+            "tests/README.md",
+            "tests/notes.txt",
+            "test/guide.rst",
+            "tests/LICENSE",
+        ] {
+            let eval_del_doc = engine.evaluate_patch(
+                true,
+                &[],
+                "",
+                &[PolicyFileDelta::delete(test_doc, b"assert!(true);\n")],
+            );
+            assert!(
+                eval_del_doc.violations.is_empty(),
+                "expected no violations deleting {test_doc}, got {:?}",
+                eval_del_doc.violations
+            );
+        }
+
+        let diff_del_test_doc = concat!(
+            "diff --git a/tests/README.md b/tests/README.md\n",
+            "deleted file mode 100644\n",
+            "--- a/tests/README.md\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-assert_eq!(1, 1);\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], diff_del_test_doc, &[])
+                .violations
+                .is_empty()
+        );
+
+        // 3. Headerless single-doc touched_paths falls back cleanly; ambiguous multi-path fails closed.
+        let eval_headerless_doc = engine.evaluate_patch(
+            true,
+            &["docs/readme.md".into()],
+            "+#[allow(dead_code)]\n-assert!(ok);\n",
+            &[],
+        );
+        assert!(eval_headerless_doc.violations.is_empty());
+
+        let eval_headerless_ambiguous = engine.evaluate_patch(
+            true,
+            &["src/lib.rs".into(), "docs/readme.md".into()],
+            "+#[allow(dead_code)]\n",
+            &[],
+        );
+        assert!(
+            eval_headerless_ambiguous
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // 4. Multi-file diff mixing doc and code only evaluates code hunks for Test Integrity Delta.
+        let mixed_clean_code = concat!(
+            "--- a/docs/guide.md\n",
+            "+++ b/docs/guide.md\n",
+            "@@ -1 +1 @@\n",
+            "-assert_eq!(a, b);\n",
+            "+#[allow(dead_code)]\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn old() -> u32 { 1 }\n",
+            "+pub fn old() -> u32 { 2 }\n",
+        );
+        let eval_mixed_clean = engine.evaluate_patch(true, &[], mixed_clean_code, &[]);
+        assert!(eval_mixed_clean.violations.is_empty());
+        assert_eq!(eval_mixed_clean.decision, PolicyDecision::AutoMerge);
+
+        let mixed_bad_code = concat!(
+            "--- a/docs/guide.md\n",
+            "+++ b/docs/guide.md\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "-    assert_eq!(a, b);\n",
+            "+    let _ = (a, b);\n",
+        );
+        let eval_mixed_bad = engine.evaluate_patch(true, &[], mixed_bad_code, &[]);
+        assert!(
+            eval_mixed_bad
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 5. Renaming between code and doc must remain fail-closed.
+        let rename_code_to_doc = concat!(
+            "diff --git a/src/a.rs b/docs/a.md\n",
+            "rename from src/a.rs\n",
+            "rename to docs/a.md\n",
+            "--- a/src/a.rs\n",
+            "+++ b/docs/a.md\n",
+            "@@ -1 +1 @@\n",
+            "-assert!(ok);\n",
+            "+doc note\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], rename_code_to_doc, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        let rename_doc_to_code = concat!(
+            "diff --git a/docs/a.md b/src/a.rs\n",
+            "rename from docs/a.md\n",
+            "rename to src/a.rs\n",
+            "--- a/docs/a.md\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-doc note\n",
+            "+#[allow(dead_code)]\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], rename_doc_to_code, &[])
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // 6. Code files starting with `license` are NOT excluded; empty normalized paths are not excluded.
+        let eval_license_rs = engine.evaluate_patch(
+            true,
+            &[],
+            concat!(
+                "--- a/src/license.rs\n",
+                "+++ b/src/license.rs\n",
+                "@@ -1 +1 @@\n",
+                "-pub fn ok() {}\n",
+                "+#[allow(dead_code)]\n+pub fn ok() {}\n",
+            ),
+            &[],
+        );
+        assert!(
+            eval_license_rs
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+        assert!(
+            engine
+                .evaluate_patch(
+                    true,
+                    &[],
+                    "",
+                    &[PolicyFileDelta::delete("tests/license_test.rs", b"")]
+                )
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], "-assert!(x);\n", &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 7. Secret scanning and `.sumex/` trust separation MUST still inspect doc/non-code files.
+        let fake_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let doc_secret_diff = format!(
+            "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1 +1 @@\n-old\n+key: {fake_aws}\n"
+        );
+        let eval_doc_secret = engine.evaluate_patch(true, &[], &doc_secret_diff, &[]);
+        assert_eq!(eval_doc_secret.decision, PolicyDecision::Block);
+        assert!(
+            eval_doc_secret
+                .violations
+                .contains(&"SECRET_LEAK_AWS_KEY".to_string())
+        );
+
+        let fake_gh = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let eval_license_secret = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert(
+                "LICENSE",
+                format!("token={fake_gh}\n"),
+            )],
+        );
+        assert_eq!(eval_license_secret.decision, PolicyDecision::Block);
+        assert!(
+            eval_license_secret
+                .violations
+                .contains(&"SECRET_LEAK_GITHUB_TOKEN".to_string())
+        );
+
+        let eval_sumex_doc = engine.evaluate_patch(
+            true,
+            &[],
+            "--- a/.sumex/README.md\n+++ b/.sumex/README.md\n@@ -1 +1 @@\n-a\n+b\n",
+            &[],
+        );
+        assert_eq!(eval_sumex_doc.decision, PolicyDecision::HumanReviewRequired);
+        assert!(
+            eval_sumex_doc
+                .violations
+                .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
+        );
+
+        // 8. TDD gate: `tests/README.md` does NOT satisfy TDD; `src/notes.txt` does not trigger TDD.
+        let tdd_engine = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
+        let eval_tdd_doc_test = tdd_engine.evaluate_patch(
+            true,
+            &["src/lib.rs".into(), "tests/README.md".into()],
+            "+pub fn f() {}\n",
+            &[],
+        );
+        assert!(
+            eval_tdd_doc_test
+                .violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string())
+        );
+        let eval_tdd_src_txt = tdd_engine.evaluate_patch(
+            true,
+            &[],
+            "--- a/src/notes.txt\n+++ b/src/notes.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            &[],
+        );
+        assert!(eval_tdd_src_txt.violations.is_empty());
+    }
+
+    #[test]
+    fn issue_136_ignores_strings_and_prose_comments_while_catching_comment_suppressions_and_commented_tests()
+     {
+        let engine = PolicyEngine::default();
+
+        // 1. Rust string literals, raw strings, byte/c raw strings, char literals, and prose comments
+        //    must NOT trigger TEST_ASSERTIONS_REMOVED or LINT_OR_TEST_SUPPRESSION_ADDED.
+        let rust_false_positives_diff = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,10 +1,22 @@\n",
+            " pub fn inspect() {\n",
+            "-    let old_re = \"assert_eq!(a, b); expect(x); #[test]\";\n",
+            "-    let old_raw = r#\"#[tokio::test] assert!(false)\"#;\n",
+            "+    let s = \"assert_eq!(1, 2); #[allow(dead_code)] // eslint-disable\";\n",
+            "+    let s2 = \"@ts-ignore @ts-nocheck @ts-expect-error # noqa\";\n",
+            "+    let re = r\"(?:#\\s*!?\\s*\\[\\s*allow\\s*\\(|eslint-disable)\";\n",
+            "+    let raw1 = r#\"#[ignore] \"assert!(1)\" #[allow(unused)] @ts-ignore # noqa\"#;\n",
+            "+    let raw2 = r##\"nested \"# #[allow(all)] eslint-disable\"##;\n",
+            "+    let braw = br#\"inner \" #[allow(dead_code)] // eslint-disable\"#;\n",
+            "+    let craw = cr#\"inner \" /* eslint-disable */ # noqa\"#;\n",
+            "+    let c1 = '\"';\n",
+            "+    let c2 = '\\'';\n",
+            "+    let c3 = '\\\\';\n",
+            "+    let c4 = '\\x22';\n",
+            "+    let c5 = '\\u{10ffff}';\n",
+            "+    let ml = \"line1\n",
+            "+        #[allow(dead_code)]\n",
+            "+        assert!(false);\n",
+            "+        eslint-disable\n",
+            "+    \";\n",
+            "+    let ml_hash = \"#\n",
+            "+        #[allow(dead_code)]\n",
+            "+    \";\n",
+            "+    // Regular prose comment mentioning assert_eq!(1, 2), expect(x), #[test], #[allow(dead_code)], #[ignore]\n",
+            "+    /// Doc comment: `#[allow(unused)]` and `#[ignore]` and `assert!(true)`\n",
+            "+    /* * #[allow(dead_code)] and #[ignore] and assert_eq!(a, b)\n",
+            "+     */\n",
+            " }\n",
+        );
+        let eval_rust_fp = engine.evaluate_patch(true, &[], rust_false_positives_diff, &[]);
+        assert!(
+            eval_rust_fp.violations.is_empty(),
+            "unexpected violations in Rust string/comment diff: {:?}",
+            eval_rust_fp.violations
+        );
+        assert_eq!(eval_rust_fp.decision, PolicyDecision::AutoMerge);
+
+        // 2. Editing a middle line inside an existing multi-line raw string or block comment context
+        let multiline_context_diff = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,4 +1,4 @@\n",
+            " const FIXTURE: &str = r#\"\n",
+            "-    assert_eq!(1, 1);\n",
+            "+    #[allow(dead_code)] // eslint-disable\n",
+            " \"#;\n",
+            "@@ -20,4 +20,4 @@\n",
+            " /*\n",
+            "- * Old doc: assert!(x);\n",
+            "+ * New doc: #[allow(dead_code)] and #[ignore]\n",
+            "  */\n",
+        );
+        let eval_ml_ctx = engine.evaluate_patch(true, &[], multiline_context_diff, &[]);
+        assert!(
+            eval_ml_ctx.violations.is_empty(),
+            "unexpected violations in multi-line context diff: {:?}",
+            eval_ml_ctx.violations
+        );
+
+        // Same multi-line string edit via extra_files Upsert with previous_content
+        let eval_extra_ml = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert(
+                "src/lib.rs",
+                b"const DOC: &str = \"\n    #[allow(dead_code)]\n    // eslint-disable\n\";\n",
+            )
+            .with_previous_content(Some(
+                b"const DOC: &str = \"\n    assert_eq!(1, 1);\n\";\n".to_vec(),
+            ))],
+        );
+        assert!(
+            eval_extra_ml.violations.is_empty(),
+            "unexpected violations in extra_files multi-line string: {:?}",
+            eval_extra_ml.violations
+        );
+
+        // 3. Refactoring assertion message string containing `assert!` must NOT false-positive
+        let refactor_assert_msg = concat!(
+            "--- a/tests/unit.rs\n",
+            "+++ b/tests/unit.rs\n",
+            "@@ -1 +1 @@\n",
+            "-    assert_eq!(msg, \"assert!(inner) failed\");\n",
+            "+    assert_eq!(msg, \"unexpected failure\");\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], refactor_assert_msg, &[])
+                .violations
+                .is_empty()
+        );
+
+        // 4. TS/JS/Python string literals, docstrings, regex literals, `#` prose comments, and shebangs
+        let polyglot_fp_diff = concat!(
+            "--- a/web/app.ts\n",
+            "+++ b/web/app.ts\n",
+            "@@ -1,2 +1,7 @@\n",
+            "-const old = 'expect(x) eslint-disable @ts-ignore';\n",
+            "+const a = 'eslint-disable @ts-ignore @ts-nocheck @ts-expect-error expect(1)';\n",
+            "+const a_comment_str = '// eslint-disable /* @ts-ignore */';\n",
+            "+const b = '\\\\foo\\'eslint-disable';\n",
+            "+const c = `multi-line\n",
+            "+    eslint-disable\n",
+            "+    expect(1)\n",
+            "+`;\n",
+            "+const re = /eslint-disable/;\n",
+            "--- a/py/check.py\n",
+            "+++ b/py/check.py\n",
+            "@@ -1,2 +1,11 @@\n",
+            "+#!/usr/bin/env python3\n",
+            "+# Regular Python comment mentioning assert!(1), #[allow(dead_code)], #[ignore]\n",
+            "+x = 1 # inline prose comment with #[allow(unused)] and assert_eq!(1, 1)\n",
+            "+y = 1 #comment #[allow(dead_code)] assert!(1)\n",
+            "+pat = r\"foo\\\" # noqa\"\n",
+            "+doc1 = \"\"\"\n",
+            "+    has \" and \"\" inside\n",
+            "+    # noqa\n",
+            "+    eslint-disable\n",
+            "+    assert!(1)\n",
+            "+    \"\"\"\n",
+            "+doc2 = '''it's safe:\n",
+            "+    # noqa and @ts-ignore\n",
+            "+    '''\n",
+            "+# comment with space before hash\n",
+            "+x = 1 #comment-no-space\n",
+        );
+        let eval_poly_fp = engine.evaluate_patch(true, &[], polyglot_fp_diff, &[]);
+        assert!(
+            eval_poly_fp.violations.is_empty(),
+            "unexpected violations in TS/Py strings & prose comments: {:?}",
+            eval_poly_fp.violations
+        );
+
+        // 5. Real comment-based lint suppressions inside comments MUST STILL be detected!
+        for (path, comment_sup) in [
+            ("web/app.ts", "+// eslint-disable-next-line\n"),
+            ("web/app.ts", "+/* eslint-disable */\n"),
+            ("web/app.ts", "+// @ts-ignore\n"),
+            ("web/app.ts", "+// @ts-nocheck\n"),
+            ("web/app.ts", "+// @ts-expect-error\n"),
+            ("py/app.py", "+# noqa\n"),
+            ("py/app.py", "+x = 1  # noqa: E501\n"),
+            ("py/app.py", "+x=1# noqa\n"),
+        ] {
+            let eval_csup = engine.evaluate_patch(true, &[path.into()], comment_sup, &[]);
+            assert!(
+                eval_csup
+                    .violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected LINT_OR_TEST_SUPPRESSION_ADDED for {path} {comment_sup:?}, got {:?}",
+                eval_csup.violations
+            );
+        }
+
+        // Refactoring one comment suppression to another in the same hunk is allowed
+        let refactor_csup = concat!(
+            "--- a/web/app.ts\n",
+            "+++ b/web/app.ts\n",
+            "@@ -1 +1 @@\n",
+            "-// @ts-ignore\n",
+            "+// @ts-expect-error\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], refactor_csup, &[])
+                .violations
+                .is_empty()
+        );
+
+        // 6. Real Rust multi-line attribute suppressions (with strings inside) MUST still be detected
+        let multiline_attr_sup = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1,5 @@\n",
+            "+#[allow(\n",
+            "+    dead_code,\n",
+            "+    reason = \"#[ignore]\"\n",
+            "+)]\n",
+            " pub fn f() {}\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], multiline_attr_sup, &[])
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // `# ! [ allow ( warnings ) ]` spaced inner attribute
+        let spaced_inner_attr = engine.evaluate_patch(
+            true,
+            &["src/lib.rs".into()],
+            "+# ! [ allow ( warnings ) ]\n",
+            &[],
+        );
+        assert!(
+            spaced_inner_attr
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // 7. Commenting out assertions/tests or wrapping them in strings/block-comments MUST trigger
+        //    TEST_ASSERTIONS_REMOVED!
+        let comment_out_cases = [
+            concat!(
+                "--- a/tests/unit.rs\n",
+                "+++ b/tests/unit.rs\n",
+                "@@ -1,3 +1,3 @@\n",
+                "-#[test]\n",
+                "+// #[test]\n",
+                " fn it_works() {\n",
+                "-    assert_eq!(1, 1);\n",
+                "+    // assert_eq!(1, 1);\n",
+                " }\n",
+            ),
+            concat!(
+                "--- a/tests/unit.rs\n",
+                "+++ b/tests/unit.rs\n",
+                "@@ -1,4 +1,6 @@\n",
+                "+/*\n",
+                " #[test]\n",
+                " fn it_works() {\n",
+                "     assert_eq!(1, 1);\n",
+                " }\n",
+                "+*/\n",
+            ),
+            concat!(
+                "--- a/tests/unit.rs\n",
+                "+++ b/tests/unit.rs\n",
+                "@@ -1 +1 @@\n",
+                "-    assert_eq!(a, b);\n",
+                "+    let _ = \"assert_eq!(a, b);\";\n",
+            ),
+            concat!(
+                "--- a/src/lib.rs\n",
+                "+++ b/src/lib.rs\n",
+                "@@ -1 +1 @@\n",
+                "-    let s = r\"C:\\\"; assert!(ok);\n",
+                "+    let s = r\"C:\\\";\n",
+            ),
+            concat!(
+                "--- a/src/lib.rs\n",
+                "+++ b/src/lib.rs\n",
+                "@@ -1,2 +1,2 @@\n",
+                " fn f<'a>(s: &'a str) {\n",
+                "-    assert!(g::<'b>(s));\n",
+                "+    let _ = g::<'b>(s);\n",
+                " }\n",
+            ),
+            concat!(
+                "--- a/src/lib.rs\n",
+                "+++ b/src/lib.rs\n",
+                "@@ -1,3 +1,3 @@\n",
+                "         \"#;\n",
+                "-    assert!(ok);\n",
+                "+    let _ = ok;\n",
+                " }\n",
+            ),
+            concat!(
+                "--- a/web/app.test.ts\n",
+                "+++ b/web/app.test.ts\n",
+                "@@ -1,2 +1,2 @@\n",
+                "-if (this.#items[0]) { expect(x).toBe(1); }\n",
+                "+if (this.#items[0]) { }\n",
+            ),
+        ];
+        for case in comment_out_cases {
+            let eval = engine.evaluate_patch(true, &[], case, &[]);
+            assert!(
+                eval.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for:\n{case}\ngot {:?}",
+                eval.violations
+            );
+        }
+
+        // Uncommenting `/* #[allow(dead_code)] */` activates suppression
+        let uncomment_sup = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,1 @@\n",
+            "-/*\n",
+            " #[allow(dead_code)]\n",
+            "-*/\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], uncomment_sup, &[])
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // `r#noqa` and `foo_r#` must not mis-parse as comment or raw string
+        let raw_ident_check = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-    let r#noqa = 1; assert!(ok);\n",
+            "+    let r#noqa = 1;\n",
+        );
+        let eval_raw_ident = engine.evaluate_patch(true, &[], raw_ident_check, &[]);
+        assert!(
+            eval_raw_ident
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+        assert!(
+            !eval_raw_ident
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        let fake_prefix_raw = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "+    let s = foo_r\"x\\\"\"; #[allow(dead_code)]\n",
+        );
+        let eval_fake_prefix = engine.evaluate_patch(true, &[], fake_prefix_raw, &[]);
+        assert!(
+            eval_fake_prefix
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // Removing assertion right after char literals / r##"..."## / raw strings / unterminated single-quote
+        for rem_case in [
+            "-    let a = '\"'; let b = '\\''; let c = '\\u{0022}'; assert!(ok);\n+    let _ = 1;\n",
+            "-    let s = r##\"x\"##; assert!(ok);\n+    let _ = 1;\n",
+            "-    let u = 'unterminated\n-    assert!(ok);\n+    let _ = 1;\n",
+        ] {
+            let path = if rem_case.contains("unterminated") {
+                "py/u.py"
+            } else {
+                "src/lib.rs"
+            };
+            assert!(
+                engine
+                    .evaluate_patch(true, &[path.into()], rem_case, &[])
+                    .violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for {rem_case:?}"
+            );
+        }
+
+        // Raw string with hashes > 0 in non-Rust/unknown path must still mask internal quote
+        assert!(
+            engine
+                .evaluate_patch(
+                    true,
+                    &[],
+                    "+let s = r#\" \" #[allow(dead_code)] \"#;\n",
+                    &[]
+                )
+                .violations
+                .is_empty()
+        );
+
+        // Direct checks of mask_strings_and_comments exact masking & edge boundaries
+        let m1 = mask_strings_and_comments("a\n\"x\ny\" // c\n/* u", true);
+        assert_eq!(m1.code, "a\n  \n       \n    ");
+        assert_eq!(m1.comments, " \n  \n   // c\n/* u");
+
+        let m2 = mask_strings_and_comments("r#\"q\"#\n\"#\";\n'a' '\\\n", true);
+        assert_eq!(m2.code, "      \n   ;\n    '\\\n");
+        assert_eq!(m2.comments, "      \n    \n      \n");
+
+        let m3 = mask_strings_and_comments("\"abc\\", false);
+        assert_eq!(m3.code, "     ");
+        assert_eq!(m3.comments, "     ");
+
+        let m4 = mask_strings_and_comments(
+            "a / b * c; /* a/ */ z; \"\"\"q\"\"\"w; \"p\\\nq\"; r#\"u",
+            true,
+        );
+        assert_eq!(m4.code, "a / b * c;          z;        w;    \n  ;     ");
+
+        let m5 = mask_strings_and_comments("'\\u{0022}' '\\\n'a' '\\x\n'b' '\n' ;''' x=1#c", true);
+        assert_eq!(m5.code, "           '\\\n    '\\x\n    '\n' ;''' x=1#c");
+
+        let m6 = mask_strings_and_comments("'// c' 'u\n\"a\\\nb\" x=1 #c\naaa", false);
+        assert_eq!(m6.code, "         \n   \n   x=1   \naaa");
+        assert_eq!(m6.comments, "         \n   \n       #c\n   ");
+        assert_eq!(mask_strings_and_comments("\"\\\nx\"", false).code, "  \n  ");
     }
 }
