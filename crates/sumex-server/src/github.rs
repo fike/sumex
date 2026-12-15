@@ -195,17 +195,16 @@ pub fn build_check_run_annotations(
             let Some(file) = diag.file.as_deref() else {
                 continue;
             };
-            let path = normalize_annotation_path(file);
-            if path.is_empty() {
+            let Some(path) = normalize_annotation_path(file, report.workdir.as_deref()) else {
                 continue;
-            }
+            };
             let Some(line) = diag.line.filter(|&l| l > 0) else {
                 continue;
             };
             let end_line = diag.end_line.unwrap_or(line).max(line);
             let annotation_level = match diag.severity.to_lowercase().as_str() {
                 "warning" => "warning",
-                "notice" | "info" => "notice",
+                "notice" | "info" | "note" | "none" => "notice",
                 _ => "failure",
             };
             let title = format!(
@@ -232,15 +231,67 @@ pub fn build_check_run_annotations(
     annotations
 }
 
-fn normalize_annotation_path(raw: &str) -> String {
-    let p = raw.trim().trim_start_matches("./");
-    if let Some(rest) = p.strip_prefix("/tmp/")
-        && let Some((_, rel)) = rest.split_once('/')
-        && !rel.is_empty()
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn clean_safe_rel_segments(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains("://")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_windows_drive_prefix(trimmed)
     {
-        return rel.to_string();
+        return None;
     }
-    p.trim_start_matches('/').to_string()
+    let mut segments = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return None;
+        }
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn normalize_annotation_path(raw: &str, workdir: Option<&str>) -> Option<String> {
+    let p = raw.trim();
+    if p.is_empty() || p.contains('\0') || p.contains("://") || p.starts_with('\\') {
+        return None;
+    }
+
+    let rel_candidate = if let Some(rest) = p.strip_prefix("/tmp/") {
+        let (subdir, rel) = rest.split_once('/')?;
+        if subdir.is_empty() || subdir == "." || subdir == ".." || rel.starts_with('/') {
+            return None;
+        }
+        rel
+    } else if p.starts_with('/') {
+        return None;
+    } else {
+        p
+    };
+
+    let mut clean_path = clean_safe_rel_segments(rel_candidate)?;
+    if let Some(wd_raw) = workdir {
+        let wd = wd_raw.trim();
+        if !wd.is_empty() && wd != "." {
+            let clean_wd = clean_safe_rel_segments(wd)?;
+            if clean_path != clean_wd && !clean_path.starts_with(&format!("{clean_wd}/")) {
+                clean_path = format!("{clean_wd}/{clean_path}");
+            }
+        }
+    }
+    Some(clean_path)
 }
 
 pub struct GitHubPoller {
@@ -2111,6 +2162,31 @@ impl GitHubPoller {
             md.push('\n');
         }
 
+        let advisory_steps: Vec<_> = res
+            .steps
+            .iter()
+            .filter(|s| {
+                s.state == "PASSED"
+                    && res
+                        .diagnostics
+                        .iter()
+                        .any(|r| r.step_id == s.step_id && !r.diagnostics.is_empty())
+            })
+            .collect();
+        if !advisory_steps.is_empty() {
+            md.push_str("#### ⚠️ Findings (Non-Blocking)\n\n");
+            for ps in &advisory_steps {
+                md.push_str(&format!(
+                    "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
+                    ps.step_id, ps.state, ps.exit_code, ps.duration_ms
+                ));
+                for report in res.diagnostics.iter().filter(|r| r.step_id == ps.step_id) {
+                    append_diagnostics_markdown(&mut md, report, "  ");
+                }
+            }
+            md.push('\n');
+        }
+
         let mut step_logs: HashMap<String, String> = HashMap::new();
         for s in &res.steps {
             let log_text = self.read_clean_cas_log(&s.raw_log_cas_hash).await;
@@ -2144,6 +2220,31 @@ impl GitHubPoller {
                     if !tail.is_empty() {
                         md.push_str(&format!("\n{}\n", fenced_code_block("text", &tail)));
                     }
+                }
+            }
+            md.push('\n');
+        }
+
+        let advisory_steps: Vec<_> = res
+            .steps
+            .iter()
+            .filter(|s| {
+                s.state == "PASSED"
+                    && res
+                        .diagnostics
+                        .iter()
+                        .any(|r| r.step_id == s.step_id && !r.diagnostics.is_empty())
+            })
+            .collect();
+        if !advisory_steps.is_empty() {
+            md.push_str("#### ⚠️ Findings (Non-Blocking)\n\n");
+            for ps in &advisory_steps {
+                md.push_str(&format!(
+                    "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
+                    ps.step_id, ps.state, ps.exit_code, ps.duration_ms
+                ));
+                for report in res.diagnostics.iter().filter(|r| r.step_id == ps.step_id) {
+                    append_diagnostics_markdown(&mut md, report, "  ");
                 }
             }
             md.push('\n');
@@ -3165,7 +3266,10 @@ fn append_diagnostics_markdown(
     let mut showed = false;
     for d in report.diagnostics.iter().take(10) {
         showed = true;
-        md.push_str(&format!("{indent}- {}\n", format_diagnostic_bullet(d)));
+        md.push_str(&format!(
+            "{indent}- {}\n",
+            format_diagnostic_bullet(d, report.workdir.as_deref())
+        ));
         if let Some(hint) = &d.hint
             && !hint.trim().is_empty()
         {
@@ -3267,11 +3371,15 @@ fn build_step_check_output(
     );
 
     let mut text_md = String::new();
-    if !passed
-        && let Some(report) = diag_opt
+    if let Some(report) = diag_opt
         && !report.diagnostics.is_empty()
     {
-        text_md.push_str("#### 🚨 Distilled Failure Cause\n\n");
+        let heading = if passed {
+            "#### ⚠️ Distilled Findings\n\n"
+        } else {
+            "#### 🚨 Distilled Failure Cause\n\n"
+        };
+        text_md.push_str(heading);
         append_diagnostics_markdown(&mut text_md, report, "");
         text_md.push('\n');
     }
@@ -4037,11 +4145,16 @@ fn build_step_failure_desc(
     }
 }
 
-fn format_diagnostic_bullet(d: &sumex_distill::DistilledDiagnostic) -> String {
+fn format_diagnostic_bullet(
+    d: &sumex_distill::DistilledDiagnostic,
+    workdir: Option<&str>,
+) -> String {
     let mut prefix = String::new();
-    if let Some(file) = &d.file {
+    if let Some(raw_file) = &d.file
+        && let Some(file) = normalize_annotation_path(raw_file, workdir)
+    {
         prefix.push('`');
-        prefix.push_str(file);
+        prefix.push_str(&file);
         if let Some(line) = d.line {
             prefix.push_str(&format!(":{line}"));
             if let Some(col) = d.column {
@@ -9635,5 +9748,382 @@ export default definePipeline({
         assert!(huge_final.chars().count() <= 65_536 && huge_final.len() <= 65_536);
         assert!(huge_final.contains("HUGE_RUN_DIAGNOSTIC_INTACT"));
         assert!(huge_final.contains("### ❌ Sumex CI — PR #9 (`FAILED`)"));
+    }
+
+    #[test]
+    fn issue_106_build_check_run_annotations_normalizes_workdir_and_rejects_escapes() {
+        use sumex_distill::{
+            CompressionStats, DistilledDiagnostic, DistilledDiagnostics, FlakinessReport,
+        };
+
+        let mk_diag = |id: &str, severity: &str, file: &str, line: usize| DistilledDiagnostic {
+            id: id.into(),
+            severity: severity.into(),
+            category: "sarif".into(),
+            code: Some("RULE-1".into()),
+            file: Some(file.into()),
+            line: Some(line),
+            column: Some(1),
+            end_line: Some(line),
+            symbol_signature: None,
+            ast_context: None,
+            message: format!("msg-{id}"),
+            clean_stack_trace: vec![],
+            hint: None,
+        };
+        let mk_report = |step_id: &str, workdir: Option<&str>, diags: Vec<DistilledDiagnostic>| {
+            DistilledDiagnostics {
+                schema_version: "1.0".into(),
+                run_id: "r_wd".into(),
+                step_id: step_id.into(),
+                flakiness: FlakinessReport {
+                    verified_deterministic: true,
+                    reexecutions: 0,
+                    flaky_detected: false,
+                },
+                compression: CompressionStats {
+                    raw_bytes: 10,
+                    distilled_bytes: 10,
+                    compression_ratio: 0.0,
+                    estimated_tokens_saved: 0,
+                },
+                raw_log_cas_hash: "sha256:wd".into(),
+                diagnostics: diags,
+                truncated_count: 0,
+                workdir: workdir.map(String::from),
+            }
+        };
+
+        let reports = vec![
+            // Relative path under workdir (cargo/tsc/pytest/go/sarif all share this)
+            mk_report(
+                "web-tsc",
+                Some("./packages/web/"),
+                vec![
+                    mk_diag("rel", "error", "./src/app.ts", 10),
+                    mk_diag("already", "warning", "packages/web/src/dup.ts", 11),
+                    mk_diag(
+                        "tmp_already",
+                        "notice",
+                        "/tmp/.tmpABC/packages/web/src/tmp.ts",
+                        12,
+                    ),
+                    mk_diag("sibling_prefix", "note", "packages/web_v2/src/other.ts", 13),
+                ],
+            ),
+            // Dot / None workdir does not prepend
+            mk_report(
+                "root-sarif",
+                Some("."),
+                vec![
+                    mk_diag("root_rel", "none", "crates/app/lib.rs", 3),
+                    mk_diag("root_info", "info", "crates/app/main.rs", 4),
+                ],
+            ),
+            // Unsafe traversal / absolute paths MUST be rejected
+            mk_report(
+                "unsafe-paths",
+                Some("packages/api"),
+                vec![
+                    mk_diag("trav1", "error", "../secret.rs", 1),
+                    mk_diag("trav2", "error", "src/../../etc/passwd", 1),
+                    mk_diag("trav3", "error", r"a\..\b.rs", 1),
+                    mk_diag("trav4", "error", "/tmp/.tmpABC/../etc/passwd", 1),
+                    mk_diag("abs1", "error", "/etc/passwd", 1),
+                    mk_diag("abs2", "error", r"\Windows\win.ini", 1),
+                    mk_diag("win", "error", r"C:\Windows\win.ini", 1),
+                ],
+            ),
+            // Unsafe workdir itself MUST reject all diagnostics in that report
+            mk_report(
+                "unsafe-workdir",
+                Some("../escape"),
+                vec![mk_diag("bad_wd", "error", "src/ok.rs", 5)],
+            ),
+        ];
+
+        let anns = build_check_run_annotations(&reports);
+        let paths: Vec<(&str, &str)> = anns
+            .iter()
+            .map(|a| {
+                (
+                    a["path"].as_str().unwrap(),
+                    a["annotation_level"].as_str().unwrap(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            paths,
+            vec![
+                ("packages/web/src/app.ts", "failure"),
+                ("packages/web/src/dup.ts", "warning"),
+                ("packages/web/src/tmp.ts", "notice"),
+                ("packages/web/packages/web_v2/src/other.ts", "notice"),
+                ("crates/app/lib.rs", "notice"),
+                ("crates/app/main.rs", "notice"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_106_github_poller_posts_inline_annotations_on_passed_sarif_with_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/sarif-pr");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("packages/sec/src")).unwrap();
+        std::fs::write(
+            repo_dir.join("packages/sec/src/auth.rs"),
+            "pub fn check() {\n    let unused = 1;\n}\n",
+        )
+        .unwrap();
+
+        let sarif_out = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "uirapia",
+                        "rules": [{
+                            "id": "SEC-WARN",
+                            "help": { "text": "Use constant-time comparison." },
+                            "properties": { "cwe": ["CWE-208"], "reachability": "reachable" }
+                        }]
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": "SEC-WARN",
+                        "level": "warning",
+                        "message": { "text": "Non-constant-time token check" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/auth.rs" },
+                                "region": { "startLine": 2, "startColumn": 5 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "SEC-NOTE",
+                        "level": "note",
+                        "message": { "text": "Advisory audit note" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/auth.rs" },
+                                "region": { "startLine": 1 }
+                            }
+                        }]
+                    }
+                ]
+            }]
+        })
+        .to_string();
+        std::fs::write(repo_dir.join("packages/sec/findings.sarif"), &sarif_out).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sarif-annotations-ci",
+  steps: [
+    step("sarif-scan", {
+      workdir: "packages/sec",
+      distiller: "sarif",
+      command: ["cat", "findings.sarif"]
+    })
+  ]
+});"#,
+        )
+        .unwrap();
+
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let head_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        #[derive(Clone)]
+        struct SarifMockState {
+            sha: String,
+            created: Arc<Mutex<Vec<(u64, Value)>>>,
+            patches: Arc<Mutex<Vec<(u64, Value)>>>,
+            comments: Arc<Mutex<Vec<Value>>>,
+        }
+
+        let st = SarifMockState {
+            sha: head_sha,
+            created: Arc::new(Mutex::new(vec![])),
+            patches: Arc::new(Mutex::new(vec![])),
+            comments: Arc::new(Mutex::new(vec![])),
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/sarif-pr/pulls",
+                get(|State(s): State<SarifMockState>| async move {
+                    Json(serde_json::json!([{
+                        "number": 7,
+                        "title": "SARIF annotations PR",
+                        "head": { "sha": s.sha, "ref": "feat/sarif" },
+                        "user": { "login": "fike" }
+                    }]))
+                }),
+            )
+            .route(
+                "/repos/acme/sarif-pr",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/sarif-pr/branches/main",
+                get(|State(s): State<SarifMockState>| async move {
+                    Json(serde_json::json!({ "name": "main", "commit": { "sha": s.sha } }))
+                }),
+            )
+            .route(
+                "/repos/acme/sarif-pr/tags",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/sarif-pr/check-runs",
+                post(
+                    |State(s): State<SarifMockState>, Json(v): Json<Value>| async move {
+                        let mut created = s.created.lock().await;
+                        let id = (created.len() as u64) + 2001;
+                        created.push((id, v));
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/sarif-pr/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/sarif-pr/check-runs/{id}",
+                patch(
+                    |State(s): State<SarifMockState>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     Json(v): Json<Value>| async move {
+                        s.patches.lock().await.push((id, v));
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/sarif-pr/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/sarif-pr/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/sarif-pr/issues/{pr}/comments",
+                get(|| async { Json(serde_json::json!([])) }).post(
+                    |State(s): State<SarifMockState>, Json(v): Json<Value>| async move {
+                        s.comments.lock().await.push(v);
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": 11,
+                                "html_url": "https://github.com/acme/sarif-pr/pull/7#issuecomment-11"
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/sarif-pr".into()],
+                token: Some("pat_sarif".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(true);
+
+        poller.poll_repo("acme/sarif-pr").await.unwrap();
+
+        let patches = st.patches.lock().await;
+        // Both overall Check Run (`Sumex CI (Checks API)`) and per-step Check Run (`Sumex CI / sarif-scan`)
+        // must complete with `conclusion: "success"` and normalized inline annotations.
+        for check_name in ["Sumex CI (Checks API)", "Sumex CI / sarif-scan"] {
+            let check = patches
+                .iter()
+                .rfind(|(_, v)| v["name"] == check_name)
+                .map(|(_, v)| v)
+                .unwrap_or_else(|| panic!("missing completed check run {check_name}"));
+            assert_eq!(check["status"], "completed");
+            assert_eq!(check["conclusion"], "success");
+            let anns = check["output"]["annotations"]
+                .as_array()
+                .expect("expected inline annotations on passed SARIF check run");
+            assert_eq!(anns.len(), 2);
+            assert_eq!(anns[0]["path"], "packages/sec/src/auth.rs");
+            assert_eq!(anns[0]["start_line"], 2);
+            assert_eq!(anns[0]["annotation_level"], "warning");
+            assert!(anns[0]["message"].as_str().unwrap().contains("CWE-208"));
+            assert_eq!(anns[1]["path"], "packages/sec/src/auth.rs");
+            assert_eq!(anns[1]["start_line"], 1);
+            assert_eq!(anns[1]["annotation_level"], "notice");
+        }
+
+        let comments = st.comments.lock().await;
+        assert_eq!(comments.len(), 1);
+        let body = comments[0]["body"].as_str().unwrap();
+        assert!(body.contains("packages/sec/src/auth.rs"));
+        assert!(body.contains("Non-constant-time token check"));
     }
 }
