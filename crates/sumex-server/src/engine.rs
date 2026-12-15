@@ -524,13 +524,16 @@ impl SumexEngine {
                 let step = dag.step_by_id(&step_id).unwrap().clone();
                 let upstream_inputs = dag.upstream_interface_inputs(&step.id);
                 let key_inputs = sumex_core::ActionKeyInputs {
+                    repo_id: &sub.repo_id,
                     step_id: &step.id,
                     command: &step.command,
                     workdir: &step.workdir,
                     self_inputs: &step.inputs,
                     upstream_inputs: &upstream_inputs,
+                    outputs: &step.outputs,
+                    env_vars: &[],
                 };
-                let action_key = file_index.compute_scoped_action_key(&key_inputs);
+                let action_key = file_index.compute_scoped_action_key(&key_inputs)?;
                 let all_deps_passed = !step.depends_on.is_empty()
                     && dag
                         .transitive_dependencies(&step.id)
@@ -1780,13 +1783,18 @@ export default definePipeline({{
         let dag = evaluate_pipeline_ts(&pipeline).unwrap();
         let step = dag.step_by_id("gate").unwrap();
         let upstream_inputs = dag.upstream_interface_inputs(&step.id);
-        let action_key = probe_index.compute_scoped_action_key(&sumex_core::ActionKeyInputs {
-            step_id: &step.id,
-            command: &step.command,
-            workdir: &step.workdir,
-            self_inputs: &step.inputs,
-            upstream_inputs: &upstream_inputs,
-        });
+        let action_key = probe_index
+            .compute_scoped_action_key(&sumex_core::ActionKeyInputs {
+                repo_id: "mem",
+                step_id: &step.id,
+                command: &step.command,
+                workdir: &step.workdir,
+                self_inputs: &step.inputs,
+                upstream_inputs: &upstream_inputs,
+                outputs: &step.outputs,
+                env_vars: &[],
+            })
+            .unwrap();
 
         let actor = AuditActor {
             kind: "HUMAN".into(),
