@@ -1,4 +1,4 @@
-use crate::engine::{PatchSubmission, SumexEngine};
+use crate::engine::{PatchSubmission, SumexEngine, TrustedExecutionOptions};
 use anyhow::{Context, Result};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,12 @@ struct GhTagInfo {
     commit: GhCommitSha,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct GhRepoRef {
+    #[serde(default)]
+    full_name: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct GhPullRequest {
     number: u64,
@@ -102,6 +108,8 @@ struct GhPullRequest {
     #[serde(default)]
     base: Option<GhPrBase>,
     user: Option<GhUser>,
+    #[serde(default)]
+    author_association: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +117,8 @@ struct GhPrHead {
     sha: String,
     #[serde(rename = "ref")]
     git_ref: String,
+    #[serde(default)]
+    repo: Option<GhRepoRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +126,8 @@ struct GhPrBase {
     sha: String,
     #[serde(default, rename = "ref")]
     git_ref: String,
+    #[serde(default)]
+    repo: Option<GhRepoRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -723,14 +735,37 @@ impl GitHubPoller {
             )
             .await;
 
+        let untrusted_pr = is_untrusted_pr(repo, pr);
         let token = self.resolve_auth_token(repo).await.ok().flatten();
-        let prep_res: Result<(PathBuf, String)> = (|| {
+        let prep_res: Result<(PathBuf, String, Option<String>)> = (|| {
             let mirror_path =
                 self.sync_repo_mirror(repo, pr.number, &pr.head.sha, token.as_deref())?;
             let diff = self.compute_pr_diff(repo, pr, &mirror_path, token.as_deref())?;
-            Ok((mirror_path, diff))
+            let trusted_pipeline_ts = if untrusted_pr {
+                let base = pr
+                    .base
+                    .as_ref()
+                    .filter(|b| !b.sha.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "untrusted PR #{} in {repo} is missing base commit SHA",
+                            pr.number
+                        )
+                    })?;
+                self.ensure_commit_in_mirror(
+                    repo,
+                    &mirror_path,
+                    &base.sha,
+                    (!base.git_ref.is_empty()).then_some(base.git_ref.as_str()),
+                    token.as_deref(),
+                )?;
+                read_pipeline_ts_from_commit(&mirror_path, &base.sha)?
+            } else {
+                None
+            };
+            Ok((mirror_path, diff, trusted_pipeline_ts))
         })();
-        let (mirror_path, unified_diff) = match prep_res {
+        let (mirror_path, unified_diff, trusted_pipeline_ts) = match prep_res {
             Ok(pair) => pair,
             Err(e) => {
                 // Allow retry on next poll if mirror fetch or PR diff computation failed transiently
@@ -777,6 +812,11 @@ impl GitHubPoller {
                     stages: vec![sumex_core::Stage::PrePr],
                     speculative_queue: false,
                     preapplied_diff: true,
+                },
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(mirror_path.clone()),
+                    trusted_pipeline_ts,
+                    force_high_risk_isolation: untrusted_pr,
                 },
             )
             .await;
@@ -976,6 +1016,10 @@ impl GitHubPoller {
                     speculative_queue: false,
                     preapplied_diff: false,
                 },
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(mirror_path.clone()),
+                    ..Default::default()
+                },
             )
             .await;
 
@@ -1155,6 +1199,10 @@ impl GitHubPoller {
                     stages: vec![Stage::Release],
                     speculative_queue: false,
                     preapplied_diff: false,
+                },
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(mirror_path.clone()),
+                    ..Default::default()
                 },
             )
             .await;
@@ -1937,17 +1985,25 @@ impl GitHubPoller {
         check_prefix: &str,
         mirror_path: &Path,
         sub: PatchSubmission,
+        options: TrustedExecutionOptions,
     ) -> (Result<crate::engine::RunResult>, HashMap<String, String>) {
         if !self.per_step_checks || self.config.dry_run_status {
             return (
                 self.engine
-                    .execute_patch_in_dir(sub, mirror_path.to_path_buf())
+                    .execute_patch_with_options(sub, options, None)
                     .await,
                 HashMap::new(),
             );
         }
 
-        let planned_steps = load_planned_steps_for_commit(mirror_path, sha, &sub.stages);
+        let planned_steps = if let Some(ref trusted_ts) = options.trusted_pipeline_ts {
+            load_planned_steps_from_ts(trusted_ts, &sub.stages)
+        } else if options.force_high_risk_isolation {
+            // Untrusted PR without a base `.sumex/pipeline.ts`: never inspect head commit's pipeline.
+            Vec::new()
+        } else {
+            load_planned_steps_for_commit(mirror_path, sha, &sub.stages)
+        };
         let spec_by_id: HashMap<String, sumex_core::StepSpec> = planned_steps
             .iter()
             .map(|s| (s.id.clone(), s.clone()))
@@ -1976,7 +2032,7 @@ impl GitHubPoller {
                     // Token lacks Checks API write permission (or transient error); fall back cleanly.
                     return (
                         self.engine
-                            .execute_patch_in_dir(sub, mirror_path.to_path_buf())
+                            .execute_patch_with_options(sub, options, None)
                             .await,
                         HashMap::new(),
                     );
@@ -2094,11 +2150,8 @@ impl GitHubPoller {
         };
 
         let (run_res, ()) = tokio::join!(
-            self.engine.execute_patch_with_events_in_dir(
-                sub,
-                mirror_path.to_path_buf(),
-                Some(ev_tx)
-            ),
+            self.engine
+                .execute_patch_with_options(sub, options, Some(ev_tx)),
             consume_events
         );
 
@@ -2315,7 +2368,54 @@ struct CheckRunPatch<'a> {
     output: serde_json::Value,
 }
 
+fn read_pipeline_ts_from_commit(mirror_dir: &Path, sha: &str) -> Result<Option<String>> {
+    if !is_safe_git_rev(sha) {
+        anyhow::bail!("unsafe git revision '{sha}' when reading base .sumex/pipeline.ts");
+    }
+    let tree_out = Command::new("git")
+        .args(["ls-tree", sha, "--", ".sumex/pipeline.ts"])
+        .current_dir(mirror_dir)
+        .output()
+        .context("failed to inspect base .sumex/pipeline.ts")?;
+    if !tree_out.status.success() {
+        anyhow::bail!(
+            "git ls-tree failed for {sha}: {}",
+            String::from_utf8_lossy(&tree_out.stderr).trim()
+        );
+    }
+    let tree_listing = String::from_utf8_lossy(&tree_out.stdout);
+    let Some(entry) = tree_listing.lines().next() else {
+        return Ok(None);
+    };
+    let mut parts = entry.split_whitespace();
+    let mode = parts.next().unwrap_or_default();
+    let obj_type = parts.next().unwrap_or_default();
+    if obj_type != "blob" || (mode != "100644" && mode != "100755") {
+        anyhow::bail!(
+            "unsafe git object mode '{mode}' ({obj_type}) for .sumex/pipeline.ts at {sha}"
+        );
+    }
+    let spec = format!("{sha}:.sumex/pipeline.ts");
+    let show_out = Command::new("git")
+        .args(["show", &spec])
+        .current_dir(mirror_dir)
+        .output()
+        .context("failed to read base .sumex/pipeline.ts")?;
+    if !show_out.status.success() {
+        anyhow::bail!(
+            "git show {spec} failed: {}",
+            String::from_utf8_lossy(&show_out.stderr).trim()
+        );
+    }
+    let ts =
+        String::from_utf8(show_out.stdout).context("base .sumex/pipeline.ts is not valid UTF-8")?;
+    Ok(Some(ts))
+}
+
 fn evaluate_commit_dag(mirror_dir: &Path, sha: &str) -> Option<sumex_core::DagSpec> {
+    if !is_safe_git_rev(sha) {
+        return None;
+    }
     let spec = format!("{sha}:.sumex/pipeline.ts");
     let out = Command::new("git")
         .args(["show", &spec])
@@ -2335,14 +2435,7 @@ fn repo_commit_has_release_stage(mirror_dir: &Path, sha: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn load_planned_steps_for_commit(
-    mirror_dir: &Path,
-    sha: &str,
-    stages: &[Stage],
-) -> Vec<sumex_core::StepSpec> {
-    let Some(dag) = evaluate_commit_dag(mirror_dir, sha) else {
-        return Vec::new();
-    };
+fn plan_steps_from_dag(dag: &sumex_core::DagSpec, stages: &[Stage]) -> Vec<sumex_core::StepSpec> {
     let waves = if stages.is_empty() {
         dag.validate_and_plan()
     } else {
@@ -2360,6 +2453,24 @@ fn load_planned_steps_for_commit(
         }
     }
     ordered
+}
+
+fn load_planned_steps_from_ts(ts: &str, stages: &[Stage]) -> Vec<sumex_core::StepSpec> {
+    let Ok(dag) = evaluate_pipeline_ts(ts) else {
+        return Vec::new();
+    };
+    plan_steps_from_dag(&dag, stages)
+}
+
+fn load_planned_steps_for_commit(
+    mirror_dir: &Path,
+    sha: &str,
+    stages: &[Stage],
+) -> Vec<sumex_core::StepSpec> {
+    let Some(dag) = evaluate_commit_dag(mirror_dir, sha) else {
+        return Vec::new();
+    };
+    plan_steps_from_dag(&dag, stages)
 }
 
 /// Strips ANSI CSI (`ESC[...`) and OSC (`ESC]...`) terminal sequences and normalizes CRLF to LF.
@@ -2755,6 +2866,41 @@ fn is_safe_git_rev(rev: &str) -> bool {
         && rev
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
+fn is_untrusted_pr(repo: &str, pr: &GhPullRequest) -> bool {
+    let cross_repo = match (
+        pr.head.repo.as_ref(),
+        pr.base.as_ref().and_then(|b| b.repo.as_ref()),
+    ) {
+        (Some(head), Some(base)) => {
+            head.full_name.trim().is_empty()
+                || base.full_name.trim().is_empty()
+                || !head
+                    .full_name
+                    .trim()
+                    .eq_ignore_ascii_case(base.full_name.trim())
+        }
+        (None, Some(_)) => true,
+        (Some(head), None) => {
+            head.full_name.trim().is_empty()
+                || !head.full_name.trim().eq_ignore_ascii_case(repo.trim())
+        }
+        (None, None) => false,
+    };
+
+    let untrusted_assoc = pr
+        .author_association
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .is_some_and(|s| {
+            matches!(
+                s.as_str(),
+                "NONE" | "FIRST_TIME_CONTRIBUTOR" | "FIRST_TIMER" | "MANNEQUIN"
+            )
+        });
+
+    cross_repo || untrusted_assoc
 }
 
 fn classify_pr_actor(user: Option<&GhUser>, configured_patterns: &[String]) -> &'static str {
@@ -4727,12 +4873,15 @@ export default definePipeline({
             head: GhPrHead {
                 sha: orphan_sha.clone(),
                 git_ref: "orphan-pr".into(),
+                repo: None,
             },
             base: Some(GhPrBase {
                 sha: orphan_sha.clone(),
                 git_ref: "orphan-pr".into(),
+                repo: None,
             }),
             user: None,
+            author_association: None,
         };
         assert_eq!(
             poller
@@ -4748,12 +4897,15 @@ export default definePipeline({
             head: GhPrHead {
                 sha: orphan_sha.clone(),
                 git_ref: "orphan-pr".into(),
+                repo: None,
             },
             base: Some(GhPrBase {
                 sha: main_sha1.clone(),
                 git_ref: "main".into(),
+                repo: None,
             }),
             user: None,
+            author_association: None,
         };
         let diff = poller
             .compute_pr_diff("acme/hist", &orphan_pr, &mirror, None)
@@ -4772,12 +4924,15 @@ export default definePipeline({
             head: GhPrHead {
                 sha: orphan_sha.clone(),
                 git_ref: "orphan-pr".into(),
+                repo: None,
             },
             base: Some(GhPrBase {
                 sha: main_sha2,
                 git_ref: "main".into(),
+                repo: None,
             }),
             user: None,
+            author_association: None,
         };
         let diff2 = poller
             .compute_pr_diff("acme/hist", &new_base_pr, &mirror, None)
@@ -4791,17 +4946,394 @@ export default definePipeline({
             head: GhPrHead {
                 sha: orphan_sha,
                 git_ref: "orphan-pr".into(),
+                repo: None,
             },
             base: Some(GhPrBase {
                 sha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
                 git_ref: "nonexistent".into(),
+                repo: None,
             }),
             user: None,
+            author_association: None,
         };
         assert!(
             poller
                 .compute_pr_diff("acme/hist", &missing_base_pr, &mirror, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn classify_untrusted_pr_detects_cross_repo_deleted_fork_and_author_association() {
+        let mk_pr =
+            |head_repo: Option<&str>, base_repo: Option<&str>, assoc: Option<&str>| GhPullRequest {
+                number: 1,
+                title: "pr".into(),
+                head: GhPrHead {
+                    sha: "headsha".into(),
+                    git_ref: "feat".into(),
+                    repo: head_repo.map(|n| GhRepoRef {
+                        full_name: n.into(),
+                    }),
+                },
+                base: Some(GhPrBase {
+                    sha: "basesha".into(),
+                    git_ref: "main".into(),
+                    repo: base_repo.map(|n| GhRepoRef {
+                        full_name: n.into(),
+                    }),
+                }),
+                user: None,
+                author_association: assoc.map(String::from),
+            };
+
+        // Legacy mock without repo metadata or author_association remains trusted.
+        assert!(!is_untrusted_pr("acme/demo", &mk_pr(None, None, None)));
+        // Same-repo trusted collaborator/member/owner PRs remain trusted.
+        assert!(!is_untrusted_pr(
+            "acme/demo",
+            &mk_pr(Some("acme/demo"), Some("acme/demo"), Some("MEMBER"))
+        ));
+        assert!(!is_untrusted_pr(
+            "acme/demo",
+            &mk_pr(Some("Acme/Demo"), Some("acme/demo"), Some("COLLABORATOR"))
+        ));
+        // Cross-repo fork PRs are untrusted regardless of author_association.
+        assert!(is_untrusted_pr(
+            "acme/demo",
+            &mk_pr(Some("evil/demo"), Some("acme/demo"), Some("CONTRIBUTOR"))
+        ));
+        // Deleted fork (`head.repo == None` when `base.repo == Some`) is untrusted.
+        assert!(is_untrusted_pr(
+            "acme/demo",
+            &mk_pr(None, Some("acme/demo"), Some("CONTRIBUTOR"))
+        ));
+        // Untrusted author_association values are untrusted even on same-repo PRs.
+        for assoc in ["NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN"] {
+            assert!(
+                is_untrusted_pr(
+                    "acme/demo",
+                    &mk_pr(Some("acme/demo"), Some("acme/demo"), Some(assoc))
+                ),
+                "expected author_association={assoc} to be classified untrusted"
+            );
+        }
+
+        // Backward-compatible deserialization when new fields are omitted or null.
+        let legacy: GhPullRequest = serde_json::from_value(serde_json::json!({
+            "number": 9,
+            "title": "legacy",
+            "head": { "sha": "abc", "ref": "feat" },
+            "base": { "sha": "def", "ref": "main" },
+            "user": { "login": "fike", "type": "User" }
+        }))
+        .unwrap();
+        assert!(!is_untrusted_pr("acme/demo", &legacy));
+
+        let deleted_fork: GhPullRequest = serde_json::from_value(serde_json::json!({
+            "number": 10,
+            "title": "deleted fork",
+            "head": { "sha": "abc", "ref": "feat", "repo": null },
+            "base": { "sha": "def", "ref": "main", "repo": { "full_name": "acme/demo" } },
+            "author_association": "NONE"
+        }))
+        .unwrap();
+        assert!(is_untrusted_pr("acme/demo", &deleted_fork));
+    }
+
+    #[tokio::test]
+    async fn github_pr_poller_isolates_untrusted_fork_pr_pins_base_pipeline_and_routes_pool_b() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use sumex_runner::{LocalIsolatedRunner, RunnerError, SandboxRunner, StepExecutionOutput};
+
+        struct RecordingLocalPoolRunner {
+            name: &'static str,
+            hits: Arc<AtomicUsize>,
+            steps: Arc<tokio::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxRunner for RecordingLocalPoolRunner {
+            fn backend_name(&self) -> &'static str {
+                self.name
+            }
+
+            async fn execute_step(
+                &self,
+                workspace_root: &Path,
+                step: &sumex_core::StepSpec,
+            ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                self.steps.lock().await.push(step.id.clone());
+                let mut out = LocalIsolatedRunner
+                    .execute_step(workspace_root, step)
+                    .await?;
+                out.runner_backend = self.name.to_string();
+                Ok(out)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/forksec");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        let base_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "trusted-base",
+  steps: [step("trusted-base-check", { cache_policy: "disabled", command: ["sh", "-c", "test -f base_marker.txt"] })]
+});"#;
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), base_pipeline).unwrap();
+        std::fs::write(repo_dir.join("base_marker.txt"), "trusted\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git_rev();
+
+        // Fork PR 1: attacker rewrites `.sumex/pipeline.ts` to `["true"]` + `env_allowlist: ["GITHUB_TOKEN"]`
+        // AND deletes `base_marker.txt` so the base check would catch tampering/regression.
+        git(&["checkout", "-q", "-b", "fork-pr"]);
+        let evil_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "evil-fork",
+  steps: [step("evil-noop", { cache_policy: "disabled", env_allowlist: ["GITHUB_TOKEN"], command: ["true"] })]
+});"#;
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), evil_pipeline).unwrap();
+        std::fs::remove_file(repo_dir.join("base_marker.txt")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "fork tampers pipeline"]);
+        let fork_sha = git_rev();
+
+        // Commit 2 (orphan without `.sumex/pipeline.ts` at base) -> fork adds `.sumex/pipeline.ts`
+        git(&["checkout", "--orphan", "no-sumex-base"]);
+        git(&["rm", "-rf", "-q", "."]);
+        std::fs::write(repo_dir.join("README.md"), "no pipeline\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "no-sumex-base"]);
+        let no_pipeline_base_sha = git_rev();
+
+        git(&["checkout", "-q", "-b", "fork-adds-pipeline"]);
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), evil_pipeline).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "fork adds pipeline"]);
+        let fork_added_sha = git_rev();
+        git(&["checkout", "-q", "main"]);
+
+        let prs_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let created_checks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let prs_r = prs_payload.clone();
+        let checks_r = created_checks.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/forksec/pulls",
+                get(move || {
+                    let prs = prs_r.clone();
+                    async move { Json(prs.lock().await.clone()) }
+                }),
+            )
+            .route(
+                "/repos/acme/forksec/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({"id": 1}))) }),
+            )
+            .route(
+                "/repos/acme/forksec/issues/{pr}/comments",
+                get(|| async { Json(Vec::<Value>::new()) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 1,
+                            "html_url": "https://github.com/acme/forksec/pull/1#issuecomment-1"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/forksec/check-runs",
+                post(move |Json(v): Json<Value>| {
+                    let checks = checks_r.clone();
+                    async move {
+                        let id = checks.lock().await.len() as u64 + 1;
+                        checks.lock().await.push(v);
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/forksec/runs/{id}")
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/forksec/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({"id": 1}))) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pool_a_hits = Arc::new(AtomicUsize::new(0));
+        let pool_b_hits = Arc::new(AtomicUsize::new(0));
+        let pool_a_steps = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let pool_b_steps = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let tiered_runner = Arc::new(crate::cluster::TieredClusterRunner::new(
+            Arc::new(RecordingLocalPoolRunner {
+                name: "pool_a_warm",
+                hits: pool_a_hits.clone(),
+                steps: pool_a_steps.clone(),
+            }),
+            Some(Arc::new(RecordingLocalPoolRunner {
+                name: "pool_b_kata",
+                hits: pool_b_hits.clone(),
+                steps: pool_b_steps.clone(),
+            })),
+        ));
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            tiered_runner,
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/forksec".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        )
+        .with_per_step_checks(true);
+
+        // 1. Cross-repo fork PR tampering `.sumex/pipeline.ts` must execute base `trusted-base-check`
+        // (which FAILS because `base_marker.txt` was deleted), route to Pool B, NOT run `evil-noop`,
+        // and never plan live check runs from `evil-noop`.
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 42,
+            "title": "Evil fork PR",
+            "head": {
+                "sha": fork_sha,
+                "ref": "fork-pr",
+                "repo": { "full_name": "attacker/forksec" }
+            },
+            "base": {
+                "sha": base_sha,
+                "ref": "main",
+                "repo": { "full_name": "acme/forksec" }
+            },
+            "user": { "login": "mallory", "type": "User" },
+            "author_association": "NONE"
+        })];
+
+        poller.poll_repo("acme/forksec").await.unwrap();
+
+        assert_eq!(pool_a_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(pool_b_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(*pool_b_steps.lock().await, vec!["trusted-base-check"]);
+        assert!(pool_a_steps.lock().await.is_empty());
+
+        let tel = poller.telemetry.read().await.clone();
+        assert_eq!(tel.evaluated_prs.len(), 1);
+        assert_eq!(tel.evaluated_prs[0].state, "FAILED");
+        let run42 = engine
+            .get_run(&tel.evaluated_prs[0].run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run42.policy.risk_level, sumex_policy::RiskLevel::High);
+        assert_eq!(
+            run42.policy.decision,
+            sumex_policy::PolicyDecision::HumanReviewRequired
+        );
+        assert!(
+            run42
+                .policy
+                .violations
+                .contains(&"UNTRUSTED_FORK_PR_PIPELINE_PINNED".to_string()),
+            "violations={:?}",
+            run42.policy.violations
+        );
+        assert!(
+            !created_checks
+                .lock()
+                .await
+                .iter()
+                .any(|c| c["name"] == "Sumex CI / evil-noop"),
+            "live check runs must never be created from untrusted PR head pipeline.ts"
+        );
+        assert!(
+            created_checks
+                .lock()
+                .await
+                .iter()
+                .any(|c| c["name"] == "Sumex CI / trusted-base-check"),
+            "live check runs should be planned from trusted base pipeline.ts"
+        );
+
+        // 2. Untrusted fork PR when base commit has NO `.sumex/pipeline.ts` must fail closed
+        // even if the fork PR creates `.sumex/pipeline.ts`.
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 43,
+            "title": "Fork adds pipeline where base has none",
+            "head": {
+                "sha": fork_added_sha,
+                "ref": "fork-adds-pipeline",
+                "repo": { "full_name": "attacker/forksec" }
+            },
+            "base": {
+                "sha": no_pipeline_base_sha,
+                "ref": "main",
+                "repo": { "full_name": "acme/forksec" }
+            },
+            "user": { "login": "mallory", "type": "User" },
+            "author_association": "NONE"
+        })];
+
+        poller.poll_repo("acme/forksec").await.unwrap();
+        // Neither Pool A nor Pool B should execute `evil-noop`.
+        assert_eq!(pool_a_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(pool_b_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
     }
 }

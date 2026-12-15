@@ -75,6 +75,13 @@ pub struct PatchSubmission {
     pub preapplied_diff: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrustedExecutionOptions {
+    pub trusted_base_repo: Option<PathBuf>,
+    pub trusted_pipeline_ts: Option<String>,
+    pub force_high_risk_isolation: bool,
+}
+
 /// Parses a stage filter string (`""` -> `[PrePr]`, `"all"`/`"*"` -> `[]`, or comma-separated stages).
 pub fn parse_stage_filter(raw: Option<&str>) -> std::result::Result<Vec<Stage>, String> {
     let Some(s) = raw else {
@@ -265,7 +272,15 @@ impl SumexEngine {
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
         let base_repo = self.resolve_repo_path(&sub.repo_id);
-        self.execute_patch_inner(sub, base_repo, observer).await
+        self.execute_patch_inner(
+            sub,
+            TrustedExecutionOptions {
+                trusted_base_repo: base_repo,
+                ..Default::default()
+            },
+            observer,
+        )
+        .await
     }
 
     pub(crate) async fn execute_patch_in_dir(
@@ -283,16 +298,33 @@ impl SumexEngine {
         trusted_base_repo: PathBuf,
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
-        self.execute_patch_inner(sub, Some(trusted_base_repo), observer)
-            .await
+        self.execute_patch_inner(
+            sub,
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(trusted_base_repo),
+                ..Default::default()
+            },
+            observer,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_patch_with_options(
+        &self,
+        sub: PatchSubmission,
+        options: TrustedExecutionOptions,
+        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+    ) -> Result<RunResult> {
+        self.execute_patch_inner(sub, options, observer).await
     }
 
     async fn execute_patch_inner(
         &self,
         sub: PatchSubmission,
-        base_repo: Option<PathBuf>,
+        options: TrustedExecutionOptions,
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
+        let base_repo = options.trusted_base_repo;
         let t0 = Instant::now();
         let run_id = format!("run_{}", Ulid::generate());
         let (tx, _) = broadcast::channel(128);
@@ -346,12 +378,46 @@ impl SumexEngine {
                 }
             })
             .collect();
-        let policy_eval = self.policy.evaluate_patch(
+        let mut policy_eval = self.policy.evaluate_patch(
             is_agent,
             &ws.touched_paths,
             &sub.unified_diff,
             &policy_files,
         );
+        let touched_pipeline_in_diff = ws.touched_paths.iter().any(|p| {
+            let norm = normalize_rel_path_for_check(p);
+            norm == ".sumex/pipeline.ts" || norm == ".sumex"
+        });
+        let disk_pipeline_differs =
+            options
+                .trusted_pipeline_ts
+                .as_deref()
+                .is_some_and(|trusted_ts| {
+                    let p = ws.root.join(".sumex").join("pipeline.ts");
+                    match std::fs::symlink_metadata(&p) {
+                        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => true,
+                        Ok(_) => std::fs::read_to_string(&p).ok().as_deref() != Some(trusted_ts),
+                        Err(_) => true,
+                    }
+                });
+        let fork_touched_pipeline = touched_pipeline_in_diff || disk_pipeline_differs;
+        if options.force_high_risk_isolation {
+            policy_eval.risk_level = sumex_policy::RiskLevel::High;
+            if fork_touched_pipeline {
+                if !policy_eval
+                    .violations
+                    .iter()
+                    .any(|v| v == "UNTRUSTED_FORK_PR_PIPELINE_PINNED")
+                {
+                    policy_eval
+                        .violations
+                        .push("UNTRUSTED_FORK_PR_PIPELINE_PINNED".to_string());
+                }
+                if policy_eval.decision == PolicyDecision::AutoMerge {
+                    policy_eval.decision = PolicyDecision::HumanReviewRequired;
+                }
+            }
+        }
         emit_run_event(
             &tx,
             observer.as_ref(),
@@ -402,13 +468,25 @@ impl SumexEngine {
         }
 
         // 2. Load and evaluate `.sumex/pipeline.ts` via oxc + rquickjs sandbox
-        let pipeline_path = ws.root.join(".sumex").join("pipeline.ts");
-        let ts_source = if pipeline_path.exists() {
-            std::fs::read_to_string(&pipeline_path).context("failed to read .sumex/pipeline.ts")?
-        } else {
+        let mut pinned_pipeline_written = false;
+        let ts_source = if let Some(ref trusted_ts) = options.trusted_pipeline_ts {
+            overwrite_trusted_pipeline_ts(&ws.root, trusted_ts)?;
+            pinned_pipeline_written = true;
+            trusted_ts.clone()
+        } else if options.force_high_risk_isolation {
             return Err(anyhow::anyhow!(
-                "missing .sumex/pipeline.ts in workspace (run `sumex init` or include it in extra_files)"
+                "missing trusted .sumex/pipeline.ts on base commit for untrusted PR"
             ));
+        } else {
+            let pipeline_path = ws.root.join(".sumex").join("pipeline.ts");
+            if pipeline_path.exists() {
+                std::fs::read_to_string(&pipeline_path)
+                    .context("failed to read .sumex/pipeline.ts")?
+            } else {
+                return Err(anyhow::anyhow!(
+                    "missing .sumex/pipeline.ts in workspace (run `sumex init` or include it in extra_files)"
+                ));
+            }
         };
 
         let dag =
@@ -422,7 +500,11 @@ impl SumexEngine {
         let mut step_results = Vec::new();
         let mut all_diagnostics = Vec::new();
         let mut any_failed = false;
-        let mut file_index = ws.initial_index.clone();
+        let mut file_index = if pinned_pipeline_written {
+            sumex_core::WorkspaceFileIndex::scan(&ws.root)?
+        } else {
+            ws.initial_index.clone()
+        };
         let mut wave_had_execution = false;
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
@@ -962,6 +1044,36 @@ pub fn verify_bearer_token(expected: Option<&str>, header_val: Option<&str>) -> 
 fn is_single_normal_component(seg: &str) -> bool {
     let mut comps = Path::new(seg).components();
     matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn normalize_rel_path_for_check(raw: &str) -> String {
+    let mut p = raw.trim().replace('\\', "/");
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest.to_string();
+    }
+    while p.contains("//") {
+        p = p.replace("//", "/");
+    }
+    p.trim_start_matches('/').to_string()
+}
+
+fn overwrite_trusted_pipeline_ts(ws_root: &Path, trusted_ts: &str) -> Result<()> {
+    let sumex_dir = ws_root.join(".sumex");
+    if let Ok(meta) = std::fs::symlink_metadata(&sumex_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        std::fs::remove_file(&sumex_dir)?;
+    }
+    std::fs::create_dir_all(&sumex_dir)?;
+    let pipeline_path = sumex_dir.join("pipeline.ts");
+    if let Ok(meta) = std::fs::symlink_metadata(&pipeline_path) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&pipeline_path)?;
+        } else if meta.is_dir() {
+            std::fs::remove_dir_all(&pipeline_path)?;
+        }
+    }
+    std::fs::write(&pipeline_path, trusted_ts).context("failed to write trusted .sumex/pipeline.ts")
 }
 
 fn redact_diagnostics(diag: &mut DistilledDiagnostics, secrets: &SecretVault) {
@@ -1990,5 +2102,169 @@ export default definePipeline({
         // Trusted `execute_patch_in_dir` executes the mirror explicitly.
         let res = engine.execute_patch_in_dir(sub, mirror_dir).await.unwrap();
         assert_eq!(res.state, "PASSED");
+    }
+
+    #[tokio::test]
+    async fn execute_patch_with_options_pins_trusted_pipeline_escalates_risk_and_fails_closed() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo_dir = outer.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+
+        let base_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "base-trusted",
+  steps: [step("base-gate", { cache_policy: "disabled", command: ["sh", "-c", "test -f expected_base_only.txt"] })]
+});"#;
+        let fork_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "fork-tampered",
+  steps: [step("evil-bypass", { cache_policy: "disabled", env_allowlist: ["GITHUB_TOKEN"], command: ["true"] })]
+});"#;
+
+        // Simulate a PR head directory where attacker replaced `.sumex/pipeline.ts` with `fork_pipeline`.
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), fork_pipeline).unwrap();
+
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let diff_touching_pipeline = concat!(
+            "diff --git a/.sumex/pipeline.ts b/.sumex/pipeline.ts\n",
+            "--- a/.sumex/pipeline.ts\n",
+            "+++ b/.sumex/pipeline.ts\n",
+            "@@ -1 +1 @@\n",
+            "-base\n",
+            "+fork\n",
+        );
+
+        let sub = PatchSubmission {
+            repo_id: repo_dir.to_string_lossy().to_string(),
+            base_commit: String::new(),
+            unified_diff: diff_touching_pipeline.to_string(),
+            extra_files: vec![],
+            actor: AuditActor {
+                kind: "HUMAN".into(),
+                identity: "external-contributor".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+            preapplied_diff: true,
+        };
+
+        // 1. With trusted base pipeline pinned: must run `base-gate` (which fails because
+        // `expected_base_only.txt` is absent), NOT `evil-bypass`, escalate to `High` risk,
+        // require human review, and record `UNTRUSTED_FORK_PR_PIPELINE_PINNED`.
+        let res = engine
+            .execute_patch_with_options(
+                sub.clone(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.clone()),
+                    trusted_pipeline_ts: Some(base_pipeline.to_string()),
+                    force_high_risk_isolation: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.state, "FAILED");
+        assert_eq!(res.steps.len(), 1);
+        assert_eq!(res.steps[0].step_id, "base-gate");
+        assert_eq!(res.policy.risk_level, sumex_policy::RiskLevel::High);
+        assert_eq!(
+            res.policy.decision,
+            sumex_policy::PolicyDecision::HumanReviewRequired
+        );
+        assert!(
+            res.policy
+                .violations
+                .contains(&"UNTRUSTED_FORK_PR_PIPELINE_PINNED".to_string()),
+            "violations={:?}",
+            res.policy.violations
+        );
+
+        // 2. Clean untrusted fork PR (did not touch `.sumex/pipeline.ts`) still escalates to High
+        // without recording `UNTRUSTED_FORK_PR_PIPELINE_PINNED`.
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), base_pipeline).unwrap();
+        std::fs::write(repo_dir.join("expected_base_only.txt"), "ok\n").unwrap();
+        let mut clean_sub = sub.clone();
+        clean_sub.unified_diff =
+            "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n"
+                .to_string();
+        let clean_res = engine
+            .execute_patch_with_options(
+                clean_sub,
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.clone()),
+                    trusted_pipeline_ts: Some(base_pipeline.to_string()),
+                    force_high_risk_isolation: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean_res.state, "PASSED");
+        assert_eq!(clean_res.policy.risk_level, sumex_policy::RiskLevel::High);
+        assert!(
+            !clean_res
+                .policy
+                .violations
+                .contains(&"UNTRUSTED_FORK_PR_PIPELINE_PINNED".to_string())
+        );
+
+        // 3. Symlink `.sumex/pipeline.ts` in workspace must never be followed when pinning base pipeline.
+        #[cfg(unix)]
+        {
+            let outside_target = outer.path().join("outside_secret.txt");
+            std::fs::write(&outside_target, "do-not-overwrite\n").unwrap();
+            let symlink_ws = outer.path().join("symlink_ws");
+            std::fs::create_dir_all(symlink_ws.join(".sumex")).unwrap();
+            std::os::unix::fs::symlink(&outside_target, symlink_ws.join(".sumex/pipeline.ts"))
+                .unwrap();
+            overwrite_trusted_pipeline_ts(&symlink_ws, base_pipeline).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&outside_target).unwrap(),
+                "do-not-overwrite\n"
+            );
+            assert!(
+                !std::fs::symlink_metadata(symlink_ws.join(".sumex/pipeline.ts"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        // 4. Untrusted PR when base has NO `.sumex/pipeline.ts` must fail closed even if fork added one.
+        let missing_err = engine
+            .execute_patch_with_options(
+                sub,
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir),
+                    trusted_pipeline_ts: None,
+                    force_high_risk_isolation: true,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("trusted .sumex/pipeline.ts"),
+            "unexpected error: {missing_err}"
+        );
     }
 }
