@@ -24,6 +24,41 @@ const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const VIRTUAL_NODES_PER_WORKER: usize = 64;
 const FETCH_BATCH_SIZE: usize = 128;
 
+/// Formats an HTTP endpoint URL (`http://<host>:<port>`), bracketing IPv6 literals.
+pub fn format_http_endpoint(host_or_ip: &str, port: u16) -> String {
+    let trimmed = host_or_ip.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        let addr = std::net::SocketAddr::new(ip, port);
+        return format!("http://{addr}");
+    }
+    if unbracketed.contains(':') {
+        format!("http://[{unbracketed}]:{port}")
+    } else {
+        format!("http://{unbracketed}:{port}")
+    }
+}
+
+/// Formats an HTTP endpoint URL from a bound `SocketAddr`, mapping unspecified
+/// `0.0.0.0` / `::` addresses to loopback (`127.0.0.1` / `[::1]`) and bracketing IPv6.
+pub fn socket_addr_to_http_endpoint(addr: std::net::SocketAddr) -> String {
+    let resolved = match addr {
+        std::net::SocketAddr::V4(v4) if v4.ip().is_unspecified() => std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            v4.port(),
+        ),
+        std::net::SocketAddr::V6(v6) if v6.ip().is_unspecified() => std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            v6.port(),
+        ),
+        other => other,
+    };
+    format!("http://{resolved}")
+}
+
 /// Consistent hash ring mapping `repo_id` onto preferred remote workers.
 #[derive(Debug, Clone, Default)]
 pub struct ConsistentHashRing {
@@ -2040,7 +2075,7 @@ impl K8sSandboxPoolRunner {
         &self,
         pod_ip: &str,
     ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
-        let endpoint = format!("http://{pod_ip}:{}", self.cfg.worker_port);
+        let endpoint = format_http_endpoint(pod_ip, self.cfg.worker_port);
         let mut last_err = String::new();
         for _ in 0..8 {
             match Endpoint::from_shared(endpoint.clone())
@@ -4602,5 +4637,119 @@ mod tests {
             .unwrap();
         assert_eq!(lease.worker_id, "worker-scaled");
         assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn k8s_sandbox_connects_to_ipv6_pod_ip_endpoint() {
+        let Ok(w_listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let w_port = w_listener.local_addr().unwrap().port();
+        let w_dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "kata-ipv6".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            1,
+        ));
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(|| async { Json(json!({ "metadata": { "name": "claim" } })) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(|| async {
+                    Json(json!({
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": "kata-ipv6", "podIPs": ["::1"] }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                delete(|| async { Json(json!({ "status": "Success" })) }),
+            );
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        let srv_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                ca_cert_pem: None,
+                worker_port: w_port,
+                control_plane_advertise_url: "http://[::1]:50051".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap();
+
+        let out = k8s
+            .execute_step(ws_dir.path(), &mk_test_step("v6", vec!["printf", "v6-ok"]))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"v6-ok");
+    }
+
+    #[test]
+    fn format_http_endpoint_and_socket_addr_bracket_ipv6_consistently() {
+        assert_eq!(
+            format_http_endpoint("10.42.0.12", 50052),
+            "http://10.42.0.12:50052"
+        );
+        assert_eq!(
+            format_http_endpoint("fd00::12", 50052),
+            "http://[fd00::12]:50052"
+        );
+        assert_eq!(
+            format_http_endpoint("[fd00::12]", 50052),
+            "http://[fd00::12]:50052"
+        );
+        assert_eq!(
+            format_http_endpoint("fe80::1%eth0", 50052),
+            "http://[fe80::1%eth0]:50052"
+        );
+        assert_eq!(
+            format_http_endpoint("worker-0.sumex.svc", 50052),
+            "http://worker-0.sumex.svc:50052"
+        );
+        assert_eq!(
+            socket_addr_to_http_endpoint("0.0.0.0:50051".parse().unwrap()),
+            "http://127.0.0.1:50051"
+        );
+        assert_eq!(
+            socket_addr_to_http_endpoint("[::]:50051".parse().unwrap()),
+            "http://[::1]:50051"
+        );
+        assert_eq!(
+            socket_addr_to_http_endpoint("[2001:db8::5]:50051".parse().unwrap()),
+            "http://[2001:db8::5]:50051"
+        );
     }
 }

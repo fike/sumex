@@ -319,12 +319,7 @@ fn default_advertise_url(explicit: Option<String>, grpc_addr: SocketAddr) -> Str
     {
         return url;
     }
-    let host = if grpc_addr.ip().is_unspecified() {
-        "127.0.0.1".to_string()
-    } else {
-        grpc_addr.ip().to_string()
-    };
-    format!("http://{host}:{}", grpc_addr.port())
+    sumex_server::cluster::socket_addr_to_http_endpoint(grpc_addr)
 }
 
 fn should_expose_worker_registry(runner: &RunnerBackend) -> bool {
@@ -685,6 +680,37 @@ mod tests {
         assert!(
             !redacted.contains(&eval_tok),
             "eval_api_key was not redacted"
+        );
+    }
+
+    #[test]
+    fn default_advertise_url_brackets_ipv6_and_resolves_unspecified() {
+        assert_eq!(
+            default_advertise_url(
+                Some("http://cp.internal:50051".into()),
+                "0.0.0.0:50051".parse().unwrap()
+            ),
+            "http://cp.internal:50051"
+        );
+        assert_eq!(
+            default_advertise_url(Some("   ".into()), "0.0.0.0:50051".parse().unwrap()),
+            "http://127.0.0.1:50051"
+        );
+        assert_eq!(
+            default_advertise_url(None, "10.0.0.10:50051".parse().unwrap()),
+            "http://10.0.0.10:50051"
+        );
+        assert_eq!(
+            default_advertise_url(None, "[::]:50051".parse().unwrap()),
+            "http://[::1]:50051"
+        );
+        assert_eq!(
+            default_advertise_url(None, "[::1]:50051".parse().unwrap()),
+            "http://[::1]:50051"
+        );
+        assert_eq!(
+            default_advertise_url(None, "[2001:db8::42]:50051".parse().unwrap()),
+            "http://[2001:db8::42]:50051"
         );
     }
 }

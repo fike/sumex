@@ -144,23 +144,26 @@ fn resolve_worker_id(explicit: Option<String>) -> String {
     format!("worker-{}", Ulid::generate().to_string().to_lowercase())
 }
 
-fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {
+fn resolve_advertise_endpoint_with_pod_ip(
+    explicit: Option<String>,
+    pod_ip: Option<String>,
+    listen_addr: SocketAddr,
+) -> String {
     if let Some(ep) = explicit
         && !ep.trim().is_empty()
     {
         return ep;
     }
-    if let Ok(pod_ip) = std::env::var("POD_IP")
+    if let Some(pod_ip) = pod_ip
         && !pod_ip.trim().is_empty()
     {
-        return format!("http://{}:{}", pod_ip.trim(), listen_addr.port());
+        return sumex_server::cluster::format_http_endpoint(&pod_ip, listen_addr.port());
     }
-    let ip = if listen_addr.ip().is_unspecified() {
-        "127.0.0.1".to_string()
-    } else {
-        listen_addr.ip().to_string()
-    };
-    format!("http://{ip}:{}", listen_addr.port())
+    sumex_server::cluster::socket_addr_to_http_endpoint(listen_addr)
+}
+
+fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {
+    resolve_advertise_endpoint_with_pod_ip(explicit, std::env::var("POD_IP").ok(), listen_addr)
 }
 
 async fn connect_registry_client(
@@ -504,6 +507,50 @@ mod tests {
         );
         let fallback = resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap());
         assert!(fallback.ends_with(":50059"));
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(None, None, "[::]:50059".parse().unwrap()),
+            "http://[::1]:50059"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                None,
+                "[2001:db8::9]:50059".parse().unwrap()
+            ),
+            "http://[2001:db8::9]:50059"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("fd00:10:244::5".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://[fd00:10:244::5]:50052"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("[fd00:10:244::5]".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://[fd00:10:244::5]:50052"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("10.42.0.8".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://10.42.0.8:50052"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("   ".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://127.0.0.1:50052"
+        );
     }
 
     #[test]
