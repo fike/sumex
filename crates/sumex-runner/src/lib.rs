@@ -313,6 +313,50 @@ impl SandboxRunner for EnvOverlayRunner {
     }
 }
 
+const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "SUMEX_AUTH_TOKEN",
+    "SUMEX_EVAL_API_KEY",
+    "SUMEX_K8S_TOKEN",
+    "SUMEX_K8S_TOKEN_FILE",
+    "SUMEX_SECRETS_FILE",
+    "SUMEX_GITHUB_TOKEN",
+    "SUMEX_GITHUB_APP_PRIVATE_KEY",
+    "SUMEX_GITHUB_APP_ID",
+    "SUMEX_GITHUB_APP_INSTALLATION_ID",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+];
+
+const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
+    "SUMEX_SECRET_",
+    "SUMEX_GITHUB_",
+    "SUMEX_K8S_",
+    "SUMEX_EVAL_",
+    "DYLD_",
+];
+
+/// Returns `true` if `key` is a sensitive Control Plane secret, credential, or dynamic-linker
+/// variable that must never be exposed via `step.env_allowlist`.
+fn is_denied_allowlist_env_var(key: &str) -> bool {
+    let normalized = key.trim().to_ascii_uppercase();
+    if normalized.is_empty() || normalized.contains('=') || normalized.contains('\0') {
+        return true;
+    }
+    DENIED_ALLOWLIST_ENV_VARS
+        .iter()
+        .any(|denied| normalized == *denied)
+        || DENIED_ALLOWLIST_ENV_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+}
+
 fn build_step_env(
     step: &StepSpec,
     extra_env: &BTreeMap<String, String>,
@@ -335,6 +379,9 @@ fn build_step_env(
         env.insert(k.clone(), v.clone());
     }
     for key in &step.env_allowlist {
+        if is_denied_allowlist_env_var(key) {
+            continue;
+        }
         if let Some(val) = lookup(key) {
             if key == "MAVEN_OPTS"
                 && let Some(extra_maven) = extra_env.get("MAVEN_OPTS")
@@ -687,6 +734,90 @@ mod tests {
         assert!(proc_env.contains_key("npm_config_cache"));
         assert!(proc_env.contains_key("MAVEN_OPTS"));
         assert!(proc_env.contains_key("CARGO_TARGET_DIR"));
+    }
+
+    #[test]
+    fn build_step_env_blocks_sensitive_vars_case_insensitively_and_preserves_safe_vars() {
+        let mut step = mk_step(vec!["echo"], 1000);
+        let denied_cases = [
+            "GITHUB_TOKEN",
+            "github_token",
+            "GitHub_Token",
+            "  GITHUB_TOKEN  ",
+            "GH_TOKEN",
+            "gh_token",
+            "SUMEX_AUTH_TOKEN",
+            "sumex_auth_token",
+            "SUMEX_EVAL_API_KEY",
+            "SUMEX_EVAL_CUSTOM",
+            "sumex_eval_endpoint",
+            "SUMEX_K8S_TOKEN",
+            "SUMEX_K8S_TOKEN_FILE",
+            "SUMEX_K8S_CUSTOM",
+            "sumex_k8s_namespace",
+            "SUMEX_SECRETS_FILE",
+            "SUMEX_SECRET_DEPLOY_KEY",
+            "sumex_secret_prod",
+            "SUMEX_GITHUB_TOKEN",
+            "SUMEX_GITHUB_APP_PRIVATE_KEY",
+            "SUMEX_GITHUB_APP_ID",
+            "SUMEX_GITHUB_APP_INSTALLATION_ID",
+            "SUMEX_GITHUB_POLL_SECS",
+            "sumex_github_custom",
+            "OPENAI_API_KEY",
+            "openai_api_key",
+            "ANTHROPIC_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "LD_PRELOAD",
+            "ld_preload",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "dyld_library_path",
+            "",
+            "   ",
+            "BAD=VAR",
+            "BAD\0VAR",
+        ];
+        let safe_cases = [
+            "CARGO_TARGET_DIR",
+            "SUMEX_PAGES_REMOTE",
+            "SUMEX_PAGES_BRANCH",
+            "SSH_AUTH_SOCK",
+            "SUMEX_GIT_AUTHOR_NAME",
+            "SUMEX_GIT_AUTHOR_EMAIL",
+        ];
+
+        step.env_allowlist = denied_cases
+            .iter()
+            .chain(safe_cases.iter())
+            .map(|k| (*k).to_string())
+            .collect();
+
+        let env = build_step_env(&step, &BTreeMap::new(), |k| {
+            let trimmed = k.trim();
+            if trimmed.eq_ignore_ascii_case("PATH") {
+                Some("/usr/bin".to_string())
+            } else {
+                Some(format!("val-for-{trimmed}"))
+            }
+        });
+
+        for denied in denied_cases {
+            assert!(
+                !env.contains_key(denied),
+                "sensitive variable '{denied}' must be blocked from step.env_allowlist"
+            );
+        }
+        for safe in safe_cases {
+            assert_eq!(
+                env.get(safe).map(String::as_str),
+                Some(format!("val-for-{safe}").as_str()),
+                "safe allowlist variable '{safe}' should pass through"
+            );
+        }
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
     }
 
     #[tokio::test]
