@@ -185,6 +185,22 @@ kataPool:
   cacheSizeLimit: 2Gi
   tmpSizeLimit: 1Gi
   networkPolicyManagement: Managed
+  networkPolicy:
+    extraEgress: []
+  offlineCache:
+    enabled: false
+    mountPath: /var/cache/sumex-offline
+    cargoHome: /var/lib/sumex-worker/.cargo
+    cargoOffline: true
+    existingClaim: ""
+    subPath: ""
+    readOnly: true
+    imageVolume:
+      image: ""
+      pullPolicy: IfNotPresent
+  extraInitContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
   resources:
     requests:
       cpu: 500m

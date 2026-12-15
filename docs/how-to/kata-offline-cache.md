@@ -1,0 +1,111 @@
+# Pool B Offline Dependency Caches & Cargo Workspace Hydration
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+Zero-trust **Pool B** Kata microVM Pods (`kataPool.enabled=true`) execute untrusted PR diffs and release builds with `automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, and a `Managed` Kubernetes `NetworkPolicy` that blocks public internet `:443` egress. Unlike GitHub Actions `actions/cache` or `Swatinem/rust-cache`—which unpack mutable cache tarballs into disposable VMs that still have outbound internet access—Sumex keeps shared dependency artifacts read-only and stages per-Pod writable unpack directories on the ephemeral `emptyDir` (`/var/lib/sumex-worker`).
+
+See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), [Docker Compose, Multi-Tier Kubernetes & Helm](./distributed-kubernetes.md), and the [Glossary of Sumex Terms](../reference/glossary.md) for background on `Pool B` and `L1 CAS`.
+
+---
+
+## 1. How `kataPool.offlineCache` Works Inside Kata Pods
+
+When `kataPool.offlineCache.enabled=true`, `deploy/helm/sumex/templates/kata-sandbox.yaml` wires three coordinated pieces with zero `hostPath` coupling:
+
+1. **Read-only shared cache mount:** Mounts either a portable PVC (`kataPool.offlineCache.existingClaim`) or an OCI Image Volume (`kataPool.offlineCache.imageVolume.image`) read-only at `/var/cache/sumex-offline` inside both the `initContainer` and `sumex-worker`.
+2. **Non-root credential-free `stage-offline-cache` `initContainer` (`runAsUser: 10001`):**
+   - Creates writable `$CARGO_HOME/registry/src` and `$CARGO_HOME/git` on the Pod's ephemeral `l1-cas` `emptyDir` (`/var/lib/sumex-worker/.cargo`).
+   - Symlinks read-only `registry/index`, `registry/cache`, and (when present) `git/db` from the shared cache into `$CARGO_HOME`.
+   - Writes `$CARGO_HOME/config.toml` with `[net]\noffline = true` (when `kataPool.offlineCache.cargoOffline=true`).
+3. **Matching `CARGO_HOME` in `sumex-worker`:** Sets `CARGO_HOME=/var/lib/sumex-worker/.cargo` on the `sumex-worker` container so `ToolchainCacheLayout` / step environment forwarding passes the exact staged path to every `cargo` step while keeping `registry/src` and `.package-cache` writable on `emptyDir`.
+
+---
+
+## 2. Three Portable Multi-Node Offline Cache Patterns
+
+Choose the pattern that matches your cluster storage and registry infrastructure.
+
+### Pattern 1 — Shared `RWX`/`ROX` PVC + Hydration `CronJob`
+
+Use a `ReadWriteMany` (or `ReadOnlyMany` snapshot) PVC mounted via `kataPool.offlineCache.existingClaim`, populated periodically from a trusted build Pod or `CronJob` running [`deploy/scripts/hydrate-cargo-cache.sh`](https://github.com/fike/sumex/blob/main/deploy/scripts/hydrate-cargo-cache.sh):
+
+```bash
+./deploy/scripts/hydrate-cargo-cache.sh \
+  --repo-root /workspace/repo \
+  --cargo-home /mnt/cargo-cache
+```
+
+Why `hydrate-cargo-cache.sh` matters for multi-workspace repositories:
+
+- **Primary + Secondary Cargo Workspaces:** Hydrates both root `Cargo.toml`/`Cargo.lock` and every secondary Cargo workspace discovered via `**/Cargo.lock` paired with a sibling `Cargo.toml` (for example, `fuzz/Cargo.toml` + `fuzz/Cargo.lock`), while pruning `target/`, `.git/`, `node_modules/`, `.sumex-data/`, `.site-dist/`, and `.cargo/`.
+- **Pipeline References & Overrides:** Also parses `--manifest-path` arguments from `.sumex/pipeline.ts` and accepts repeatable `--manifest-path <PATH>` CLI flags, invoking `cargo fetch --locked --manifest-path <PATH>` directly without shell interpolation.
+- **Inspection & Dry Run:** Supports `--list-manifests` and `--dry-run` (plus `--offline` for sealed verification).
+
+Enable the PVC cache in Helm:
+
+```bash
+helm upgrade --install sumex ./deploy/helm/sumex \
+  --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.existingClaim=sumex-cargo-cache-rwx
+```
+
+### Pattern 2 — Kubernetes OCI `ImageVolume` (`KEP-4639`)
+
+On Kubernetes clusters supporting OCI Image Volumes, bake the hydrated `CARGO_HOME` tree (created via `hydrate-cargo-cache.sh --cargo-home /cache/cargo`) into an immutable OCI artifact and let kubelet pull and cache it locally on every node—eliminating `RWX` storage dependencies completely:
+
+```bash
+helm upgrade --install sumex ./deploy/helm/sumex \
+  --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.imageVolume.image=ghcr.io/your-org/sumex-cargo-cache:v1.0.0 \
+  --set kataPool.offlineCache.imageVolume.pullPolicy=IfNotPresent
+```
+
+### Pattern 3 — Internal Registry Mirror Proxy (`kataPool.networkPolicy.extraEgress`)
+
+When offline pre-hydration cannot cover all ecosystems or dynamic dependency graphs, keep public internet `:443` blocked while permitting Kata Pods to reach an internal caching mirror proxy (such as an in-cluster Crate/Go/npm/Maven proxy):
+
+```yaml
+kataPool:
+  enabled: true
+  networkPolicy:
+    extraEgress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: artifact-proxy
+        ports:
+          - protocol: TCP
+            port: 8443
+  offlineCache:
+    enabled: true
+    existingClaim: sumex-cargo-config
+    cargoOffline: false
+```
+
+Setting `kataPool.offlineCache.cargoOffline: false` preserves custom `[source.crates-io]` mirror settings from your mounted `config.toml` without forcing `[net]\noffline = true`.
+
+---
+
+## 3. Extending Pool B for Additional Toolchains
+
+For Go (`GOMODCACHE`), Maven, or npm offline caches in Pool B Pods, attach additional init staging or read-only volumes with `kataPool.extraInitContainers`, `kataPool.extraVolumes`, and `kataPool.extraVolumeMounts`:
+
+```yaml
+kataPool:
+  enabled: true
+  extraVolumes:
+    - name: gomod-cache
+      persistentVolumeClaim:
+        claimName: sumex-gomod-cache-rox
+        readOnly: true
+  extraVolumeMounts:
+    - name: gomod-cache
+      mountPath: /var/lib/sumex-worker/toolchains/go-mod
+      readOnly: true
+```

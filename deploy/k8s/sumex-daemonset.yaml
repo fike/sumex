@@ -13,6 +13,11 @@ spec:
       labels:
         app: sumex-runner
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: sumex-runner
           image: ghcr.io/fike/sumex-server:v0.1.0
@@ -20,6 +25,10 @@ spec:
             - "--grpc-addr=0.0.0.0:50051"
             - "--http-addr=0.0.0.0:8080"
             - "--data-dir=/var/lib/sumex"
+            - "--runner=overlay"
+          env:
+            - name: TMPDIR
+              value: /tmp
           ports:
             - containerPort: 50051
               name: grpc
@@ -28,6 +37,7 @@ spec:
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 10001
             runAsGroup: 10001
@@ -40,6 +50,8 @@ spec:
               mountPath: /dev/fuse
             - name: sumex-cas
               mountPath: /var/lib/sumex
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: dev-kvm
           hostPath:
@@ -49,7 +61,12 @@ spec:
           hostPath:
             path: /dev/fuse
             type: CharDevice
+        # Uses fsGroup-managed emptyDir by default so non-root UID 10001 never hits EACCES.
+        # For persistent node disk, pre-create /var/lib/sumex owned by 10001:10001 on the node
+        # (`install -d -m 0750 -o 10001 -g 10001 /var/lib/sumex`) and mount hostPath type: Directory.
         - name: sumex-cas
-          hostPath:
-            path: /var/lib/sumex
-            type: DirectoryOrCreate
+          emptyDir:
+            sizeLimit: 20Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi

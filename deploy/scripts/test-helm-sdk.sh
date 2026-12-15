@@ -64,6 +64,14 @@ grep -q -- "--runner=hybrid" <<< "$DEFAULT_YAML"
 
 FULL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set controlPlane.runner=cluster \
+  --set controlPlane.clusterPool=gpu-warm \
+  --set controlPlane.gc.intervalSecs=1200000 \
+  --set controlPlane.gc.maxAgeSecs=6048000 \
+  --set 'controlPlane.github.repos[0]=org/repo' \
+  --set controlPlane.github.pollSecs=1200000 \
+  --set controlPlane.github.existingSecret=gh-secret \
+  --set controlPlane.github.appId=1234567 \
+  --set controlPlane.github.appInstallationId=45123456 \
   --set kataPool.enabled=true \
   --set workerPool.autoscaling.keda.enabled=true \
   --set networkPolicy.enabled=true \
@@ -135,6 +143,9 @@ def assert_tmp_mount(pod_spec, container, label):
 assert not any(d.get("kind") == "PodDisruptionBudget" for d in default_docs), "PDB should be disabled by default"
 assert not any(d.get("kind") == "NetworkPolicy" for d in default_docs), "NetworkPolicy should be disabled by default"
 default_cp = find_doc(default_docs, "Deployment", "sumex-control-plane")
+assert default_cp["spec"].get("strategy", {}).get("type") == "Recreate", (
+    "control-plane with persistence.enabled=true must use Recreate strategy to avoid RWO Multi-Attach deadlock"
+)
 assert_tmp_mount(default_cp["spec"]["template"]["spec"], default_cp["spec"]["template"]["spec"]["containers"][0], "default control-plane")
 default_worker = find_doc(default_docs, "Deployment", "sumex-worker-warm")
 assert default_worker["spec"]["template"]["spec"].get("automountServiceAccountToken") is False, "default worker automountServiceAccountToken must be false"
@@ -145,10 +156,25 @@ cp = find_doc(full_docs, "Deployment", "sumex-control-plane")
 cp_pod = cp["spec"]["template"]["spec"]
 cp_ctr = cp_pod["containers"][0]
 assert_tmp_mount(cp_pod, cp_ctr, "full control-plane")
+cp_args = cp_ctr.get("args", [])
+assert "--cluster-pool=gpu-warm" in cp_args, f"expected controlPlane.clusterPool wired in args: {cp_args}"
+assert "--gc-interval-secs=1200000" in cp_args, f"gc.intervalSecs rendered unexpectedly (scientific notation?): {cp_args}"
+assert "--gc-max-age-secs=6048000" in cp_args, f"gc.maxAgeSecs rendered unexpectedly (scientific notation?): {cp_args}"
+assert "--github-poll-secs=1200000" in cp_args, f"github.pollSecs rendered unexpectedly: {cp_args}"
+assert "--github-app-id=1234567" in cp_args, f"github.appId rendered unexpectedly: {cp_args}"
+assert "--github-app-installation-id=45123456" in cp_args, f"github.appInstallationId rendered unexpectedly: {cp_args}"
+assert not any("e+" in a.lower() for a in cp_args if a.startswith("--")), f"scientific notation detected in args: {cp_args}"
+cp_vols = {v["name"]: v for v in cp_pod.get("volumes", [])}
+gh_vol = cp_vols.get("github-app-key", {}).get("secret", {})
+assert gh_vol.get("defaultMode") == 0o440, f"github-app-key defaultMode must be 0440 (288), got: {gh_vol}"
 assert env_map(cp_ctr)["SUMEX_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
     "name": "my-auth",
     "key": "auth-token",
 }, "control-plane SUMEX_AUTH_TOKEN secretKeyRef mismatch"
+
+role = find_doc(full_docs, "Role", "sumex-control-plane")
+role_resources = sorted(r for rule in role.get("rules", []) for r in rule.get("resources", []))
+assert role_resources == ["pods", "sandboxclaims"], f"RBAC role must strictly allow pods and sandboxclaims, got: {role_resources}"
 
 worker = find_doc(full_docs, "Deployment", "sumex-worker-warm")
 worker_pod = worker["spec"]["template"]["spec"]
@@ -165,6 +191,14 @@ assert worker_auth.get("name") == "my-auth" and worker_auth.get("key") == "auth-
 )
 
 kata = find_doc(full_docs, "SandboxTemplate", "sumex-kata-template")
+kata_egress_ports = {
+    (p.get("protocol"), p.get("port"))
+    for rule in kata["spec"]["networkPolicy"].get("egress", [])
+    for p in rule.get("ports", [])
+}
+assert ("UDP", 53) in kata_egress_ports and ("TCP", 53) in kata_egress_ports, (
+    f"Kata SandboxTemplate networkPolicy.egress missing DNS port 53: {kata_egress_ports}"
+)
 kata_pod = kata["spec"]["podTemplate"]["spec"]
 kata_ctr = kata_pod["containers"][0]
 assert kata_pod.get("automountServiceAccountToken") is False, "kata automountServiceAccountToken must be false"
@@ -266,7 +300,138 @@ if grep -qE "kind: PersistentVolumeClaim|worker-warm" <<< "$EPHEMERAL_YAML"; the
   exit 1
 fi
 
-echo "[5/5] Testing values.schema.json rejection on invalid values..."
+OVERLAY_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=overlay \
+  --set controlPlane.hybrid.localBackend=overlay \
+  --set workerPool.runner=overlay)"
+grep -q -- "--runner=overlay" <<< "$OVERLAY_YAML"
+grep -q -- "--hybrid-local-backend=overlay" <<< "$OVERLAY_YAML"
+
+K8S_SANDBOX_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=k8s-sandbox \
+  --set kataPool.enabled=true)"
+grep -q -- "--runner=k8s-sandbox" <<< "$K8S_SANDBOX_YAML"
+
+# Issue #89: Portable Pool B Kata offlineCache (PVC existingClaim & OCI imageVolume) + extension hooks
+KATA_PVC_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.existingClaim=sumex-cargo-cache-rwx \
+  --set 'kataPool.networkPolicy.extraEgress[0].to[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=crate-mirror' \
+  --set 'kataPool.networkPolicy.extraEgress[0].ports[0].protocol=TCP' \
+  --set 'kataPool.networkPolicy.extraEgress[0].ports[0].port=8443' \
+  --set 'kataPool.extraInitContainers[0].name=custom-stage' \
+  --set 'kataPool.extraInitContainers[0].image=ghcr.io/fike/sumex-worker:v0.1.0' \
+  --set 'kataPool.extraVolumes[0].name=extra-kata-vol' \
+  --set 'kataPool.extraVolumes[0].emptyDir.sizeLimit=32Mi' \
+  --set 'kataPool.extraVolumeMounts[0].name=extra-kata-vol' \
+  --set 'kataPool.extraVolumeMounts[0].mountPath=/extra-kata')"
+
+KATA_IMG_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.imageVolume.image=ghcr.io/fike/cargo-offline-cache:v1.0.0)"
+
+python3 - "$KATA_PVC_YAML" "$KATA_IMG_YAML" <<'PY'
+import sys, yaml
+
+pvc_docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+img_docs = [d for d in yaml.safe_load_all(sys.argv[2]) if d]
+
+def get_kata(docs):
+    return next(d for d in docs if d.get("kind") == "SandboxTemplate")
+
+kata_pvc = get_kata(pvc_docs)
+assert "hostPath" not in yaml.safe_dump(kata_pvc), "Kata chart must remain portable with zero hostPath"
+egress = kata_pvc["spec"]["networkPolicy"]["egress"]
+assert any(
+    any(p.get("port") == 8443 for p in rule.get("ports", []))
+    for rule in egress
+), f"kataPool.networkPolicy.extraEgress missing from egress: {egress}"
+
+pvc_pod = kata_pvc["spec"]["podTemplate"]["spec"]
+inits = pvc_pod.get("initContainers", [])
+assert len(inits) == 2 and inits[0]["name"] == "stage-offline-cache" and inits[1]["name"] == "custom-stage", (
+    f"unexpected Kata initContainers: {[c.get('name') for c in inits]}"
+)
+stage = inits[0]
+stage_sc = stage.get("securityContext", {})
+assert stage_sc.get("runAsUser") == 10001 and stage_sc.get("runAsNonRoot") is True, f"stage-offline-cache must run as UID 10001: {stage_sc}"
+assert stage_sc.get("readOnlyRootFilesystem") is True
+assert not any("secretKeyRef" in str(e) for e in stage.get("env", [])), "stage-offline-cache must have zero credentials"
+stage_script = " ".join(stage.get("command", []))
+assert "registry/${sub}" in stage_script or "registry/" in stage_script
+assert "git/db" in stage_script
+assert "offline = true" in stage_script
+stage_env = {e["name"]: e["value"] for e in stage.get("env", [])}
+assert stage_env.get("CARGO_HOME") == "/var/lib/sumex-worker/.cargo"
+
+worker_ctr = pvc_pod["containers"][0]
+worker_env = {e["name"]: e.get("value") for e in worker_ctr.get("env", [])}
+assert worker_env.get("CARGO_HOME") == "/var/lib/sumex-worker/.cargo", f"sumex-worker missing CARGO_HOME env: {worker_env}"
+worker_mounts = {m["name"]: m for m in worker_ctr.get("volumeMounts", [])}
+assert worker_mounts.get("offline-cache", {}).get("readOnly") is True
+assert worker_mounts.get("extra-kata-vol", {}).get("mountPath") == "/extra-kata"
+pvc_vols = {v["name"]: v for v in pvc_pod.get("volumes", [])}
+assert pvc_vols["offline-cache"]["persistentVolumeClaim"]["claimName"] == "sumex-cargo-cache-rwx"
+assert pvc_vols["offline-cache"]["persistentVolumeClaim"]["readOnly"] is True
+assert "extra-kata-vol" in pvc_vols
+
+kata_img = get_kata(img_docs)
+img_vols = {v["name"]: v for v in kata_img["spec"]["podTemplate"]["spec"]["volumes"]}
+assert img_vols["offline-cache"]["image"] == {
+    "reference": "ghcr.io/fike/cargo-offline-cache:v1.0.0",
+    "pullPolicy": "IfNotPresent",
+}, f"unexpected imageVolume spec: {img_vols['offline-cache']}"
+PY
+
+KATA_SUBPATH_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.existingClaim=shared-cache \
+  --set kataPool.offlineCache.subPath=cargo \
+  --set kataPool.offlineCache.cargoOffline=false)"
+python3 - "$KATA_SUBPATH_YAML" "${TMP_DIR}" <<'PY'
+import os, subprocess, sys, yaml
+
+docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+tmp_root = sys.argv[2]
+kata = next(d for d in docs if d.get("kind") == "SandboxTemplate")
+pod = kata["spec"]["podTemplate"]["spec"]
+stage = pod["initContainers"][0]
+mounts = {m["name"]: m for m in stage["volumeMounts"]}
+assert mounts["offline-cache"].get("subPath") == "cargo"
+worker_mounts = {m["name"]: m for m in pod["containers"][0]["volumeMounts"]}
+assert worker_mounts["offline-cache"].get("subPath") == "cargo"
+stage_env = {e["name"]: e["value"] for e in stage["env"]}
+assert stage_env["SUMEX_CARGO_OFFLINE"] == "false"
+
+# Execute the rendered stage-offline-cache sh script against simulated directories
+sim_cache = os.path.join(tmp_root, "sim-ro-cache")
+sim_cargo_home = os.path.join(tmp_root, "sim-empty-dir", ".cargo")
+for rel in ("registry/index", "registry/cache", "git/db"):
+    os.makedirs(os.path.join(sim_cache, rel), exist_ok=True)
+with open(os.path.join(sim_cache, "registry/cache/sample.crate"), "wb") as fh:
+    fh.write(b"crate-bytes")
+script = stage["command"][2]
+env = os.environ.copy()
+env["CARGO_HOME"] = sim_cargo_home
+env["SUMEX_OFFLINE_CACHE_DIR"] = sim_cache
+env["SUMEX_CARGO_OFFLINE"] = "true"
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+assert os.path.islink(os.path.join(sim_cargo_home, "registry/index"))
+assert os.path.islink(os.path.join(sim_cargo_home, "registry/cache"))
+assert os.path.islink(os.path.join(sim_cargo_home, "git/db"))
+assert os.path.isdir(os.path.join(sim_cargo_home, "registry/src")) and not os.path.islink(os.path.join(sim_cargo_home, "registry/src"))
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_txt = fh.read()
+assert "[net]\noffline = true" in cfg_txt, f"unexpected config.toml: {cfg_txt!r}"
+PY
+
+echo "[5/5] Testing values.schema.json rejection on invalid values and raw K8s manifests..."
 if run_helm template sumex "$CHART_REL" --set controlPlane.runner=invalid-mode >/dev/null 2>&1; then
   echo "error: Helm accepted invalid controlPlane.runner value" >&2
   exit 1
@@ -275,5 +440,209 @@ if run_helm template sumex "$CHART_REL" --set workerPool.pdb.minAvailable=-1 >/d
   echo "error: Helm accepted invalid workerPool.pdb.minAvailable value" >&2
   exit 1
 fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.replicas=2 >/dev/null 2>&1; then
+  echo "error: Helm accepted controlPlane.replicas=2 (must be max 1)" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.runner=k8s-sandbox --set kataPool.enabled=false >/dev/null 2>&1; then
+  echo "error: Helm accepted controlPlane.runner=k8s-sandbox when kataPool.enabled=false" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.github.appId=12345 >/dev/null 2>&1; then
+  echo "error: Helm accepted controlPlane.github.appId without controlPlane.github.existingSecret" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.pool=INVALID_POOL >/dev/null 2>&1; then
+  echo "error: Helm accepted non-DNS-1123 workerPool.pool" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.clusterPool=Bad.Pool >/dev/null 2>&1; then
+  echo "error: Helm accepted non-DNS-1123 controlPlane.clusterPool" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.runner=firecracker >/dev/null 2>&1; then
+  echo "error: Helm accepted invalid workerPool.runner=firecracker" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.hybrid.localBackend=firecracker >/dev/null 2>&1; then
+  echo "error: Helm accepted invalid controlPlane.hybrid.localBackend=firecracker" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.drainTimeoutSecs=60 --set workerPool.terminationGracePeriodSeconds=30 >/dev/null 2>&1; then
+  echo "error: Helm accepted terminationGracePeriodSeconds < drainTimeoutSecs" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.offlineCache.enabled=true >/dev/null 2>&1; then
+  echo "error: Helm accepted kataPool.offlineCache.enabled=true without existingClaim or imageVolume.image" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.offlineCache.enabled=true --set kataPool.offlineCache.existingClaim=c1 --set kataPool.offlineCache.imageVolume.image=img:v1 >/dev/null 2>&1; then
+  echo "error: Helm accepted both kataPool.offlineCache.existingClaim and imageVolume.image simultaneously" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.offlineCache.enabled=true --set kataPool.offlineCache.existingClaim=c1 --set kataPool.offlineCache.cargoHome=/tmp/outside >/dev/null 2>&1; then
+  echo "error: Helm accepted kataPool.offlineCache.cargoHome outside /var/lib/sumex-worker" >&2
+  exit 1
+fi
+
+echo "[6/6] Testing deploy/scripts/hydrate-cargo-cache.sh secondary workspace discovery & offline hydration..."
+HYDRATE_SCRIPT="${ROOT_DIR}/deploy/scripts/hydrate-cargo-cache.sh"
+test -x "$HYDRATE_SCRIPT"
+
+FIXTURE_REPO="${TMP_DIR}/cargo-repo"
+mkdir -p "${FIXTURE_REPO}/src" "${FIXTURE_REPO}/fuzz/src" "${FIXTURE_REPO}/sub/pkg/src" "${FIXTURE_REPO}/target/debug" "${FIXTURE_REPO}/unpaired" "${FIXTURE_REPO}/space dir/sub/src" "${FIXTURE_REPO}/.sumex"
+
+cat > "${FIXTURE_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-root"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'pub fn root() {}\n' > "${FIXTURE_REPO}/src/lib.rs"
+cat > "${FIXTURE_REPO}/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-root"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/fuzz/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-fuzz"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'fn main() {}\n' > "${FIXTURE_REPO}/fuzz/src/main.rs"
+cat > "${FIXTURE_REPO}/fuzz/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-fuzz"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/space dir/sub/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-space"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'pub fn space() {}\n' > "${FIXTURE_REPO}/space dir/sub/src/lib.rs"
+cat > "${FIXTURE_REPO}/space dir/sub/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-space"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/sub/pkg/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-sub-pkg"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'pub fn sub() {}\n' > "${FIXTURE_REPO}/sub/pkg/src/lib.rs"
+cat > "${FIXTURE_REPO}/sub/pkg/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-sub-pkg"
+version = "0.1.0"
+EOF
+
+# Must be ignored (inside target/ or unpaired without Cargo.lock or pipeline reference)
+cat > "${FIXTURE_REPO}/target/debug/Cargo.toml" <<'EOF'
+[package]
+name = "ignored-target"
+version = "0.1.0"
+EOF
+printf 'version = 3\n' > "${FIXTURE_REPO}/target/debug/Cargo.lock"
+cat > "${FIXTURE_REPO}/unpaired/Cargo.toml" <<'EOF'
+[package]
+name = "ignored-unpaired"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/.sumex/pipeline.ts" <<'EOF'
+import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "hydrate-fixture",
+  steps: [
+    step("fuzz-check", { command: ["cargo", "check", "--manifest-path", "fuzz/Cargo.toml"] }),
+    step("sub-pkg", { command: ["cargo", "test", "--manifest-path=sub/pkg/Cargo.toml"] }),
+  ],
+});
+EOF
+
+MANIFEST_LIST="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --list-manifests)"
+grep -qx "Cargo.toml" <<< "$MANIFEST_LIST"
+grep -qx "fuzz/Cargo.toml" <<< "$MANIFEST_LIST"
+grep -qx "sub/pkg/Cargo.toml" <<< "$MANIFEST_LIST"
+grep -qx "space dir/sub/Cargo.toml" <<< "$MANIFEST_LIST"
+if grep -qE "target/|unpaired/" <<< "$MANIFEST_LIST"; then
+  echo "error: hydrate-cargo-cache.sh included target/ or unpaired Cargo.toml: $MANIFEST_LIST" >&2
+  exit 1
+fi
+
+DRY_OUT="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/dry-cargo" --offline --dry-run)"
+grep -q "cargo fetch --locked --offline --manifest-path" <<< "$DRY_OUT"
+grep -q "fuzz/Cargo.toml" <<< "$DRY_OUT"
+
+# Execute real offline hydration on zero-dep workspaces + secondary fuzz workspace
+"$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/real-cargo" --offline
+test -d "${TMP_DIR}/real-cargo"
+
+# Verify raw K8s manifests parity (#112)
+python3 - "${ROOT_DIR}/deploy/k8s/sumex-daemonset.yaml" "${ROOT_DIR}/deploy/k8s/sumex-multi-tier.yaml" <<'PY'
+import sys, yaml
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    ds = yaml.safe_load(fh)
+ds_pod = ds["spec"]["template"]["spec"]
+assert ds_pod.get("automountServiceAccountToken") is False, "DaemonSet automountServiceAccountToken must be false"
+assert ds_pod.get("securityContext", {}).get("fsGroup") == 10001, "DaemonSet fsGroup must be 10001"
+ds_vols = {v["name"]: v for v in ds_pod.get("volumes", [])}
+cas_vol = ds_vols.get("sumex-cas", {})
+assert "emptyDir" in cas_vol or cas_vol.get("hostPath", {}).get("type") != "DirectoryOrCreate", (
+    f"DaemonSet sumex-cas must avoid root-owned DirectoryOrCreate hostPath under runAsUser 10001: {cas_vol}"
+)
+ds_ctr = ds_pod["containers"][0]
+assert ds_ctr.get("securityContext", {}).get("runAsUser") == 10001
+assert ds_ctr.get("securityContext", {}).get("runAsNonRoot") is True
+assert any(a.startswith("--runner=") for a in ds_ctr.get("args", [])), (
+    f"DaemonSet must pass explicit --runner flag: {ds_ctr.get('args')}"
+)
+
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    mt_docs = [d for d in yaml.safe_load_all(fh) if d]
+mt_role = next(d for d in mt_docs if d.get("kind") == "Role")
+mt_res = sorted(r for rule in mt_role.get("rules", []) for r in rule.get("resources", []))
+assert mt_res == ["pods", "sandboxclaims"], f"multi-tier Role must allow only pods & sandboxclaims: {mt_res}"
+mt_cp = next(d for d in mt_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "sumex-control-plane")
+assert mt_cp["spec"].get("strategy", {}).get("type") == "Recreate", "multi-tier control-plane must use Recreate strategy"
+mt_kata = next(d for d in mt_docs if d.get("kind") == "SandboxTemplate")
+mt_ports = {
+    (p.get("protocol"), p.get("port"))
+    for rule in mt_kata["spec"]["networkPolicy"].get("egress", [])
+    for p in rule.get("ports", [])
+}
+assert ("UDP", 53) in mt_ports and ("TCP", 53) in mt_ports, (
+    f"multi-tier Kata networkPolicy.egress missing DNS 53: {mt_ports}"
+)
+for dep_name in ("sumex-worker-warm",):
+    w = next(d for d in mt_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == dep_name)
+    assert w["spec"]["template"]["spec"].get("automountServiceAccountToken") is False
+assert mt_kata["spec"]["podTemplate"]["spec"].get("automountServiceAccountToken") is False
+PY
 
 echo "All @sumex/sdk and Helm chart verification checks passed."

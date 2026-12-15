@@ -1,4 +1,7 @@
 {{- if .Values.workerPool.enabled -}}
+{{- if lt (int64 .Values.workerPool.terminationGracePeriodSeconds) (int64 .Values.workerPool.drainTimeoutSecs) -}}
+{{- fail "workerPool.terminationGracePeriodSeconds must be >= workerPool.drainTimeoutSecs" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,7 +13,7 @@ metadata:
     app.kubernetes.io/component: worker-pool
 spec:
   {{- if and (not .Values.workerPool.autoscaling.hpa.enabled) (not .Values.workerPool.autoscaling.keda.enabled) }}
-  replicas: {{ .Values.workerPool.replicas }}
+  replicas: {{ .Values.workerPool.replicas | int64 }}
   {{- end }}
   selector:
     matchLabels:
@@ -26,7 +29,7 @@ spec:
         app.kubernetes.io/component: worker-pool
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ .Values.workerPool.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ .Values.workerPool.terminationGracePeriodSeconds | int64 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -41,11 +44,11 @@ spec:
             - "--listen-addr=0.0.0.0:50052"
             - "--control-plane-url={{ include "sumex.controlPlaneGrpcUrl" . }}"
             - "--pool={{ .Values.workerPool.pool }}"
-            - "--max-slots={{ .Values.workerPool.maxSlots }}"
-            - "--drain-timeout-secs={{ .Values.workerPool.drainTimeoutSecs }}"
+            - "--max-slots={{ .Values.workerPool.maxSlots | int64 }}"
+            - "--drain-timeout-secs={{ .Values.workerPool.drainTimeoutSecs | int64 }}"
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner={{ .Values.workerPool.runner }}"
-            - "--heartbeat-secs={{ .Values.workerPool.heartbeatSecs }}"
+            - "--heartbeat-secs={{ .Values.workerPool.heartbeatSecs | int64 }}"
             {{- if .Values.workerPool.shareCargoTarget }}
             - "--share-cargo-target"
             {{- end }}

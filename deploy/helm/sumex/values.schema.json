@@ -6,10 +6,14 @@
       "type": "object",
       "required": ["runner", "service"],
       "properties": {
-        "replicas": { "type": "integer", "minimum": 1 },
+        "replicas": { "type": "integer", "minimum": 1, "maximum": 1 },
         "runner": {
           "type": "string",
           "enum": ["local", "overlay", "cluster", "hybrid", "k8s-sandbox"]
+        },
+        "clusterPool": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
         },
         "hybrid": {
           "type": "object",
@@ -17,6 +21,55 @@
             "localSlots": { "type": "integer", "minimum": 1 },
             "localBackend": { "type": "string", "enum": ["local", "overlay"] },
             "queueForAutoscaler": { "type": "boolean" }
+          }
+        },
+        "gc": {
+          "type": "object",
+          "properties": {
+            "intervalSecs": { "type": "integer", "minimum": 0 },
+            "maxAgeSecs": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "schedulerTickSecs": { "type": "integer", "minimum": 0 },
+        "github": {
+          "type": "object",
+          "properties": {
+            "repos": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "pollSecs": { "type": "integer", "minimum": 1 },
+            "perStepChecks": { "type": "boolean" },
+            "detailsBaseUrl": { "type": "string" },
+            "existingSecret": { "type": "string" },
+            "tokenKey": { "type": "string", "minLength": 1 },
+            "appId": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "integer", "minimum": 1 }
+              ]
+            },
+            "appInstallationId": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "integer", "minimum": 1 }
+              ]
+            },
+            "appPrivateKeyKey": { "type": "string", "minLength": 1 }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClass": { "type": "string" },
+            "accessModes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "enum": ["ReadWriteOnce", "ReadOnlyMany", "ReadWriteMany", "ReadWriteOncePod"]
+              }
+            },
+            "size": { "type": "string", "minLength": 1 }
           }
         },
         "auth": {
@@ -44,7 +97,14 @@
             "readOnlyRootFilesystem": { "type": "boolean" },
             "runAsNonRoot": { "type": "boolean" },
             "runAsUser": { "type": "integer", "minimum": 0 },
-            "runAsGroup": { "type": "integer", "minimum": 0 }
+            "runAsGroup": { "type": "integer", "minimum": 0 },
+            "capabilities": {
+              "type": "object",
+              "properties": {
+                "drop": { "type": "array", "items": { "type": "string" } },
+                "add": { "type": "array", "items": { "type": "string" } }
+              }
+            }
           }
         }
       }
@@ -54,8 +114,16 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "replicas": { "type": "integer", "minimum": 0 },
+        "pool": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+        },
         "runner": { "type": "string", "enum": ["local", "overlay"] },
         "maxSlots": { "type": "integer", "minimum": 1 },
+        "heartbeatSecs": { "type": "integer", "minimum": 1 },
+        "drainTimeoutSecs": { "type": "integer", "minimum": 0 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
+        "shareCargoTarget": { "type": "boolean" },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
         "extraEnv": { "type": "array", "items": { "type": "object" } },
@@ -115,7 +183,14 @@
             "readOnlyRootFilesystem": { "type": "boolean" },
             "runAsNonRoot": { "type": "boolean" },
             "runAsUser": { "type": "integer", "minimum": 0 },
-            "runAsGroup": { "type": "integer", "minimum": 0 }
+            "runAsGroup": { "type": "integer", "minimum": 0 },
+            "capabilities": {
+              "type": "object",
+              "properties": {
+                "drop": { "type": "array", "items": { "type": "string" } },
+                "add": { "type": "array", "items": { "type": "string" } }
+              }
+            }
           }
         }
       }
@@ -125,9 +200,39 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "warmReplicas": { "type": "integer", "minimum": 0 },
+        "runtimeClassName": { "type": "string", "minLength": 1 },
         "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
-        "tmpSizeLimit": { "type": "string", "minLength": 1 }
+        "tmpSizeLimit": { "type": "string", "minLength": 1 },
+        "networkPolicyManagement": { "type": "string", "enum": ["Managed", "Unmanaged"] },
+        "networkPolicy": {
+          "type": "object",
+          "properties": {
+            "extraEgress": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "offlineCache": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mountPath": { "type": "string", "minLength": 1 },
+            "cargoHome": { "type": "string", "minLength": 1 },
+            "cargoOffline": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "subPath": { "type": "string" },
+            "readOnly": { "type": "boolean" },
+            "imageVolume": {
+              "type": "object",
+              "properties": {
+                "image": { "type": "string" },
+                "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+              }
+            }
+          }
+        },
+        "extraInitContainers": { "type": "array", "items": { "type": "object" } },
+        "extraVolumes": { "type": "array", "items": { "type": "object" } },
+        "extraVolumeMounts": { "type": "array", "items": { "type": "object" } }
       }
     },
     "networkPolicy": {
@@ -166,5 +271,133 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "controlPlane": {
+            "type": "object",
+            "properties": {
+              "runner": { "const": "k8s-sandbox" }
+            },
+            "required": ["runner"]
+          }
+        },
+        "required": ["controlPlane"]
+      },
+      "then": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "enabled": { "const": true }
+            },
+            "required": ["enabled"]
+          }
+        },
+        "required": ["kataPool"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "controlPlane": {
+            "type": "object",
+            "properties": {
+              "github": {
+                "type": "object",
+                "properties": {
+                  "appId": {
+                    "anyOf": [
+                      { "type": "string", "minLength": 1 },
+                      { "type": "integer", "minimum": 1 }
+                    ]
+                  }
+                },
+                "required": ["appId"]
+              }
+            },
+            "required": ["github"]
+          }
+        },
+        "required": ["controlPlane"]
+      },
+      "then": {
+        "properties": {
+          "controlPlane": {
+            "type": "object",
+            "properties": {
+              "github": {
+                "type": "object",
+                "properties": {
+                  "existingSecret": { "type": "string", "minLength": 1 }
+                },
+                "required": ["existingSecret"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "offlineCache": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "const": true }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["offlineCache"]
+          }
+        },
+        "required": ["kataPool"]
+      },
+      "then": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "offlineCache": {
+                "type": "object",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "minLength": 1 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "maxLength": 0 }
+                        }
+                      }
+                    },
+                    "required": ["existingClaim"]
+                  },
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "maxLength": 0 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "minLength": 1 }
+                        },
+                        "required": ["image"]
+                      }
+                    },
+                    "required": ["imageVolume"]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

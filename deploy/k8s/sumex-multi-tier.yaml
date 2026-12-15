@@ -17,11 +17,8 @@ metadata:
   namespace: sumex-system
 rules:
   - apiGroups: ["extensions.agents.x-k8s.io"]
-    resources: ["sandboxclaims", "sandboxtemplates", "sandboxwarmpools"]
+    resources: ["sandboxclaims"]
     verbs: ["get", "list", "watch", "create", "delete"]
-  - apiGroups: ["agents.x-k8s.io"]
-    resources: ["sandboxes"]
-    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
@@ -77,6 +74,8 @@ metadata:
   namespace: sumex-system
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: sumex-control-plane
@@ -287,6 +286,15 @@ spec:
         ports:
           - protocol: TCP
             port: 50051
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
   podTemplate:
     metadata:
       labels:

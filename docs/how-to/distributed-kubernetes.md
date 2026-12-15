@@ -40,11 +40,12 @@ helm install sumex ./deploy/helm/sumex \
 - **Pool B — Zero-Trust Ephemeral MicroVMs (`--k8s-warm-pool` / `--runner k8s-sandbox`):** Claims pre-warmed `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox`) using `RuntimeClass: kata-clh-runtime-rs` and deletes each `SandboxClaim` immediately upon step completion. Automatically selected by `TieredClusterRunner` for `RiskLevel::High` diffs, `Stage::Release` builds, or explicit `isolation: "ephemeral_vm"` steps.
 - **Elastic Horizontal Autoscaling ("Model C" in `RFC-002`):** Exposes live `queued_steps`, `total_workers`, `total_slots`, and `in_flight_slots` at `GET /cluster/status` for Kubernetes HPA and KEDA `ScaledObject` triggers.
 
-### Hardening Options in Chart Values
+### Hardening & Offline Cache Options in Chart Values
 
-- **PVC Persistence:** Retain CAS blobs, SQLite WAL state, repository mirrors, and `audit.jsonl` across control plane restarts.
-- **NetworkPolicy & RBAC:** Restrict Pod-to-Pod traffic and scope `SandboxClaim` lifecycle permissions for Pool B dispatch.
-- **Ingress & Values Validation:** Bundled `values.schema.json` validates chart configuration at `helm install` / `helm upgrade` time.
+- **PVC Persistence & Single-Writer Safety:** Retain CAS blobs, SQLite WAL state, repository mirrors, and `audit.jsonl` across control plane restarts. `values.schema.json` caps `controlPlane.replicas` at `1`, and enabling `controlPlane.persistence.enabled=true` automatically configures `strategy: type: Recreate` to prevent `ReadWriteOnce` `Multi-Attach` upgrade deadlocks.
+- **Scoped RBAC & NetworkPolicy:** Restricts Pool B control-plane RBAC strictly to `sandboxclaims` and `pods`, allows DNS `UDP/TCP :53` in Kata `Managed` egress so `.svc.cluster.local` resolves, and blocks public `:443` / cloud metadata egress by default.
+- **Portable Pool B Offline Dependency Caches:** Configure `kataPool.offlineCache` with `existingClaim` (`RWX`/`ROX` PVC) or OCI `imageVolume`, internal mirror egress (`kataPool.networkPolicy.extraEgress`), and secondary Cargo workspace hydration (`deploy/scripts/hydrate-cargo-cache.sh`) — see [Pool B Offline Dependency Caches & Cargo Workspace Hydration](./kata-offline-cache.md).
+- **Ingress & Values Validation:** Bundled `values.schema.json` and template guards validate chart configuration (`controlPlane.runner=k8s-sandbox` requiring `kataPool.enabled=true`, DNS-1123 pool names, `github.appId` requiring `github.existingSecret`, and `terminationGracePeriodSeconds >= drainTimeoutSecs`) at `helm install` / `helm upgrade` time.
 
 ## 3. Bare-Metal `systemd` & Raw Kubernetes Manifests
 
@@ -52,4 +53,4 @@ For environments that prefer declarative raw manifests or host-level service uni
 
 - **`systemd` Control Plane Unit:** [deploy/systemd/sumex-server.service](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service) (hardened service template for Linux hosts running `overlay` or `firecracker` runners).
 - **Multi-Tier Kubernetes Reference Manifest:** [deploy/k8s/sumex-multi-tier.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-multi-tier.yaml) (`sumex-server` Control Plane, Pool A warm `sumex-worker` Deployment, and Pool B Kata `SandboxWarmPool`).
-- **Node-Level Worker DaemonSet:** [deploy/k8s/sumex-daemonset.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-daemonset.yaml) (schedules one warm `sumex-worker` per node to maximize local NVMe L1 CAS affinity).
+- **Node-Level Runner DaemonSet:** [deploy/k8s/sumex-daemonset.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-daemonset.yaml) (schedules one rootless `sumex-server --runner=overlay` Pod per node with `/dev/fuse`, `/dev/kvm`, and an `fsGroup: 10001` `emptyDir` CAS volume—or optional pre-provisioned `hostPath` `Directory`).
