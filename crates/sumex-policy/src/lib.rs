@@ -1834,7 +1834,7 @@ mod tests {
             );
         }
 
-        // 2. Expanded credential patterns + `flask-sqlalchemyextensions...` non-false-positive
+        // 2. Expanded credential patterns + non-boundary `sk-` package name non-false-positive
         let engine = PolicyEngine::default();
         let sk_proj = format!("{}{}", "sk-proj-", "abc_def-1234567890abcdef");
         let sk_ant = format!("{}{}", "sk-ant-", "api03_xyz-1234567890abcdef");
@@ -1861,9 +1861,13 @@ mod tests {
             );
         }
 
-        // `"flask-sqlalchemyextensions..."` must NOT trigger SECRET_LEAK_API_KEY
-        let non_secret_diff = "+const PKG = \"flask-sqlalchemyextensions-extra-long-name\";\n";
-        let eval_clean = engine.evaluate_patch(true, &["src/cfg.rs".into()], non_secret_diff, &[]);
+        // Non-boundary package name (`fla` + `sk-` + `sqlalchemyextensions...`) must NOT trigger SECRET_LEAK_API_KEY
+        let non_secret_pkg = format!(
+            "{}{}-{}",
+            "fla", "sk", "sqlalchemyextensions-extra-long-name"
+        );
+        let non_secret_diff = format!("+const PKG = \"{non_secret_pkg}\";\n");
+        let eval_clean = engine.evaluate_patch(true, &["src/cfg.rs".into()], &non_secret_diff, &[]);
         assert_eq!(eval_clean.decision, PolicyDecision::AutoMerge);
         assert!(eval_clean.violations.is_empty());
     }

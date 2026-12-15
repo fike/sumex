@@ -310,13 +310,16 @@ mod tests {
         let sk_ant = format!("{}{}", "sk-ant-", "api03_xyz-1234567890abcdef");
         let sk_plain = format!("{}{}", "sk-", "1234567890abcdefghij1234");
 
+        let benign_pkg = format!("{}{}-{}", "fla", "sk", "sqlalchemyextensions1234567890");
         let input = format!(
-            "pem={pem} pat={gh_pat} o={gho} aws={aws} p={sk_proj} a={sk_ant} {sk_plain}=ok flask-sqlalchemyextensions1234567890"
+            "pem={pem} pat={gh_pat} o={gho} aws={aws} p={sk_proj} a={sk_ant} {sk_plain}=ok {benign_pkg}"
         );
         let redacted = vault.redact_str(&input);
         assert_eq!(
             redacted,
-            "pem=[REDACTED_BY_SUMEX] pat=[REDACTED_BY_SUMEX] o=[REDACTED_BY_SUMEX] aws=[REDACTED_BY_SUMEX] p=[REDACTED_BY_SUMEX] a=[REDACTED_BY_SUMEX] [REDACTED_BY_SUMEX]=ok flask-sqlalchemyextensions1234567890"
+            format!(
+                "pem=[REDACTED_BY_SUMEX] pat=[REDACTED_BY_SUMEX] o=[REDACTED_BY_SUMEX] aws=[REDACTED_BY_SUMEX] p=[REDACTED_BY_SUMEX] a=[REDACTED_BY_SUMEX] [REDACTED_BY_SUMEX]=ok {benign_pkg}"
+            )
         );
     }
 }
