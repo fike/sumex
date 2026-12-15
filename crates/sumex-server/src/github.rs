@@ -16,6 +16,12 @@ use tracing::{info, warn};
 
 const MAX_GITHUB_PAGES: usize = 50;
 const MAX_RATE_LIMIT_BACKOFF_MS: u64 = 3_600_000;
+const MAX_PR_COMMENT_CHARS: usize = 65_536;
+const MAX_STICKY_HISTORY_ENTRIES: usize = 10;
+const STICKY_EVIDENCE_MARKER: &str = "<!-- sumex-ci-evidence -->";
+const STICKY_HEAD_PREFIX: &str = "<!-- sumex-ci-head:v1:";
+const STICKY_HISTORY_START: &str = "<!-- sumex-ci-history:start -->";
+const STICKY_HISTORY_END: &str = "<!-- sumex-ci-history:end -->";
 
 #[derive(Debug, Clone)]
 pub struct GitHubAppAuth {
@@ -2064,9 +2070,21 @@ impl GitHubPoller {
         res: &crate::engine::RunResult,
         ref_label: &str,
     ) -> String {
-        let icon = if res.state == "PASSED" { "✅" } else { "❌" };
+        let icon = if res.state == "PASSED"
+            && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
+        {
+            "⚠️"
+        } else if res.state == "PASSED" {
+            "✅"
+        } else {
+            "❌"
+        };
+        let head_entry = sticky_entry_for_run_result(res);
         let mut md = String::new();
-        md.push_str("<!-- sumex-ci-evidence -->\n");
+        md.push_str(STICKY_EVIDENCE_MARKER);
+        md.push('\n');
+        md.push_str(&encode_sticky_head_tag(&head_entry));
+        md.push('\n');
         md.push_str(&format!(
             "### {icon} Sumex CI — {ref_label} (`{}`)\n\n",
             res.state
@@ -2184,7 +2202,7 @@ impl GitHubPoller {
         let token = self.resolve_auth_token(repo).await.ok().flatten();
         let identity = self.resolve_auth_identity(token.as_deref()).await;
         let is_app_auth = self.config.app_auth.is_some();
-        let mut existing_id: Option<u64> = None;
+        let mut existing_comment: Option<(u64, String)> = None;
         if let Ok(PaginatedFetch::Items {
             items: comments, ..
         }) = self
@@ -2198,25 +2216,32 @@ impl GitHubPoller {
             .await
         {
             for c in comments {
-                if is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth) {
-                    existing_id = c.get("id").and_then(|i| i.as_u64());
+                if is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
+                    && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
+                {
+                    let old_body = c
+                        .get("body")
+                        .and_then(|b| b.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    existing_comment = Some((cid, old_body));
                     break;
                 }
             }
         }
 
-        let final_body = truncate(body_md, 65_536);
         let api_base = self.config.api_base_url.trim_end_matches('/');
         let post_url = format!("{api_base}/repos/{repo}/issues/{pr_number}/comments");
 
-        if let Some(cid) = existing_id {
+        if let Some((cid, old_body)) = existing_comment {
+            let patch_body = compose_sticky_pr_comment(Some(&old_body), body_md);
             let patch_url = format!("{api_base}/repos/{repo}/issues/comments/{cid}");
             let mut preq = self
                 .http
                 .patch(&patch_url)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
-                .json(&serde_json::json!({ "body": final_body }));
+                .json(&serde_json::json!({ "body": patch_body }));
             if let Some(tok) = &token {
                 preq = preq.bearer_auth(tok);
             }
@@ -2238,12 +2263,13 @@ impl GitHubPoller {
             warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment denied/missing; falling back to POST");
         }
 
+        let post_body = compose_sticky_pr_comment(None, body_md);
         let mut wreq = self
             .http
             .post(&post_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&serde_json::json!({ "body": final_body }));
+            .json(&serde_json::json!({ "body": post_body }));
         if let Some(tok) = &token {
             wreq = wreq.bearer_auth(tok);
         }
@@ -3561,11 +3587,390 @@ fn is_safe_refspec(rf: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'*'))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StickyRunEntry {
+    commit_sha: String,
+    state: String,
+    policy: String,
+    summary: String,
+    duration: String,
+    run_id: String,
+}
+
+fn sticky_entry_for_run_result(res: &crate::engine::RunResult) -> StickyRunEntry {
+    let short_commit = &res.base_commit[..res.base_commit.len().min(12)];
+    let summary = if res.state == "PASSED" {
+        if res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired {
+            if res.policy.violations.is_empty() {
+                format!("Human review required ({:?} risk)", res.policy.risk_level)
+            } else {
+                format!(
+                    "Human review required: {}",
+                    res.policy.violations.join(", ")
+                )
+            }
+        } else {
+            format!("{} step(s) passed", res.steps.len())
+        }
+    } else if res.state == "BLOCKED_BY_POLICY" {
+        if res.policy.violations.is_empty() {
+            "Blocked by policy".to_string()
+        } else {
+            res.policy.violations.join(", ")
+        }
+    } else {
+        build_overall_failure_desc(res)
+    };
+    StickyRunEntry {
+        commit_sha: short_commit.to_string(),
+        state: res.state.clone(),
+        policy: format!("{:?}", res.policy.decision),
+        summary: truncate(&summary, 140),
+        duration: format!("{} ms", res.patch_to_feedback_ms),
+        run_id: res.run_id.clone(),
+    }
+}
+
+fn encode_sticky_head_tag(entry: &StickyRunEntry) -> String {
+    use base64::Engine as _;
+    let json = serde_json::to_vec(entry).unwrap_or_default();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+    format!("{STICKY_HEAD_PREFIX}{encoded} -->")
+}
+
+fn strip_history_block(body: &str) -> &str {
+    if let Some(start) = body.rfind(STICKY_HISTORY_START)
+        && body[start..].contains(STICKY_HISTORY_END)
+    {
+        return body[..start].trim_end();
+    }
+    body
+}
+
+fn strip_markdown_code(raw: &str) -> String {
+    raw.trim().trim_matches('`').trim().to_string()
+}
+
+fn extract_state_token(cell: &str) -> String {
+    if let Some(start) = cell.find('`')
+        && let Some(end) = cell[start + 1..].find('`')
+    {
+        return cell[start + 1..start + 1 + end].trim().to_string();
+    }
+    cell.split_whitespace()
+        .find(|w| w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or("UNKNOWN")
+        .to_string()
+}
+
+fn parse_sticky_head_entry(comment_body: &str) -> Option<StickyRunEntry> {
+    use base64::Engine as _;
+    let head_part = strip_history_block(comment_body);
+    for line in head_part.lines().take(6) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(STICKY_HEAD_PREFIX)
+            && let Some(b64) = rest.strip_suffix("-->").map(str::trim)
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && let Ok(entry) = serde_json::from_slice::<StickyRunEntry>(&bytes)
+        {
+            return Some(entry);
+        }
+    }
+
+    // Fallback parser for legacy or synthetic sticky comments lacking `sumex-ci-head` metadata.
+    let mut state: Option<String> = None;
+    let mut commit_sha: Option<String> = None;
+    let mut run_id: Option<String> = None;
+    let mut policy: Option<String> = None;
+    for line in head_part.lines() {
+        let trimmed = line.trim();
+        if state.is_none()
+            && trimmed.starts_with("### ")
+            && let Some(open) = trimmed.rfind("(`")
+            && let Some(close) = trimmed[open + 2..].find("`)")
+        {
+            state = Some(trimmed[open + 2..open + 2 + close].trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Run ID:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            run_id = Some(val.trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Commit:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            commit_sha = Some(val.trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Policy:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            policy = Some(val.trim().to_string());
+        }
+    }
+    let parsed_state = state?;
+    Some(StickyRunEntry {
+        commit_sha: commit_sha.unwrap_or_else(|| "unknown".into()),
+        summary: parsed_state.clone(),
+        state: parsed_state,
+        policy: policy.unwrap_or_else(|| "-".into()),
+        duration: "-".into(),
+        run_id: run_id.unwrap_or_else(|| "-".into()),
+    })
+}
+
+fn split_unescaped_pipes(line: &str) -> Vec<String> {
+    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push('\\');
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cells.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    cells.push(current);
+    cells
+}
+
+fn parse_sticky_history(comment_body: &str) -> Vec<StickyRunEntry> {
+    let Some(start) = comment_body.rfind(STICKY_HISTORY_START) else {
+        return Vec::new();
+    };
+    let after_start = &comment_body[start + STICKY_HISTORY_START.len()..];
+    let Some(end_rel) = after_start.find(STICKY_HISTORY_END) else {
+        return Vec::new();
+    };
+    let section = &after_start[..end_rel];
+    let mut entries = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with('|') && trimmed.ends_with('|')) {
+            continue;
+        }
+        let cells = split_unescaped_pipes(trimmed);
+        if cells.len() < 6 {
+            continue;
+        }
+        let c0 = cells[0].trim();
+        if c0 == "Commit" || c0.starts_with(":---") || c0.starts_with("---") {
+            continue;
+        }
+        entries.push(StickyRunEntry {
+            commit_sha: strip_markdown_code(c0),
+            state: extract_state_token(cells[1].trim()),
+            policy: strip_markdown_code(cells[2].trim()),
+            summary: unescape_table_cell(cells[3].trim()),
+            duration: strip_markdown_code(cells[4].trim()),
+            run_id: strip_markdown_code(cells[5].trim()),
+        });
+    }
+    entries
+}
+
+fn escape_table_cell(raw: &str) -> String {
+    let collapsed = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '`' => out.push_str("\\`"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_table_cell(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if matches!(next, '\\' | '|' | '`') => {
+                    chars.next();
+                    out.push(next);
+                }
+                _ => out.push('\\'),
+            }
+        } else if ch == '&' {
+            let rest: String = chars.clone().take(4).collect();
+            if rest.starts_with("lt;") {
+                for _ in 0..3 {
+                    chars.next();
+                }
+                out.push('<');
+            } else if rest.starts_with("gt;") {
+                for _ in 0..3 {
+                    chars.next();
+                }
+                out.push('>');
+            } else if rest == "amp;" {
+                for _ in 0..4 {
+                    chars.next();
+                }
+                out.push('&');
+            } else {
+                out.push('&');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_code_cell(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' | '|' | '`' => ' ',
+            '<' => '(',
+            '>' => ')',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn render_sticky_history_block(entries: &[StickyRunEntry]) -> String {
+    let mut out = String::new();
+    out.push_str(STICKY_HISTORY_START);
+    out.push('\n');
+    out.push_str("<details>\n");
+    out.push_str(&format!(
+        "<summary>📜 Previous runs ({})</summary>\n\n",
+        entries.len()
+    ));
+    out.push_str("| Commit | State | Policy | Summary / Error | Duration | Run ID |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | ---: | :--- |\n");
+    for e in entries {
+        let commit = sanitize_code_cell(&e.commit_sha);
+        let state = sanitize_code_cell(&e.state);
+        let policy = sanitize_code_cell(&e.policy);
+        let summary = escape_table_cell(&e.summary);
+        let duration = sanitize_code_cell(&e.duration);
+        let run_id = sanitize_code_cell(&e.run_id);
+        let state_badge = match state.as_str() {
+            "PASSED" if policy == "HumanReviewRequired" => format!("⚠️ `{state}`"),
+            "PASSED" => format!("✅ `{state}`"),
+            "BLOCKED_BY_POLICY" => format!("🛑 `{state}`"),
+            _ => format!("❌ `{state}`"),
+        };
+        out.push_str(&format!(
+            "| `{commit}` | {state_badge} | `{policy}` | {summary} | `{duration}` | `{run_id}` |\n"
+        ));
+    }
+    out.push_str("\n</details>\n");
+    out.push_str(STICKY_HISTORY_END);
+    out
+}
+
+fn fits_pr_comment_limit(s: &str) -> bool {
+    s.len() <= MAX_PR_COMMENT_CHARS && s.chars().count() <= MAX_PR_COMMENT_CHARS
+}
+
+fn compact_head_log_evidence(head_md: &str) -> String {
+    if fits_pr_comment_limit(head_md) {
+        return head_md.to_string();
+    }
+    if let Some(idx) = head_md.find("\n#### Log Evidence") {
+        let prefix = &head_md[..idx];
+        let note = "\n#### Log Evidence (extracted from SHA-256 CAS)\n\n_Omitted to fit GitHub's 65,536-character PR comment limit; inspect full step logs in CAS or Check Runs._\n";
+        let candidate = format!("{prefix}{note}");
+        if fits_pr_comment_limit(&candidate) {
+            return candidate;
+        }
+    }
+    truncate(head_md, MAX_PR_COMMENT_CHARS)
+}
+
+fn compose_sticky_pr_comment(existing_comment_body: Option<&str>, new_head_md: &str) -> String {
+    let new_head_clean = strip_history_block(new_head_md).trim_end_matches('\n');
+    let new_head_entry = parse_sticky_head_entry(new_head_clean);
+
+    let mut raw_history = Vec::new();
+    if let Some(old_body) = existing_comment_body {
+        if let Some(prev_head) = parse_sticky_head_entry(old_body) {
+            raw_history.push(prev_head);
+        }
+        raw_history.extend(parse_sticky_history(old_body));
+    }
+
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    if let Some(cur) = &new_head_entry {
+        seen_keys.insert((cur.commit_sha.clone(), cur.run_id.clone()));
+    }
+    let mut history = Vec::new();
+    for entry in raw_history {
+        if seen_keys.insert((entry.commit_sha.clone(), entry.run_id.clone())) {
+            history.push(entry);
+            if history.len() >= MAX_STICKY_HISTORY_ENTRIES {
+                break;
+            }
+        }
+    }
+
+    // Trim oldest history rows FIRST before ever touching current HEAD content.
+    while !history.is_empty() {
+        let candidate = format!(
+            "{new_head_clean}\n\n{}\n",
+            render_sticky_history_block(&history)
+        );
+        if fits_pr_comment_limit(&candidate) {
+            return candidate;
+        }
+        history.pop();
+    }
+
+    let with_trailing_newline = format!("{new_head_clean}\n");
+    if fits_pr_comment_limit(&with_trailing_newline) {
+        return with_trailing_newline;
+    }
+    compact_head_log_evidence(new_head_clean)
+}
+
 fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
     let short_sha = &sha[..sha.len().min(12)];
-    let fenced_err = fenced_code_block("text", full_err);
+    let summary_line = full_err
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Runner error");
+    let head_entry = StickyRunEntry {
+        commit_sha: short_sha.to_string(),
+        state: "RUNNER_ERROR".to_string(),
+        policy: "-".to_string(),
+        summary: truncate(summary_line, 140),
+        duration: "-".to_string(),
+        run_id: "-".to_string(),
+    };
+    let head_tag = encode_sticky_head_tag(&head_entry);
+    let bounded_err = truncate(full_err, 48_000);
+    let fenced_err = fenced_code_block("text", &bounded_err);
     format!(
-        "<!-- sumex-ci-evidence -->\n\
+        "{STICKY_EVIDENCE_MARKER}\n\
+         {head_tag}\n\
          ### ❌ Sumex CI — PR #{pr_number} (`RUNNER_ERROR`)\n\n\
          - **Commit:** `{short_sha}`\n\n\
          #### 🚨 Root Cause\n\n\
@@ -8718,5 +9123,513 @@ export default definePipeline({ name: "corrupt", steps: [step("ok", { command: [
         );
         assert!(r1.unwrap().is_ok());
         assert!(r2.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn sticky_pr_comment_transitions_runner_error_and_failed_to_passed_via_poller() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/sticky");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sticky-test",
+  steps: [step("check", {
+    cache_policy: "disabled",
+    command: ["sh", "-c", "if grep -q FAIL src/lib.rs; then echo 'src/lib.rs:1:1: error: bad | code' >&2; exit 1; else echo ok; fi"]
+  })]
+});"#,
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git_rev();
+
+        // Failing commit
+        git(&["checkout", "-q", "-b", "pr-sticky"]);
+        std::fs::write(repo_dir.join("src/lib.rs"), "// FAIL\npub fn bad() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "fail commit"]);
+        let fail_sha = git_rev();
+
+        // Blocked commit (secret leak)
+        let fake_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            format!("pub const K: &str = \"{fake_aws}\";\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "blocked commit"]);
+        let block_sha = git_rev();
+
+        // Passing commit
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn fixed() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "pass commit"]);
+        let pass_sha = git_rev();
+        git(&["checkout", "-q", "main"]);
+
+        let missing_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+
+        #[derive(Clone)]
+        struct StickyMockState {
+            head_sha: Arc<Mutex<String>>,
+            comments: Arc<Mutex<Vec<Value>>>,
+        }
+
+        let st = StickyMockState {
+            head_sha: Arc::new(Mutex::new(missing_sha)),
+            comments: Arc::new(Mutex::new(vec![])),
+        };
+
+        let app = Router::new()
+            .route(
+                "/user",
+                get(|| async { Json(serde_json::json!({ "login": "sumex-bot", "type": "User" })) }),
+            )
+            .route(
+                "/repos/acme/sticky/pulls",
+                get(move |State(s): State<StickyMockState>| {
+                    let base = base_sha.clone();
+                    async move {
+                        let sha = s.head_sha.lock().await.clone();
+                        Json(serde_json::json!([{
+                            "number": 15,
+                            "title": "Sticky History PR",
+                            "head": { "sha": sha, "ref": "pr-sticky" },
+                            "base": { "sha": base, "ref": "main" },
+                            "user": { "login": "fike" }
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/sticky/issues/{pr}/comments",
+                get(|State(s): State<StickyMockState>| async move {
+                    Json(s.comments.lock().await.clone())
+                })
+                .post(
+                    |State(s): State<StickyMockState>, Json(v): Json<Value>| async move {
+                        let mut comments = s.comments.lock().await;
+                        assert!(comments.is_empty(), "expected single sticky comment");
+                        let url = "https://github.com/acme/sticky/pull/15#issuecomment-55";
+                        comments.push(serde_json::json!({
+                            "id": 55,
+                            "html_url": url,
+                            "body": v["body"],
+                            "user": { "login": "sumex-bot", "type": "User" }
+                        }));
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": 55, "html_url": url })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/sticky/issues/comments/{id}",
+                patch(
+                    |State(s): State<StickyMockState>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     Json(v): Json<Value>| async move {
+                        let mut comments = s.comments.lock().await;
+                        let url =
+                            format!("https://github.com/acme/sticky/pull/15#issuecomment-{id}");
+                        for c in comments.iter_mut() {
+                            if c["id"] == id {
+                                c["body"] = v["body"].clone();
+                            }
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "id": id, "html_url": url })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/sticky/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/sticky/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/sticky/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .with_state(st.clone());
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/sticky".into()],
+                token: Some("pat_sticky".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Run 1: RUNNER_ERROR
+        poller.poll_repo("acme/sticky").await.unwrap();
+        // Run 2: FAILED
+        *st.head_sha.lock().await = fail_sha.clone();
+        poller.poll_repo("acme/sticky").await.unwrap();
+        // Run 3: BLOCKED_BY_POLICY
+        *st.head_sha.lock().await = block_sha.clone();
+        poller.poll_repo("acme/sticky").await.unwrap();
+        // Run 4: PASSED
+        *st.head_sha.lock().await = pass_sha.clone();
+        poller.poll_repo("acme/sticky").await.unwrap();
+
+        let comments = st.comments.lock().await;
+        assert_eq!(comments.len(), 1, "must keep a single sticky PR comment");
+        let body = comments[0]["body"].as_str().unwrap();
+        assert!(
+            body.contains("### ✅ Sumex CI — PR #15 (`PASSED`)"),
+            "{body}"
+        );
+        assert!(body.contains("<!-- sumex-ci-history:start -->"), "{body}");
+        assert!(body.contains("<!-- sumex-ci-history:end -->"), "{body}");
+        assert!(
+            body.contains("<summary>📜 Previous runs (3)</summary>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("| Commit | State | Policy | Summary / Error | Duration | Run ID |"),
+            "{body}"
+        );
+
+        let history = parse_sticky_history(body);
+        assert_eq!(history.len(), 3, "history={history:?}");
+        assert_eq!(history[0].state, "BLOCKED_BY_POLICY");
+        assert_eq!(history[0].commit_sha, block_sha[..12]);
+        assert_eq!(history[1].state, "FAILED");
+        assert_eq!(history[1].commit_sha, fail_sha[..12]);
+        assert_eq!(history[2].state, "RUNNER_ERROR");
+        assert_eq!(history[2].commit_sha, "deadbeefdead");
+    }
+
+    #[tokio::test]
+    async fn sticky_pr_comment_caps_history_at_10_dedups_escapes_and_trims_oldest_under_65k() {
+        use crate::engine::{RunResult, RunStepResult};
+        use sumex_distill::{
+            CompressionStats, DistilledDiagnostic, DistilledDiagnostics, FlakinessReport,
+        };
+        use sumex_policy::{PolicyDecision, PolicyEvaluation, RiskLevel};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let log_hash = cas.put_blob(b"ok\n").await.unwrap();
+        let big_log_hash = cas.put_blob(&vec![b'Z'; 70_000]).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec![],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        let mk_res = |run_id: &str, commit: &str, state: &str, diag_msg: Option<&str>| RunResult {
+            run_id: run_id.into(),
+            repo_id: "acme/h".into(),
+            base_commit: commit.into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: state.into(),
+            patch_to_feedback_ms: 42,
+            policy: PolicyEvaluation {
+                risk_level: RiskLevel::Low,
+                decision: if state == "BLOCKED_BY_POLICY" {
+                    PolicyDecision::Block
+                } else {
+                    PolicyDecision::AutoMerge
+                },
+                violations: if state == "BLOCKED_BY_POLICY" {
+                    vec!["SECRET_LEAK_AWS_KEY".into()]
+                } else {
+                    vec![]
+                },
+                blast_radius_score: 0.0,
+            },
+            steps: vec![RunStepResult {
+                step_id: "check".into(),
+                state: if state == "PASSED" {
+                    "PASSED"
+                } else {
+                    "FAILED"
+                }
+                .into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 42,
+                exit_code: if state == "PASSED" { 0 } else { 1 },
+                flaky_detected: false,
+                raw_log_cas_hash: log_hash.clone(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+            }],
+            diagnostics: diag_msg
+                .map(|m| {
+                    vec![DistilledDiagnostics {
+                        schema_version: "1.0".into(),
+                        run_id: run_id.into(),
+                        step_id: "check".into(),
+                        flakiness: FlakinessReport {
+                            verified_deterministic: true,
+                            reexecutions: 0,
+                            flaky_detected: false,
+                        },
+                        compression: CompressionStats {
+                            raw_bytes: 10,
+                            distilled_bytes: 10,
+                            compression_ratio: 1.0,
+                            estimated_tokens_saved: 0,
+                        },
+                        raw_log_cas_hash: "sha256:x".into(),
+                        diagnostics: vec![DistilledDiagnostic {
+                            id: "d1".into(),
+                            severity: "error".into(),
+                            category: "compile".into(),
+                            code: Some("E1".into()),
+                            file: Some("src/lib.rs".into()),
+                            line: Some(1),
+                            column: Some(1),
+                            end_line: None,
+                            symbol_signature: None,
+                            ast_context: None,
+                            message: m.into(),
+                            clean_stack_trace: vec![],
+                            hint: None,
+                        }],
+                        truncated_count: 0,
+                    }]
+                })
+                .unwrap_or_default(),
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+        };
+
+        // 1. RUNNER_ERROR -> PASSED on the SAME commit sha must keep RUNNER_ERROR in history,
+        // and escape pipes/backticks/HTML safely.
+        let err_md = build_runner_error_markdown(
+            9,
+            "samecommit001",
+            "bad | pipe `tick` </details> <!-- sumex-ci-history:end -->",
+        );
+        let pass_same_commit = poller
+            .build_evidence_markdown(&mk_res("run_retry_ok", "samecommit001", "PASSED", None), 9)
+            .await;
+        let composed_retry = compose_sticky_pr_comment(Some(&err_md), &pass_same_commit);
+        let h_retry = parse_sticky_history(&composed_retry);
+        assert_eq!(h_retry.len(), 1);
+        assert_eq!(h_retry[0].state, "RUNNER_ERROR");
+        assert!(h_retry[0].summary.contains("bad | pipe `tick`"));
+        assert!(!composed_retry.contains("</details>\n|")); // escaped safely inside table row
+
+        // 2. FAILED -> PASSED and capping at max 10 entries across 13 sequential runs + dedup
+        let mut sticky_body: Option<String> = None;
+        for i in 1..=13 {
+            let state = if i < 13 { "FAILED" } else { "PASSED" };
+            let msg = if i < 13 {
+                Some(format!("err_{i} | pipe `x`"))
+            } else {
+                None
+            };
+            let head_md = poller
+                .build_evidence_markdown(
+                    &mk_res(
+                        &format!("run_{i:02}"),
+                        &format!("sha{i:09}"),
+                        state,
+                        msg.as_deref(),
+                    ),
+                    9,
+                )
+                .await;
+            let next_body = compose_sticky_pr_comment(sticky_body.as_deref(), &head_md);
+            // Applying identical (commit, run_id) again must deduplicate cleanly
+            let dedup_body = compose_sticky_pr_comment(Some(&next_body), &head_md);
+            assert_eq!(
+                parse_sticky_history(&dedup_body),
+                parse_sticky_history(&next_body)
+            );
+            sticky_body = Some(next_body);
+        }
+        let final_capped = sticky_body.unwrap();
+        let capped_hist = parse_sticky_history(&final_capped);
+        assert_eq!(
+            capped_hist.len(),
+            10,
+            "history must be capped at 10 entries"
+        );
+        assert!(final_capped.contains("<summary>📜 Previous runs (10)</summary>"));
+        // Newest-first: run_12 down to run_03; run_01 and run_02 evicted
+        assert_eq!(capped_hist[0].run_id, "run_12");
+        assert_eq!(capped_hist[9].run_id, "run_03");
+
+        // 3. 65,536-char budget trimming: oldest history rows trimmed FIRST without ever truncating HEAD verdict/inline diagnostics
+        let mut head_with_inline_diag = poller
+            .build_evidence_markdown(
+                &mk_res(
+                    "run_head",
+                    "headcommit01",
+                    "FAILED",
+                    Some("CRITICAL_HEAD_DIAGNOSTIC_MUST_SURVIVE"),
+                ),
+                9,
+            )
+            .await;
+        // Pad HEAD log evidence section close to ~64,600 chars while keeping verdict + inline diagnostic intact
+        let pad_block = format!(
+            "\n<details>\n<summary>extra</summary>\n\n{}\n\n</details>\n",
+            fenced_code_block("text", &"X".repeat(63_500))
+        );
+        head_with_inline_diag.push_str(&pad_block);
+        assert!(head_with_inline_diag.len() < 65_536);
+
+        // Build an existing comment with 10 previous runs so combined size exceeds 65,536 chars
+        let mut prev_comment: Option<String> = None;
+        for i in 1..=10 {
+            let md = poller
+                .build_evidence_markdown(
+                    &mk_res(
+                        &format!("hist_{i:02}"),
+                        &format!("hsha{i:08}"),
+                        "FAILED",
+                        Some(&format!("failure_detail_{i}_{}", "y".repeat(90))),
+                    ),
+                    9,
+                )
+                .await;
+            prev_comment = Some(compose_sticky_pr_comment(prev_comment.as_deref(), &md));
+        }
+
+        let budgeted = compose_sticky_pr_comment(prev_comment.as_deref(), &head_with_inline_diag);
+        assert!(
+            budgeted.chars().count() <= 65_536 && budgeted.len() <= 65_536,
+            "comment exceeded 65,536 limit: chars={} bytes={}",
+            budgeted.chars().count(),
+            budgeted.len()
+        );
+        // HEAD verdict + inline diagnostics MUST NOT be truncated!
+        assert!(budgeted.contains("### ❌ Sumex CI — PR #9 (`FAILED`)"));
+        assert!(budgeted.contains("CRITICAL_HEAD_DIAGNOSTIC_MUST_SURVIVE"));
+        let trimmed_hist = parse_sticky_history(&budgeted);
+        assert!(
+            !trimmed_hist.is_empty() && trimmed_hist.len() < 10,
+            "expected oldest history rows to be trimmed under 65K budget, got {}",
+            trimmed_hist.len()
+        );
+        assert_eq!(
+            trimmed_hist[0].run_id, "hist_10",
+            "newest history row must survive first"
+        );
+        assert!(
+            !trimmed_hist.iter().any(|e| e.run_id == "hist_01"),
+            "oldest history row must be evicted first"
+        );
+
+        // 4. Even when HEAD alone has >65,536 chars of raw CAS logs, verdict + inline diagnostics stay intact <= 65,536
+        let mut huge_res = mk_res(
+            "run_huge",
+            "hugecommit01",
+            "FAILED",
+            Some("HUGE_RUN_DIAGNOSTIC_INTACT"),
+        );
+        for idx in 0..20 {
+            huge_res.steps.push(RunStepResult {
+                step_id: format!("huge-step-{idx}"),
+                state: "PASSED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 10,
+                exit_code: 0,
+                flaky_detected: false,
+                raw_log_cas_hash: big_log_hash.clone(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+            });
+        }
+        let huge_head_md = poller.build_evidence_markdown(&huge_res, 9).await;
+        let huge_final = compose_sticky_pr_comment(None, &huge_head_md);
+        assert!(huge_final.chars().count() <= 65_536 && huge_final.len() <= 65_536);
+        assert!(huge_final.contains("HUGE_RUN_DIAGNOSTIC_INTACT"));
+        assert!(huge_final.contains("### ❌ Sumex CI — PR #9 (`FAILED`)"));
     }
 }
