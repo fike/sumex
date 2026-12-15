@@ -246,29 +246,99 @@ struct WorkspaceBlobSource {
     files_by_hash: HashMap<String, PathBuf>,
 }
 
+struct ActiveLease {
+    worker_id: String,
+    generation: u64,
+    vcpus: u32,
+    memory_mb: u32,
+}
+
+struct WorkerGenerationState {
+    generation: u64,
+    endpoint: String,
+    l1_cached_blobs: u64,
+}
+
+struct WorkerPoolState {
+    workers: HashMap<String, WorkerInfo>,
+    worker_generations: HashMap<String, WorkerGenerationState>,
+    active_leases: HashMap<u64, ActiveLease>,
+    next_generation: u64,
+    next_lease_id: u64,
+}
+
+impl WorkerPoolState {
+    fn new() -> Self {
+        Self {
+            workers: HashMap::new(),
+            worker_generations: HashMap::new(),
+            active_leases: HashMap::new(),
+            next_generation: 1,
+            next_lease_id: 1,
+        }
+    }
+
+    fn prune_idle_generations(&mut self) {
+        let workers = &self.workers;
+        let active_leases = &self.active_leases;
+        self.worker_generations.retain(|wid, _| {
+            workers.contains_key(wid) || active_leases.values().any(|l| l.worker_id == *wid)
+        });
+    }
+
+    fn prune_expired(&mut self, now: u64, ttl: u64) -> bool {
+        let prev = self.workers.len();
+        self.workers
+            .retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
+        let evicted = self.workers.len() < prev;
+        if evicted {
+            self.prune_idle_generations();
+        }
+        evicted
+    }
+
+    fn reserved_for(&self, worker_id: &str, generation: u64) -> (u32, u32, u32) {
+        self.active_leases
+            .values()
+            .fold((0u32, 0u32, 0u32), |(slots, vcpus, mem), lease| {
+                if lease.worker_id == worker_id && lease.generation == generation {
+                    (
+                        slots.saturating_add(1),
+                        vcpus.saturating_add(lease.vcpus),
+                        mem.saturating_add(lease.memory_mb),
+                    )
+                } else {
+                    (slots, vcpus, mem)
+                }
+            })
+    }
+}
+
 /// Control-plane registry tracking remote workers, active run workspaces, and queued demand.
 pub struct WorkerRegistry {
     heartbeat_ttl_ms: u64,
-    workers: Mutex<HashMap<String, WorkerInfo>>,
+    state: Mutex<WorkerPoolState>,
     active_workspaces: RwLock<HashMap<String, WorkspaceBlobSource>>,
     cas: CasStore,
     queued_steps: AtomicU64,
     slot_notify: Notify,
     wait_queue: Mutex<VecDeque<(u64, String)>>,
     next_waiter_id: AtomicU64,
+    topology_version: AtomicU64,
 }
 
 impl WorkerRegistry {
     pub fn new(cas: CasStore, heartbeat_ttl_ms: u64) -> Self {
         Self {
             heartbeat_ttl_ms: heartbeat_ttl_ms.max(1_000),
-            workers: Mutex::new(HashMap::new()),
+            state: Mutex::new(WorkerPoolState::new()),
             active_workspaces: RwLock::new(HashMap::new()),
             cas,
             queued_steps: AtomicU64::new(0),
             slot_notify: Notify::new(),
             wait_queue: Mutex::new(VecDeque::new()),
             next_waiter_id: AtomicU64::new(1),
+            topology_version: AtomicU64::new(0),
         }
     }
 
@@ -290,54 +360,97 @@ impl WorkerRegistry {
         } else {
             req.capacity_memory_mb
         };
-        let info = WorkerInfo {
-            worker_id: req.worker_id.clone(),
-            endpoint: req.endpoint.clone(),
-            pool,
-            backend: req.backend.clone(),
-            max_slots,
-            in_flight: 0,
-            capacity_vcpus,
-            used_vcpus: 0,
-            capacity_memory_mb,
-            used_memory_mb: 0,
-            l1_cached_blobs: 0,
-            last_seen_unix_ms: now,
-        };
-        if let Ok(mut guard) = self.workers.lock() {
-            if let Some(existing) = guard.get(&req.worker_id) {
-                let mut updated = info;
-                updated.in_flight = existing.in_flight;
-                updated.used_vcpus = existing.used_vcpus;
-                updated.used_memory_mb = existing.used_memory_mb;
-                updated.l1_cached_blobs = existing.l1_cached_blobs;
-                guard.insert(req.worker_id.clone(), updated);
-            } else {
-                guard.insert(req.worker_id.clone(), info);
-            }
+        let mut topology_changed = false;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (generation, preserved_l1) = match state.worker_generations.get(&req.worker_id) {
+                Some(prev) if prev.endpoint == req.endpoint => {
+                    let l1 = state
+                        .workers
+                        .get(&req.worker_id)
+                        .map(|w| w.l1_cached_blobs)
+                        .unwrap_or(prev.l1_cached_blobs);
+                    (prev.generation, l1)
+                }
+                Some(_) | None => {
+                    if state.workers.contains_key(&req.worker_id) {
+                        topology_changed = true;
+                    }
+                    let next_gen = state.next_generation;
+                    state.next_generation = state.next_generation.saturating_add(1);
+                    (next_gen, 0)
+                }
+            };
+            let (in_flight, used_vcpus, used_memory_mb) =
+                state.reserved_for(&req.worker_id, generation);
+            let info = WorkerInfo {
+                worker_id: req.worker_id.clone(),
+                endpoint: req.endpoint.clone(),
+                pool,
+                backend: req.backend.clone(),
+                max_slots,
+                in_flight,
+                capacity_vcpus,
+                used_vcpus,
+                capacity_memory_mb,
+                used_memory_mb,
+                l1_cached_blobs: preserved_l1,
+                last_seen_unix_ms: now,
+            };
+            state.workers.insert(req.worker_id.clone(), info);
+            state.worker_generations.insert(
+                req.worker_id.clone(),
+                WorkerGenerationState {
+                    generation,
+                    endpoint: req.endpoint.clone(),
+                    l1_cached_blobs: preserved_l1,
+                },
+            );
+        }
+        if topology_changed {
+            self.topology_version.fetch_add(1, Ordering::Release);
         }
         self.slot_notify.notify_waiters();
     }
 
     pub fn heartbeat(&self, req: &pb::HeartbeatRequest) -> bool {
         let now = unix_now_ms();
-        if let Ok(mut guard) = self.workers.lock()
-            && let Some(w) = guard.get_mut(&req.worker_id)
-        {
+        let ttl = self.heartbeat_ttl_ms;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        if let Some(w) = state.workers.get_mut(&req.worker_id) {
             w.l1_cached_blobs = req.l1_cached_blobs;
             w.last_seen_unix_ms = now;
+            if let Some(gen_state) = state.worker_generations.get_mut(&req.worker_id) {
+                gen_state.l1_cached_blobs = req.l1_cached_blobs;
+            }
             return true;
         }
         false
     }
 
     pub fn deregister_worker(&self, worker_id: &str) -> bool {
-        let removed = if let Ok(mut guard) = self.workers.lock() {
-            guard.remove(worker_id).is_some()
-        } else {
-            false
+        let removed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let removed = state.workers.remove(worker_id).is_some();
+            if removed {
+                state.prune_idle_generations();
+            }
+            removed
         };
         if removed {
+            self.topology_version.fetch_add(1, Ordering::Release);
             self.slot_notify.notify_waiters();
         }
         removed
@@ -472,10 +585,16 @@ impl WorkerRegistry {
     ) -> Option<WorkerSlotLease> {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
-        let mut guard = self.workers.lock().ok()?;
-        guard.retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
 
-        let pool_ids: Vec<String> = guard
+        let pool_ids: Vec<String> = state
+            .workers
             .values()
             .filter(|w| pool == "*" || w.pool == pool)
             .map(|w| w.worker_id.clone())
@@ -493,7 +612,7 @@ impl WorkerRegistry {
             .into_iter()
             .enumerate()
             .filter_map(|(rank, wid)| {
-                let w = guard.get(&wid)?;
+                let w = state.workers.get(&wid)?;
                 if w.in_flight >= w.max_slots {
                     return None;
                 }
@@ -523,16 +642,36 @@ impl WorkerRegistry {
             })
             .min_by_key(|(oversized, load_milli, rank, ..)| (*oversized, *load_milli, *rank));
 
-        if let Some((_, _, _, wid, res_vcpus, res_mem)) = chosen
-            && let Some(w) = guard.get_mut(&wid)
-        {
-            w.in_flight += 1;
-            w.used_vcpus = w.used_vcpus.saturating_add(res_vcpus);
-            w.used_memory_mb = w.used_memory_mb.saturating_add(res_mem);
+        if let Some((_, _, _, wid, res_vcpus, res_mem)) = chosen {
+            let endpoint = {
+                let w = state.workers.get_mut(&wid)?;
+                w.in_flight = w.in_flight.saturating_add(1);
+                w.used_vcpus = w.used_vcpus.saturating_add(res_vcpus);
+                w.used_memory_mb = w.used_memory_mb.saturating_add(res_mem);
+                w.endpoint.clone()
+            };
+            let generation = state
+                .worker_generations
+                .get(&wid)
+                .map(|g| g.generation)
+                .unwrap_or(0);
+            let lease_id = state.next_lease_id;
+            state.next_lease_id = state.next_lease_id.saturating_add(1);
+            state.active_leases.insert(
+                lease_id,
+                ActiveLease {
+                    worker_id: wid.clone(),
+                    generation,
+                    vcpus: res_vcpus,
+                    memory_mb: res_mem,
+                },
+            );
             return Some(WorkerSlotLease {
                 registry: self.clone(),
+                lease_id,
+                generation,
                 worker_id: wid,
-                endpoint: w.endpoint.clone(),
+                endpoint,
                 reserved_vcpus: res_vcpus,
                 reserved_memory_mb: res_mem,
             });
@@ -677,11 +816,15 @@ impl WorkerRegistry {
     pub fn active_worker_count(&self, pool: &str) -> usize {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
-        let Ok(mut guard) = self.workers.lock() else {
-            return 0;
-        };
-        guard.retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
-        guard
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        state
+            .workers
             .values()
             .filter(|w| pool == "*" || w.pool == pool)
             .count()
@@ -698,15 +841,21 @@ impl WorkerRegistry {
         let mut total_memory_mb = 0u32;
         let mut used_memory_mb = 0u32;
 
-        if let Ok(mut guard) = self.workers.lock() {
-            guard.retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
-            for w in guard.values() {
-                total_slots += w.max_slots;
-                in_flight_slots += w.in_flight;
-                total_vcpus += w.capacity_vcpus;
-                used_vcpus += w.used_vcpus;
-                total_memory_mb += w.capacity_memory_mb;
-                used_memory_mb += w.used_memory_mb;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.prune_expired(now, ttl) {
+                self.topology_version.fetch_add(1, Ordering::Release);
+            }
+            for w in state.workers.values() {
+                total_slots = total_slots.saturating_add(w.max_slots);
+                in_flight_slots = in_flight_slots.saturating_add(w.in_flight);
+                total_vcpus = total_vcpus.saturating_add(w.capacity_vcpus);
+                used_vcpus = used_vcpus.saturating_add(w.used_vcpus);
+                total_memory_mb = total_memory_mb.saturating_add(w.capacity_memory_mb);
+                used_memory_mb = used_memory_mb.saturating_add(w.used_memory_mb);
                 workers.push(WorkerStatusDto {
                     worker_id: w.worker_id.clone(),
                     endpoint: w.endpoint.clone(),
@@ -754,6 +903,8 @@ impl Drop for WorkspaceGuard {
 
 pub struct WorkerSlotLease {
     registry: Arc<WorkerRegistry>,
+    lease_id: u64,
+    generation: u64,
     pub worker_id: String,
     pub endpoint: String,
     pub reserved_vcpus: u32,
@@ -762,12 +913,26 @@ pub struct WorkerSlotLease {
 
 impl Drop for WorkerSlotLease {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.registry.workers.lock()
-            && let Some(w) = guard.get_mut(&self.worker_id)
         {
-            w.in_flight = w.in_flight.saturating_sub(1);
-            w.used_vcpus = w.used_vcpus.saturating_sub(self.reserved_vcpus);
-            w.used_memory_mb = w.used_memory_mb.saturating_sub(self.reserved_memory_mb);
+            let mut state = self
+                .registry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(removed) = state.active_leases.remove(&self.lease_id) {
+                let current_gen = state
+                    .worker_generations
+                    .get(&removed.worker_id)
+                    .map(|g| g.generation);
+                if current_gen == Some(self.generation)
+                    && let Some(w) = state.workers.get_mut(&removed.worker_id)
+                {
+                    w.in_flight = w.in_flight.saturating_sub(1);
+                    w.used_vcpus = w.used_vcpus.saturating_sub(removed.vcpus);
+                    w.used_memory_mb = w.used_memory_mb.saturating_sub(removed.memory_mb);
+                }
+                state.prune_idle_generations();
+            }
         }
         self.registry.slot_notify.notify_waiters();
     }
@@ -1223,6 +1388,9 @@ impl WorkerNodeServiceImpl {
         loop {
             let notified = self.drain_notify.notified();
             tokio::pin!(notified);
+            // Register with Notify before checking active_slots so a concurrent drop
+            // between the atomic load and polling `select!` cannot lose the wakeup.
+            notified.as_mut().enable();
             if self.active_slots.load(Ordering::Acquire) == 0 {
                 return true;
             }
@@ -5791,5 +5959,197 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn worker_registry_reconciles_inflight_across_ttl_deregister_and_snapshot_saturates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 1_000));
+
+        // 1. TTL expiry while lease1 is held + same-endpoint re-registration must NOT reset in_flight to 0.
+        let req_w1 = pb::RegisterWorkerRequest {
+            worker_id: "w-ttl".into(),
+            endpoint: "http://127.0.0.1:53001".into(),
+            pool: "ttl-pool".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 4096,
+        };
+        registry.register_worker(&req_w1);
+        let lease1 = registry
+            .acquire_worker_resources(
+                "ttl-pool",
+                "org/repo",
+                StepResourceDemand {
+                    vcpus: 4,
+                    memory_mb: 4096,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        assert_eq!(registry.active_worker_count("ttl-pool"), 0);
+
+        registry.register_worker(&req_w1);
+        let snap = registry.snapshot();
+        assert_eq!(snap.workers.len(), 1);
+        assert_eq!(snap.workers[0].in_flight, 1);
+        assert_eq!(snap.workers[0].used_vcpus, 4);
+        assert_eq!(snap.workers[0].used_memory_mb, 4096);
+        assert!(
+            registry
+                .acquire_worker_resources(
+                    "ttl-pool",
+                    "org/repo",
+                    StepResourceDemand::default(),
+                    Duration::from_millis(30),
+                )
+                .await
+                .is_err(),
+            "re-registered worker must not oversubscribe while lease1 is still held"
+        );
+        drop(lease1);
+        let snap_after = registry.snapshot();
+        assert_eq!(snap_after.workers[0].in_flight, 0);
+        assert_eq!(snap_after.workers[0].used_vcpus, 0);
+        assert_eq!(snap_after.workers[0].used_memory_mb, 0);
+
+        // 1b. Explicit deregister + re-register on SAME endpoint preserves in-flight reservations.
+        let lease_same = registry
+            .acquire_worker_resources(
+                "ttl-pool",
+                "org/repo",
+                StepResourceDemand {
+                    vcpus: 2,
+                    memory_mb: 1024,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert!(registry.deregister_worker("w-ttl"));
+        registry.register_worker(&req_w1);
+        let snap_same = registry.snapshot();
+        let w_same = snap_same
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-ttl")
+            .unwrap();
+        assert_eq!(w_same.in_flight, 1);
+        assert_eq!(w_same.used_vcpus, 2);
+        assert_eq!(w_same.used_memory_mb, 1024);
+        drop(lease_same);
+        let snap_same_after = registry.snapshot();
+        let w_same_after = snap_same_after
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-ttl")
+            .unwrap();
+        assert_eq!(w_same_after.in_flight, 0);
+        assert_eq!(w_same_after.used_vcpus, 0);
+        assert_eq!(w_same_after.used_memory_mb, 0);
+
+        // 2. Deregister + re-register on NEW endpoint isolates old lease so dropping old lease never corrupts new one.
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-gen".into(),
+            endpoint: "http://127.0.0.1:53011".into(),
+            pool: "gen-pool".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 4096,
+        });
+        let old_lease = registry
+            .acquire_worker_resources(
+                "gen-pool",
+                "org/repo",
+                StepResourceDemand {
+                    vcpus: 2,
+                    memory_mb: 2048,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        assert!(registry.deregister_worker("w-gen"));
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-gen".into(),
+            endpoint: "http://127.0.0.1:53012".into(),
+            pool: "gen-pool".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 4096,
+        });
+        let new_lease = registry
+            .acquire_worker_resources(
+                "gen-pool",
+                "org/repo",
+                StepResourceDemand {
+                    vcpus: 2,
+                    memory_mb: 2048,
+                },
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        drop(old_lease);
+        let snap_gen = registry.snapshot();
+        let w_gen = snap_gen
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-gen")
+            .unwrap();
+        assert_eq!(w_gen.in_flight, 1);
+        assert_eq!(w_gen.used_vcpus, 2);
+        assert_eq!(w_gen.used_memory_mb, 2048);
+        drop(new_lease);
+
+        // 3. snapshot() saturates instead of overflowing when capacities sum beyond u32::MAX.
+        for wid in ["w-max-1", "w-max-2"] {
+            registry.register_worker(&pb::RegisterWorkerRequest {
+                worker_id: wid.into(),
+                endpoint: format!("http://127.0.0.1:5400{wid}"),
+                pool: "max-pool".into(),
+                backend: "local_isolated".into(),
+                max_slots: u32::MAX / 2 + 100,
+                capacity_vcpus: u32::MAX,
+                capacity_memory_mb: u32::MAX,
+            });
+        }
+        let max_snap = registry.snapshot();
+        assert_eq!(max_snap.total_slots, u32::MAX);
+        assert_eq!(max_snap.total_vcpus, u32::MAX);
+        assert_eq!(max_snap.total_memory_mb, u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn wait_for_drain_wakes_without_lost_wakeup_race() {
+        let w_dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "drain-race".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            1,
+        ));
+
+        for _ in 0..200 {
+            let guard = ActiveSlotCounterGuard::enter(&w_svc.active_slots, &w_svc.drain_notify);
+            let svc_wait = w_svc.clone();
+            let waiter =
+                tokio::spawn(async move { svc_wait.wait_for_drain(Duration::from_secs(30)).await });
+            tokio::task::yield_now().await;
+            drop(guard);
+            let drained = tokio::time::timeout(Duration::from_millis(200), waiter)
+                .await
+                .expect("wait_for_drain lost wakeup and hung")
+                .unwrap();
+            assert!(drained);
+        }
     }
 }
