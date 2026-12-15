@@ -34,6 +34,8 @@ pub struct FileDelta {
     pub path: String,
     pub op: FileDeltaOp,
     pub content: Vec<u8>,
+    #[serde(default)]
+    pub mode: Option<u32>,
 }
 
 /// Scoped step input globs and execution environment inputs separating self-step inputs
@@ -515,6 +517,14 @@ impl VirtualWorkspace {
                         std::fs::create_dir_all(parent)?;
                     }
                     std::fs::write(&target, &delta.content)?;
+                    #[cfg(unix)]
+                    if let Some(mode) = delta.mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(
+                            &target,
+                            std::fs::Permissions::from_mode(mode & 0o777),
+                        )?;
+                    }
                 }
                 FileDeltaOp::Delete => {
                     if let Ok(meta) = std::fs::symlink_metadata(&target)
@@ -1151,6 +1161,7 @@ mod tests {
                 path: "src/lib.rs".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"pub fn add(a: u32, b: u32) -> u32 { let s = a + b; s }\n".to_vec(),
+                mode: None,
             }],
         )
         .unwrap();
@@ -1172,6 +1183,7 @@ mod tests {
                 path: "src/lib.rs".into(),
                 op: FileDeltaOp::Delete,
                 content: vec![],
+                mode: None,
             }],
         )
         .unwrap();
@@ -1188,6 +1200,7 @@ mod tests {
                 path: "../escape.txt".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"nope".to_vec(),
+                mode: None,
             }],
         );
         assert!(matches!(err, Err(PatchError::UnsafePath(_))));
@@ -1520,6 +1533,7 @@ mod tests {
                 path: "UNRELATED.md".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"v2\n".to_vec(),
+                mode: None,
             }],
         )
         .unwrap();
@@ -1612,6 +1626,7 @@ mod tests {
                 path: "crates/core/src/lib.rs".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"pub fn add(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n".to_vec(),
+                mode: None,
             }],
         )
         .unwrap();
@@ -1637,6 +1652,7 @@ mod tests {
                 path: "crates/app/src/lib.rs".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"pub fn run() -> u32 { BROKEN_BODY }\n".to_vec(),
+                mode: None,
             }],
         )
         .unwrap();
@@ -1660,6 +1676,7 @@ mod tests {
                 path: "crates/core/src/lib.rs".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"pub fn add(a: u64, b: u64) -> u64 { a + b }\n".to_vec(),
+                mode: None,
             }],
         )
         .unwrap();
@@ -1679,6 +1696,7 @@ mod tests {
                 path: "crates/core/README.txt".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"v2\n".to_vec(),
+                mode: None,
             }],
         )
         .unwrap();
@@ -1749,6 +1767,7 @@ mod tests {
                 path: "packages/ui/src/Button.tsx".into(),
                 op: FileDeltaOp::Upsert,
                 content: b"export const Button = ({ label }: { label: string }): JSX.Element => <span className=\"btn\">{label}</span>;\n".to_vec(),
+                mode: None,
             }],
         )
         .unwrap();
@@ -1809,21 +1828,25 @@ mod tests {
                     path: "src/lib.rs".into(),
                     op: FileDeltaOp::Upsert,
                     content: b"pub fn a() -> i32 { 2 }\n".to_vec(),
+                    mode: None,
                 },
                 FileDelta {
                     path: "tests_old.rs".into(),
                     op: FileDeltaOp::Delete,
                     content: vec![],
+                    mode: None,
                 },
                 FileDelta {
                     path: "src/new_file.rs".into(),
                     op: FileDeltaOp::Upsert,
                     content: b"pub fn b() {}\n".to_vec(),
+                    mode: None,
                 },
                 FileDelta {
                     path: ".sumex/pipeline.ts".into(),
                     op: FileDeltaOp::Upsert,
                     content: b"// untracked\n".to_vec(),
+                    mode: None,
                 },
             ],
         )
@@ -2225,11 +2248,13 @@ mod tests {
                     path: "src/range..test.rs".into(),
                     op: FileDeltaOp::Upsert,
                     content: b"pub fn range_ok() {}\n".to_vec(),
+                    mode: None,
                 },
                 FileDelta {
                     path: "./src/curdir.rs".into(),
                     op: FileDeltaOp::Upsert,
                     content: b"pub fn cur() {}\n".to_vec(),
+                    mode: None,
                 },
             ],
         )
@@ -2254,6 +2279,7 @@ mod tests {
                     path: bad_path.into(),
                     op: FileDeltaOp::Upsert,
                     content: b"bad".to_vec(),
+                    mode: None,
                 }],
             );
             assert!(
@@ -2300,6 +2326,7 @@ mod tests {
                     path: "escape_dir/pwn.txt".into(),
                     op: FileDeltaOp::Upsert,
                     content: b"pwn".to_vec(),
+                    mode: None,
                 }],
             );
             assert!(matches!(err_upsert_dir, Err(PatchError::UnsafePath(_))));
@@ -2313,6 +2340,7 @@ mod tests {
                     path: "escape_dir/victim.txt".into(),
                     op: FileDeltaOp::Delete,
                     content: vec![],
+                    mode: None,
                 }],
             );
             assert!(matches!(err_delete_dir, Err(PatchError::UnsafePath(_))));
@@ -2330,6 +2358,7 @@ mod tests {
                     path: "escape_leaf".into(),
                     op: FileDeltaOp::Upsert,
                     content: b"overwritten".to_vec(),
+                    mode: None,
                 }],
             );
             assert!(matches!(err_upsert_leaf, Err(PatchError::UnsafePath(_))));
@@ -2350,11 +2379,13 @@ mod tests {
                         path: "dangling_link".into(),
                         op: FileDeltaOp::Delete,
                         content: vec![],
+                        mode: None,
                     },
                     FileDelta {
                         path: "src".into(),
                         op: FileDeltaOp::Delete,
                         content: vec![],
+                        mode: None,
                     },
                 ],
             )
@@ -2947,6 +2978,115 @@ mod tests {
                 msg.contains("errline_3999"),
                 "expected drained stderr tail, got len={}",
                 msg.len()
+            );
+        }
+    }
+
+    #[test]
+    fn issue_119_red_file_delta_mode_preserves_and_masks_permissions_and_updates_index() {
+        // Serde backward compatibility when `mode` is omitted from JSON
+        let legacy: FileDelta =
+            serde_json::from_str(r#"{"path":"a.sh","op":"upsert","content":[104,105]}"#).unwrap();
+        assert_eq!(legacy.mode, None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let base = tempfile::tempdir().unwrap();
+            let base_exec = base.path().join("existing.sh");
+            std::fs::write(&base_exec, b"#!/bin/sh\necho old\n").unwrap();
+            std::fs::set_permissions(&base_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let ws_exec = VirtualWorkspace::materialize(
+                Some(base.path()),
+                "",
+                "",
+                &[
+                    FileDelta {
+                        path: "bin/run.sh".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: b"#!/bin/sh\necho run\n".to_vec(),
+                        mode: Some(0o100755),
+                    },
+                    FileDelta {
+                        path: "bin/special.sh".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: b"#!/bin/sh\necho spec\n".to_vec(),
+                        mode: Some(0o4644),
+                    },
+                    FileDelta {
+                        path: "existing.sh".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: b"#!/bin/sh\necho new\n".to_vec(),
+                        mode: Some(0o100644),
+                    },
+                ],
+            )
+            .unwrap();
+
+            let run_mode = std::fs::metadata(ws_exec.root.join("bin/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(run_mode, 0o755);
+
+            // Setuid/sticky bits must be masked out (`0o4644 & 0o777 == 0o644`)
+            let special_mode = std::fs::metadata(ws_exec.root.join("bin/special.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(special_mode, 0o644);
+
+            // Explicit non-exec mode clears exec bit on an existing executable file
+            let existing_mode = std::fs::metadata(ws_exec.root.join("existing.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(existing_mode, 0o644);
+
+            // Executable mode bit must affect `initial_index.tree_hash()`, `virtual_tree_hash`, and action keys
+            let ws_plain = VirtualWorkspace::materialize(
+                Some(base.path()),
+                "",
+                "",
+                &[
+                    FileDelta {
+                        path: "bin/run.sh".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: b"#!/bin/sh\necho run\n".to_vec(),
+                        mode: Some(0o100644),
+                    },
+                    FileDelta {
+                        path: "bin/special.sh".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: b"#!/bin/sh\necho spec\n".to_vec(),
+                        mode: Some(0o4644),
+                    },
+                    FileDelta {
+                        path: "existing.sh".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: b"#!/bin/sh\necho new\n".to_vec(),
+                        mode: Some(0o100644),
+                    },
+                ],
+            )
+            .unwrap();
+
+            assert_ne!(ws_exec.virtual_tree_hash, ws_plain.virtual_tree_hash);
+            let cmd = vec!["bin/run.sh".to_string()];
+            assert_ne!(
+                ws_exec
+                    .initial_index
+                    .compute_action_key("run", &cmd, ".", &["bin/**".into()])
+                    .unwrap(),
+                ws_plain
+                    .initial_index
+                    .compute_action_key("run", &cmd, ".", &["bin/**".into()])
+                    .unwrap()
             );
         }
     }

@@ -71,6 +71,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                     FileDeltaOp::Upsert
                 },
                 content: f.content,
+                mode: (f.mode != 0).then_some(f.mode),
             })
             .collect();
 

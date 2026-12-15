@@ -405,7 +405,12 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
                         .unwrap_or("")
                         .as_bytes()
                         .to_vec();
-                    extra_files.push(FileDelta { path, op, content });
+                    extra_files.push(FileDelta {
+                        path,
+                        op,
+                        content,
+                        mode: None,
+                    });
                 }
             }
 
@@ -1346,6 +1351,7 @@ export default definePipeline({
                     path: ".sumex/pipeline.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: pipeline.as_bytes().to_vec(),
+                    mode: None,
                 }],
                 actor: sumex_policy::AuditActor {
                     kind: "HUMAN".into(),
