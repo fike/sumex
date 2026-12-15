@@ -34,6 +34,8 @@ pub enum RunnerError {
     Firecracker(String),
     #[error("remote runner error: {0}")]
     Remote(String),
+    #[error("output artifact error: {0}")]
+    OutputArtifact(#[from] sumex_core::PatchError),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -626,7 +628,10 @@ impl SandboxRunner for OverlayIsolatedRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        execute_in_dir_with_env(self.backend_name(), &workdir, step, &BTreeMap::new()).await
+        let out =
+            execute_in_dir_with_env(self.backend_name(), &workdir, step, &BTreeMap::new()).await?;
+        sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
+        Ok(out)
     }
 }
 
@@ -660,8 +665,28 @@ impl SandboxRunner for EnvOverlayRunner {
             &workdir,
             ctx,
         )?;
-        execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await
+        let out = execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await?;
+        sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
+        Ok(out)
     }
+}
+
+fn sync_overlay_declared_outputs(
+    overlay: OverlayMount,
+    workspace_root: &Path,
+    outputs: &[String],
+    exec_out: &StepExecutionOutput,
+) -> Result<(), RunnerError> {
+    let collected = if exec_out.exit_code == 0 && !outputs.is_empty() {
+        sumex_core::patch::collect_declared_output_files(&overlay.merged_dir, outputs)?
+    } else {
+        Vec::new()
+    };
+    drop(overlay);
+    if !collected.is_empty() {
+        sumex_core::patch::write_declared_outputs(workspace_root, &collected)?;
+    }
+    Ok(())
 }
 
 const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
@@ -695,7 +720,7 @@ const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
 
 /// Returns `true` if `key` is a sensitive Control Plane secret, credential, or dynamic-linker
 /// variable that must never be exposed via `step.env_allowlist`.
-fn is_denied_allowlist_env_var(key: &str) -> bool {
+pub fn is_denied_allowlist_env_var(key: &str) -> bool {
     let normalized = key.trim().to_ascii_uppercase();
     if normalized.is_empty() || normalized.contains('=') || normalized.contains('\0') {
         return true;
@@ -706,6 +731,20 @@ fn is_denied_allowlist_env_var(key: &str) -> bool {
         || DENIED_ALLOWLIST_ENV_PREFIXES
             .iter()
             .any(|prefix| normalized.starts_with(prefix))
+}
+
+/// Resolves declared `step.env_allowlist` keys against the host environment for action-key hashing.
+/// Denied variables resolve to `None` so host credentials never influence or leak into cache keys.
+pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)> {
+    step.env_allowlist
+        .iter()
+        .map(|key| {
+            let val = (!is_denied_allowlist_env_var(key))
+                .then(|| std::env::var(key).ok())
+                .flatten();
+            (key.clone(), val)
+        })
+        .collect()
 }
 
 fn build_step_env(
@@ -1830,5 +1869,66 @@ mod tests {
         drop(pg_guard);
         let status = child.wait().await.unwrap();
         assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn issue_114_overlay_runners_restore_declared_outputs_after_unmount() {
+        for use_env_runner in [false, true] {
+            let ws = tempfile::tempdir().unwrap();
+            std::fs::write(ws.path().join("seed.bin"), b"compiled-bytes").unwrap();
+            let mut step = mk_step(
+                vec![
+                    "install",
+                    "-D",
+                    "-m",
+                    "755",
+                    "seed.bin",
+                    "target/release/tool",
+                ],
+                5000,
+            );
+            step.outputs = vec!["target/release/tool".to_string()];
+
+            let out = if use_env_runner {
+                OverlayIsolatedRunner::with_extra_env(BTreeMap::new())
+                    .execute_step(ws.path(), &step)
+                    .await
+                    .unwrap()
+            } else {
+                OverlayIsolatedRunner
+                    .execute_step(ws.path(), &step)
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(out.exit_code, 0);
+            let restored = ws.path().join("target/release/tool");
+            assert!(
+                restored.exists(),
+                "declared output must be restored to base workspace after OverlayMount drops"
+            );
+            assert_eq!(std::fs::read(&restored).unwrap(), b"compiled-bytes");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&restored).unwrap().permissions().mode() & 0o111,
+                    0o111
+                );
+            }
+        }
+
+        // Verify resolve_allowlisted_env suppresses denied secrets while keeping normal env names.
+        let mut env_step = mk_step(vec!["true"], 5000);
+        let denied_var = format!("{}_{}", "GITHUB", "TOKEN");
+        env_step.env_allowlist = vec![
+            denied_var.clone(),
+            "PATH".to_string(),
+            "SUMEX_MISSING_ENV_XYZ".to_string(),
+        ];
+        let resolved = resolve_allowlisted_env(&env_step);
+        assert_eq!(resolved[0], (denied_var, None));
+        assert_eq!(resolved[1].0, "PATH");
+        assert!(resolved[1].1.is_some());
+        assert_eq!(resolved[2], ("SUMEX_MISSING_ENV_XYZ".to_string(), None));
     }
 }

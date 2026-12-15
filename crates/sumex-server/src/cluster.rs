@@ -1865,9 +1865,25 @@ fn collect_declared_outputs(
         return Ok((Vec::new(), Vec::new()));
     }
     let mut builder = GlobSetBuilder::new();
-    for pat in outputs {
+    for raw in outputs {
+        if raw.is_empty()
+            || raw.contains('\0')
+            || Path::new(raw).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(Status::invalid_argument(format!(
+                "unsafe output glob '{raw}'"
+            )));
+        }
+        let pat = raw.strip_prefix("./").unwrap_or(raw);
         let glob = Glob::new(pat)
-            .map_err(|e| Status::invalid_argument(format!("invalid output glob '{pat}': {e}")))?;
+            .map_err(|e| Status::invalid_argument(format!("invalid output glob '{raw}': {e}")))?;
         builder.add(glob);
     }
     let globset: GlobSet = builder
@@ -1878,36 +1894,77 @@ fn collect_declared_outputs(
     let mut blobs = Vec::new();
     let mut seen_hashes = HashSet::new();
 
-    for entry in WalkDir::new(ws_root)
+    for entry_res in WalkDir::new(ws_root)
+        .min_depth(1)
+        .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            name != ".git" && name != "target" && name != "node_modules"
-        })
-        .flatten()
+        .filter_entry(|e| !(e.depth() == 1 && e.file_type().is_dir() && e.file_name() == ".git"))
     {
-        if entry.file_type().is_file()
-            && let Ok(rel) = entry.path().strip_prefix(ws_root)
-        {
-            let rel_str = rel.to_string_lossy().to_string();
-            if globset.is_match(&rel_str) {
-                let data = std::fs::read(entry.path())
-                    .map_err(|e| Status::internal(format!("read output {rel_str}: {e}")))?;
-                let sha = hex::encode(Sha256::digest(&data));
-                let mode = read_unix_mode(entry.path());
-                files.push(pb::WorkspaceFileEntry {
-                    path: rel_str,
-                    sha256: sha.clone(),
-                    mode,
-                    symlink_target: String::new(),
-                });
-                if seen_hashes.insert(sha.clone()) {
-                    blobs.push(pb::BlobChunk { sha256: sha, data });
-                }
-            }
+        let entry = entry_res.map_err(|e| Status::internal(format!("walk outputs: {e}")))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(ws_root)
+            .map_err(|e| Status::internal(format!("strip workspace prefix: {e}")))?;
+        if !globset.is_match(rel) {
+            continue;
+        }
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| Status::invalid_argument("non-UTF-8 output path"))?
+            .to_string();
+        let data = std::fs::read(entry.path())
+            .map_err(|e| Status::internal(format!("read output {rel_str}: {e}")))?;
+        let sha = hex::encode(Sha256::digest(&data));
+        let mode = read_unix_mode(entry.path());
+        files.push(pb::WorkspaceFileEntry {
+            path: rel_str,
+            sha256: sha.clone(),
+            mode,
+            symlink_target: String::new(),
+        });
+        if seen_hashes.insert(sha.clone()) {
+            blobs.push(pb::BlobChunk { sha256: sha, data });
         }
     }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((files, blobs))
+}
+
+#[cfg(test)]
+mod issue_114_outputs_tests {
+    use super::*;
+
+    #[test]
+    fn collect_declared_outputs_includes_explicit_target_and_node_modules_and_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("target/release")).unwrap();
+        std::fs::create_dir_all(ws.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(ws.join("target/release/app"), b"bin").unwrap();
+        std::fs::write(ws.join("node_modules/.bin/cli"), b"cli").unwrap();
+        std::fs::write(ws.join(".git/config"), b"ignore").unwrap();
+
+        let (files, blobs) = collect_declared_outputs(
+            ws,
+            &[
+                "target/release/*".to_string(),
+                "node_modules/.bin/*".to_string(),
+                ".git/*".to_string(),
+            ],
+        )
+        .unwrap();
+        let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["node_modules/.bin/cli", "target/release/app"]);
+        assert_eq!(blobs.len(), 2);
+
+        // Unreadable/missing workspace root should return Err instead of silently skipping.
+        assert!(collect_declared_outputs(&ws.join("missing"), &["target/**".to_string()]).is_err());
+    }
 }
 
 #[cfg(unix)]

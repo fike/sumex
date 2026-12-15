@@ -141,7 +141,7 @@ impl WorkspaceFileIndex {
             hash_len_bytes(&mut hasher, p.as_os_str().as_encoded_bytes());
             hasher.update(b":");
             hasher.update(meta.sha256.as_bytes());
-            hasher.update(&meta.exec_mode.to_le_bytes());
+            hasher.update(meta.exec_mode.to_le_bytes());
             hasher.update(b"\n");
         }
         for (p, target) in &self.path_symlinks {
@@ -331,7 +331,7 @@ pub fn read_full_unix_mode(meta: &std::fs::Metadata) -> u32 {
 }
 
 fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
 
@@ -377,11 +377,11 @@ fn init_action_hasher(domain_tag: Option<&[u8]>, inputs: &ActionKeyInputs<'_>) -
     hash_len_bytes(&mut hasher, inputs.repo_id.as_bytes());
     hash_len_bytes(&mut hasher, inputs.step_id.as_bytes());
     hash_len_bytes(&mut hasher, inputs.workdir.as_bytes());
-    hasher.update(&(inputs.command.len() as u64).to_le_bytes());
+    hasher.update((inputs.command.len() as u64).to_le_bytes());
     for arg in inputs.command {
         hash_len_bytes(&mut hasher, arg.as_bytes());
     }
-    hasher.update(&(inputs.outputs.len() as u64).to_le_bytes());
+    hasher.update((inputs.outputs.len() as u64).to_le_bytes());
     for out in inputs.outputs {
         hash_len_bytes(&mut hasher, out.as_bytes());
     }
@@ -390,15 +390,15 @@ fn init_action_hasher(domain_tag: Option<&[u8]>, inputs: &ActionKeyInputs<'_>) -
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_deref()))
         .collect();
-    hasher.update(&(sorted_env.len() as u64).to_le_bytes());
+    hasher.update((sorted_env.len() as u64).to_le_bytes());
     for (key, val) in sorted_env {
         hash_len_bytes(&mut hasher, key.as_bytes());
         match val {
             Some(v) => {
-                hasher.update(&[1]);
+                hasher.update([1]);
                 hash_len_bytes(&mut hasher, v.as_bytes());
             }
-            None => hasher.update(&[0]),
+            None => hasher.update([0]),
         }
     }
     hasher
@@ -807,6 +807,22 @@ fn build_globset(input_globs: &[String]) -> Result<globset::GlobSet, PatchError>
         builder.add(globset::Glob::new(g)?);
     }
     Ok(builder.build()?)
+}
+
+/// Compiled relative glob matcher for declared `step.outputs` patterns.
+#[derive(Debug, Clone)]
+pub struct OutputMatcher(globset::GlobSet);
+
+impl OutputMatcher {
+    /// Compiles and validates relative `step.outputs` globs (rejecting traversal or absolute paths).
+    pub fn new(outputs: &[String]) -> Result<Self, PatchError> {
+        build_output_globset(outputs).map(Self)
+    }
+
+    /// Returns `true` if `rel` matches any declared output pattern.
+    pub fn is_match(&self, rel: &Path) -> bool {
+        self.0.is_match(rel)
+    }
 }
 
 /// Compiles and validates relative `step.outputs` glob patterns (rejecting traversal or absolute paths).
@@ -2779,6 +2795,9 @@ mod tests {
         assert!(collect_declared_output_files(out_ws.path(), &["../escape".into()]).is_err());
         assert!(collect_declared_output_files(out_ws.path(), &["/abs/path".into()]).is_err());
         assert!(collect_declared_output_files(out_ws.path(), &["[bad".into()]).is_err());
+        let matcher = OutputMatcher::new(&["target/release/*".into()]).unwrap();
+        assert!(matcher.is_match(Path::new("target/release/app")));
+        assert!(!matcher.is_match(Path::new("src/lib.rs")));
         assert!(
             collect_declared_output_files(out_ws.path(), &[])
                 .unwrap()
