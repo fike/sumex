@@ -64,6 +64,14 @@ grep -q -- "--runner=hybrid" <<< "$DEFAULT_YAML"
 
 FULL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set controlPlane.runner=cluster \
+  --set controlPlane.clusterPool=gpu-warm \
+  --set controlPlane.gc.intervalSecs=1200000 \
+  --set controlPlane.gc.maxAgeSecs=6048000 \
+  --set 'controlPlane.github.repos[0]=org/repo' \
+  --set controlPlane.github.pollSecs=1200000 \
+  --set controlPlane.github.existingSecret=gh-secret \
+  --set controlPlane.github.appId=1234567 \
+  --set controlPlane.github.appInstallationId=45123456 \
   --set kataPool.enabled=true \
   --set workerPool.autoscaling.keda.enabled=true \
   --set networkPolicy.enabled=true \
@@ -135,6 +143,9 @@ def assert_tmp_mount(pod_spec, container, label):
 assert not any(d.get("kind") == "PodDisruptionBudget" for d in default_docs), "PDB should be disabled by default"
 assert not any(d.get("kind") == "NetworkPolicy" for d in default_docs), "NetworkPolicy should be disabled by default"
 default_cp = find_doc(default_docs, "Deployment", "sumex-control-plane")
+assert default_cp["spec"].get("strategy", {}).get("type") == "Recreate", (
+    "control-plane with persistence.enabled=true must use Recreate strategy to avoid RWO Multi-Attach deadlock"
+)
 assert_tmp_mount(default_cp["spec"]["template"]["spec"], default_cp["spec"]["template"]["spec"]["containers"][0], "default control-plane")
 default_worker = find_doc(default_docs, "Deployment", "sumex-worker-warm")
 assert default_worker["spec"]["template"]["spec"].get("automountServiceAccountToken") is False, "default worker automountServiceAccountToken must be false"
@@ -145,10 +156,25 @@ cp = find_doc(full_docs, "Deployment", "sumex-control-plane")
 cp_pod = cp["spec"]["template"]["spec"]
 cp_ctr = cp_pod["containers"][0]
 assert_tmp_mount(cp_pod, cp_ctr, "full control-plane")
+cp_args = cp_ctr.get("args", [])
+assert "--cluster-pool=gpu-warm" in cp_args, f"expected controlPlane.clusterPool wired in args: {cp_args}"
+assert "--gc-interval-secs=1200000" in cp_args, f"gc.intervalSecs rendered unexpectedly (scientific notation?): {cp_args}"
+assert "--gc-max-age-secs=6048000" in cp_args, f"gc.maxAgeSecs rendered unexpectedly (scientific notation?): {cp_args}"
+assert "--github-poll-secs=1200000" in cp_args, f"github.pollSecs rendered unexpectedly: {cp_args}"
+assert "--github-app-id=1234567" in cp_args, f"github.appId rendered unexpectedly: {cp_args}"
+assert "--github-app-installation-id=45123456" in cp_args, f"github.appInstallationId rendered unexpectedly: {cp_args}"
+assert not any("e+" in a.lower() for a in cp_args if a.startswith("--")), f"scientific notation detected in args: {cp_args}"
+cp_vols = {v["name"]: v for v in cp_pod.get("volumes", [])}
+gh_vol = cp_vols.get("github-app-key", {}).get("secret", {})
+assert gh_vol.get("defaultMode") == 0o440, f"github-app-key defaultMode must be 0440 (288), got: {gh_vol}"
 assert env_map(cp_ctr)["SUMEX_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
     "name": "my-auth",
     "key": "auth-token",
 }, "control-plane SUMEX_AUTH_TOKEN secretKeyRef mismatch"
+
+role = find_doc(full_docs, "Role", "sumex-control-plane")
+role_resources = sorted(r for rule in role.get("rules", []) for r in rule.get("resources", []))
+assert role_resources == ["pods", "sandboxclaims"], f"RBAC role must strictly allow pods and sandboxclaims, got: {role_resources}"
 
 worker = find_doc(full_docs, "Deployment", "sumex-worker-warm")
 worker_pod = worker["spec"]["template"]["spec"]
@@ -165,6 +191,14 @@ assert worker_auth.get("name") == "my-auth" and worker_auth.get("key") == "auth-
 )
 
 kata = find_doc(full_docs, "SandboxTemplate", "sumex-kata-template")
+kata_egress_ports = {
+    (p.get("protocol"), p.get("port"))
+    for rule in kata["spec"]["networkPolicy"].get("egress", [])
+    for p in rule.get("ports", [])
+}
+assert ("UDP", 53) in kata_egress_ports and ("TCP", 53) in kata_egress_ports, (
+    f"Kata SandboxTemplate networkPolicy.egress missing DNS port 53: {kata_egress_ports}"
+)
 kata_pod = kata["spec"]["podTemplate"]["spec"]
 kata_ctr = kata_pod["containers"][0]
 assert kata_pod.get("automountServiceAccountToken") is False, "kata automountServiceAccountToken must be false"
@@ -266,7 +300,19 @@ if grep -qE "kind: PersistentVolumeClaim|worker-warm" <<< "$EPHEMERAL_YAML"; the
   exit 1
 fi
 
-echo "[5/5] Testing values.schema.json rejection on invalid values..."
+OVERLAY_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=overlay \
+  --set controlPlane.hybrid.localBackend=overlay \
+  --set workerPool.runner=overlay)"
+grep -q -- "--runner=overlay" <<< "$OVERLAY_YAML"
+grep -q -- "--hybrid-local-backend=overlay" <<< "$OVERLAY_YAML"
+
+K8S_SANDBOX_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=k8s-sandbox \
+  --set kataPool.enabled=true)"
+grep -q -- "--runner=k8s-sandbox" <<< "$K8S_SANDBOX_YAML"
+
+echo "[5/5] Testing values.schema.json rejection on invalid values and raw K8s manifests..."
 if run_helm template sumex "$CHART_REL" --set controlPlane.runner=invalid-mode >/dev/null 2>&1; then
   echo "error: Helm accepted invalid controlPlane.runner value" >&2
   exit 1
@@ -275,5 +321,80 @@ if run_helm template sumex "$CHART_REL" --set workerPool.pdb.minAvailable=-1 >/d
   echo "error: Helm accepted invalid workerPool.pdb.minAvailable value" >&2
   exit 1
 fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.replicas=2 >/dev/null 2>&1; then
+  echo "error: Helm accepted controlPlane.replicas=2 (must be max 1)" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.runner=k8s-sandbox --set kataPool.enabled=false >/dev/null 2>&1; then
+  echo "error: Helm accepted controlPlane.runner=k8s-sandbox when kataPool.enabled=false" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.github.appId=12345 >/dev/null 2>&1; then
+  echo "error: Helm accepted controlPlane.github.appId without controlPlane.github.existingSecret" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.pool=INVALID_POOL >/dev/null 2>&1; then
+  echo "error: Helm accepted non-DNS-1123 workerPool.pool" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.clusterPool=Bad.Pool >/dev/null 2>&1; then
+  echo "error: Helm accepted non-DNS-1123 controlPlane.clusterPool" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.runner=firecracker >/dev/null 2>&1; then
+  echo "error: Helm accepted invalid workerPool.runner=firecracker" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set controlPlane.hybrid.localBackend=firecracker >/dev/null 2>&1; then
+  echo "error: Helm accepted invalid controlPlane.hybrid.localBackend=firecracker" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.drainTimeoutSecs=60 --set workerPool.terminationGracePeriodSeconds=30 >/dev/null 2>&1; then
+  echo "error: Helm accepted terminationGracePeriodSeconds < drainTimeoutSecs" >&2
+  exit 1
+fi
+
+# Verify raw K8s manifests parity (#112)
+python3 - "${ROOT_DIR}/deploy/k8s/sumex-daemonset.yaml" "${ROOT_DIR}/deploy/k8s/sumex-multi-tier.yaml" <<'PY'
+import sys, yaml
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    ds = yaml.safe_load(fh)
+ds_pod = ds["spec"]["template"]["spec"]
+assert ds_pod.get("automountServiceAccountToken") is False, "DaemonSet automountServiceAccountToken must be false"
+assert ds_pod.get("securityContext", {}).get("fsGroup") == 10001, "DaemonSet fsGroup must be 10001"
+ds_vols = {v["name"]: v for v in ds_pod.get("volumes", [])}
+cas_vol = ds_vols.get("sumex-cas", {})
+assert "emptyDir" in cas_vol or cas_vol.get("hostPath", {}).get("type") != "DirectoryOrCreate", (
+    f"DaemonSet sumex-cas must avoid root-owned DirectoryOrCreate hostPath under runAsUser 10001: {cas_vol}"
+)
+ds_ctr = ds_pod["containers"][0]
+assert ds_ctr.get("securityContext", {}).get("runAsUser") == 10001
+assert ds_ctr.get("securityContext", {}).get("runAsNonRoot") is True
+assert any(a.startswith("--runner=") for a in ds_ctr.get("args", [])), (
+    f"DaemonSet must pass explicit --runner flag: {ds_ctr.get('args')}"
+)
+
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    mt_docs = [d for d in yaml.safe_load_all(fh) if d]
+mt_role = next(d for d in mt_docs if d.get("kind") == "Role")
+mt_res = sorted(r for rule in mt_role.get("rules", []) for r in rule.get("resources", []))
+assert mt_res == ["pods", "sandboxclaims"], f"multi-tier Role must allow only pods & sandboxclaims: {mt_res}"
+mt_cp = next(d for d in mt_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == "sumex-control-plane")
+assert mt_cp["spec"].get("strategy", {}).get("type") == "Recreate", "multi-tier control-plane must use Recreate strategy"
+mt_kata = next(d for d in mt_docs if d.get("kind") == "SandboxTemplate")
+mt_ports = {
+    (p.get("protocol"), p.get("port"))
+    for rule in mt_kata["spec"]["networkPolicy"].get("egress", [])
+    for p in rule.get("ports", [])
+}
+assert ("UDP", 53) in mt_ports and ("TCP", 53) in mt_ports, (
+    f"multi-tier Kata networkPolicy.egress missing DNS 53: {mt_ports}"
+)
+for dep_name in ("sumex-worker-warm",):
+    w = next(d for d in mt_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == dep_name)
+    assert w["spec"]["template"]["spec"].get("automountServiceAccountToken") is False
+assert mt_kata["spec"]["podTemplate"]["spec"].get("automountServiceAccountToken") is False
+PY
 
 echo "All @sumex/sdk and Helm chart verification checks passed."

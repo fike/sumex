@@ -20,7 +20,7 @@ spec:
                 app.kubernetes.io/component: control-plane
         ports:
           - protocol: TCP
-            port: {{ .Values.kataPool.workerPort }}
+            port: {{ .Values.kataPool.workerPort | int64 }}
     egress:
       - to:
           - podSelector:
@@ -30,7 +30,16 @@ spec:
                 app.kubernetes.io/component: control-plane
         ports:
           - protocol: TCP
-            port: {{ .Values.controlPlane.service.grpcPort }}
+            port: {{ .Values.controlPlane.service.grpcPort | int64 }}
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: {{ .Values.networkPolicy.workerEgress.dnsNamespace | quote }}
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
   podTemplate:
     metadata:
       labels:
@@ -49,7 +58,7 @@ spec:
           image: {{ include "sumex.image" (dict "image" .Values.workerPool.image "appVersion" .Chart.AppVersion) | quote }}
           imagePullPolicy: {{ .Values.workerPool.image.pullPolicy }}
           args:
-            - "--listen-addr=0.0.0.0:{{ .Values.kataPool.workerPort }}"
+            - "--listen-addr=0.0.0.0:{{ .Values.kataPool.workerPort | int64 }}"
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
@@ -66,7 +75,7 @@ spec:
             {{- end }}
           ports:
             - name: worker-grpc
-              containerPort: {{ .Values.kataPool.workerPort }}
+              containerPort: {{ .Values.kataPool.workerPort | int64 }}
               protocol: TCP
           readinessProbe:
             tcpSocket:
@@ -108,7 +117,7 @@ metadata:
     app.kubernetes.io/name: {{ include "sumex.name" . }}
     app.kubernetes.io/component: kata-pool
 spec:
-  replicas: {{ .Values.kataPool.warmReplicas }}
+  replicas: {{ .Values.kataPool.warmReplicas | int64 }}
   sandboxTemplateRef:
     name: {{ include "sumex.fullname" . }}-kata-template
 {{- end }}

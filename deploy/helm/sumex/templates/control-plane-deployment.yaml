@@ -1,3 +1,12 @@
+{{- if and .Values.controlPlane.github.appId (not .Values.controlPlane.github.existingSecret) -}}
+{{- fail "controlPlane.github.existingSecret is required when controlPlane.github.appId is set" -}}
+{{- end -}}
+{{- if and (eq .Values.controlPlane.runner "k8s-sandbox") (not .Values.kataPool.enabled) -}}
+{{- fail "kataPool.enabled must be true when controlPlane.runner is k8s-sandbox" -}}
+{{- end -}}
+{{- if gt (int64 .Values.controlPlane.replicas) 1 -}}
+{{- fail "controlPlane.replicas must be <= 1 to prevent SQLite WAL and audit.jsonl corruption" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,7 +17,11 @@ metadata:
     app.kubernetes.io/name: {{ include "sumex.name" . }}
     app.kubernetes.io/component: control-plane
 spec:
-  replicas: {{ .Values.controlPlane.replicas }}
+  replicas: {{ .Values.controlPlane.replicas | int64 }}
+  {{- if .Values.controlPlane.persistence.enabled }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "sumex.name" . }}
@@ -34,19 +47,19 @@ spec:
           image: {{ include "sumex.image" (dict "image" .Values.controlPlane.image "appVersion" .Chart.AppVersion) | quote }}
           imagePullPolicy: {{ .Values.controlPlane.image.pullPolicy }}
           args:
-            - "--grpc-addr=0.0.0.0:{{ .Values.controlPlane.service.grpcPort }}"
-            - "--http-addr=0.0.0.0:{{ .Values.controlPlane.service.httpPort }}"
+            - "--grpc-addr=0.0.0.0:{{ .Values.controlPlane.service.grpcPort | int64 }}"
+            - "--http-addr=0.0.0.0:{{ .Values.controlPlane.service.httpPort | int64 }}"
             - "--data-dir=/var/lib/sumex"
             - "--runner={{ .Values.controlPlane.runner }}"
-            - "--cluster-pool={{ .Values.workerPool.pool }}"
-            - "--local-slots={{ .Values.controlPlane.hybrid.localSlots }}"
+            - "--cluster-pool={{ .Values.controlPlane.clusterPool }}"
+            - "--local-slots={{ .Values.controlPlane.hybrid.localSlots | int64 }}"
             - "--hybrid-local-backend={{ .Values.controlPlane.hybrid.localBackend }}"
             {{- if .Values.controlPlane.hybrid.queueForAutoscaler }}
             - "--hybrid-queue-for-autoscaler"
             {{- end }}
-            - "--gc-interval-secs={{ .Values.controlPlane.gc.intervalSecs }}"
-            - "--gc-max-age-secs={{ .Values.controlPlane.gc.maxAgeSecs }}"
-            - "--scheduler-tick-secs={{ .Values.controlPlane.schedulerTickSecs }}"
+            - "--gc-interval-secs={{ .Values.controlPlane.gc.intervalSecs | int64 }}"
+            - "--gc-max-age-secs={{ .Values.controlPlane.gc.maxAgeSecs | int64 }}"
+            - "--scheduler-tick-secs={{ .Values.controlPlane.schedulerTickSecs | int64 }}"
             - "--control-plane-advertise-url={{ include "sumex.controlPlaneGrpcUrl" . }}"
             {{- if .Values.kataPool.enabled }}
             - "--k8s-api-url=https://kubernetes.default.svc"
@@ -54,20 +67,20 @@ spec:
             - "--k8s-warm-pool={{ include "sumex.fullname" . }}-kata-pool"
             - "--k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token"
             - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-            - "--k8s-worker-port={{ .Values.kataPool.workerPort }}"
+            - "--k8s-worker-port={{ .Values.kataPool.workerPort | int64 }}"
             {{- end }}
             {{- if .Values.controlPlane.github.repos }}
             - "--github-repo={{ join "," .Values.controlPlane.github.repos }}"
-            - "--github-poll-secs={{ .Values.controlPlane.github.pollSecs }}"
+            - "--github-poll-secs={{ .Values.controlPlane.github.pollSecs | int64 }}"
             - "--github-per-step-checks={{ .Values.controlPlane.github.perStepChecks }}"
             {{- if .Values.controlPlane.github.detailsBaseUrl }}
             - "--github-details-base-url={{ .Values.controlPlane.github.detailsBaseUrl }}"
             {{- end }}
             {{- if .Values.controlPlane.github.appId }}
-            - "--github-app-id={{ .Values.controlPlane.github.appId }}"
+            - "--github-app-id={{ if kindIs "string" .Values.controlPlane.github.appId }}{{ .Values.controlPlane.github.appId }}{{ else }}{{ .Values.controlPlane.github.appId | int64 }}{{ end }}"
             - "--github-app-private-key=/etc/sumex/github-app/{{ .Values.controlPlane.github.appPrivateKeyKey }}"
             {{- if .Values.controlPlane.github.appInstallationId }}
-            - "--github-app-installation-id={{ .Values.controlPlane.github.appInstallationId }}"
+            - "--github-app-installation-id={{ .Values.controlPlane.github.appInstallationId | int64 }}"
             {{- end }}
             {{- end }}
             {{- end }}
@@ -103,10 +116,10 @@ spec:
             {{- end }}
           ports:
             - name: grpc
-              containerPort: {{ .Values.controlPlane.service.grpcPort }}
+              containerPort: {{ .Values.controlPlane.service.grpcPort | int64 }}
               protocol: TCP
             - name: http-mcp
-              containerPort: {{ .Values.controlPlane.service.httpPort }}
+              containerPort: {{ .Values.controlPlane.service.httpPort | int64 }}
               protocol: TCP
           livenessProbe:
             httpGet:
@@ -149,7 +162,7 @@ spec:
         - name: github-app-key
           secret:
             secretName: {{ .Values.controlPlane.github.existingSecret }}
-            defaultMode: 0400
+            defaultMode: 0440
             items:
               - key: {{ .Values.controlPlane.github.appPrivateKeyKey }}
                 path: {{ .Values.controlPlane.github.appPrivateKeyKey }}

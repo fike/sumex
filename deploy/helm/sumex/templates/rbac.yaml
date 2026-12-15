@@ -10,11 +10,8 @@ metadata:
     app.kubernetes.io/component: control-plane
 rules:
   - apiGroups: ["extensions.agents.x-k8s.io"]
-    resources: ["sandboxclaims", "sandboxtemplates", "sandboxwarmpools"]
+    resources: ["sandboxclaims"]
     verbs: ["get", "list", "watch", "create", "delete"]
-  - apiGroups: ["agents.x-k8s.io"]
-    resources: ["sandboxes"]
-    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]

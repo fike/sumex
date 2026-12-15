@@ -66,5 +66,5 @@ Render container image reference (digest takes precedence over tag).
 Control Plane internal gRPC URL inside the cluster.
 */}}
 {{- define "sumex.controlPlaneGrpcUrl" -}}
-{{- printf "http://%s-control-plane.%s.svc.cluster.local:%d" (include "sumex.fullname" .) .Release.Namespace (int .Values.controlPlane.service.grpcPort) -}}
+{{- printf "http://%s-control-plane.%s.svc.cluster.local:%d" (include "sumex.fullname" .) .Release.Namespace (int64 .Values.controlPlane.service.grpcPort) -}}
 {{- end }}
