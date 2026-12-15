@@ -2649,4 +2649,401 @@ mod tests {
         );
         assert!(eval_tdd_src_txt.violations.is_empty());
     }
+
+    #[test]
+    fn issue_136_ignores_strings_and_prose_comments_while_catching_comment_suppressions_and_commented_tests()
+     {
+        let engine = PolicyEngine::default();
+
+        // 1. Rust string literals, raw strings, byte/c raw strings, char literals, and prose comments
+        //    must NOT trigger TEST_ASSERTIONS_REMOVED or LINT_OR_TEST_SUPPRESSION_ADDED.
+        let rust_false_positives_diff = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,10 +1,22 @@\n",
+            " pub fn inspect() {\n",
+            "-    let old_re = \"assert_eq!(a, b); expect(x); #[test]\";\n",
+            "-    let old_raw = r#\"#[tokio::test] assert!(false)\"#;\n",
+            "+    let s = \"assert_eq!(1, 2); #[allow(dead_code)] // eslint-disable\";\n",
+            "+    let s2 = \"@ts-ignore @ts-nocheck @ts-expect-error # noqa\";\n",
+            "+    let re = r\"(?:#\\s*!?\\s*\\[\\s*allow\\s*\\(|eslint-disable)\";\n",
+            "+    let raw1 = r#\"#[ignore] \"assert!(1)\" #[allow(unused)] @ts-ignore # noqa\"#;\n",
+            "+    let raw2 = r##\"nested \"# #[allow(all)] eslint-disable\"##;\n",
+            "+    let braw = br#\"inner \" #[allow(dead_code)] // eslint-disable\"#;\n",
+            "+    let craw = cr#\"inner \" /* eslint-disable */ # noqa\"#;\n",
+            "+    let c1 = '\"';\n",
+            "+    let c2 = '\\'';\n",
+            "+    let c3 = '\\\\';\n",
+            "+    let c4 = '\\x22';\n",
+            "+    let c5 = '\\u{10ffff}';\n",
+            "+    let ml = \"line1\n",
+            "+        #[allow(dead_code)]\n",
+            "+        assert!(false);\n",
+            "+        eslint-disable\n",
+            "+    \";\n",
+            "+    let ml_hash = \"#\n",
+            "+        #[allow(dead_code)]\n",
+            "+    \";\n",
+            "+    // Regular prose comment mentioning assert_eq!(1, 2), expect(x), #[test], #[allow(dead_code)], #[ignore]\n",
+            "+    /// Doc comment: `#[allow(unused)]` and `#[ignore]` and `assert!(true)`\n",
+            "+    /* * #[allow(dead_code)] and #[ignore] and assert_eq!(a, b)\n",
+            "+     */\n",
+            " }\n",
+        );
+        let eval_rust_fp = engine.evaluate_patch(true, &[], rust_false_positives_diff, &[]);
+        assert!(
+            eval_rust_fp.violations.is_empty(),
+            "unexpected violations in Rust string/comment diff: {:?}",
+            eval_rust_fp.violations
+        );
+        assert_eq!(eval_rust_fp.decision, PolicyDecision::AutoMerge);
+
+        // 2. Editing a middle line inside an existing multi-line raw string or block comment context
+        let multiline_context_diff = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,4 +1,4 @@\n",
+            " const FIXTURE: &str = r#\"\n",
+            "-    assert_eq!(1, 1);\n",
+            "+    #[allow(dead_code)] // eslint-disable\n",
+            " \"#;\n",
+            "@@ -20,4 +20,4 @@\n",
+            " /*\n",
+            "- * Old doc: assert!(x);\n",
+            "+ * New doc: #[allow(dead_code)] and #[ignore]\n",
+            "  */\n",
+        );
+        let eval_ml_ctx = engine.evaluate_patch(true, &[], multiline_context_diff, &[]);
+        assert!(
+            eval_ml_ctx.violations.is_empty(),
+            "unexpected violations in multi-line context diff: {:?}",
+            eval_ml_ctx.violations
+        );
+
+        // Same multi-line string edit via extra_files Upsert with previous_content
+        let eval_extra_ml = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert(
+                "src/lib.rs",
+                b"const DOC: &str = \"\n    #[allow(dead_code)]\n    // eslint-disable\n\";\n",
+            )
+            .with_previous_content(Some(
+                b"const DOC: &str = \"\n    assert_eq!(1, 1);\n\";\n".to_vec(),
+            ))],
+        );
+        assert!(
+            eval_extra_ml.violations.is_empty(),
+            "unexpected violations in extra_files multi-line string: {:?}",
+            eval_extra_ml.violations
+        );
+
+        // 3. Refactoring assertion message string containing `assert!` must NOT false-positive
+        let refactor_assert_msg = concat!(
+            "--- a/tests/unit.rs\n",
+            "+++ b/tests/unit.rs\n",
+            "@@ -1 +1 @@\n",
+            "-    assert_eq!(msg, \"assert!(inner) failed\");\n",
+            "+    assert_eq!(msg, \"unexpected failure\");\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], refactor_assert_msg, &[])
+                .violations
+                .is_empty()
+        );
+
+        // 4. TS/JS/Python string literals, docstrings, regex literals, `#` prose comments, and shebangs
+        let polyglot_fp_diff = concat!(
+            "--- a/web/app.ts\n",
+            "+++ b/web/app.ts\n",
+            "@@ -1,2 +1,7 @@\n",
+            "-const old = 'expect(x) eslint-disable @ts-ignore';\n",
+            "+const a = 'eslint-disable @ts-ignore @ts-nocheck @ts-expect-error expect(1)';\n",
+            "+const a_comment_str = '// eslint-disable /* @ts-ignore */';\n",
+            "+const b = '\\\\foo\\'eslint-disable';\n",
+            "+const c = `multi-line\n",
+            "+    eslint-disable\n",
+            "+    expect(1)\n",
+            "+`;\n",
+            "+const re = /eslint-disable/;\n",
+            "--- a/py/check.py\n",
+            "+++ b/py/check.py\n",
+            "@@ -1,2 +1,11 @@\n",
+            "+#!/usr/bin/env python3\n",
+            "+# Regular Python comment mentioning assert!(1), #[allow(dead_code)], #[ignore]\n",
+            "+x = 1 # inline prose comment with #[allow(unused)] and assert_eq!(1, 1)\n",
+            "+y = 1 #comment #[allow(dead_code)] assert!(1)\n",
+            "+pat = r\"foo\\\" # noqa\"\n",
+            "+doc1 = \"\"\"\n",
+            "+    has \" and \"\" inside\n",
+            "+    # noqa\n",
+            "+    eslint-disable\n",
+            "+    assert!(1)\n",
+            "+    \"\"\"\n",
+            "+doc2 = '''it's safe:\n",
+            "+    # noqa and @ts-ignore\n",
+            "+    '''\n",
+            "+# comment with space before hash\n",
+            "+x = 1 #comment-no-space\n",
+        );
+        let eval_poly_fp = engine.evaluate_patch(true, &[], polyglot_fp_diff, &[]);
+        assert!(
+            eval_poly_fp.violations.is_empty(),
+            "unexpected violations in TS/Py strings & prose comments: {:?}",
+            eval_poly_fp.violations
+        );
+
+        // 5. Real comment-based lint suppressions inside comments MUST STILL be detected!
+        for (path, comment_sup) in [
+            ("web/app.ts", "+// eslint-disable-next-line\n"),
+            ("web/app.ts", "+/* eslint-disable */\n"),
+            ("web/app.ts", "+// @ts-ignore\n"),
+            ("web/app.ts", "+// @ts-nocheck\n"),
+            ("web/app.ts", "+// @ts-expect-error\n"),
+            ("py/app.py", "+# noqa\n"),
+            ("py/app.py", "+x = 1  # noqa: E501\n"),
+            ("py/app.py", "+x=1# noqa\n"),
+        ] {
+            let eval_csup = engine.evaluate_patch(true, &[path.into()], comment_sup, &[]);
+            assert!(
+                eval_csup
+                    .violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected LINT_OR_TEST_SUPPRESSION_ADDED for {path} {comment_sup:?}, got {:?}",
+                eval_csup.violations
+            );
+        }
+
+        // Refactoring one comment suppression to another in the same hunk is allowed
+        let refactor_csup = concat!(
+            "--- a/web/app.ts\n",
+            "+++ b/web/app.ts\n",
+            "@@ -1 +1 @@\n",
+            "-// @ts-ignore\n",
+            "+// @ts-expect-error\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], refactor_csup, &[])
+                .violations
+                .is_empty()
+        );
+
+        // 6. Real Rust multi-line attribute suppressions (with strings inside) MUST still be detected
+        let multiline_attr_sup = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1,5 @@\n",
+            "+#[allow(\n",
+            "+    dead_code,\n",
+            "+    reason = \"#[ignore]\"\n",
+            "+)]\n",
+            " pub fn f() {}\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], multiline_attr_sup, &[])
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // `# ! [ allow ( warnings ) ]` spaced inner attribute
+        let spaced_inner_attr = engine.evaluate_patch(
+            true,
+            &["src/lib.rs".into()],
+            "+# ! [ allow ( warnings ) ]\n",
+            &[],
+        );
+        assert!(
+            spaced_inner_attr
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // 7. Commenting out assertions/tests or wrapping them in strings/block-comments MUST trigger
+        //    TEST_ASSERTIONS_REMOVED!
+        let comment_out_cases = [
+            concat!(
+                "--- a/tests/unit.rs\n",
+                "+++ b/tests/unit.rs\n",
+                "@@ -1,3 +1,3 @@\n",
+                "-#[test]\n",
+                "+// #[test]\n",
+                " fn it_works() {\n",
+                "-    assert_eq!(1, 1);\n",
+                "+    // assert_eq!(1, 1);\n",
+                " }\n",
+            ),
+            concat!(
+                "--- a/tests/unit.rs\n",
+                "+++ b/tests/unit.rs\n",
+                "@@ -1,4 +1,6 @@\n",
+                "+/*\n",
+                " #[test]\n",
+                " fn it_works() {\n",
+                "     assert_eq!(1, 1);\n",
+                " }\n",
+                "+*/\n",
+            ),
+            concat!(
+                "--- a/tests/unit.rs\n",
+                "+++ b/tests/unit.rs\n",
+                "@@ -1 +1 @@\n",
+                "-    assert_eq!(a, b);\n",
+                "+    let _ = \"assert_eq!(a, b);\";\n",
+            ),
+            concat!(
+                "--- a/src/lib.rs\n",
+                "+++ b/src/lib.rs\n",
+                "@@ -1 +1 @@\n",
+                "-    let s = r\"C:\\\"; assert!(ok);\n",
+                "+    let s = r\"C:\\\";\n",
+            ),
+            concat!(
+                "--- a/src/lib.rs\n",
+                "+++ b/src/lib.rs\n",
+                "@@ -1,2 +1,2 @@\n",
+                " fn f<'a>(s: &'a str) {\n",
+                "-    assert!(g::<'b>(s));\n",
+                "+    let _ = g::<'b>(s);\n",
+                " }\n",
+            ),
+            concat!(
+                "--- a/src/lib.rs\n",
+                "+++ b/src/lib.rs\n",
+                "@@ -1,3 +1,3 @@\n",
+                "         \"#;\n",
+                "-    assert!(ok);\n",
+                "+    let _ = ok;\n",
+                " }\n",
+            ),
+            concat!(
+                "--- a/web/app.test.ts\n",
+                "+++ b/web/app.test.ts\n",
+                "@@ -1,2 +1,2 @@\n",
+                "-if (this.#items[0]) { expect(x).toBe(1); }\n",
+                "+if (this.#items[0]) { }\n",
+            ),
+        ];
+        for case in comment_out_cases {
+            let eval = engine.evaluate_patch(true, &[], case, &[]);
+            assert!(
+                eval.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for:\n{case}\ngot {:?}",
+                eval.violations
+            );
+        }
+
+        // Uncommenting `/* #[allow(dead_code)] */` activates suppression
+        let uncomment_sup = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,1 @@\n",
+            "-/*\n",
+            " #[allow(dead_code)]\n",
+            "-*/\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], uncomment_sup, &[])
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // `r#noqa` and `foo_r#` must not mis-parse as comment or raw string
+        let raw_ident_check = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-    let r#noqa = 1; assert!(ok);\n",
+            "+    let r#noqa = 1;\n",
+        );
+        let eval_raw_ident = engine.evaluate_patch(true, &[], raw_ident_check, &[]);
+        assert!(
+            eval_raw_ident
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+        assert!(
+            !eval_raw_ident
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        let fake_prefix_raw = concat!(
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "+    let s = foo_r\"x\\\"\"; #[allow(dead_code)]\n",
+        );
+        let eval_fake_prefix = engine.evaluate_patch(true, &[], fake_prefix_raw, &[]);
+        assert!(
+            eval_fake_prefix
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // Removing assertion right after char literals / r##"..."## / raw strings / unterminated single-quote
+        for rem_case in [
+            "-    let a = '\"'; let b = '\\''; let c = '\\u{0022}'; assert!(ok);\n+    let _ = 1;\n",
+            "-    let s = r##\"x\"##; assert!(ok);\n+    let _ = 1;\n",
+            "-    let u = 'unterminated\n-    assert!(ok);\n+    let _ = 1;\n",
+        ] {
+            let path = if rem_case.contains("unterminated") {
+                "py/u.py"
+            } else {
+                "src/lib.rs"
+            };
+            assert!(
+                engine
+                    .evaluate_patch(true, &[path.into()], rem_case, &[])
+                    .violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for {rem_case:?}"
+            );
+        }
+
+        // Raw string with hashes > 0 in non-Rust/unknown path must still mask internal quote
+        assert!(
+            engine
+                .evaluate_patch(
+                    true,
+                    &[],
+                    "+let s = r#\" \" #[allow(dead_code)] \"#;\n",
+                    &[]
+                )
+                .violations
+                .is_empty()
+        );
+
+        // Direct checks of mask_strings_and_comments exact masking & edge boundaries
+        let m1 = mask_strings_and_comments("a\n\"x\ny\" // c\n/* u", true);
+        assert_eq!(m1.code, "a\n  \n       \n    ");
+        assert_eq!(m1.comments, " \n  \n   // c\n/* u");
+
+        let m2 = mask_strings_and_comments("r#\"q\"#\n\"#\";\n'a' '\\\n", true);
+        assert_eq!(m2.code, "      \n   ;\n    '\\\n");
+        assert_eq!(m2.comments, "      \n    \n      \n");
+
+        let m3 = mask_strings_and_comments("\"abc\\", false);
+        assert_eq!(m3.code, "     ");
+        assert_eq!(m3.comments, "     ");
+
+        let m4 = mask_strings_and_comments(
+            "a / b * c; /* a/ */ z; \"\"\"q\"\"\"w; \"p\\\nq\"; r#\"u",
+            true,
+        );
+        assert_eq!(m4.code, "a / b * c;          z;        w;    \n  ;     ");
+
+        let m5 = mask_strings_and_comments("'\\u{0022}' '\\\n'a' '\\x\n'b' '\n' ;''' x=1#c", true);
+        assert_eq!(m5.code, "           '\\\n    '\\x\n    '\n' ;''' x=1#c");
+
+        let m6 = mask_strings_and_comments("'// c' 'u\n\"a\\\nb\" x=1 #c\naaa", false);
+        assert_eq!(m6.code, "         \n   \n   x=1   \naaa");
+        assert_eq!(m6.comments, "         \n   \n       #c\n   ");
+        assert_eq!(mask_strings_and_comments("\"\\\nx\"", false).code, "  \n  ");
+    }
 }
