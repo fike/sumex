@@ -122,16 +122,53 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
     ) -> Result<Response<Self::StreamRunEventsStream>, Status> {
         self.check_auth(&request)?;
         let req = request.into_inner();
-        let rx = self
-            .engine
-            .subscribe_events(&req.run_id)
-            .await
-            .ok_or_else(|| Status::not_found(format!("run '{}' not found", req.run_id)))?;
+        let run_id = req.run_id;
+        if let Some(rx) = self.engine.subscribe_events(&run_id).await {
+            let engine = self.engine.clone();
+            let bstream = BroadcastStream::new(rx);
+            let stream = futures::stream::unfold(
+                (bstream, engine, run_id, false),
+                |(mut bstream, engine, run_id, done)| async move {
+                    if done {
+                        return None;
+                    }
+                    loop {
+                        match StreamExt::next(&mut bstream).await {
+                            Some(Ok(ev)) => {
+                                let terminal = matches!(
+                                    ev.payload,
+                                    Some(pb::run_event::Payload::RunCompleted(_))
+                                );
+                                return Some((Ok(ev), (bstream, engine, run_id, terminal)));
+                            }
+                            Some(Err(_)) => {
+                                if let Ok(Some(run)) = engine.get_run(&run_id).await {
+                                    let ev = crate::engine::run_result_to_completed_event(&run);
+                                    return Some((Ok(ev), (bstream, engine, run_id, true)));
+                                }
+                            }
+                            None => {
+                                if let Ok(Some(run)) = engine.get_run(&run_id).await {
+                                    let ev = crate::engine::run_result_to_completed_event(&run);
+                                    return Some((Ok(ev), (bstream, engine, run_id, true)));
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                },
+            );
+            return Ok(Response::new(Box::pin(stream)));
+        }
 
-        let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-            Ok(ev) => Some(Ok(ev)),
-            Err(_) => None,
-        });
+        let run = self
+            .engine
+            .get_run(&run_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found(format!("run '{run_id}' not found")))?;
+        let ev = crate::engine::run_result_to_completed_event(&run);
+        let stream = futures::stream::once(async move { Ok(ev) });
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -292,6 +329,71 @@ export default definePipeline({
         assert_eq!(
             svc.submit_patch(bad_stage_req).await.unwrap_err().code(),
             tonic::Code::InvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_116_red_stream_run_events_terminates_after_run_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine.clone());
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "grpc-stream",
+  steps: [step("ok", { command: ["sleep", "0.05"] })]
+});"#;
+        let mut req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![pb::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: pb::file_delta::Op::Upsert as i32,
+                content: pipeline.as_bytes().to_vec(),
+                mode: 0o100644,
+            }],
+            actor: None,
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: false,
+        });
+        req.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let resp = svc.submit_patch(req).await.unwrap().into_inner();
+
+        let mut s_req = Request::new(pb::StreamRunEventsRequest {
+            run_id: resp.run_id,
+            include_raw_logs: false,
+        });
+        s_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let mut stream = svc.stream_run_events(s_req).await.unwrap().into_inner();
+        let collected = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut items = Vec::new();
+            while let Some(item) = futures::StreamExt::next(&mut stream).await {
+                items.push(item.unwrap());
+            }
+            items
+        })
+        .await
+        .expect("stream_run_events must terminate after RunCompleted");
+        assert!(
+            collected
+                .iter()
+                .any(|ev| matches!(ev.payload, Some(pb::run_event::Payload::RunCompleted(_))))
         );
     }
 }

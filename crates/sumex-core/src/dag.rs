@@ -32,6 +32,13 @@ pub enum DagError {
         field: &'static str,
         path: String,
     },
+    #[error("step '{step}' has invalid glob in {field} ('{pattern}'): {reason}")]
+    InvalidGlob {
+        step: String,
+        field: &'static str,
+        pattern: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -278,6 +285,14 @@ impl DagSpec {
                             path: p.clone(),
                         });
                     }
+                    if let Err(err) = globset::Glob::new(p) {
+                        return Err(DagError::InvalidGlob {
+                            step: step.id.clone(),
+                            field,
+                            pattern: p.clone(),
+                            reason: err.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -390,6 +405,11 @@ impl DagSpec {
             .filter(|s| stages.contains(&s.stage))
             .map(|s| s.id.clone())
             .collect();
+        if stages.contains(&Stage::Eval) {
+            for eval in &self.evals {
+                queue.extend(eval.depends_on.iter().cloned());
+            }
+        }
 
         while let Some(id) = queue.pop_front() {
             if needed.insert(id.clone())
@@ -438,7 +458,7 @@ impl DagSpec {
 
     /// Resolves upstream dependency interface input globs for `step_id`.
     /// Returns explicit `interface_inputs` when set, otherwise collects transitive `depends_on`
-    /// step inputs when `ast_early_cutoff.enabled` is true. Always returns empty for root steps.
+    /// step inputs (treating empty upstream `inputs` as `**/*`). Always returns empty for root steps.
     pub fn upstream_interface_inputs(&self, step_id: &str) -> Vec<String> {
         let Some(step) = self.step_by_id(step_id) else {
             return vec![];
@@ -449,18 +469,17 @@ impl DagSpec {
         if !step.interface_inputs.is_empty() {
             return step.interface_inputs.clone();
         }
-        if !step.ast_early_cutoff.enabled {
-            return vec![];
-        }
         let mut seen: HashSet<String> = HashSet::new();
         let mut out = Vec::new();
+        let wildcard = ["**/*".to_string()];
         for dep_id in self.transitive_dependencies(step_id) {
             if let Some(dep_step) = self.step_by_id(&dep_id) {
-                for glob in dep_step
-                    .inputs
-                    .iter()
-                    .chain(dep_step.interface_inputs.iter())
-                {
+                let dep_inputs = if dep_step.inputs.is_empty() {
+                    &wildcard[..]
+                } else {
+                    dep_step.inputs.as_slice()
+                };
+                for glob in dep_inputs.iter().chain(dep_step.interface_inputs.iter()) {
                     if seen.insert(glob.clone()) {
                         out.push(glob.clone());
                     }
@@ -780,8 +799,12 @@ mod tests {
             })
         );
 
-        // `plain` has `ast_early_cutoff` disabled and no `interface_inputs`, so upstream is empty.
-        assert!(dag.upstream_interface_inputs("plain").is_empty());
+        // `plain` has `ast_early_cutoff` disabled and no explicit `interface_inputs`, so it MUST still
+        // inherit transitive `depends_on` inputs (`core`) for sound EXACT_CAS keying.
+        assert_eq!(
+            dag.upstream_interface_inputs("plain"),
+            vec!["crates/core/**/*.rs"]
+        );
         assert!(dag.upstream_interface_inputs("missing").is_empty());
 
         // `interface_inputs` without `depends_on` MUST fail validation.
@@ -1129,5 +1152,94 @@ mod tests {
             valid_eval_dag.validate_and_plan().unwrap(),
             vec![vec!["s1"]]
         );
+    }
+
+    #[test]
+    fn upstream_inputs_include_empty_as_wildcard_and_reject_invalid_globs_and_plan_eval_deps() {
+        // 1. Upstream step with `inputs: []` contributes `**/*` even when ast_early_cutoff is disabled.
+        let mut up_empty = mk_step("up_empty", &[]);
+        up_empty.inputs = vec![];
+        let mut up_scoped = mk_step("up_scoped", &["up_empty"]);
+        up_scoped.inputs = vec!["crates/a/**/*.rs".into()];
+        let mut down_plain = mk_step("down_plain", &["up_scoped"]);
+        down_plain.inputs = vec!["crates/b/**/*.rs".into()];
+        let dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "upstream-empty-inputs".into(),
+            steps: vec![up_empty, up_scoped, down_plain],
+            evals: vec![EvalSpec {
+                id: "eval_gate".into(),
+                depends_on: vec!["up_scoped".into()],
+                model_profile: "default-judge".into(),
+                rubric: "check".into(),
+                blocking: true,
+            }],
+            schedule: None,
+        };
+        assert!(dag.validate_and_plan().is_ok());
+        assert_eq!(
+            dag.upstream_interface_inputs("down_plain"),
+            vec!["crates/a/**/*.rs", "**/*"]
+        );
+
+        // `Stage::Eval` pulls eval's `depends_on` transitive dependencies, while `Stage::Scheduled` does not.
+        assert_eq!(
+            dag.plan_for_stages(&[Stage::Eval]).unwrap(),
+            vec![vec!["up_empty"], vec!["up_scoped"]]
+        );
+        assert!(dag.plan_for_stages(&[Stage::Scheduled]).unwrap().is_empty());
+
+        // 2. Invalid glob syntax in inputs, interface_inputs, and outputs fails with InvalidGlob.
+        let bad_glob = "crates/[core/**/*.rs";
+        let mut bad_in = mk_step("s_in", &[]);
+        bad_in.inputs = vec![bad_glob.into()];
+        let err_in = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-glob-in".into(),
+            steps: vec![bad_in],
+            evals: vec![],
+            schedule: None,
+        }
+        .validate_and_plan()
+        .unwrap_err();
+        assert!(matches!(
+            err_in,
+            DagError::InvalidGlob { ref step, field: "inputs", ref pattern, .. }
+            if step == "s_in" && pattern == bad_glob
+        ));
+
+        let mut bad_iface = mk_step("s_iface", &["prep"]);
+        bad_iface.interface_inputs = vec!["crates/{unclosed".into()];
+        let err_iface = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-glob-iface".into(),
+            steps: vec![mk_step("prep", &[]), bad_iface],
+            evals: vec![],
+            schedule: None,
+        }
+        .validate_and_plan()
+        .unwrap_err();
+        assert!(matches!(
+            err_iface,
+            DagError::InvalidGlob { ref step, field: "interface_inputs", .. }
+            if step == "s_iface"
+        ));
+
+        let mut bad_out = mk_step("s_out", &[]);
+        bad_out.outputs = vec![bad_glob.into()];
+        let err_out = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-glob-out".into(),
+            steps: vec![bad_out],
+            evals: vec![],
+            schedule: None,
+        }
+        .validate_and_plan()
+        .unwrap_err();
+        assert!(matches!(
+            err_out,
+            DagError::InvalidGlob { ref step, field: "outputs", .. }
+            if step == "s_out"
+        ));
     }
 }

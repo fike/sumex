@@ -133,6 +133,7 @@ pub struct SumexEngine {
     pub audit_log: Mutex<AuditLog>,
     pub merge_queue: Mutex<SpeculativeMergeQueue>,
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
+    gc_max_age_secs: u64,
     session_attempts: Mutex<HashMap<String, u64>>,
     events: RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
     patch_to_feedback_hist: Histogram<f64>,
@@ -175,6 +176,7 @@ impl SumexEngine {
             audit_log: Mutex::new(audit_log),
             merge_queue: Mutex::new(SpeculativeMergeQueue::new()),
             worker_registry: None,
+            gc_max_age_secs: 7 * 24 * 3600,
             session_attempts: Mutex::new(HashMap::new()),
             events: RwLock::new(HashMap::new()),
             patch_to_feedback_hist,
@@ -191,6 +193,15 @@ impl SumexEngine {
     pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
         self.policy = policy;
         self
+    }
+
+    pub fn with_gc_max_age_secs(mut self, max_age_secs: u64) -> Self {
+        self.gc_max_age_secs = max_age_secs;
+        self
+    }
+
+    pub fn gc_max_age_secs(&self) -> u64 {
+        self.gc_max_age_secs
     }
 
     /// Runs one CAS & action cache garbage collection pass.
@@ -258,7 +269,7 @@ impl SumexEngine {
             steps,
             diagnostics,
             eval_verdicts: vec![],
-            provenance_cas_hash: String::new(),
+            provenance_cas_hash: stored.provenance_cas_hash,
         }))
     }
 
@@ -324,11 +335,34 @@ impl SumexEngine {
         options: TrustedExecutionOptions,
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
-        let base_repo = options.trusted_base_repo;
-        let t0 = Instant::now();
+        let _active_run = self.cas.enter_active_run();
         let run_id = format!("run_{}", Ulid::generate());
         let (tx, _) = broadcast::channel(128);
         self.events.write().await.insert(run_id.clone(), tx.clone());
+
+        let mut queued_in_mq = false;
+        let res = self
+            .execute_patch_core(&run_id, &tx, &mut queued_in_mq, sub, options, observer)
+            .await;
+        self.events.write().await.remove(&run_id);
+        if res.is_err() && queued_in_mq {
+            self.merge_queue.lock().await.report_outcome(&run_id, false);
+        }
+        res
+    }
+
+    async fn execute_patch_core(
+        &self,
+        run_id: &str,
+        tx: &broadcast::Sender<pb::RunEvent>,
+        queued_in_mq: &mut bool,
+        sub: PatchSubmission,
+        options: TrustedExecutionOptions,
+        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+    ) -> Result<RunResult> {
+        let base_repo = options.trusted_base_repo;
+        let t0 = Instant::now();
+        let run_id = run_id.to_string();
 
         let is_agent = sub.actor.kind == "AGENT";
         let ws = VirtualWorkspace::materialize_with_options(
@@ -342,15 +376,18 @@ impl SumexEngine {
 
         if sub.speculative_queue {
             let mut mq = self.merge_queue.lock().await;
-            mq.enqueue(QueuedPatch {
+            if mq.enqueue(QueuedPatch {
                 patch_id: run_id.clone(),
+                repo_id: sub.repo_id.clone(),
                 base_commit: sub.base_commit.clone(),
                 touched_paths: ws.touched_paths.clone(),
                 unified_diff: sub.unified_diff.clone(),
                 extra_files: sub.extra_files.clone(),
                 status: QueueItemStatus::Pending,
-            });
-            let _ = mq.plan_speculative_batches(4);
+            }) {
+                *queued_in_mq = true;
+                let _ = mq.plan_speculative_batches(4);
+            }
         }
 
         // 1. Policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
@@ -419,7 +456,7 @@ impl SumexEngine {
             }
         }
         emit_run_event(
-            &tx,
+            tx,
             observer.as_ref(),
             pb::RunEvent {
                 run_id: run_id.clone(),
@@ -446,8 +483,9 @@ impl SumexEngine {
                 )
                 .await?;
 
-            if sub.speculative_queue {
+            if *queued_in_mq {
                 self.merge_queue.lock().await.report_outcome(&run_id, false);
+                *queued_in_mq = false;
             }
 
             let result = RunResult {
@@ -464,6 +502,11 @@ impl SumexEngine {
                 provenance_cas_hash,
             };
             self.persist_run(&result).await?;
+            emit_run_event(
+                tx,
+                observer.as_ref(),
+                run_result_to_completed_event(&result),
+            );
             return Ok(result);
         }
 
@@ -491,6 +534,13 @@ impl SumexEngine {
 
         let dag =
             evaluate_pipeline_ts(&ts_source).context("failed to evaluate .sumex/pipeline.ts")?;
+        for target in &sub.target_steps {
+            let known =
+                dag.step_by_id(target).is_some() || dag.evals.iter().any(|e| &e.id == target);
+            if !known {
+                return Err(anyhow::anyhow!("unknown target step or eval '{target}'"));
+            }
+        }
         let waves = if !sub.target_steps.is_empty() {
             dag.validate_and_plan()?
         } else {
@@ -514,21 +564,25 @@ impl SumexEngine {
                 file_index = sumex_core::WorkspaceFileIndex::scan(&ws.root)?;
                 wave_had_execution = false;
             }
-            let mut handles = Vec::new();
+            let mut wave_join_set = tokio::task::JoinSet::new();
             for step_id in wave {
                 if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
                     continue;
                 }
                 let step = dag.step_by_id(&step_id).unwrap().clone();
                 let upstream_inputs = dag.upstream_interface_inputs(&step.id);
+                let resolved_env = sumex_runner::resolve_allowlisted_env(&step);
                 let key_inputs = sumex_core::ActionKeyInputs {
+                    repo_id: &sub.repo_id,
                     step_id: &step.id,
                     command: &step.command,
                     workdir: &step.workdir,
                     self_inputs: &step.inputs,
                     upstream_inputs: &upstream_inputs,
+                    outputs: &step.outputs,
+                    env_vars: &resolved_env,
                 };
-                let action_key = file_index.compute_scoped_action_key(&key_inputs);
+                let action_key = file_index.compute_scoped_action_key(&key_inputs)?;
                 let all_deps_passed = !step.depends_on.is_empty()
                     && dag
                         .transitive_dependencies(&step.id)
@@ -565,7 +619,12 @@ impl SumexEngine {
                         None
                     };
 
-                    if let Some((cached, hit_kind)) = cached_hit {
+                    if let Some((cached, hit_kind)) = cached_hit
+                        && restore_cached_outputs(&self.cas, &ws.root, &cached.outputs).await?
+                    {
+                        if !cached.outputs.is_empty() {
+                            wave_had_execution = true;
+                        }
                         passed_steps.insert(step.id.clone());
                         let summary = RunStepResult {
                             step_id: step.id.clone(),
@@ -587,7 +646,7 @@ impl SumexEngine {
                             all_diagnostics.push(diag);
                         }
                         emit_run_event(
-                            &tx,
+                            tx,
                             observer.as_ref(),
                             pb::RunEvent {
                                 run_id: run_id.clone(),
@@ -619,7 +678,7 @@ impl SumexEngine {
                     symlinks: file_index.symlinks().clone(),
                 };
 
-                handles.push(tokio::spawn(async move {
+                wave_join_set.spawn(async move {
                     emit_run_event(
                         &tx_c,
                         observer_c.as_ref(),
@@ -714,12 +773,15 @@ impl SumexEngine {
                     }
 
                     if passed && step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
+                        let cached_outputs =
+                            collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?;
                         let entry = ActionCacheEntry {
                             action_key,
                             exit_code: exec.exit_code,
                             raw_log_cas_hash: raw_log_hash.clone(),
                             distilled_json: distilled_json.clone(),
                             duration_ms: exec.duration_ms,
+                            outputs: cached_outputs.clone(),
                         };
                         let _ = cas.put_action_cache(&entry).await;
 
@@ -730,6 +792,7 @@ impl SumexEngine {
                                 raw_log_cas_hash: raw_log_hash.clone(),
                                 distilled_json,
                                 duration_ms: exec.duration_ms,
+                                outputs: cached_outputs,
                             };
                             let _ = cas.put_action_cache(&ast_entry).await;
                         }
@@ -768,25 +831,79 @@ impl SumexEngine {
                         summary,
                         distilled_opt,
                     ))
-                }));
+                });
             }
 
-            if !handles.is_empty() {
+            if !wave_join_set.is_empty() {
                 wave_had_execution = true;
             }
-            for h in handles {
-                let (summary, diag_opt) = h.await??;
-                if summary.state == "PASSED" {
-                    passed_steps.insert(summary.step_id.clone());
-                } else {
-                    any_failed = true;
+            let mut wave_runner_err: Option<anyhow::Error> = None;
+            while let Some(joined) = wave_join_set.join_next().await {
+                match joined {
+                    Ok(Ok((summary, diag_opt))) => {
+                        if summary.state == "PASSED" {
+                            passed_steps.insert(summary.step_id.clone());
+                        } else {
+                            any_failed = true;
+                        }
+                        if let Some(d) = diag_opt {
+                            self.compression_ratio_hist
+                                .record(d.compression.compression_ratio, &[]);
+                            all_diagnostics.push(d);
+                        }
+                        step_results.push(summary);
+                    }
+                    Ok(Err(step_err)) => {
+                        wave_runner_err = Some(step_err);
+                        break;
+                    }
+                    Err(join_err) => {
+                        wave_runner_err =
+                            Some(anyhow::anyhow!("step worker task failed: {join_err}"));
+                        break;
+                    }
                 }
-                if let Some(d) = diag_opt {
-                    self.compression_ratio_hist
-                        .record(d.compression.compression_ratio, &[]);
-                    all_diagnostics.push(d);
+            }
+            if let Some(err) = wave_runner_err {
+                wave_join_set.abort_all();
+                while wave_join_set.join_next().await.is_some() {}
+                let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
+                if *queued_in_mq {
+                    self.merge_queue.lock().await.report_outcome(&run_id, false);
+                    *queued_in_mq = false;
                 }
-                step_results.push(summary);
+                let provenance_cas_hash = self
+                    .emit_provenance_and_audit(
+                        &run_id,
+                        &sub,
+                        &ws.virtual_tree_hash,
+                        "FAILED",
+                        &policy_eval,
+                        &step_results,
+                    )
+                    .await
+                    .unwrap_or_default();
+                let failed_result = RunResult {
+                    run_id: run_id.clone(),
+                    repo_id: sub.repo_id.clone(),
+                    base_commit: sub.base_commit.clone(),
+                    virtual_tree_hash: ws.virtual_tree_hash.clone(),
+                    state: "FAILED".to_string(),
+                    patch_to_feedback_ms,
+                    policy: policy_eval.clone(),
+                    steps: step_results,
+                    diagnostics: all_diagnostics,
+                    eval_verdicts: vec![],
+                    provenance_cas_hash,
+                };
+                let _ = self.persist_run(&failed_result).await;
+                emit_run_event(
+                    tx,
+                    observer.as_ref(),
+                    run_result_to_completed_event(&failed_result),
+                );
+                drop(ws);
+                return Err(err);
             }
 
             if any_failed {
@@ -800,20 +917,37 @@ impl SumexEngine {
             && !dag.evals.is_empty()
             && let Some(eval_client) = &self.eval_client
         {
-            let summary_json = serde_json::to_string(&step_results).unwrap_or_default();
+            let raw_summary_json = serde_json::to_string(&step_results).unwrap_or_default();
+            let redacted_summary_json = self.secrets.redact_str(&raw_summary_json);
+            let redacted_diff = self.secrets.redact_str(&sub.unified_diff);
             for eval_spec in &dag.evals {
+                if !eval_should_run(eval_spec, &dag, &sub, &passed_steps) {
+                    continue;
+                }
                 match eval_client
-                    .run_eval(eval_spec, &sub.unified_diff, &summary_json)
+                    .run_eval(eval_spec, &redacted_diff, &redacted_summary_json)
                     .await
                 {
-                    Ok(verdict) => {
+                    Ok(mut verdict) => {
+                        verdict.reasoning = self.secrets.redact_str(&verdict.reasoning);
                         if eval_spec.blocking && !verdict.passed {
                             any_failed = true;
                         }
                         eval_verdicts.push(verdict);
                     }
                     Err(e) => {
-                        warn!(eval_id = %eval_spec.id, error = %e, "LLM-as-a-Judge eval failed");
+                        let redacted_err = self.secrets.redact_str(&format!("eval error: {e}"));
+                        warn!(eval_id = %eval_spec.id, error = %redacted_err, "LLM-as-a-Judge eval failed");
+                        if eval_spec.blocking {
+                            any_failed = true;
+                        }
+                        eval_verdicts.push(EvalVerdict {
+                            eval_id: eval_spec.id.clone(),
+                            model: eval_client.model().to_string(),
+                            passed: false,
+                            score: 0.0,
+                            reasoning: redacted_err,
+                        });
                     }
                 }
             }
@@ -838,11 +972,12 @@ impl SumexEngine {
             }
         }
 
-        if sub.speculative_queue {
+        if *queued_in_mq {
             self.merge_queue
                 .lock()
                 .await
                 .report_outcome(&run_id, !any_failed);
+            *queued_in_mq = false;
         }
 
         // 4. Emit SLSA Provenance v1.0 attestation into CAS + append immutable Audit Trail
@@ -874,21 +1009,9 @@ impl SumexEngine {
         self.persist_run(&result).await?;
 
         emit_run_event(
-            &tx,
+            tx,
             observer.as_ref(),
-            pb::RunEvent {
-                run_id: result.run_id.clone(),
-                timestamp_unix_ms: unix_now_ms(),
-                payload: Some(pb::run_event::Payload::RunCompleted(
-                    pb::RunCompletedEvent {
-                        final_state: state_str_to_pb(&final_state),
-                        patch_to_feedback_ms,
-                        steps: result.steps.iter().map(step_to_pb).collect(),
-                        policy: Some(policy_to_pb(&result.policy)),
-                        provenance_cas_hash,
-                    },
-                )),
-            },
+            run_result_to_completed_event(&result),
         );
 
         info!(
@@ -958,6 +1081,7 @@ impl SumexEngine {
                 policy_json: serde_json::to_string(&result.policy)?,
                 steps_json: serde_json::to_string(&result.steps)?,
                 diagnostics_json: serde_json::to_string(&result.diagnostics)?,
+                provenance_cas_hash: result.provenance_cas_hash.clone(),
             })
             .await
     }
@@ -1097,6 +1221,100 @@ fn redact_diagnostics(diag: &mut DistilledDiagnostics, secrets: &SecretVault) {
     }
 }
 
+async fn restore_cached_outputs(
+    cas: &CasStore,
+    ws_root: &Path,
+    outputs: &[sumex_core::cas::CachedOutputFile],
+) -> Result<bool> {
+    if outputs.is_empty() {
+        return Ok(true);
+    }
+    let mut restored = Vec::with_capacity(outputs.len());
+    for out_meta in outputs {
+        match cas.get_blob(&out_meta.cas_hash).await {
+            Ok(bytes) => restored.push(sumex_core::patch::CollectedOutput {
+                rel_path: out_meta.path.clone(),
+                bytes,
+                mode: out_meta.mode,
+            }),
+            Err(e) => {
+                warn!(
+                    cas_hash = %out_meta.cas_hash,
+                    output = %out_meta.path,
+                    error = %e,
+                    "cached output blob missing or unreadable in CAS; falling back to cache miss"
+                );
+                return Ok(false);
+            }
+        }
+    }
+    sumex_core::patch::write_declared_outputs(ws_root, &restored)?;
+    Ok(true)
+}
+
+async fn collect_and_store_outputs(
+    cas: &CasStore,
+    ws_root: &Path,
+    outputs: &[String],
+) -> Result<Vec<sumex_core::cas::CachedOutputFile>> {
+    if outputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let collected = sumex_core::patch::collect_declared_output_files(ws_root, outputs)?;
+    let mut cached_outputs = Vec::with_capacity(collected.len());
+    for out in collected {
+        let cas_hash = cas.put_blob(&out.bytes).await?;
+        cached_outputs.push(sumex_core::cas::CachedOutputFile {
+            path: out.rel_path,
+            cas_hash,
+            mode: out.mode,
+        });
+    }
+    Ok(cached_outputs)
+}
+
+fn eval_should_run(
+    eval_spec: &sumex_core::EvalSpec,
+    dag: &sumex_core::DagSpec,
+    sub: &PatchSubmission,
+    passed_steps: &std::collections::HashSet<String>,
+) -> bool {
+    if !sub.target_steps.is_empty() {
+        return sub.target_steps.iter().any(|t| t == &eval_spec.id);
+    }
+    let stage_allowed = sub.stages.is_empty()
+        || sub.stages.contains(&Stage::Eval)
+        || if eval_spec.depends_on.is_empty() {
+            sub.stages.contains(&Stage::PrePr)
+        } else {
+            eval_spec.depends_on.iter().any(|d| {
+                dag.step_by_id(d)
+                    .is_some_and(|s| sub.stages.contains(&s.stage))
+            })
+        };
+    stage_allowed
+        && eval_spec
+            .depends_on
+            .iter()
+            .all(|d| passed_steps.contains(d))
+}
+
+pub fn run_result_to_completed_event(result: &RunResult) -> pb::RunEvent {
+    pb::RunEvent {
+        run_id: result.run_id.clone(),
+        timestamp_unix_ms: unix_now_ms(),
+        payload: Some(pb::run_event::Payload::RunCompleted(
+            pb::RunCompletedEvent {
+                final_state: state_str_to_pb(&result.state),
+                patch_to_feedback_ms: result.patch_to_feedback_ms,
+                steps: result.steps.iter().map(step_to_pb).collect(),
+                policy: Some(policy_to_pb(&result.policy)),
+                provenance_cas_hash: result.provenance_cas_hash.clone(),
+            },
+        )),
+    }
+}
+
 pub fn state_str_to_pb(state: &str) -> i32 {
     match state {
         "QUEUED" => pb::RunState::Queued as i32,
@@ -1185,6 +1403,7 @@ mod tests {
             raw_log_cas_hash: live_hash.clone(),
             distilled_json: None,
             duration_ms: 5,
+            outputs: vec![],
         })
         .await
         .unwrap();
@@ -1774,13 +1993,19 @@ export default definePipeline({{
         let dag = evaluate_pipeline_ts(&pipeline).unwrap();
         let step = dag.step_by_id("gate").unwrap();
         let upstream_inputs = dag.upstream_interface_inputs(&step.id);
-        let action_key = probe_index.compute_scoped_action_key(&sumex_core::ActionKeyInputs {
-            step_id: &step.id,
-            command: &step.command,
-            workdir: &step.workdir,
-            self_inputs: &step.inputs,
-            upstream_inputs: &upstream_inputs,
-        });
+        let resolved_env = sumex_runner::resolve_allowlisted_env(step);
+        let action_key = probe_index
+            .compute_scoped_action_key(&sumex_core::ActionKeyInputs {
+                repo_id: "mem",
+                step_id: &step.id,
+                command: &step.command,
+                workdir: &step.workdir,
+                self_inputs: &step.inputs,
+                upstream_inputs: &upstream_inputs,
+                outputs: &step.outputs,
+                env_vars: &resolved_env,
+            })
+            .unwrap();
 
         let actor = AuditActor {
             kind: "HUMAN".into(),
@@ -1861,6 +2086,7 @@ export default definePipeline({{
                 raw_log_cas_hash: stale_hash,
                 distilled_json: None,
                 duration_ms: 1,
+                outputs: vec![],
             })
             .await
             .unwrap();
@@ -2265,6 +2491,477 @@ export default definePipeline({
                 .to_string()
                 .contains("trusted .sumex/pipeline.ts"),
             "unexpected error: {missing_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_114_and_116_red_engine_outputs_cas_unknown_target_evals_and_wave_abort() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let outer = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
+
+        let captured_eval_body = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_c = captured_eval_body.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eval_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = captured_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    *c.lock().await = req_text.clone();
+                    let resp = if req_text.contains("FORCE_500_EVAL") {
+                        "HTTP/1.1 500 ERR\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
+                            .to_string()
+                    } else {
+                        let body = serde_json::json!({
+                            "choices": [{ "message": { "content": r#"{"passed":true,"score":0.95,"reasoning":"ok"}"# } }]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let eval_client = EvalClient::new(sumex_distill::EvalConfig {
+            base_url: format!("http://{eval_addr}/v1"),
+            model: "judge".into(),
+            api_key: None,
+        });
+        let mut secrets = SecretVault::new();
+        let leaked_eval_tok = format!("tok_{}_eval_secret", "xyz");
+        secrets.insert("EVAL_SECRET", &leaked_eval_tok);
+
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            Some(eval_client),
+            secrets,
+        );
+
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+
+        // 1. Unknown target_steps must return Err instead of silently passing.
+        let pipeline = r#"import { definePipeline, step, evalStep } from "@sumex/sdk";
+export default definePipeline({
+  name: "outputs-eval",
+  steps: [
+    step("gen", {
+      inputs: ["seed.txt"],
+      command: ["install", "-D", "-m", "755", "seed.txt", "target/release/tool"],
+      outputs: ["target/release/tool"]
+    }),
+    step("consume", {
+      depends_on: ["gen"],
+      inputs: ["target/release/tool", "consume.flag"],
+      command: ["test", "-x", "target/release/tool"]
+    })
+  ],
+  evals: [
+    evalStep("judge", { rubric: "review", blocking: true })
+  ]
+});"#;
+        let deltas = vec![
+            sumex_core::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: sumex_core::FileDeltaOp::Upsert,
+                content: pipeline.as_bytes().to_vec(),
+            },
+            sumex_core::FileDelta {
+                path: "seed.txt".into(),
+                op: sumex_core::FileDeltaOp::Upsert,
+                content: b"tool-bin".to_vec(),
+            },
+            sumex_core::FileDelta {
+                path: "consume.flag".into(),
+                op: sumex_core::FileDeltaOp::Upsert,
+                content: b"v1".to_vec(),
+            },
+        ];
+
+        assert!(
+            engine
+                .execute_patch(PatchSubmission {
+                    repo_id: "r1".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: deltas.clone(),
+                    actor: actor.clone(),
+                    stages: vec![],
+                    target_steps: vec!["no_such_step".into()],
+                    speculative_queue: false,
+                    preapplied_diff: false,
+                })
+                .await
+                .is_err(),
+            "unknown target_steps must be rejected"
+        );
+
+        // 2. First run builds `target/release/tool`; second run (cache hit on `gen`, miss on `consume`)
+        // must restore `target/release/tool` from CAS onto workspace before running `consume`.
+        let r1 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "r1".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: deltas.clone(),
+                actor: actor.clone(),
+                stages: vec![],
+                target_steps: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.state, "PASSED");
+
+        let mut deltas2 = deltas.clone();
+        deltas2[2].content = b"v2".to_vec();
+        let r2 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "r1".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: format!("+nonsecret note {leaked_eval_tok}\n"),
+                extra_files: deltas2,
+                actor: actor.clone(),
+                stages: vec![],
+                target_steps: vec![],
+                speculative_queue: false,
+                preapplied_diff: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r2.state, "PASSED");
+        assert_eq!(r2.steps[0].cache_hit, "EXACT_CAS");
+        assert_eq!(r2.steps[1].state, "PASSED");
+
+        // SecretVault token must be redacted before reaching EvalClient.
+        let sent_body = captured_eval_body.lock().await.clone();
+        assert!(
+            !sent_body.contains(&leaked_eval_tok),
+            "EvalClient received unredacted secret: {sent_body}"
+        );
+
+        // 3. Blocking eval endpoint 500 error must fail closed (`state == FAILED`), never pass.
+        let r3 = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "r1".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: "+FORCE_500_EVAL\n".into(),
+                extra_files: deltas,
+                actor,
+                stages: vec![],
+                target_steps: vec![],
+                speculative_queue: false,
+                preapplied_diff: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r3.state, "FAILED", "blocking eval failure must fail run");
+    }
+
+    #[tokio::test]
+    async fn issue_116_wave_abort_blocked_events_eviction_cross_repo_and_eval_stages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+
+        let eval_calls = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let eval_calls_c = eval_calls.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eval_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let ec = eval_calls_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    ec.lock().await.push(req);
+                    let body = serde_json::json!({
+                        "choices": [{ "message": { "content": r#"{"passed":true,"score":1.0,"reasoning":"ok"}"# } }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let eval_client = EvalClient::new(sumex_distill::EvalConfig {
+            base_url: format!("http://{eval_addr}/v1"),
+            model: "judge".into(),
+            api_key: None,
+        });
+        let engine = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            Some(eval_client),
+            SecretVault::new(),
+        )
+        .with_gc_max_age_secs(1234);
+        assert_eq!(engine.gc_max_age_secs(), 1234);
+
+        let actor = AuditActor {
+            kind: "AGENT".into(),
+            identity: "bot".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+
+        // 1. Wave error/timeout aborts & joins sibling tasks, persists FAILED run, releases SpeculativeMergeQueue, and evicts events.
+        let abort_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "wave-abort",
+  steps: [
+    step("fast_timeout", { command: ["sleep", "5"], resources: { timeout_ms: 50 } }),
+    step("slow_sibling", { command: ["sleep", "5"], resources: { timeout_ms: 10000 } })
+  ]
+});"#;
+        let t_abort = std::time::Instant::now();
+        let (abort_obs_tx, mut abort_obs_rx) = mpsc::unbounded_channel();
+        let abort_err = engine
+            .execute_patch_with_events(
+                PatchSubmission {
+                    repo_id: "repo-abort".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![sumex_core::FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: abort_pipeline.as_bytes().to_vec(),
+                    }],
+                    actor: actor.clone(),
+                    stages: vec![],
+                    target_steps: vec![],
+                    speculative_queue: true,
+                    preapplied_diff: false,
+                },
+                Some(abort_obs_tx),
+            )
+            .await
+            .unwrap_err();
+        assert!(abort_err.to_string().contains("timed out"));
+        assert!(t_abort.elapsed() < std::time::Duration::from_secs(2));
+        assert!(engine.events.read().await.is_empty());
+        assert!(
+            engine
+                .merge_queue
+                .lock()
+                .await
+                .plan_speculative_batches(4)
+                .is_empty()
+        );
+        let mut aborted_run_id = None;
+        while let Ok(ev) = abort_obs_rx.try_recv() {
+            if matches!(ev.payload, Some(pb::run_event::Payload::RunCompleted(_))) {
+                aborted_run_id = Some(ev.run_id);
+            }
+        }
+        let persisted_failed = engine
+            .get_run(&aborted_run_id.expect("wave abort must emit RunCompleted"))
+            .await
+            .unwrap()
+            .expect("aborted run must be persisted");
+        assert_eq!(persisted_failed.state, "FAILED");
+
+        // 2. BLOCKED_BY_POLICY emits RunCompleted and evicts events.
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let dyn_secret = format!("ghp_{}", "a".repeat(36));
+        let blocked = engine
+            .execute_patch_with_events(
+                PatchSubmission {
+                    repo_id: "repo-block".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: format!("+{dyn_secret}\n"),
+                    extra_files: vec![],
+                    actor: actor.clone(),
+                    stages: vec![],
+                    target_steps: vec![],
+                    speculative_queue: true,
+                    preapplied_diff: true,
+                },
+                Some(obs_tx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.state, "BLOCKED_BY_POLICY");
+        assert!(engine.events.read().await.is_empty());
+        assert!(
+            engine
+                .merge_queue
+                .lock()
+                .await
+                .plan_speculative_batches(4)
+                .is_empty()
+        );
+        let mut saw_completed = false;
+        while let Ok(ev) = obs_rx.try_recv() {
+            if matches!(ev.payload, Some(pb::run_event::Payload::RunCompleted(_))) {
+                saw_completed = true;
+            }
+        }
+        assert!(
+            saw_completed,
+            "BLOCKED_BY_POLICY must emit RunCompletedEvent"
+        );
+
+        // 3. Cross-repo isolation + missing CAS output blob re-executes + eval depends_on/stage/target_steps filtering.
+        let staged_eval_pipeline = r#"import { definePipeline, step, evalStep } from "@sumex/sdk";
+export default definePipeline({
+  name: "staged-eval",
+  steps: [
+    step("pre", {
+      stage: "pre_pr",
+      command: ["install", "-D", "-m", "755", "seed.txt", "target/out.bin"],
+      outputs: ["target/out.bin"]
+    }),
+    step("post", {
+      stage: "post_merge",
+      depends_on: ["pre"],
+      command: ["true"]
+    })
+  ],
+  evals: [
+    evalStep("post_judge", { depends_on: ["post"], rubric: "POST_RUBRIC", blocking: true })
+  ]
+});"#;
+        let deltas = vec![
+            sumex_core::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: sumex_core::FileDeltaOp::Upsert,
+                content: staged_eval_pipeline.as_bytes().to_vec(),
+            },
+            sumex_core::FileDelta {
+                path: "seed.txt".into(),
+                op: sumex_core::FileDeltaOp::Upsert,
+                content: b"payload".to_vec(),
+            },
+        ];
+
+        // Running pre_pr skips `post_judge` (depends_on `post` which is post_merge).
+        let pre_res = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "repo-1".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: deltas.clone(),
+                actor: actor.clone(),
+                stages: vec![Stage::PrePr],
+                target_steps: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pre_res.state, "PASSED");
+        assert!(pre_res.eval_verdicts.is_empty());
+        assert!(eval_calls.lock().await.is_empty());
+
+        // Same files on a different repo_id MUST NOT reuse repo-1's EXACT_CAS entry.
+        let repo2_res = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "repo-2".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: deltas.clone(),
+                actor: actor.clone(),
+                stages: vec![Stage::PrePr],
+                target_steps: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(repo2_res.steps[0].cache_hit, "NONE");
+
+        // Targeted run of `pre` skips `post_judge`; Stage::Eval runs `post` -> `post_judge`.
+        let target_res = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "repo-1".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: deltas.clone(),
+                actor: actor.clone(),
+                stages: vec![],
+                target_steps: vec!["pre".into()],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(target_res.steps[0].cache_hit, "EXACT_CAS");
+        assert!(target_res.eval_verdicts.is_empty());
+
+        let eval_stage_res = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "repo-1".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: deltas.clone(),
+                actor: actor.clone(),
+                stages: vec![Stage::Eval],
+                target_steps: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(eval_stage_res.state, "PASSED");
+        assert_eq!(eval_stage_res.eval_verdicts.len(), 1);
+        assert_eq!(eval_calls.lock().await.len(), 1);
+
+        // If a cached output blob is removed/missing from CAS, restore_cached_outputs returns Ok(false)
+        // so the engine falls back to re-executing the step instead of running downstream without outputs.
+        assert!(
+            !restore_cached_outputs(
+                &cas,
+                dir.path(),
+                &[sumex_core::cas::CachedOutputFile {
+                    path: "target/out.bin".into(),
+                    cas_hash: format!("sha256:{}", "f".repeat(64)),
+                    mode: 0o755,
+                }],
+            )
+            .await
+            .unwrap()
         );
     }
 }

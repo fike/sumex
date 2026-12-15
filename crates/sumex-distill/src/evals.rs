@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::Duration;
 use sumex_core::EvalSpec;
+
+const DEFAULT_EVAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_EVAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct EvalConfig {
@@ -38,10 +42,20 @@ pub struct EvalClient {
 
 impl EvalClient {
     pub fn new(config: EvalConfig) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            config,
-        }
+        Self::with_timeout(config, DEFAULT_EVAL_REQUEST_TIMEOUT)
+    }
+
+    pub fn with_timeout(config: EvalConfig, timeout: Duration) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_EVAL_CONNECT_TIMEOUT)
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http, config }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.config.model
     }
 
     /// Invokes an OpenAI-compatible `/chat/completions` endpoint as LLM-as-a-Judge.
@@ -57,11 +71,12 @@ impl EvalClient {
         );
 
         let system_prompt = "You are a strict CI/CD code review judge. Respond ONLY with a compact JSON object: {\"passed\": boolean, \"score\": number (0.0-1.0), \"reasoning\": string}.";
+        let diff_end = unified_diff.floor_char_boundary(8000);
         let user_prompt = format!(
             "Rubric: {}\n\nStep Summary:\n{}\n\nPatch Diff:\n{}",
             spec.rubric,
             step_summary_json,
-            &unified_diff[..unified_diff.len().min(8000)]
+            &unified_diff[..diff_end]
         );
 
         let body = serde_json::json!({
@@ -83,18 +98,26 @@ impl EvalClient {
             .await
             .with_context(|| format!("failed to call LLM-as-a-Judge endpoint {url}"))?;
         let status = resp.status();
-        let val: serde_json::Value = resp.json().await?;
+        let raw_body = resp
+            .text()
+            .await
+            .with_context(|| format!("failed to read eval response body from {url}"))?;
         if !status.is_success() {
-            anyhow::bail!("eval endpoint returned {status}: {val}");
+            anyhow::bail!("eval endpoint returned {status}: {raw_body}");
         }
+        let val: serde_json::Value = serde_json::from_str(&raw_body)
+            .with_context(|| format!("invalid JSON from eval endpoint {url}"))?;
 
         let content = val
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
-            .unwrap_or("{}");
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("eval response missing choices[0].message.content"))?;
 
-        let parsed: serde_json::Value = serde_json::from_str(content.trim()).unwrap_or_else(
-            |_| serde_json::json!({ "passed": false, "score": 0.0, "reasoning": content }),
+        let unwrapped = strip_markdown_code_fence(content);
+        let parsed: serde_json::Value = serde_json::from_str(unwrapped).unwrap_or_else(
+            |_| serde_json::json!({ "passed": false, "score": 0.0, "reasoning": unwrapped }),
         );
 
         Ok(EvalVerdict {
@@ -112,6 +135,31 @@ impl EvalClient {
                 .to_string(),
         })
     }
+}
+
+fn strip_markdown_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(inner) = rest.strip_suffix("```") else {
+        return trimmed;
+    };
+    let body = if let Some(nl) = inner.find('\n') {
+        let header = inner[..nl].trim();
+        if header.is_empty()
+            || header
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            &inner[nl + 1..]
+        } else {
+            inner
+        }
+    } else {
+        inner.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+    };
+    body.trim()
 }
 
 #[cfg(test)]
@@ -205,5 +253,112 @@ mod tests {
         let dbg_none = format!("{without_key:?}");
         assert!(dbg_none.contains("None"));
         assert!(!dbg_none.contains("[REDACTED]"));
+    }
+
+    async fn spawn_mock_raw_http(status: u16, content_type: &str, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ct = content_type.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} ERR\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn issue_116_red_eval_client_http_status_fences_missing_content_and_utf8_boundary() {
+        let spec = EvalSpec {
+            id: "judge".into(),
+            depends_on: vec![],
+            model_profile: "judge".into(),
+            rubric: "check".into(),
+            blocking: true,
+        };
+
+        // 1. Markdown fenced JSON verdict must parse as structured JSON (`passed == true`).
+        let fenced_url = spawn_mock_openai(
+            200,
+            "```json\n{\"passed\":true,\"score\":0.91,\"reasoning\":\"fenced ok\"}\n```".into(),
+        )
+        .await;
+        let client = EvalClient::new(EvalConfig {
+            base_url: fenced_url,
+            model: "local-vllm".into(),
+            api_key: None,
+        });
+        let fenced_verdict = client.run_eval(&spec, "+fn x() {}", "[]").await.unwrap();
+        assert!(fenced_verdict.passed, "fenced JSON must parse as passed");
+        assert_eq!(fenced_verdict.reasoning, "fenced ok");
+
+        // 2. HTTP 502 plain-text error must report HTTP status and raw body instead of JSON decode error.
+        let err_url = spawn_mock_raw_http(502, "text/plain", "Bad Gateway upstream".into()).await;
+        let client_err = EvalClient::new(EvalConfig {
+            base_url: err_url,
+            model: "local-vllm".into(),
+            api_key: None,
+        });
+        let http_err = client_err.run_eval(&spec, "", "[]").await.unwrap_err();
+        let err_msg = http_err.to_string();
+        assert!(
+            err_msg.contains("502") && err_msg.contains("Bad Gateway upstream"),
+            "expected HTTP 502 diagnostic, got: {err_msg}"
+        );
+
+        // 3. Missing choices[0].message.content must return Err instead of synthetic false verdict.
+        let missing_url =
+            spawn_mock_raw_http(200, "application/json", r#"{"choices":[]}"#.to_string()).await;
+        let client_missing = EvalClient::new(EvalConfig {
+            base_url: missing_url,
+            model: "local-vllm".into(),
+            api_key: None,
+        });
+        assert!(client_missing.run_eval(&spec, "", "[]").await.is_err());
+
+        // 4. Multi-byte UTF-8 character straddling byte 8000 must not panic.
+        let ok_url = spawn_mock_openai(
+            200,
+            r#"{"passed":true,"score":1.0,"reasoning":"ok"}"#.into(),
+        )
+        .await;
+        let client_utf8 = EvalClient::new(EvalConfig {
+            base_url: ok_url,
+            model: "local-vllm".into(),
+            api_key: None,
+        });
+        let long_diff = format!("{}🦀tail", "a".repeat(7998));
+        assert!(
+            client_utf8
+                .run_eval(&spec, &long_diff, "[]")
+                .await
+                .unwrap()
+                .passed
+        );
+
+        // 5. Request timeout fires on stalled server (`with_timeout`).
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = hang_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let client_timeout = EvalClient::with_timeout(
+            EvalConfig {
+                base_url: format!("http://{hang_addr}/v1"),
+                model: "local-vllm".into(),
+                api_key: None,
+            },
+            Duration::from_millis(50),
+        );
+        assert_eq!(client_timeout.model(), "local-vllm");
+        assert!(client_timeout.run_eval(&spec, "", "[]").await.is_err());
     }
 }

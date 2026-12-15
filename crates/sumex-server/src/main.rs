@@ -384,6 +384,69 @@ fn build_secret_vault(args: &Args) -> Result<SecretVault> {
     Ok(secrets)
 }
 
+fn validate_github_app_args(args: &Args) -> Result<()> {
+    match (&args.github_app_id, &args.github_app_private_key) {
+        (Some(app_id), Some(_)) => {
+            if app_id.trim().is_empty() {
+                anyhow::bail!("--github-app-id must not be empty");
+            }
+        }
+        (Some(_), None) => {
+            anyhow::bail!("--github-app-id requires --github-app-private-key");
+        }
+        (None, Some(_)) => {
+            anyhow::bail!("--github-app-private-key requires --github-app-id");
+        }
+        (None, None) => {
+            if args.github_app_installation_id.is_some() {
+                anyhow::bail!(
+                    "--github-app-installation-id requires --github-app-id and --github-app-private-key"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_github_app_auth(args: &Args) -> Result<Option<GitHubAppAuth>> {
+    validate_github_app_args(args)?;
+    match (
+        args.github_app_id.as_ref(),
+        args.github_app_private_key.as_ref(),
+    ) {
+        (Some(app_id), Some(key_path)) => {
+            let private_key_pem = std::fs::read(key_path).with_context(|| {
+                format!(
+                    "failed reading GitHub App private key from {}",
+                    key_path.display()
+                )
+            })?;
+            Ok(Some(GitHubAppAuth {
+                app_id: app_id.clone(),
+                private_key_pem,
+                installation_id: args.github_app_installation_id,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -393,6 +456,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let app_auth = load_github_app_auth(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
     let secrets = build_secret_vault(&args)?;
@@ -498,11 +562,21 @@ async fn main() -> Result<()> {
         eval_client,
         secrets,
     )
-    .with_policy(policy);
+    .with_policy(policy)
+    .with_gc_max_age_secs(args.gc_max_age_secs);
     if cluster_enabled {
         engine_builder = engine_builder.with_worker_registry(worker_registry.clone());
     }
     let engine = Arc::new(engine_builder);
+
+    // Bind gRPC and HTTP listeners before spawning background GC, scheduler, or poller loops.
+    let grpc_listener = tokio::net::TcpListener::bind(args.grpc_addr)
+        .await
+        .with_context(|| format!("failed to bind gRPC listener {}", args.grpc_addr))?;
+    let http_listener = tokio::net::TcpListener::bind(args.http_addr)
+        .await
+        .with_context(|| format!("failed to bind HTTP listener {}", args.http_addr))?;
+
     engine.spawn_periodic_gc(args.gc_interval_secs, args.gc_max_age_secs);
 
     let mirrors_dir = args.data_dir.join("mirrors");
@@ -514,25 +588,6 @@ async fn main() -> Result<()> {
     scheduler.clone().spawn(args.scheduler_tick_secs);
 
     let github_poller = if !args.github_repos.is_empty() {
-        let app_auth = match (
-            args.github_app_id.as_ref(),
-            args.github_app_private_key.as_ref(),
-        ) {
-            (Some(app_id), Some(key_path)) => {
-                let private_key_pem = std::fs::read(key_path).with_context(|| {
-                    format!(
-                        "failed reading GitHub App private key from {}",
-                        key_path.display()
-                    )
-                })?;
-                Some(GitHubAppAuth {
-                    app_id: app_id.clone(),
-                    private_key_pem,
-                    installation_id: args.github_app_installation_id,
-                })
-            }
-            _ => None,
-        };
         let poller = Arc::new(
             GitHubPoller::new(
                 GitHubConfig {
@@ -581,13 +636,26 @@ async fn main() -> Result<()> {
         "starting sumex-server (gRPC + MCP Streamable HTTP/SSE)"
     );
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut grpc_shutdown = shutdown_rx.clone();
+    let mut http_shutdown = shutdown_rx;
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        info!("shutdown signal received; stopping gRPC and HTTP listeners gracefully");
+        let _ = shutdown_tx.send(true);
+    });
+
+    let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
     let grpc_fut = Server::builder()
         .add_service(grpc_service)
         .add_optional_service(worker_registry_service)
-        .serve(args.grpc_addr);
+        .serve_with_incoming_shutdown(grpc_incoming, async move {
+            let _ = grpc_shutdown.wait_for(|&s| s).await;
+        });
 
-    let listener = tokio::net::TcpListener::bind(args.http_addr).await?;
-    let http_fut = axum::serve(listener, http_router);
+    let http_fut = axum::serve(http_listener, http_router).with_graceful_shutdown(async move {
+        let _ = http_shutdown.wait_for(|&s| s).await;
+    });
 
     tokio::try_join!(
         async { grpc_fut.await.map_err(anyhow::Error::from) },
@@ -712,5 +780,65 @@ mod tests {
             default_advertise_url(None, "[2001:db8::42]:50051".parse().unwrap()),
             "http://[2001:db8::42]:50051"
         );
+    }
+
+    #[test]
+    fn issue_116_rejects_partial_github_app_flag_combinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pem = tmp.path().join("app.pem");
+        std::fs::write(&pem, "pem-placeholder").unwrap();
+
+        let base = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert!(validate_github_app_args(&base).is_ok());
+        assert!(load_github_app_auth(&base).unwrap().is_none());
+
+        let only_id = Args::try_parse_from(["sumex-server", "--github-app-id", "123"]).unwrap();
+        assert!(validate_github_app_args(&only_id).is_err());
+
+        let only_key = Args::try_parse_from([
+            "sumex-server",
+            "--github-app-private-key",
+            pem.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(validate_github_app_args(&only_key).is_err());
+
+        let only_inst =
+            Args::try_parse_from(["sumex-server", "--github-app-installation-id", "42"]).unwrap();
+        assert!(validate_github_app_args(&only_inst).is_err());
+
+        let empty_id = Args::try_parse_from([
+            "sumex-server",
+            "--github-app-id",
+            "   ",
+            "--github-app-private-key",
+            pem.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(validate_github_app_args(&empty_id).is_err());
+
+        let valid = Args::try_parse_from([
+            "sumex-server",
+            "--github-app-id",
+            "123",
+            "--github-app-private-key",
+            pem.to_str().unwrap(),
+            "--github-app-installation-id",
+            "99",
+        ])
+        .unwrap();
+        let auth = load_github_app_auth(&valid).unwrap().unwrap();
+        assert_eq!(auth.app_id, "123");
+        assert_eq!(auth.installation_id, Some(99));
+
+        let missing_file = Args::try_parse_from([
+            "sumex-server",
+            "--github-app-id",
+            "123",
+            "--github-app-private-key",
+            "/nonexistent/app-key-116.pem",
+        ])
+        .unwrap();
+        assert!(load_github_app_auth(&missing_file).is_err());
     }
 }

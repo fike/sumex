@@ -224,6 +224,7 @@ struct FramingMarkers {
     tar_eof: String,
     out_start: String,
     err_start: String,
+    outputs_start: String,
     exit_prefix: String,
 }
 
@@ -234,6 +235,7 @@ impl FramingMarkers {
             tar_eof: format!("__SUMEX_TAR_{nonce}__"),
             out_start: format!("__SUMEX_OUT_{nonce}__"),
             err_start: format!("__SUMEX_ERR_{nonce}__"),
+            outputs_start: format!("__SUMEX_OUTS_{nonce}__"),
             exit_prefix: format!("__SUMEX_EXIT_{nonce}__:"),
         }
     }
@@ -464,6 +466,11 @@ impl SandboxRunner for FirecrackerRunner {
             return Err(RunnerError::EmptyCommand(step.id.clone()));
         }
         let _ = validate_guest_workdir(&step.workdir)?;
+        let output_matcher = if step.outputs.is_empty() {
+            None
+        } else {
+            Some(sumex_core::patch::OutputMatcher::new(&step.outputs)?)
+        };
 
         let guard = self.pool.acquire().await?;
         let slot_id = guard.slot_id;
@@ -511,13 +518,19 @@ impl SandboxRunner for FirecrackerRunner {
             )
             .await?;
 
-            let (stdout, stderr, exit_code) = parse_framed_output_bytes(&raw, &markers)?;
+            let framed =
+                parse_framed_output_with_outputs(&raw, &markers, output_matcher.is_some())?;
+            if framed.exit_code == 0
+                && let (Some(matcher), Some(outputs_b64)) = (&output_matcher, &framed.outputs_b64)
+            {
+                extract_outputs_from_tar_b64(outputs_b64, workspace_root, matcher)?;
+            }
             let duration_ms = t0.elapsed().as_millis() as u64;
 
             Ok(StepExecutionOutput {
-                exit_code,
-                stdout,
-                stderr,
+                exit_code: framed.exit_code,
+                stdout: framed.stdout,
+                stderr: framed.stderr,
                 duration_ms,
                 vm_boot_ms,
                 runner_backend: self.backend_name().to_string(),
@@ -860,12 +873,30 @@ fn pack_workspace_base64(root: &Path) -> Result<String, RunnerError> {
     Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
 }
 
+struct FramedGuestOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    outputs_b64: Option<Vec<u8>>,
+    exit_code: i32,
+}
+
+#[cfg(test)]
 fn parse_framed_output_bytes(
     raw: &[u8],
     markers: &FramingMarkers,
 ) -> Result<(Vec<u8>, Vec<u8>, i32), RunnerError> {
+    let parsed = parse_framed_output_with_outputs(raw, markers, false)?;
+    Ok((parsed.stdout, parsed.stderr, parsed.exit_code))
+}
+
+fn parse_framed_output_with_outputs(
+    raw: &[u8],
+    markers: &FramingMarkers,
+    expect_outputs: bool,
+) -> Result<FramedGuestOutput, RunnerError> {
     let out_delim = format!("{}\n", markers.out_start);
     let err_delim = format!("{}\n", markers.err_start);
+    let outs_delim = format!("{}\n", markers.outputs_start);
     let exit_prefix = markers.exit_prefix.as_bytes();
 
     let out_pos = find_bytes(raw, out_delim.as_bytes()).ok_or_else(|| {
@@ -879,11 +910,30 @@ fn parse_framed_output_bytes(
     let stdout = &after_out[..err_pos];
     let after_err = &after_out[err_pos + err_delim.len()..];
 
-    let exit_pos = find_bytes(after_err, exit_prefix).ok_or_else(|| {
-        RunnerError::Firecracker("missing exit-code framing delimiter in guest response".into())
-    })?;
-    let stderr = &after_err[..exit_pos];
-    let exit_part = &after_err[exit_pos + exit_prefix.len()..];
+    let (stderr, outputs_b64, exit_part) = if expect_outputs {
+        let outs_pos = find_bytes(after_err, outs_delim.as_bytes()).ok_or_else(|| {
+            RunnerError::Firecracker("missing outputs framing delimiter in guest response".into())
+        })?;
+        let stderr = &after_err[..outs_pos];
+        let after_outs = &after_err[outs_pos + outs_delim.len()..];
+        let exit_pos = find_bytes(after_outs, exit_prefix).ok_or_else(|| {
+            RunnerError::Firecracker("missing exit-code framing delimiter in guest response".into())
+        })?;
+        (
+            stderr,
+            Some(after_outs[..exit_pos].to_vec()),
+            &after_outs[exit_pos + exit_prefix.len()..],
+        )
+    } else {
+        let exit_pos = find_bytes(after_err, exit_prefix).ok_or_else(|| {
+            RunnerError::Firecracker("missing exit-code framing delimiter in guest response".into())
+        })?;
+        (
+            &after_err[..exit_pos],
+            None,
+            &after_err[exit_pos + exit_prefix.len()..],
+        )
+    };
 
     let nl_pos = exit_part.iter().position(|&b| b == b'\n').ok_or_else(|| {
         RunnerError::Firecracker("incomplete exit-code line in guest response".into())
@@ -895,7 +945,86 @@ fn parse_framed_output_bytes(
         RunnerError::Firecracker(format!("invalid guest exit code '{exit_line}': {e}"))
     })?;
 
-    Ok((stdout.to_vec(), stderr.to_vec(), exit_code))
+    Ok(FramedGuestOutput {
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+        outputs_b64,
+        exit_code,
+    })
+}
+
+fn extract_outputs_from_tar_b64(
+    raw_b64: &[u8],
+    ws_root: &Path,
+    matcher: &sumex_core::patch::OutputMatcher,
+) -> Result<(), RunnerError> {
+    let trimmed = std::str::from_utf8(raw_b64)
+        .map_err(|e| RunnerError::Firecracker(format!("non-UTF-8 guest output base64: {e}")))?
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let tar_bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed.as_bytes())
+        .map_err(|e| RunnerError::Firecracker(format!("invalid guest output base64: {e}")))?;
+    let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+    let entries = archive
+        .entries()
+        .map_err(|e| RunnerError::Firecracker(format!("invalid guest output tar: {e}")))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| {
+            RunnerError::Firecracker(format!("corrupt guest output tar entry: {e}"))
+        })?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            continue;
+        }
+        if !entry_type.is_file() {
+            let bad_path = entry
+                .path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "<unknown>".to_string());
+            return Err(RunnerError::Firecracker(format!(
+                "guest output archive contained non-regular entry '{bad_path}' ({entry_type:?})"
+            )));
+        }
+        let norm_str = {
+            let raw_rel = entry.header().path_bytes();
+            let raw_rel_str = std::str::from_utf8(raw_rel.as_ref()).map_err(|_| {
+                RunnerError::Firecracker("non-UTF-8 path in guest output archive".into())
+            })?;
+            raw_rel_str
+                .strip_prefix("./")
+                .unwrap_or(raw_rel_str)
+                .to_string()
+        };
+        if norm_str.is_empty() || norm_str == "." {
+            continue;
+        }
+        if Path::new(&norm_str).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return Err(RunnerError::Firecracker(format!(
+                "unsafe path '{norm_str}' in guest output archive"
+            )));
+        }
+        if !matcher.is_match(Path::new(&norm_str)) {
+            continue;
+        }
+        let mode = entry
+            .header()
+            .mode()
+            .map_err(|e| RunnerError::Firecracker(format!("invalid mode for '{norm_str}': {e}")))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+        sumex_core::patch::write_safe_output_file(ws_root, &norm_str, &bytes, mode)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -952,6 +1081,16 @@ fn build_guest_script(
     let rel_workdir = validate_guest_workdir(&step.workdir)?;
     let workdir = shell_escape(&rel_workdir);
     let cmd_str = shell_join(&step.command);
+    let outputs_block = if step.outputs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "echo '{}'\n\
+             if [ \"$EC\" -eq 0 ]; then (cd /tmp/ws && find . -path ./.git -prune -o -type f -print > /tmp/_olist && [ -s /tmp/_olist ] && tar -cf - -T /tmp/_olist 2>/dev/null | base64 | tr -d '\\n') || true; fi\n\
+             echo ''\n",
+            markers.outputs_start
+        )
+    };
     Ok(format!(
         "mount -t tmpfs tmpfs /tmp 2>/dev/null || true\n\
          mkdir -p /tmp/ws && cd /tmp/ws\n\
@@ -965,6 +1104,7 @@ fn build_guest_script(
          cat /tmp/_sout\n\
          echo '{}'\n\
          cat /tmp/_serr\n\
+         {outputs_block}\
          echo \"{}$EC\"\n",
         markers.tar_eof, markers.tar_eof, markers.out_start, markers.err_start, markers.exit_prefix
     ))
@@ -1636,5 +1776,133 @@ mod tests {
             .unwrap();
         assert!(out.contains("EARLY_OUTPUT"));
         assert!(out.contains("DONE"));
+    }
+
+    #[test]
+    fn issue_114_guest_script_and_tar_outputs_restore_safely_and_reject_symlinks() {
+        let mut step = StepSpec {
+            id: "build".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["cargo".into(), "build".into()],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: sumex_core::CachePolicy::default(),
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        let markers = FramingMarkers::random();
+        let script_no_outs = build_guest_script("", &step, &markers).unwrap();
+        assert!(!script_no_outs.contains(&markers.outputs_start));
+
+        step.outputs = vec!["target/release/app".into(), "dist/*.txt".into()];
+        let script_with_outs = build_guest_script("", &step, &markers).unwrap();
+        assert!(script_with_outs.contains(&markers.outputs_start));
+
+        // Build clean tar archive containing declared outputs + extra ignored file.
+        let mut tar_buf = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_buf);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(3);
+            h1.set_mode(0o755);
+            h1.set_cksum();
+            b.append_data(&mut h1, "./target/release/app", &b"ELF"[..])
+                .unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(4);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            b.append_data(&mut h2, "dist/note.txt", &b"note"[..])
+                .unwrap();
+
+            let mut h3 = tar::Header::new_gnu();
+            h3.set_size(4);
+            h3.set_mode(0o644);
+            h3.set_cksum();
+            b.append_data(&mut h3, "scratch.tmp", &b"skip"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&tar_buf);
+        let framed = format!(
+            "boot\n{}\nok out\n{}\nwarn\n{}\n{b64}\n{}0\n",
+            markers.out_start, markers.err_start, markers.outputs_start, markers.exit_prefix
+        );
+        let parsed = parse_framed_output_with_outputs(framed.as_bytes(), &markers, true).unwrap();
+        assert_eq!(parsed.stdout, b"ok out\n");
+        assert_eq!(parsed.stderr, b"warn\n");
+        assert_eq!(parsed.exit_code, 0);
+
+        let matcher = sumex_core::patch::OutputMatcher::new(&step.outputs).unwrap();
+        let host_ws = tempfile::tempdir().unwrap();
+        extract_outputs_from_tar_b64(&parsed.outputs_b64.unwrap(), host_ws.path(), &matcher)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(host_ws.path().join("target/release/app")).unwrap(),
+            b"ELF"
+        );
+        assert_eq!(
+            std::fs::read(host_ws.path().join("dist/note.txt")).unwrap(),
+            b"note"
+        );
+        assert!(!host_ws.path().join("scratch.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(host_ws.path().join("target/release/app"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0o111
+            );
+        }
+
+        // Reject symlink entry in guest archive even if unrelated.
+        let mut sym_tar2 = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut sym_tar2);
+            let mut hs = tar::Header::new_gnu();
+            hs.set_entry_type(tar::EntryType::Symlink);
+            hs.set_size(0);
+            hs.set_mode(0o777);
+            b.append_link(&mut hs, "dist/evil_link", "/etc/passwd")
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let sym_b64 = base64::engine::general_purpose::STANDARD.encode(&sym_tar2);
+        assert!(
+            extract_outputs_from_tar_b64(sym_b64.as_bytes(), host_ws.path(), &matcher).is_err()
+        );
+
+        // Reject traversal path even in regular tar entry (`tar` Header::set_path rejects `..`,
+        // so write a raw ustar header path to verify host validation).
+        let mut trav_tar = vec![0u8; 1024];
+        trav_tar[..14].copy_from_slice(b"../escape.txt\0");
+        trav_tar[100..108].copy_from_slice(b"0000644\0");
+        trav_tar[108..116].copy_from_slice(b"0000000\0");
+        trav_tar[116..124].copy_from_slice(b"0000000\0");
+        trav_tar[124..136].copy_from_slice(b"00000000000\0");
+        trav_tar[136..148].copy_from_slice(b"00000000000\0");
+        trav_tar[148..156].copy_from_slice(b"        ");
+        trav_tar[156] = b'0';
+        let cksum: u32 = trav_tar[..512].iter().map(|&b| u32::from(b)).sum();
+        let cksum_bytes = format!("{cksum:06o}\0 ");
+        trav_tar[148..156].copy_from_slice(cksum_bytes.as_bytes());
+        let trav_b64 = base64::engine::general_purpose::STANDARD.encode(&trav_tar);
+        let star_matcher = sumex_core::patch::OutputMatcher::new(&["**/*".into()]).unwrap();
+        assert!(
+            extract_outputs_from_tar_b64(trav_b64.as_bytes(), host_ws.path(), &star_matcher)
+                .is_err()
+        );
     }
 }
