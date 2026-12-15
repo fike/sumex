@@ -1,13 +1,24 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use sumex_core::EvalSpec;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EvalConfig {
     /// OpenAI-compatible base URL (e.g. `http://127.0.0.1:8000/v1` for local vLLM/Ollama).
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+}
+
+impl fmt::Debug for EvalConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EvalConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,5 +182,28 @@ mod tests {
             api_key: None,
         });
         assert!(client3.run_eval(&spec, "", "[]").await.is_err());
+    }
+
+    #[test]
+    fn eval_config_debug_redacts_api_key() {
+        let with_key = EvalConfig {
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            model: "local-vllm".into(),
+            api_key: Some("secret_eval_token_value_999".into()),
+        };
+        let dbg = format!("{with_key:?}");
+        assert!(dbg.contains("http://127.0.0.1:8000/v1"));
+        assert!(dbg.contains("local-vllm"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("secret_eval_token_value_999"));
+
+        let without_key = EvalConfig {
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            model: "local-vllm".into(),
+            api_key: None,
+        };
+        let dbg_none = format!("{without_key:?}");
+        assert!(dbg_none.contains("None"));
+        assert!(!dbg_none.contains("[REDACTED]"));
     }
 }

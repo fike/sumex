@@ -54,8 +54,36 @@ pub struct BuilderInfo {
 pub struct RunMetadata {
     #[serde(rename = "invocationId")]
     pub invocation_id: String,
-    #[serde(rename = "finishedOnUnixMs")]
-    pub finished_on_unix_ms: u64,
+    #[serde(rename = "finishedOn")]
+    pub finished_on: String,
+}
+
+fn format_rfc3339_utc_ms(unix_ms: u64) -> String {
+    let total_secs = unix_ms / 1000;
+    let millis = unix_ms % 1000;
+    let days = total_secs / 86_400;
+    let day_secs = total_secs % 86_400;
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+    let second = day_secs % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (Unix epoch 1970-01-01 = day 0).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + u64::from(m <= 2);
+
+    if millis == 0 {
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    } else {
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -77,7 +105,10 @@ pub fn build_slsa_provenance(
     digest.insert("sha256".to_string(), hex_digest);
 
     let mut version = BTreeMap::new();
-    version.insert("sumex-server".to_string(), "0.1.0".to_string());
+    version.insert(
+        "sumex-server".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
     version.insert("runner".to_string(), runner_backend.to_string());
 
     let byproducts = step_log_hashes
@@ -116,10 +147,93 @@ pub fn build_slsa_provenance(
                 },
                 metadata: RunMetadata {
                     invocation_id: run_id.to_string(),
-                    finished_on_unix_ms,
+                    finished_on: format_rfc3339_utc_ms(finished_on_unix_ms),
                 },
                 byproducts,
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emits_rfc3339_finished_on_and_cargo_pkg_version() {
+        let actor = AuditActor {
+            kind: "AGENT".into(),
+            identity: "sumex-agent".into(),
+            model_name: Some("m".into()),
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let slsa = build_slsa_provenance(
+            "run_42",
+            "acme/repo",
+            "abc123",
+            "sha256:deadbeef",
+            "overlay",
+            &actor,
+            &[("test".into(), "sha256:cafe".into())],
+            1_700_000_000_123,
+        );
+
+        assert_eq!(
+            slsa.predicate.run_details.metadata.finished_on,
+            "2023-11-14T22:13:20.123Z"
+        );
+        assert_eq!(
+            slsa.predicate
+                .run_details
+                .builder
+                .version
+                .get("sumex-server")
+                .map(String::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+
+        let json_val = serde_json::to_value(&slsa).unwrap();
+        assert_eq!(
+            json_val["predicate"]["runDetails"]["metadata"]["finishedOn"],
+            "2023-11-14T22:13:20.123Z"
+        );
+        assert!(
+            json_val["predicate"]["runDetails"]["metadata"]
+                .get("finishedOnUnixMs")
+                .is_none()
+        );
+
+        // Boundary UTC formatting tests covering epoch, millis, leap days, and century rules
+        assert_eq!(format_rfc3339_utc_ms(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_rfc3339_utc_ms(946_684_800_000),
+            "2000-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_rfc3339_utc_ms(951_782_400_000),
+            "2000-02-29T00:00:00Z"
+        );
+        assert_eq!(
+            format_rfc3339_utc_ms(1_700_000_000_000),
+            "2023-11-14T22:13:20Z"
+        );
+        assert_eq!(
+            format_rfc3339_utc_ms(1_709_251_199_999),
+            "2024-02-29T23:59:59.999Z"
+        );
+        assert_eq!(
+            format_rfc3339_utc_ms(4_107_456_000_000),
+            "2100-02-28T00:00:00Z"
+        );
+        assert_eq!(
+            format_rfc3339_utc_ms(4_107_542_400_000),
+            "2100-03-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_rfc3339_utc_ms(13_574_608_496_007),
+            "2400-02-29T12:34:56.007Z"
+        );
     }
 }
