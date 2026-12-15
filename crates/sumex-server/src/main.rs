@@ -375,6 +375,20 @@ fn build_optional_k8s_runner(
     Ok(Some(Arc::new(k8s_runner)))
 }
 
+fn build_secret_vault(args: &Args) -> Result<SecretVault> {
+    let mut secrets = SecretVault::load(args.secrets_file.as_deref())?;
+    for (name, opt_val) in [
+        ("SUMEX_GITHUB_TOKEN", args.github_token.as_deref()),
+        ("SUMEX_AUTH_TOKEN", args.auth_token.as_deref()),
+        ("SUMEX_EVAL_API_KEY", args.eval_api_key.as_deref()),
+    ] {
+        if let Some(val) = opt_val.filter(|v| !v.trim().is_empty()) {
+            secrets.insert(name, val);
+        }
+    }
+    Ok(secrets)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -386,7 +400,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
-    let secrets = SecretVault::load(args.secrets_file.as_deref())?;
+    let secrets = build_secret_vault(&args)?;
 
     let eval_client = args.eval_endpoint.as_ref().map(|base_url| {
         EvalClient::new(EvalConfig {
@@ -645,5 +659,32 @@ mod tests {
         assert!(should_expose_worker_registry(&RunnerBackend::Cluster));
         assert!(should_expose_worker_registry(&RunnerBackend::Hybrid));
         assert!(should_expose_worker_registry(&RunnerBackend::K8sSandbox));
+    }
+
+    #[test]
+    fn build_secret_vault_registers_runtime_cli_tokens() {
+        let gh_tok = format!("{}{}", "tok_gh_", "a".repeat(24));
+        let auth_tok = format!("{}{}", "tok_auth_", "b".repeat(24));
+        let eval_tok = format!("{}{}", "tok_eval_", "c".repeat(24));
+        let args = Args::try_parse_from([
+            "sumex-server",
+            "--github-token",
+            &gh_tok,
+            "--auth-token",
+            &auth_tok,
+            "--eval-api-key",
+            &eval_tok,
+        ])
+        .unwrap();
+
+        let vault = build_secret_vault(&args).unwrap();
+        let combined = format!("gh={gh_tok} auth={auth_tok} eval={eval_tok}");
+        let redacted = vault.redact_str(&combined);
+        assert!(!redacted.contains(&gh_tok), "github_token was not redacted");
+        assert!(!redacted.contains(&auth_tok), "auth_token was not redacted");
+        assert!(
+            !redacted.contains(&eval_tok),
+            "eval_api_key was not redacted"
+        );
     }
 }
