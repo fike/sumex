@@ -2339,6 +2339,7 @@ pub struct K8sSandboxConfig {
     pub namespace: String,
     pub warm_pool: String,
     pub bearer_token: String,
+    pub token_file: Option<PathBuf>,
     pub ca_cert_pem: Option<Vec<u8>>,
     pub worker_port: u16,
     pub control_plane_advertise_url: String,
@@ -2348,6 +2349,155 @@ pub struct K8sSandboxConfig {
 
 const CLAIM_POLL_INITIAL_BACKOFF: Duration = Duration::from_millis(20);
 const CLAIM_POLL_MAX_BACKOFF: Duration = Duration::from_millis(500);
+const DEFAULT_K8S_TOKEN_REFRESH_TTL: Duration = Duration::from_secs(60);
+
+fn read_file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn load_k8s_token_file(path: &Path) -> Result<(String, Option<std::time::SystemTime>)> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read K8s token file {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!("K8s token file {} is empty", path.display());
+    }
+    let mtime = read_file_mtime(path);
+    Ok((trimmed, mtime))
+}
+
+#[derive(Debug)]
+struct K8sTokenCache {
+    token: String,
+    last_loaded_at: Instant,
+    last_mtime: Option<std::time::SystemTime>,
+}
+
+#[derive(Debug)]
+struct K8sTokenProvider {
+    token_file: Option<PathBuf>,
+    refresh_ttl_ms: AtomicU64,
+    cache: RwLock<K8sTokenCache>,
+}
+
+impl K8sTokenProvider {
+    fn new(
+        initial_token: String,
+        token_file: Option<PathBuf>,
+        refresh_ttl: Duration,
+    ) -> Result<Self> {
+        let mut token = initial_token.trim().to_string();
+        let mut last_mtime = None;
+        if let Some(ref path) = token_file {
+            last_mtime = read_file_mtime(path);
+            if token.is_empty() {
+                let (loaded, mtime) = load_k8s_token_file(path)?;
+                token = loaded;
+                last_mtime = mtime;
+            }
+        }
+        let ttl_ms = u64::try_from(refresh_ttl.as_millis()).unwrap_or(u64::MAX);
+        Ok(Self {
+            token_file,
+            refresh_ttl_ms: AtomicU64::new(ttl_ms),
+            cache: RwLock::new(K8sTokenCache {
+                token,
+                last_loaded_at: Instant::now(),
+                last_mtime,
+            }),
+        })
+    }
+
+    fn set_refresh_ttl(&self, ttl: Duration) {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        self.refresh_ttl_ms.store(ttl_ms, Ordering::Release);
+    }
+
+    fn current_token(&self) -> String {
+        let Some(ref path) = self.token_file else {
+            return self
+                .cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .token
+                .clone();
+        };
+
+        let ttl = Duration::from_millis(self.refresh_ttl_ms.load(Ordering::Acquire));
+        let (cached_token, needs_refresh) = {
+            let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            let disk_mtime = read_file_mtime(path);
+            let mtime_changed = disk_mtime.is_some() && disk_mtime != guard.last_mtime;
+            let ttl_elapsed = guard.last_loaded_at.elapsed() >= ttl;
+            (guard.token.clone(), mtime_changed || ttl_elapsed)
+        };
+
+        if !needs_refresh {
+            return cached_token;
+        }
+
+        match load_k8s_token_file(path) {
+            Ok((fresh_token, mtime)) => {
+                let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                guard.token = fresh_token.clone();
+                guard.last_loaded_at = Instant::now();
+                guard.last_mtime = mtime;
+                fresh_token
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed refreshing Kubernetes ServiceAccount token; continuing with cached token"
+                );
+                cached_token
+            }
+        }
+    }
+
+    fn reload_on_unauthorized(&self, failed_token: &str) -> Option<String> {
+        let path = self.token_file.as_ref()?;
+        match load_k8s_token_file(path) {
+            Ok((fresh_token, mtime)) => {
+                let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                guard.token = fresh_token.clone();
+                guard.last_loaded_at = Instant::now();
+                guard.last_mtime = mtime;
+                (fresh_token != failed_token).then_some(fresh_token)
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed reloading Kubernetes ServiceAccount token after 401 Unauthorized"
+                );
+                None
+            }
+        }
+    }
+}
+
+async fn send_k8s_auth_request<F>(
+    tokens: &K8sTokenProvider,
+    operation: &str,
+    mut build_request: F,
+) -> std::result::Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut(&str) -> reqwest::RequestBuilder,
+{
+    let token = tokens.current_token();
+    let resp = build_request(&token).send().await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(reloaded) = tokens.reload_on_unauthorized(&token)
+    {
+        debug!(
+            operation = %operation,
+            "retrying Kubernetes API request after ServiceAccount token reload"
+        );
+        return build_request(&reloaded).send().await;
+    }
+    Ok(resp)
+}
 
 fn is_non_retryable_k8s_poll_status(status: reqwest::StatusCode) -> bool {
     status.is_client_error()
@@ -2366,18 +2516,17 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 async fn delete_claim_request(
     client: &reqwest::Client,
     url: &str,
-    bearer_token: &str,
+    tokens: &K8sTokenProvider,
     claim_name: &str,
 ) -> Result<(), RunnerError> {
-    let resp = client
-        .delete(url)
-        .bearer_auth(bearer_token)
-        .send()
-        .await
-        .map_err(|e| {
-            warn!(claim = %claim_name, error = %e, "failed deleting SandboxClaim");
-            RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {e}"))
-        })?;
+    let resp = send_k8s_auth_request(tokens, claim_name, |tok| {
+        client.delete(url).bearer_auth(tok)
+    })
+    .await
+    .map_err(|e| {
+        warn!(claim = %claim_name, error = %e, "failed deleting SandboxClaim");
+        RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {e}"))
+    })?;
     let status = resp.status();
     if status.is_success() {
         debug!(claim = %claim_name, %status, "deleted ephemeral SandboxClaim");
@@ -2411,17 +2560,22 @@ async fn delete_claim_request(
 struct SandboxClaimGuard {
     client: reqwest::Client,
     url: String,
-    bearer_token: String,
+    tokens: Arc<K8sTokenProvider>,
     claim_name: String,
     armed: bool,
 }
 
 impl SandboxClaimGuard {
-    fn new(client: reqwest::Client, url: String, bearer_token: String, claim_name: String) -> Self {
+    fn new(
+        client: reqwest::Client,
+        url: String,
+        tokens: Arc<K8sTokenProvider>,
+        claim_name: String,
+    ) -> Self {
         Self {
             client,
             url,
-            bearer_token,
+            tokens,
             claim_name,
             armed: true,
         }
@@ -2437,13 +2591,7 @@ impl SandboxClaimGuard {
         }
         // Keep armed=true while the awaited DELETE runs so if cleanup itself is cancelled
         // mid-flight, Drop still spawns a best-effort detached DELETE task.
-        let _ = delete_claim_request(
-            &self.client,
-            &self.url,
-            &self.bearer_token,
-            &self.claim_name,
-        )
-        .await;
+        let _ = delete_claim_request(&self.client, &self.url, &self.tokens, &self.claim_name).await;
         self.armed = false;
     }
 }
@@ -2456,12 +2604,12 @@ impl Drop for SandboxClaimGuard {
         self.armed = false;
         let client = self.client.clone();
         let url = self.url.clone();
-        let bearer_token = self.bearer_token.clone();
+        let tokens = self.tokens.clone();
         let claim_name = self.claim_name.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    let _ = delete_claim_request(&client, &url, &bearer_token, &claim_name).await;
+                    let _ = delete_claim_request(&client, &url, &tokens, &claim_name).await;
                 });
             }
             Err(_) => {
@@ -2478,6 +2626,7 @@ impl Drop for SandboxClaimGuard {
 pub struct K8sSandboxPoolRunner {
     client: reqwest::Client,
     cfg: K8sSandboxConfig,
+    tokens: Arc<K8sTokenProvider>,
     registry: Arc<WorkerRegistry>,
     rpc_timeout_overhead: Duration,
 }
@@ -2491,9 +2640,15 @@ impl K8sSandboxPoolRunner {
             builder = builder.add_root_certificate(cert);
         }
         let client = builder.build().context("build Kubernetes HTTP client")?;
+        let tokens = Arc::new(K8sTokenProvider::new(
+            cfg.bearer_token.clone(),
+            cfg.token_file.clone(),
+            DEFAULT_K8S_TOKEN_REFRESH_TTL,
+        )?);
         Ok(Self {
             client,
             cfg,
+            tokens,
             registry,
             rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
         })
@@ -2501,6 +2656,11 @@ impl K8sSandboxPoolRunner {
 
     pub fn with_rpc_timeout_overhead(mut self, overhead: Duration) -> Self {
         self.rpc_timeout_overhead = overhead;
+        self
+    }
+
+    pub fn with_token_refresh_ttl(self, ttl: Duration) -> Self {
+        self.tokens.set_refresh_ttl(ttl);
         self
     }
 
@@ -2542,13 +2702,11 @@ impl K8sSandboxPoolRunner {
                 }
             }
         });
-        let resp = match self
-            .client
-            .post(self.claim_collection_url())
-            .bearer_auth(&self.cfg.bearer_token)
-            .json(&body)
-            .send()
-            .await
+        let url = self.claim_collection_url();
+        let resp = match send_k8s_auth_request(&self.tokens, claim_name, |tok| {
+            self.client.post(&url).bearer_auth(tok).json(&body)
+        })
+        .await
         {
             Ok(r) => r,
             Err(e) => {
@@ -2580,13 +2738,12 @@ impl K8sSandboxPoolRunner {
         let deadline = Instant::now() + self.cfg.claim_timeout;
         let mut backoff = CLAIM_POLL_INITIAL_BACKOFF;
         loop {
-            let resp = self
-                .client
-                .get(self.claim_item_url(claim_name))
-                .bearer_auth(&self.cfg.bearer_token)
-                .send()
-                .await
-                .map_err(|e| RunnerError::Remote(format!("poll SandboxClaim {claim_name}: {e}")))?;
+            let url = self.claim_item_url(claim_name);
+            let resp = send_k8s_auth_request(&self.tokens, claim_name, |tok| {
+                self.client.get(&url).bearer_auth(tok)
+            })
+            .await
+            .map_err(|e| RunnerError::Remote(format!("poll SandboxClaim {claim_name}: {e}")))?;
             let status = resp.status();
             let retry_after = parse_retry_after(resp.headers());
             if status.is_success() {
@@ -2648,13 +2805,12 @@ impl K8sSandboxPoolRunner {
     }
 
     async fn fetch_pod_ip(&self, pod_name: &str) -> Result<Option<String>, RunnerError> {
-        let resp = self
-            .client
-            .get(self.pod_item_url(pod_name))
-            .bearer_auth(&self.cfg.bearer_token)
-            .send()
-            .await
-            .map_err(|e| RunnerError::Remote(format!("get pod {pod_name}: {e}")))?;
+        let url = self.pod_item_url(pod_name);
+        let resp = send_k8s_auth_request(&self.tokens, pod_name, |tok| {
+            self.client.get(&url).bearer_auth(tok)
+        })
+        .await
+        .map_err(|e| RunnerError::Remote(format!("get pod {pod_name}: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
             if status != reqwest::StatusCode::NOT_FOUND && is_non_retryable_k8s_poll_status(status)
@@ -2681,7 +2837,7 @@ impl K8sSandboxPoolRunner {
         delete_claim_request(
             &self.client,
             &self.claim_item_url(claim_name),
-            &self.cfg.bearer_token,
+            &self.tokens,
             claim_name,
         )
         .await
@@ -2753,7 +2909,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         let mut claim_guard = SandboxClaimGuard::new(
             self.client.clone(),
             self.claim_item_url(&claim_name),
-            self.cfg.bearer_token.clone(),
+            self.tokens.clone(),
             claim_name.clone(),
         );
         if let Err(err) = self
@@ -3485,6 +3641,7 @@ mod tests {
                     namespace: "sumex-k8s-test".into(),
                     warm_pool: "sumex-kata-pool".into(),
                     bearer_token: "test-sa-cred".into(),
+                    token_file: None,
                     ca_cert_pem: None,
                     worker_port: eph_port,
                     control_plane_advertise_url: cp_url,
@@ -5470,6 +5627,7 @@ mod tests {
                 namespace: "ns".into(),
                 warm_pool: "kata".into(),
                 bearer_token: "tok".into(),
+                token_file: None,
                 ca_cert_pem: None,
                 worker_port: w_port,
                 control_plane_advertise_url: "http://[::1]:50051".into(),
@@ -5591,6 +5749,7 @@ mod tests {
                 namespace: "ns".into(),
                 warm_pool: "kata".into(),
                 bearer_token: "tok".into(),
+                token_file: None,
                 ca_cert_pem: None,
                 worker_port: 50052,
                 control_plane_advertise_url: "http://127.0.0.1:50051".into(),
@@ -5724,6 +5883,7 @@ mod tests {
                 namespace: "ns".into(),
                 warm_pool: "kata".into(),
                 bearer_token: "tok".into(),
+                token_file: None,
                 ca_cert_pem: None,
                 worker_port: 50052,
                 control_plane_advertise_url: "http://127.0.0.1:50051".into(),
@@ -5759,6 +5919,7 @@ mod tests {
                 namespace: "ns".into(),
                 warm_pool: "kata".into(),
                 bearer_token: "tok".into(),
+                token_file: None,
                 ca_cert_pem: None,
                 worker_port: 50052,
                 control_plane_advertise_url: "http://127.0.0.1:50051".into(),
@@ -5824,6 +5985,7 @@ mod tests {
                 namespace: "ns".into(),
                 warm_pool: "kata".into(),
                 bearer_token: "tok".into(),
+                token_file: None,
                 ca_cert_pem: None,
                 worker_port: 50052,
                 control_plane_advertise_url: "http://127.0.0.1:50051".into(),
@@ -5964,6 +6126,7 @@ mod tests {
                 namespace: "ns".into(),
                 warm_pool: "kata".into(),
                 bearer_token: "tok".into(),
+                token_file: None,
                 ca_cert_pem: None,
                 worker_port: w_port,
                 control_plane_advertise_url: "http://127.0.0.1:50051".into(),
@@ -6882,6 +7045,425 @@ mod tests {
         assert!(
             !runner.cached_channel_endpoints().await.contains(&w3_ep),
             "errored/draining peer channel must be evicted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_112_k8s_token_tests {
+    use super::*;
+    use axum::extract::Path as AxumPath;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{delete, get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::AtomicUsize;
+    use sumex_core::{
+        AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, ResourceLimits,
+    };
+    use sumex_runner::LocalIsolatedRunner;
+    use tokio::net::TcpListener;
+    use tonic::transport::Server;
+
+    fn mk_step(id: &str, cmd: Vec<&str>) -> StepSpec {
+        StepSpec {
+            id: id.into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: cmd.into_iter().map(String::from).collect(),
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+        }
+    }
+
+    async fn spawn_passive_worker(worker_id: &str, dir: &Path) -> u16 {
+        let l1 = Arc::new(L1CasStore::open(dir).unwrap());
+        let svc = Arc::new(WorkerNodeServiceImpl::new(
+            worker_id.to_string(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            2,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = Server::builder()
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        port
+    }
+
+    fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+    }
+
+    #[tokio::test]
+    async fn k8s_sandbox_reloads_rotated_token_on_401_across_create_wait_fetch_and_delete() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("hello.txt"), "hi\n").unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", cp_listener.local_addr().unwrap());
+        let reg_svc = WorkerRegistryGrpcService::new(registry.clone());
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(cp_listener);
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg_svc),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        // Real gRPC passive Kata worker.
+        let w_dir = tempfile::tempdir().unwrap();
+        let eph_port = spawn_passive_worker("kata-rot", w_dir.path()).await;
+
+        let token_dir = tempfile::tempdir().unwrap();
+        let token_path = token_dir.path().join("token");
+        std::fs::write(&token_path, "tok-v1\n").unwrap();
+
+        let expected_token = Arc::new(RwLock::new("tok-v1".to_string()));
+        let create_calls = Arc::new(AtomicUsize::new(0));
+        let get_claim_calls = Arc::new(AtomicUsize::new(0));
+        let get_pod_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+
+        let exp_post = expected_token.clone();
+        let c_post = create_calls.clone();
+        let tp_post = token_path.clone();
+
+        let exp_get = expected_token.clone();
+        let c_get = get_claim_calls.clone();
+        let tp_get = token_path.clone();
+
+        let exp_pod = expected_token.clone();
+        let c_pod = get_pod_calls.clone();
+        let tp_pod = token_path.clone();
+
+        let exp_del = expected_token.clone();
+        let c_del = delete_calls.clone();
+        let tp_del = token_path.clone();
+
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(move |headers: HeaderMap, Json(payload): Json<Value>| {
+                    let exp = exp_post.clone();
+                    let calls = c_post.clone();
+                    let tp = tp_post.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        // Rotate immediately before first check so tok-v1 fails with 401 -> tok-v2 succeeds.
+                        if n == 0 {
+                            *exp.write().unwrap() = "tok-v2".into();
+                            std::fs::write(&tp, "tok-v2\n").unwrap();
+                        }
+                        let cur = exp.read().unwrap().clone();
+                        if extract_bearer(&headers) != Some(cur.as_str()) {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })));
+                        }
+                        let name = payload["metadata"]["name"].as_str().unwrap().to_string();
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({ "metadata": { "name": name } })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(
+                    move |headers: HeaderMap, AxumPath(_name): AxumPath<String>| {
+                        let exp = exp_get.clone();
+                        let calls = c_get.clone();
+                        let tp = tp_get.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                *exp.write().unwrap() = "tok-v3".into();
+                                std::fs::write(&tp, "tok-v3\n").unwrap();
+                            }
+                            let cur = exp.read().unwrap().clone();
+                            if extract_bearer(&headers) != Some(cur.as_str()) {
+                                return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })));
+                            }
+                            // Return Ready WITHOUT podIPs so fetch_pod_ip is exercised too.
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "status": {
+                                        "conditions": [{ "type": "Ready", "status": "True" }],
+                                        "sandbox": { "name": "kata-pod-rot" }
+                                    }
+                                })),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/namespaces/ns/pods/{pod}",
+                get(
+                    move |headers: HeaderMap, AxumPath(_pod): AxumPath<String>| {
+                        let exp = exp_pod.clone();
+                        let calls = c_pod.clone();
+                        let tp = tp_pod.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                *exp.write().unwrap() = "tok-v4".into();
+                                std::fs::write(&tp, "tok-v4\n").unwrap();
+                            }
+                            let cur = exp.read().unwrap().clone();
+                            if extract_bearer(&headers) != Some(cur.as_str()) {
+                                return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })));
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "status": { "podIP": "127.0.0.1" } })),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                delete(
+                    move |headers: HeaderMap, AxumPath(_name): AxumPath<String>| {
+                        let exp = exp_del.clone();
+                        let calls = c_del.clone();
+                        let tp = tp_del.clone();
+                        async move {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                *exp.write().unwrap() = "tok-v5".into();
+                                std::fs::write(&tp, "tok-v5\n").unwrap();
+                            }
+                            let cur = exp.read().unwrap().clone();
+                            if extract_bearer(&headers) != Some(cur.as_str()) {
+                                return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })));
+                            }
+                            (StatusCode::OK, Json(json!({ "status": "Success" })))
+                        }
+                    },
+                ),
+            );
+
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok-v1".into(),
+                token_file: Some(token_path.clone()),
+                ca_cert_pem: None,
+                worker_port: eph_port,
+                control_plane_advertise_url: cp_url,
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap();
+
+        let step = mk_step("rot-test", vec!["cat", "hello.txt"]);
+        let out = k8s.execute_step(ws_dir.path(), &step).await.unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"hi\n");
+        assert_eq!(create_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(get_claim_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(get_pod_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn k8s_sandbox_proactively_reloads_token_on_ttl_and_mtime_and_stops_on_persistent_401() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let token_dir = tempfile::tempdir().unwrap();
+        let token_path = token_dir.path().join("token");
+        std::fs::write(&token_path, "tok-init\n").unwrap();
+
+        let expected_token = Arc::new(RwLock::new("tok-init".to_string()));
+        let saw_401 = Arc::new(AtomicBool::new(false));
+        let delete_attempts = Arc::new(AtomicUsize::new(0));
+
+        let exp = expected_token.clone();
+        let s401 = saw_401.clone();
+        let del_c = delete_attempts.clone();
+
+        let k8s_app = Router::new().route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+            delete(move |headers: HeaderMap| {
+                let exp = exp.clone();
+                let s401 = s401.clone();
+                let del_c = del_c.clone();
+                async move {
+                    del_c.fetch_add(1, Ordering::SeqCst);
+                    let cur = exp.read().unwrap().clone();
+                    if extract_bearer(&headers) != Some(cur.as_str()) {
+                        s401.store(true, Ordering::SeqCst);
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })));
+                    }
+                    (StatusCode::OK, Json(json!({ "status": "Success" })))
+                }
+            }),
+        );
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: String::new(),
+                token_file: Some(token_path.clone()),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(1),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_token_refresh_ttl(Duration::from_millis(25));
+
+        // 1. Initial token works with zero 401s.
+        k8s.delete_claim_checked("c1").await.unwrap();
+        assert!(!saw_401.load(Ordering::SeqCst));
+
+        // 2. Wait beyond TTL and rotate file -> proactive reload succeeds without a 401.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        *expected_token.write().unwrap() = "tok-ttl".into();
+        std::fs::write(&token_path, "tok-ttl\n").unwrap();
+        k8s.delete_claim_checked("c2").await.unwrap();
+        assert!(!saw_401.load(Ordering::SeqCst));
+
+        // 3. Persistent 401 when disk token is rejected must NOT loop forever.
+        *expected_token.write().unwrap() = "tok-server-expects-other".into();
+        std::fs::write(&token_path, "tok-still-bad\n").unwrap();
+        delete_attempts.store(0, Ordering::SeqCst);
+        let err = k8s.delete_claim_checked("c3").await.unwrap_err();
+        assert!(err.to_string().contains("401"), "unexpected error: {err}");
+        assert!(
+            delete_attempts.load(Ordering::SeqCst) <= 2,
+            "persistent 401 must retry at most once"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn k8s_sandbox_detects_kubelet_symlink_mtime_swap_before_ttl() {
+        use std::os::unix::fs::symlink;
+
+        let srv_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let token_dir = tempfile::tempdir().unwrap();
+        let v1_dir = token_dir.path().join("..v1");
+        let v2_dir = token_dir.path().join("..v2");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        std::fs::write(v1_dir.join("token"), "tok-sym-1\n").unwrap();
+        // Ensure distinct mtime on v2 file (sleep 20ms before creating v2).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(v2_dir.join("token"), "tok-sym-2\n").unwrap();
+
+        let data_link = token_dir.path().join("..data");
+        symlink("..v1", &data_link).unwrap();
+        let token_link = token_dir.path().join("token");
+        symlink("..data/token", &token_link).unwrap();
+
+        let expected_token = Arc::new(RwLock::new("tok-sym-1".to_string()));
+        let saw_401 = Arc::new(AtomicBool::new(false));
+        let exp = expected_token.clone();
+        let s401 = saw_401.clone();
+
+        let k8s_app = Router::new().route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+            delete(move |headers: HeaderMap| {
+                let exp = exp.clone();
+                let s401 = s401.clone();
+                async move {
+                    let cur = exp.read().unwrap().clone();
+                    if extract_bearer(&headers) != Some(cur.as_str()) {
+                        s401.store(true, Ordering::SeqCst);
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })));
+                    }
+                    (StatusCode::OK, Json(json!({ "status": "Success" })))
+                }
+            }),
+        );
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        // Large TTL (1 hour) so only mtime detection can trigger proactive reload.
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: String::new(),
+                token_file: Some(token_link),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(1),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_token_refresh_ttl(Duration::from_secs(3600));
+
+        k8s.delete_claim_checked("sym-1").await.unwrap();
+        assert!(!saw_401.load(Ordering::SeqCst));
+
+        // Atomic kubelet-style ..data symlink swap to ..v2.
+        let tmp_link = token_dir.path().join("..data.tmp");
+        symlink("..v2", &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &data_link).unwrap();
+        *expected_token.write().unwrap() = "tok-sym-2".into();
+
+        k8s.delete_claim_checked("sym-2").await.unwrap();
+        assert!(
+            !saw_401.load(Ordering::SeqCst),
+            "mtime change from symlink swap must proactively reload token before TTL"
         );
     }
 }

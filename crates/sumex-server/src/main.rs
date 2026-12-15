@@ -334,18 +334,49 @@ fn build_optional_k8s_runner(
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
-    let (Some(api_url), Some(warm_pool)) = (&args.k8s_api_url, &args.k8s_warm_pool) else {
-        return Ok(None);
+    let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
+        (Some(api_url), Some(warm_pool)) => {
+            let api = api_url.trim();
+            let pool = warm_pool.trim();
+            if api.is_empty() || pool.is_empty() {
+                anyhow::bail!("--k8s-api-url and --k8s-warm-pool must be non-empty");
+            }
+            (api.to_string(), pool.to_string())
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--k8s-api-url and --k8s-warm-pool must be provided together");
+        }
+        (None, None) => {
+            if args.k8s_token.is_some()
+                || args.k8s_token_file.is_some()
+                || args.k8s_ca_cert.is_some()
+            {
+                anyhow::bail!(
+                    "--k8s-token, --k8s-token-file, and --k8s-ca-cert require --k8s-api-url and --k8s-warm-pool"
+                );
+            }
+            return Ok(None);
+        }
     };
-    let bearer_token = if let Some(tok) = &args.k8s_token {
-        tok.trim().to_string()
+    if args.k8s_namespace.trim().is_empty() {
+        anyhow::bail!("--k8s-namespace must not be empty");
+    }
+    let (bearer_token, token_file) = if let Some(tok) = &args.k8s_token {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--k8s-token must not be empty");
+        }
+        (trimmed.to_string(), None)
     } else if let Some(path) = &args.k8s_token_file {
-        std::fs::read_to_string(path)
-            .with_context(|| format!("read K8s token file {}", path.display()))?
-            .trim()
-            .to_string()
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read K8s token file {}", path.display()))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("K8s token file {} is empty", path.display());
+        }
+        (trimmed.to_string(), Some(path.clone()))
     } else {
-        String::new()
+        (String::new(), None)
     };
     let ca_cert_pem = match &args.k8s_ca_cert {
         Some(path) => Some(
@@ -355,10 +386,11 @@ fn build_optional_k8s_runner(
     };
     let k8s_runner = K8sSandboxPoolRunner::new(
         K8sSandboxConfig {
-            api_url: api_url.clone(),
-            namespace: args.k8s_namespace.clone(),
-            warm_pool: warm_pool.clone(),
+            api_url,
+            namespace: args.k8s_namespace.trim().to_string(),
+            warm_pool,
             bearer_token,
+            token_file,
             ca_cert_pem,
             worker_port: args.k8s_worker_port,
             control_plane_advertise_url: advertise_url.to_string(),
@@ -595,6 +627,198 @@ async fn main() -> Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod issue_112_k8s_runner_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_partial_k8s_flags_and_missing_token_file() {
+        let cas_dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cas = rt.block_on(CasStore::open(cas_dir.path())).unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // Neither flag set -> Ok(None)
+        let none_args = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert!(
+            build_optional_k8s_runner(&none_args, "http://127.0.0.1:50051", &registry)
+                .unwrap()
+                .is_none()
+        );
+
+        // --k8s-api-url without --k8s-warm-pool -> Err
+        let only_api =
+            Args::try_parse_from(["sumex-server", "--k8s-api-url", "https://k8s.local"]).unwrap();
+        assert!(
+            build_optional_k8s_runner(&only_api, "http://127.0.0.1:50051", &registry).is_err(),
+            "expected --k8s-api-url without --k8s-warm-pool to fail"
+        );
+
+        // --k8s-warm-pool without --k8s-api-url -> Err
+        let only_pool =
+            Args::try_parse_from(["sumex-server", "--k8s-warm-pool", "kata-pool"]).unwrap();
+        assert!(
+            build_optional_k8s_runner(&only_pool, "http://127.0.0.1:50051", &registry).is_err(),
+            "expected --k8s-warm-pool without --k8s-api-url to fail"
+        );
+
+        // --k8s-token-file without --k8s-api-url / --k8s-warm-pool -> Err
+        let only_tok_file =
+            Args::try_parse_from(["sumex-server", "--k8s-token-file", "/tmp/nonexistent"]).unwrap();
+        assert!(
+            build_optional_k8s_runner(&only_tok_file, "http://127.0.0.1:50051", &registry).is_err(),
+            "expected dangling --k8s-token-file to fail"
+        );
+
+        // Missing --k8s-token-file with valid api_url & warm_pool -> Err
+        let missing_tok = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-token-file",
+            "/tmp/definitely-missing-sumex-k8s-token",
+        ])
+        .unwrap();
+        assert!(
+            build_optional_k8s_runner(&missing_tok, "http://127.0.0.1:50051", &registry).is_err(),
+            "expected unreadable --k8s-token-file to fail"
+        );
+
+        // Empty --k8s-token-file -> Err
+        let tok_dir = tempfile::tempdir().unwrap();
+        let empty_tok_path = tok_dir.path().join("empty-token");
+        std::fs::write(&empty_tok_path, "   \n").unwrap();
+        let empty_tok_args = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-token-file",
+            empty_tok_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(
+            build_optional_k8s_runner(&empty_tok_args, "http://127.0.0.1:50051", &registry)
+                .is_err(),
+            "expected empty --k8s-token-file to fail"
+        );
+
+        // Valid --k8s-token-file succeeds and wires runner.
+        let valid_tok_path = tok_dir.path().join("valid-token");
+        std::fs::write(&valid_tok_path, "tok-initial\n").unwrap();
+        let valid_args = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-token-file",
+            valid_tok_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(
+            build_optional_k8s_runner(&valid_args, "http://127.0.0.1:50051", &registry)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn build_optional_k8s_runner_wires_token_file_for_dynamic_rotation() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let tok_dir = tempfile::tempdir().unwrap();
+        let tok_path = tok_dir.path().join("token");
+        std::fs::write(&tok_path, "tok-main-1\n").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_post = calls.clone();
+        let tok_post = tok_path.clone();
+        let app = Router::new().route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/default/sandboxclaims",
+            post(move |headers: HeaderMap| {
+                let c = calls_post.clone();
+                let tp = tok_post.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        std::fs::write(&tp, "tok-main-2\n").unwrap();
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })));
+                    }
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if auth == Some("Bearer tok-main-2") {
+                        // Return 403 after auth succeeded to confirm tok-main-2 was accepted.
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({ "accepted_new_token": true })),
+                        )
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({ "code": 401 })))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let args = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            &format!("http://{addr}"),
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-token-file",
+            tok_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let runner = build_optional_k8s_runner(&args, "http://127.0.0.1:50051", &registry)
+            .unwrap()
+            .unwrap();
+        let step = sumex_core::StepSpec {
+            id: "k8s-wire".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["true".into()],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        let err = runner.execute_step(ws_dir.path(), &step).await.unwrap_err();
+        assert!(
+            err.to_string().contains("403"),
+            "expected retried request with tok-main-2 to reach 403, got: {err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[cfg(test)]
