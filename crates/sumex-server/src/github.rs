@@ -774,8 +774,15 @@ impl GitHubPoller {
                     .await
                     .remove(&(repo.to_string(), pr.head.sha.clone()));
                 self.persist_cursors().await;
-                self.report_runner_error(repo, pr.number, &pr.head.sha, check_run_id, &e)
-                    .await;
+                self.report_runner_error(
+                    repo,
+                    pr.number,
+                    &pr.head.sha,
+                    check_run_id,
+                    &e,
+                    token.as_deref(),
+                )
+                .await;
                 return Err(e);
             }
         };
@@ -895,8 +902,15 @@ impl GitHubPoller {
                     });
             }
             Err(e) => {
-                self.report_runner_error(repo, pr.number, &pr.head.sha, check_run_id, &e)
-                    .await;
+                self.report_runner_error(
+                    repo,
+                    pr.number,
+                    &pr.head.sha,
+                    check_run_id,
+                    &e,
+                    token.as_deref(),
+                )
+                .await;
                 return Err(e);
             }
         }
@@ -962,7 +976,8 @@ impl GitHubPoller {
                 }
                 drop(cur);
                 self.persist_cursors().await;
-                let full_err = sanitize_error_text(&format!("{e:#}"), &self.engine.secrets);
+                let full_err =
+                    sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token.as_deref());
                 let _ = self
                     .complete_check_run(
                         repo,
@@ -1026,7 +1041,8 @@ impl GitHubPoller {
         let res = match run_res {
             Ok(r) => r,
             Err(e) => {
-                let full_err = sanitize_error_text(&format!("{e:#}"), &self.engine.secrets);
+                let full_err =
+                    sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token.as_deref());
                 let _ = self
                     .complete_check_run(
                         repo,
@@ -1210,7 +1226,8 @@ impl GitHubPoller {
         let res = match run_res {
             Ok(r) => r,
             Err(e) => {
-                let full_err = sanitize_error_text(&format!("{e:#}"), &self.engine.secrets);
+                let full_err =
+                    sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token.as_deref());
                 let _ = self
                     .complete_check_run(
                         repo,
@@ -1302,8 +1319,9 @@ impl GitHubPoller {
         sha: &str,
         check_run_id: Option<u64>,
         err: &anyhow::Error,
+        active_token: Option<&str>,
     ) {
-        let full_err = sanitize_error_text(&format!("{err:#}"), &self.engine.secrets);
+        let full_err = sanitize_error_text(&format!("{err:#}"), &self.engine.secrets, active_token);
         let md = build_runner_error_markdown(pr_number, sha, &full_err);
         let evidence_url = self
             .upsert_pr_evidence_comment(repo, pr_number, &md)
@@ -1366,15 +1384,16 @@ impl GitHubPoller {
         std::fs::create_dir_all(&self.config.mirrors_dir)?;
         let safe_name = repo.replace('/', "__");
         let mirror_dir = self.config.mirrors_dir.join(format!("{safe_name}.git"));
-        let (clean_url, auth_url) = build_remote_urls(&self.config.git_clone_base_url, repo, token);
+        let clean_url = build_clean_remote_url(&self.config.git_clone_base_url, repo);
+        let askpass = GitAskPassGuard::for_remote(&clean_url, token)?;
 
         if !mirror_dir.exists() {
-            let out = Command::new("git")
-                .args(["clone", "--quiet", "--no-checkout", &auth_url])
+            let out = build_git_network_command(None, askpass.as_ref())
+                .args(["clone", "--quiet", "--no-checkout", &clean_url])
                 .arg(&mirror_dir)
                 .output()?;
             if !out.status.success() {
-                let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets);
+                let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets, token);
                 anyhow::bail!("git clone failed for {repo}: {err_msg}");
             }
         }
@@ -1385,13 +1404,12 @@ impl GitHubPoller {
             .current_dir(&mirror_dir)
             .output();
 
-        // Incremental fetch using the freshly minted `auth_url` directly (never stale `origin`)
+        // Incremental fetch using clean URL + ephemeral GIT_ASKPASS (never tokens in CLI args or `.git/config`)
         let mut fetched_primary = false;
         let mut last_stderr = Vec::new();
         if let Some(rf) = refspec {
-            let fetch_ref = Command::new("git")
-                .args(["fetch", "--quiet", &auth_url, rf])
-                .current_dir(&mirror_dir)
+            let fetch_ref = build_git_network_command(Some(&mirror_dir), askpass.as_ref())
+                .args(["fetch", "--quiet", &clean_url, rf])
                 .output()?;
             if fetch_ref.status.success() {
                 fetched_primary = true;
@@ -1401,28 +1419,25 @@ impl GitHubPoller {
         }
 
         if !fetched_primary {
-            let fetch_sha = Command::new("git")
-                .args(["fetch", "--quiet", &auth_url, head_sha])
-                .current_dir(&mirror_dir)
+            let fetch_sha = build_git_network_command(Some(&mirror_dir), askpass.as_ref())
+                .args(["fetch", "--quiet", &clean_url, head_sha])
                 .output()?;
             if !fetch_sha.status.success() {
                 last_stderr = fetch_sha.stderr;
             }
-            let fetch_heads = Command::new("git")
+            let fetch_heads = build_git_network_command(Some(&mirror_dir), askpass.as_ref())
                 .args([
                     "fetch",
                     "--quiet",
-                    &auth_url,
+                    &clean_url,
                     "+refs/heads/*:refs/remotes/origin/*",
                 ])
-                .current_dir(&mirror_dir)
                 .output()?;
             if !fetch_heads.status.success() && last_stderr.is_empty() {
                 last_stderr = fetch_heads.stderr;
             }
-            let fetch_tags = Command::new("git")
-                .args(["fetch", "--quiet", "--tags", &auth_url])
-                .current_dir(&mirror_dir)
+            let fetch_tags = build_git_network_command(Some(&mirror_dir), askpass.as_ref())
+                .args(["fetch", "--quiet", "--tags", &clean_url])
                 .output()?;
             if !fetch_tags.status.success() && last_stderr.is_empty() {
                 last_stderr = fetch_tags.stderr;
@@ -1435,7 +1450,7 @@ impl GitHubPoller {
             .current_dir(&mirror_dir)
             .output()?;
         if !verify.status.success() {
-            let err_msg = sanitize_git_stderr(&last_stderr, &self.engine.secrets);
+            let err_msg = sanitize_git_stderr(&last_stderr, &self.engine.secrets, token);
             anyhow::bail!("failed to fetch commit {head_sha} for {repo} {label}: {err_msg}");
         }
 
@@ -1462,19 +1477,18 @@ impl GitHubPoller {
             return Ok(());
         }
 
-        let (_, auth_url) = build_remote_urls(&self.config.git_clone_base_url, repo, token);
+        let clean_url = build_clean_remote_url(&self.config.git_clone_base_url, repo);
+        let askpass = GitAskPassGuard::for_remote(&clean_url, token)?;
         let mut last_stderr = Vec::new();
-        let fetch_sha = Command::new("git")
-            .args(["fetch", "--quiet", &auth_url, sha])
-            .current_dir(mirror_dir)
+        let fetch_sha = build_git_network_command(Some(mirror_dir), askpass.as_ref())
+            .args(["fetch", "--quiet", &clean_url, sha])
             .output()?;
         if !fetch_sha.status.success() {
             last_stderr = fetch_sha.stderr;
             if let Some(branch) = git_ref.filter(|r| is_safe_git_rev(r)) {
                 let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-                let fetch_branch = Command::new("git")
-                    .args(["fetch", "--quiet", &auth_url, &refspec])
-                    .current_dir(mirror_dir)
+                let fetch_branch = build_git_network_command(Some(mirror_dir), askpass.as_ref())
+                    .args(["fetch", "--quiet", &clean_url, &refspec])
                     .output()?;
                 if !fetch_branch.status.success() {
                     last_stderr = fetch_branch.stderr;
@@ -1485,14 +1499,13 @@ impl GitHubPoller {
                 .current_dir(mirror_dir)
                 .output()?;
             if !recheck.status.success() {
-                let fetch_heads = Command::new("git")
+                let fetch_heads = build_git_network_command(Some(mirror_dir), askpass.as_ref())
                     .args([
                         "fetch",
                         "--quiet",
-                        &auth_url,
+                        &clean_url,
                         "+refs/heads/*:refs/remotes/origin/*",
                     ])
-                    .current_dir(mirror_dir)
                     .output()?;
                 if !fetch_heads.status.success() {
                     last_stderr = fetch_heads.stderr;
@@ -1505,7 +1518,7 @@ impl GitHubPoller {
             .current_dir(mirror_dir)
             .output()?;
         if !verify.status.success() {
-            let err_msg = sanitize_git_stderr(&last_stderr, &self.engine.secrets);
+            let err_msg = sanitize_git_stderr(&last_stderr, &self.engine.secrets, token);
             anyhow::bail!("failed to fetch base commit {sha} for {repo}: {err_msg}");
         }
         Ok(())
@@ -1554,7 +1567,7 @@ impl GitHubPoller {
         if fallback.status.success() {
             return Ok(String::from_utf8_lossy(&fallback.stdout).into_owned());
         }
-        let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets);
+        let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets, token);
         anyhow::bail!(
             "git diff failed for PR #{} ({range}) in {repo}: {err_msg}",
             pr.number
@@ -2689,51 +2702,171 @@ fn build_step_check_output(
     out
 }
 
-fn build_remote_urls(base_url: &str, repo: &str, token: Option<&str>) -> (String, String) {
-    if base_url.starts_with("http") {
-        let base = base_url.trim_end_matches('/');
-        let clean = format!("{base}/{repo}.git");
-        let auth = if let Some(tok) = token {
-            let stripped = base
-                .trim_start_matches("https://")
-                .trim_start_matches("http://");
-            let scheme = if base.starts_with("https://") {
-                "https"
-            } else {
-                "http"
-            };
-            format!("{scheme}://x-access-token:{tok}@{stripped}/{repo}.git")
-        } else {
-            clean.clone()
+struct GitAskPassGuard {
+    dir: tempfile::TempDir,
+    script_path: PathBuf,
+    token_path: PathBuf,
+}
+
+impl GitAskPassGuard {
+    fn for_remote(remote_url: &str, token: Option<&str>) -> Result<Option<Self>> {
+        if !(remote_url.starts_with("http://") || remote_url.starts_with("https://")) {
+            return Ok(None);
+        }
+        let Some(tok) = token.filter(|t| !t.is_empty()) else {
+            return Ok(None);
         };
-        (clean, auth)
-    } else {
-        let p = Path::new(base_url).join(repo).to_string_lossy().to_string();
-        (p.clone(), p)
+        if tok.contains(['\0', '\r', '\n']) {
+            anyhow::bail!("git auth token contains invalid control characters");
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("sumex-git-askpass-")
+            .tempdir()
+            .context("failed to create ephemeral GIT_ASKPASS directory")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let abs_dir = if dir.path().is_absolute() {
+            dir.path().to_path_buf()
+        } else {
+            std::env::current_dir()?.join(dir.path())
+        };
+        let token_path = abs_dir.join("token");
+        let script_path = abs_dir.join("askpass.sh");
+
+        {
+            use std::io::Write;
+            let mut tf_opts = std::fs::OpenOptions::new();
+            tf_opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                tf_opts.mode(0o600);
+            }
+            let mut tf = tf_opts
+                .open(&token_path)
+                .context("failed to create ephemeral git token file")?;
+            tf.write_all(tok.as_bytes())?;
+        }
+
+        {
+            use std::io::Write;
+            let mut sf_opts = std::fs::OpenOptions::new();
+            sf_opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                sf_opts.mode(0o700);
+            }
+            let mut sf = sf_opts
+                .open(&script_path)
+                .context("failed to create ephemeral GIT_ASKPASS script")?;
+            sf.write_all(
+                b"#!/bin/sh\ncase \"$1\" in\n  *[Uu]sername*)\n    printf '%s\\n' 'x-access-token'\n    ;;\n  *[Pp]assword*)\n    cat \"${0%/*}/token\"\n    printf '\\n'\n    ;;\n  *)\n    exit 1\n    ;;\nesac\n",
+            )?;
+        }
+
+        Ok(Some(Self {
+            dir,
+            script_path,
+            token_path,
+        }))
+    }
+
+    fn script_path(&self) -> &Path {
+        &self.script_path
+    }
+
+    #[cfg(test)]
+    fn dir_path(&self) -> &Path {
+        self.dir.path()
     }
 }
 
-fn sanitize_error_text(raw: &str, secrets: &sumex_policy::SecretVault) -> String {
+impl Drop for GitAskPassGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.token_path)
+            && meta.is_file()
+        {
+            let zeros = vec![0u8; meta.len() as usize];
+            let _ = std::fs::write(&self.token_path, zeros);
+        }
+        let _ = &self.dir;
+    }
+}
+
+fn build_git_network_command(
+    current_dir: Option<&Path>,
+    askpass: Option<&GitAskPassGuard>,
+) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "credential.helper="]);
+    if let Some(dir) = current_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    if let Some(guard) = askpass {
+        cmd.env("GIT_ASKPASS", guard.script_path());
+    }
+    cmd
+}
+
+fn build_clean_remote_url(base_url: &str, repo: &str) -> String {
+    if base_url.starts_with("http://") || base_url.starts_with("https://") {
+        let base = base_url.trim_end_matches('/');
+        format!("{base}/{repo}.git")
+    } else if base_url.starts_with("file://") {
+        let base = base_url.trim_end_matches('/');
+        format!("{base}/{repo}")
+    } else {
+        Path::new(base_url).join(repo).to_string_lossy().to_string()
+    }
+}
+
+fn sanitize_error_text(
+    raw: &str,
+    secrets: &sumex_policy::SecretVault,
+    active_token: Option<&str>,
+) -> String {
     let mut cleaned = secrets.redact_str(raw);
+    if let Some(tok) = active_token.map(str::trim).filter(|t| t.len() >= 4) {
+        cleaned = cleaned.replace(tok, "[REDACTED_BY_SUMEX]");
+    }
     let prefix = "x-access-token:";
     let replacement = "x-access-token:[REDACTED]";
     let mut search_from = 0;
-    while let Some(rel) = cleaned[search_from..].find(prefix) {
+    while let Some(rel) = cleaned[search_from..].to_ascii_lowercase().find(prefix) {
         let idx = search_from + rel;
         let tok_start = idx + prefix.len();
-        if let Some(at) = cleaned[tok_start..].find('@') {
-            let end = tok_start + at;
-            cleaned.replace_range(idx..end, replacement);
-            search_from = idx + replacement.len();
-        } else {
-            break;
+        if cleaned[tok_start..].starts_with("[REDACTED]") {
+            search_from = tok_start + "[REDACTED]".len();
+            continue;
         }
+        let end_rel = cleaned[tok_start..]
+            .find(|c: char| {
+                c == '@'
+                    || c.is_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | '`')
+            })
+            .unwrap_or_else(|| cleaned[tok_start..].len());
+        let end = tok_start + end_rel;
+        cleaned.replace_range(idx..end, replacement);
+        search_from = idx + replacement.len();
     }
     cleaned
 }
 
-fn sanitize_git_stderr(raw: &[u8], secrets: &sumex_policy::SecretVault) -> String {
-    sanitize_error_text(String::from_utf8_lossy(raw).trim(), secrets)
+fn sanitize_git_stderr(
+    raw: &[u8],
+    secrets: &sumex_policy::SecretVault,
+    active_token: Option<&str>,
+) -> String {
+    sanitize_error_text(String::from_utf8_lossy(raw).trim(), secrets, active_token)
 }
 
 fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
@@ -3544,20 +3677,71 @@ export default definePipeline({
     #[test]
     fn remote_urls_and_error_sanitization_strip_embedded_tokens() {
         let fake_tok = format!("{}{}", "ghs_", "secretTokenValue123");
-        let (clean, auth) = build_remote_urls("https://github.com", "fike/eris", Some(&fake_tok));
+        let clean = build_clean_remote_url("https://github.com/", "fike/eris");
         assert_eq!(clean, "https://github.com/fike/eris.git");
+        assert!(!clean.contains(&fake_tok));
+        assert!(!clean.contains("x-access-token"));
         assert_eq!(
-            auth,
-            format!("https://x-access-token:{fake_tok}@github.com/fike/eris.git")
+            build_clean_remote_url("file:///tmp/repos", "fike/eris"),
+            "file:///tmp/repos/fike/eris"
+        );
+        assert_eq!(
+            build_clean_remote_url("/tmp/repos", "fike/eris"),
+            "/tmp/repos/fike/eris"
         );
 
         let vault = SecretVault::new();
+        let full_auth = format!("https://x-access-token:{fake_tok}@github.com/fike/eris.git");
         let err_text = sanitize_error_text(
-            &format!("fatal: could not read from {auth}: auth failed"),
+            &format!("fatal: could not read from {full_auth}: auth failed"),
             &vault,
+            Some(&fake_tok),
         );
         assert!(!err_text.contains(&fake_tok));
         assert!(err_text.contains("x-access-token:[REDACTED]@github.com"));
+
+        // Idempotent when called repeatedly
+        assert_eq!(
+            sanitize_error_text(&err_text, &vault, Some(&fake_tok)),
+            err_text
+        );
+
+        // Truncated URL lacking `@` must STILL be scrubbed instead of exiting early
+        let truncated_tok = "customTruncatedSecretValue987";
+        let truncated_err = sanitize_error_text(
+            &format!("fatal: could not read from https://x-access-token:{truncated_tok}"),
+            &vault,
+            None,
+        );
+        assert!(!truncated_err.contains(truncated_tok));
+        assert_eq!(
+            truncated_err,
+            "fatal: could not read from https://x-access-token:[REDACTED]"
+        );
+
+        // Truncated quoted URL followed by an unrelated `@` later in the message
+        let quoted_err = sanitize_error_text(
+            &format!(
+                "fatal: 'https://x-access-token:{truncated_tok}' failed; contact ci@sumex.dev"
+            ),
+            &vault,
+            None,
+        );
+        assert!(!quoted_err.contains(truncated_tok));
+        assert_eq!(
+            quoted_err,
+            "fatal: 'https://x-access-token:[REDACTED]' failed; contact ci@sumex.dev"
+        );
+
+        // Active runtime token is scrubbed even outside URL format
+        let runtime_tok = "ephemeral_install_tok_abc123";
+        let stderr_msg = sanitize_git_stderr(
+            format!("remote: invalid credentials for bearer {runtime_tok}\n").as_bytes(),
+            &vault,
+            Some(runtime_tok),
+        );
+        assert!(!stderr_msg.contains(runtime_tok));
+        assert!(stderr_msg.contains("[REDACTED_BY_SUMEX]"));
 
         // UTF-8 safe truncation handles multi-byte characters without panicking
         let truncated = truncate("🚨 Critical pipeline failure — check logs", 12);
@@ -5335,5 +5519,347 @@ export default definePipeline({
         assert_eq!(pool_a_hits.load(Ordering::SeqCst), 0);
         assert_eq!(pool_b_hits.load(Ordering::SeqCst), 1);
         assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn git_askpass_guard_permissions_cleanup_and_clean_mirror_config() {
+        use axum::body::Bytes;
+        use axum::extract::Query;
+        use axum::http::HeaderMap;
+        use base64::Engine as _;
+
+        let fake_tok = format!("{}{}", "tok_ephemeral_", "xyz987654321");
+
+        // Local path and `file://` fixtures or `None` token must NOT spawn askpass files.
+        assert!(
+            GitAskPassGuard::for_remote("/tmp/local/repo", Some(&fake_tok))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            GitAskPassGuard::for_remote("file:///tmp/local/repo", Some(&fake_tok))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            GitAskPassGuard::for_remote("https://github.com/acme/demo.git", None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Ephemeral askpass script & token file have strict modes, answer prompts, and clean up on Drop.
+        let guard =
+            GitAskPassGuard::for_remote("https://github.com/acme/demo.git", Some(&fake_tok))
+                .unwrap()
+                .expect("expected askpass guard for HTTPS + token");
+        let dir_path = guard.dir_path().to_path_buf();
+        let script_path = guard.script_path().to_path_buf();
+        let token_path = dir_path.join("token");
+        assert!(script_path.is_file());
+        assert!(token_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777;
+            let script_mode = std::fs::metadata(&script_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let token_mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(script_mode, 0o700);
+            assert_eq!(token_mode, 0o600);
+        }
+
+        let run_script = |arg: &str| {
+            for attempt in 0..10 {
+                match Command::new(&script_path).arg(arg).output() {
+                    Ok(out) => return out,
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("failed to execute {}: {e}", script_path.display()),
+                }
+            }
+            unreachable!()
+        };
+
+        let user_out = run_script("Username for 'https://github.com': ");
+        assert!(user_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&user_out.stdout).trim(),
+            "x-access-token"
+        );
+
+        let pass_out = run_script("Password for 'https://x-access-token@github.com': ");
+        assert!(pass_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&pass_out.stdout).trim(), fake_tok);
+
+        let unknown_out = run_script("Unrecognized prompt");
+        assert!(!unknown_out.status.success());
+        assert!(
+            !String::from_utf8_lossy(&unknown_out.stdout).contains(&fake_tok),
+            "unknown prompt must not print token"
+        );
+
+        drop(guard);
+        assert!(
+            !dir_path.exists(),
+            "GitAskPassGuard drop must clean up tempdir"
+        );
+        assert!(!script_path.exists());
+        assert!(!token_path.exists());
+
+        // End-to-end HTTP git clone + fetch via GIT_ASKPASS with clean `.git/config`!
+        let outer = tempfile::tempdir().unwrap();
+        let work_repo = outer.path().join("upstream_work");
+        let bare_repo = outer.path().join("upstream.git");
+        std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+        std::fs::write(work_repo.join("README.md"), "hello\n").unwrap();
+        std::fs::write(
+            work_repo.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({ name: "askpass", steps: [step("ok", { command: ["true"] })] });"#,
+        )
+        .unwrap();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {:?}", out);
+        };
+        git_in(&work_repo, &["init", "-q", "-b", "main"]);
+        git_in(&work_repo, &["config", "user.email", "ci@sumex.dev"]);
+        git_in(&work_repo, &["config", "user.name", "Sumex"]);
+        git_in(&work_repo, &["add", "."]);
+        git_in(&work_repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work_repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        let clone_bare = Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                "--quiet",
+                work_repo.to_str().unwrap(),
+                bare_repo.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_bare.status.success());
+
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{fake_tok}"))
+        );
+        let saw_valid_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bare_for_refs = bare_repo.clone();
+        let auth_for_refs = expected_auth.clone();
+        let flag_for_refs = saw_valid_auth.clone();
+        let bare_for_pack = bare_repo.clone();
+        let auth_for_pack = expected_auth.clone();
+        let flag_for_pack = saw_valid_auth.clone();
+
+        let app = Router::new()
+            .route(
+                "/acme/askpass.git/info/refs",
+                get(
+                    move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                        let bare = bare_for_refs.clone();
+                        let expected = auth_for_refs.clone();
+                        let seen = flag_for_refs.clone();
+                        async move {
+                            let ok = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                == Some(expected.as_str());
+                            if !ok {
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    [
+                                        (
+                                            axum::http::header::WWW_AUTHENTICATE,
+                                            "Basic realm=\"git\"",
+                                        ),
+                                    ],
+                                    Vec::new(),
+                                );
+                            }
+                            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let service = q.get("service").cloned().unwrap_or_default();
+                            assert_eq!(service, "git-upload-pack");
+                            let out = Command::new("git")
+                                .args([
+                                    "upload-pack",
+                                    "--stateless-rpc",
+                                    "--advertise-refs",
+                                    bare.to_str().unwrap(),
+                                ])
+                                .output()
+                                .unwrap();
+                            assert!(out.status.success());
+                            let pkt = b"001e# service=git-upload-pack\n0000";
+                            let mut body = Vec::with_capacity(pkt.len() + out.stdout.len());
+                            body.extend_from_slice(pkt);
+                            body.extend_from_slice(&out.stdout);
+                            (
+                                StatusCode::OK,
+                                [(
+                                    axum::http::header::CONTENT_TYPE,
+                                    "application/x-git-upload-pack-advertisement",
+                                )],
+                                body,
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/acme/askpass.git/git-upload-pack",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let bare = bare_for_pack.clone();
+                    let expected = auth_for_pack.clone();
+                    let seen = flag_for_pack.clone();
+                    async move {
+                        let ok = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            == Some(expected.as_str());
+                        if !ok {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [(axum::http::header::WWW_AUTHENTICATE, "Basic realm=\"git\"")],
+                                Vec::new(),
+                            );
+                        }
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let mut child = Command::new("git")
+                            .args(["upload-pack", "--stateless-rpc", bare.to_str().unwrap()])
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        {
+                            use std::io::Write;
+                            child.stdin.as_mut().unwrap().write_all(&body).unwrap();
+                        }
+                        let out = child.wait_with_output().unwrap();
+                        assert!(out.status.success());
+                        (
+                            StatusCode::OK,
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                "application/x-git-upload-pack-result",
+                            )],
+                            out.stdout,
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(outer.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/askpass".into()],
+                token: Some(fake_tok.clone()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: format!("http://{addr}"),
+                mirrors_dir: outer.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        ));
+
+        let p_clone = poller.clone();
+        let tok_clone = fake_tok.clone();
+        let sha_clone = base_sha.clone();
+        let mirror = tokio::task::spawn_blocking(move || {
+            p_clone.sync_repo_mirror("acme/askpass", 1, &sha_clone, Some(&tok_clone))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(saw_valid_auth.load(std::sync::atomic::Ordering::SeqCst));
+        let git_config = std::fs::read_to_string(mirror.join(".git/config")).unwrap();
+        assert!(
+            !git_config.contains("x-access-token") && !git_config.contains("tok_ephemeral_"),
+            ".git/config must never contain tokens: {git_config}"
+        );
+        assert!(
+            git_config.contains(&format!("http://{addr}/acme/askpass.git")),
+            "expected clean origin URL in .git/config, got: {git_config}"
+        );
+
+        // If a legacy mirror had an embedded token in `.git/config`, subsequent sync strips it.
+        let legacy_url = format!("http://x-access-token:{fake_tok}@{addr}/acme/askpass.git");
+        git_in(&mirror, &["remote", "set-url", "origin", &legacy_url]);
+        let p_resync = poller.clone();
+        let tok_resync = fake_tok.clone();
+        let sha_resync = base_sha.clone();
+        tokio::task::spawn_blocking(move || {
+            p_resync.sync_repo_mirror("acme/askpass", 1, &sha_resync, Some(&tok_resync))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let cleaned_git_config = std::fs::read_to_string(mirror.join(".git/config")).unwrap();
+        assert!(!cleaned_git_config.contains("x-access-token"));
+        assert!(!cleaned_git_config.contains(&fake_tok));
+
+        // Failed auth during mirror fetch on missing SHA never leaks the active token.
+        let wrong_tok = format!("{}{}", "tok_wrong_", "000000000000");
+        let wrong_tok_check = wrong_tok.clone();
+        let p_err = poller.clone();
+        let missing_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let fetch_err = tokio::task::spawn_blocking(move || {
+            p_err.ensure_commit_in_mirror(
+                "acme/askpass",
+                &mirror,
+                &missing_sha,
+                None,
+                Some(&wrong_tok),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        let err_s = fetch_err.to_string();
+        assert!(
+            !err_s.contains(&wrong_tok_check),
+            "error leaked active token: {err_s}"
+        );
     }
 }
