@@ -1905,6 +1905,134 @@ pub struct K8sSandboxConfig {
     pub worker_auth_token: Option<String>,
 }
 
+const CLAIM_POLL_INITIAL_BACKOFF: Duration = Duration::from_millis(20);
+const CLAIM_POLL_MAX_BACKOFF: Duration = Duration::from_millis(500);
+
+fn is_non_retryable_k8s_poll_status(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+async fn delete_claim_request(
+    client: &reqwest::Client,
+    url: &str,
+    bearer_token: &str,
+    claim_name: &str,
+) -> Result<(), RunnerError> {
+    let resp = client
+        .delete(url)
+        .bearer_auth(bearer_token)
+        .send()
+        .await
+        .map_err(|e| {
+            warn!(claim = %claim_name, error = %e, "failed deleting SandboxClaim");
+            RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {e}"))
+        })?;
+    let status = resp.status();
+    if status.is_success() {
+        debug!(claim = %claim_name, %status, "deleted ephemeral SandboxClaim");
+        return Ok(());
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        debug!(claim = %claim_name, "ephemeral SandboxClaim already deleted (404 NotFound)");
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        tracing::error!(
+            claim = %claim_name,
+            %status,
+            body = %body,
+            "failed deleting SandboxClaim due to auth/RBAC error"
+        );
+    } else {
+        warn!(
+            claim = %claim_name,
+            %status,
+            body = %body,
+            "failed deleting SandboxClaim"
+        );
+    }
+    Err(RunnerError::Remote(format!(
+        "delete SandboxClaim {claim_name} failed ({status}): {body}"
+    )))
+}
+
+struct SandboxClaimGuard {
+    client: reqwest::Client,
+    url: String,
+    bearer_token: String,
+    claim_name: String,
+    armed: bool,
+}
+
+impl SandboxClaimGuard {
+    fn new(client: reqwest::Client, url: String, bearer_token: String, claim_name: String) -> Self {
+        Self {
+            client,
+            url,
+            bearer_token,
+            claim_name,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn cleanup(mut self) {
+        if !self.armed {
+            return;
+        }
+        // Keep armed=true while the awaited DELETE runs so if cleanup itself is cancelled
+        // mid-flight, Drop still spawns a best-effort detached DELETE task.
+        let _ = delete_claim_request(
+            &self.client,
+            &self.url,
+            &self.bearer_token,
+            &self.claim_name,
+        )
+        .await;
+        self.armed = false;
+    }
+}
+
+impl Drop for SandboxClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let bearer_token = self.bearer_token.clone();
+        let claim_name = self.claim_name.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    let _ = delete_claim_request(&client, &url, &bearer_token, &claim_name).await;
+                });
+            }
+            Err(_) => {
+                warn!(
+                    claim = %claim_name,
+                    "SandboxClaim dropped outside active Tokio runtime; skipping async cleanup"
+                );
+            }
+        }
+    }
+}
+
 /// Claims an ephemeral hardware-isolated Pod (`SandboxClaim`) per step and deletes it right after.
 pub struct K8sSandboxPoolRunner {
     client: reqwest::Client,
@@ -1948,7 +2076,11 @@ impl K8sSandboxPoolRunner {
         )
     }
 
-    async fn create_claim(&self, claim_name: &str) -> Result<(), RunnerError> {
+    async fn create_claim_guarded(
+        &self,
+        claim_name: &str,
+        guard: &mut SandboxClaimGuard,
+    ) -> Result<(), RunnerError> {
         let body = json!({
             "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
             "kind": "SandboxClaim",
@@ -1962,16 +2094,29 @@ impl K8sSandboxPoolRunner {
                 }
             }
         });
-        let resp = self
+        let resp = match self
             .client
             .post(self.claim_collection_url())
             .bearer_auth(&self.cfg.bearer_token)
             .json(&body)
             .send()
             .await
-            .map_err(|e| RunnerError::Remote(format!("create SandboxClaim {claim_name}: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if !e.is_timeout() {
+                    guard.disarm();
+                }
+                return Err(RunnerError::Remote(format!(
+                    "create SandboxClaim {claim_name}: {e}"
+                )));
+            }
+        };
         if !resp.status().is_success() {
             let status = resp.status();
+            if status != reqwest::StatusCode::CONFLICT {
+                guard.disarm();
+            }
             let text = resp.text().await.unwrap_or_default();
             return Err(RunnerError::Remote(format!(
                 "create SandboxClaim {claim_name} failed ({status}): {text}"
@@ -1985,6 +2130,7 @@ impl K8sSandboxPoolRunner {
         claim_name: &str,
     ) -> Result<(String, String), RunnerError> {
         let deadline = Instant::now() + self.cfg.claim_timeout;
+        let mut backoff = CLAIM_POLL_INITIAL_BACKOFF;
         loop {
             let resp = self
                 .client
@@ -1993,7 +2139,9 @@ impl K8sSandboxPoolRunner {
                 .send()
                 .await
                 .map_err(|e| RunnerError::Remote(format!("poll SandboxClaim {claim_name}: {e}")))?;
-            if resp.status().is_success() {
+            let status = resp.status();
+            let retry_after = parse_retry_after(resp.headers());
+            if status.is_success() {
                 let doc: Value = resp
                     .json()
                     .await
@@ -2016,7 +2164,7 @@ impl K8sSandboxPoolRunner {
                     if let Some(ip) = doc["status"]["sandbox"]["podIPs"]
                         .as_array()
                         .and_then(|ips| ips.first())
-                        .and_then(|v| v.as_str())
+                        .and_then(|v| v.as_str().or_else(|| v["ip"].as_str()))
                         && !ip.is_empty()
                     {
                         return Ok((sb_name, ip.to_string()));
@@ -2025,14 +2173,29 @@ impl K8sSandboxPoolRunner {
                         return Ok((sb_name, ip));
                     }
                 }
+            } else if is_non_retryable_k8s_poll_status(status) {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(RunnerError::Remote(format!(
+                    "poll SandboxClaim {claim_name} failed ({status}): {text}"
+                )));
+            } else {
+                warn!(
+                    claim = %claim_name,
+                    %status,
+                    "transient error polling SandboxClaim; retrying with backoff"
+                );
             }
-            if Instant::now() >= deadline {
+
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(RunnerError::Remote(format!(
                     "SandboxClaim {claim_name} did not become Ready with podIP within {}ms",
                     self.cfg.claim_timeout.as_millis()
                 )));
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            let sleep_for = retry_after.unwrap_or(backoff).min(deadline - now);
+            tokio::time::sleep(sleep_for).await;
+            backoff = backoff.saturating_mul(2).min(CLAIM_POLL_MAX_BACKOFF);
         }
     }
 
@@ -2044,7 +2207,15 @@ impl K8sSandboxPoolRunner {
             .send()
             .await
             .map_err(|e| RunnerError::Remote(format!("get pod {pod_name}: {e}")))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if !status.is_success() {
+            if status != reqwest::StatusCode::NOT_FOUND && is_non_retryable_k8s_poll_status(status)
+            {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(RunnerError::Remote(format!(
+                    "get pod {pod_name} failed ({status}): {text}"
+                )));
+            }
             return Ok(None);
         }
         let doc: Value = resp
@@ -2057,18 +2228,15 @@ impl K8sSandboxPoolRunner {
             .map(ToString::to_string))
     }
 
-    async fn delete_claim(&self, claim_name: &str) {
-        let res = self
-            .client
-            .delete(self.claim_item_url(claim_name))
-            .bearer_auth(&self.cfg.bearer_token)
-            .send()
-            .await;
-        if let Err(e) = res {
-            warn!(claim = %claim_name, error = %e, "failed deleting SandboxClaim");
-        } else {
-            debug!(claim = %claim_name, "deleted ephemeral SandboxClaim");
-        }
+    #[cfg(test)]
+    async fn delete_claim_checked(&self, claim_name: &str) -> Result<(), RunnerError> {
+        delete_claim_request(
+            &self.client,
+            &self.claim_item_url(claim_name),
+            &self.cfg.bearer_token,
+            claim_name,
+        )
+        .await
     }
 
     async fn connect_ephemeral_worker(
@@ -2133,7 +2301,22 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             Ulid::generate().to_string().to_lowercase()
         );
         let t_boot = Instant::now();
-        self.create_claim(&claim_name).await?;
+        let mut claim_guard = SandboxClaimGuard::new(
+            self.client.clone(),
+            self.claim_item_url(&claim_name),
+            self.cfg.bearer_token.clone(),
+            claim_name.clone(),
+        );
+        if let Err(err) = self
+            .create_claim_guarded(&claim_name, &mut claim_guard)
+            .await
+        {
+            if !claim_guard.armed {
+                return Err(err);
+            }
+            claim_guard.cleanup().await;
+            return Err(err);
+        }
 
         let exec_res = async {
             let (sandbox_name, pod_ip) = self.wait_for_claim_pod_ip(&claim_name).await?;
@@ -2182,7 +2365,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         }
         .await;
 
-        self.delete_claim(&claim_name).await;
+        claim_guard.cleanup().await;
         exec_res
     }
 }
@@ -4751,5 +4934,332 @@ mod tests {
             socket_addr_to_http_endpoint("[2001:db8::5]:50051".parse().unwrap()),
             "http://[2001:db8::5]:50051"
         );
+    }
+
+    #[tokio::test]
+    async fn k8s_sandbox_deletes_claim_when_cancelled_mid_wait() {
+        let created_claims: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deleted_claims: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let delete_notify = Arc::new(Notify::new());
+        let get_started = Arc::new(Notify::new());
+
+        let c_post = created_claims.clone();
+        let c_del = deleted_claims.clone();
+        let del_tx = delete_notify.clone();
+        let get_tx = get_started.clone();
+
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(move |Json(payload): Json<Value>| {
+                    let c = c_post.clone();
+                    async move {
+                        let name = payload["metadata"]["name"].as_str().unwrap().to_string();
+                        c.lock().unwrap().push(name.clone());
+                        Json(json!({ "metadata": { "name": name } }))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(move || {
+                    let g = get_tx.clone();
+                    async move {
+                        g.notify_waiters();
+                        Json(json!({
+                            "status": {
+                                "conditions": [{ "type": "Ready", "status": "False" }]
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                delete(move |AxumPath(name): AxumPath<String>| {
+                    let d = c_del.clone();
+                    let n = del_tx.clone();
+                    async move {
+                        d.lock().unwrap().push(name);
+                        n.notify_waiters();
+                        Json(json!({ "status": "Success" }))
+                    }
+                }),
+            );
+
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        let srv_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(10),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap();
+
+        let step = mk_test_step("cancel-me", vec!["echo", "hi"]);
+        {
+            let fut = k8s.execute_step(ws_dir.path(), &step);
+            tokio::select! {
+                _ = fut => panic!("expected cancellation before claim becomes ready"),
+                _ = get_started.notified() => {}
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), delete_notify.notified())
+            .await
+            .expect("Drop cleanup guard must delete SandboxClaim upon cancellation");
+        let created = created_claims.lock().unwrap().clone();
+        let deleted = deleted_claims.lock().unwrap().clone();
+        assert_eq!(created.len(), 1);
+        assert_eq!(deleted, created);
+    }
+
+    #[tokio::test]
+    async fn k8s_sandbox_wait_fails_fast_on_auth_or_not_found_and_backs_off() {
+        use axum::http::StatusCode;
+        let poll_mode = Arc::new(AtomicU32::new(401));
+        let poll_count = Arc::new(AtomicU32::new(0));
+        let deleted_claims: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mode_get = poll_mode.clone();
+        let count_get = poll_count.clone();
+        let mode_pod = poll_mode.clone();
+        let del_vec = deleted_claims.clone();
+
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(|| async { Json(json!({ "metadata": { "name": "c1" } })) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(move || {
+                    let m = mode_get.load(Ordering::Acquire);
+                    let c = count_get.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        match m {
+                            401 => (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "message": "unauthorized" })),
+                            ),
+                            403 => (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({ "message": "forbidden" })),
+                            ),
+                            404 => (StatusCode::NOT_FOUND, Json(json!({ "message": "missing" }))),
+                            201 => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "status": {
+                                        "conditions": [{ "type": "Ready", "status": "True" }],
+                                        "sandbox": { "name": "pod-denied" }
+                                    }
+                                })),
+                            ),
+                            503 => (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "message": "api server busy" })),
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "status": {
+                                        "conditions": [{ "type": "Ready", "status": "False" }]
+                                    }
+                                })),
+                            ),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/ns/pods/{pod}",
+                get(move || {
+                    let m = mode_pod.load(Ordering::Acquire);
+                    async move {
+                        if m == 201 {
+                            (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({ "message": "pods forbidden" })),
+                            )
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({ "message": "not found" })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                delete(move |AxumPath(name): AxumPath<String>| {
+                    let d = del_vec.clone();
+                    async move {
+                        d.lock().unwrap().push(name);
+                        Json(json!({ "status": "Success" }))
+                    }
+                }),
+            );
+
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        let srv_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry.clone(),
+        )
+        .unwrap();
+
+        let step = mk_test_step("ff", vec!["echo", "hi"]);
+        for (mode, expected_substr) in [(401, "401"), (403, "403"), (404, "404"), (201, "403")] {
+            poll_mode.store(mode, Ordering::Release);
+            poll_count.store(0, Ordering::Release);
+            let started = Instant::now();
+            let err = k8s.execute_step(ws_dir.path(), &step).await.unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "mode {mode} did not fail fast (took {:?})",
+                started.elapsed()
+            );
+            assert!(
+                err.to_string().contains(expected_substr),
+                "mode {mode} expected '{expected_substr}' in error: {err}"
+            );
+            assert_eq!(poll_count.load(Ordering::Acquire), 1);
+        }
+
+        // Verify exponential backoff instead of 15ms tight polling loop over 350ms.
+        let k8s_backoff = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_millis(350),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap();
+        poll_mode.store(200, Ordering::Release);
+        poll_count.store(0, Ordering::Release);
+        let _ = k8s_backoff
+            .execute_step(ws_dir.path(), &step)
+            .await
+            .unwrap_err();
+        let polls = poll_count.load(Ordering::Acquire);
+        assert!(
+            polls <= 8,
+            "expected exponential backoff (<= 8 polls in 350ms), got {polls}"
+        );
+
+        // Verify 503 is treated as retryable (multiple polls before timeout).
+        poll_mode.store(503, Ordering::Release);
+        poll_count.store(0, Ordering::Release);
+        let _ = k8s_backoff
+            .execute_step(ws_dir.path(), &step)
+            .await
+            .unwrap_err();
+        assert!(
+            poll_count.load(Ordering::Acquire) >= 2,
+            "expected 503 to be retried with backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn k8s_sandbox_delete_claim_verifies_http_status() {
+        use axum::http::StatusCode;
+        let del_status = Arc::new(AtomicU32::new(200));
+        let st_clone = del_status.clone();
+
+        let k8s_app = Router::new().route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+            delete(move || {
+                let code = st_clone.load(Ordering::Acquire);
+                async move {
+                    let status = StatusCode::from_u16(code as u16).unwrap();
+                    (status, Json(json!({ "statusCode": code })))
+                }
+            }),
+        );
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        let srv_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(1),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap();
+
+        for ok_code in [200, 204, 404] {
+            del_status.store(ok_code, Ordering::Release);
+            k8s.delete_claim_checked("claim-ok")
+                .await
+                .unwrap_or_else(|e| panic!("status {ok_code} should succeed, got {e}"));
+        }
+
+        for err_code in [401, 403, 429, 500] {
+            del_status.store(err_code, Ordering::Release);
+            let err = k8s.delete_claim_checked("claim-err").await.unwrap_err();
+            assert!(
+                err.to_string().contains(&err_code.to_string()),
+                "status {err_code} expected in error: {err}"
+            );
+        }
     }
 }
