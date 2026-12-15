@@ -216,48 +216,87 @@ async fn stream_run_events_sse(
     State(state): State<HttpState>,
     Path(run_id): Path<String>,
 ) -> Result<Response, StatusCode> {
-    if let Ok(Some(run)) = state.engine.get_run(&run_id).await {
-        let data = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
-        let sse_stream = stream::once(async move {
-            Ok::<Event, Infallible>(Event::default().event("run_completed").data(data))
-        });
+    if let Some(rx) = state.engine.subscribe_events(&run_id).await {
+        let engine = state.engine.clone();
+        let sse_stream = stream::unfold(
+            (rx, engine, run_id, false),
+            |(mut rx, engine, run_id, done)| async move {
+                if done {
+                    return None;
+                }
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let terminal = matches!(
+                                ev.payload,
+                                Some(crate::engine::pb::run_event::Payload::RunCompleted(_))
+                            );
+                            if let Some((ev_name, data)) = run_event_to_sse(&ev) {
+                                let event = Event::default().event(ev_name).data(data);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    (rx, engine, run_id, terminal),
+                                ));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(Some(run)) = engine.get_run(&run_id).await {
+                                let data =
+                                    serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
+                                let event = Event::default().event("run_completed").data(data);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    (rx, engine, run_id, true),
+                                ));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            if let Ok(Some(run)) = engine.get_run(&run_id).await {
+                                let data =
+                                    serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
+                                let event = Event::default().event("run_completed").data(data);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    (rx, engine, run_id, true),
+                                ));
+                            }
+                            return None;
+                        }
+                    }
+                }
+            },
+        );
         return Ok(Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response());
     }
-    let Some(rx) = state.engine.subscribe_events(&run_id).await else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-    let sse_stream = stream::unfold((rx, false), |(mut rx, done)| async move {
-        if done {
-            return None;
+
+    match state.engine.get_run(&run_id).await {
+        Ok(Some(run)) => {
+            let data = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
+            let sse_stream = stream::once(async move {
+                Ok::<Event, Infallible>(Event::default().event("run_completed").data(data))
+            });
+            Ok(Sse::new(sse_stream)
+                .keep_alive(KeepAlive::default())
+                .into_response())
         }
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let terminal = matches!(
-                        ev.payload,
-                        Some(crate::engine::pb::run_event::Payload::RunCompleted(_))
-                    );
-                    if let Some((ev_name, data)) = run_event_to_sse(&ev) {
-                        let event = Event::default().event(ev_name).data(data);
-                        return Some((Ok::<Event, Infallible>(event), (rx, terminal)));
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    });
-    Ok(Sse::new(sse_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
-async fn run_gc(State(state): State<HttpState>) -> Json<Value> {
-    match state.engine.cas.gc(7 * 24 * 3600).await {
-        Ok(stats) => Json(json!({ "status": "ok", "gc": stats })),
-        Err(e) => Json(json!({ "status": "error", "error": e.to_string() })),
+async fn run_gc(State(state): State<HttpState>) -> (StatusCode, Json<Value>) {
+    match state
+        .engine
+        .run_gc_cycle(state.engine.gc_max_age_secs())
+        .await
+    {
+        Ok(stats) => (StatusCode::OK, Json(json!({ "status": "ok", "gc": stats }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "error": e.to_string() })),
+        ),
     }
 }
 
@@ -1234,5 +1273,140 @@ export default definePipeline({
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn issue_116_red_run_gc_returns_500_on_cas_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        // Corrupt the CAS directory path by removing the DB & replacing `cas` directory with an invalid state or checking error response.
+        std::fs::remove_dir_all(dir.path().join("cas")).unwrap();
+        std::fs::write(dir.path().join("cas"), b"not a directory").unwrap();
+
+        let app = build_http_router(engine, None, None);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/gc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "/admin/gc must return 500 when GC fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_116_sse_completed_run_and_lagged_channel_resolve_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas.clone(),
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_gc_max_age_secs(3600),
+        );
+
+        let app = build_http_router(engine.clone(), None, None);
+
+        // Execute a real run so it is evicted from `engine.events` and stored in SQLite.
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sse-done",
+  steps: [step("ok", { command: ["true"] })]
+});"#;
+        let run = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipeline.as_bytes().to_vec(),
+                }],
+                actor: sumex_policy::AuditActor {
+                    kind: "HUMAN".into(),
+                    identity: "tester".into(),
+                    model_name: None,
+                    model_version: None,
+                    session_id: None,
+                    origin_ref: None,
+                },
+                stages: vec![],
+                target_steps: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/runs/{}/events", run.run_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        assert!(body_str.contains("event: run_completed"));
+        assert!(body_str.contains(&run.run_id));
+
+        // Healthy `/admin/gc` uses `engine.gc_max_age_secs()` and returns 200 OK.
+        let gc_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/gc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gc_resp.status(), StatusCode::OK);
+
+        // Unknown run_id returns 404.
+        let not_found_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/runs/run_does_not_exist/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
     }
 }

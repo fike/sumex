@@ -783,13 +783,19 @@ mod tests {
         for t in tasks {
             expected_hash = t.await.unwrap().unwrap();
         }
-        assert_eq!(cas.get_blob(&expected_hash).await.unwrap(), concurrent_payload);
+        assert_eq!(
+            cas.get_blob(&expected_hash).await.unwrap(),
+            concurrent_payload
+        );
         let tmp_leftovers: Vec<_> = walkdir::WalkDir::new(&cas.objects_dir)
             .into_iter()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
-        assert!(tmp_leftovers.is_empty(), "leftover tmp files: {tmp_leftovers:?}");
+        assert!(
+            tmp_leftovers.is_empty(),
+            "leftover tmp files: {tmp_leftovers:?}"
+        );
     }
 
     #[tokio::test]
@@ -803,7 +809,10 @@ mod tests {
         let cache_log_hash = cas.put_blob(b"cached step log").await.unwrap();
         let utf8_upper_bytes = b"referenced via uppercase sha256 hex";
         let utf8_upper_hash = cas.put_blob(utf8_upper_bytes).await.unwrap();
-        let utf8_upper_hex = utf8_upper_hash.strip_prefix("sha256:").unwrap().to_uppercase();
+        let utf8_upper_hex = utf8_upper_hash
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_uppercase();
 
         // Construct steps_json with non-ASCII UTF-8 immediately after "sha256:" (must not panic on byte 64!),
         // plus a 63-hex + emoji near-miss, plus uppercase sha256 reference.
@@ -849,7 +858,12 @@ mod tests {
         // Huge max_age_secs must use saturating_mul and NOT overflow or wipe action_cache!
         let stats_max = cas.gc(u64::MAX).await.unwrap();
         assert_eq!(stats_max.removed_cache_entries, 0);
-        assert!(cas.get_action_cache("live-with-out").await.unwrap().is_some());
+        assert!(
+            cas.get_action_cache("live-with-out")
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert!(cas.get_blob(&cache_out_hash).await.is_ok());
         assert!(cas.get_blob(&cache_log_hash).await.is_ok());
 
