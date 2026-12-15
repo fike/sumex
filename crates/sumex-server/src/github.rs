@@ -4848,6 +4848,7 @@ export default definePipeline({
             raw_log_cas_hash: "sha256:abc".into(),
             diagnostics: diags,
             truncated_count: 0,
+            workdir: None,
         };
 
         let anns = build_check_run_annotations(&[report]);
@@ -5233,6 +5234,7 @@ export default definePipeline({
                     hint: Some("change type to &str".into()),
                 }],
                 truncated_count: 0,
+                workdir: None,
             }],
             eval_verdicts: vec![],
             provenance_cas_hash: "sha256:prov".into(),
@@ -8740,6 +8742,7 @@ export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true
                     hint: None,
                 }],
                 truncated_count: 0,
+                workdir: None,
             }],
             eval_verdicts: vec![],
             provenance_cas_hash: "sha256:prov".into(),
@@ -9476,6 +9479,7 @@ export default definePipeline({
                             hint: None,
                         }],
                         truncated_count: 0,
+                        workdir: None,
                     }]
                 })
                 .unwrap_or_default(),

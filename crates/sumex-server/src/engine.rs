@@ -2261,6 +2261,7 @@ export default definePipeline({
                 hint: Some(format!("try {vault_secret}")),
             }],
             truncated_count: 0,
+            workdir: None,
         };
         redact_diagnostics(&mut synthetic, &engine.secrets);
         let red_json = serde_json::to_string(&synthetic).unwrap();
