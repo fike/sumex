@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
+use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayBackend {
@@ -18,6 +20,64 @@ pub struct OverlayMount {
     backend: OverlayBackend,
 }
 
+fn validate_overlay_mount_path(path: &Path) -> std::io::Result<()> {
+    let raw = path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "overlay path must be valid UTF-8",
+        )
+    })?;
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| matches!(c, ',' | ':' | '\\' | '\0' | '\n' | '\r') || c.is_control())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("overlay path contains unsafe mount option characters: '{raw}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_lower_dir_exists(lower_dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(lower_dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "overlay lower_dir '{}' is not a directory",
+                lower_dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn build_overlay_mount_opts(lower: &Path, upper: &Path, work: &Path) -> std::io::Result<String> {
+    validate_overlay_mount_path(lower)?;
+    validate_overlay_mount_path(upper)?;
+    validate_overlay_mount_path(work)?;
+    Ok(format!(
+        "lowerdir={},upperdir={},workdir={}",
+        lower.display(),
+        upper.display(),
+        work.display()
+    ))
+}
+
+fn reset_overlay_work_dirs(upper: &Path, work: &Path) -> std::io::Result<()> {
+    if work.exists() {
+        std::fs::remove_dir_all(work)?;
+    }
+    if upper.exists() {
+        std::fs::remove_dir_all(upper)?;
+    }
+    std::fs::create_dir_all(upper)?;
+    std::fs::create_dir_all(work)?;
+    Ok(())
+}
+
 impl OverlayMount {
     pub fn backend(&self) -> OverlayBackend {
         self.backend
@@ -25,6 +85,10 @@ impl OverlayMount {
 
     /// Attempts a zero-copy OverlayFS mount via rootless `fuse-overlayfs` or kernel `overlay`.
     pub fn try_mount(lower_dir: &Path) -> std::io::Result<Self> {
+        validate_overlay_mount_path(lower_dir)?;
+        ensure_lower_dir_exists(lower_dir)?;
+        let canon_lower = std::fs::canonicalize(lower_dir)?;
+
         let work_root = TempDir::new()?;
         let upper = work_root.path().join("upper");
         let work = work_root.path().join("work");
@@ -33,12 +97,7 @@ impl OverlayMount {
         std::fs::create_dir_all(&work)?;
         std::fs::create_dir_all(&merged)?;
 
-        let opts = format!(
-            "lowerdir={},upperdir={},workdir={}",
-            lower_dir.display(),
-            upper.display(),
-            work.display()
-        );
+        let opts = build_overlay_mount_opts(&canon_lower, &upper, &work)?;
 
         if let Ok(status) = Command::new("fuse-overlayfs")
             .args(["-o", &opts])
@@ -52,6 +111,8 @@ impl OverlayMount {
                 backend: OverlayBackend::FuseOverlayfs,
             });
         }
+
+        reset_overlay_work_dirs(&upper, &work)?;
 
         if let Ok(status) = Command::new("mount")
             .args(["-t", "overlay", "overlay", "-o", &opts])
@@ -82,12 +143,11 @@ impl OverlayMount {
 
     /// Materializes a filtered writable copy of `lower_dir` inside an ephemeral TempDir.
     pub fn copy_fallback(lower_dir: &Path) -> std::io::Result<Self> {
+        ensure_lower_dir_exists(lower_dir)?;
         let work_root = TempDir::new()?;
         let merged = work_root.path().join("merged");
         std::fs::create_dir_all(&merged)?;
-        if lower_dir.exists() {
-            copy_dir_filtered(lower_dir, &merged)?;
-        }
+        copy_dir_filtered(lower_dir, &merged, 0)?;
         Ok(Self {
             _work_root: work_root,
             merged_dir: merged,
@@ -96,26 +156,29 @@ impl OverlayMount {
     }
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_dir_filtered(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            ".git" | "target" | "node_modules" | ".sumex-data"
-        ) {
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if depth == 0
+            && meta.is_dir()
+            && matches!(
+                name_str.as_ref(),
+                ".git" | "target" | "node_modules" | ".sumex-data"
+            )
+        {
             continue;
         }
         let target = dst.join(&name);
-        let meta = std::fs::symlink_metadata(entry.path())?;
         if meta.file_type().is_symlink() {
             let link_target = std::fs::read_link(entry.path())?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(link_target, &target)?;
         } else if meta.is_dir() {
             std::fs::create_dir_all(&target)?;
-            copy_dir_filtered(&entry.path(), &target)?;
+            copy_dir_filtered(&entry.path(), &target, depth + 1)?;
         } else if meta.is_file() {
             std::fs::copy(entry.path(), &target)?;
         }
@@ -123,31 +186,65 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-impl Drop for OverlayMount {
-    fn drop(&mut self) {
-        match self.backend {
-            OverlayBackend::FuseOverlayfs => {
-                let ok = Command::new("fusermount3")
-                    .args(["-u", "-z"])
-                    .arg(&self.merged_dir)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !ok {
-                    let _ = Command::new("fusermount")
-                        .args(["-u", "-z"])
-                        .arg(&self.merged_dir)
-                        .status();
+fn run_unmount_command(program: &str, args: &[&str], merged_dir: &Path) -> bool {
+    Command::new(program)
+        .args(args)
+        .arg(merged_dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn unmount_overlay_with(
+    backend: OverlayBackend,
+    merged_dir: &Path,
+    sleep_on_retry: bool,
+    mut run_cmd: impl FnMut(&str, &[&str], &Path) -> bool,
+) -> bool {
+    const MAX_SYNC_ATTEMPTS: usize = 5;
+    match backend {
+        OverlayBackend::FuseOverlayfs => {
+            for attempt in 0..MAX_SYNC_ATTEMPTS {
+                if run_cmd("fusermount3", &["-u"], merged_dir)
+                    || run_cmd("fusermount", &["-u"], merged_dir)
+                    || run_cmd("umount", &[], merged_dir)
+                {
+                    return true;
+                }
+                if sleep_on_retry && attempt + 1 < MAX_SYNC_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(15));
                 }
             }
-            OverlayBackend::KernelOverlay => {
-                let _ = Command::new("umount")
-                    .arg("-l")
-                    .arg(&self.merged_dir)
-                    .status();
-            }
-            OverlayBackend::CopyFallback => {}
+            warn!(
+                merged_dir = %merged_dir.display(),
+                "synchronous FUSE overlay unmount failed; falling back to lazy unmount"
+            );
+            run_cmd("fusermount3", &["-u", "-z"], merged_dir)
+                || run_cmd("fusermount", &["-u", "-z"], merged_dir)
+                || run_cmd("umount", &["-l"], merged_dir)
         }
+        OverlayBackend::KernelOverlay => {
+            for attempt in 0..MAX_SYNC_ATTEMPTS {
+                if run_cmd("umount", &[], merged_dir) {
+                    return true;
+                }
+                if sleep_on_retry && attempt + 1 < MAX_SYNC_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            warn!(
+                merged_dir = %merged_dir.display(),
+                "synchronous kernel overlay unmount failed; falling back to lazy unmount"
+            );
+            run_cmd("umount", &["-l"], merged_dir)
+        }
+        OverlayBackend::CopyFallback => true,
+    }
+}
+
+impl Drop for OverlayMount {
+    fn drop(&mut self) {
+        let _ = unmount_overlay_with(self.backend, &self.merged_dir, true, run_unmount_command);
     }
 }
 
@@ -186,5 +283,233 @@ mod tests {
             std::fs::read_to_string(base.path().join("src/hello.txt")).unwrap(),
             "base-content\n"
         );
+    }
+
+    #[test]
+    fn try_mount_rejects_unsafe_mount_option_characters() {
+        let base = tempfile::tempdir().unwrap();
+        for bad_name in ["dir,suid", "dir:extra", "dir\\escape", "dir\nopt"] {
+            let p = base.path().join(bad_name);
+            std::fs::create_dir_all(&p).unwrap();
+            let err = OverlayMount::try_mount(&p)
+                .err()
+                .expect("unsafe mount path must be rejected");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {bad_name:?}, got {err:?}"
+            );
+        }
+        let nul_err = OverlayMount::try_mount(Path::new("/tmp/bad\0dir"))
+            .err()
+            .expect("NUL byte path must be rejected");
+        assert_eq!(nul_err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn missing_or_non_directory_lower_dir_fails_explicitly() {
+        let base = tempfile::tempdir().unwrap();
+        let missing = base.path().join("does-not-exist");
+        assert_eq!(
+            OverlayMount::try_mount(&missing).err().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            OverlayMount::copy_fallback(&missing).err().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            OverlayMount::mount_or_copy(&missing).err().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let file_path = base.path().join("plain.txt");
+        std::fs::write(&file_path, "not a dir").unwrap();
+        assert_eq!(
+            OverlayMount::try_mount(&file_path).err().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            OverlayMount::copy_fallback(&file_path)
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            OverlayMount::mount_or_copy(&file_path)
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn copy_fallback_prunes_only_top_level_build_dirs_not_nested_or_files() {
+        let base = tempfile::tempdir().unwrap();
+        // Top-level artifact directories should be skipped.
+        std::fs::create_dir_all(base.path().join(".git/objects")).unwrap();
+        std::fs::write(base.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(base.path().join("target/debug")).unwrap();
+        std::fs::write(base.path().join("target/debug/bin"), "ignored\n").unwrap();
+        std::fs::create_dir_all(base.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(base.path().join("node_modules/pkg/index.js"), "ignored\n").unwrap();
+        std::fs::create_dir_all(base.path().join(".sumex-data")).unwrap();
+        std::fs::write(base.path().join(".sumex-data/cas.db"), "ignored\n").unwrap();
+
+        // Nested code paths and regular files with those names MUST be preserved.
+        std::fs::create_dir_all(base.path().join("src/target")).unwrap();
+        std::fs::write(base.path().join("src/target/mod.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::create_dir_all(base.path().join("src/node_modules")).unwrap();
+        std::fs::write(
+            base.path().join("src/node_modules/helper.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(base.path().join("docs")).unwrap();
+        std::fs::write(
+            base.path().join("docs/target"),
+            "regular file named target\n",
+        )
+        .unwrap();
+
+        let copied = OverlayMount::copy_fallback(base.path()).unwrap();
+        assert!(!copied.merged_dir.join(".git").exists());
+        assert!(!copied.merged_dir.join("target").exists());
+        assert!(!copied.merged_dir.join("node_modules").exists());
+        assert!(!copied.merged_dir.join(".sumex-data").exists());
+        assert_eq!(
+            std::fs::read_to_string(copied.merged_dir.join("src/target/mod.rs")).unwrap(),
+            "pub fn ok() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(copied.merged_dir.join("src/node_modules/helper.ts")).unwrap(),
+            "export const x = 1;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(copied.merged_dir.join("docs/target")).unwrap(),
+            "regular file named target\n"
+        );
+
+        // Regular top-level file named `target` must also be preserved.
+        let file_base = tempfile::tempdir().unwrap();
+        std::fs::write(file_base.path().join("target"), "top-level regular file\n").unwrap();
+        let copied_file = OverlayMount::copy_fallback(file_base.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(copied_file.merged_dir.join("target")).unwrap(),
+            "top-level regular file\n"
+        );
+    }
+
+    #[test]
+    fn mount_or_copy_falls_back_safely_for_comma_and_colon_dirs_and_resets_work_dirs() {
+        let base = tempfile::tempdir().unwrap();
+        let comma_dir = base.path().join("ws,v1:test");
+        std::fs::create_dir_all(&comma_dir).unwrap();
+        std::fs::write(comma_dir.join("ok.txt"), "safe\n").unwrap();
+
+        let mounted = OverlayMount::mount_or_copy(&comma_dir).unwrap();
+        assert_eq!(mounted.backend(), OverlayBackend::CopyFallback);
+        assert_eq!(
+            std::fs::read_to_string(mounted.merged_dir.join("ok.txt")).unwrap(),
+            "safe\n"
+        );
+
+        let dirty_root = tempfile::tempdir().unwrap();
+        let upper = dirty_root.path().join("upper");
+        let work = dirty_root.path().join("work");
+        std::fs::create_dir_all(work.join("work")).unwrap();
+        std::fs::write(work.join("work/stale"), "leftover").unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(upper.join("stale"), "leftover").unwrap();
+
+        reset_overlay_work_dirs(&upper, &work).unwrap();
+        assert!(upper.is_dir());
+        assert!(work.is_dir());
+        assert_eq!(std::fs::read_dir(&upper).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unmount_prefers_synchronous_commands_before_lazy_fallback() {
+        let merged = Path::new("/tmp/fake-merged");
+
+        // 1. FuseOverlayfs succeeds synchronously on `fusermount3 -u` (no `-z`).
+        let mut calls = Vec::new();
+        let ok = unmount_overlay_with(
+            OverlayBackend::FuseOverlayfs,
+            merged,
+            false,
+            |prog, args, _| {
+                calls.push((
+                    prog.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                ));
+                prog == "fusermount3" && args == ["-u"]
+            },
+        );
+        assert!(ok);
+        assert_eq!(calls, vec![("fusermount3".into(), vec!["-u".into()])]);
+
+        // 2. FuseOverlayfs retries sync before falling back to lazy `-u -z` when all sync fail.
+        let mut fallback_calls = Vec::new();
+        let lazy_ok = unmount_overlay_with(
+            OverlayBackend::FuseOverlayfs,
+            merged,
+            false,
+            |prog, args, _| {
+                fallback_calls.push((
+                    prog.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                ));
+                args.contains(&"-z")
+            },
+        );
+        assert!(lazy_ok);
+        // 5 sync retries * 3 commands = 15 sync attempts, then lazy `fusermount3 -u -z`.
+        assert_eq!(fallback_calls.len(), 16);
+        assert!(
+            fallback_calls[..15]
+                .iter()
+                .all(|(_, a)| !a.contains(&"-z".to_string()) && !a.contains(&"-l".to_string()))
+        );
+        assert_eq!(
+            fallback_calls[15],
+            ("fusermount3".into(), vec!["-u".into(), "-z".into()])
+        );
+
+        // 3. KernelOverlay uses synchronous `umount` before `-l`.
+        let mut kern_calls = Vec::new();
+        let kern_ok = unmount_overlay_with(
+            OverlayBackend::KernelOverlay,
+            merged,
+            false,
+            |prog, args, _| {
+                kern_calls.push((
+                    prog.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                ));
+                kern_calls.len() == 2
+            },
+        );
+        assert!(kern_ok);
+        assert_eq!(
+            kern_calls,
+            vec![("umount".into(), vec![]), ("umount".into(), vec![]),]
+        );
+
+        // 4. CopyFallback performs no unmount command.
+        let mut copy_calls = 0usize;
+        assert!(unmount_overlay_with(
+            OverlayBackend::CopyFallback,
+            merged,
+            false,
+            |_, _, _| {
+                copy_calls += 1;
+                true
+            }
+        ));
+        assert_eq!(copy_calls, 0);
     }
 }

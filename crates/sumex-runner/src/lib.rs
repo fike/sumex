@@ -5,14 +5,20 @@ pub use firecracker::{FirecrackerConfig, FirecrackerRunner};
 pub use overlay::{OverlayBackend, OverlayMount};
 
 use async_trait::async_trait;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sumex_core::StepSpec;
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+
+/// Maximum bytes retained per step output stream (`stdout` / `stderr`) to prevent OOM DoS.
+pub const MAX_STEP_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAVEN_FILE_LOCK_FLAG: &str = "-Daether.syncContext.named.factory=file-lock";
 
 #[derive(Debug, Error)]
 pub enum RunnerError {
@@ -157,18 +163,321 @@ fn resolve_env_or_path(
         .unwrap_or_else(|| default_path.to_string_lossy().into_owned())
 }
 
-/// Ensures `-Dmaven.repo.local=<path>` is present in `MAVEN_OPTS` without overwriting existing flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuotedFlag {
+    raw: String,
+    unquoted: String,
+}
+
+/// Splits whitespace-separated CLI flags while honoring `'...'`, `"..."`, and `\` escapes
+/// so paths containing spaces are never split or corrupted.
+fn split_quoted_flags(input: &str) -> Vec<QuotedFlag> {
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&first) = chars.peek() {
+        if first.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut raw = String::new();
+        let mut unquoted = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        while let Some(&ch) = chars.peek() {
+            if !in_single && !in_double && ch.is_whitespace() {
+                break;
+            }
+            chars.next();
+            raw.push(ch);
+            if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                } else {
+                    unquoted.push(ch);
+                }
+            } else if in_double {
+                if ch == '"' {
+                    in_double = false;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`' | '\n')
+                    {
+                        chars.next();
+                        raw.push(next);
+                        unquoted.push(next);
+                    } else {
+                        unquoted.push(ch);
+                    }
+                } else {
+                    unquoted.push(ch);
+                }
+            } else if ch == '\'' {
+                in_single = true;
+            } else if ch == '"' {
+                in_double = true;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    raw.push(next);
+                    unquoted.push(next);
+                }
+            } else {
+                unquoted.push(ch);
+            }
+        }
+        if !raw.is_empty() {
+            out.push(QuotedFlag { raw, unquoted });
+        }
+    }
+    out
+}
+
+fn format_maven_repo_flag(maven_repo_local: &Path) -> String {
+    let raw_flag = format!("-Dmaven.repo.local={}", maven_repo_local.display());
+    if raw_flag
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`'))
+    {
+        let mut escaped = String::with_capacity(raw_flag.len() + 4);
+        escaped.push('"');
+        for ch in raw_flag.chars() {
+            if matches!(ch, '"' | '\\' | '$' | '`') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('"');
+        escaped
+    } else {
+        raw_flag
+    }
+}
+
+/// Ensures `-Dmaven.repo.local=<path>` and `-Daether.syncContext.named.factory=file-lock`
+/// are present in `MAVEN_OPTS` without overwriting existing flags or corrupting spaced paths.
 pub fn merge_maven_opts(existing: Option<&str>, maven_repo_local: &Path) -> String {
-    let flag = format!("-Dmaven.repo.local={}", maven_repo_local.display());
-    merge_maven_flag(existing, &flag)
+    let repo_flag = format_maven_repo_flag(maven_repo_local);
+    let with_repo = merge_maven_flag(existing, &repo_flag);
+    merge_maven_flag(Some(&with_repo), MAVEN_FILE_LOCK_FLAG)
 }
 
 fn merge_maven_flag(existing: Option<&str>, flag: &str) -> String {
+    let parsed_flag = split_quoted_flags(flag);
+    let target_unquoted = parsed_flag
+        .first()
+        .map(|f| f.unquoted.as_str())
+        .unwrap_or(flag);
+    let prop_prefix = target_unquoted
+        .split_once('=')
+        .map(|(k, _)| format!("{k}="));
+
     match existing.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) if s.contains("-Dmaven.repo.local=") => s.to_string(),
-        Some(s) => format!("{s} {flag}"),
+        Some(s) => {
+            let tokens = split_quoted_flags(s);
+            let already_present = tokens.iter().any(|tok| match &prop_prefix {
+                Some(prefix) => tok.unquoted.starts_with(prefix),
+                None => tok.unquoted == target_unquoted,
+            });
+            if already_present {
+                s.to_string()
+            } else {
+                format!("{s} {flag}")
+            }
+        }
         None => flag.to_string(),
     }
+}
+
+fn fnv1a_128_parts(parts: &[&[u8]]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for part in parts {
+        for &b in *part {
+            hash ^= u128::from(b);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn extract_project_identity(dir: &Path, out: &mut Vec<u8>) {
+    let cargo_toml = dir.join("Cargo.toml");
+    if let Ok(raw) = std::fs::read_to_string(&cargo_toml) {
+        out.extend_from_slice(b"cargo:");
+        let mut captured = false;
+        for line in raw.lines().take(64) {
+            let trimmed = line.trim();
+            if trimmed == "[package]"
+                || trimmed == "[workspace]"
+                || trimmed.starts_with("name")
+                || trimmed.starts_with("members")
+            {
+                out.extend_from_slice(trimmed.as_bytes());
+                out.push(b'\n');
+                captured = true;
+            }
+        }
+        if !captured {
+            let slice = &raw.as_bytes()[..raw.len().min(1024)];
+            out.extend_from_slice(slice);
+        }
+    }
+    let pipeline_ts = dir.join(".sumex/pipeline.ts");
+    if let Ok(raw) = std::fs::read_to_string(&pipeline_ts) {
+        out.extend_from_slice(b"pipeline:");
+        let mut captured = false;
+        for line in raw.lines().take(40) {
+            let trimmed = line.trim();
+            if trimmed.starts_with("name:") || trimmed.starts_with("\"name\"") {
+                out.extend_from_slice(trimmed.as_bytes());
+                out.push(b'\n');
+                captured = true;
+            }
+        }
+        if !captured {
+            let slice = &raw.as_bytes()[..raw.len().min(512)];
+            out.extend_from_slice(slice);
+        }
+    }
+}
+
+fn derive_cargo_repo_scope(
+    workspace_root: &Path,
+    workdir: &Path,
+    ctx: &StepDispatchContext,
+) -> String {
+    let repo_id = ctx.repo_id.trim();
+    if !repo_id.is_empty() {
+        return format!(
+            "repo-{:032x}",
+            fnv1a_128_parts(&[b"repo_id:", repo_id.as_bytes()])
+        );
+    }
+    let mut identity = Vec::new();
+    extract_project_identity(workspace_root, &mut identity);
+    if workdir != workspace_root {
+        extract_project_identity(workdir, &mut identity);
+    }
+    if identity.is_empty() {
+        "default".to_string()
+    } else {
+        format!("ws-{:032x}", fnv1a_128_parts(&[&identity]))
+    }
+}
+
+#[derive(Debug, Default)]
+struct CargoTargetSlotAllocator {
+    active: Arc<Mutex<HashSet<(PathBuf, usize)>>>,
+}
+
+struct CargoTargetSlotGuard {
+    slot_dir: PathBuf,
+    scope_dir: PathBuf,
+    slot_id: usize,
+    active: Arc<Mutex<HashSet<(PathBuf, usize)>>>,
+    _lock_file: Option<File>,
+}
+
+impl Drop for CargoTargetSlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&(self.scope_dir.clone(), self.slot_id));
+    }
+}
+
+impl CargoTargetSlotAllocator {
+    fn acquire(
+        &self,
+        base_target_dir: &Path,
+        repo_scope: &str,
+    ) -> std::io::Result<CargoTargetSlotGuard> {
+        let scope_dir = base_target_dir.join(repo_scope);
+        std::fs::create_dir_all(&scope_dir)?;
+        let canon_scope = std::fs::canonicalize(&scope_dir).unwrap_or_else(|_| scope_dir.clone());
+
+        let mut slot_id = 0usize;
+        loop {
+            {
+                let active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if active.contains(&(canon_scope.clone(), slot_id)) {
+                    slot_id += 1;
+                    continue;
+                }
+            }
+
+            let lock_path = scope_dir.join(format!(".slot-{slot_id}.lock"));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+
+            let lock_file = match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => {
+                    slot_id += 1;
+                    continue;
+                }
+                Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => None,
+                Err(TryLockError::Error(e)) => return Err(e),
+            };
+
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !active.insert((canon_scope.clone(), slot_id)) {
+                slot_id += 1;
+                continue;
+            }
+            drop(active);
+
+            let slot_dir = scope_dir.join(format!("slot-{slot_id}"));
+            std::fs::create_dir_all(&slot_dir)?;
+            return Ok(CargoTargetSlotGuard {
+                slot_dir,
+                scope_dir: canon_scope,
+                slot_id,
+                active: self.active.clone(),
+                _lock_file: lock_file,
+            });
+        }
+    }
+}
+
+fn scope_extra_env_for_cargo(
+    extra_env: &BTreeMap<String, String>,
+    alloc: &CargoTargetSlotAllocator,
+    workspace_root: &Path,
+    workdir: &Path,
+    ctx: &StepDispatchContext,
+) -> std::io::Result<(BTreeMap<String, String>, Option<CargoTargetSlotGuard>)> {
+    let Some(base_target) = extra_env
+        .get("CARGO_TARGET_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((extra_env.clone(), None));
+    };
+
+    let repo_scope = derive_cargo_repo_scope(workspace_root, workdir, ctx);
+    let guard = alloc.acquire(Path::new(base_target), &repo_scope)?;
+    let mut scoped = extra_env.clone();
+    scoped.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        guard.slot_dir.to_string_lossy().into_owned(),
+    );
+    Ok((scoped, Some(guard)))
 }
 
 /// Phase 1 isolated local runner: executes step commands inside the materialized ephemeral
@@ -179,7 +488,10 @@ pub struct LocalIsolatedRunner;
 impl LocalIsolatedRunner {
     /// Creates a local runner variant that injects additional environment variables into every step.
     pub fn with_extra_env(extra_env: BTreeMap<String, String>) -> EnvLocalRunner {
-        EnvLocalRunner { extra_env }
+        EnvLocalRunner {
+            extra_env,
+            cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+        }
     }
 }
 
@@ -187,6 +499,7 @@ impl LocalIsolatedRunner {
 #[derive(Debug, Default, Clone)]
 pub struct EnvLocalRunner {
     extra_env: BTreeMap<String, String>,
+    cargo_slots: Arc<CargoTargetSlotAllocator>,
 }
 
 pub(crate) fn has_windows_drive_prefix(raw: &str) -> bool {
@@ -256,8 +569,25 @@ impl SandboxRunner for EnvLocalRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
-        execute_in_dir_with_env(self.backend_name(), &workdir, step, &self.extra_env).await
+        let (scoped_env, _slot_guard) = scope_extra_env_for_cargo(
+            &self.extra_env,
+            &self.cargo_slots,
+            workspace_root,
+            &workdir,
+            ctx,
+        )?;
+        execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await
     }
 }
 
@@ -269,7 +599,10 @@ pub struct OverlayIsolatedRunner;
 impl OverlayIsolatedRunner {
     /// Creates an overlay runner variant that injects additional environment variables into every step.
     pub fn with_extra_env(extra_env: BTreeMap<String, String>) -> EnvOverlayRunner {
-        EnvOverlayRunner { extra_env }
+        EnvOverlayRunner {
+            extra_env,
+            cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+        }
     }
 }
 
@@ -277,6 +610,7 @@ impl OverlayIsolatedRunner {
 #[derive(Debug, Default, Clone)]
 pub struct EnvOverlayRunner {
     extra_env: BTreeMap<String, String>,
+    cargo_slots: Arc<CargoTargetSlotAllocator>,
 }
 
 #[async_trait]
@@ -307,9 +641,26 @@ impl SandboxRunner for EnvOverlayRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        execute_in_dir_with_env(self.backend_name(), &workdir, step, &self.extra_env).await
+        let (scoped_env, _slot_guard) = scope_extra_env_for_cargo(
+            &self.extra_env,
+            &self.cargo_slots,
+            workspace_root,
+            &workdir,
+            ctx,
+        )?;
+        execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await
     }
 }
 
@@ -382,14 +733,24 @@ fn build_step_env(
         if is_denied_allowlist_env_var(key) {
             continue;
         }
+        if key == "CARGO_TARGET_DIR" && extra_env.contains_key("CARGO_TARGET_DIR") {
+            continue;
+        }
         if let Some(val) = lookup(key) {
             if key == "MAVEN_OPTS"
                 && let Some(extra_maven) = extra_env.get("MAVEN_OPTS")
-                && let Some(repo_flag) = extra_maven
-                    .split_whitespace()
-                    .find(|tok| tok.starts_with("-Dmaven.repo.local="))
             {
-                env.insert(key.clone(), merge_maven_flag(Some(&val), repo_flag));
+                let mut merged = val;
+                for tok in split_quoted_flags(extra_maven) {
+                    if tok.unquoted.starts_with("-Dmaven.repo.local=")
+                        || tok
+                            .unquoted
+                            .starts_with("-Daether.syncContext.named.factory=")
+                    {
+                        merged = merge_maven_flag(Some(&merged), &tok.raw);
+                    }
+                }
+                env.insert(key.clone(), merged);
             } else {
                 env.insert(key.clone(), val);
             }
@@ -437,6 +798,10 @@ impl ProcessGroupGuard {
             kill_process_group(pgid);
         }
     }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
 }
 
 #[cfg(unix)]
@@ -446,26 +811,146 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+async fn wait_child_unreaped(
+    pid: u32,
+    sigchld: &mut tokio::signal::unix::Signal,
+) -> std::io::Result<bool> {
+    const P_PID: i32 = 1;
+    const WNOHANG: i32 = 1;
+    const WEXITED: i32 = 4;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WNOWAIT: i32 = 0x0100_0000;
+    #[cfg(target_os = "macos")]
+    const WNOWAIT: i32 = 0x0000_0020;
+
+    #[repr(C, align(8))]
+    struct SigInfoPrefix {
+        si_signo: i32,
+        _rest: [u8; 252],
+    }
+
+    unsafe extern "C" {
+        fn waitid(idtype: i32, id: u32, infop: *mut SigInfoPrefix, options: i32) -> i32;
+    }
+
+    loop {
+        let mut siginfo = SigInfoPrefix {
+            si_signo: 0,
+            _rest: [0u8; 252],
+        };
+        let rc = unsafe { waitid(P_PID, pid, &raw mut siginfo, WEXITED | WNOHANG | WNOWAIT) };
+        if rc == 0 {
+            if siginfo.si_signo != 0 {
+                return Ok(true);
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(err.raw_os_error(), Some(38) | Some(22)) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        if sigchld.recv().await.is_none() {
+            return Ok(false);
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+async fn wait_child_unreaped(
+    _pid: u32,
+    _sigchld: &mut tokio::signal::unix::Signal,
+) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+fn truncate_buf_to_limit(buf: &mut Vec<u8>, max_bytes: usize) {
+    let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
+    let marker_bytes = marker.as_bytes();
+    if max_bytes >= marker_bytes.len() {
+        let mut keep = max_bytes - marker_bytes.len();
+        if keep < buf.len() && (buf[keep] & 0b1100_0000) == 0b1000_0000 {
+            while keep > 0 && (buf[keep] & 0b1100_0000) == 0b1000_0000 {
+                keep -= 1;
+            }
+        }
+        buf.truncate(keep);
+        buf.extend_from_slice(marker_bytes);
+    } else {
+        buf.truncate(max_bytes);
+    }
+}
+
 fn spawn_pipe_reader<R>(pipe: Option<R>) -> Option<tokio::task::JoinHandle<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    spawn_pipe_reader_with_limit(pipe, MAX_STEP_OUTPUT_BYTES)
+}
+
+fn spawn_pipe_reader_with_limit<R>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> Option<tokio::task::JoinHandle<Vec<u8>>>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     pipe.map(|mut reader| {
         tokio::spawn(async move {
             let mut buf = Vec::new();
-            let _ = reader.read_to_end(&mut buf).await;
+            let mut chunk = [0u8; 8192];
+            let mut truncated = false;
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < max_bytes {
+                            let avail = max_bytes - buf.len();
+                            let take = avail.min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+            if truncated {
+                truncate_buf_to_limit(&mut buf, max_bytes);
+            }
             buf
         })
     })
 }
 
 async fn drain_output_task(task: Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    let Some(handle) = task else {
+    drain_output_task_with_timeout(task, Duration::from_secs(2)).await
+}
+
+async fn drain_output_task_with_timeout(
+    task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    timeout: Duration,
+) -> Vec<u8> {
+    let Some(mut handle) = task else {
         return Vec::new();
     };
-    match tokio::time::timeout(Duration::from_secs(2), handle).await {
+    match tokio::time::timeout(timeout, &mut handle).await {
         Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            handle.abort();
+            let _ = handle.await;
+            Vec::new()
+        }
     }
 }
 
@@ -481,6 +966,9 @@ async fn execute_in_dir_with_env(
         .ok_or_else(|| RunnerError::EmptyCommand(step.id.clone()))?;
 
     let t0 = Instant::now();
+
+    #[cfg(unix)]
+    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -502,25 +990,61 @@ async fn execute_in_dir_with_env(
     let stderr_task = spawn_pipe_reader(child.stderr.take());
 
     let timeout = Duration::from_millis(step.resources.timeout_ms);
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(wait_res) => {
-            let status = wait_res?;
-            // Terminate orphaned background child daemons immediately so inherited pipe FDs
-            // reach EOF and long-lived worker Pods do not leak compiler daemon RAM.
-            #[cfg(unix)]
-            pg_guard.kill_now();
+
+    #[cfg(unix)]
+    let status = {
+        let wait_fut = async {
+            if let Some(pid) = child.id()
+                && wait_child_unreaped(pid, &mut sigchld).await?
+            {
+                // Kill orphaned process-group children BEFORE `child.wait()` reaps `pid`,
+                // preventing any race with OS PID/PGID recycling.
+                pg_guard.kill_now();
+                return child.wait().await;
+            }
+            let status = child.wait().await;
+            pg_guard.disarm();
             status
+        };
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(wait_res) => wait_res?,
+            Err(_) => {
+                if child.id().is_some() {
+                    pg_guard.kill_now();
+                } else {
+                    pg_guard.disarm();
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(h) = stdout_task {
+                    h.abort();
+                    let _ = h.await;
+                }
+                if let Some(h) = stderr_task {
+                    h.abort();
+                    let _ = h.await;
+                }
+                return Err(RunnerError::TimedOut {
+                    step: step.id.clone(),
+                    timeout_ms: step.resources.timeout_ms,
+                });
+            }
         }
+    };
+
+    #[cfg(not(unix))]
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(wait_res) => wait_res?,
         Err(_) => {
-            #[cfg(unix)]
-            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
             if let Some(h) = stdout_task {
                 h.abort();
+                let _ = h.await;
             }
             if let Some(h) = stderr_task {
                 h.abort();
+                let _ = h.await;
             }
             return Err(RunnerError::TimedOut {
                 step: step.id.clone(),
@@ -659,22 +1183,31 @@ mod tests {
         let m2 = layout.maven_repo_local.display().to_string();
         assert_eq!(
             merge_maven_opts(None, &layout.maven_repo_local),
-            format!("-Dmaven.repo.local={m2}")
+            format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}")
         );
         assert_eq!(
             merge_maven_opts(Some("  "), &layout.maven_repo_local),
-            format!("-Dmaven.repo.local={m2}")
+            format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}")
         );
         assert_eq!(
             merge_maven_opts(Some("-Xmx512m"), &layout.maven_repo_local),
-            format!("-Xmx512m -Dmaven.repo.local={m2}")
+            format!("-Xmx512m -Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}")
         );
         assert_eq!(
             merge_maven_opts(
                 Some("-Xmx1g -Dmaven.repo.local=/custom/m2"),
                 &layout.maven_repo_local
             ),
-            "-Xmx1g -Dmaven.repo.local=/custom/m2"
+            format!("-Xmx1g -Dmaven.repo.local=/custom/m2 {MAVEN_FILE_LOCK_FLAG}")
+        );
+        assert_eq!(
+            merge_maven_opts(
+                Some(
+                    "-Xmx1g -Dmaven.repo.local=/custom/m2 -Daether.syncContext.named.factory=rwlock-local"
+                ),
+                &layout.maven_repo_local
+            ),
+            "-Xmx1g -Dmaven.repo.local=/custom/m2 -Daether.syncContext.named.factory=rwlock-local"
         );
 
         let no_cargo = layout.env_overrides_with(false, |k| match k {
@@ -696,7 +1229,7 @@ mod tests {
         );
         assert_eq!(
             no_cargo.get("MAVEN_OPTS").map(String::as_str),
-            Some(format!("-Dmaven.repo.local={m2}").as_str())
+            Some(format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}").as_str())
         );
         assert!(!no_cargo.contains_key("CARGO_TARGET_DIR"));
 
@@ -715,7 +1248,7 @@ mod tests {
         });
         assert_eq!(
             merged_env.get("MAVEN_OPTS").map(String::as_str),
-            Some(format!("-Xmx1024m -Dmaven.repo.local={m2}").as_str())
+            Some(format!("-Xmx1024m -Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}").as_str())
         );
         assert_eq!(merged_env.get("PATH").map(String::as_str), Some("/usr/bin"));
 
@@ -725,7 +1258,7 @@ mod tests {
         });
         assert_eq!(
             allow_empty_maven.get("MAVEN_OPTS").map(String::as_str),
-            Some(format!("-Dmaven.repo.local={m2}").as_str())
+            Some(format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}").as_str())
         );
 
         let proc_env = layout.env_overrides(true);
@@ -1031,5 +1564,271 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn merge_maven_opts_adds_file_lock_and_preserves_paths_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced_m2 = dir.path().join("path with spaces").join("m2-repository");
+        std::fs::create_dir_all(&spaced_m2).unwrap();
+
+        let opts = merge_maven_opts(None, &spaced_m2);
+        assert!(
+            opts.contains("-Daether.syncContext.named.factory=file-lock"),
+            "missing file-lock syncContext flag in {opts:?}"
+        );
+        assert!(
+            opts.contains(&spaced_m2.display().to_string()),
+            "missing full spaced m2 path in {opts:?}"
+        );
+
+        let mut extra = BTreeMap::new();
+        extra.insert("MAVEN_OPTS".to_string(), opts);
+        let mut step = mk_step(vec!["echo"], 1000);
+        step.env_allowlist.push("MAVEN_OPTS".into());
+
+        let env = build_step_env(&step, &extra, |k| match k {
+            "MAVEN_OPTS" => Some("-Xmx1g".to_string()),
+            _ => None,
+        });
+        let merged = env.get("MAVEN_OPTS").unwrap();
+        assert!(
+            merged.contains(&spaced_m2.display().to_string()),
+            "build_step_env corrupted spaced MAVEN_OPTS path: {merged:?}"
+        );
+        assert!(
+            merged.contains("-Daether.syncContext.named.factory=file-lock"),
+            "build_step_env dropped file-lock flag: {merged:?}"
+        );
+        assert!(merged.contains("-Xmx1g"));
+    }
+
+    #[tokio::test]
+    async fn env_runners_isolate_shared_cargo_target_by_repo_and_concurrent_slot() {
+        let tc = tempfile::tempdir().unwrap();
+        let layout = ToolchainCacheLayout::initialize(tc.path()).unwrap();
+        let extra = layout.env_overrides_with(true, |_| None);
+        let runner = LocalIsolatedRunner::with_extra_env(extra);
+
+        let ws_a = tempfile::tempdir().unwrap();
+        let ws_b = tempfile::tempdir().unwrap();
+
+        let ctx_a = StepDispatchContext {
+            repo_id: "org/repo-alpha".into(),
+            ..StepDispatchContext::default()
+        };
+        let ctx_b = StepDispatchContext {
+            repo_id: "org/repo-beta".into(),
+            ..StepDispatchContext::default()
+        };
+
+        // Distinct repos must receive disjoint CARGO_TARGET_DIR subdirectories.
+        let step_print = mk_step(vec!["printenv", "CARGO_TARGET_DIR"], 5000);
+        let out_a = runner
+            .execute_step_with_context(ws_a.path(), &step_print, &ctx_a)
+            .await
+            .unwrap();
+        let out_b = runner
+            .execute_step_with_context(ws_b.path(), &step_print, &ctx_b)
+            .await
+            .unwrap();
+        let dir_a = PathBuf::from(String::from_utf8_lossy(&out_a.stdout).trim());
+        let dir_b = PathBuf::from(String::from_utf8_lossy(&out_b.stdout).trim());
+        assert_ne!(
+            dir_a, dir_b,
+            "different repos must not share the same CARGO_TARGET_DIR"
+        );
+        assert!(dir_a.starts_with(&layout.cargo_target_dir));
+        assert!(dir_b.starts_with(&layout.cargo_target_dir));
+
+        // Concurrent steps for the SAME repo must receive distinct slots (avoiding .cargo-lock contention).
+        let script_path = ws_a.path().join("print_target");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nprintf '%s' \"$CARGO_TARGET_DIR\"\nsleep 0.15\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let step_concurrent = mk_step(vec!["./print_target"], 5000);
+        let (c1, c2) = tokio::join!(
+            runner.execute_step_with_context(ws_a.path(), &step_concurrent, &ctx_a),
+            runner.execute_step_with_context(ws_a.path(), &step_concurrent, &ctx_a),
+        );
+        let p1 = PathBuf::from(String::from_utf8_lossy(&c1.unwrap().stdout).trim());
+        let p2 = PathBuf::from(String::from_utf8_lossy(&c2.unwrap().stdout).trim());
+        assert_ne!(
+            p1, p2,
+            "concurrent steps in the same repo must not contend on the same CARGO_TARGET_DIR slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_runner_caps_excessive_output_with_truncation_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalIsolatedRunner;
+        // 17 MiB > 16 MiB cap: must finish cleanly without OOM and include truncation notice.
+        let out = runner
+            .execute_step(
+                dir.path(),
+                &mk_step(vec!["head", "-c", "17825792", "/dev/zero"], 5000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(
+            out.stdout.len() < 17 * 1024 * 1024,
+            "stdout was not capped: {} bytes",
+            out.stdout.len()
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("truncated"),
+            "missing truncation marker in capped stdout"
+        );
+    }
+
+    #[test]
+    fn split_quoted_flags_preserves_spaces_and_build_step_env_protects_cargo_target() {
+        let tokens = split_quoted_flags(
+            "-Xmx1g \"-Dmaven.repo.local=/a b/m2\" -L'/opt/my libs' -Dspace=foo\\ bar",
+        );
+        let unquoted: Vec<&str> = tokens.iter().map(|t| t.unquoted.as_str()).collect();
+        assert_eq!(
+            unquoted,
+            vec![
+                "-Xmx1g",
+                "-Dmaven.repo.local=/a b/m2",
+                "-L/opt/my libs",
+                "-Dspace=foo bar",
+            ]
+        );
+
+        // Managed CARGO_TARGET_DIR in extra_env must not be overwritten by step.env_allowlist.
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            "/isolated/slot-0".to_string(),
+        );
+        let mut step = mk_step(vec!["echo"], 1000);
+        step.env_allowlist.push("CARGO_TARGET_DIR".into());
+        let env = build_step_env(&step, &extra, |k| match k {
+            "CARGO_TARGET_DIR" => Some("/host/unisolated-target".into()),
+            _ => None,
+        });
+        assert_eq!(
+            env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("/isolated/slot-0")
+        );
+    }
+
+    #[tokio::test]
+    async fn overlay_runner_and_file_lock_isolate_cargo_target_across_projects_and_processes() {
+        let tc = tempfile::tempdir().unwrap();
+        let layout = ToolchainCacheLayout::initialize(tc.path()).unwrap();
+        let extra = layout.env_overrides_with(true, |_| None);
+        let overlay = OverlayIsolatedRunner::with_extra_env(extra.clone());
+
+        let ws_alpha = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws_alpha.path().join("Cargo.toml"),
+            "[package]\nname = \"alpha-svc\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let ws_beta = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws_beta.path().join("Cargo.toml"),
+            "[package]\nname = \"beta-svc\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let step = mk_step(vec!["printenv", "CARGO_TARGET_DIR"], 5000);
+        // Empty StepDispatchContext (as on remote worker execute_step) must still isolate via Cargo.toml.
+        let out_a = overlay.execute_step(ws_alpha.path(), &step).await.unwrap();
+        let out_b = overlay.execute_step(ws_beta.path(), &step).await.unwrap();
+        let dir_a = PathBuf::from(String::from_utf8_lossy(&out_a.stdout).trim());
+        let dir_b = PathBuf::from(String::from_utf8_lossy(&out_b.stdout).trim());
+        assert_ne!(dir_a, dir_b);
+
+        // Simulate an external worker holding OS file lock on slot-0: a separate allocator skips to slot-1.
+        let scope = derive_cargo_repo_scope(
+            ws_alpha.path(),
+            ws_alpha.path(),
+            &StepDispatchContext::default(),
+        );
+        let alloc1 = CargoTargetSlotAllocator::default();
+        let alloc2 = CargoTargetSlotAllocator::default();
+        let g1 = alloc1.acquire(&layout.cargo_target_dir, &scope).unwrap();
+        let g2 = alloc2.acquire(&layout.cargo_target_dir, &scope).unwrap();
+        assert_ne!(g1.slot_id, g2.slot_id);
+        assert_ne!(g1.slot_dir, g2.slot_dir);
+    }
+
+    #[tokio::test]
+    async fn pipe_reader_truncates_on_utf8_boundary_and_drain_aborts_timed_out_tasks() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // 1. UTF-8 safe truncation and full drain without EPIPE.
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let handle = spawn_pipe_reader_with_limit(Some(reader), 72);
+        let write_task = tokio::spawn(async move {
+            let mut payload = vec![b'a'; 18];
+            payload.extend_from_slice("🦀".as_bytes());
+            payload.extend(std::iter::repeat_n(b'b', 500));
+            writer.write_all(&payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        write_task.await.unwrap();
+        let out = drain_output_task(handle).await;
+        assert!(out.len() <= 72);
+        let text = String::from_utf8(out).expect("truncated output must remain valid UTF-8");
+        assert!(text.contains("truncated"));
+
+        // 2. Timed-out reader task MUST be aborted (Drop guard inside task runs).
+        struct AbortFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for AbortFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped_c = dropped.clone();
+        let stalled_task = tokio::spawn(async move {
+            let _flag = AbortFlag(dropped_c);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Vec::new()
+        });
+        let drained =
+            drain_output_task_with_timeout(Some(stalled_task), Duration::from_millis(30)).await;
+        assert!(drained.is_empty());
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "timed-out pipe reader task was detached instead of aborted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_child_unreaped_observes_exit_before_reap_and_disarm_skips_signal() {
+        let mut sigchld =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+        let mut cmd = Command::new("true");
+        cmd.process_group(0).kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+
+        let exited_unreaped = wait_child_unreaped(pid, &mut sigchld).await.unwrap();
+        assert!(exited_unreaped);
+        // Child must STILL be unreaped (child.id() is still Some) so killpg is safe against PID reuse!
+        assert_eq!(child.id(), Some(pid));
+
+        let mut pg_guard = ProcessGroupGuard::new(Some(pid));
+        pg_guard.disarm();
+        // Dropping disarmed guard must not panic or signal.
+        drop(pg_guard);
+        let status = child.wait().await.unwrap();
+        assert!(status.success());
     }
 }
