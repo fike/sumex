@@ -150,6 +150,8 @@ pub struct WorkerRegistry {
     cas: CasStore,
     queued_steps: AtomicU64,
     slot_notify: Notify,
+    wait_queue: Mutex<VecDeque<(u64, String)>>,
+    next_waiter_id: AtomicU64,
 }
 
 impl WorkerRegistry {
@@ -161,6 +163,8 @@ impl WorkerRegistry {
             cas,
             queued_steps: AtomicU64::new(0),
             slot_notify: Notify::new(),
+            wait_queue: Mutex::new(VecDeque::new()),
+            next_waiter_id: AtomicU64::new(1),
         }
     }
 
@@ -224,10 +228,15 @@ impl WorkerRegistry {
     }
 
     pub fn deregister_worker(&self, worker_id: &str) -> bool {
-        if let Ok(mut guard) = self.workers.lock() {
-            return guard.remove(worker_id).is_some();
+        let removed = if let Ok(mut guard) = self.workers.lock() {
+            guard.remove(worker_id).is_some()
+        } else {
+            false
+        };
+        if removed {
+            self.slot_notify.notify_waiters();
         }
-        false
+        removed
     }
 
     pub fn register_workspace(
@@ -383,6 +392,105 @@ impl WorkerRegistry {
         None
     }
 
+    fn pools_match(a: &str, b: &str) -> bool {
+        a == b || a == "*" || b == "*"
+    }
+
+    fn is_pool_head(&self, ticket_id: u64, pool: &str) -> bool {
+        let q = self
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (id, w_pool) in q.iter() {
+            if *id == ticket_id {
+                return true;
+            }
+            if Self::pools_match(w_pool, pool) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Reserves on the fast path only when no matching waiter is already queued, preventing
+    /// newly arriving steps from starving queued waiters.
+    fn try_reserve_fast_path(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+    ) -> Option<WorkerSlotLease> {
+        let q = self
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if q.iter().any(|(_, w_pool)| Self::pools_match(w_pool, pool)) {
+            return None;
+        }
+        self.try_reserve_resources(pool, repo_id, demand)
+    }
+
+    async fn acquire_worker_resources_with_mode(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        timeout: Duration,
+        wait_while_workers_active: bool,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        if let Some(lease) = self.try_reserve_fast_path(pool, repo_id, demand) {
+            return Ok(lease);
+        }
+
+        let queue_guard = QueueWaiterGuard::enter(self, pool);
+        let bounded_deadline = (!wait_while_workers_active).then(|| Instant::now() + timeout);
+        let mut no_worker_since: Option<Instant> = None;
+
+        loop {
+            let notified = self.slot_notify.notified();
+            tokio::pin!(notified);
+            // Register with Notify before checking queue head / capacity so wakeups are never lost.
+            notified.as_mut().enable();
+
+            if self.is_pool_head(queue_guard.ticket_id, pool)
+                && let Some(lease) = self.try_reserve_resources(pool, repo_id, demand)
+            {
+                drop(queue_guard);
+                return Ok(lease);
+            }
+
+            let wait_for = if let Some(deadline) = bounded_deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RunnerError::Remote(format!(
+                        "no ready worker available in pool '{pool}' within {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                (deadline - now).min(Duration::from_millis(200))
+            } else if self.active_worker_count(pool) > 0 {
+                no_worker_since = None;
+                Duration::from_millis(200)
+            } else {
+                let now = Instant::now();
+                let since = *no_worker_since.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(since);
+                if elapsed >= timeout {
+                    return Err(RunnerError::Remote(format!(
+                        "no ready worker available in pool '{pool}' within {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                (timeout - elapsed).min(Duration::from_millis(200))
+            };
+
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait_for) => {}
+            }
+        }
+    }
+
     pub async fn acquire_worker_slot(
         self: &Arc<Self>,
         pool: &str,
@@ -393,6 +501,7 @@ impl WorkerRegistry {
             .await
     }
 
+    /// Acquires worker capacity in FIFO order, failing if unavailable within `timeout`.
     pub async fn acquire_worker_resources(
         self: &Arc<Self>,
         pool: &str,
@@ -400,34 +509,21 @@ impl WorkerRegistry {
         demand: StepResourceDemand,
         timeout: Duration,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        if let Some(lease) = self.try_reserve_resources(pool, repo_id, demand) {
-            return Ok(lease);
-        }
+        self.acquire_worker_resources_with_mode(pool, repo_id, demand, timeout, false)
+            .await
+    }
 
-        let _queue_guard = QueueCounterGuard::enter(&self.queued_steps);
-        let deadline = Instant::now() + timeout;
-        loop {
-            let notified = self.slot_notify.notified();
-            tokio::pin!(notified);
-
-            if let Some(lease) = self.try_reserve_resources(pool, repo_id, demand) {
-                return Ok(lease);
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(RunnerError::Remote(format!(
-                    "no ready worker available in pool '{pool}' within {}ms",
-                    timeout.as_millis()
-                )));
-            }
-
-            let wait_for = (deadline - now).min(Duration::from_millis(200));
-            tokio::select! {
-                _ = &mut notified => {}
-                _ = tokio::time::sleep(wait_for) => {}
-            }
-        }
+    /// Queues in strict FIFO order while healthy workers exist in `pool`, failing only when zero
+    /// healthy workers remain continuously for `no_worker_timeout`.
+    pub async fn acquire_worker_resources_queued(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        no_worker_timeout: Duration,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources_with_mode(pool, repo_id, demand, no_worker_timeout, true)
+            .await
     }
 
     pub fn active_worker_count(&self, pool: &str) -> usize {
@@ -529,20 +625,43 @@ impl Drop for WorkerSlotLease {
     }
 }
 
-struct QueueCounterGuard<'a> {
-    counter: &'a AtomicU64,
+/// RAII guard that enqueues a FIFO waiter ticket on entry and removes it + notifies
+/// remaining waiters on drop so cancelled or satisfied heads immediately promote the next waiter.
+struct QueueWaiterGuard<'a> {
+    registry: &'a WorkerRegistry,
+    ticket_id: u64,
 }
 
-impl<'a> QueueCounterGuard<'a> {
-    fn enter(counter: &'a AtomicU64) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self { counter }
+impl<'a> QueueWaiterGuard<'a> {
+    fn enter(registry: &'a WorkerRegistry, pool: &str) -> Self {
+        let mut q = registry
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ticket_id = registry.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        q.push_back((ticket_id, pool.to_string()));
+        registry.queued_steps.fetch_add(1, Ordering::AcqRel);
+        Self {
+            registry,
+            ticket_id,
+        }
     }
 }
 
-impl Drop for QueueCounterGuard<'_> {
+impl Drop for QueueWaiterGuard<'_> {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        {
+            let mut q = self
+                .registry
+                .wait_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = q.iter().position(|(id, _)| *id == self.ticket_id) {
+                q.remove(pos);
+            }
+            self.registry.queued_steps.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.registry.slot_notify.notify_waiters();
     }
 }
 
@@ -1687,7 +1806,12 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             let is_last = attempt >= max_attempts;
             let lease = self
                 .registry
-                .acquire_worker_resources(&self.pool, &ctx.repo_id, demand, self.wait_timeout)
+                .acquire_worker_resources_queued(
+                    &self.pool,
+                    &ctx.repo_id,
+                    demand,
+                    self.wait_timeout,
+                )
                 .await?;
             match self
                 .dispatch_once_or_recover_stale(&lease.endpoint, &req)
@@ -3873,5 +3997,610 @@ mod tests {
                 .await
         );
         assert_eq!(registry.active_worker_count("warm"), 0);
+    }
+
+    async fn wait_for_queued_steps(registry: &WorkerRegistry, expected: u64) {
+        for _ in 0..100 {
+            if registry.snapshot().queued_steps == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!(
+            "timed out waiting for queued_steps == {expected} (got {})",
+            registry.snapshot().queued_steps
+        );
+    }
+
+    fn register_test_worker(
+        registry: &WorkerRegistry,
+        worker_id: &str,
+        pool: &str,
+        max_slots: u32,
+        capacity_vcpus: u32,
+    ) {
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: worker_id.into(),
+            endpoint: format!("http://127.0.0.1:5200{worker_id}"),
+            pool: pool.into(),
+            backend: "local_isolated".into(),
+            max_slots,
+            capacity_vcpus,
+            capacity_memory_mb: capacity_vcpus.saturating_mul(1024),
+        });
+    }
+
+    #[tokio::test]
+    async fn fifo_queue_runs_busy_tasks_beyond_no_worker_timeout_and_tracks_queued_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        register_test_worker(&registry, "worker-1", "warm", 1, 1);
+
+        let no_worker_timeout = Duration::from_millis(50);
+        let demand = StepResourceDemand::default();
+
+        // Hold the only worker slot for 80ms (> 50ms no_worker_timeout) while 3 tasks queue up.
+        let holder = registry
+            .acquire_worker_resources_queued("warm", "org/fifo", demand, no_worker_timeout)
+            .await
+            .unwrap();
+
+        let observed = Arc::new(Mutex::new(Vec::<(usize, u64)>::new()));
+        let mut handles = Vec::new();
+        for task_id in 1..=3usize {
+            let reg = registry.clone();
+            let obs = observed.clone();
+            handles.push(tokio::spawn(async move {
+                let lease = reg
+                    .acquire_worker_resources_queued("warm", "org/fifo", demand, no_worker_timeout)
+                    .await?;
+                let remaining_queued = reg.snapshot().queued_steps;
+                obs.lock().unwrap().push((task_id, remaining_queued));
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(lease);
+                Ok::<(), RunnerError>(())
+            }));
+            wait_for_queued_steps(&registry, task_id as u64).await;
+        }
+
+        // Wait longer than no_worker_timeout while the worker stays busy; queued tasks must remain alive.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(registry.snapshot().queued_steps, 3);
+        drop(holder);
+
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+
+        let obs = observed.lock().unwrap().clone();
+        assert_eq!(obs, vec![(1, 2), (2, 1), (3, 0)]);
+        let snap = registry.snapshot();
+        assert_eq!(snap.queued_steps, 0);
+        assert_eq!(snap.in_flight_slots, 0);
+    }
+
+    #[tokio::test]
+    async fn remote_worker_pool_runner_queues_fifo_beyond_wait_timeout() {
+        let cas_dir = tempfile::tempdir().unwrap();
+        let w_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("in.txt"), "ok\n").unwrap();
+
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+        let reg_svc = WorkerRegistryGrpcService::new(registry.clone());
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg_svc),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(reg_listener))
+                .await;
+        });
+
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "worker-fifo-1".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            1,
+        ));
+        let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_listener))
+                .await;
+        });
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "worker-fifo-1".into(),
+            endpoint: w_ep,
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 1024,
+        });
+
+        let mut runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url);
+        runner.wait_timeout = Duration::from_millis(50);
+        let runner = Arc::new(runner);
+
+        let ctx = StepDispatchContext {
+            repo_id: "org/fifo-runner".into(),
+            risk_level: "LOW".into(),
+            ..StepDispatchContext::default()
+        };
+
+        let mut handles = Vec::new();
+        for idx in 1..=3usize {
+            let r = runner.clone();
+            let ws = ws_dir.path().to_path_buf();
+            let c = ctx.clone();
+            let step = mk_test_step(
+                &format!("fifo-{idx}"),
+                vec!["sh", "-c", &format!("sleep 0.08 && printf step-{idx}")],
+            );
+            handles.push(tokio::spawn(async move {
+                r.execute_step_with_context(&ws, &step, &c).await
+            }));
+            if idx == 1 {
+                for _ in 0..100 {
+                    if registry.snapshot().in_flight_slots == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert_eq!(registry.snapshot().in_flight_slots, 1);
+            } else {
+                wait_for_queued_steps(&registry, (idx - 1) as u64).await;
+            }
+        }
+
+        for (idx, h) in handles.into_iter().enumerate() {
+            let out = h.await.unwrap().unwrap();
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, format!("step-{}", idx + 1).into_bytes());
+        }
+        assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn fifo_queue_prevents_late_arrival_starvation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        register_test_worker(&registry, "worker-1", "warm", 4, 4);
+
+        // Case 1: Late arrival cannot steal a newly freed slot on fast path while a waiter is queued.
+        let holder = registry
+            .acquire_worker_resources_queued(
+                "warm",
+                "org/repo",
+                StepResourceDemand {
+                    vcpus: 4,
+                    memory_mb: 1024,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let w1 = {
+            let reg = registry.clone();
+            let ord = order.clone();
+            tokio::spawn(async move {
+                let lease = reg
+                    .acquire_worker_resources_queued(
+                        "warm",
+                        "org/repo",
+                        StepResourceDemand {
+                            vcpus: 4,
+                            memory_mb: 1024,
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                ord.lock().unwrap().push("waiter-1");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(lease);
+            })
+        };
+        wait_for_queued_steps(&registry, 1).await;
+
+        // Free the slot and immediately invoke a fast-path arrival before waiter-1 runs again.
+        drop(holder);
+        let w2 = {
+            let reg = registry.clone();
+            let ord = order.clone();
+            async move {
+                let lease = reg
+                    .acquire_worker_resources_queued(
+                        "warm",
+                        "org/repo",
+                        StepResourceDemand {
+                            vcpus: 1,
+                            memory_mb: 256,
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                ord.lock().unwrap().push("latecomer");
+                drop(lease);
+            }
+        };
+        w2.await;
+        w1.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["waiter-1", "latecomer"]);
+
+        // Case 2: Small latecomer cannot cut ahead of a larger queued waiter even if partial vCPUs are free.
+        let partial_holder = registry
+            .acquire_worker_resources_queued(
+                "warm",
+                "org/repo",
+                StepResourceDemand {
+                    vcpus: 2,
+                    memory_mb: 512,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let order2 = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let large_waiter = {
+            let reg = registry.clone();
+            let ord = order2.clone();
+            tokio::spawn(async move {
+                let lease = reg
+                    .acquire_worker_resources_queued(
+                        "warm",
+                        "org/repo",
+                        StepResourceDemand {
+                            vcpus: 4,
+                            memory_mb: 1024,
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                ord.lock().unwrap().push("large-head");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(lease);
+            })
+        };
+        wait_for_queued_steps(&registry, 1).await;
+
+        let small_latecomer = {
+            let reg = registry.clone();
+            let ord = order2.clone();
+            tokio::spawn(async move {
+                let lease = reg
+                    .acquire_worker_resources_queued(
+                        "warm",
+                        "org/repo",
+                        StepResourceDemand {
+                            vcpus: 1,
+                            memory_mb: 256,
+                        },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                ord.lock().unwrap().push("small-late");
+                drop(lease);
+            })
+        };
+        wait_for_queued_steps(&registry, 2).await;
+
+        // While partial_holder is held, small-late must remain queued behind large-head.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(order2.lock().unwrap().is_empty());
+
+        // Different pool does not starve and is not blocked by "warm" waiters, whereas a wildcard
+        // "*" arrival must still queue behind an earlier "warm" waiter even when "cold" is idle.
+        register_test_worker(&registry, "worker-cold-1", "cold", 1, 1);
+        let cold_lease = registry
+            .acquire_worker_resources_queued(
+                "cold",
+                "org/repo",
+                StepResourceDemand::default(),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap();
+        drop(cold_lease);
+
+        let wildcard_starved = tokio::spawn({
+            let reg = registry.clone();
+            async move {
+                reg.acquire_worker_resources(
+                    "*",
+                    "org/repo",
+                    StepResourceDemand::default(),
+                    Duration::from_millis(15),
+                )
+                .await
+            }
+        });
+        assert!(
+            wildcard_starved.await.unwrap().is_err(),
+            "wildcard arrival must not bypass queued 'warm' waiter even when 'cold' is idle"
+        );
+
+        drop(partial_holder);
+        large_waiter.await.unwrap();
+        small_latecomer.await.unwrap();
+        assert_eq!(*order2.lock().unwrap(), vec!["large-head", "small-late"]);
+        assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn fifo_queue_dropping_cancelled_head_immediately_promotes_next_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        register_test_worker(&registry, "worker-1", "warm", 4, 4);
+
+        // Hold 2 of 4 vCPUs: 2 vCPUs are free, so a 1-vCPU second waiter can immediately acquire
+        // as soon as the 4-vCPU FIFO head is cancelled — without partial_holder ever changing!
+        let partial_holder = registry
+            .acquire_worker_resources_queued(
+                "warm",
+                "org/repo",
+                StepResourceDemand {
+                    vcpus: 2,
+                    memory_mb: 512,
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let head_handle = {
+            let reg = registry.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    res = reg.acquire_worker_resources_queued(
+                        "warm",
+                        "org/repo",
+                        StepResourceDemand { vcpus: 4, memory_mb: 1024 },
+                        Duration::from_secs(5),
+                    ) => Some(res),
+                    _ = cancel_rx => None,
+                }
+            })
+        };
+        wait_for_queued_steps(&registry, 1).await;
+
+        let second_handle = {
+            let reg = registry.clone();
+            tokio::spawn(async move {
+                reg.acquire_worker_resources_queued(
+                    "warm",
+                    "org/repo",
+                    StepResourceDemand {
+                        vcpus: 1,
+                        memory_mb: 256,
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+            })
+        };
+        wait_for_queued_steps(&registry, 2).await;
+
+        // Cancel the head waiter; QueueWaiterGuard::drop must decrement queued_steps and wake second_handle.
+        let _ = cancel_tx.send(());
+        assert!(head_handle.await.unwrap().is_none());
+
+        // Must promote well before the 200ms fallback poll interval.
+        let promoted_lease = tokio::time::timeout(Duration::from_millis(100), second_handle)
+            .await
+            .expect("second waiter must be woken immediately when head drops")
+            .unwrap()
+            .unwrap();
+        assert_eq!(registry.snapshot().queued_steps, 0);
+        drop(promoted_lease);
+        drop(partial_holder);
+    }
+
+    #[tokio::test]
+    async fn queued_acquire_fails_when_pool_has_zero_healthy_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 1_000));
+        let demand = StepResourceDemand::default();
+
+        // 1. Initially empty pool fails after no_worker_timeout.
+        let start = Instant::now();
+        let err = registry
+            .acquire_worker_resources_queued("warm", "org/repo", demand, Duration::from_millis(50))
+            .await
+            .err()
+            .expect("empty pool must fail after no_worker_timeout");
+        assert!(
+            err.to_string()
+                .contains("no ready worker available in pool 'warm' within 50ms"),
+            "unexpected error: {err}"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(45));
+        assert_eq!(registry.snapshot().queued_steps, 0);
+
+        // 2. Worker deregistering while waiter is queued triggers immediate countdown & failure.
+        register_test_worker(&registry, "worker-1", "warm", 1, 1);
+        let holder = registry
+            .acquire_worker_resources_queued("warm", "org/repo", demand, Duration::from_millis(50))
+            .await
+            .unwrap();
+        let reg_dereg = registry.clone();
+        let waiter = tokio::spawn(async move {
+            reg_dereg
+                .acquire_worker_resources_queued(
+                    "warm",
+                    "org/repo",
+                    demand,
+                    Duration::from_millis(50),
+                )
+                .await
+        });
+        wait_for_queued_steps(&registry, 1).await;
+
+        // Stay healthy & busy past 50ms -> waiter stays queued.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert_eq!(registry.snapshot().queued_steps, 1);
+
+        let dereg_at = Instant::now();
+        assert!(registry.deregister_worker("worker-1"));
+        drop(holder);
+        let err = tokio::time::timeout(Duration::from_millis(150), waiter)
+            .await
+            .expect("deregister_worker must notify queued waiter promptly")
+            .unwrap()
+            .err()
+            .expect("waiter must fail when 0 workers remain");
+        assert!(
+            err.to_string()
+                .contains("no ready worker available in pool 'warm' within 50ms"),
+            "unexpected error: {err}"
+        );
+        assert!(dereg_at.elapsed() >= Duration::from_millis(45));
+        assert_eq!(registry.snapshot().queued_steps, 0);
+
+        // 3. Transient 0-worker period clears no_worker_since when an active worker appears.
+        let reset_head = tokio::spawn({
+            let reg = registry.clone();
+            async move {
+                let lease = reg
+                    .acquire_worker_resources_queued(
+                        "warm",
+                        "org/repo",
+                        demand,
+                        Duration::from_millis(80),
+                    )
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                drop(lease);
+            }
+        });
+        wait_for_queued_steps(&registry, 1).await;
+
+        let reset_second = tokio::spawn({
+            let reg = registry.clone();
+            async move {
+                reg.acquire_worker_resources_queued(
+                    "warm",
+                    "org/repo",
+                    demand,
+                    Duration::from_millis(80),
+                )
+                .await
+            }
+        });
+        wait_for_queued_steps(&registry, 2).await;
+
+        // Wait 45ms (< 80ms) with 0 workers, then register worker-temp so reset_head occupies it
+        // while reset_second remains queued past the original 80ms mark.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        register_test_worker(&registry, "worker-temp", "warm", 1, 1);
+        wait_for_queued_steps(&registry, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(registry.snapshot().queued_steps, 1);
+
+        // Deregister worker-temp while reset_head still holds it so reset_second cannot reserve it,
+        // forcing a fresh 80ms countdown (still queued at 35ms, fails only after ~80ms).
+        assert!(registry.deregister_worker("worker-temp"));
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(registry.snapshot().queued_steps, 1);
+        let reset_err = tokio::time::timeout(Duration::from_millis(150), reset_second)
+            .await
+            .expect("second waiter must fail after fresh 80ms countdown")
+            .unwrap()
+            .err()
+            .expect("deregistered pool must fail");
+        assert!(
+            reset_err
+                .to_string()
+                .contains("no ready worker available in pool 'warm' within 80ms"),
+            "unexpected error: {reset_err}"
+        );
+        reset_head.await.unwrap();
+
+        // 4. Worker expiring silently via heartbeat TTL triggers failure after no_worker_timeout.
+        register_test_worker(&registry, "worker-ttl", "warm", 1, 1);
+        let ttl_holder = registry
+            .acquire_worker_resources_queued("warm", "org/repo", demand, Duration::from_millis(50))
+            .await
+            .unwrap();
+        let reg_ttl = registry.clone();
+        let ttl_waiter = tokio::spawn(async move {
+            reg_ttl
+                .acquire_worker_resources_queued(
+                    "warm",
+                    "org/repo",
+                    demand,
+                    Duration::from_millis(50),
+                )
+                .await
+        });
+        wait_for_queued_steps(&registry, 1).await;
+        // Wait for heartbeat_ttl_ms (1_000ms) + poll/timeout. Keep ttl_holder alive so slot isn't freed.
+        let ttl_err = tokio::time::timeout(Duration::from_millis(1_600), ttl_waiter)
+            .await
+            .expect("expired worker must cause waiter to fail")
+            .unwrap()
+            .err()
+            .expect("expired worker pool must fail");
+        assert!(
+            ttl_err
+                .to_string()
+                .contains("no ready worker available in pool 'warm' within 50ms"),
+            "unexpected error: {ttl_err}"
+        );
+        drop(ttl_holder);
+        assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_acquire_wakes_immediately_on_worker_scale_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let reg_w = registry.clone();
+        let waiter = tokio::spawn(async move {
+            reg_w
+                .acquire_worker_resources_queued(
+                    "warm",
+                    "org/repo",
+                    StepResourceDemand::default(),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        wait_for_queued_steps(&registry, 1).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        register_test_worker(&registry, "worker-scaled", "warm", 1, 1);
+        let lease = tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("register_worker must wake queued waiter immediately")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.worker_id, "worker-scaled");
+        assert_eq!(registry.snapshot().queued_steps, 0);
     }
 }
