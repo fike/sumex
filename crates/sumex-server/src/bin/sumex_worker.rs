@@ -144,32 +144,36 @@ fn resolve_worker_id(explicit: Option<String>) -> String {
     format!("worker-{}", Ulid::generate().to_string().to_lowercase())
 }
 
-fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {
+fn resolve_advertise_endpoint_with_pod_ip(
+    explicit: Option<String>,
+    pod_ip: Option<String>,
+    listen_addr: SocketAddr,
+) -> String {
     if let Some(ep) = explicit
         && !ep.trim().is_empty()
     {
         return ep;
     }
-    if let Ok(pod_ip) = std::env::var("POD_IP")
+    if let Some(pod_ip) = pod_ip
         && !pod_ip.trim().is_empty()
     {
-        return format!("http://{}:{}", pod_ip.trim(), listen_addr.port());
+        return sumex_server::cluster::format_http_endpoint(&pod_ip, listen_addr.port());
     }
-    let ip = if listen_addr.ip().is_unspecified() {
-        "127.0.0.1".to_string()
-    } else {
-        listen_addr.ip().to_string()
-    };
-    format!("http://{ip}:{}", listen_addr.port())
+    sumex_server::cluster::socket_addr_to_http_endpoint(listen_addr)
 }
 
-async fn connect_registry_client(
+fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {
+    resolve_advertise_endpoint_with_pod_ip(explicit, std::env::var("POD_IP").ok(), listen_addr)
+}
+
+async fn connect_registry_client_with_timeout(
     url: &str,
+    rpc_timeout: Duration,
 ) -> Result<
     pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
 > {
-    let channel = Endpoint::from_shared(url.to_string())?
-        .connect_timeout(Duration::from_secs(5))
+    let endpoint = Endpoint::from_shared(url.to_string())?;
+    let channel = sumex_server::cluster::apply_grpc_endpoint_defaults(endpoint, rpc_timeout)
         .connect()
         .await?;
     Ok(
@@ -177,6 +181,14 @@ async fn connect_registry_client(
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
     )
+}
+
+async fn connect_registry_client(
+    url: &str,
+) -> Result<
+    pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
+> {
+    connect_registry_client_with_timeout(url, Duration::from_secs(15)).await
 }
 
 async fn register_with_retry(
@@ -528,6 +540,50 @@ mod tests {
         );
         let fallback = resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap());
         assert!(fallback.ends_with(":50059"));
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(None, None, "[::]:50059".parse().unwrap()),
+            "http://[::1]:50059"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                None,
+                "[2001:db8::9]:50059".parse().unwrap()
+            ),
+            "http://[2001:db8::9]:50059"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("fd00:10:244::5".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://[fd00:10:244::5]:50052"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("[fd00:10:244::5]".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://[fd00:10:244::5]:50052"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("10.42.0.8".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://10.42.0.8:50052"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip(
+                None,
+                Some("   ".into()),
+                "0.0.0.0:50052".parse().unwrap()
+            ),
+            "http://127.0.0.1:50052"
+        );
     }
 
     #[test]
@@ -666,5 +722,106 @@ mod tests {
         let authed_args =
             Args::try_parse_from(["sumex-worker", "--auth-token", "worker-tok"]).unwrap();
         assert_eq!(authed_args.auth_token.as_deref(), Some("worker-tok"));
+    }
+
+    #[tokio::test]
+    async fn connect_registry_client_enforces_rpc_timeout_and_connects_over_ipv6() {
+        struct HungRegistry;
+
+        #[tonic::async_trait]
+        impl pb::worker_registry_service_server::WorkerRegistryService for HungRegistry {
+            async fn register_worker(
+                &self,
+                _request: tonic::Request<pb::RegisterWorkerRequest>,
+            ) -> std::result::Result<tonic::Response<pb::RegisterWorkerResponse>, tonic::Status>
+            {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(tonic::Response::new(pb::RegisterWorkerResponse {
+                    accepted: true,
+                    heartbeat_ttl_ms: 30_000,
+                }))
+            }
+            async fn heartbeat(
+                &self,
+                _request: tonic::Request<pb::HeartbeatRequest>,
+            ) -> std::result::Result<tonic::Response<pb::HeartbeatResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(pb::HeartbeatResponse { ok: true }))
+            }
+            async fn deregister_worker(
+                &self,
+                _request: tonic::Request<pb::DeregisterWorkerRequest>,
+            ) -> std::result::Result<tonic::Response<pb::DeregisterWorkerResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(pb::DeregisterWorkerResponse {
+                    ok: true,
+                }))
+            }
+            async fn fetch_blobs(
+                &self,
+                _request: tonic::Request<pb::FetchBlobsRequest>,
+            ) -> std::result::Result<tonic::Response<pb::FetchBlobsResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(pb::FetchBlobsResponse {
+                    blobs: vec![],
+                }))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+                        HungRegistry,
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let mut client = connect_registry_client_with_timeout(&url, Duration::from_millis(80))
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.register_worker(pb::RegisterWorkerRequest::default()),
+        )
+        .await;
+        assert!(res.is_ok(), "register_worker hung past client timeout");
+        assert!(res.unwrap().is_err());
+
+        // Also verify default connect_registry_client works cleanly (e.g. heartbeat).
+        let mut default_client = connect_registry_client(&url).await.unwrap();
+        let hb = default_client
+            .heartbeat(pb::HeartbeatRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(hb.ok);
+
+        if let Ok(v6_listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let v6_url = format!("http://{}", v6_listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let incoming = tokio_stream::wrappers::TcpListenerStream::new(v6_listener);
+                let _ = Server::builder()
+                    .add_service(
+                        pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+                            HungRegistry,
+                        ),
+                    )
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            let mut v6_client = connect_registry_client(&v6_url).await.unwrap();
+            let v6_hb = v6_client
+                .heartbeat(pb::HeartbeatRequest::default())
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(v6_hb.ok);
+        }
     }
 }
