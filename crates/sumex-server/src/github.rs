@@ -14,6 +14,15 @@ use sumex_policy::AuditActor;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+const MAX_GITHUB_PAGES: usize = 50;
+const MAX_RATE_LIMIT_BACKOFF_MS: u64 = 3_600_000;
+const MAX_PR_COMMENT_CHARS: usize = 65_536;
+const MAX_STICKY_HISTORY_ENTRIES: usize = 10;
+const STICKY_EVIDENCE_MARKER: &str = "<!-- sumex-ci-evidence -->";
+const STICKY_HEAD_PREFIX: &str = "<!-- sumex-ci-head:v1:";
+const STICKY_HISTORY_START: &str = "<!-- sumex-ci-history:start -->";
+const STICKY_HISTORY_END: &str = "<!-- sumex-ci-history:end -->";
+
 #[derive(Debug, Clone)]
 pub struct GitHubAppAuth {
     pub app_id: String,
@@ -44,6 +53,8 @@ pub struct PollerTelemetry {
     pub evaluated_prs: Vec<EvaluatedPrRecord>,
     #[serde(default)]
     pub evaluated_events: Vec<EvaluatedEventRecord>,
+    #[serde(default)]
+    pub rate_limit_until_unix_ms: u64,
     pub last_poll_unix_ms: u64,
 }
 
@@ -73,9 +84,17 @@ struct PollerCursorState {
     #[serde(default)]
     seen_pr_shas: HashSet<(String, String)>,
     #[serde(default)]
+    seen_pr_keys: HashSet<(String, u64, String, String)>,
+    #[serde(default)]
     branch_heads: HashMap<String, String>,
     #[serde(default)]
     seen_tags: HashMap<String, HashSet<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct SumexBotIdentity {
+    logins: Vec<String>,
+    app_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +252,10 @@ pub struct GitHubPoller {
     cursors: RwLock<PollerCursorState>,
     default_branches: RwLock<HashMap<String, String>>,
     installation_tokens: RwLock<HashMap<String, CachedInstallationToken>>,
+    auth_identity: RwLock<Option<SumexBotIdentity>>,
+    repo_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    mirror_locks: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
+    rate_limit_until_ms: RwLock<u64>,
     per_step_checks: bool,
     details_base_url: Option<String>,
     bot_actors: Vec<String>,
@@ -261,7 +284,10 @@ impl GitHubPoller {
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice::<PollerCursorState>(&bytes).ok())
             .unwrap_or_default();
-        let seen_pr_shas = loaded_cursors.seen_pr_shas.clone();
+        let mut seen_pr_shas = loaded_cursors.seen_pr_shas.clone();
+        for (repo, _, head_sha, _) in &loaded_cursors.seen_pr_keys {
+            seen_pr_shas.insert((repo.clone(), head_sha.clone()));
+        }
         Self {
             config,
             engine,
@@ -271,6 +297,10 @@ impl GitHubPoller {
             cursors: RwLock::new(loaded_cursors),
             default_branches: RwLock::new(HashMap::new()),
             installation_tokens: RwLock::new(HashMap::new()),
+            auth_identity: RwLock::new(None),
+            repo_locks: std::sync::Mutex::new(HashMap::new()),
+            mirror_locks: std::sync::Mutex::new(HashMap::new()),
+            rate_limit_until_ms: RwLock::new(0),
             per_step_checks: false,
             details_base_url: None,
             bot_actors: Vec::new(),
@@ -352,6 +382,7 @@ impl GitHubPoller {
                     .send()
                     .await
                     .context("GitHub API GET repo installation failed")?;
+                self.record_rate_limit(resp.status(), resp.headers()).await;
                 if !resp.status().is_success() {
                     let st = resp.status();
                     let body = resp.text().await.unwrap_or_default();
@@ -376,6 +407,7 @@ impl GitHubPoller {
             .send()
             .await
             .context("GitHub API POST installation access_tokens failed")?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -399,6 +431,40 @@ impl GitHubPoller {
         Ok(Some(token))
     }
 
+    /// Returns remaining GitHub API rate-limit backoff duration in milliseconds (`0` when clear).
+    pub async fn rate_limit_remaining_ms(&self) -> u64 {
+        self.rate_limit_until_ms
+            .read()
+            .await
+            .saturating_sub(unix_now_ms())
+    }
+
+    async fn record_rate_limit(&self, status: StatusCode, headers: &reqwest::header::HeaderMap) {
+        let now_ms = unix_now_ms();
+        let Some(until_ms) = compute_rate_limit_until_ms(status, headers, now_ms) else {
+            return;
+        };
+        let mut guard = self.rate_limit_until_ms.write().await;
+        if until_ms > *guard {
+            *guard = until_ms;
+            drop(guard);
+            self.telemetry.write().await.rate_limit_until_unix_ms = until_ms;
+            warn!(
+                backoff_ms = until_ms.saturating_sub(now_ms),
+                %status,
+                "GitHub API rate limit observed; activating backoff"
+            );
+        }
+    }
+
+    async fn ensure_rate_limit_ok(&self) -> Result<()> {
+        let rem = self.rate_limit_remaining_ms().await;
+        if rem > 0 {
+            anyhow::bail!("GitHub API rate-limit backoff active ({rem} ms remaining)");
+        }
+        Ok(())
+    }
+
     /// Spawns the background outbound polling loop (zero inbound ports required).
     pub fn spawn(self: Arc<Self>) {
         tokio::spawn(async move {
@@ -411,8 +477,14 @@ impl GitHubPoller {
             );
             let mut ticker =
                 tokio::time::interval(Duration::from_secs(self.config.poll_interval_secs.max(1)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
+                let rem = self.rate_limit_remaining_ms().await;
+                if rem > 0 {
+                    tokio::time::sleep(Duration::from_millis(rem.min(MAX_RATE_LIMIT_BACKOFF_MS)))
+                        .await;
+                }
                 for repo in &self.config.repos {
                     if let Err(e) = self.poll_repo(repo).await {
                         warn!(repo = %repo, error = %e, "GitHub poll cycle failed");
@@ -422,11 +494,118 @@ impl GitHubPoller {
         });
     }
 
+    fn repo_lock(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.repo_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(repo.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn mirror_lock(&self, repo: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut map = self.mirror_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(repo.to_string())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn resolve_auth_identity(&self, token: Option<&str>) -> Option<SumexBotIdentity> {
+        if let Some(cached) = self.auth_identity.read().await.clone() {
+            return Some(cached);
+        }
+        let api_base = self.config.api_base_url.trim_end_matches('/');
+        if let Some(app) = &self.config.app_auth {
+            let app_id_parsed = app.app_id.parse::<u64>().ok();
+            if let Ok(jwt) = build_app_jwt(&app.app_id, &app.private_key_pem, unix_now_ms() / 1000)
+                && let Ok(resp) = self
+                    .http
+                    .get(format!("{api_base}/app"))
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .bearer_auth(&jwt)
+                    .send()
+                    .await
+            {
+                self.record_rate_limit(resp.status(), resp.headers()).await;
+                if resp.status() == StatusCode::OK
+                    && let Ok(val) = resp.json::<serde_json::Value>().await
+                {
+                    let mut logins = Vec::new();
+                    if let Some(slug) = val
+                        .get("slug")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let sl = slug.to_ascii_lowercase();
+                        logins.push(format!("{sl}[bot]"));
+                        logins.push(sl);
+                    }
+                    let id = SumexBotIdentity {
+                        logins,
+                        app_id: val.get("id").and_then(|v| v.as_u64()).or(app_id_parsed),
+                    };
+                    *self.auth_identity.write().await = Some(id.clone());
+                    return Some(id);
+                }
+            }
+            return Some(SumexBotIdentity {
+                logins: Vec::new(),
+                app_id: app_id_parsed,
+            });
+        }
+
+        let tok = token?;
+        if let Ok(resp) = self
+            .http
+            .get(format!("{api_base}/user"))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(tok)
+            .send()
+            .await
+        {
+            self.record_rate_limit(resp.status(), resp.headers()).await;
+            if resp.status() == StatusCode::OK
+                && let Ok(val) = resp.json::<serde_json::Value>().await
+                && let Some(login) = val
+                    .get("login")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let id = SumexBotIdentity {
+                    logins: vec![login.to_ascii_lowercase()],
+                    app_id: None,
+                };
+                *self.auth_identity.write().await = Some(id.clone());
+                return Some(id);
+            }
+        }
+        None
+    }
+
     pub async fn poll_repo(&self, repo: &str) -> Result<()> {
+        let lock = self.repo_lock(repo);
+        let _repo_guard = lock.lock().await;
+        let rem = self.rate_limit_remaining_ms().await;
+        if rem > 0 {
+            warn!(
+                repo = %repo,
+                remaining_ms = rem,
+                "skipping GitHub poll cycle during active rate-limit backoff"
+            );
+            return Ok(());
+        }
         let token = self.resolve_auth_token(repo).await?;
         self.poll_open_prs(repo, token.as_deref()).await?;
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(());
+        }
         if let Err(e) = self.poll_default_branch(repo, token.as_deref()).await {
             warn!(repo = %repo, error = %e, "GitHub default-branch poll failed");
+        }
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(());
         }
         if let Err(e) = self.poll_release_tags(repo, token.as_deref()).await {
             warn!(repo = %repo, error = %e, "GitHub release tag poll failed");
@@ -434,72 +613,180 @@ impl GitHubPoller {
         Ok(())
     }
 
+    async fn fetch_paginated_json<T: serde::de::DeserializeOwned>(
+        &self,
+        initial_url: &str,
+        token: Option<&str>,
+        if_none_match: Option<&str>,
+        allow_404: bool,
+        count_poll_telemetry: bool,
+    ) -> Result<PaginatedFetch<T>> {
+        let mut items = Vec::new();
+        let mut page1_etag: Option<String> = None;
+        let mut visited = HashSet::new();
+        let mut next_url = Some(initial_url.to_string());
+        let mut page = 0usize;
+        let mut truncated = false;
+
+        while let Some(url) = next_url.take() {
+            if !visited.insert(url.clone()) {
+                warn!(url = %url, "detected cycle in GitHub Link pagination; stopping");
+                truncated = true;
+                break;
+            }
+            if page >= MAX_GITHUB_PAGES {
+                warn!(
+                    url = %url,
+                    limit = MAX_GITHUB_PAGES,
+                    "reached GitHub Link pagination page limit; stopping"
+                );
+                truncated = true;
+                break;
+            }
+            self.ensure_rate_limit_ok().await?;
+
+            let mut req = self
+                .http
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            if page == 0
+                && let Some(etag) = if_none_match
+            {
+                req = req.header("If-None-Match", etag);
+            }
+
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("GitHub API GET {url} failed"))?;
+            if page == 0 && count_poll_telemetry {
+                let mut t = self.telemetry.write().await;
+                t.total_polls += 1;
+                t.last_poll_unix_ms = unix_now_ms();
+            }
+
+            let status = resp.status();
+            self.record_rate_limit(status, resp.headers()).await;
+
+            if page == 0 && status == StatusCode::NOT_MODIFIED {
+                self.telemetry.write().await.not_modified_304_hits += 1;
+                return Ok(PaginatedFetch::NotModified);
+            }
+            if page == 0 && allow_404 && status == StatusCode::NOT_FOUND {
+                return Ok(PaginatedFetch::NotFound);
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("GitHub API {url} returned {status}: {body}");
+            }
+
+            if page == 0 {
+                page1_etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+            }
+            let following = parse_next_link(resp.headers(), &self.config.api_base_url);
+            let page_items: Vec<T> = resp.json().await?;
+            items.extend(page_items);
+            page += 1;
+            next_url = following;
+        }
+
+        Ok(PaginatedFetch::Items {
+            items,
+            etag: page1_etag,
+            truncated,
+        })
+    }
+
     async fn poll_open_prs(&self, repo: &str, token: Option<&str>) -> Result<()> {
         let url = format!(
-            "{}/repos/{}/pulls?state=open&per_page=20",
+            "{}/repos/{}/pulls?state=open&per_page=100",
             self.config.api_base_url.trim_end_matches('/'),
             repo
         );
 
         let etag_key = format!("pulls:{repo}");
-        let mut req = self
-            .http
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(etag) = self.etags.read().await.get(&etag_key) {
-            req = req.header("If-None-Match", etag);
-        }
-
-        let resp = req.send().await.context("GitHub API GET pulls failed")?;
+        let cached_etag = self.etags.read().await.get(&etag_key).cloned();
+        let fetched = match self
+            .fetch_paginated_json::<GhPullRequest>(&url, token, cached_etag.as_deref(), false, true)
+            .await
         {
-            let mut t = self.telemetry.write().await;
-            t.total_polls += 1;
-            t.last_poll_unix_ms = unix_now_ms();
-        }
+            Ok(f) => f,
+            Err(e) => {
+                self.etags.write().await.remove(&etag_key);
+                return Err(e);
+            }
+        };
+        let (prs, response_etag, truncated) = match fetched {
+            PaginatedFetch::NotModified | PaginatedFetch::NotFound => return Ok(()),
+            PaginatedFetch::Items {
+                items,
+                etag,
+                truncated,
+            } => (items, etag, truncated),
+        };
 
-        if resp.status() == StatusCode::NOT_MODIFIED {
-            self.telemetry.write().await.not_modified_304_hits += 1;
-            return Ok(());
-        }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("GitHub API {url} returned {status}: {body}");
-        }
-
-        if let Some(etag) = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from)
-        {
-            self.etags.write().await.insert(etag_key, etag);
-        }
-
-        let prs: Vec<GhPullRequest> = resp.json().await?;
+        let mut all_succeeded = true;
         for pr in prs {
+            let base_sha = pr.base.as_ref().map(|b| b.sha.clone()).unwrap_or_default();
             let key = (repo.to_string(), pr.head.sha.clone());
-            if self.seen_shas.read().await.contains(&key) {
+            let detailed_key = (
+                repo.to_string(),
+                pr.number,
+                pr.head.sha.clone(),
+                base_sha.clone(),
+            );
+            let already_seen = {
+                let seen_shas = self.seen_shas.read().await;
+                if !seen_shas.contains(&key) {
+                    false
+                } else {
+                    let cur = self.cursors.read().await;
+                    if cur.seen_pr_keys.contains(&detailed_key) {
+                        true
+                    } else {
+                        !cur.seen_pr_keys
+                            .iter()
+                            .any(|(r, _, h, _)| r == repo && h == &pr.head.sha)
+                    }
+                }
+            };
+            if already_seen {
                 continue;
             }
-            self.seen_shas.write().await.insert(key);
-            self.persist_cursors().await;
 
-            if let Err(e) = self.process_pr(repo, &pr).await {
-                warn!(
-                    repo = %repo,
-                    pr = pr.number,
-                    sha = %pr.head.sha,
-                    error = %e,
-                    "failed processing PR"
-                );
+            match self.process_pr(repo, &pr).await {
+                Ok(()) => {
+                    self.seen_shas.write().await.insert(key);
+                    self.cursors.write().await.seen_pr_keys.insert(detailed_key);
+                    self.persist_cursors().await;
+                }
+                Err(e) => {
+                    all_succeeded = false;
+                    warn!(
+                        repo = %repo,
+                        pr = pr.number,
+                        sha = %pr.head.sha,
+                        error = %e,
+                        "failed processing PR"
+                    );
+                }
             }
+        }
+
+        if all_succeeded && !truncated {
+            if let Some(etag) = response_etag {
+                self.etags.write().await.insert(etag_key, etag);
+            }
+        } else {
+            self.etags.write().await.remove(&etag_key);
         }
 
         Ok(())
@@ -508,6 +795,9 @@ impl GitHubPoller {
     async fn resolve_default_branch(&self, repo: &str, token: Option<&str>) -> String {
         if let Some(b) = self.default_branches.read().await.get(repo) {
             return b.clone();
+        }
+        if self.rate_limit_remaining_ms().await > 0 {
+            return "main".to_string();
         }
         let url = format!(
             "{}/repos/{}",
@@ -522,18 +812,22 @@ impl GitHubPoller {
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
-        let branch = match req.send().await {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.get("default_branch")
-                        .and_then(|b| b.as_str())
-                        .map(String::from)
-                })
-                .unwrap_or_else(|| "main".to_string()),
-            _ => "main".to_string(),
+        let Ok(resp) = req.send().await else {
+            return "main".to_string();
+        };
+        let status = resp.status();
+        self.record_rate_limit(status, resp.headers()).await;
+        if status != StatusCode::OK {
+            return "main".to_string();
+        }
+        let Some(branch) = resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+            v.get("default_branch")
+                .and_then(|b| b.as_str())
+                .map(str::trim)
+                .filter(|b| !b.is_empty() && is_safe_git_rev(b))
+                .map(String::from)
+        }) else {
+            return "main".to_string();
         };
         self.default_branches
             .write()
@@ -543,7 +837,9 @@ impl GitHubPoller {
     }
 
     async fn poll_default_branch(&self, repo: &str, token: Option<&str>) -> Result<()> {
+        self.ensure_rate_limit_ok().await?;
         let branch = self.resolve_default_branch(repo, token).await;
+        self.ensure_rate_limit_ok().await?;
         let url = format!(
             "{}/repos/{}/branches/{}",
             self.config.api_base_url.trim_end_matches('/'),
@@ -564,41 +860,52 @@ impl GitHubPoller {
         }
 
         let resp = req.send().await.context("GitHub API GET branch failed")?;
-        if resp.status() == StatusCode::NOT_MODIFIED {
+        let status = resp.status();
+        self.record_rate_limit(status, resp.headers()).await;
+        if status == StatusCode::NOT_MODIFIED {
             self.telemetry.write().await.not_modified_304_hits += 1;
             return Ok(());
         }
-        if resp.status() == StatusCode::NOT_FOUND {
+        if status == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        if !resp.status().is_success() {
-            let status = resp.status();
+        if !status.is_success() {
+            self.etags.write().await.remove(&etag_key);
             let body = resp.text().await.unwrap_or_default();
             anyhow::bail!("GitHub API {url} returned {status}: {body}");
         }
-        if let Some(etag) = resp
+        let response_etag = resp
             .headers()
             .get("etag")
             .and_then(|v| v.to_str().ok())
-            .map(String::from)
-        {
-            self.etags.write().await.insert(etag_key, etag);
+            .map(String::from);
+
+        let info: GhBranchInfo = match resp.json().await {
+            Ok(i) => i,
+            Err(e) => {
+                self.etags.write().await.remove(&etag_key);
+                return Err(e.into());
+            }
+        };
+        let sha = info.commit.sha;
+        let prev = self.cursors.read().await.branch_heads.get(repo).cloned();
+        if prev.as_deref() == Some(sha.as_str()) {
+            if let Some(etag) = response_etag {
+                self.etags.write().await.insert(etag_key, etag);
+            }
+            return Ok(());
         }
 
-        let info: GhBranchInfo = resp.json().await?;
-        let sha = info.commit.sha;
-        let prev = {
-            let mut cur = self.cursors.write().await;
-            let prev = cur.branch_heads.get(repo).cloned();
-            if prev.as_deref() == Some(sha.as_str()) {
-                return Ok(());
-            }
-            cur.branch_heads.insert(repo.to_string(), sha.clone());
-            prev
-        };
-        self.persist_cursors().await;
-
         if prev.is_none() && self.config.seed_initial_refs {
+            self.cursors
+                .write()
+                .await
+                .branch_heads
+                .insert(repo.to_string(), sha.clone());
+            self.persist_cursors().await;
+            if let Some(etag) = response_etag {
+                self.etags.write().await.insert(etag_key, etag);
+            }
             info!(
                 repo = %repo,
                 branch = %branch,
@@ -608,60 +915,60 @@ impl GitHubPoller {
             return Ok(());
         }
 
-        if let Err(e) = self
+        match self
             .process_branch_push(repo, &branch, &sha, prev.as_deref())
             .await
         {
-            warn!(repo = %repo, branch = %branch, sha = %sha, error = %e, "failed processing branch push");
+            Ok(()) => {
+                self.cursors
+                    .write()
+                    .await
+                    .branch_heads
+                    .insert(repo.to_string(), sha);
+                self.persist_cursors().await;
+                if let Some(etag) = response_etag {
+                    self.etags.write().await.insert(etag_key, etag);
+                }
+            }
+            Err(e) => {
+                self.etags.write().await.remove(&etag_key);
+                warn!(repo = %repo, branch = %branch, sha = %sha, error = %e, "failed processing branch push");
+            }
         }
         Ok(())
     }
 
     async fn poll_release_tags(&self, repo: &str, token: Option<&str>) -> Result<()> {
         let url = format!(
-            "{}/repos/{}/tags?per_page=20",
+            "{}/repos/{}/tags?per_page=100",
             self.config.api_base_url.trim_end_matches('/'),
             repo
         );
         let etag_key = format!("tags:{repo}");
-        let mut req = self
-            .http
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(etag) = self.etags.read().await.get(&etag_key) {
-            req = req.header("If-None-Match", etag);
-        }
-
-        let resp = req.send().await.context("GitHub API GET tags failed")?;
-        if resp.status() == StatusCode::NOT_MODIFIED {
-            self.telemetry.write().await.not_modified_304_hits += 1;
-            return Ok(());
-        }
-        if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("GitHub API {url} returned {status}: {body}");
-        }
-        if let Some(etag) = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from)
+        let cached_etag = self.etags.read().await.get(&etag_key).cloned();
+        let fetched = match self
+            .fetch_paginated_json::<GhTagInfo>(&url, token, cached_etag.as_deref(), true, false)
+            .await
         {
-            self.etags.write().await.insert(etag_key, etag);
-        }
+            Ok(f) => f,
+            Err(e) => {
+                self.etags.write().await.remove(&etag_key);
+                return Err(e);
+            }
+        };
+        let (tags, response_etag, truncated) = match fetched {
+            PaginatedFetch::NotModified | PaginatedFetch::NotFound => return Ok(()),
+            PaginatedFetch::Items {
+                items,
+                etag,
+                truncated,
+            } => (items, etag, truncated),
+        };
 
-        let tags: Vec<GhTagInfo> = resp.json().await?;
+        let mut seen_in_batch = HashSet::new();
         let v_tags: Vec<GhTagInfo> = tags
             .into_iter()
-            .filter(|t| t.name.starts_with('v'))
+            .filter(|t| t.name.starts_with('v') && seen_in_batch.insert(t.name.clone()))
             .collect();
 
         let seeded_now = {
@@ -676,27 +983,53 @@ impl GitHubPoller {
         };
         if seeded_now {
             self.persist_cursors().await;
+            if !truncated && let Some(etag) = response_etag {
+                self.etags.write().await.insert(etag_key, etag);
+            }
             info!(repo = %repo, count = v_tags.len(), "seeded existing release tags without retroactive runs");
             return Ok(());
         }
 
+        let mut all_succeeded = true;
         for tag in v_tags {
-            let already_seen = {
-                let mut cur = self.cursors.write().await;
-                let set = cur.seen_tags.entry(repo.to_string()).or_default();
-                !set.insert(tag.name.clone())
-            };
+            let already_seen = self
+                .cursors
+                .read()
+                .await
+                .seen_tags
+                .get(repo)
+                .is_some_and(|set| set.contains(&tag.name));
             if already_seen {
                 continue;
             }
-            self.persist_cursors().await;
 
-            if let Err(e) = self
+            match self
                 .process_release_tag(repo, &tag.name, &tag.commit.sha)
                 .await
             {
-                warn!(repo = %repo, tag = %tag.name, sha = %tag.commit.sha, error = %e, "failed processing release tag");
+                Ok(()) => {
+                    self.cursors
+                        .write()
+                        .await
+                        .seen_tags
+                        .entry(repo.to_string())
+                        .or_default()
+                        .insert(tag.name);
+                    self.persist_cursors().await;
+                }
+                Err(e) => {
+                    all_succeeded = false;
+                    warn!(repo = %repo, tag = %tag.name, sha = %tag.commit.sha, error = %e, "failed processing release tag");
+                }
             }
+        }
+
+        if all_succeeded && !truncated {
+            if let Some(etag) = response_etag {
+                self.etags.write().await.insert(etag_key, etag);
+            }
+        } else {
+            self.etags.write().await.remove(&etag_key);
         }
 
         Ok(())
@@ -768,12 +1101,6 @@ impl GitHubPoller {
         let (mirror_path, unified_diff, trusted_pipeline_ts) = match prep_res {
             Ok(pair) => pair,
             Err(e) => {
-                // Allow retry on next poll if mirror fetch or PR diff computation failed transiently
-                self.seen_shas
-                    .write()
-                    .await
-                    .remove(&(repo.to_string(), pr.head.sha.clone()));
-                self.persist_cursors().await;
                 self.report_runner_error(
                     repo,
                     pr.number,
@@ -853,27 +1180,13 @@ impl GitHubPoller {
                     )
                     .await;
 
-                let (gh_state, desc) = if res.state == "PASSED" {
-                    (
-                        "success",
-                        format!(
-                            "Passed in {}ms ({:?}) | SLSA {}",
-                            res.patch_to_feedback_ms,
-                            res.policy.decision,
-                            &res.provenance_cas_hash[..res.provenance_cas_hash.len().min(19)]
-                        ),
-                    )
-                } else {
-                    ("failure", build_overall_failure_desc(&res))
-                };
-
                 let _ = self
-                    .post_commit_status(
+                    .post_run_commit_status(
                         repo,
                         &pr.head.sha,
                         "Sumex CI",
-                        gh_state,
-                        &truncate(&desc, 138),
+                        &res,
+                        "Passed",
                         evidence_url.as_deref(),
                     )
                     .await;
@@ -926,6 +1239,12 @@ impl GitHubPoller {
         sha: &str,
         prev_sha: Option<&str>,
     ) -> Result<()> {
+        if !is_safe_git_rev(branch) {
+            anyhow::bail!("unsafe branch name '{branch}' for {repo}");
+        }
+        if !is_safe_git_rev(sha) {
+            anyhow::bail!("unsafe branch head revision '{sha}' for {repo}");
+        }
         info!(
             repo = %repo,
             branch = %branch,
@@ -968,14 +1287,6 @@ impl GitHubPoller {
         ) {
             Ok(p) => p,
             Err(e) => {
-                let mut cur = self.cursors.write().await;
-                if let Some(prev) = prev_sha {
-                    cur.branch_heads.insert(repo.to_string(), prev.to_string());
-                } else {
-                    cur.branch_heads.remove(repo);
-                }
-                drop(cur);
-                self.persist_cursors().await;
                 let full_err =
                     sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token.as_deref());
                 let _ = self
@@ -986,7 +1297,7 @@ impl GitHubPoller {
                         check_run_id,
                         "failure",
                         serde_json::json!({
-                            "title": format!("Sumex CI/CD — Runner Error ({branch})"),
+                            "title": truncate(&format!("Sumex CI/CD — Runner Error ({branch})"), 255),
                             "summary": truncate(&full_err, 500),
                         }),
                     )
@@ -1004,6 +1315,19 @@ impl GitHubPoller {
                 return Err(e);
             }
         };
+
+        let unified_diff =
+            match prev_sha.filter(|p| !p.is_empty() && *p != sha && is_safe_git_rev(p)) {
+                Some(prev) => self.compute_branch_push_diff(
+                    repo,
+                    branch,
+                    &mirror_path,
+                    prev,
+                    sha,
+                    token.as_deref(),
+                ),
+                None => String::new(),
+            };
 
         let actor = AuditActor {
             kind: "HUMAN".into(),
@@ -1023,13 +1347,13 @@ impl GitHubPoller {
                 PatchSubmission {
                     repo_id: mirror_path.to_string_lossy().to_string(),
                     base_commit: sha.to_string(),
-                    unified_diff: String::new(),
+                    unified_diff,
                     extra_files: vec![],
                     actor,
                     target_steps: vec![],
                     stages: vec![Stage::PrePr, Stage::PostMerge],
                     speculative_queue: false,
-                    preapplied_diff: false,
+                    preapplied_diff: true,
                 },
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),
@@ -1051,7 +1375,7 @@ impl GitHubPoller {
                         check_run_id,
                         "failure",
                         serde_json::json!({
-                            "title": format!("Sumex CI/CD — Runner Error ({branch})"),
+                            "title": truncate(&format!("Sumex CI/CD — Runner Error ({branch})"), 255),
                             "summary": truncate(&full_err, 500),
                         }),
                     )
@@ -1086,27 +1410,13 @@ impl GitHubPoller {
             .ok()
             .flatten();
 
-        let (gh_state, desc) = if res.state == "PASSED" {
-            (
-                "success",
-                format!(
-                    "Branch CI/CD passed in {}ms ({:?}) | SLSA {}",
-                    res.patch_to_feedback_ms,
-                    res.policy.decision,
-                    &res.provenance_cas_hash[..res.provenance_cas_hash.len().min(19)]
-                ),
-            )
-        } else {
-            ("failure", build_overall_failure_desc(&res))
-        };
-
         let _ = self
-            .post_commit_status(
+            .post_run_commit_status(
                 repo,
                 sha,
                 "Sumex CI",
-                gh_state,
-                &truncate(&desc, 138),
+                &res,
+                "Branch CI/CD passed",
                 check_url.as_deref(),
             )
             .await;
@@ -1138,24 +1448,21 @@ impl GitHubPoller {
     }
 
     async fn process_release_tag(&self, repo: &str, tag: &str, sha: &str) -> Result<()> {
+        if !is_safe_git_rev(tag) {
+            anyhow::bail!("unsafe git tag '{tag}' for {repo}");
+        }
+        if !is_safe_git_rev(sha) {
+            anyhow::bail!("unsafe git revision '{sha}' for {repo} tag {tag}");
+        }
         let token = self.resolve_auth_token(repo).await.ok().flatten();
         let refspec = format!("+refs/tags/{tag}:refs/sumex/tag-{tag}");
-        let mirror_path = match self.sync_repo_mirror_ref(
+        let mirror_path = self.sync_repo_mirror_ref(
             repo,
             Some(&refspec),
             sha,
             &format!("tag {tag}"),
             token.as_deref(),
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(set) = self.cursors.write().await.seen_tags.get_mut(repo) {
-                    set.remove(tag);
-                }
-                self.persist_cursors().await;
-                return Err(e);
-            }
-        };
+        )?;
 
         if !repo_commit_has_release_stage(&mirror_path, sha) {
             info!(repo = %repo, tag = %tag, "skipping tag without release-stage steps in .sumex/pipeline.ts");
@@ -1236,7 +1543,7 @@ impl GitHubPoller {
                         check_run_id,
                         "failure",
                         serde_json::json!({
-                            "title": format!("Sumex Release — Runner Error ({tag})"),
+                            "title": truncate(&format!("Sumex Release — Runner Error ({tag})"), 255),
                             "summary": truncate(&full_err, 500),
                         }),
                     )
@@ -1271,26 +1578,13 @@ impl GitHubPoller {
             .ok()
             .flatten();
 
-        let (gh_state, desc) = if res.state == "PASSED" {
-            (
-                "success",
-                format!(
-                    "Release {tag} passed in {}ms | SLSA {}",
-                    res.patch_to_feedback_ms,
-                    &res.provenance_cas_hash[..res.provenance_cas_hash.len().min(19)]
-                ),
-            )
-        } else {
-            ("failure", build_overall_failure_desc(&res))
-        };
-
         let _ = self
-            .post_commit_status(
+            .post_run_commit_status(
                 repo,
                 sha,
                 "Sumex Release",
-                gh_state,
-                &truncate(&desc, 138),
+                &res,
+                &format!("Release {tag} passed"),
                 check_url.as_deref(),
             )
             .await;
@@ -1337,7 +1631,7 @@ impl GitHubPoller {
                 check_run_id,
                 "failure",
                 serde_json::json!({
-                    "title": format!("Sumex CI — Runner Error (PR #{pr_number})"),
+                    "title": truncate(&format!("Sumex CI — Runner Error (PR #{pr_number})"), 255),
                     "summary": truncate(&full_err, 500),
                     "text": truncate(&md, 60000),
                 }),
@@ -1381,21 +1675,65 @@ impl GitHubPoller {
         label: &str,
         token: Option<&str>,
     ) -> Result<PathBuf> {
+        if !is_safe_repo_slug(repo) {
+            anyhow::bail!("unsafe repository slug '{repo}'");
+        }
+        if !is_safe_git_rev(head_sha) {
+            anyhow::bail!("unsafe git revision '{head_sha}' for {repo} {label}");
+        }
+        if let Some(rf) = refspec
+            && !is_safe_refspec(rf)
+        {
+            anyhow::bail!("unsafe git refspec '{rf}' for {repo} {label}");
+        }
+
+        let lock = self.mirror_lock(repo);
+        let _mirror_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
         std::fs::create_dir_all(&self.config.mirrors_dir)?;
         let safe_name = repo.replace('/', "__");
         let mirror_dir = self.config.mirrors_dir.join(format!("{safe_name}.git"));
         let clean_url = build_clean_remote_url(&self.config.git_clone_base_url, repo);
+        if clean_url.starts_with('-') {
+            anyhow::bail!("unsafe git remote url for {repo}");
+        }
         let askpass = GitAskPassGuard::for_remote(&clean_url, token)?;
 
+        if mirror_dir.exists() && !is_valid_git_mirror(&mirror_dir) {
+            warn!(
+                repo = %repo,
+                path = %mirror_dir.display(),
+                "removing partial or corrupted git mirror before cloning"
+            );
+            std::fs::remove_dir_all(&mirror_dir).with_context(|| {
+                format!(
+                    "failed removing corrupted mirror directory {}",
+                    mirror_dir.display()
+                )
+            })?;
+        }
+
         if !mirror_dir.exists() {
+            // Stage clone inside a non-`.git` temp directory so `PipelineScheduler` never observes a partial clone.
+            let staging_dir = tempfile::Builder::new()
+                .prefix(".staging-clone-")
+                .tempdir_in(&self.config.mirrors_dir)
+                .context("failed to create staging clone directory")?;
+            let staging_repo = staging_dir.path().join("repo");
             let out = build_git_network_command(None, askpass.as_ref())
-                .args(["clone", "--quiet", "--no-checkout", &clean_url])
-                .arg(&mirror_dir)
+                .args(["clone", "--quiet", "--no-checkout", "--", &clean_url])
+                .arg(&staging_repo)
                 .output()?;
             if !out.status.success() {
                 let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets, token);
                 anyhow::bail!("git clone failed for {repo}: {err_msg}");
             }
+            std::fs::rename(&staging_repo, &mirror_dir).with_context(|| {
+                format!(
+                    "failed to move staged git mirror into {}",
+                    mirror_dir.display()
+                )
+            })?;
         }
 
         // Strip any legacy baked credentials from `origin` in `.git/config`
@@ -1405,14 +1743,21 @@ impl GitHubPoller {
             .output();
 
         // Incremental fetch using clean URL + ephemeral GIT_ASKPASS (never tokens in CLI args or `.git/config`)
+        let commit_obj = format!("{head_sha}^{{commit}}");
         let mut fetched_primary = false;
         let mut last_stderr = Vec::new();
         if let Some(rf) = refspec {
             let fetch_ref = build_git_network_command(Some(&mirror_dir), askpass.as_ref())
-                .args(["fetch", "--quiet", &clean_url, rf])
+                .args(["fetch", "--quiet", "--force", "--", &clean_url, rf])
                 .output()?;
             if fetch_ref.status.success() {
-                fetched_primary = true;
+                let quick_verify = Command::new("git")
+                    .args(["cat-file", "-e", "--", &commit_obj])
+                    .current_dir(&mirror_dir)
+                    .output()?;
+                if quick_verify.status.success() {
+                    fetched_primary = true;
+                }
             } else {
                 last_stderr = fetch_ref.stderr;
             }
@@ -1420,7 +1765,7 @@ impl GitHubPoller {
 
         if !fetched_primary {
             let fetch_sha = build_git_network_command(Some(&mirror_dir), askpass.as_ref())
-                .args(["fetch", "--quiet", &clean_url, head_sha])
+                .args(["fetch", "--quiet", "--force", "--", &clean_url, head_sha])
                 .output()?;
             if !fetch_sha.status.success() {
                 last_stderr = fetch_sha.stderr;
@@ -1429,6 +1774,8 @@ impl GitHubPoller {
                 .args([
                     "fetch",
                     "--quiet",
+                    "--force",
+                    "--",
                     &clean_url,
                     "+refs/heads/*:refs/remotes/origin/*",
                 ])
@@ -1437,16 +1784,15 @@ impl GitHubPoller {
                 last_stderr = fetch_heads.stderr;
             }
             let fetch_tags = build_git_network_command(Some(&mirror_dir), askpass.as_ref())
-                .args(["fetch", "--quiet", "--tags", &clean_url])
+                .args(["fetch", "--quiet", "--force", "--tags", "--", &clean_url])
                 .output()?;
             if !fetch_tags.status.success() && last_stderr.is_empty() {
                 last_stderr = fetch_tags.stderr;
             }
         }
 
-        let commit_obj = format!("{head_sha}^{{commit}}");
         let verify = Command::new("git")
-            .args(["cat-file", "-e", &commit_obj])
+            .args(["cat-file", "-e", "--", &commit_obj])
             .current_dir(&mirror_dir)
             .output()?;
         if !verify.status.success() {
@@ -1455,6 +1801,56 @@ impl GitHubPoller {
         }
 
         Ok(mirror_dir)
+    }
+
+    fn compute_branch_push_diff(
+        &self,
+        repo: &str,
+        branch: &str,
+        mirror_dir: &Path,
+        prev_sha: &str,
+        head_sha: &str,
+        token: Option<&str>,
+    ) -> String {
+        if !is_safe_git_rev(prev_sha) || !is_safe_git_rev(head_sha) {
+            return String::new();
+        }
+        let _ = self.ensure_commit_in_mirror(
+            repo,
+            mirror_dir,
+            prev_sha,
+            (!branch.is_empty()).then_some(branch),
+            token,
+        );
+        let lock = self.mirror_lock(repo);
+        let _mirror_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let commit_obj = format!("{prev_sha}^{{commit}}");
+        let has_prev = Command::new("git")
+            .args(["cat-file", "-e", "--", &commit_obj])
+            .current_dir(mirror_dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_prev {
+            return String::new();
+        }
+        let range = format!("{prev_sha}..{head_sha}");
+        if let Ok(out) = Command::new("git")
+            .args(["diff", &range, "--"])
+            .current_dir(mirror_dir)
+            .output()
+            && out.status.success()
+        {
+            return String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+        if let Ok(fallback) = Command::new("git")
+            .args(["diff", prev_sha, head_sha, "--"])
+            .current_dir(mirror_dir)
+            .output()
+            && fallback.status.success()
+        {
+            return String::from_utf8_lossy(&fallback.stdout).into_owned();
+        }
+        String::new()
     }
 
     fn ensure_commit_in_mirror(
@@ -1468,9 +1864,11 @@ impl GitHubPoller {
         if !is_safe_git_rev(sha) {
             anyhow::bail!("unsafe git revision '{sha}' for {repo}");
         }
+        let lock = self.mirror_lock(repo);
+        let _mirror_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let commit_obj = format!("{sha}^{{commit}}");
         let check = Command::new("git")
-            .args(["cat-file", "-e", &commit_obj])
+            .args(["cat-file", "-e", "--", &commit_obj])
             .current_dir(mirror_dir)
             .output()?;
         if check.status.success() {
@@ -1478,24 +1876,27 @@ impl GitHubPoller {
         }
 
         let clean_url = build_clean_remote_url(&self.config.git_clone_base_url, repo);
+        if clean_url.starts_with('-') {
+            anyhow::bail!("unsafe git remote url for {repo}");
+        }
         let askpass = GitAskPassGuard::for_remote(&clean_url, token)?;
         let mut last_stderr = Vec::new();
         let fetch_sha = build_git_network_command(Some(mirror_dir), askpass.as_ref())
-            .args(["fetch", "--quiet", &clean_url, sha])
+            .args(["fetch", "--quiet", "--force", "--", &clean_url, sha])
             .output()?;
         if !fetch_sha.status.success() {
             last_stderr = fetch_sha.stderr;
             if let Some(branch) = git_ref.filter(|r| is_safe_git_rev(r)) {
                 let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
                 let fetch_branch = build_git_network_command(Some(mirror_dir), askpass.as_ref())
-                    .args(["fetch", "--quiet", &clean_url, &refspec])
+                    .args(["fetch", "--quiet", "--force", "--", &clean_url, &refspec])
                     .output()?;
                 if !fetch_branch.status.success() {
                     last_stderr = fetch_branch.stderr;
                 }
             }
             let recheck = Command::new("git")
-                .args(["cat-file", "-e", &commit_obj])
+                .args(["cat-file", "-e", "--", &commit_obj])
                 .current_dir(mirror_dir)
                 .output()?;
             if !recheck.status.success() {
@@ -1503,6 +1904,8 @@ impl GitHubPoller {
                     .args([
                         "fetch",
                         "--quiet",
+                        "--force",
+                        "--",
                         &clean_url,
                         "+refs/heads/*:refs/remotes/origin/*",
                     ])
@@ -1514,7 +1917,7 @@ impl GitHubPoller {
         }
 
         let verify = Command::new("git")
-            .args(["cat-file", "-e", &commit_obj])
+            .args(["cat-file", "-e", "--", &commit_obj])
             .current_dir(mirror_dir)
             .output()?;
         if !verify.status.success() {
@@ -1550,7 +1953,7 @@ impl GitHubPoller {
 
         let range = format!("{}...{}", base.sha, pr.head.sha);
         let out = Command::new("git")
-            .args(["diff", &range])
+            .args(["diff", &range, "--"])
             .current_dir(mirror_dir)
             .output()
             .context("failed to spawn git diff for PR")?;
@@ -1560,7 +1963,7 @@ impl GitHubPoller {
 
         // Unrelated histories have no merge-base for `A...B`; fall back to direct `A` vs `B`.
         let fallback = Command::new("git")
-            .args(["diff", &base.sha, &pr.head.sha])
+            .args(["diff", &base.sha, &pr.head.sha, "--"])
             .current_dir(mirror_dir)
             .output()
             .context("failed to spawn fallback git diff for PR")?;
@@ -1572,6 +1975,27 @@ impl GitHubPoller {
             "git diff failed for PR #{} ({range}) in {repo}: {err_msg}",
             pr.number
         )
+    }
+
+    async fn post_run_commit_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        res: &crate::engine::RunResult,
+        passed_prefix: &str,
+        target_url: Option<&str>,
+    ) -> Result<()> {
+        let (gh_state, desc) = commit_status_for_run(res, passed_prefix);
+        self.post_commit_status(
+            repo,
+            sha,
+            context,
+            gh_state,
+            &truncate(&desc, 138),
+            target_url,
+        )
+        .await
     }
 
     async fn post_commit_status(
@@ -1623,6 +2047,7 @@ impl GitHubPoller {
         }
 
         let resp = req.send().await?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -1645,9 +2070,21 @@ impl GitHubPoller {
         res: &crate::engine::RunResult,
         ref_label: &str,
     ) -> String {
-        let icon = if res.state == "PASSED" { "✅" } else { "❌" };
+        let icon = if res.state == "PASSED"
+            && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
+        {
+            "⚠️"
+        } else if res.state == "PASSED" {
+            "✅"
+        } else {
+            "❌"
+        };
+        let head_entry = sticky_entry_for_run_result(res);
         let mut md = String::new();
-        md.push_str("<!-- sumex-ci-evidence -->\n");
+        md.push_str(STICKY_EVIDENCE_MARKER);
+        md.push('\n');
+        md.push_str(&encode_sticky_head_tag(&head_entry));
+        md.push('\n');
         md.push_str(&format!(
             "### {icon} Sumex CI — {ref_label} (`{}`)\n\n",
             res.state
@@ -1705,7 +2142,7 @@ impl GitHubPoller {
                 {
                     let tail = tail_non_empty_lines(raw_log, 25);
                     if !tail.is_empty() {
-                        md.push_str(&format!("\n```text\n{tail}\n```\n"));
+                        md.push_str(&format!("\n{}\n", fenced_code_block("text", &tail)));
                     }
                 }
             }
@@ -1738,9 +2175,10 @@ impl GitHubPoller {
                     }
                 })
                 .unwrap_or_else(|| "(log not found in CAS)".to_string());
+            let block = fenced_code_block("text", &log_text);
             md.push_str(&format!(
-                "\n<details>\n<summary><strong>{}</strong> — {} ({} ms, cache: {})</summary>\n\n```text\n{}\n```\n\n</details>\n",
-                s.step_id, s.state, s.duration_ms, s.cache_hit, log_text
+                "\n<details>\n<summary><strong>{}</strong> — {} ({} ms, cache: {})</summary>\n\n{}\n\n</details>\n",
+                s.step_id, s.state, s.duration_ms, s.cache_hit, block
             ));
         }
         md
@@ -1756,70 +2194,88 @@ impl GitHubPoller {
             return Ok(None);
         }
         let list_url = format!(
-            "{}/repos/{}/issues/{}/comments?per_page=30",
+            "{}/repos/{}/issues/{}/comments?per_page=100",
             self.config.api_base_url.trim_end_matches('/'),
             repo,
             pr_number
         );
         let token = self.resolve_auth_token(repo).await.ok().flatten();
-        let mut req = self
-            .http
-            .get(&list_url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = &token {
-            req = req.bearer_auth(tok);
-        }
-
-        let mut existing_id: Option<u64> = None;
-        if let Ok(resp) = req.send().await
-            && let Ok(comments) = resp.json::<Vec<serde_json::Value>>().await
+        let identity = self.resolve_auth_identity(token.as_deref()).await;
+        let is_app_auth = self.config.app_auth.is_some();
+        let mut existing_comment: Option<(u64, String)> = None;
+        if let Ok(PaginatedFetch::Items {
+            items: comments, ..
+        }) = self
+            .fetch_paginated_json::<serde_json::Value>(
+                &list_url,
+                token.as_deref(),
+                None,
+                true,
+                false,
+            )
+            .await
         {
             for c in comments {
-                if c.get("body")
-                    .and_then(|b| b.as_str())
-                    .map(|b| b.contains("<!-- sumex-ci-evidence -->"))
-                    .unwrap_or(false)
+                if is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
+                    && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
                 {
-                    existing_id = c.get("id").and_then(|i| i.as_u64());
+                    let old_body = c
+                        .get("body")
+                        .and_then(|b| b.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    existing_comment = Some((cid, old_body));
                     break;
                 }
             }
         }
 
-        let (method, url) = if let Some(cid) = existing_id {
-            (
-                reqwest::Method::PATCH,
-                format!(
-                    "{}/repos/{}/issues/comments/{}",
-                    self.config.api_base_url.trim_end_matches('/'),
-                    repo,
-                    cid
-                ),
-            )
-        } else {
-            (
-                reqwest::Method::POST,
-                format!(
-                    "{}/repos/{}/issues/{}/comments",
-                    self.config.api_base_url.trim_end_matches('/'),
-                    repo,
-                    pr_number
-                ),
-            )
-        };
+        let api_base = self.config.api_base_url.trim_end_matches('/');
+        let post_url = format!("{api_base}/repos/{repo}/issues/{pr_number}/comments");
 
+        if let Some((cid, old_body)) = existing_comment {
+            let patch_body = compose_sticky_pr_comment(Some(&old_body), body_md);
+            let patch_url = format!("{api_base}/repos/{repo}/issues/comments/{cid}");
+            let mut preq = self
+                .http
+                .patch(&patch_url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .json(&serde_json::json!({ "body": patch_body }));
+            if let Some(tok) = &token {
+                preq = preq.bearer_auth(tok);
+            }
+            let resp = preq.send().await?;
+            let st = resp.status();
+            self.record_rate_limit(st, resp.headers()).await;
+            if st.is_success() {
+                let val: serde_json::Value = resp.json().await?;
+                return Ok(val
+                    .get("html_url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from));
+            }
+            let txt = resp.text().await.unwrap_or_default();
+            if st != StatusCode::FORBIDDEN && st != StatusCode::NOT_FOUND {
+                warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, body = %txt, "failed to PATCH PR evidence comment");
+                return Ok(None);
+            }
+            warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment denied/missing; falling back to POST");
+        }
+
+        let post_body = compose_sticky_pr_comment(None, body_md);
         let mut wreq = self
             .http
-            .request(method, &url)
+            .post(&post_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&serde_json::json!({ "body": body_md }));
+            .json(&serde_json::json!({ "body": post_body }));
         if let Some(tok) = &token {
             wreq = wreq.bearer_auth(tok);
         }
 
         let resp = wreq.send().await?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
@@ -1899,12 +2355,7 @@ impl GitHubPoller {
 
     async fn create_check_run_ext(
         &self,
-        repo: &str,
-        check_name: &str,
-        sha: &str,
-        status: &str,
-        details_url: Option<&str>,
-        output: serde_json::Value,
+        params: CreateCheckRunParams<'_>,
     ) -> Option<(u64, Option<String>)> {
         if self.config.dry_run_status {
             return None;
@@ -1912,15 +2363,18 @@ impl GitHubPoller {
         let url = format!(
             "{}/repos/{}/check-runs",
             self.config.api_base_url.trim_end_matches('/'),
-            repo
+            params.repo
         );
         let mut body = serde_json::json!({
-            "name": check_name,
-            "head_sha": sha,
-            "status": status,
-            "output": output,
+            "name": params.check_name,
+            "head_sha": params.sha,
+            "status": params.status,
+            "output": clamp_check_run_output(params.output),
         });
-        if let Some(durl) = details_url {
+        if let Some(conc) = params.conclusion {
+            body["conclusion"] = serde_json::Value::String(conc.to_string());
+        }
+        if let Some(durl) = params.details_url {
             body["details_url"] = serde_json::Value::String(durl.to_string());
         }
         let mut req = self
@@ -1929,10 +2383,11 @@ impl GitHubPoller {
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .json(&body);
-        if let Some(tok) = self.resolve_auth_token(repo).await.ok().flatten() {
+        if let Some(tok) = self.resolve_auth_token(params.repo).await.ok().flatten() {
             req = req.bearer_auth(tok);
         }
         let resp = req.send().await.ok()?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             return None;
         }
@@ -1962,7 +2417,7 @@ impl GitHubPoller {
         let mut body = serde_json::json!({
             "name": patch.check_name,
             "status": patch.status,
-            "output": patch.output,
+            "output": clamp_check_run_output(patch.output),
         });
         if let Some(conc) = patch.conclusion {
             body["conclusion"] = serde_json::Value::String(conc.to_string());
@@ -1980,6 +2435,7 @@ impl GitHubPoller {
             req = req.bearer_auth(tok);
         }
         let resp = req.send().await.ok()?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             return None;
         }
@@ -2031,11 +2487,19 @@ impl GitHubPoller {
                 truncate(&spec.command.join(" "), 240)
             };
             let output = serde_json::json!({
-                "title": format!("Queued — {}", spec.id),
+                "title": truncate(&format!("Queued — {}", spec.id), 255),
                 "summary": format!("Waiting for upstream DAG waves...\n\n- **Command:** `{cmd_preview}`\n- **Stage:** `{}`", spec.stage.as_str()),
             });
             match self
-                .create_check_run_ext(repo, &check_name, sha, "queued", None, output)
+                .create_check_run_ext(CreateCheckRunParams {
+                    repo,
+                    check_name: &check_name,
+                    sha,
+                    status: "queued",
+                    conclusion: None,
+                    details_url: None,
+                    output,
+                })
                 .await
             {
                 Some((id, url)) => {
@@ -2075,7 +2539,7 @@ impl GitHubPoller {
                                 .map(|s| truncate(&s.command.join(" "), 240))
                                 .unwrap_or_else(|| "-".to_string());
                             let output = serde_json::json!({
-                                "title": format!("Running on {}...", started.runner_backend),
+                                "title": truncate(&format!("Running on {}...", started.runner_backend), 255),
                                 "summary": format!("Executing `{}` on `{}`...\n\n- **Command:** `{cmd_line}`", started.step_id, started.runner_backend),
                             });
                             let durl =
@@ -2123,7 +2587,7 @@ impl GitHubPoller {
                         let durl = self.details_url_for(run_id.as_deref(), Some(&sid));
 
                         if let Some((check_id, prev_url)) = step_checks.get(&sid) {
-                            let url = self
+                            if let Some(maybe_url) = self
                                 .patch_check_run_ext(
                                     repo,
                                     CheckRunPatch {
@@ -2136,24 +2600,26 @@ impl GitHubPoller {
                                     },
                                 )
                                 .await
-                                .flatten()
-                                .or_else(|| prev_url.clone());
-                            if let Some(u) = url {
-                                step_urls.insert(sid.clone(), u);
+                            {
+                                step_urls.insert(
+                                    sid.clone(),
+                                    maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
+                                );
                             }
-                        } else if let Some((_, Some(u))) = self
-                            .create_check_run_ext(
+                        } else if let Some((_, maybe_url)) = self
+                            .create_check_run_ext(CreateCheckRunParams {
                                 repo,
-                                &check_name,
+                                check_name: &check_name,
                                 sha,
-                                "completed",
-                                durl.as_deref(),
+                                status: "completed",
+                                conclusion: Some(conclusion),
+                                details_url: durl.as_deref(),
                                 output,
-                            )
+                            })
                             .await
                         {
                             // Fallback creation when pipeline changed dynamically on commit
-                            step_urls.insert(sid.clone(), u);
+                            step_urls.insert(sid.clone(), maybe_url.unwrap_or_default());
                         }
                         completed_steps.insert(sid);
                     }
@@ -2192,7 +2658,7 @@ impl GitHubPoller {
             }
             let check_name = format!("{check_prefix} / {sid}");
             let durl = self.details_url_for(run_id.as_deref(), Some(sid));
-            let url = self
+            if let Some(maybe_url) = self
                 .patch_check_run_ext(
                     repo,
                     CheckRunPatch {
@@ -2202,16 +2668,17 @@ impl GitHubPoller {
                         conclusion: Some(unreached_conc),
                         details_url: durl.as_deref(),
                         output: serde_json::json!({
-                            "title": unreached_title,
+                            "title": truncate(unreached_title, 255),
                             "summary": unreached_summary,
                         }),
                     },
                 )
                 .await
-                .flatten()
-                .or_else(|| prev_url.clone());
-            if let Some(u) = url {
-                step_urls.insert(sid.clone(), u);
+            {
+                step_urls.insert(
+                    sid.clone(),
+                    maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
+                );
             }
         }
 
@@ -2226,17 +2693,18 @@ impl GitHubPoller {
         title: &str,
         summary: &str,
     ) -> Option<u64> {
-        self.create_check_run_ext(
+        self.create_check_run_ext(CreateCheckRunParams {
             repo,
             check_name,
             sha,
-            "in_progress",
-            None,
-            serde_json::json!({
-                "title": truncate(title, 250),
+            status: "in_progress",
+            conclusion: None,
+            details_url: None,
+            output: serde_json::json!({
+                "title": truncate(title, 255),
                 "summary": truncate(summary, 500),
             }),
-        )
+        })
         .await
         .map(|(id, _)| {
             info!(repo = %repo, sha = %sha, check_run_id = id, check_name, "started in-progress GitHub Check Run");
@@ -2253,15 +2721,11 @@ impl GitHubPoller {
         res: &crate::engine::RunResult,
         evidence_md: &str,
     ) -> Result<Option<String>> {
-        let conclusion = if res.state == "PASSED" {
-            "success"
-        } else {
-            "failure"
-        };
+        let (conclusion, title, summary) = check_run_verdict_for_run(res);
         let annotations = build_check_run_annotations(&res.diagnostics);
         let mut output = serde_json::json!({
-            "title": format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
-            "summary": format!("Run `{}` | SLSA `{}`", res.run_id, res.provenance_cas_hash),
+            "title": truncate(&title, 255),
+            "summary": truncate(&summary, 60000),
             "text": truncate(evidence_md, 60000),
         });
         if !annotations.is_empty() {
@@ -2335,19 +2799,20 @@ impl GitHubPoller {
         }
 
         if let Some((_, html_url)) = self
-            .create_check_run_ext(
-                params.repo,
-                params.check_name,
-                params.sha,
-                "completed",
-                params.details_url,
-                serde_json::json!({
+            .create_check_run_ext(CreateCheckRunParams {
+                repo: params.repo,
+                check_name: params.check_name,
+                sha: params.sha,
+                status: "completed",
+                conclusion: Some(params.conclusion),
+                details_url: params.details_url,
+                output: serde_json::json!({
                     "title": params.output.get("title").cloned().unwrap_or_else(|| serde_json::json!(params.check_name)),
                     "summary": params.output.get("summary").cloned().unwrap_or_else(|| serde_json::json!(params.conclusion)),
                     "text": params.output.get("text").cloned().unwrap_or_else(|| serde_json::json!("")),
                     "annotations": params.output.get("annotations").cloned().unwrap_or_else(|| serde_json::json!([])),
                 }),
-            )
+            })
             .await
         {
             info!(
@@ -2360,6 +2825,144 @@ impl GitHubPoller {
         }
         Ok(None)
     }
+}
+
+enum PaginatedFetch<T> {
+    NotModified,
+    NotFound,
+    Items {
+        items: Vec<T>,
+        etag: Option<String>,
+        truncated: bool,
+    },
+}
+
+fn compute_rate_limit_until_ms(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    now_ms: u64,
+) -> Option<u64> {
+    if (status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::SERVICE_UNAVAILABLE)
+        && let Some(secs) = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        let backoff_ms = secs
+            .saturating_mul(1000)
+            .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
+        return Some(now_ms.saturating_add(backoff_ms));
+    }
+
+    let remaining_zero = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim() == "0");
+    if remaining_zero {
+        if let Some(reset_secs) = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            let target_ms = reset_secs.saturating_mul(1000).saturating_add(250);
+            if target_ms > now_ms {
+                return Some(target_ms.min(now_ms.saturating_add(MAX_RATE_LIMIT_BACKOFF_MS)));
+            }
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+            return Some(now_ms.saturating_add(60_000));
+        }
+    }
+
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Some(now_ms.saturating_add(60_000));
+    }
+    None
+}
+
+fn parse_next_link(headers: &reqwest::header::HeaderMap, api_base: &str) -> Option<String> {
+    let base_url = reqwest::Url::parse(api_base.trim_end_matches('/')).ok()?;
+    for hv in headers.get_all(reqwest::header::LINK) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        let mut rest = raw;
+        while let Some(lt) = rest.find('<') {
+            let after_lt = &rest[lt + 1..];
+            let Some(gt) = after_lt.find('>') else {
+                break;
+            };
+            let raw_target = after_lt[..gt].trim();
+            let after_gt = &after_lt[gt + 1..];
+            let mut in_quotes: Option<char> = None;
+            let mut split_idx = after_gt.len();
+            for (i, ch) in after_gt.char_indices() {
+                match in_quotes {
+                    Some(q) if ch == q => in_quotes = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => in_quotes = Some(ch),
+                    None if ch == ',' => {
+                        split_idx = i;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            let params = &after_gt[..split_idx];
+            rest = if split_idx < after_gt.len() {
+                &after_gt[split_idx + 1..]
+            } else {
+                ""
+            };
+            let has_rel_next = params.split(';').any(|p| {
+                let Some((k, v)) = p.split_once('=') else {
+                    return false;
+                };
+                if !k.trim().eq_ignore_ascii_case("rel") {
+                    return false;
+                }
+                let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                val.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("next"))
+            });
+            if has_rel_next
+                && !raw_target.is_empty()
+                && let Some(safe) = resolve_same_origin_url(&base_url, raw_target)
+            {
+                return Some(safe);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_same_origin_url(base_url: &reqwest::Url, candidate: &str) -> Option<String> {
+    let parsed = base_url.join(candidate).ok()?;
+    if parsed.scheme() == base_url.scheme()
+        && parsed.host_str() == base_url.host_str()
+        && parsed.port_or_known_default() == base_url.port_or_known_default()
+    {
+        Some(parsed.to_string())
+    } else {
+        warn!(
+            target = %parsed,
+            expected_host = ?base_url.host_str(),
+            "ignoring cross-origin GitHub Link pagination URL"
+        );
+        None
+    }
+}
+
+struct CreateCheckRunParams<'a> {
+    repo: &'a str,
+    check_name: &'a str,
+    sha: &'a str,
+    status: &'a str,
+    conclusion: Option<&'a str>,
+    details_url: Option<&'a str>,
+    output: serde_json::Value,
 }
 
 struct CompleteCheckRunParams<'a> {
@@ -2410,7 +3013,7 @@ fn read_pipeline_ts_from_commit(mirror_dir: &Path, sha: &str) -> Result<Option<S
     }
     let spec = format!("{sha}:.sumex/pipeline.ts");
     let show_out = Command::new("git")
-        .args(["show", &spec])
+        .args(["show", &spec, "--"])
         .current_dir(mirror_dir)
         .output()
         .context("failed to read base .sumex/pipeline.ts")?;
@@ -2431,7 +3034,7 @@ fn evaluate_commit_dag(mirror_dir: &Path, sha: &str) -> Option<sumex_core::DagSp
     }
     let spec = format!("{sha}:.sumex/pipeline.ts");
     let out = Command::new("git")
-        .args(["show", &spec])
+        .args(["show", &spec, "--"])
         .current_dir(mirror_dir)
         .output()
         .ok()?;
@@ -2548,19 +3151,7 @@ fn format_console_log_section(raw_clean_log: &str, max_bytes: usize) -> String {
         )
     };
 
-    let mut max_run = 3usize;
-    let mut cur_run = 0usize;
-    for ch in display_text.chars() {
-        if ch == '`' {
-            cur_run += 1;
-            if cur_run > max_run {
-                max_run = cur_run;
-            }
-        } else {
-            cur_run = 0;
-        }
-    }
-    let fence = "`".repeat(max_run + 1);
+    let fence = "`".repeat((longest_backtick_run(&display_text) + 1).max(3));
     format!(
         "<details open>\n<summary><strong>📜 Console Output ({line_count} lines, {byte_len} bytes)</strong></summary>\n\n{fence}console\n{display_text}\n{fence}\n\n</details>\n"
     )
@@ -2583,10 +3174,8 @@ fn append_diagnostics_markdown(
         if let Some(ctx) = &d.ast_context
             && !ctx.snippet.trim().is_empty()
         {
-            md.push_str(&format!(
-                "\n```text\n{}\n```\n",
-                truncate(ctx.snippet.trim(), 600)
-            ));
+            let snippet = truncate(ctx.snippet.trim(), 600);
+            md.push_str(&format!("\n{}\n", fenced_code_block("text", &snippet)));
         }
     }
     showed
@@ -2869,14 +3458,523 @@ fn sanitize_git_stderr(
     sanitize_error_text(String::from_utf8_lossy(raw).trim(), secrets, active_token)
 }
 
+fn longest_backtick_run(s: &str) -> usize {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in s.chars() {
+        if ch == '`' {
+            current += 1;
+            if current > longest {
+                longest = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    longest
+}
+
+fn fenced_code_block(lang: &str, content: &str) -> String {
+    let fence = "`".repeat((longest_backtick_run(content) + 1).max(3));
+    format!("{fence}{lang}\n{content}\n{fence}")
+}
+
+fn is_sumex_authored_comment(
+    comment: &serde_json::Value,
+    identity: Option<&SumexBotIdentity>,
+    is_app_auth: bool,
+) -> bool {
+    let Some(body) = comment.get("body").and_then(|b| b.as_str()) else {
+        return false;
+    };
+    if !body.contains("<!-- sumex-ci-evidence -->") {
+        return false;
+    }
+    let comment_app_id = comment
+        .get("performed_via_github_app")
+        .and_then(|a| a.get("id"))
+        .and_then(|v| v.as_u64());
+    let comment_app_slug = comment
+        .get("performed_via_github_app")
+        .and_then(|a| a.get("slug"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let user_obj = comment.get("user").filter(|v| !v.is_null());
+    let user_login = user_obj
+        .and_then(|u| u.get("login"))
+        .and_then(|l| l.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let user_type = user_obj
+        .and_then(|u| u.get("type"))
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    if let Some(id) = identity {
+        if let (Some(expected_app), Some(actual_app)) = (id.app_id, comment_app_id)
+            && expected_app == actual_app
+        {
+            return true;
+        }
+        if let Some(slug) = &comment_app_slug
+            && id
+                .logins
+                .iter()
+                .any(|l| l == slug || l == &format!("{slug}[bot]"))
+        {
+            return true;
+        }
+        if let Some(login) = &user_login {
+            if !id.logins.is_empty() {
+                return id.logins.iter().any(|l| l == login);
+            }
+            if is_app_auth {
+                return user_type.as_deref() == Some("bot") || login.ends_with("[bot]");
+            }
+        }
+    }
+
+    if is_app_auth && let Some(login) = &user_login {
+        return (user_type.as_deref() == Some("bot") || login.ends_with("[bot]"))
+            && body.trim_start().starts_with("<!-- sumex-ci-evidence -->");
+    }
+
+    user_login.is_none()
+        || (identity.is_none() && body.trim_start().starts_with("<!-- sumex-ci-evidence -->"))
+}
+
+fn is_valid_git_mirror(mirror_dir: &Path) -> bool {
+    if !mirror_dir.join(".git").exists() {
+        return false;
+    }
+    Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(mirror_dir)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn is_safe_repo_slug(repo: &str) -> bool {
+    if repo.is_empty() || repo.starts_with('-') || repo.contains("..") {
+        return false;
+    }
+    let mut parts = repo.split('/');
+    let Some(owner) = parts.next() else {
+        return false;
+    };
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    [owner, name].into_iter().all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
+}
+
+fn is_safe_refspec(rf: &str) -> bool {
+    let trimmed = rf.strip_prefix('+').unwrap_or(rf);
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("..") {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'*'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StickyRunEntry {
+    commit_sha: String,
+    state: String,
+    policy: String,
+    summary: String,
+    duration: String,
+    run_id: String,
+}
+
+fn sticky_entry_for_run_result(res: &crate::engine::RunResult) -> StickyRunEntry {
+    let short_commit = &res.base_commit[..res.base_commit.len().min(12)];
+    let summary = if res.state == "PASSED" {
+        if res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired {
+            if res.policy.violations.is_empty() {
+                format!("Human review required ({:?} risk)", res.policy.risk_level)
+            } else {
+                format!(
+                    "Human review required: {}",
+                    res.policy.violations.join(", ")
+                )
+            }
+        } else {
+            format!("{} step(s) passed", res.steps.len())
+        }
+    } else if res.state == "BLOCKED_BY_POLICY" {
+        if res.policy.violations.is_empty() {
+            "Blocked by policy".to_string()
+        } else {
+            res.policy.violations.join(", ")
+        }
+    } else {
+        build_overall_failure_desc(res)
+    };
+    StickyRunEntry {
+        commit_sha: short_commit.to_string(),
+        state: res.state.clone(),
+        policy: format!("{:?}", res.policy.decision),
+        summary: truncate(&summary, 140),
+        duration: format!("{} ms", res.patch_to_feedback_ms),
+        run_id: res.run_id.clone(),
+    }
+}
+
+fn encode_sticky_head_tag(entry: &StickyRunEntry) -> String {
+    use base64::Engine as _;
+    let json = serde_json::to_vec(entry).unwrap_or_default();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+    format!("{STICKY_HEAD_PREFIX}{encoded} -->")
+}
+
+fn strip_history_block(body: &str) -> &str {
+    if let Some(start) = body.rfind(STICKY_HISTORY_START)
+        && body[start..].contains(STICKY_HISTORY_END)
+    {
+        return body[..start].trim_end();
+    }
+    body
+}
+
+fn strip_markdown_code(raw: &str) -> String {
+    raw.trim().trim_matches('`').trim().to_string()
+}
+
+fn extract_state_token(cell: &str) -> String {
+    if let Some(start) = cell.find('`')
+        && let Some(end) = cell[start + 1..].find('`')
+    {
+        return cell[start + 1..start + 1 + end].trim().to_string();
+    }
+    cell.split_whitespace()
+        .find(|w| w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or("UNKNOWN")
+        .to_string()
+}
+
+fn parse_sticky_head_entry(comment_body: &str) -> Option<StickyRunEntry> {
+    use base64::Engine as _;
+    let head_part = strip_history_block(comment_body);
+    for line in head_part.lines().take(6) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(STICKY_HEAD_PREFIX)
+            && let Some(b64) = rest.strip_suffix("-->").map(str::trim)
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && let Ok(entry) = serde_json::from_slice::<StickyRunEntry>(&bytes)
+        {
+            return Some(entry);
+        }
+    }
+
+    // Fallback parser for legacy or synthetic sticky comments lacking `sumex-ci-head` metadata.
+    let mut state: Option<String> = None;
+    let mut commit_sha: Option<String> = None;
+    let mut run_id: Option<String> = None;
+    let mut policy: Option<String> = None;
+    for line in head_part.lines() {
+        let trimmed = line.trim();
+        if state.is_none()
+            && trimmed.starts_with("### ")
+            && let Some(open) = trimmed.rfind("(`")
+            && let Some(close) = trimmed[open + 2..].find("`)")
+        {
+            state = Some(trimmed[open + 2..open + 2 + close].trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Run ID:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            run_id = Some(val.trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Commit:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            commit_sha = Some(val.trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Policy:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            policy = Some(val.trim().to_string());
+        }
+    }
+    let parsed_state = state?;
+    Some(StickyRunEntry {
+        commit_sha: commit_sha.unwrap_or_else(|| "unknown".into()),
+        summary: parsed_state.clone(),
+        state: parsed_state,
+        policy: policy.unwrap_or_else(|| "-".into()),
+        duration: "-".into(),
+        run_id: run_id.unwrap_or_else(|| "-".into()),
+    })
+}
+
+fn split_unescaped_pipes(line: &str) -> Vec<String> {
+    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push('\\');
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cells.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    cells.push(current);
+    cells
+}
+
+fn parse_sticky_history(comment_body: &str) -> Vec<StickyRunEntry> {
+    let Some(start) = comment_body.rfind(STICKY_HISTORY_START) else {
+        return Vec::new();
+    };
+    let after_start = &comment_body[start + STICKY_HISTORY_START.len()..];
+    let Some(end_rel) = after_start.find(STICKY_HISTORY_END) else {
+        return Vec::new();
+    };
+    let section = &after_start[..end_rel];
+    let mut entries = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with('|') && trimmed.ends_with('|')) {
+            continue;
+        }
+        let cells = split_unescaped_pipes(trimmed);
+        if cells.len() < 6 {
+            continue;
+        }
+        let c0 = cells[0].trim();
+        if c0 == "Commit" || c0.starts_with(":---") || c0.starts_with("---") {
+            continue;
+        }
+        entries.push(StickyRunEntry {
+            commit_sha: strip_markdown_code(c0),
+            state: extract_state_token(cells[1].trim()),
+            policy: strip_markdown_code(cells[2].trim()),
+            summary: unescape_table_cell(cells[3].trim()),
+            duration: strip_markdown_code(cells[4].trim()),
+            run_id: strip_markdown_code(cells[5].trim()),
+        });
+    }
+    entries
+}
+
+fn escape_table_cell(raw: &str) -> String {
+    let collapsed = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '`' => out.push_str("\\`"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_table_cell(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if matches!(next, '\\' | '|' | '`') => {
+                    chars.next();
+                    out.push(next);
+                }
+                _ => out.push('\\'),
+            }
+        } else if ch == '&' {
+            let rest: String = chars.clone().take(4).collect();
+            if rest.starts_with("lt;") {
+                for _ in 0..3 {
+                    chars.next();
+                }
+                out.push('<');
+            } else if rest.starts_with("gt;") {
+                for _ in 0..3 {
+                    chars.next();
+                }
+                out.push('>');
+            } else if rest == "amp;" {
+                for _ in 0..4 {
+                    chars.next();
+                }
+                out.push('&');
+            } else {
+                out.push('&');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_code_cell(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' | '|' | '`' => ' ',
+            '<' => '(',
+            '>' => ')',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn render_sticky_history_block(entries: &[StickyRunEntry]) -> String {
+    let mut out = String::new();
+    out.push_str(STICKY_HISTORY_START);
+    out.push('\n');
+    out.push_str("<details>\n");
+    out.push_str(&format!(
+        "<summary>📜 Previous runs ({})</summary>\n\n",
+        entries.len()
+    ));
+    out.push_str("| Commit | State | Policy | Summary / Error | Duration | Run ID |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | ---: | :--- |\n");
+    for e in entries {
+        let commit = sanitize_code_cell(&e.commit_sha);
+        let state = sanitize_code_cell(&e.state);
+        let policy = sanitize_code_cell(&e.policy);
+        let summary = escape_table_cell(&e.summary);
+        let duration = sanitize_code_cell(&e.duration);
+        let run_id = sanitize_code_cell(&e.run_id);
+        let state_badge = match state.as_str() {
+            "PASSED" if policy == "HumanReviewRequired" => format!("⚠️ `{state}`"),
+            "PASSED" => format!("✅ `{state}`"),
+            "BLOCKED_BY_POLICY" => format!("🛑 `{state}`"),
+            _ => format!("❌ `{state}`"),
+        };
+        out.push_str(&format!(
+            "| `{commit}` | {state_badge} | `{policy}` | {summary} | `{duration}` | `{run_id}` |\n"
+        ));
+    }
+    out.push_str("\n</details>\n");
+    out.push_str(STICKY_HISTORY_END);
+    out
+}
+
+fn fits_pr_comment_limit(s: &str) -> bool {
+    s.len() <= MAX_PR_COMMENT_CHARS && s.chars().count() <= MAX_PR_COMMENT_CHARS
+}
+
+fn compact_head_log_evidence(head_md: &str) -> String {
+    if fits_pr_comment_limit(head_md) {
+        return head_md.to_string();
+    }
+    if let Some(idx) = head_md.find("\n#### Log Evidence") {
+        let prefix = &head_md[..idx];
+        let note = "\n#### Log Evidence (extracted from SHA-256 CAS)\n\n_Omitted to fit GitHub's 65,536-character PR comment limit; inspect full step logs in CAS or Check Runs._\n";
+        let candidate = format!("{prefix}{note}");
+        if fits_pr_comment_limit(&candidate) {
+            return candidate;
+        }
+    }
+    truncate(head_md, MAX_PR_COMMENT_CHARS)
+}
+
+fn compose_sticky_pr_comment(existing_comment_body: Option<&str>, new_head_md: &str) -> String {
+    let new_head_clean = strip_history_block(new_head_md).trim_end_matches('\n');
+    let new_head_entry = parse_sticky_head_entry(new_head_clean);
+
+    let mut raw_history = Vec::new();
+    if let Some(old_body) = existing_comment_body {
+        if let Some(prev_head) = parse_sticky_head_entry(old_body) {
+            raw_history.push(prev_head);
+        }
+        raw_history.extend(parse_sticky_history(old_body));
+    }
+
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    if let Some(cur) = &new_head_entry {
+        seen_keys.insert((cur.commit_sha.clone(), cur.run_id.clone()));
+    }
+    let mut history = Vec::new();
+    for entry in raw_history {
+        if seen_keys.insert((entry.commit_sha.clone(), entry.run_id.clone())) {
+            history.push(entry);
+            if history.len() >= MAX_STICKY_HISTORY_ENTRIES {
+                break;
+            }
+        }
+    }
+
+    // Trim oldest history rows FIRST before ever touching current HEAD content.
+    while !history.is_empty() {
+        let candidate = format!(
+            "{new_head_clean}\n\n{}\n",
+            render_sticky_history_block(&history)
+        );
+        if fits_pr_comment_limit(&candidate) {
+            return candidate;
+        }
+        history.pop();
+    }
+
+    let with_trailing_newline = format!("{new_head_clean}\n");
+    if fits_pr_comment_limit(&with_trailing_newline) {
+        return with_trailing_newline;
+    }
+    compact_head_log_evidence(new_head_clean)
+}
+
 fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
     let short_sha = &sha[..sha.len().min(12)];
+    let summary_line = full_err
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Runner error");
+    let head_entry = StickyRunEntry {
+        commit_sha: short_sha.to_string(),
+        state: "RUNNER_ERROR".to_string(),
+        policy: "-".to_string(),
+        summary: truncate(summary_line, 140),
+        duration: "-".to_string(),
+        run_id: "-".to_string(),
+    };
+    let head_tag = encode_sticky_head_tag(&head_entry);
+    let bounded_err = truncate(full_err, 48_000);
+    let fenced_err = fenced_code_block("text", &bounded_err);
     format!(
-        "<!-- sumex-ci-evidence -->\n\
+        "{STICKY_EVIDENCE_MARKER}\n\
+         {head_tag}\n\
          ### ❌ Sumex CI — PR #{pr_number} (`RUNNER_ERROR`)\n\n\
          - **Commit:** `{short_sha}`\n\n\
          #### 🚨 Root Cause\n\n\
-         ```text\n{full_err}\n```\n\n\
+         {fenced_err}\n\n\
          > Verify that the repository contains a valid `.sumex/pipeline.ts`, that the PR commit is reachable from the Git mirror, and that there are no TypeScript or DAG syntax errors.\n"
     )
 }
@@ -2977,9 +4075,102 @@ fn truncate_tail_utf8(s: &str, max_bytes: usize) -> &str {
     &s[idx..]
 }
 
+fn check_run_verdict_for_run(res: &crate::engine::RunResult) -> (&'static str, String, String) {
+    if res.state == "PASSED"
+        && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
+    {
+        let reason = if res.policy.violations.is_empty() {
+            format!("risk {:?}", res.policy.risk_level)
+        } else {
+            res.policy.violations.join(", ")
+        };
+        return (
+            "action_required",
+            format!(
+                "Sumex CI — Human Review Required ({} ms)",
+                res.patch_to_feedback_ms
+            ),
+            format!(
+                "Human review required ({reason}) | Run `{}` | SLSA `{}`",
+                res.run_id, res.provenance_cas_hash
+            ),
+        );
+    }
+    let conclusion = if res.state == "PASSED"
+        && matches!(
+            res.policy.decision,
+            sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge
+        ) {
+        "success"
+    } else {
+        "failure"
+    };
+    (
+        conclusion,
+        format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
+        format!("Run `{}` | SLSA `{}`", res.run_id, res.provenance_cas_hash),
+    )
+}
+
+fn commit_status_for_run(
+    res: &crate::engine::RunResult,
+    passed_prefix: &str,
+) -> (&'static str, String) {
+    if res.state == "PASSED" {
+        match res.policy.decision {
+            sumex_policy::PolicyDecision::HumanReviewRequired => {
+                let reason = if res.policy.violations.is_empty() {
+                    format!("{:?} risk", res.policy.risk_level)
+                } else {
+                    res.policy.violations.join(", ")
+                };
+                let short_slsa = &res.provenance_cas_hash[..res.provenance_cas_hash.len().min(19)];
+                (
+                    "pending",
+                    format!(
+                        "Human review required: {reason} ({}ms) | SLSA {short_slsa}",
+                        res.patch_to_feedback_ms
+                    ),
+                )
+            }
+            sumex_policy::PolicyDecision::Block => ("failure", build_overall_failure_desc(res)),
+            sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
+                "success",
+                format!(
+                    "{passed_prefix} in {}ms ({:?}) | SLSA {}",
+                    res.patch_to_feedback_ms,
+                    res.policy.decision,
+                    &res.provenance_cas_hash[..res.provenance_cas_hash.len().min(19)]
+                ),
+            ),
+        }
+    } else {
+        ("failure", build_overall_failure_desc(res))
+    }
+}
+
+fn clamp_check_run_output(mut output: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = output.as_object_mut() {
+        for (key, limit) in [("title", 255usize), ("summary", 65535), ("text", 65535)] {
+            if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(String::from)
+                && val.len() > limit
+            {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String(truncate(&val, limit)),
+                );
+            }
+        }
+    }
+    output
+}
+
 fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         return s.to_string();
+    }
+    if max_len <= 3 {
+        return s.chars().take(max_len).collect();
     }
     let limit = max_len.saturating_sub(3);
     let end = s
@@ -5861,5 +7052,2584 @@ export default definePipeline({ name: "askpass", steps: [step("ok", { command: [
             !err_s.contains(&wrong_tok_check),
             "error leaked active token: {err_s}"
         );
+    }
+
+    #[tokio::test]
+    async fn human_review_required_maps_to_action_required_and_pending_without_relaxing_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/review");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+        let base_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "review-policy",
+  steps: [step("check", {
+    cache_policy: "disabled",
+    command: ["sh", "-c", "if grep -q FAIL src/lib.rs; then exit 1; else echo ok; fi"]
+  })]
+});"#;
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), base_pipeline).unwrap();
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn f() -> u32 { 1 }\n#[test]\nfn ok() { assert_eq!(f(), 1); }\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git_rev();
+
+        // PR 1: bot edits `.sumex/pipeline.ts`, step still passes -> PASSED + HumanReviewRequired
+        git(&["checkout", "-q", "-b", "pr-review-pass"]);
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            format!("{base_pipeline}\n// bot comment\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "bot edits pipeline pass"]);
+        let review_pass_sha = git_rev();
+
+        // PR 2: bot edits `.sumex/pipeline.ts` AND breaks code -> FAILED + HumanReviewRequired
+        git(&["checkout", "-q", "-b", "pr-review-fail", &base_sha]);
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            format!("{base_pipeline}\n// bot comment fail\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "// FAIL\npub fn f() -> u32 { 1 }\n#[test]\nfn ok() { assert_eq!(f(), 1); }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "bot edits pipeline fail"]);
+        let review_fail_sha = git_rev();
+
+        // PR 3: secret leak -> BLOCKED_BY_POLICY (PolicyDecision::Block)
+        git(&["checkout", "-q", "-b", "pr-block", &base_sha]);
+        let fake_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        std::fs::write(
+            repo_dir.join("src/secret.rs"),
+            format!("pub const S: &str = \"{fake_aws}\";\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "secret leak"]);
+        let block_sha = git_rev();
+        git(&["checkout", "-q", "main"]);
+
+        let prs_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let check_patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let statuses: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(vec![]));
+
+        let prs_r = prs_payload.clone();
+        let patches_r = check_patches.clone();
+        let statuses_r = statuses.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/review/pulls",
+                get(move || {
+                    let prs = prs_r.clone();
+                    async move { Json(prs.lock().await.clone()) }
+                }),
+            )
+            .route(
+                "/repos/acme/review/statuses/{sha}",
+                post(
+                    move |axum::extract::Path(sha): axum::extract::Path<String>,
+                          Json(v): Json<Value>| {
+                        let st = statuses_r.clone();
+                        async move {
+                            st.lock().await.push((sha, v));
+                            (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 })))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/review/issues/{pr}/comments",
+                get(|| async { Json(Vec::<Value>::new()) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 1,
+                            "html_url": "https://github.com/acme/review/pull/1#issuecomment-1"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/review/check-runs",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 401,
+                            "html_url": "https://github.com/acme/review/runs/401"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/review/check-runs/{id}",
+                patch(move |Json(v): Json<Value>| {
+                    let patches = patches_r.clone();
+                    async move {
+                        patches.lock().await.push(v);
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": 401,
+                                "html_url": "https://github.com/acme/review/runs/401"
+                            })),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/review".into()],
+                token: Some("pat_review".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // 1. PASSED + HumanReviewRequired -> Check Run `action_required`, Commit Status `pending`
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 1,
+            "title": "Bot pipeline edit passing",
+            "head": { "sha": review_pass_sha, "ref": "pr-review-pass" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "dependabot[bot]", "type": "Bot" }
+        })];
+        poller.poll_repo("acme/review").await.unwrap();
+
+        {
+            let patches = check_patches.lock().await;
+            assert_eq!(patches.len(), 1);
+            assert_eq!(patches[0]["conclusion"], "action_required");
+            let title = patches[0]["output"]["title"].as_str().unwrap();
+            assert!(
+                title.to_ascii_lowercase().contains("human review"),
+                "expected human review title, got: {title}"
+            );
+            let summary = patches[0]["output"]["summary"].as_str().unwrap();
+            assert!(
+                summary.to_ascii_lowercase().contains("human review"),
+                "expected human review summary, got: {summary}"
+            );
+
+            let sts = statuses.lock().await;
+            let final_status = sts
+                .iter()
+                .rev()
+                .find(|(sha, v)| sha == &review_pass_sha && v["context"] == "Sumex CI")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            assert_eq!(final_status["state"], "pending");
+            assert_ne!(final_status["state"], "success");
+            assert!(
+                final_status["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Human review required:"),
+                "got description: {:?}",
+                final_status["description"]
+            );
+        }
+
+        // 2. FAILED + HumanReviewRequired -> MUST remain `failure` (never relaxed)
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 2,
+            "title": "Bot pipeline edit failing",
+            "head": { "sha": review_fail_sha, "ref": "pr-review-fail" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "dependabot[bot]", "type": "Bot" }
+        })];
+        poller.poll_repo("acme/review").await.unwrap();
+        {
+            let patches = check_patches.lock().await;
+            assert_eq!(patches.last().unwrap()["conclusion"], "failure");
+            let sts = statuses.lock().await;
+            let final_status = sts
+                .iter()
+                .rev()
+                .find(|(sha, v)| sha == &review_fail_sha && v["context"] == "Sumex CI")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            assert_eq!(final_status["state"], "failure");
+        }
+
+        // 3. BLOCKED_BY_POLICY -> MUST remain `failure`
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 3,
+            "title": "Secret block PR",
+            "head": { "sha": block_sha, "ref": "pr-block" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "fike", "type": "User" }
+        })];
+        poller.poll_repo("acme/review").await.unwrap();
+        {
+            let patches = check_patches.lock().await;
+            assert_eq!(patches.last().unwrap()["conclusion"], "failure");
+            let sts = statuses.lock().await;
+            let final_status = sts
+                .iter()
+                .rev()
+                .find(|(sha, v)| sha == &block_sha && v["context"] == "Sumex CI")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            assert_eq!(final_status["state"], "failure");
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_check_run_fallback_includes_conclusion_and_does_not_suppress_status_on_patch_failure()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/fallback");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        let long_step_id = "step-".to_string() + &"a".repeat(270);
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            format!(
+                r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "fallback-checks",
+  steps: [
+    step("alpha", {{ command: ["sh", "-c", "echo alpha"] }}),
+    step("{long_step_id}", {{ command: ["sh", "-c", "echo beta"] }})
+  ]
+}});"#
+            ),
+        )
+        .unwrap();
+
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let head_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        #[derive(Clone)]
+        struct FallbackMockState {
+            sha: String,
+            long_step_name: String,
+            created_checks: Arc<Mutex<Vec<Value>>>,
+            statuses: Arc<Mutex<Vec<Value>>>,
+            rejected_422: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        let st = FallbackMockState {
+            sha: head_sha.clone(),
+            long_step_name: format!("Sumex CI / {long_step_id}"),
+            created_checks: Arc::new(Mutex::new(vec![])),
+            statuses: Arc::new(Mutex::new(vec![])),
+            rejected_422: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/fallback/pulls",
+                get(|State(s): State<FallbackMockState>| async move {
+                    Json(serde_json::json!([{
+                        "number": 5,
+                        "title": "Fallback test PR",
+                        "head": { "sha": s.sha, "ref": "feat/fallback" },
+                        "user": { "login": "fike" }
+                    }]))
+                }),
+            )
+            .route(
+                "/repos/acme/fallback/check-runs",
+                post(
+                    |State(s): State<FallbackMockState>, Json(v): Json<Value>| async move {
+                        let name = v["name"].as_str().unwrap_or("");
+                        let title_len = v["output"]["title"]
+                            .as_str()
+                            .map(|t| t.chars().count())
+                            .unwrap_or(0);
+                        if title_len > 255 {
+                            s.rejected_422
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(serde_json::json!({ "message": "title too long" })),
+                            );
+                        }
+                        if v["status"] == "completed"
+                            && v.get("conclusion").and_then(|c| c.as_str()).is_none()
+                        {
+                            s.rejected_422
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(serde_json::json!({ "message": "conclusion required when completed" })),
+                            );
+                        }
+                        // Simulate second step initial queued creation failing so StepFinished falls back to completed POST
+                        if name == s.long_step_name && v["status"] == "queued" {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "message": "transient error" })),
+                            );
+                        }
+                        let mut created = s.created_checks.lock().await;
+                        let id = if name == "Sumex CI / alpha" {
+                            901
+                        } else if name == "Sumex CI (Checks API)" {
+                            900
+                        } else {
+                            902 + created.len() as u64
+                        };
+                        created.push(v);
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/fallback/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/fallback/check-runs/{id}",
+                patch(
+                    |State(s): State<FallbackMockState>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     Json(v): Json<Value>| async move {
+                        let title_len = v["output"]["title"]
+                            .as_str()
+                            .map(|t| t.chars().count())
+                            .unwrap_or(0);
+                        if title_len > 255 {
+                            s.rejected_422
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(serde_json::json!({ "message": "title too long" })),
+                            );
+                        }
+                        // Fail PATCH on overall Check Run (900) -> forces complete_check_run_inner fallback POST
+                        // Fail PATCH on alpha Check Run (901) -> must NOT suppress `Sumex CI / alpha` Commit Status!
+                        if id == 900 || (id == 901 && v["status"] == "completed") {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "message": "patch failed" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/fallback/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/fallback/statuses/{sha}",
+                post(
+                    |State(s): State<FallbackMockState>, Json(v): Json<Value>| async move {
+                        s.statuses.lock().await.push(v);
+                        (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 })))
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/fallback/issues/{pr}/comments",
+                get(|| async { Json(Vec::<Value>::new()) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 1,
+                            "html_url": "https://github.com/acme/fallback/pull/5#issuecomment-1"
+                        })),
+                    )
+                }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/fallback".into()],
+                token: Some("pat_fb".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(true);
+
+        poller.poll_repo("acme/fallback").await.unwrap();
+
+        assert!(
+            !st.rejected_422.load(std::sync::atomic::Ordering::SeqCst),
+            "Check Run API returned 422 due to missing conclusion or >255 title"
+        );
+
+        let created = st.created_checks.lock().await;
+        // Both overall fallback check run and dynamic step fallback check run must be created with status=completed & conclusion=success
+        assert!(
+            created.iter().any(|c| {
+                c["name"] == "Sumex CI (Checks API)"
+                    && c["status"] == "completed"
+                    && c["conclusion"] == "success"
+            }),
+            "expected completed fallback overall check run with conclusion: {created:?}"
+        );
+        assert!(
+            created.iter().any(|c| {
+                c["name"] == st.long_step_name
+                    && c["status"] == "completed"
+                    && c["conclusion"] == "success"
+            }),
+            "expected completed fallback step check run with conclusion: {created:?}"
+        );
+
+        let statuses = st.statuses.lock().await;
+        // `alpha` PATCH failed, so its stale queued URL must NOT suppress its fallback Commit Status!
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s["context"] == "Sumex CI / alpha" && s["state"] == "success"),
+            "expected fallback Commit Status for alpha when check PATCH failed: {statuses:?}"
+        );
+        // Long step succeeded via completed POST, so its Commit Status should be suppressed
+        assert!(
+            !statuses.iter().any(|s| s["context"] == st.long_step_name),
+            "did not expect fallback Commit Status when completed check run POST succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn etag_not_cached_on_failure_allows_retry_and_caches_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/retry");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "etag-retry",
+  steps: [
+    step("ci", { command: ["sh", "-c", "echo ok"] }),
+    step("rel", { stage: "release", command: ["sh", "-c", "echo rel"] })
+  ]
+});"#,
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "v1"]);
+        let sha1 = git_rev();
+
+        let missing_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+
+        #[derive(Clone)]
+        struct EtagMockState {
+            pr_sha: Arc<Mutex<String>>,
+            branch_sha: Arc<Mutex<String>>,
+            tag_sha: Arc<Mutex<String>>,
+            pr_etag: Arc<Mutex<String>>,
+            branch_etag: Arc<Mutex<String>>,
+            tag_etag: Arc<Mutex<String>>,
+            saw_inm_pulls: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        let st = EtagMockState {
+            pr_sha: Arc::new(Mutex::new(missing_sha.clone())),
+            branch_sha: Arc::new(Mutex::new(missing_sha.clone())),
+            tag_sha: Arc::new(Mutex::new(missing_sha)),
+            pr_etag: Arc::new(Mutex::new("\"pr-e1\"".into())),
+            branch_etag: Arc::new(Mutex::new("\"br-e1\"".into())),
+            tag_etag: Arc::new(Mutex::new("\"tg-e1\"".into())),
+            saw_inm_pulls: Arc::new(Mutex::new(vec![])),
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/retry/pulls",
+                get(
+                    |State(s): State<EtagMockState>, headers: HeaderMap| async move {
+                        let inm = headers
+                            .get("if-none-match")
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from);
+                        s.saw_inm_pulls.lock().await.push(inm.clone());
+                        let et = s.pr_etag.lock().await.clone();
+                        if inm.as_deref() == Some(et.as_str()) {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let sha = s.pr_sha.lock().await.clone();
+                        let mut resp = Json(serde_json::json!([{
+                            "number": 10,
+                            "title": "Retry PR",
+                            "head": { "sha": sha, "ref": "feat/retry" },
+                            "user": { "login": "fike" }
+                        }]))
+                        .into_response();
+                        resp.headers_mut().insert("etag", et.parse().unwrap());
+                        resp
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/retry",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/retry/branches/main",
+                get(
+                    |State(s): State<EtagMockState>, headers: HeaderMap| async move {
+                        let et = s.branch_etag.lock().await.clone();
+                        if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                            == Some(et.as_str())
+                        {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let sha = s.branch_sha.lock().await.clone();
+                        let mut resp =
+                            Json(serde_json::json!({ "name": "main", "commit": { "sha": sha } }))
+                                .into_response();
+                        resp.headers_mut().insert("etag", et.parse().unwrap());
+                        resp
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/retry/tags",
+                get(
+                    |State(s): State<EtagMockState>, headers: HeaderMap| async move {
+                        let et = s.tag_etag.lock().await.clone();
+                        if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                            == Some(et.as_str())
+                        {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let sha = s.tag_sha.lock().await.clone();
+                        let mut resp = Json(serde_json::json!([{
+                            "name": "v1.0.0",
+                            "commit": { "sha": sha }
+                        }]))
+                        .into_response();
+                        resp.headers_mut().insert("etag", et.parse().unwrap());
+                        resp
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/retry/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/retry/issues/{pr}/comments",
+                get(|| async { Json(Vec::<Value>::new()) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 1,
+                            "html_url": "https://github.com/acme/retry/pull/10#issuecomment-1"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/retry/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/retry/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/retry".into()],
+                token: Some("pat_retry".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Seed stale ETags to verify failure clears them too
+        poller
+            .etags
+            .write()
+            .await
+            .insert("pulls:acme/retry".into(), "\"pr-e0\"".into());
+        poller
+            .etags
+            .write()
+            .await
+            .insert("branch:acme/retry:main".into(), "\"br-e0\"".into());
+        poller
+            .etags
+            .write()
+            .await
+            .insert("tags:acme/retry".into(), "\"tg-e0\"".into());
+
+        // Poll 1: all 3 fail on missing SHA -> ETags MUST NOT be cached (cleared!)
+        poller.poll_repo("acme/retry").await.unwrap();
+        assert!(poller.telemetry.read().await.evaluated_prs.is_empty());
+        assert!(poller.telemetry.read().await.evaluated_events.is_empty());
+        assert!(
+            !poller.etags.read().await.contains_key("pulls:acme/retry"),
+            "pulls ETag must be cleared on failure"
+        );
+        assert!(
+            !poller
+                .etags
+                .read()
+                .await
+                .contains_key("branch:acme/retry:main"),
+            "branch ETag must be cleared on failure"
+        );
+        assert!(
+            !poller.etags.read().await.contains_key("tags:acme/retry"),
+            "tags ETag must be cleared on failure"
+        );
+
+        // Fix SHAs to real commit -> Poll 2 must NOT get 304 and must evaluate all 3!
+        *st.pr_sha.lock().await = sha1.clone();
+        *st.branch_sha.lock().await = sha1.clone();
+        *st.tag_sha.lock().await = sha1;
+        poller.poll_repo("acme/retry").await.unwrap();
+
+        let tel = poller.telemetry.read().await.clone();
+        assert_eq!(tel.evaluated_prs.len(), 1);
+        assert_eq!(tel.evaluated_events.len(), 2);
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get("pulls:acme/retry")
+                .map(String::as_str),
+            Some("\"pr-e1\"")
+        );
+
+        // Poll 3: now ETags are cached -> all 3 hit 304 Not Modified!
+        poller.poll_repo("acme/retry").await.unwrap();
+        let tel3 = poller.telemetry.read().await.clone();
+        assert_eq!(tel3.not_modified_304_hits, 3);
+        let inms = st.saw_inm_pulls.lock().await.clone();
+        assert_eq!(inms[1], None);
+        assert_eq!(inms[2].as_deref(), Some("\"pr-e1\""));
+    }
+
+    #[tokio::test]
+    async fn link_pagination_follows_next_across_pulls_tags_and_comments_and_bounds_loops() {
+        use axum::extract::Query;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/page");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "paginate",
+  steps: [
+    step("ci", { command: ["sh", "-c", "echo ci"] }),
+    step("rel", { stage: "release", command: ["sh", "-c", "echo rel"] })
+  ]
+});"#,
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "c1"]);
+        let sha1 = git_rev();
+
+        std::fs::write(repo_dir.join("f2.txt"), "two\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "c2"]);
+        let sha2 = git_rev();
+
+        #[derive(Clone)]
+        struct PageMockState {
+            base_url: Arc<Mutex<String>>,
+            sha1: String,
+            sha2: String,
+            tags_mode: Arc<Mutex<u8>>, // 0 = initial seed (2 pages), 1 = new tag on page 2, 2 = infinite loop
+            tag_reqs: Arc<std::sync::atomic::AtomicUsize>,
+            patched_comments: Arc<Mutex<Vec<(u64, Value)>>>,
+        }
+
+        let st = PageMockState {
+            base_url: Arc::new(Mutex::new(String::new())),
+            sha1,
+            sha2,
+            tags_mode: Arc::new(Mutex::new(0)),
+            tag_reqs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            patched_comments: Arc::new(Mutex::new(vec![])),
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/page/pulls",
+                get(
+                    |State(s): State<PageMockState>, Query(q): Query<HashMap<String, String>>| async move {
+                        let page = q.get("page").map(String::as_str).unwrap_or("1");
+                        let base = s.base_url.lock().await.clone();
+                        if page == "1" {
+                            let mut resp = Json(serde_json::json!([{
+                                "number": 1,
+                                "title": "PR 1",
+                                "head": { "sha": s.sha1, "ref": "feat/1" },
+                                "user": { "login": "fike" }
+                            }]))
+                            .into_response();
+                            let link = format!(
+                                "<{base}/repos/acme/page/pulls?page=2>; rel=\"next\", <https://evil.example/steal>; rel=\"last\""
+                            );
+                            resp.headers_mut().insert("link", link.parse().unwrap());
+                            resp
+                        } else {
+                            let mut resp = Json(serde_json::json!([{
+                                "number": 2,
+                                "title": "PR 2",
+                                "head": { "sha": s.sha2, "ref": "feat/2" },
+                                "user": { "login": "fike" }
+                            }]))
+                            .into_response();
+                            // Cross-origin next link MUST be ignored safely!
+                            resp.headers_mut().insert(
+                                "link",
+                                "<https://evil.example/next>; rel=\"next\"".parse().unwrap(),
+                            );
+                            resp
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/page",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/page/branches/main",
+                get(|State(s): State<PageMockState>| async move {
+                    Json(serde_json::json!({ "name": "main", "commit": { "sha": s.sha2 } }))
+                }),
+            )
+            .route(
+                "/repos/acme/page/tags",
+                get(
+                    |State(s): State<PageMockState>, Query(q): Query<HashMap<String, String>>| async move {
+                        s.tag_reqs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let page = q.get("page").and_then(|p| p.parse::<u64>().ok()).unwrap_or(1);
+                        let mode = *s.tags_mode.lock().await;
+                        let base = s.base_url.lock().await.clone();
+                        if mode == 2 {
+                            let next = page + 1;
+                            let mut resp = Json(Vec::<Value>::new()).into_response();
+                            let link = format!("<{base}/repos/acme/page/tags?page={next}>; rel=\"next\"");
+                            resp.headers_mut().insert("link", link.parse().unwrap());
+                            return resp;
+                        }
+                        if page == 1 {
+                            let mut resp = Json(serde_json::json!([
+                                { "name": "v0.1.0", "commit": { "sha": s.sha1 } },
+                                { "name": "latest", "commit": { "sha": s.sha2 } }
+                            ]))
+                            .into_response();
+                            let link = format!("<{base}/repos/acme/page/tags?page=2>; rel=\"next\"");
+                            resp.headers_mut().insert("link", link.parse().unwrap());
+                            resp
+                        } else if mode == 0 {
+                            Json(serde_json::json!([
+                                { "name": "v0.0.1", "commit": { "sha": s.sha1 } }
+                            ]))
+                            .into_response()
+                        } else {
+                            Json(serde_json::json!([
+                                { "name": "v0.0.1", "commit": { "sha": s.sha1 } },
+                                { "name": "v0.2.0", "commit": { "sha": s.sha2 } }
+                            ]))
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/page/issues/{pr}/comments",
+                get(
+                    |State(s): State<PageMockState>,
+                     axum::extract::Path(pr): axum::extract::Path<u64>,
+                     Query(q): Query<HashMap<String, String>>| async move {
+                        let page = q.get("page").map(String::as_str).unwrap_or("1");
+                        let base = s.base_url.lock().await.clone();
+                        if pr == 2 && page == "1" {
+                            let mut resp = Json(serde_json::json!([{
+                                "id": 10,
+                                "body": "human comment on page 1",
+                                "user": { "login": "human" }
+                            }]))
+                            .into_response();
+                            let link = format!(
+                                "<{base}/repos/acme/page/issues/2/comments?page=2>; rel=\"next\""
+                            );
+                            resp.headers_mut().insert("link", link.parse().unwrap());
+                            resp
+                        } else if pr == 2 {
+                            Json(serde_json::json!([{
+                                "id": 222,
+                                "body": "<!-- sumex-ci-evidence -->\nold evidence"
+                            }]))
+                            .into_response()
+                        } else {
+                            Json(Vec::<Value>::new()).into_response()
+                        }
+                    },
+                )
+                .post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 100,
+                            "html_url": "https://github.com/acme/page/pull/1#issuecomment-100"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/page/issues/comments/{id}",
+                patch(
+                    |State(s): State<PageMockState>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     Json(v): Json<Value>| async move {
+                        s.patched_comments.lock().await.push((id, v));
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/page/pull/2#issuecomment-{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/page/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/page/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/page/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        *st.base_url.lock().await = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/page".into()],
+                token: Some("pat_page".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Poll 1: PR #1 (page 1) and PR #2 (page 2) both evaluated; PR #2 PATCHes page-2 comment 222;
+        // tags across pages 1 & 2 seeded without retroactive Release runs.
+        poller.poll_repo("acme/page").await.unwrap();
+        {
+            let tel = poller.telemetry.read().await.clone();
+            assert_eq!(tel.evaluated_prs.len(), 2);
+            assert!(tel.evaluated_events.is_empty());
+            let patched = st.patched_comments.lock().await;
+            assert!(
+                patched.iter().any(|(id, _)| *id == 222),
+                "expected PATCH on page-2 comment id 222: {patched:?}"
+            );
+        }
+
+        // Poll 2: page 2 now adds truly new tag `v0.2.0` -> triggers Stage::Release ONLY for `v0.2.0`!
+        *st.tags_mode.lock().await = 1;
+        poller.poll_repo("acme/page").await.unwrap();
+        {
+            let tel = poller.telemetry.read().await.clone();
+            assert_eq!(tel.evaluated_events.len(), 1);
+            assert_eq!(tel.evaluated_events[0].kind, "release_tag");
+            assert_eq!(tel.evaluated_events[0].reference, "v0.2.0");
+        }
+
+        // Poll 3: infinite Link pagination loop on /tags MUST stop within sane page limit!
+        *st.tags_mode.lock().await = 2;
+        st.tag_reqs.store(0, std::sync::atomic::Ordering::SeqCst);
+        poller.poll_repo("acme/page").await.unwrap();
+        let reqs = st.tag_reqs.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            reqs > 1 && reqs <= 50,
+            "expected bounded pagination requests, got {reqs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_default_branch_does_not_cache_transient_error_and_rate_limit_backs_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/rl");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true"] })] });"#,
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "develop"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        #[derive(Clone)]
+        struct RlState {
+            repo_calls: Arc<AtomicUsize>,
+            branch_calls: Arc<AtomicUsize>,
+            pulls_calls: Arc<AtomicUsize>,
+            mode: Arc<AtomicUsize>, // 0 = 500 on /repos, 1 = 200 develop + 429 Retry-After on branch, 2 = 200 X-RateLimit-Remaining=0
+        }
+
+        let st = RlState {
+            repo_calls: Arc::new(AtomicUsize::new(0)),
+            branch_calls: Arc::new(AtomicUsize::new(0)),
+            pulls_calls: Arc::new(AtomicUsize::new(0)),
+            mode: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/rl/pulls",
+                get(|State(s): State<RlState>| async move {
+                    s.pulls_calls.fetch_add(1, Ordering::SeqCst);
+                    if s.mode.load(Ordering::SeqCst) == 2 {
+                        let reset_ts = (unix_now_ms() / 1000) + 2;
+                        let mut resp = Json(Vec::<Value>::new()).into_response();
+                        resp.headers_mut()
+                            .insert("x-ratelimit-remaining", "0".parse().unwrap());
+                        resp.headers_mut()
+                            .insert("x-ratelimit-reset", reset_ts.to_string().parse().unwrap());
+                        return resp;
+                    }
+                    Json(Vec::<Value>::new()).into_response()
+                }),
+            )
+            .route(
+                "/repos/acme/rl",
+                get(|State(s): State<RlState>| async move {
+                    s.repo_calls.fetch_add(1, Ordering::SeqCst);
+                    if s.mode.load(Ordering::SeqCst) == 0 {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "message": "oops" })),
+                        )
+                            .into_response()
+                    } else {
+                        Json(serde_json::json!({ "default_branch": "develop" })).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/rl/branches/{branch}",
+                get(
+                    |State(s): State<RlState>,
+                     axum::extract::Path(branch): axum::extract::Path<String>| async move {
+                        s.branch_calls.fetch_add(1, Ordering::SeqCst);
+                        if branch == "develop" && s.mode.load(Ordering::SeqCst) == 1 {
+                            let mut resp = (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                Json(serde_json::json!({ "message": "rate limit" })),
+                            )
+                                .into_response();
+                            resp.headers_mut()
+                                .insert("retry-after", "2".parse().unwrap());
+                            return resp;
+                        }
+                        StatusCode::NOT_FOUND.into_response()
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/rl/tags",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/rl".into()],
+                token: Some("pat_rl".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Poll 1: /repos returns 500 -> must NOT permanently cache "main"
+        poller.poll_repo("acme/rl").await.unwrap();
+        assert!(!poller.default_branches.read().await.contains_key("acme/rl"));
+
+        // Poll 2: /repos returns 200 "develop", cached now; /branches/develop returns 429 Retry-After: 2
+        st.mode.store(1, Ordering::SeqCst);
+        poller.poll_repo("acme/rl").await.unwrap();
+        assert_eq!(
+            poller
+                .default_branches
+                .read()
+                .await
+                .get("acme/rl")
+                .map(String::as_str),
+            Some("develop")
+        );
+        assert!(poller.rate_limit_remaining_ms().await > 0);
+
+        // Poll 3 immediately while rate-limited: MUST make 0 HTTP calls!
+        let pulls_before = st.pulls_calls.load(Ordering::SeqCst);
+        poller.poll_repo("acme/rl").await.unwrap();
+        assert_eq!(st.pulls_calls.load(Ordering::SeqCst), pulls_before);
+
+        // Wait for Retry-After: 2s to clear -> Poll 4 hits /pulls with X-RateLimit-Remaining: 0
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        st.mode.store(2, Ordering::SeqCst);
+        poller.poll_repo("acme/rl").await.unwrap();
+        assert_eq!(st.pulls_calls.load(Ordering::SeqCst), pulls_before + 1);
+        // /repos/acme/rl was cached on 200, so repo_calls stays 2
+        assert_eq!(st.repo_calls.load(Ordering::SeqCst), 2);
+        // X-RateLimit-Remaining: 0 + X-RateLimit-Reset triggered backoff -> immediate Poll 5 makes 0 HTTP calls!
+        assert!(poller.rate_limit_remaining_ms().await > 0);
+        let pulls_after_exhaust = st.pulls_calls.load(Ordering::SeqCst);
+        poller.poll_repo("acme/rl").await.unwrap();
+        assert_eq!(st.pulls_calls.load(Ordering::SeqCst), pulls_after_exhaust);
+    }
+
+    #[tokio::test]
+    async fn upsert_comment_verifies_author_identity_and_handles_403_patch_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        // Part 1: PAT `/user` identity skips attacker comment and PATCHes Sumex's own comment
+        #[derive(Clone)]
+        struct AuthMockState {
+            comments: Arc<Mutex<Vec<Value>>>,
+            patches: Arc<Mutex<Vec<u64>>>,
+            posts: Arc<Mutex<Vec<String>>>,
+        }
+        let st1 = AuthMockState {
+            comments: Arc::new(Mutex::new(vec![serde_json::json!({
+                "id": 10,
+                "body": "<!-- sumex-ci-evidence -->\nfake comment by mallory",
+                "user": { "login": "mallory", "type": "User" }
+            })])),
+            patches: Arc::new(Mutex::new(vec![])),
+            posts: Arc::new(Mutex::new(vec![])),
+        };
+        let app1 = Router::new()
+            .route(
+                "/user",
+                get(|| async { Json(serde_json::json!({ "login": "sumex-bot", "type": "User" })) }),
+            )
+            .route(
+                "/repos/acme/auth/issues/{pr}/comments",
+                get(|State(s): State<AuthMockState>| async move {
+                    Json(s.comments.lock().await.clone())
+                })
+                .post(|State(s): State<AuthMockState>, Json(v): Json<Value>| async move {
+                    let body = v["body"].as_str().unwrap_or("").to_string();
+                    s.posts.lock().await.push(body.clone());
+                    let id = 20u64;
+                    let url = "https://github.com/acme/auth/pull/1#issuecomment-20";
+                    s.comments.lock().await.push(serde_json::json!({
+                        "id": id,
+                        "html_url": url,
+                        "body": body,
+                        "user": { "login": "sumex-bot", "type": "User" }
+                    }));
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({ "id": id, "html_url": url })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/auth/issues/comments/{id}",
+                patch(
+                    |State(s): State<AuthMockState>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     Json(v): Json<Value>| async move {
+                        s.patches.lock().await.push(id);
+                        if id == 10 {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({ "message": "cannot edit mallory" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/auth/pull/1#issuecomment-{id}"),
+                                "body": v["body"]
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(st1.clone());
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l1, app1).await;
+        });
+
+        let poller1 = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/auth".into()],
+                token: Some("pat_auth".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr1}"),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("m1"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        );
+
+        let url1 = poller1
+            .upsert_pr_evidence_comment("acme/auth", 1, "<!-- sumex-ci-evidence -->\nrun1")
+            .await
+            .unwrap();
+        assert_eq!(
+            url1.as_deref(),
+            Some("https://github.com/acme/auth/pull/1#issuecomment-20")
+        );
+        assert!(
+            st1.patches.lock().await.is_empty(),
+            "must NOT attempt PATCH on mallory's comment"
+        );
+        assert_eq!(st1.posts.lock().await.len(), 1);
+
+        // Second upsert finds sumex-bot's comment 20 and PATCHes it
+        let url2 = poller1
+            .upsert_pr_evidence_comment("acme/auth", 1, "<!-- sumex-ci-evidence -->\nrun2")
+            .await
+            .unwrap();
+        assert_eq!(
+            url2.as_deref(),
+            Some("https://github.com/acme/auth/pull/1#issuecomment-20")
+        );
+        assert_eq!(*st1.patches.lock().await, vec![20]);
+
+        // Part 2: GitHub App `/app` identity matches `slug[bot]` & skips human user, plus 403 fallback
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success());
+
+        let patches2: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![]));
+        let patches2_r = patches2.clone();
+        let app2 = Router::new()
+            .route(
+                "/app",
+                get(|| async { Json(serde_json::json!({ "id": 777, "slug": "sumex-app" })) }),
+            )
+            .route(
+                "/repos/acme/appauth/issues/{pr}/comments",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {
+                            "id": 1,
+                            "body": "<!-- sumex-ci-evidence -->\nspoof",
+                            "user": { "login": "random-human", "type": "User" }
+                        },
+                        {
+                            "id": 2,
+                            "body": "<!-- sumex-ci-evidence -->\nreal bot comment",
+                            "user": { "login": "sumex-app[bot]", "type": "Bot" }
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/acme/appauth/issues/comments/{id}",
+                patch(
+                    move |axum::extract::Path(id): axum::extract::Path<u64>| {
+                        let p = patches2_r.clone();
+                        async move {
+                            p.lock().await.push(id);
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "id": id,
+                                    "html_url": format!("https://github.com/acme/appauth/pull/2#issuecomment-{id}")
+                                })),
+                            )
+                        }
+                    },
+                ),
+            );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+
+        let poller2 = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/appauth".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "777".into(),
+                    private_key_pem: key_out.stdout,
+                    installation_id: Some(888),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr2}"),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("m2"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        );
+        let app_url = poller2
+            .upsert_pr_evidence_comment("acme/appauth", 2, "<!-- sumex-ci-evidence -->\nupdated")
+            .await
+            .unwrap();
+        assert_eq!(
+            app_url.as_deref(),
+            Some("https://github.com/acme/appauth/pull/2#issuecomment-2")
+        );
+        assert_eq!(*patches2.lock().await, vec![2]);
+
+        // Part 3: 403 PATCH fallback to POST when `/user` is unavailable and existing comment lacks user
+        let posts3: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let posts3_r = posts3.clone();
+        let app3 = Router::new()
+            .route(
+                "/repos/acme/fb403/issues/{pr}/comments",
+                get(|| async {
+                    Json(serde_json::json!([{
+                        "id": 99,
+                        "body": "<!-- sumex-ci-evidence -->\nlegacy"
+                    }]))
+                })
+                .post(move |Json(v): Json<Value>| {
+                    let p = posts3_r.clone();
+                    async move {
+                        p.lock()
+                            .await
+                            .push(v["body"].as_str().unwrap_or("").to_string());
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": 100,
+                                "html_url": "https://github.com/acme/fb403/pull/3#issuecomment-100"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/fb403/issues/comments/{id}",
+                patch(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "message": "forbidden" })),
+                    )
+                }),
+            );
+        let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = l3.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l3, app3).await;
+        });
+        let poller3 = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/fb403".into()],
+                token: Some("pat_fb".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr3}"),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("m3"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+        let fb_url = poller3
+            .upsert_pr_evidence_comment("acme/fb403", 3, "<!-- sumex-ci-evidence -->\nrecovered")
+            .await
+            .unwrap();
+        assert_eq!(
+            fb_url.as_deref(),
+            Some("https://github.com/acme/fb403/pull/3#issuecomment-100")
+        );
+        assert_eq!(posts3.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dynamic_backtick_fences_escape_embedded_fences_in_evidence_diagnostics_and_runner_errors()
+     {
+        use crate::engine::{RunResult, RunStepResult};
+        use sumex_distill::{
+            AstContext, CompressionStats, DistilledDiagnostic, DistilledDiagnostics,
+            FlakinessReport,
+        };
+        use sumex_policy::{PolicyDecision, PolicyEvaluation, RiskLevel};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let log_hash = cas
+            .put_blob(b"outer ```triple\ninner ````quad\nend")
+            .await
+            .unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec![],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        let res = RunResult {
+            run_id: "run_fence".into(),
+            repo_id: "acme/fence".into(),
+            base_commit: "abc123456789".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "FAILED".into(),
+            patch_to_feedback_ms: 50,
+            policy: PolicyEvaluation {
+                risk_level: RiskLevel::Low,
+                decision: PolicyDecision::AutoMerge,
+                violations: vec![],
+                blast_radius_score: 0.0,
+            },
+            steps: vec![RunStepResult {
+                step_id: "test".into(),
+                state: "FAILED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 50,
+                exit_code: 1,
+                flaky_detected: false,
+                raw_log_cas_hash: log_hash,
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+            }],
+            diagnostics: vec![DistilledDiagnostics {
+                schema_version: "1.0".into(),
+                run_id: "run_fence".into(),
+                step_id: "test".into(),
+                flakiness: FlakinessReport {
+                    verified_deterministic: true,
+                    reexecutions: 0,
+                    flaky_detected: false,
+                },
+                compression: CompressionStats {
+                    raw_bytes: 10,
+                    distilled_bytes: 10,
+                    compression_ratio: 1.0,
+                    estimated_tokens_saved: 0,
+                },
+                raw_log_cas_hash: "sha256:x".into(),
+                diagnostics: vec![DistilledDiagnostic {
+                    id: "d1".into(),
+                    severity: "error".into(),
+                    category: "compile".into(),
+                    code: Some("E1".into()),
+                    file: None,
+                    line: None,
+                    column: None,
+                    end_line: None,
+                    symbol_signature: None,
+                    ast_context: Some(AstContext {
+                        enclosing_symbol: None,
+                        snippet: "let s = \"```rust\";".into(),
+                    }),
+                    message: "bad".into(),
+                    clean_stack_trace: vec![],
+                    hint: None,
+                }],
+                truncated_count: 0,
+            }],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+        };
+
+        let ev_md = poller.build_evidence_markdown(&res, 3).await;
+        // Diagnostic snippet had ``` so fence must be ````text
+        assert!(
+            ev_md.contains("````text\nlet s = \"```rust\";\n````"),
+            "{ev_md}"
+        );
+        // Raw log had ```` so fence must be `````text
+        assert!(
+            ev_md.contains("`````text\nouter ```triple\ninner ````quad\nend\n`````"),
+            "{ev_md}"
+        );
+
+        let err_md = build_runner_error_markdown(3, "abc123", "err with ````backticks```` inside");
+        assert!(
+            err_md.contains("`````text\nerr with ````backticks```` inside\n`````"),
+            "{err_md}"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_push_computes_diff_for_policy_and_pr_cursors_key_pr_head_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/cur");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "cur",
+  steps: [step("ok", { cache_policy: "disabled", command: ["true"] })]
+});"#,
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "main-1"]);
+        let main1 = git_rev();
+
+        // Create base2 branch & PR branch
+        git(&["checkout", "-q", "-b", "base2"]);
+        std::fs::write(repo_dir.join("src/base2.rs"), "pub fn b2() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base2"]);
+        let base2 = git_rev();
+
+        git(&["checkout", "-q", "-b", "feat", &main1]);
+        std::fs::write(repo_dir.join("src/feat.rs"), "pub fn ft() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "feat"]);
+        let feat_sha = git_rev();
+
+        git(&["checkout", "-q", "-b", "legacy-br", &main1]);
+        std::fs::write(repo_dir.join("src/leg.rs"), "pub fn lg() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "legacy"]);
+        let legacy_sha = git_rev();
+
+        git(&["checkout", "-q", "main"]);
+
+        let prs_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let branch_sha: Arc<Mutex<String>> = Arc::new(Mutex::new(main1.clone()));
+        let prs_r = prs_payload.clone();
+        let br_r = branch_sha.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/cur/pulls",
+                get(move || {
+                    let p = prs_r.clone();
+                    async move { Json(p.lock().await.clone()) }
+                }),
+            )
+            .route(
+                "/repos/acme/cur",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/cur/branches/main",
+                get(move || {
+                    let b = br_r.clone();
+                    async move {
+                        let s = b.lock().await.clone();
+                        Json(serde_json::json!({ "name": "main", "commit": { "sha": s } }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/cur/tags",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .route(
+                "/repos/acme/cur/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/cur/issues/{pr}/comments",
+                get(|| async { Json(Vec::<Value>::new()) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 1,
+                            "html_url": "https://github.com/acme/cur/pull/1#issuecomment-1"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/cur/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/cur/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({ "id": 1 }))) }),
+            );
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+
+        let state_path = dir.path().join("poller_state.json");
+        // Seed legacy cursor format (`seen_pr_shas` only)
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "seen_pr_shas": [["acme/cur", legacy_sha]],
+                "branch_heads": {},
+                "seen_tags": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/cur".into()],
+                token: Some("pat_cur".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: Some(state_path.clone()),
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Poll 1: legacy PR is skipped via backward-compatible `seen_pr_shas`;
+        // PR #5 (feat_sha, base=main1) runs; main1 is seeded.
+        *prs_payload.lock().await = vec![
+            serde_json::json!({
+                "number": 4,
+                "title": "Legacy PR",
+                "head": { "sha": legacy_sha, "ref": "legacy-br" },
+                "base": { "sha": main1, "ref": "main" },
+                "user": { "login": "fike" }
+            }),
+            serde_json::json!({
+                "number": 5,
+                "title": "PR 5",
+                "head": { "sha": feat_sha, "ref": "feat" },
+                "base": { "sha": main1, "ref": "main" },
+                "user": { "login": "fike" }
+            }),
+        ];
+        poller.poll_repo("acme/cur").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+        assert_eq!(poller.telemetry.read().await.evaluated_prs[0].pr_number, 5);
+
+        // Poll 2: PR #5 retargeted to `base2` (same `head.sha`!) -> MUST re-evaluate!
+        // Also PR #6 with same `(feat_sha, base2)` -> MUST evaluate!
+        *prs_payload.lock().await = vec![
+            serde_json::json!({
+                "number": 5,
+                "title": "PR 5 retargeted",
+                "head": { "sha": feat_sha, "ref": "feat" },
+                "base": { "sha": base2, "ref": "base2" },
+                "user": { "login": "fike" }
+            }),
+            serde_json::json!({
+                "number": 6,
+                "title": "PR 6 same head",
+                "head": { "sha": feat_sha, "ref": "feat" },
+                "base": { "sha": base2, "ref": "base2" },
+                "user": { "login": "fike" }
+            }),
+        ];
+        poller.poll_repo("acme/cur").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 3);
+
+        // Poll 3: Direct secret push to `main` (`main1 -> main2`) MUST be caught by PolicyEngine (`BLOCKED_BY_POLICY`)!
+        let fake_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        std::fs::write(
+            repo_dir.join("src/leak.rs"),
+            format!("pub const SECRET: &str = \"{fake_aws}\";\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "direct leak to main"]);
+        let main2 = git_rev();
+        *branch_sha.lock().await = main2;
+
+        poller.poll_repo("acme/cur").await.unwrap();
+        let events = poller.telemetry.read().await.evaluated_events.clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "branch_push");
+        assert_eq!(events[0].state, "BLOCKED_BY_POLICY");
+    }
+
+    #[tokio::test]
+    async fn sync_repo_mirror_recovers_corrupted_dir_fetches_force_pushes_and_serializes_concurrent_syncs()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/corrupt");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({ name: "corrupt", steps: [step("ok", { command: ["true"] })] });"#,
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "c1"]);
+        git(&["tag", "v1.0.0"]);
+        let sha1 = git_rev();
+
+        let mirrors_dir = dir.path().join("mirrors");
+        let corrupt_dir = mirrors_dir.join("acme__corrupt.git");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join("partial.tmp"), b"incomplete").unwrap();
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/corrupt".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: mirrors_dir.clone(),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        ));
+
+        // 1. Unsafe git revision rejected
+        assert!(
+            poller
+                .sync_repo_mirror_ref("acme/corrupt", None, "--upload-pack=evil", "bad", None)
+                .is_err()
+        );
+
+        // 2. Partial/corrupted directory (missing `.git`) recovered cleanly via atomic staging clone
+        let mirror = poller
+            .sync_repo_mirror_ref(
+                "acme/corrupt",
+                Some("+refs/heads/main:refs/sumex/branch-main"),
+                &sha1,
+                "main",
+                None,
+            )
+            .unwrap();
+        assert!(mirror.join(".git").is_dir());
+        assert!(!mirror.join("partial.tmp").exists());
+
+        // 3. Force-push commit and moved tag fetched cleanly (`--force`)
+        std::fs::write(repo_dir.join("f.txt"), "amended\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--amend", "-q", "-m", "amended"]);
+        git(&["tag", "-f", "v1.0.0"]);
+        let sha_amended = git_rev();
+
+        let p1 = poller.clone();
+        let p2 = poller.clone();
+        let s1 = sha_amended.clone();
+        let s2 = sha_amended.clone();
+        let (r1, r2) = tokio::join!(
+            tokio::task::spawn_blocking(move || {
+                p1.sync_repo_mirror_ref(
+                    "acme/corrupt",
+                    Some("+refs/tags/v1.0.0:refs/sumex/tag-v1.0.0"),
+                    &s1,
+                    "tag v1.0.0",
+                    None,
+                )
+            }),
+            tokio::task::spawn_blocking(move || {
+                p2.sync_repo_mirror_ref(
+                    "acme/corrupt",
+                    Some("+refs/heads/main:refs/sumex/branch-main"),
+                    &s2,
+                    "branch main",
+                    None,
+                )
+            })
+        );
+        assert!(r1.unwrap().is_ok());
+        assert!(r2.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn sticky_pr_comment_transitions_runner_error_and_failed_to_passed_via_poller() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/sticky");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sticky-test",
+  steps: [step("check", {
+    cache_policy: "disabled",
+    command: ["sh", "-c", "if grep -q FAIL src/lib.rs; then echo 'src/lib.rs:1:1: error: bad | code' >&2; exit 1; else echo ok; fi"]
+  })]
+});"#,
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        let git_rev = || {
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git_rev();
+
+        // Failing commit
+        git(&["checkout", "-q", "-b", "pr-sticky"]);
+        std::fs::write(repo_dir.join("src/lib.rs"), "// FAIL\npub fn bad() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "fail commit"]);
+        let fail_sha = git_rev();
+
+        // Blocked commit (secret leak)
+        let fake_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            format!("pub const K: &str = \"{fake_aws}\";\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "blocked commit"]);
+        let block_sha = git_rev();
+
+        // Passing commit
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn fixed() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "pass commit"]);
+        let pass_sha = git_rev();
+        git(&["checkout", "-q", "main"]);
+
+        let missing_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+
+        #[derive(Clone)]
+        struct StickyMockState {
+            head_sha: Arc<Mutex<String>>,
+            comments: Arc<Mutex<Vec<Value>>>,
+        }
+
+        let st = StickyMockState {
+            head_sha: Arc::new(Mutex::new(missing_sha)),
+            comments: Arc::new(Mutex::new(vec![])),
+        };
+
+        let app = Router::new()
+            .route(
+                "/user",
+                get(|| async { Json(serde_json::json!({ "login": "sumex-bot", "type": "User" })) }),
+            )
+            .route(
+                "/repos/acme/sticky/pulls",
+                get(move |State(s): State<StickyMockState>| {
+                    let base = base_sha.clone();
+                    async move {
+                        let sha = s.head_sha.lock().await.clone();
+                        Json(serde_json::json!([{
+                            "number": 15,
+                            "title": "Sticky History PR",
+                            "head": { "sha": sha, "ref": "pr-sticky" },
+                            "base": { "sha": base, "ref": "main" },
+                            "user": { "login": "fike" }
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/sticky/issues/{pr}/comments",
+                get(|State(s): State<StickyMockState>| async move {
+                    Json(s.comments.lock().await.clone())
+                })
+                .post(
+                    |State(s): State<StickyMockState>, Json(v): Json<Value>| async move {
+                        let mut comments = s.comments.lock().await;
+                        assert!(comments.is_empty(), "expected single sticky comment");
+                        let url = "https://github.com/acme/sticky/pull/15#issuecomment-55";
+                        comments.push(serde_json::json!({
+                            "id": 55,
+                            "html_url": url,
+                            "body": v["body"],
+                            "user": { "login": "sumex-bot", "type": "User" }
+                        }));
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": 55, "html_url": url })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/sticky/issues/comments/{id}",
+                patch(
+                    |State(s): State<StickyMockState>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     Json(v): Json<Value>| async move {
+                        let mut comments = s.comments.lock().await;
+                        let url =
+                            format!("https://github.com/acme/sticky/pull/15#issuecomment-{id}");
+                        for c in comments.iter_mut() {
+                            if c["id"] == id {
+                                c["body"] = v["body"].clone();
+                            }
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "id": id, "html_url": url })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/sticky/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/sticky/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/sticky/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .with_state(st.clone());
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/sticky".into()],
+                token: Some("pat_sticky".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Run 1: RUNNER_ERROR
+        poller.poll_repo("acme/sticky").await.unwrap();
+        // Run 2: FAILED
+        *st.head_sha.lock().await = fail_sha.clone();
+        poller.poll_repo("acme/sticky").await.unwrap();
+        // Run 3: BLOCKED_BY_POLICY
+        *st.head_sha.lock().await = block_sha.clone();
+        poller.poll_repo("acme/sticky").await.unwrap();
+        // Run 4: PASSED
+        *st.head_sha.lock().await = pass_sha.clone();
+        poller.poll_repo("acme/sticky").await.unwrap();
+
+        let comments = st.comments.lock().await;
+        assert_eq!(comments.len(), 1, "must keep a single sticky PR comment");
+        let body = comments[0]["body"].as_str().unwrap();
+        assert!(
+            body.contains("### ✅ Sumex CI — PR #15 (`PASSED`)"),
+            "{body}"
+        );
+        assert!(body.contains("<!-- sumex-ci-history:start -->"), "{body}");
+        assert!(body.contains("<!-- sumex-ci-history:end -->"), "{body}");
+        assert!(
+            body.contains("<summary>📜 Previous runs (3)</summary>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("| Commit | State | Policy | Summary / Error | Duration | Run ID |"),
+            "{body}"
+        );
+
+        let history = parse_sticky_history(body);
+        assert_eq!(history.len(), 3, "history={history:?}");
+        assert_eq!(history[0].state, "BLOCKED_BY_POLICY");
+        assert_eq!(history[0].commit_sha, block_sha[..12]);
+        assert_eq!(history[1].state, "FAILED");
+        assert_eq!(history[1].commit_sha, fail_sha[..12]);
+        assert_eq!(history[2].state, "RUNNER_ERROR");
+        assert_eq!(history[2].commit_sha, "deadbeefdead");
+    }
+
+    #[tokio::test]
+    async fn sticky_pr_comment_caps_history_at_10_dedups_escapes_and_trims_oldest_under_65k() {
+        use crate::engine::{RunResult, RunStepResult};
+        use sumex_distill::{
+            CompressionStats, DistilledDiagnostic, DistilledDiagnostics, FlakinessReport,
+        };
+        use sumex_policy::{PolicyDecision, PolicyEvaluation, RiskLevel};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let log_hash = cas.put_blob(b"ok\n").await.unwrap();
+        let big_log_hash = cas.put_blob(&vec![b'Z'; 70_000]).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec![],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        let mk_res = |run_id: &str, commit: &str, state: &str, diag_msg: Option<&str>| RunResult {
+            run_id: run_id.into(),
+            repo_id: "acme/h".into(),
+            base_commit: commit.into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: state.into(),
+            patch_to_feedback_ms: 42,
+            policy: PolicyEvaluation {
+                risk_level: RiskLevel::Low,
+                decision: if state == "BLOCKED_BY_POLICY" {
+                    PolicyDecision::Block
+                } else {
+                    PolicyDecision::AutoMerge
+                },
+                violations: if state == "BLOCKED_BY_POLICY" {
+                    vec!["SECRET_LEAK_AWS_KEY".into()]
+                } else {
+                    vec![]
+                },
+                blast_radius_score: 0.0,
+            },
+            steps: vec![RunStepResult {
+                step_id: "check".into(),
+                state: if state == "PASSED" {
+                    "PASSED"
+                } else {
+                    "FAILED"
+                }
+                .into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 42,
+                exit_code: if state == "PASSED" { 0 } else { 1 },
+                flaky_detected: false,
+                raw_log_cas_hash: log_hash.clone(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+            }],
+            diagnostics: diag_msg
+                .map(|m| {
+                    vec![DistilledDiagnostics {
+                        schema_version: "1.0".into(),
+                        run_id: run_id.into(),
+                        step_id: "check".into(),
+                        flakiness: FlakinessReport {
+                            verified_deterministic: true,
+                            reexecutions: 0,
+                            flaky_detected: false,
+                        },
+                        compression: CompressionStats {
+                            raw_bytes: 10,
+                            distilled_bytes: 10,
+                            compression_ratio: 1.0,
+                            estimated_tokens_saved: 0,
+                        },
+                        raw_log_cas_hash: "sha256:x".into(),
+                        diagnostics: vec![DistilledDiagnostic {
+                            id: "d1".into(),
+                            severity: "error".into(),
+                            category: "compile".into(),
+                            code: Some("E1".into()),
+                            file: Some("src/lib.rs".into()),
+                            line: Some(1),
+                            column: Some(1),
+                            end_line: None,
+                            symbol_signature: None,
+                            ast_context: None,
+                            message: m.into(),
+                            clean_stack_trace: vec![],
+                            hint: None,
+                        }],
+                        truncated_count: 0,
+                    }]
+                })
+                .unwrap_or_default(),
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+        };
+
+        // 1. RUNNER_ERROR -> PASSED on the SAME commit sha must keep RUNNER_ERROR in history,
+        // and escape pipes/backticks/HTML safely.
+        let err_md = build_runner_error_markdown(
+            9,
+            "samecommit001",
+            "bad | pipe `tick` </details> <!-- sumex-ci-history:end -->",
+        );
+        let pass_same_commit = poller
+            .build_evidence_markdown(&mk_res("run_retry_ok", "samecommit001", "PASSED", None), 9)
+            .await;
+        let composed_retry = compose_sticky_pr_comment(Some(&err_md), &pass_same_commit);
+        let h_retry = parse_sticky_history(&composed_retry);
+        assert_eq!(h_retry.len(), 1);
+        assert_eq!(h_retry[0].state, "RUNNER_ERROR");
+        assert!(h_retry[0].summary.contains("bad | pipe `tick`"));
+        assert!(!composed_retry.contains("</details>\n|")); // escaped safely inside table row
+
+        // 2. FAILED -> PASSED and capping at max 10 entries across 13 sequential runs + dedup
+        let mut sticky_body: Option<String> = None;
+        for i in 1..=13 {
+            let state = if i < 13 { "FAILED" } else { "PASSED" };
+            let msg = if i < 13 {
+                Some(format!("err_{i} | pipe `x`"))
+            } else {
+                None
+            };
+            let head_md = poller
+                .build_evidence_markdown(
+                    &mk_res(
+                        &format!("run_{i:02}"),
+                        &format!("sha{i:09}"),
+                        state,
+                        msg.as_deref(),
+                    ),
+                    9,
+                )
+                .await;
+            let next_body = compose_sticky_pr_comment(sticky_body.as_deref(), &head_md);
+            // Applying identical (commit, run_id) again must deduplicate cleanly
+            let dedup_body = compose_sticky_pr_comment(Some(&next_body), &head_md);
+            assert_eq!(
+                parse_sticky_history(&dedup_body),
+                parse_sticky_history(&next_body)
+            );
+            sticky_body = Some(next_body);
+        }
+        let final_capped = sticky_body.unwrap();
+        let capped_hist = parse_sticky_history(&final_capped);
+        assert_eq!(
+            capped_hist.len(),
+            10,
+            "history must be capped at 10 entries"
+        );
+        assert!(final_capped.contains("<summary>📜 Previous runs (10)</summary>"));
+        // Newest-first: run_12 down to run_03; run_01 and run_02 evicted
+        assert_eq!(capped_hist[0].run_id, "run_12");
+        assert_eq!(capped_hist[9].run_id, "run_03");
+
+        // 3. 65,536-char budget trimming: oldest history rows trimmed FIRST without ever truncating HEAD verdict/inline diagnostics
+        let mut head_with_inline_diag = poller
+            .build_evidence_markdown(
+                &mk_res(
+                    "run_head",
+                    "headcommit01",
+                    "FAILED",
+                    Some("CRITICAL_HEAD_DIAGNOSTIC_MUST_SURVIVE"),
+                ),
+                9,
+            )
+            .await;
+        // Pad HEAD log evidence section close to ~64,600 chars while keeping verdict + inline diagnostic intact
+        let pad_block = format!(
+            "\n<details>\n<summary>extra</summary>\n\n{}\n\n</details>\n",
+            fenced_code_block("text", &"X".repeat(63_500))
+        );
+        head_with_inline_diag.push_str(&pad_block);
+        assert!(head_with_inline_diag.len() < 65_536);
+
+        // Build an existing comment with 10 previous runs so combined size exceeds 65,536 chars
+        let mut prev_comment: Option<String> = None;
+        for i in 1..=10 {
+            let md = poller
+                .build_evidence_markdown(
+                    &mk_res(
+                        &format!("hist_{i:02}"),
+                        &format!("hsha{i:08}"),
+                        "FAILED",
+                        Some(&format!("failure_detail_{i}_{}", "y".repeat(90))),
+                    ),
+                    9,
+                )
+                .await;
+            prev_comment = Some(compose_sticky_pr_comment(prev_comment.as_deref(), &md));
+        }
+
+        let budgeted = compose_sticky_pr_comment(prev_comment.as_deref(), &head_with_inline_diag);
+        assert!(
+            budgeted.chars().count() <= 65_536 && budgeted.len() <= 65_536,
+            "comment exceeded 65,536 limit: chars={} bytes={}",
+            budgeted.chars().count(),
+            budgeted.len()
+        );
+        // HEAD verdict + inline diagnostics MUST NOT be truncated!
+        assert!(budgeted.contains("### ❌ Sumex CI — PR #9 (`FAILED`)"));
+        assert!(budgeted.contains("CRITICAL_HEAD_DIAGNOSTIC_MUST_SURVIVE"));
+        let trimmed_hist = parse_sticky_history(&budgeted);
+        assert!(
+            !trimmed_hist.is_empty() && trimmed_hist.len() < 10,
+            "expected oldest history rows to be trimmed under 65K budget, got {}",
+            trimmed_hist.len()
+        );
+        assert_eq!(
+            trimmed_hist[0].run_id, "hist_10",
+            "newest history row must survive first"
+        );
+        assert!(
+            !trimmed_hist.iter().any(|e| e.run_id == "hist_01"),
+            "oldest history row must be evicted first"
+        );
+
+        // 4. Even when HEAD alone has >65,536 chars of raw CAS logs, verdict + inline diagnostics stay intact <= 65,536
+        let mut huge_res = mk_res(
+            "run_huge",
+            "hugecommit01",
+            "FAILED",
+            Some("HUGE_RUN_DIAGNOSTIC_INTACT"),
+        );
+        for idx in 0..20 {
+            huge_res.steps.push(RunStepResult {
+                step_id: format!("huge-step-{idx}"),
+                state: "PASSED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 10,
+                exit_code: 0,
+                flaky_detected: false,
+                raw_log_cas_hash: big_log_hash.clone(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+            });
+        }
+        let huge_head_md = poller.build_evidence_markdown(&huge_res, 9).await;
+        let huge_final = compose_sticky_pr_comment(None, &huge_head_md);
+        assert!(huge_final.chars().count() <= 65_536 && huge_final.len() <= 65_536);
+        assert!(huge_final.contains("HUGE_RUN_DIAGNOSTIC_INTACT"));
+        assert!(huge_final.contains("### ❌ Sumex CI — PR #9 (`FAILED`)"));
     }
 }
