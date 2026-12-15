@@ -1,4 +1,18 @@
 {{- if .Values.kataPool.enabled -}}
+{{- if .Values.kataPool.offlineCache.enabled -}}
+{{- $hasPvc := not (empty .Values.kataPool.offlineCache.existingClaim) -}}
+{{- $hasImg := not (empty .Values.kataPool.offlineCache.imageVolume.image) -}}
+{{- if and (not $hasPvc) (not $hasImg) -}}
+{{- fail "kataPool.offlineCache.enabled requires either kataPool.offlineCache.existingClaim or kataPool.offlineCache.imageVolume.image" -}}
+{{- end -}}
+{{- if and $hasPvc $hasImg -}}
+{{- fail "kataPool.offlineCache.existingClaim and kataPool.offlineCache.imageVolume.image are mutually exclusive" -}}
+{{- end -}}
+{{- $ch := .Values.kataPool.offlineCache.cargoHome -}}
+{{- if not (or (eq $ch "/var/lib/sumex-worker") (hasPrefix "/var/lib/sumex-worker/" $ch)) -}}
+{{- fail "kataPool.offlineCache.cargoHome must reside under /var/lib/sumex-worker so registry/src stays writable on the ephemeral emptyDir" -}}
+{{- end -}}
+{{- end -}}
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
 metadata:
@@ -40,6 +54,9 @@ spec:
             port: 53
           - protocol: TCP
             port: 53
+      {{- with .Values.kataPool.networkPolicy.extraEgress }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
   podTemplate:
     metadata:
       labels:
@@ -53,6 +70,75 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      {{- if or .Values.kataPool.offlineCache.enabled .Values.kataPool.extraInitContainers }}
+      initContainers:
+        {{- if .Values.kataPool.offlineCache.enabled }}
+        - name: stage-offline-cache
+          image: {{ include "sumex.image" (dict "image" .Values.workerPool.image "appVersion" .Chart.AppVersion) | quote }}
+          imagePullPolicy: {{ .Values.workerPool.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -ceu
+            - |
+              if [ -d "${SUMEX_OFFLINE_CACHE_DIR}/cargo/registry" ]; then
+                CACHE_CARGO="${SUMEX_OFFLINE_CACHE_DIR}/cargo"
+              else
+                CACHE_CARGO="${SUMEX_OFFLINE_CACHE_DIR}"
+              fi
+              mkdir -p "${CARGO_HOME}/registry/src" "${CARGO_HOME}/git"
+              for sub in index cache; do
+                if [ -d "${CACHE_CARGO}/registry/${sub}" ]; then
+                  rm -rf "${CARGO_HOME}/registry/${sub}"
+                  ln -s "${CACHE_CARGO}/registry/${sub}" "${CARGO_HOME}/registry/${sub}"
+                fi
+              done
+              if [ -d "${CACHE_CARGO}/git/db" ]; then
+                rm -rf "${CARGO_HOME}/git/db"
+                ln -s "${CACHE_CARGO}/git/db" "${CARGO_HOME}/git/db"
+              fi
+              if [ "${SUMEX_CARGO_OFFLINE}" = "true" ]; then
+                if [ -f "${CACHE_CARGO}/config.toml" ] && ! grep -Eq '^[[:space:]]*\[net\]' "${CACHE_CARGO}/config.toml"; then
+                  cat "${CACHE_CARGO}/config.toml" > "${CARGO_HOME}/config.toml"
+                  printf '\n[net]\noffline = true\n' >> "${CARGO_HOME}/config.toml"
+                else
+                  printf '[net]\noffline = true\n' > "${CARGO_HOME}/config.toml"
+                fi
+              elif [ -f "${CACHE_CARGO}/config.toml" ]; then
+                cat "${CACHE_CARGO}/config.toml" > "${CARGO_HOME}/config.toml"
+              fi
+          env:
+            - name: CARGO_HOME
+              value: {{ .Values.kataPool.offlineCache.cargoHome | quote }}
+            - name: SUMEX_OFFLINE_CACHE_DIR
+              value: {{ .Values.kataPool.offlineCache.mountPath | quote }}
+            - name: SUMEX_CARGO_OFFLINE
+              value: {{ .Values.kataPool.offlineCache.cargoOffline | quote }}
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: l1-cas
+              mountPath: /var/lib/sumex-worker
+            - name: tmp
+              mountPath: /tmp
+            - name: offline-cache
+              mountPath: {{ .Values.kataPool.offlineCache.mountPath | quote }}
+              readOnly: {{ .Values.kataPool.offlineCache.readOnly }}
+              {{- if .Values.kataPool.offlineCache.subPath }}
+              subPath: {{ .Values.kataPool.offlineCache.subPath | quote }}
+              {{- end }}
+        {{- end }}
+        {{- with .Values.kataPool.extraInitContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
       containers:
         - name: sumex-worker
           image: {{ include "sumex.image" (dict "image" .Values.workerPool.image "appVersion" .Chart.AppVersion) | quote }}
@@ -65,6 +151,10 @@ spec:
           env:
             - name: TMPDIR
               value: /tmp
+            {{- if .Values.kataPool.offlineCache.enabled }}
+            - name: CARGO_HOME
+              value: {{ .Values.kataPool.offlineCache.cargoHome | quote }}
+            {{- end }}
             {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
             - name: SUMEX_AUTH_TOKEN
               valueFrom:
@@ -99,6 +189,17 @@ spec:
               mountPath: /var/lib/sumex-worker
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.kataPool.offlineCache.enabled }}
+            - name: offline-cache
+              mountPath: {{ .Values.kataPool.offlineCache.mountPath | quote }}
+              readOnly: {{ .Values.kataPool.offlineCache.readOnly }}
+              {{- if .Values.kataPool.offlineCache.subPath }}
+              subPath: {{ .Values.kataPool.offlineCache.subPath | quote }}
+              {{- end }}
+            {{- end }}
+            {{- with .Values.kataPool.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: l1-cas
           emptyDir:
@@ -106,6 +207,21 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.kataPool.tmpSizeLimit | quote }}
+        {{- if .Values.kataPool.offlineCache.enabled }}
+        - name: offline-cache
+          {{- if .Values.kataPool.offlineCache.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.kataPool.offlineCache.existingClaim | quote }}
+            readOnly: {{ .Values.kataPool.offlineCache.readOnly }}
+          {{- else if .Values.kataPool.offlineCache.imageVolume.image }}
+          image:
+            reference: {{ .Values.kataPool.offlineCache.imageVolume.image | quote }}
+            pullPolicy: {{ .Values.kataPool.offlineCache.imageVolume.pullPolicy }}
+          {{- end }}
+        {{- end }}
+        {{- with .Values.kataPool.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
 ---
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool

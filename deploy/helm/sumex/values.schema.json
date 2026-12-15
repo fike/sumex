@@ -200,9 +200,39 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "warmReplicas": { "type": "integer", "minimum": 0 },
+        "runtimeClassName": { "type": "string", "minLength": 1 },
         "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
-        "tmpSizeLimit": { "type": "string", "minLength": 1 }
+        "tmpSizeLimit": { "type": "string", "minLength": 1 },
+        "networkPolicyManagement": { "type": "string", "enum": ["Managed", "Unmanaged"] },
+        "networkPolicy": {
+          "type": "object",
+          "properties": {
+            "extraEgress": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "offlineCache": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mountPath": { "type": "string", "minLength": 1 },
+            "cargoHome": { "type": "string", "minLength": 1 },
+            "cargoOffline": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "subPath": { "type": "string" },
+            "readOnly": { "type": "boolean" },
+            "imageVolume": {
+              "type": "object",
+              "properties": {
+                "image": { "type": "string" },
+                "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+              }
+            }
+          }
+        },
+        "extraInitContainers": { "type": "array", "items": { "type": "object" } },
+        "extraVolumes": { "type": "array", "items": { "type": "object" } },
+        "extraVolumeMounts": { "type": "array", "items": { "type": "object" } }
       }
     },
     "networkPolicy": {
@@ -304,6 +334,65 @@
                   "existingSecret": { "type": "string", "minLength": 1 }
                 },
                 "required": ["existingSecret"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "offlineCache": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "const": true }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["offlineCache"]
+          }
+        },
+        "required": ["kataPool"]
+      },
+      "then": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "offlineCache": {
+                "type": "object",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "minLength": 1 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "maxLength": 0 }
+                        }
+                      }
+                    },
+                    "required": ["existingClaim"]
+                  },
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "maxLength": 0 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "minLength": 1 }
+                        },
+                        "required": ["image"]
+                      }
+                    },
+                    "required": ["imageVolume"]
+                  }
+                ]
               }
             }
           }

@@ -312,6 +312,125 @@ K8S_SANDBOX_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-syste
   --set kataPool.enabled=true)"
 grep -q -- "--runner=k8s-sandbox" <<< "$K8S_SANDBOX_YAML"
 
+# Issue #89: Portable Pool B Kata offlineCache (PVC existingClaim & OCI imageVolume) + extension hooks
+KATA_PVC_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.existingClaim=sumex-cargo-cache-rwx \
+  --set 'kataPool.networkPolicy.extraEgress[0].to[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=crate-mirror' \
+  --set 'kataPool.networkPolicy.extraEgress[0].ports[0].protocol=TCP' \
+  --set 'kataPool.networkPolicy.extraEgress[0].ports[0].port=8443' \
+  --set 'kataPool.extraInitContainers[0].name=custom-stage' \
+  --set 'kataPool.extraInitContainers[0].image=ghcr.io/fike/sumex-worker:v0.1.0' \
+  --set 'kataPool.extraVolumes[0].name=extra-kata-vol' \
+  --set 'kataPool.extraVolumes[0].emptyDir.sizeLimit=32Mi' \
+  --set 'kataPool.extraVolumeMounts[0].name=extra-kata-vol' \
+  --set 'kataPool.extraVolumeMounts[0].mountPath=/extra-kata')"
+
+KATA_IMG_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.imageVolume.image=ghcr.io/fike/cargo-offline-cache:v1.0.0)"
+
+python3 - "$KATA_PVC_YAML" "$KATA_IMG_YAML" <<'PY'
+import sys, yaml
+
+pvc_docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+img_docs = [d for d in yaml.safe_load_all(sys.argv[2]) if d]
+
+def get_kata(docs):
+    return next(d for d in docs if d.get("kind") == "SandboxTemplate")
+
+kata_pvc = get_kata(pvc_docs)
+assert "hostPath" not in yaml.safe_dump(kata_pvc), "Kata chart must remain portable with zero hostPath"
+egress = kata_pvc["spec"]["networkPolicy"]["egress"]
+assert any(
+    any(p.get("port") == 8443 for p in rule.get("ports", []))
+    for rule in egress
+), f"kataPool.networkPolicy.extraEgress missing from egress: {egress}"
+
+pvc_pod = kata_pvc["spec"]["podTemplate"]["spec"]
+inits = pvc_pod.get("initContainers", [])
+assert len(inits) == 2 and inits[0]["name"] == "stage-offline-cache" and inits[1]["name"] == "custom-stage", (
+    f"unexpected Kata initContainers: {[c.get('name') for c in inits]}"
+)
+stage = inits[0]
+stage_sc = stage.get("securityContext", {})
+assert stage_sc.get("runAsUser") == 10001 and stage_sc.get("runAsNonRoot") is True, f"stage-offline-cache must run as UID 10001: {stage_sc}"
+assert stage_sc.get("readOnlyRootFilesystem") is True
+assert not any("secretKeyRef" in str(e) for e in stage.get("env", [])), "stage-offline-cache must have zero credentials"
+stage_script = " ".join(stage.get("command", []))
+assert "registry/${sub}" in stage_script or "registry/" in stage_script
+assert "git/db" in stage_script
+assert "offline = true" in stage_script
+stage_env = {e["name"]: e["value"] for e in stage.get("env", [])}
+assert stage_env.get("CARGO_HOME") == "/var/lib/sumex-worker/.cargo"
+
+worker_ctr = pvc_pod["containers"][0]
+worker_env = {e["name"]: e.get("value") for e in worker_ctr.get("env", [])}
+assert worker_env.get("CARGO_HOME") == "/var/lib/sumex-worker/.cargo", f"sumex-worker missing CARGO_HOME env: {worker_env}"
+worker_mounts = {m["name"]: m for m in worker_ctr.get("volumeMounts", [])}
+assert worker_mounts.get("offline-cache", {}).get("readOnly") is True
+assert worker_mounts.get("extra-kata-vol", {}).get("mountPath") == "/extra-kata"
+pvc_vols = {v["name"]: v for v in pvc_pod.get("volumes", [])}
+assert pvc_vols["offline-cache"]["persistentVolumeClaim"]["claimName"] == "sumex-cargo-cache-rwx"
+assert pvc_vols["offline-cache"]["persistentVolumeClaim"]["readOnly"] is True
+assert "extra-kata-vol" in pvc_vols
+
+kata_img = get_kata(img_docs)
+img_vols = {v["name"]: v for v in kata_img["spec"]["podTemplate"]["spec"]["volumes"]}
+assert img_vols["offline-cache"]["image"] == {
+    "reference": "ghcr.io/fike/cargo-offline-cache:v1.0.0",
+    "pullPolicy": "IfNotPresent",
+}, f"unexpected imageVolume spec: {img_vols['offline-cache']}"
+PY
+
+KATA_SUBPATH_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.runner=cluster \
+  --set kataPool.enabled=true \
+  --set kataPool.offlineCache.enabled=true \
+  --set kataPool.offlineCache.existingClaim=shared-cache \
+  --set kataPool.offlineCache.subPath=cargo \
+  --set kataPool.offlineCache.cargoOffline=false)"
+python3 - "$KATA_SUBPATH_YAML" "${TMP_DIR}" <<'PY'
+import os, subprocess, sys, yaml
+
+docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+tmp_root = sys.argv[2]
+kata = next(d for d in docs if d.get("kind") == "SandboxTemplate")
+pod = kata["spec"]["podTemplate"]["spec"]
+stage = pod["initContainers"][0]
+mounts = {m["name"]: m for m in stage["volumeMounts"]}
+assert mounts["offline-cache"].get("subPath") == "cargo"
+worker_mounts = {m["name"]: m for m in pod["containers"][0]["volumeMounts"]}
+assert worker_mounts["offline-cache"].get("subPath") == "cargo"
+stage_env = {e["name"]: e["value"] for e in stage["env"]}
+assert stage_env["SUMEX_CARGO_OFFLINE"] == "false"
+
+# Execute the rendered stage-offline-cache sh script against simulated directories
+sim_cache = os.path.join(tmp_root, "sim-ro-cache")
+sim_cargo_home = os.path.join(tmp_root, "sim-empty-dir", ".cargo")
+for rel in ("registry/index", "registry/cache", "git/db"):
+    os.makedirs(os.path.join(sim_cache, rel), exist_ok=True)
+with open(os.path.join(sim_cache, "registry/cache/sample.crate"), "wb") as fh:
+    fh.write(b"crate-bytes")
+script = stage["command"][2]
+env = os.environ.copy()
+env["CARGO_HOME"] = sim_cargo_home
+env["SUMEX_OFFLINE_CACHE_DIR"] = sim_cache
+env["SUMEX_CARGO_OFFLINE"] = "true"
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+assert os.path.islink(os.path.join(sim_cargo_home, "registry/index"))
+assert os.path.islink(os.path.join(sim_cargo_home, "registry/cache"))
+assert os.path.islink(os.path.join(sim_cargo_home, "git/db"))
+assert os.path.isdir(os.path.join(sim_cargo_home, "registry/src")) and not os.path.islink(os.path.join(sim_cargo_home, "registry/src"))
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_txt = fh.read()
+assert "[net]\noffline = true" in cfg_txt, f"unexpected config.toml: {cfg_txt!r}"
+PY
+
 echo "[5/5] Testing values.schema.json rejection on invalid values and raw K8s manifests..."
 if run_helm template sumex "$CHART_REL" --set controlPlane.runner=invalid-mode >/dev/null 2>&1; then
   echo "error: Helm accepted invalid controlPlane.runner value" >&2
@@ -353,6 +472,135 @@ if run_helm template sumex "$CHART_REL" --set workerPool.drainTimeoutSecs=60 --s
   echo "error: Helm accepted terminationGracePeriodSeconds < drainTimeoutSecs" >&2
   exit 1
 fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.offlineCache.enabled=true >/dev/null 2>&1; then
+  echo "error: Helm accepted kataPool.offlineCache.enabled=true without existingClaim or imageVolume.image" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.offlineCache.enabled=true --set kataPool.offlineCache.existingClaim=c1 --set kataPool.offlineCache.imageVolume.image=img:v1 >/dev/null 2>&1; then
+  echo "error: Helm accepted both kataPool.offlineCache.existingClaim and imageVolume.image simultaneously" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.offlineCache.enabled=true --set kataPool.offlineCache.existingClaim=c1 --set kataPool.offlineCache.cargoHome=/tmp/outside >/dev/null 2>&1; then
+  echo "error: Helm accepted kataPool.offlineCache.cargoHome outside /var/lib/sumex-worker" >&2
+  exit 1
+fi
+
+echo "[6/6] Testing deploy/scripts/hydrate-cargo-cache.sh secondary workspace discovery & offline hydration..."
+HYDRATE_SCRIPT="${ROOT_DIR}/deploy/scripts/hydrate-cargo-cache.sh"
+test -x "$HYDRATE_SCRIPT"
+
+FIXTURE_REPO="${TMP_DIR}/cargo-repo"
+mkdir -p "${FIXTURE_REPO}/src" "${FIXTURE_REPO}/fuzz/src" "${FIXTURE_REPO}/sub/pkg/src" "${FIXTURE_REPO}/target/debug" "${FIXTURE_REPO}/unpaired" "${FIXTURE_REPO}/space dir/sub/src" "${FIXTURE_REPO}/.sumex"
+
+cat > "${FIXTURE_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-root"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'pub fn root() {}\n' > "${FIXTURE_REPO}/src/lib.rs"
+cat > "${FIXTURE_REPO}/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-root"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/fuzz/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-fuzz"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'fn main() {}\n' > "${FIXTURE_REPO}/fuzz/src/main.rs"
+cat > "${FIXTURE_REPO}/fuzz/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-fuzz"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/space dir/sub/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-space"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'pub fn space() {}\n' > "${FIXTURE_REPO}/space dir/sub/src/lib.rs"
+cat > "${FIXTURE_REPO}/space dir/sub/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-space"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/sub/pkg/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-sub-pkg"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'pub fn sub() {}\n' > "${FIXTURE_REPO}/sub/pkg/src/lib.rs"
+cat > "${FIXTURE_REPO}/sub/pkg/Cargo.lock" <<'EOF'
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fixture-sub-pkg"
+version = "0.1.0"
+EOF
+
+# Must be ignored (inside target/ or unpaired without Cargo.lock or pipeline reference)
+cat > "${FIXTURE_REPO}/target/debug/Cargo.toml" <<'EOF'
+[package]
+name = "ignored-target"
+version = "0.1.0"
+EOF
+printf 'version = 3\n' > "${FIXTURE_REPO}/target/debug/Cargo.lock"
+cat > "${FIXTURE_REPO}/unpaired/Cargo.toml" <<'EOF'
+[package]
+name = "ignored-unpaired"
+version = "0.1.0"
+EOF
+
+cat > "${FIXTURE_REPO}/.sumex/pipeline.ts" <<'EOF'
+import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "hydrate-fixture",
+  steps: [
+    step("fuzz-check", { command: ["cargo", "check", "--manifest-path", "fuzz/Cargo.toml"] }),
+    step("sub-pkg", { command: ["cargo", "test", "--manifest-path=sub/pkg/Cargo.toml"] }),
+  ],
+});
+EOF
+
+MANIFEST_LIST="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --list-manifests)"
+grep -qx "Cargo.toml" <<< "$MANIFEST_LIST"
+grep -qx "fuzz/Cargo.toml" <<< "$MANIFEST_LIST"
+grep -qx "sub/pkg/Cargo.toml" <<< "$MANIFEST_LIST"
+grep -qx "space dir/sub/Cargo.toml" <<< "$MANIFEST_LIST"
+if grep -qE "target/|unpaired/" <<< "$MANIFEST_LIST"; then
+  echo "error: hydrate-cargo-cache.sh included target/ or unpaired Cargo.toml: $MANIFEST_LIST" >&2
+  exit 1
+fi
+
+DRY_OUT="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/dry-cargo" --offline --dry-run)"
+grep -q "cargo fetch --locked --offline --manifest-path" <<< "$DRY_OUT"
+grep -q "fuzz/Cargo.toml" <<< "$DRY_OUT"
+
+# Execute real offline hydration on zero-dep workspaces + secondary fuzz workspace
+"$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/real-cargo" --offline
+test -d "${TMP_DIR}/real-cargo"
 
 # Verify raw K8s manifests parity (#112)
 python3 - "${ROOT_DIR}/deploy/k8s/sumex-daemonset.yaml" "${ROOT_DIR}/deploy/k8s/sumex-multi-tier.yaml" <<'PY'
