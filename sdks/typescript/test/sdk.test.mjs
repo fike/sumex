@@ -19,6 +19,7 @@ test("ESM exports build a valid v1.0 pipeline DAG", () => {
   const s2 = step("test", {
     depends_on: ["lint"],
     command: ["cargo", "test", "--lib"],
+    distiller: "sarif",
     inputs: ["crates/app/**/*.rs"],
     interface_inputs: ["crates/core/**/*.rs"],
     ast_early_cutoff: { enabled: true, languages: ["rust"] },
@@ -43,6 +44,7 @@ test("ESM exports build a valid v1.0 pipeline DAG", () => {
     ["lint", "test"],
   );
   assert.deepEqual(pipeline.steps[1].interface_inputs, ["crates/core/**/*.rs"]);
+  assert.equal(pipeline.steps[1].distiller, "sarif");
   assert.equal(pipeline.evals?.length, 1);
   assert.equal(pipeline.evals?.[0].id, "judge");
   assert.equal(pipeline.evals?.[0].blocking, true);
@@ -68,12 +70,13 @@ test("CommonJS exports match ESM behavior", () => {
 });
 
 test("generated TypeScript declaration files export all SDK symbols", () => {
-  for (const rel of ["dist/index.d.ts", "dist/index.d.cts"]) {
+  for (const rel of ["src/index.ts", "dist/index.d.ts", "dist/index.d.cts"]) {
     const content = readFileSync(join(pkgRoot, rel), "utf8");
     for (const sym of [
       "Stage",
       "CachePolicy",
       "DistillerKind",
+      "\"sarif\"",
       "IsolationTier",
       "StepInput",
       "interface_inputs",
