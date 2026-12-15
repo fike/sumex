@@ -489,23 +489,204 @@ impl VirtualWorkspace {
 
 fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    for line in unified_diff.lines() {
-        if let Some(p) = line
-            .strip_prefix("+++ b/")
-            .or_else(|| line.strip_prefix("--- a/"))
-            .or_else(|| line.strip_prefix("rename from "))
+    let mut old_rem = 0usize;
+    let mut expect_plus_plus_plus = false;
+    let mut seen_any_hunk = false;
+
+    for raw_line in unified_diff.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if old_rem > 0 {
+            if line.starts_with("diff --git ") {
+                old_rem = 0;
+            } else if let Some((o, _)) = parse_hunk_header(line) {
+                old_rem = o;
+                continue;
+            } else {
+                if line.starts_with('-') || line.starts_with(' ') || line.is_empty() {
+                    old_rem = old_rem.saturating_sub(1);
+                }
+                continue;
+            }
+        }
+
+        if let Some((o, _)) = parse_hunk_header(line) {
+            expect_plus_plus_plus = false;
+            seen_any_hunk = true;
+            old_rem = o;
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            expect_plus_plus_plus = false;
+            paths.extend(parse_diff_git_paths(rest));
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
             .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
         {
-            paths.push(p.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("diff --git a/")
-            && let Some((left, right)) = rest.split_once(" b/")
-            && left == right
-            && !left.is_empty()
+            expect_plus_plus_plus = false;
+            let p = parse_diff_header_path(rest);
+            if !p.is_empty() {
+                paths.push(p);
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            expect_plus_plus_plus = true;
+            let raw_path = parse_diff_header_path(rest);
+            if let Some(p) = strip_p1_prefix(&raw_path) {
+                paths.push(p.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ")
+            && (expect_plus_plus_plus || !seen_any_hunk)
         {
-            paths.push(left.to_string());
+            expect_plus_plus_plus = false;
+            let raw_path = parse_diff_header_path(rest);
+            if let Some(p) = strip_p1_prefix(&raw_path) {
+                paths.push(p.to_string());
+            }
         }
     }
     paths
+}
+
+fn parse_c_quoted_token(input: &str) -> Option<(String, &str)> {
+    let rest = input.strip_prefix('"')?;
+    let mut out = Vec::new();
+    let mut iter = rest.bytes().enumerate().peekable();
+    while let Some((idx, b)) = iter.next() {
+        match b {
+            b'"' => {
+                return Some((String::from_utf8_lossy(&out).into_owned(), &rest[idx + 1..]));
+            }
+            b'\\' => {
+                let (_, esc) = iter.next()?;
+                match esc {
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'v' => out.push(0x0b),
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b'0'..=b'7' => {
+                        let mut val = esc - b'0';
+                        for _ in 0..2 {
+                            if let Some(&(_, d @ b'0'..=b'7')) = iter.peek() {
+                                val = val.wrapping_mul(8).wrapping_add(d - b'0');
+                                iter.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push(val);
+                    }
+                    other => out.push(other),
+                }
+            }
+            b => out.push(b),
+        }
+    }
+    None
+}
+
+fn parse_diff_header_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('\r');
+    if let Some((decoded, _)) = parse_c_quoted_token(trimmed) {
+        decoded
+    } else {
+        trimmed
+            .split('\t')
+            .next()
+            .unwrap_or(trimmed)
+            .trim()
+            .to_string()
+    }
+}
+
+fn strip_p1_prefix(path: &str) -> Option<&str> {
+    if path == "/dev/null" {
+        return None;
+    }
+    let stripped = match path.split_once('/') {
+        Some((_, rest)) => rest,
+        None => path,
+    };
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+fn push_unique_p1_pair(out: &mut Vec<String>, left: &str, right: &str) {
+    if let Some(lp) = strip_p1_prefix(left) {
+        out.push(lp.to_string());
+    }
+    if let Some(rp) = strip_p1_prefix(right)
+        && !out.iter().any(|existing| existing == rp)
+    {
+        out.push(rp.to_string());
+    }
+}
+
+fn parse_diff_git_paths(rest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let rest = rest.trim_end_matches('\r');
+    if let Some((left, after)) = parse_c_quoted_token(rest) {
+        let right = parse_diff_header_path(after.trim_start());
+        push_unique_p1_pair(&mut out, &left, &right);
+        return out;
+    }
+    if let Some((left_raw, _)) = rest.split_once(" \"") {
+        let right_raw = &rest[left_raw.len() + 1..];
+        let left = parse_diff_header_path(left_raw);
+        let right = parse_diff_header_path(right_raw);
+        push_unique_p1_pair(&mut out, &left, &right);
+        return out;
+    }
+    for (idx, _) in rest.match_indices(' ') {
+        let l = &rest[..idx];
+        let Some(r) = rest[idx..].strip_prefix(' ') else {
+            continue;
+        };
+        if let (Some(lp), Some(rp)) = (strip_p1_prefix(l), strip_p1_prefix(r))
+            && lp == rp
+        {
+            out.push(lp.to_string());
+            return out;
+        }
+    }
+    if let Some((l, r)) = rest.split_once(' ')
+        && !r.contains(' ')
+    {
+        push_unique_p1_pair(&mut out, l, r);
+    }
+    out
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let header = line.strip_prefix("@@ ")?.split(" @@").next()?;
+    let mut parts = header.split_whitespace();
+    let old_tok = parts.next()?.strip_prefix('-')?;
+    let new_tok = parts.next()?.strip_prefix('+')?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_count = |tok: &str| -> Option<usize> {
+        match tok.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<usize>().ok()?;
+                count.parse::<usize>().ok()
+            }
+            None => {
+                tok.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_tok)?, parse_count(new_tok)?))
 }
 
 fn build_globset(input_globs: &[String]) -> globset::GlobSet {
@@ -1421,6 +1602,150 @@ mod tests {
         assert!(ws_head.touched_paths.contains(&"old.rs".to_string()));
         assert!(ws_head.touched_paths.contains(&"new_name.rs".to_string()));
         assert!(!ws_head.touched_paths.contains(&String::new()));
+    }
+
+    #[test]
+    fn extract_touched_paths_handles_cquotes_arbitrary_p1_copy_timestamps_and_hunks() {
+        let diff = concat!(
+            "diff --git i/src/main.rs w/src/main.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- i/src/main.rs\t2026-01-01 00:00:00 +0000\n",
+            "+++ w/src/main.rs\t2026-01-01 00:00:01 +0000\n",
+            "@@ -1,1 +1,2 @@\n",
+            " fn main() {}\n",
+            "+++ b/.sumex/fake_inside_hunk.ts\n",
+            "diff --git c/src/orig.rs w/src/copied.rs\n",
+            "similarity index 100%\n",
+            "copy from src/orig.rs\n",
+            "copy to src/copied.rs\n",
+            "diff --git \"a/.sumex/pipe\\\"line.ts\" \"b/.sumex/pipe\\\"line.ts\"\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ \"b/.sumex/pipe\\\"line.ts\"\t2026-01-01 00:00:00 +0000\n",
+            "@@ -0,0 +1 @@\n",
+            "+export default {};\n",
+            "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n",
+            "--- \"a/caf\\303\\251.rs\"\n",
+            "+++ \"b/caf\\303\\251.rs\"\n",
+            "@@ -1 +1 @@\n",
+            "-let a = 1;\n",
+            "+let a = 2;\n",
+            "diff --git custom1/my file.rs custom2/my file.rs\n",
+            "--- custom1/my file.rs\n",
+            "+++ custom2/my file.rs\n",
+            "@@ -1 +1 @@\n",
+            "-let x = 1;\n",
+            "+let x = 2;\n",
+            "diff --git a/old_name.rs \"b/new\\tname.rs\"\n",
+            "rename from old_name.rs\n",
+            "rename to \"new\\tname.rs\"\n",
+        );
+        let paths = extract_touched_paths_from_diff(diff);
+        assert!(paths.contains(&"src/main.rs".to_string()), "got {paths:?}");
+        assert!(paths.contains(&"src/orig.rs".to_string()), "got {paths:?}");
+        assert!(
+            paths.contains(&"src/copied.rs".to_string()),
+            "got {paths:?}"
+        );
+        assert!(
+            paths.contains(&".sumex/pipe\"line.ts".to_string()),
+            "got {paths:?}"
+        );
+        assert!(paths.contains(&"café.rs".to_string()), "got {paths:?}");
+        assert!(paths.contains(&"my file.rs".to_string()), "got {paths:?}");
+        assert!(paths.contains(&"old_name.rs".to_string()), "got {paths:?}");
+        assert!(paths.contains(&"new\tname.rs".to_string()), "got {paths:?}");
+        assert!(
+            !paths.contains(&".sumex/fake_inside_hunk.ts".to_string()),
+            "hunk content line must not be parsed as touched path: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("dev/null")),
+            "/dev/null must not appear in touched paths: {paths:?}"
+        );
+
+        // CRLF, multi-hunk, blank context line, zero-count hunk, deletion-only hunk, `\ No newline`,
+        // truncated hunk recovery, and post-hunk `+++`
+        let edge_diff = concat!(
+            "+++ b/header_without_minus.rs\r\n",
+            "--- a/first.rs\r\n",
+            "+++ b/first.rs\r\n",
+            "@@ -1,2 +1,1 @@\r\n",
+            "-a\r\n",
+            "\r\n",
+            "\\ No newline at end of file\r\n",
+            "+++ b/inside_first.rs\r\n",
+            "@@ -5,2 +5,2 @@\r\n",
+            " ctx\r\n",
+            "+++ b/inside_second.rs\r\n",
+            "@@ -10,1 +10,0 @@\r\n",
+            "--- a/inside_del_only.rs\r\n",
+            "@@ -1,2 +1,2 @@\r\n",
+            "-a\r\n",
+            "\r\n",
+            "+b\r\n",
+            "--- a/after_blank_ctx.rs\r\n",
+            "+++ b/after_blank_ctx.rs\r\n",
+            "@@ -0,0 +0,0 @@\r\n",
+            "--- a/after_zero_hunk.rs\r\n",
+            "+++ b/after_zero_hunk.rs\r\n",
+            "@@ -1,1 +1,1 @@\r\n",
+            "-x\r\n",
+            "+y\r\n",
+            "+++ b/after_hunk_without_minus.rs\r\n",
+            "@@ -1,5 +1,5 @@\r\n",
+            "+line\r\n",
+            "@@ -1,0 +1,1 @@\r\n",
+            "+new_hunk_from_inside\r\n",
+            "@@ -1,5 +1,5 @@\r\n",
+            "+line\r\n",
+            "diff --git a/after_trunc.rs b/after_trunc.rs\r\n",
+            "rename from \r\n",
+            "--- a/\r\n",
+            "+++ root_file.rs\r\n",
+        );
+        let edge_paths = extract_touched_paths_from_diff(edge_diff);
+        assert!(edge_paths.contains(&"header_without_minus.rs".to_string()));
+        assert!(edge_paths.contains(&"first.rs".to_string()));
+        assert!(edge_paths.contains(&"after_blank_ctx.rs".to_string()));
+        assert!(edge_paths.contains(&"after_trunc.rs".to_string()));
+        assert!(edge_paths.contains(&"root_file.rs".to_string()));
+        assert!(!edge_paths.contains(&"inside_first.rs".to_string()));
+        assert!(!edge_paths.contains(&"inside_second.rs".to_string()));
+        assert!(!edge_paths.contains(&"inside_del_only.rs".to_string()));
+        assert!(edge_paths.contains(&"after_zero_hunk.rs".to_string()));
+        assert!(!edge_paths.contains(&"after_hunk_without_minus.rs".to_string()));
+        assert!(!edge_paths.contains(&String::new()));
+
+        // Direct checks for C-quoting, diff --git variations, and hunk header validation
+        assert_eq!(
+            parse_c_quoted_token(r#""" tail"#),
+            Some(("".to_string(), " tail"))
+        );
+        assert_eq!(
+            parse_c_quoted_token(r#""a\a\b\f\n\r\t\v\\\"\7\q" tail"#),
+            Some(("a\x07\x08\x0c\n\r\t\x0b\\\"\x07q".to_string(), " tail"))
+        );
+        assert_eq!(parse_c_quoted_token("plain"), None);
+        assert_eq!(parse_c_quoted_token("\"unterminated"), None);
+        assert_eq!(parse_c_quoted_token("\"trailing\\"), None);
+
+        assert_eq!(
+            parse_diff_git_paths(r#""a/left space.rs" b/right.rs"#),
+            vec!["left space.rs".to_string(), "right.rs".to_string()]
+        );
+        assert_eq!(
+            parse_diff_git_paths(r#"a/left.rs "b/right space.rs""#),
+            vec!["left.rs".to_string(), "right space.rs".to_string()]
+        );
+        assert_eq!(
+            parse_diff_git_paths("a/old name.rs b/new name.rs"),
+            Vec::<String>::new()
+        );
+        assert_eq!(parse_hunk_header("@@ -1 +1 @@"), Some((1, 1)));
+        assert_eq!(parse_hunk_header("@@ -0,0 +0,0 @@"), Some((0, 0)));
+        assert_eq!(parse_hunk_header("@@ -bad +1 @@"), None);
+        assert_eq!(parse_hunk_header("@@ -1 +1 extra @@"), None);
     }
 
     #[cfg(unix)]
