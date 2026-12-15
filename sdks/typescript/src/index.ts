@@ -90,7 +90,7 @@ export type PipelineInput = Omit<PipelineSpec, "schema_version">;
 
 /** Defines an individual DAG execution step. */
 export function step(id: string, config: StepInput): StepSpec {
-  return { id, ...config };
+  return { ...config, id };
 }
 
 /** Groups steps explicitly for parallel DAG execution. */
@@ -100,13 +100,13 @@ export function parallel(steps: StepSpec[]): StepSpec[] {
 
 /** Defines an LLM-as-a-Judge evaluation gate in the pipeline DAG. */
 export function evalStep(id: string, config: EvalInput): EvalSpec {
-  return { id, ...config };
+  return { ...config, id };
 }
 
 /** Defines a versioned Sumex pipeline configuration. */
 export function definePipeline(config: PipelineInput): PipelineSpec {
   return {
-    schema_version: "1.0",
     ...config,
+    schema_version: "1.0",
   };
 }

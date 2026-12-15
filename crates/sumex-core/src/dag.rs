@@ -8,8 +8,16 @@ pub enum DagError {
     UnsupportedSchemaVersion(String),
     #[error("pipeline must define at least one step")]
     EmptySteps,
+    #[error("step id must not be empty")]
+    EmptyStepId,
     #[error("duplicate step id: {0}")]
     DuplicateStepId(String),
+    #[error("eval id must not be empty")]
+    EmptyEvalId,
+    #[error("eval '{eval}' has empty rubric")]
+    EmptyEvalRubric { eval: String },
+    #[error("duplicate eval id or collision with step id: {0}")]
+    DuplicateEvalId(String),
     #[error("step '{step}' has empty command")]
     EmptyCommand { step: String },
     #[error("step '{step}' depends on unknown step '{dep}'")]
@@ -237,12 +245,15 @@ impl DagSpec {
             return Err(DagError::EmptySteps);
         }
 
-        let mut seen = HashSet::new();
+        let mut step_ids = HashSet::new();
         for step in &self.steps {
-            if !seen.insert(step.id.clone()) {
+            if step.id.trim().is_empty() {
+                return Err(DagError::EmptyStepId);
+            }
+            if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
             }
-            if step.command.is_empty() {
+            if step.command.first().is_none_or(|c| c.trim().is_empty()) {
                 return Err(DagError::EmptyCommand {
                     step: step.id.clone(),
                 });
@@ -271,6 +282,29 @@ impl DagSpec {
             }
         }
 
+        let mut all_ids = step_ids.clone();
+        for eval in &self.evals {
+            if eval.id.trim().is_empty() {
+                return Err(DagError::EmptyEvalId);
+            }
+            if !all_ids.insert(eval.id.clone()) {
+                return Err(DagError::DuplicateEvalId(eval.id.clone()));
+            }
+            if eval.rubric.trim().is_empty() {
+                return Err(DagError::EmptyEvalRubric {
+                    eval: eval.id.clone(),
+                });
+            }
+            for dep in &eval.depends_on {
+                if !step_ids.contains(dep) {
+                    return Err(DagError::UnknownDependency {
+                        step: eval.id.clone(),
+                        dep: dep.clone(),
+                    });
+                }
+            }
+        }
+
         let mut in_degree: HashMap<String, usize> = HashMap::new();
         let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
         for step in &self.steps {
@@ -281,7 +315,7 @@ impl DagSpec {
                 });
             }
             for dep in &step.depends_on {
-                if !seen.contains(dep) {
+                if !step_ids.contains(dep) {
                     return Err(DagError::UnknownDependency {
                         step: step.id.clone(),
                         dep: dep.clone(),
@@ -896,5 +930,204 @@ mod tests {
                 if step == "s_out" && path == bad
             ));
         }
+    }
+
+    #[test]
+    fn validates_step_ids_commands_and_eval_specs_strictly() {
+        let mk_eval = |id: &str, deps: &[&str], rubric: &str| EvalSpec {
+            id: id.into(),
+            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            model_profile: "default-judge".into(),
+            rubric: rubric.into(),
+            blocking: false,
+        };
+
+        // 1. Empty steps rejected.
+        let empty_steps = DagSpec {
+            schema_version: "1.0".into(),
+            name: "empty".into(),
+            steps: vec![],
+            evals: vec![],
+            schedule: None,
+        };
+        assert!(matches!(
+            empty_steps.validate_and_plan().unwrap_err(),
+            DagError::EmptySteps
+        ));
+
+        // 2. Empty and whitespace-only step.id rejected.
+        for bad_id in ["", "   ", "\t\n"] {
+            let dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-step-id".into(),
+                steps: vec![mk_step(bad_id, &[])],
+                evals: vec![],
+                schedule: None,
+            };
+            let err = dag.validate_and_plan().unwrap_err();
+            assert!(
+                matches!(err, DagError::EmptyStepId),
+                "expected EmptyStepId for step.id={bad_id:?}, got {err:?}"
+            );
+        }
+
+        // 3. Empty command vector, empty command[0], and whitespace command[0] rejected,
+        //    while non-empty program with empty arg is allowed.
+        for bad_cmd in [vec![], vec!["".into()], vec!["  \t".into()]] {
+            let mut s = mk_step("bad_cmd", &[]);
+            s.command = bad_cmd;
+            let dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-cmd".into(),
+                steps: vec![s],
+                evals: vec![],
+                schedule: None,
+            };
+            assert!(matches!(
+                dag.validate_and_plan().unwrap_err(),
+                DagError::EmptyCommand { ref step } if step == "bad_cmd"
+            ));
+        }
+        let mut ok_cmd = mk_step("ok_cmd", &[]);
+        ok_cmd.command = vec!["echo".into(), "".into()];
+        assert!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "ok-cmd".into(),
+                steps: vec![ok_cmd],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .is_ok()
+        );
+
+        // 4. Duplicate step id rejected.
+        let dup_steps = DagSpec {
+            schema_version: "1.0".into(),
+            name: "dup-step".into(),
+            steps: vec![mk_step("s1", &[]), mk_step("s1", &[])],
+            evals: vec![],
+            schedule: None,
+        };
+        assert!(matches!(
+            dup_steps.validate_and_plan().unwrap_err(),
+            DagError::DuplicateStepId(ref id) if id == "s1"
+        ));
+
+        // 5. Empty/whitespace eval.id rejected.
+        for bad_eval_id in ["", "   "] {
+            let dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-eval-id".into(),
+                steps: vec![mk_step("s1", &[])],
+                evals: vec![mk_eval(bad_eval_id, &["s1"], "Check safety")],
+                schedule: None,
+            };
+            assert!(matches!(
+                dag.validate_and_plan().unwrap_err(),
+                DagError::EmptyEvalId
+            ));
+        }
+
+        // 6. Empty/whitespace eval.rubric rejected.
+        for bad_rubric in ["", "  \n "] {
+            let dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-rubric".into(),
+                steps: vec![mk_step("s1", &[])],
+                evals: vec![mk_eval("e1", &["s1"], bad_rubric)],
+                schedule: None,
+            };
+            assert!(matches!(
+                dag.validate_and_plan().unwrap_err(),
+                DagError::EmptyEvalRubric { ref eval } if eval == "e1"
+            ));
+        }
+
+        // 7. Duplicate IDs across steps + evals and eval + eval rejected.
+        let step_eval_collision = DagSpec {
+            schema_version: "1.0".into(),
+            name: "step-eval-dup".into(),
+            steps: vec![mk_step("judge", &[])],
+            evals: vec![mk_eval("judge", &[], "Check safety")],
+            schedule: None,
+        };
+        assert!(matches!(
+            step_eval_collision.validate_and_plan().unwrap_err(),
+            DagError::DuplicateEvalId(ref id) if id == "judge"
+        ));
+
+        let eval_eval_collision = DagSpec {
+            schema_version: "1.0".into(),
+            name: "eval-eval-dup".into(),
+            steps: vec![mk_step("s1", &[])],
+            evals: vec![
+                mk_eval("judge", &["s1"], "Check 1"),
+                mk_eval("judge", &["s1"], "Check 2"),
+            ],
+            schedule: None,
+        };
+        assert!(matches!(
+            eval_eval_collision.validate_and_plan().unwrap_err(),
+            DagError::DuplicateEvalId(ref id) if id == "judge"
+        ));
+
+        // 8. Unknown depends_on in evals (and referencing another eval ID) rejected.
+        let eval_unknown_dep = DagSpec {
+            schema_version: "1.0".into(),
+            name: "eval-unknown-dep".into(),
+            steps: vec![mk_step("s1", &[])],
+            evals: vec![mk_eval("judge", &["missing"], "Check safety")],
+            schedule: None,
+        };
+        assert!(matches!(
+            eval_unknown_dep.validate_and_plan().unwrap_err(),
+            DagError::UnknownDependency { ref step, ref dep }
+            if step == "judge" && dep == "missing"
+        ));
+
+        let eval_depends_on_eval = DagSpec {
+            schema_version: "1.0".into(),
+            name: "eval-dep-eval".into(),
+            steps: vec![mk_step("s1", &[])],
+            evals: vec![
+                mk_eval("e1", &["s1"], "Check 1"),
+                mk_eval("e2", &["e1"], "Check 2"),
+            ],
+            schedule: None,
+        };
+        assert!(matches!(
+            eval_depends_on_eval.validate_and_plan().unwrap_err(),
+            DagError::UnknownDependency { ref step, ref dep }
+            if step == "e2" && dep == "e1"
+        ));
+
+        // 9. Step depending on an eval ID must also be rejected as unknown dependency.
+        let step_depends_on_eval = DagSpec {
+            schema_version: "1.0".into(),
+            name: "step-dep-eval".into(),
+            steps: vec![mk_step("s1", &["e1"])],
+            evals: vec![mk_eval("e1", &[], "Check 1")],
+            schedule: None,
+        };
+        assert!(matches!(
+            step_depends_on_eval.validate_and_plan().unwrap_err(),
+            DagError::UnknownDependency { ref step, ref dep }
+            if step == "s1" && dep == "e1"
+        ));
+
+        // 10. Valid eval referencing an existing step passes.
+        let valid_eval_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "valid-eval".into(),
+            steps: vec![mk_step("s1", &[])],
+            evals: vec![mk_eval("e1", &["s1"], "Check safety")],
+            schedule: None,
+        };
+        assert_eq!(
+            valid_eval_dag.validate_and_plan().unwrap(),
+            vec![vec!["s1"]]
+        );
     }
 }

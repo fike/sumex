@@ -2,10 +2,9 @@ use oxc_allocator::Allocator;
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 use oxc_transformer::{TransformOptions, Transformer};
-use regex::Regex;
-use rquickjs::{Context, Runtime};
+use rquickjs::{Coerced, Context, Exception, Runtime};
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -32,14 +31,33 @@ pub enum DslError {
 const SDK_PRELUDE: &str = r#"
 // Deterministic sandbox overrides
 Math.random = () => 0.0;
-Date.now = () => 0;
+(function() {
+  const OriginalDate = globalThis.Date;
+  function DeterministicDate(...args) {
+    if (!new.target) {
+      return new OriginalDate(0).toUTCString();
+    }
+    if (args.length === 0) {
+      return new OriginalDate(0);
+    }
+    if (args.length === 1) {
+      return new OriginalDate(args[0]);
+    }
+    return new OriginalDate(OriginalDate.UTC(...args));
+  }
+  DeterministicDate.prototype = OriginalDate.prototype;
+  DeterministicDate.now = () => 0;
+  DeterministicDate.parse = OriginalDate.parse;
+  DeterministicDate.UTC = OriginalDate.UTC;
+  globalThis.Date = DeterministicDate;
+})();
 
 function step(id, config) {
-  return Object.assign({ id: id }, config);
+  return Object.assign({}, config, { id: id });
 }
 
 function definePipeline(config) {
-  return Object.assign({ schema_version: "1.0" }, config);
+  return Object.assign({}, config, { schema_version: "1.0" });
 }
 
 function parallel(steps) {
@@ -47,15 +65,22 @@ function parallel(steps) {
 }
 
 function evalStep(id, config) {
-  return Object.assign({ id: id }, config);
+  return Object.assign({}, config, { id: id });
 }
+
+const __SUMEX_SDK__ = Object.freeze({
+  step: step,
+  definePipeline: definePipeline,
+  parallel: parallel,
+  evalStep: evalStep,
+});
 "#;
 
 /// Transpiles `.sumex/pipeline.ts` in memory via `oxc` (zero external Node/Bun/Deno)
 /// and evaluates it inside an isolated, deterministic `rquickjs` sandbox.
 pub fn evaluate_pipeline_ts(ts_source: &str) -> Result<DagSpec, DslError> {
     let js = transpile_ts_to_js(ts_source)?;
-    let wrapped = wrap_for_sandbox(&js);
+    let wrapped = wrap_for_sandbox(&js)?;
     let json_str = eval_in_sandbox(&wrapped, Duration::from_millis(200))?;
     let dag: DagSpec =
         serde_json::from_str(&json_str).map_err(|e| DslError::InvalidDagJson(e.to_string()))?;
@@ -102,18 +127,236 @@ pub fn transpile_ts_to_js(ts_source: &str) -> Result<String, DslError> {
     Ok(Codegen::new().build(&program).code)
 }
 
-fn wrap_for_sandbox(js: &str) -> String {
-    // Strip `import ... from "@sumex/sdk";` and rewrite `export default` to `const __SUMEX_EXPORT__ =`
-    let import_re =
-        Regex::new(r#"(?m)^\s*import\s+[^;]+from\s+["']@sumex/sdk["']\s*;?\s*$"#).unwrap();
-    let cleaned = import_re.replace_all(js, "");
+fn skip_ws_and_comments(js: &str, comment_spans: &[(usize, usize)], mut pos: usize) -> usize {
+    loop {
+        while let Some(ch) = js[pos..].chars().next() {
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if let Some(&(_, end)) = comment_spans
+            .iter()
+            .find(|&&(start, end)| pos >= start && pos < end)
+        {
+            pos = end;
+            continue;
+        }
+        break;
+    }
+    pos
+}
 
-    let export_re = Regex::new(r"(?m)^\s*export\s+default\s+").unwrap();
-    let body = export_re.replace(&cleaned, "const __SUMEX_EXPORT__ = ");
+fn mask_comments(src: &str, base_offset: usize, comment_spans: &[(usize, usize)]) -> String {
+    let mut bytes = src.as_bytes().to_vec();
+    let range_end = base_offset + bytes.len();
+    for &(c_start, c_end) in comment_spans {
+        if c_end <= base_offset || c_start >= range_end {
+            continue;
+        }
+        let rel_start = c_start.saturating_sub(base_offset);
+        let rel_end = c_end.min(range_end) - base_offset;
+        for b in &mut bytes[rel_start..rel_end] {
+            *b = b' ';
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
 
-    format!(
+fn resolve_named_import_key(
+    js: &str,
+    stmt_start: usize,
+    local_start: usize,
+    local_name: &str,
+    comment_spans: &[(usize, usize)],
+) -> String {
+    let clean = mask_comments(&js[stmt_start..local_start], stmt_start, comment_spans);
+    let trimmed = clean.trim_end();
+    if trimmed.ends_with(',') || trimmed.ends_with('{') || !trimmed.ends_with("as") {
+        return local_name.to_string();
+    }
+    let before_as = trimmed[..trimmed.len() - 2].trim_end();
+    if let Some(quote) = before_as
+        .chars()
+        .next_back()
+        .filter(|&c| c == '"' || c == '\'')
+    {
+        let inner = &before_as[..before_as.len() - 1];
+        if let Some(open_idx) = inner.rfind(quote) {
+            return inner[open_idx + 1..].to_string();
+        }
+    }
+    let start_idx = before_as
+        .char_indices()
+        .rfind(|&(_, ch)| ch.is_whitespace() || ch == ',' || ch == '{')
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    let imported = before_as[start_idx..].trim();
+    if imported.is_empty() {
+        local_name.to_string()
+    } else {
+        imported.to_string()
+    }
+}
+
+fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
+    let allocator = Allocator::default();
+    let parser_ret = Parser::new(&allocator, js, SourceType::mjs()).parse();
+    if !parser_ret.diagnostics.is_empty() {
+        let msgs: Vec<String> = parser_ret
+            .diagnostics
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        return Err(DslError::ParseError(msgs.join("; ")));
+    }
+
+    let module_record = &parser_ret.module_record;
+    if !module_record.dynamic_imports.is_empty() {
+        return Err(DslError::SandboxError(
+            "dynamic import() is not permitted in pipeline".to_string(),
+        ));
+    }
+    if !module_record.import_metas.is_empty() {
+        return Err(DslError::SandboxError(
+            "import.meta is not permitted in pipeline".to_string(),
+        ));
+    }
+    if !module_record.star_export_entries.is_empty()
+        || !module_record.indirect_export_entries.is_empty()
+    {
+        return Err(DslError::SandboxError(
+            "re-exports are not permitted in pipeline".to_string(),
+        ));
+    }
+    for specifier in module_record.requested_modules.keys() {
+        if specifier.as_str() != "@sumex/sdk" {
+            return Err(DslError::SandboxError(format!(
+                "unsupported module import '{}'; only '@sumex/sdk' is allowed",
+                specifier.as_str()
+            )));
+        }
+    }
+
+    let comment_spans: Vec<(usize, usize)> = parser_ret
+        .program
+        .comments
+        .iter()
+        .map(|c| (c.span.start as usize, c.span.end as usize))
+        .collect();
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for stmt in &parser_ret.program.body {
+        if !stmt.is_module_declaration() {
+            continue;
+        }
+        let mdecl = stmt.to_module_declaration();
+        let stmt_span = stmt.span();
+        let stmt_start = stmt_span.start as usize;
+        let stmt_end = stmt_span.end as usize;
+
+        if mdecl.is_import() {
+            let mut bindings = Vec::new();
+            for entry in module_record
+                .import_entries
+                .iter()
+                .filter(|e| e.statement_span == stmt_span && !e.is_type)
+            {
+                let local = entry.local_name.name.as_str();
+                if entry.import_name.is_namespace_object() || entry.import_name.is_default() {
+                    bindings.push(format!("const {local} = __SUMEX_SDK__;"));
+                } else {
+                    let imported = resolve_named_import_key(
+                        js,
+                        stmt_start,
+                        entry.local_name.span.start as usize,
+                        local,
+                        &comment_spans,
+                    );
+                    if imported == "default" {
+                        bindings.push(format!("const {local} = __SUMEX_SDK__;"));
+                    } else {
+                        let key_json = serde_json::to_string(&imported)
+                            .map_err(|e| DslError::TransformError(e.to_string()))?;
+                        bindings.push(format!("const {local} = __SUMEX_SDK__[{key_json}];"));
+                    }
+                }
+            }
+            edits.push((stmt_start, stmt_end, bindings.join(" ")));
+            continue;
+        }
+
+        if mdecl.is_default_export() {
+            let Some(entry) = module_record
+                .local_export_entries
+                .iter()
+                .find(|e| e.statement_span == stmt_span && e.export_name.is_default())
+            else {
+                return Err(DslError::TransformError(
+                    "unable to locate default export declaration".to_string(),
+                ));
+            };
+            let decl_start = entry.span.start as usize;
+            let decl_end = entry.span.end as usize;
+            edits.push((
+                stmt_start,
+                decl_start,
+                "const __SUMEX_EXPORT__ = ".to_string(),
+            ));
+            if !js[decl_end..stmt_end].contains(';') {
+                edits.push((stmt_end, stmt_end, ";".to_string()));
+            }
+            continue;
+        }
+
+        if mdecl.is_export() {
+            if mdecl.source().is_some() {
+                return Err(DslError::SandboxError(
+                    "re-exports are not permitted in pipeline".to_string(),
+                ));
+            }
+            let after_export =
+                skip_ws_and_comments(js, &comment_spans, stmt_start + "export".len());
+            if js.as_bytes().get(after_export) == Some(&b'{') {
+                edits.push((stmt_start, stmt_end, String::new()));
+            } else {
+                edits.push((stmt_start, after_export, String::new()));
+            }
+        }
+    }
+
+    edits.sort_by_key(|e| (e.0, e.1));
+    let mut body = js.to_string();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        body.replace_range(start..end, &replacement);
+    }
+
+    Ok(format!(
         "{SDK_PRELUDE}\n(function() {{\n{body}\nreturn JSON.stringify(__SUMEX_EXPORT__);\n}})()"
-    )
+    ))
+}
+
+fn format_quickjs_exception(ctx: &rquickjs::Ctx<'_>) -> String {
+    let exc = ctx.catch();
+    if let Some(obj) = exc.as_object()
+        && let Some(ex) = Exception::from_object(obj.clone())
+    {
+        let name = obj
+            .get::<_, Option<String>>("name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Error".to_string());
+        let msg = ex.message().unwrap_or_default();
+        let stack = ex.stack().unwrap_or_default();
+        if stack.trim().is_empty() {
+            return format!("{name}: {msg}");
+        }
+        return format!("{name}: {msg}\n{stack}");
+    }
+    if let Ok(Coerced(text)) = exc.get::<Coerced<String>>() {
+        return text;
+    }
+    format!("{exc:?}")
 }
 
 fn eval_in_sandbox(script: &str, timeout: Duration) -> Result<String, DslError> {
@@ -137,7 +380,10 @@ fn eval_in_sandbox(script: &str, timeout: Duration) -> Result<String, DslError> 
     let result: Result<String, DslError> = ctx.with(|ctx| {
         ctx.eval::<String, _>(script).map_err(|e| {
             if timed_out.load(Ordering::Relaxed) {
+                let _ = ctx.catch();
                 DslError::SandboxError(format!("execution timed out after {:?}", timeout))
+            } else if matches!(e, rquickjs::Error::Exception) {
+                DslError::SandboxError(format_quickjs_exception(&ctx))
             } else {
                 DslError::SandboxError(e.to_string())
             }
@@ -269,5 +515,232 @@ mod tests {
             });
         "#;
         assert!(evaluate_pipeline_ts(bad_ts).is_err());
+    }
+
+    #[test]
+    fn date_is_deterministic_across_call_forms_while_preserving_explicit_timestamps() {
+        let ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+
+            const dCall: string = Date();
+            const dZero: number = new Date().getTime();
+            const dNow: number = Date.now();
+            const dExplicit: number = new Date(1700000000000).getTime();
+            const dIso: string = new Date("2025-01-02T03:04:05.000Z").toISOString();
+            const isDateInstance: boolean = new Date() instanceof Date;
+
+            if (!isDateInstance) {
+                throw new Error("new Date() must be instanceof Date");
+            }
+            if (dZero !== 0 || dNow !== 0) {
+                throw new Error(`expected epoch 0, got dZero=${dZero}, dNow=${dNow}`);
+            }
+            if (Date.parse(dCall) !== 0) {
+                throw new Error(`expected Date() to represent epoch 0, got ${dCall}`);
+            }
+
+            export default definePipeline({
+                name: `${dZero}:${dNow}:${dExplicit}:${dIso}:${dCall}`,
+                steps: [step("ok", { command: ["echo", "ok"] })],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(ts).expect("deterministic Date checks should pass");
+        assert!(
+            dag.name
+                .starts_with("0:0:1700000000000:2025-01-02T03:04:05.000Z:")
+        );
+    }
+
+    #[test]
+    fn ast_esm_rewriting_handles_comments_aliases_namespaces_exports_and_templates() {
+        let ts = r#"
+            import * as ns from "@sumex/sdk"; // trailing comment on namespace import
+            import { step as s, evalStep as es } from "@sumex/sdk"; /* block comment */
+
+            export const sharedCmd: string[] = ["cargo", "test"];
+            export function makeHelper(id: string) {
+                return s(id, { command: sharedCmd });
+            }
+            const note = `
+            import { evil } from "node:fs";
+            export default { name: "template-fake", steps: [] };
+            `;
+            /*
+            export default { name: "block-comment-fake", steps: [] };
+            */
+            const decoy = "not exported";
+            export { decoy };
+
+            export default ns.definePipeline({
+                name: "ast-esm",
+                steps: [makeHelper("unit")],
+                evals: [
+                    es("review", {
+                        depends_on: ["unit"],
+                        rubric: note,
+                    }),
+                ],
+            });
+        "#;
+
+        let dag = evaluate_pipeline_ts(ts).expect("AST ESM transform should succeed");
+        assert_eq!(dag.name, "ast-esm");
+        assert_eq!(dag.steps.len(), 1);
+        assert_eq!(dag.steps[0].id, "unit");
+        assert_eq!(dag.steps[0].command, vec!["cargo", "test"]);
+        assert_eq!(dag.evals.len(), 1);
+        assert!(dag.evals[0].rubric.contains("export default"));
+
+        // Direct JS test to guarantee `wrap_for_sandbox` itself handles trailing comments
+        // and template literals even without `Codegen` normalization.
+        let raw_js = concat!(
+            "import { step as s } from \"@sumex/sdk\"; // trailing comment\n",
+            "export const cmd = [\"echo\", \"hi\"];\n",
+            "const tmpl = `\nexport default { bogus: true };\n`;\n",
+            "/* export default { bogus2: true }; */\n",
+            "export default definePipeline({ name: \"raw-js\", steps: [s(\"ok\", { command: cmd })] });\n",
+        );
+        let wrapped = wrap_for_sandbox(raw_js).expect("wrap_for_sandbox should succeed");
+        let out = eval_in_sandbox(&wrapped, Duration::from_millis(200))
+            .expect("wrapped JS should execute");
+        let parsed: DagSpec = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.name, "raw-js");
+        assert_eq!(parsed.steps[0].id, "ok");
+    }
+
+    #[test]
+    fn rejects_non_sdk_imports_and_dynamic_imports() {
+        let non_sdk = r#"
+            import { readFileSync } from "node:fs";
+            export default { name: "bad", steps: [] };
+        "#;
+        assert!(evaluate_pipeline_ts(non_sdk).is_err());
+
+        let dyn_import = r#"
+            const mod = import("./secret");
+            export default { name: "bad", steps: [] };
+        "#;
+        assert!(evaluate_pipeline_ts(dyn_import).is_err());
+    }
+
+    #[test]
+    fn surfaces_real_js_exception_messages_instead_of_generic_wrapper() {
+        let ts_ref_err = r#"
+            import { definePipeline } from "@sumex/sdk";
+            const x = missingIdentifier + 1;
+            export default definePipeline({ name: String(x), steps: [] });
+        "#;
+        let err = evaluate_pipeline_ts(ts_ref_err).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("missingIdentifier") && !msg.contains("Exception generated by"),
+            "expected real JS exception message, got: {msg}"
+        );
+
+        let ts_thrown = r#"
+            throw new Error("custom pipeline failure");
+        "#;
+        let err2 = evaluate_pipeline_ts(ts_thrown).unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("custom pipeline failure"),
+            "expected thrown message, got: {msg2}"
+        );
+    }
+
+    #[test]
+    fn explicit_id_and_schema_version_cannot_be_overwritten_by_config_spread() {
+        let ts = r#"
+            import { definePipeline, step, evalStep } from "@sumex/sdk";
+
+            const baseStep = step("base", { command: ["echo", "base"] });
+            const baseEval = evalStep("base-eval", {
+                depends_on: ["derived"],
+                rubric: "Check quality",
+            });
+            const basePipe = { schema_version: "9.9", name: "override-attempt", steps: [] } as any;
+
+            export default definePipeline({
+                ...basePipe,
+                name: "spread-safe",
+                steps: [
+                    step("derived", { ...baseStep, command: ["echo", "derived"] }),
+                ],
+                evals: [
+                    evalStep("derived-eval", { ...baseEval }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(ts).expect("spread pipeline should evaluate");
+        assert_eq!(dag.schema_version, "1.0");
+        assert_eq!(dag.steps[0].id, "derived");
+        assert_eq!(dag.evals[0].id, "derived-eval");
+    }
+
+    #[test]
+    fn evaluates_repo_sumex_pipeline_and_parses_typescript_sdk() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pipeline_ts = std::fs::read_to_string(manifest_dir.join("../../.sumex/pipeline.ts"))
+            .expect("read repo .sumex/pipeline.ts");
+        let dag = evaluate_pipeline_ts(&pipeline_ts)
+            .expect("repo .sumex/pipeline.ts should transpile, evaluate, and validate");
+        assert_eq!(dag.name, "sumex-self-ci");
+        assert!(!dag.steps.is_empty());
+
+        let sdk_ts =
+            std::fs::read_to_string(manifest_dir.join("../../sdks/typescript/src/index.ts"))
+                .expect("read sdks/typescript/src/index.ts");
+        let sdk_js = transpile_ts_to_js(&sdk_ts)
+            .expect("sdks/typescript/src/index.ts should transpile cleanly with oxc");
+        assert!(sdk_js.contains("definePipeline"));
+
+        // Verify the transpiled `@sumex/sdk` TypeScript implementation itself prevents
+        // spread overrides when evaluated in QuickJS.
+        let sdk_check = format!(
+            "{sdk_js}\nconst __b = step(\"old\", {{ command: [\"echo\", \"1\"] }});\n\
+             const __d = step(\"new\", {{ ...__b, command: [\"echo\", \"2\"] }});\n\
+             const __e = evalStep(\"e-new\", {{ ...evalStep(\"e-old\", {{ depends_on: [\"new\"], rubric: \"r\" }}) }});\n\
+             export default definePipeline({{ schema_version: \"9.9\", name: \"sdk-check\", steps: parallel([__d]), evals: [__e] }});\n"
+        );
+        let wrapped = wrap_for_sandbox(&sdk_check).expect("SDK + check should wrap");
+        let json_out = eval_in_sandbox(&wrapped, Duration::from_millis(200))
+            .expect("SDK + check should evaluate");
+        let sdk_dag: DagSpec = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(sdk_dag.schema_version, "1.0");
+        assert_eq!(sdk_dag.steps[0].id, "new");
+        assert_eq!(sdk_dag.evals[0].id, "e-new");
+    }
+
+    #[test]
+    fn date_two_arg_constructor_and_string_throw_and_reexport_rejection() {
+        let ts = r#"
+            import "@sumex/sdk";
+            import sdk, { evalStep as es } from "@sumex/sdk";
+            const utcMillis = new Date(2025, 0, 2, 3, 4, 5).toISOString();
+            if (utcMillis !== "2025-01-02T03:04:05.000Z") {
+                throw "unexpected UTC date: " + utcMillis;
+            }
+            export default sdk.definePipeline({
+                name: utcMillis,
+                steps: [sdk.step("s1", { command: ["echo", "ok"] })],
+                evals: [es("e1", { depends_on: ["s1"], rubric: "ok" })],
+            });
+        "#;
+        let dag =
+            evaluate_pipeline_ts(ts).expect("default + named import and Date UTC should pass");
+        assert_eq!(dag.name, "2025-01-02T03:04:05.000Z");
+
+        let throw_str = r#"throw "direct string failure";"#;
+        let err = evaluate_pipeline_ts(throw_str).unwrap_err();
+        assert!(err.to_string().contains("direct string failure"));
+
+        let reexport = r#"export * from "@sumex/sdk";"#;
+        assert!(evaluate_pipeline_ts(reexport).is_err());
+
+        let import_meta = r#"
+            const u = import.meta.url;
+            export default { name: u, steps: [] };
+        "#;
+        assert!(evaluate_pipeline_ts(import_meta).is_err());
     }
 }
