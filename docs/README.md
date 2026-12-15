@@ -13,6 +13,7 @@
 
 - **[Dogfood GitHub App CI/CD & AI Agent MCP Setup](./how-to/github-dogfood-agents.md)** — Run self-hosted GitHub CI behind a firewall with zero inbound webhooks via outbound ETag polling, wire MCP clients (`/mcp`), and migrate YAML workflows with `sumex import-gha`.
 - **[Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md)** — Scale across Docker Compose `--profile distributed` or deploy Helm with Tier 0 local spillover, warm Pool A `L1CasStore` workers, zero-trust Pool B Kata microVMs, and KEDA autoscaling.
+- **[Pool B Offline Dependency Caches & Cargo Workspace Hydration](./how-to/kata-offline-cache.md)** — Configure portable `RWX`/`ROX` PVCs, OCI `ImageVolume`s, or internal mirror proxies for air-gapped Pool B Kata sandboxes, plus secondary Cargo workspace hydration (`hydrate-cargo-cache.sh`).
 
 ## Reference
 

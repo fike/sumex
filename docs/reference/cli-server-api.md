@@ -66,11 +66,11 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | :--- | :--- | :--- | :--- |
 | `--cluster-pool` | `SUMEX_CLUSTER_POOL` | `warm` | Remote Pool A worker pool name used when `--runner cluster` or `hybrid` |
 | `--control-plane-advertise-url` | `SUMEX_CONTROL_PLANE_ADVERTISE_URL` | `http://<grpc_ip_or_127.0.0.1>:<grpc_port>` | Control Plane gRPC URL advertised to remote workers for `FetchBlobs` |
-| `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods |
+| `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods (must be paired with `--k8s-warm-pool`) |
 | `--k8s-namespace` | `SUMEX_K8S_NAMESPACE` | `default` | Kubernetes namespace hosting `SandboxWarmPool` / `SandboxClaim` resources |
-| `--k8s-warm-pool` | `SUMEX_K8S_WARM_POOL` | `None` | `SandboxWarmPool` name for ephemeral Kata microVM execution (`Pool B` / `--runner k8s-sandbox`) |
+| `--k8s-warm-pool` | `SUMEX_K8S_WARM_POOL` | `None` | `SandboxWarmPool` name for ephemeral Kata microVM execution (`Pool B` / `--runner k8s-sandbox`; must be paired with `--k8s-api-url`) |
 | `--k8s-token` | `SUMEX_K8S_TOKEN` | `None` | Inline Bearer token for Kubernetes API authentication |
-| `--k8s-token-file` | `SUMEX_K8S_TOKEN_FILE` | `None` | Path to Kubernetes ServiceAccount token file |
+| `--k8s-token-file` | `SUMEX_K8S_TOKEN_FILE` | `None` | Path to Kubernetes ServiceAccount token file (validated at startup and dynamically reloaded on TTL, file mtime / symlink rotation, and `401 Unauthorized`) |
 | `--k8s-ca-cert` | `SUMEX_K8S_CA_CERT` | `None` | Path to cluster CA certificate PEM for Kubernetes TLS verification |
 | `--k8s-worker-port` | `SUMEX_K8S_WORKER_PORT` | `50052` | gRPC `WorkerNodeService` port inside claimed Pool B Kata pods |
 
