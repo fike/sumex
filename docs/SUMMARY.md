@@ -14,6 +14,7 @@
 - [Dogfood GitHub App CI/CD & AI Agent MCP Setup](how-to/github-dogfood-agents.md)
 - [Docker Compose, Multi-Tier Kubernetes & Helm](how-to/distributed-kubernetes.md)
 - [Pool B Offline Dependency Caches & Cargo Workspace Hydration](how-to/kata-offline-cache.md)
+- [Pre-Release Verification Gate, Scorecard & OpenSSF Checklist](how-to/release-checklist.md)
 
 # Reference
 
