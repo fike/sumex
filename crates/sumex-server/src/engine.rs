@@ -258,7 +258,7 @@ impl SumexEngine {
             steps,
             diagnostics,
             eval_verdicts: vec![],
-            provenance_cas_hash: String::new(),
+            provenance_cas_hash: stored.provenance_cas_hash,
         }))
     }
 
@@ -720,6 +720,7 @@ impl SumexEngine {
                             raw_log_cas_hash: raw_log_hash.clone(),
                             distilled_json: distilled_json.clone(),
                             duration_ms: exec.duration_ms,
+                            outputs: vec![],
                         };
                         let _ = cas.put_action_cache(&entry).await;
 
@@ -730,6 +731,7 @@ impl SumexEngine {
                                 raw_log_cas_hash: raw_log_hash.clone(),
                                 distilled_json,
                                 duration_ms: exec.duration_ms,
+                                outputs: vec![],
                             };
                             let _ = cas.put_action_cache(&ast_entry).await;
                         }
@@ -958,6 +960,7 @@ impl SumexEngine {
                 policy_json: serde_json::to_string(&result.policy)?,
                 steps_json: serde_json::to_string(&result.steps)?,
                 diagnostics_json: serde_json::to_string(&result.diagnostics)?,
+                provenance_cas_hash: result.provenance_cas_hash.clone(),
             })
             .await
     }
@@ -1185,6 +1188,7 @@ mod tests {
             raw_log_cas_hash: live_hash.clone(),
             distilled_json: None,
             duration_ms: 5,
+            outputs: vec![],
         })
         .await
         .unwrap();
@@ -1861,6 +1865,7 @@ export default definePipeline({{
                 raw_log_cas_hash: stale_hash,
                 distilled_json: None,
                 duration_ms: 1,
+                outputs: vec![],
             })
             .await
             .unwrap();
