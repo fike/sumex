@@ -1,18 +1,44 @@
-use crate::engine::{PatchSubmission, SumexEngine, pb, policy_to_pb, state_str_to_pb, step_to_pb};
+use crate::engine::{
+    PatchSubmission, RunResult, RunStepResult, SumexEngine, pb, policy_to_pb,
+    run_result_to_completed_event, state_str_to_pb, step_to_pb,
+};
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use sumex_core::cas::unix_now_ms;
-use sumex_core::{FileDelta, FileDeltaOp};
-use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use sumex_core::{FileDelta, FileDeltaOp, StoredRun};
+use sumex_distill::DistilledDiagnostics;
+use sumex_policy::{AuditActor, PolicyDecision, PolicyEvaluation, RiskLevel};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+use tracing::warn;
+use ulid::Ulid;
+
+const LOG_CHUNK_BYTES: usize = 64 * 1024;
+
+struct AsyncRunState {
+    state: String,
+    policy: Option<PolicyEvaluation>,
+    steps: Vec<RunStepResult>,
+    diagnostics: Vec<DistilledDiagnostics>,
+    patch_to_feedback_ms: u64,
+    history: Vec<pb::RunEvent>,
+    tx: broadcast::Sender<pb::RunEvent>,
+}
 
 pub struct ControlPlaneService {
     engine: Arc<SumexEngine>,
+    async_runs: Arc<RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
 }
 
 impl ControlPlaneService {
     pub fn new(engine: Arc<SumexEngine>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            async_runs: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -28,6 +54,260 @@ impl ControlPlaneService {
     }
 }
 
+fn parse_grpc_actor(actor: Option<pb::Actor>) -> Result<AuditActor, Status> {
+    match actor {
+        Some(a) => {
+            let kind = match pb::actor::Kind::try_from(a.kind) {
+                Ok(pb::actor::Kind::Human) => "HUMAN".to_string(),
+                Ok(pb::actor::Kind::Agent) => "AGENT".to_string(),
+                Ok(pb::actor::Kind::Unspecified) | Err(_) => {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid or unspecified actor kind {}",
+                        a.kind
+                    )));
+                }
+            };
+            let identity = if a.identity.trim().is_empty() {
+                "anonymous".into()
+            } else {
+                a.identity
+            };
+            Ok(AuditActor {
+                kind,
+                identity,
+                model_name: (!a.model_name.is_empty()).then_some(a.model_name),
+                model_version: (!a.model_version.is_empty()).then_some(a.model_version),
+                session_id: (!a.session_id.is_empty()).then_some(a.session_id),
+                origin_ref: (!a.origin_ref.is_empty()).then_some(a.origin_ref),
+            })
+        }
+        None => Ok(AuditActor {
+            kind: "AGENT".into(),
+            identity: "anonymous".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        }),
+    }
+}
+
+fn parse_grpc_extra_files(files: Vec<pb::FileDelta>) -> Result<Vec<FileDelta>, Status> {
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let op = match pb::file_delta::Op::try_from(f.op) {
+            Ok(pb::file_delta::Op::Upsert) => FileDeltaOp::Upsert,
+            Ok(pb::file_delta::Op::Delete) => FileDeltaOp::Delete,
+            Ok(pb::file_delta::Op::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument(format!(
+                    "invalid or unspecified file_delta op {} for '{}'",
+                    f.op, f.path
+                )));
+            }
+        };
+        out.push(FileDelta {
+            path: f.path,
+            op,
+            content: f.content,
+            mode: (f.mode != 0).then_some(f.mode),
+        });
+    }
+    Ok(out)
+}
+
+fn default_queued_policy() -> PolicyEvaluation {
+    PolicyEvaluation {
+        risk_level: RiskLevel::Low,
+        decision: PolicyDecision::Allow,
+        violations: vec![],
+        blast_radius_score: 0.0,
+    }
+}
+
+fn is_terminal_run_state(state: &str) -> bool {
+    matches!(
+        state,
+        "PASSED" | "FAILED" | "BLOCKED_BY_POLICY" | "CANCELLED"
+    )
+}
+
+async fn emit_cas_log_chunks_for_step(
+    engine: &SumexEngine,
+    run_id: &str,
+    step_id: &str,
+    raw_log_cas_hash: &str,
+    out_tx: &mpsc::Sender<Result<pb::RunEvent, Status>>,
+) -> bool {
+    if raw_log_cas_hash.is_empty() {
+        return true;
+    }
+    let Ok(bytes) = engine.cas.get_blob(raw_log_cas_hash).await else {
+        return true;
+    };
+    if bytes.is_empty() {
+        return true;
+    }
+    for chunk in bytes.chunks(LOG_CHUNK_BYTES) {
+        let log_ev = pb::RunEvent {
+            run_id: run_id.to_string(),
+            timestamp_unix_ms: unix_now_ms(),
+            payload: Some(pb::run_event::Payload::LogChunk(pb::StepLogChunkEvent {
+                step_id: step_id.to_string(),
+                is_stderr: false,
+                chunk: chunk.to_vec(),
+            })),
+        };
+        if out_tx.send(Ok(log_ev)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn forward_stream_event(
+    ev: pb::RunEvent,
+    include_raw_logs: bool,
+    engine: &SumexEngine,
+    seen_log_steps: &mut HashSet<String>,
+    out_tx: &mpsc::Sender<Result<pb::RunEvent, Status>>,
+) -> Result<bool, ()> {
+    match &ev.payload {
+        Some(pb::run_event::Payload::LogChunk(lc)) => {
+            if !include_raw_logs {
+                return Ok(false);
+            }
+            seen_log_steps.insert(lc.step_id.clone());
+            out_tx.send(Ok(ev)).await.map_err(|_| ())?;
+            Ok(false)
+        }
+        Some(pb::run_event::Payload::StepFinished(sf)) => {
+            if include_raw_logs
+                && let Some(summary) = &sf.summary
+                && !seen_log_steps.contains(&summary.step_id)
+            {
+                if !emit_cas_log_chunks_for_step(
+                    engine,
+                    &ev.run_id,
+                    &summary.step_id,
+                    &summary.raw_log_cas_hash,
+                    out_tx,
+                )
+                .await
+                {
+                    return Err(());
+                }
+                seen_log_steps.insert(summary.step_id.clone());
+            }
+            out_tx.send(Ok(ev)).await.map_err(|_| ())?;
+            Ok(false)
+        }
+        Some(pb::run_event::Payload::RunCompleted(_)) => {
+            out_tx.send(Ok(ev)).await.map_err(|_| ())?;
+            Ok(true)
+        }
+        _ => {
+            out_tx.send(Ok(ev)).await.map_err(|_| ())?;
+            Ok(false)
+        }
+    }
+}
+
+async fn replay_completed_run_events(
+    engine: &SumexEngine,
+    run: &RunResult,
+    include_raw_logs: bool,
+    seen_log_steps: &mut HashSet<String>,
+    out_tx: &mpsc::Sender<Result<pb::RunEvent, Status>>,
+) {
+    if include_raw_logs {
+        for step in &run.steps {
+            if seen_log_steps.contains(&step.step_id) {
+                continue;
+            }
+            if !emit_cas_log_chunks_for_step(
+                engine,
+                &run.run_id,
+                &step.step_id,
+                &step.raw_log_cas_hash,
+                out_tx,
+            )
+            .await
+            {
+                return;
+            }
+            seen_log_steps.insert(step.step_id.clone());
+        }
+    }
+    let _ = out_tx.send(Ok(run_result_to_completed_event(run))).await;
+}
+
+async fn drive_live_stream(
+    engine: Arc<SumexEngine>,
+    run_id: String,
+    include_raw_logs: bool,
+    history: Vec<pb::RunEvent>,
+    mut rx: broadcast::Receiver<pb::RunEvent>,
+    out_tx: mpsc::Sender<Result<pb::RunEvent, Status>>,
+) {
+    let mut seen_log_steps = HashSet::new();
+    for ev in history {
+        match forward_stream_event(ev, include_raw_logs, &engine, &mut seen_log_steps, &out_tx)
+            .await
+        {
+            Ok(true) | Err(()) => return,
+            Ok(false) => {}
+        }
+    }
+    loop {
+        match rx.recv().await {
+            Ok(ev) => {
+                match forward_stream_event(
+                    ev,
+                    include_raw_logs,
+                    &engine,
+                    &mut seen_log_steps,
+                    &out_tx,
+                )
+                .await
+                {
+                    Ok(true) | Err(()) => return,
+                    Ok(false) => {}
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if let Ok(Some(run)) = engine.get_run(&run_id).await
+                    && is_terminal_run_state(&run.state)
+                {
+                    replay_completed_run_events(
+                        &engine,
+                        &run,
+                        include_raw_logs,
+                        &mut seen_log_steps,
+                        &out_tx,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                if let Ok(Some(run)) = engine.get_run(&run_id).await
+                    && is_terminal_run_state(&run.state)
+                {
+                    replay_completed_run_events(
+                        &engine,
+                        &run,
+                        include_raw_logs,
+                        &mut seen_log_steps,
+                        &out_tx,
+                    )
+                    .await;
+                }
+                return;
+            }
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl pb::control_plane_server::ControlPlane for ControlPlaneService {
     async fn submit_patch(
@@ -37,44 +317,8 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         self.check_auth(&request)?;
         let req = request.into_inner();
 
-        let actor = match req.actor {
-            Some(a) => sumex_policy::AuditActor {
-                kind: if a.kind == pb::actor::Kind::Agent as i32 {
-                    "AGENT".into()
-                } else {
-                    "HUMAN".into()
-                },
-                identity: a.identity,
-                model_name: (!a.model_name.is_empty()).then_some(a.model_name),
-                model_version: (!a.model_version.is_empty()).then_some(a.model_version),
-                session_id: (!a.session_id.is_empty()).then_some(a.session_id),
-                origin_ref: (!a.origin_ref.is_empty()).then_some(a.origin_ref),
-            },
-            None => sumex_policy::AuditActor {
-                kind: "HUMAN".into(),
-                identity: "anonymous".into(),
-                model_name: None,
-                model_version: None,
-                session_id: None,
-                origin_ref: None,
-            },
-        };
-
-        let extra_files = req
-            .extra_files
-            .into_iter()
-            .map(|f| FileDelta {
-                path: f.path,
-                op: if f.op == pb::file_delta::Op::Delete as i32 {
-                    FileDeltaOp::Delete
-                } else {
-                    FileDeltaOp::Upsert
-                },
-                content: f.content,
-                mode: (f.mode != 0).then_some(f.mode),
-            })
-            .collect();
-
+        let actor = parse_grpc_actor(req.actor)?;
+        let extra_files = parse_grpc_extra_files(req.extra_files)?;
         let stages = crate::engine::parse_stage_filter(Some(&req.stage))
             .map_err(Status::invalid_argument)?;
 
@@ -89,6 +333,172 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             speculative_queue: req.speculative_queue,
             preapplied_diff: false,
         };
+
+        let accepted_at_unix_ms = unix_now_ms();
+
+        if !req.wait_for_completion {
+            let run_id = format!("run_{}", Ulid::generate());
+            let queued_policy = default_queued_policy();
+            self.engine
+                .cas
+                .upsert_run(&StoredRun {
+                    run_id: run_id.clone(),
+                    repo_id: sub.repo_id.clone(),
+                    base_commit: sub.base_commit.clone(),
+                    virtual_tree_hash: String::new(),
+                    state: "QUEUED".to_string(),
+                    patch_to_feedback_ms: 0,
+                    policy_json: serde_json::to_string(&queued_policy)
+                        .map_err(|e| Status::internal(e.to_string()))?,
+                    steps_json: "[]".to_string(),
+                    diagnostics_json: "[]".to_string(),
+                    provenance_cas_hash: String::new(),
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            let (tx, _) = broadcast::channel(128);
+            let entry = Arc::new(Mutex::new(AsyncRunState {
+                state: "QUEUED".to_string(),
+                policy: None,
+                steps: vec![],
+                diagnostics: vec![],
+                patch_to_feedback_ms: 0,
+                history: vec![],
+                tx,
+            }));
+            self.async_runs
+                .write()
+                .await
+                .insert(run_id.clone(), Arc::clone(&entry));
+
+            let engine = Arc::clone(&self.engine);
+            let async_runs = Arc::clone(&self.async_runs);
+            let run_id_bg = run_id.clone();
+            let repo_id_bg = sub.repo_id.clone();
+            let base_commit_bg = sub.base_commit.clone();
+
+            tokio::spawn(async move {
+                {
+                    let mut guard = entry.lock().await;
+                    guard.state = "RUNNING".to_string();
+                }
+
+                let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<pb::RunEvent>();
+                let exec_fut = engine.execute_patch_with_events(sub, Some(obs_tx));
+                let forward_fut = async {
+                    while let Some(mut ev) = obs_rx.recv().await {
+                        ev.run_id = run_id_bg.clone();
+                        match &ev.payload {
+                            Some(pb::run_event::Payload::RunCompleted(_)) => {
+                                continue;
+                            }
+                            Some(pb::run_event::Payload::DiagnosticsReady(d)) => {
+                                let diag =
+                                    serde_json::from_str::<DistilledDiagnostics>(&d.distilled_json)
+                                        .ok();
+                                let mut guard = entry.lock().await;
+                                if let Some(parsed) = diag {
+                                    guard.diagnostics.push(parsed);
+                                }
+                                guard.history.push(ev.clone());
+                                let _ = guard.tx.send(ev);
+                            }
+                            _ => {
+                                let mut guard = entry.lock().await;
+                                guard.history.push(ev.clone());
+                                let _ = guard.tx.send(ev);
+                            }
+                        }
+                    }
+                };
+
+                let (exec_res, ()) = tokio::join!(exec_fut, forward_fut);
+
+                match exec_res {
+                    Ok(mut res) => {
+                        res.run_id = run_id_bg.clone();
+                        let stored = StoredRun {
+                            run_id: res.run_id.clone(),
+                            repo_id: res.repo_id.clone(),
+                            base_commit: res.base_commit.clone(),
+                            virtual_tree_hash: res.virtual_tree_hash.clone(),
+                            state: res.state.clone(),
+                            patch_to_feedback_ms: res.patch_to_feedback_ms,
+                            policy_json: serde_json::to_string(&res.policy)
+                                .unwrap_or_else(|_| "{}".to_string()),
+                            steps_json: serde_json::to_string(&res.steps)
+                                .unwrap_or_else(|_| "[]".to_string()),
+                            diagnostics_json: serde_json::to_string(&res.diagnostics)
+                                .unwrap_or_else(|_| "[]".to_string()),
+                            provenance_cas_hash: res.provenance_cas_hash.clone(),
+                        };
+                        if let Err(e) = engine.cas.upsert_run(&stored).await {
+                            warn!(run_id = %run_id_bg, error = %e, "failed persisting async run result");
+                        }
+                        let ev = run_result_to_completed_event(&res);
+                        let mut guard = entry.lock().await;
+                        guard.state = res.state;
+                        guard.policy = Some(res.policy);
+                        guard.steps = res.steps;
+                        guard.diagnostics = res.diagnostics;
+                        guard.patch_to_feedback_ms = res.patch_to_feedback_ms;
+                        guard.history.push(ev.clone());
+                        let _ = guard.tx.send(ev);
+                    }
+                    Err(err) => {
+                        warn!(run_id = %run_id_bg, error = %err, "async submit_patch execution failed");
+                        let elapsed_ms = unix_now_ms().saturating_sub(accepted_at_unix_ms);
+                        let fail_policy = default_queued_policy();
+                        let stored = StoredRun {
+                            run_id: run_id_bg.clone(),
+                            repo_id: repo_id_bg,
+                            base_commit: base_commit_bg,
+                            virtual_tree_hash: String::new(),
+                            state: "FAILED".to_string(),
+                            patch_to_feedback_ms: elapsed_ms,
+                            policy_json: serde_json::to_string(&fail_policy)
+                                .unwrap_or_else(|_| "{}".to_string()),
+                            steps_json: "[]".to_string(),
+                            diagnostics_json: "[]".to_string(),
+                            provenance_cas_hash: String::new(),
+                        };
+                        let _ = engine.cas.upsert_run(&stored).await;
+                        let ev = pb::RunEvent {
+                            run_id: run_id_bg.clone(),
+                            timestamp_unix_ms: unix_now_ms(),
+                            payload: Some(pb::run_event::Payload::RunCompleted(
+                                pb::RunCompletedEvent {
+                                    final_state: pb::RunState::Failed as i32,
+                                    patch_to_feedback_ms: elapsed_ms,
+                                    steps: vec![],
+                                    policy: Some(policy_to_pb(&fail_policy)),
+                                    provenance_cas_hash: String::new(),
+                                },
+                            )),
+                        };
+                        let mut guard = entry.lock().await;
+                        guard.state = "FAILED".to_string();
+                        guard.policy = Some(fail_policy);
+                        guard.patch_to_feedback_ms = elapsed_ms;
+                        guard.history.push(ev.clone());
+                        let _ = guard.tx.send(ev);
+                    }
+                }
+                async_runs.write().await.remove(&run_id_bg);
+            });
+
+            return Ok(Response::new(pb::SubmitPatchResponse {
+                run_id,
+                virtual_tree_hash: String::new(),
+                state: pb::RunState::Queued as i32,
+                policy: None,
+                accepted_at_unix_ms,
+                patch_to_feedback_ms: 0,
+                steps: vec![],
+                distilled_diagnostics_json: vec![],
+            }));
+        }
 
         let result = self
             .engine
@@ -107,7 +517,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             virtual_tree_hash: result.virtual_tree_hash,
             state: state_str_to_pb(&result.state),
             policy: Some(policy_to_pb(&result.policy)),
-            accepted_at_unix_ms: unix_now_ms(),
+            accepted_at_unix_ms,
             patch_to_feedback_ms: result.patch_to_feedback_ms,
             steps: result.steps.iter().map(step_to_pb).collect(),
             distilled_diagnostics_json,
@@ -124,42 +534,38 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         self.check_auth(&request)?;
         let req = request.into_inner();
         let run_id = req.run_id;
+        let include_raw_logs = req.include_raw_logs;
+
+        if let Some(entry) = self.async_runs.read().await.get(&run_id).cloned() {
+            let (history, rx) = {
+                let guard = entry.lock().await;
+                (guard.history.clone(), guard.tx.subscribe())
+            };
+            let engine = Arc::clone(&self.engine);
+            let (out_tx, out_rx) = mpsc::channel::<Result<pb::RunEvent, Status>>(128);
+            tokio::spawn(drive_live_stream(
+                engine,
+                run_id,
+                include_raw_logs,
+                history,
+                rx,
+                out_tx,
+            ));
+            return Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))));
+        }
+
         if let Some(rx) = self.engine.subscribe_events(&run_id).await {
-            let engine = self.engine.clone();
-            let bstream = BroadcastStream::new(rx);
-            let stream = futures::stream::unfold(
-                (bstream, engine, run_id, false),
-                |(mut bstream, engine, run_id, done)| async move {
-                    if done {
-                        return None;
-                    }
-                    loop {
-                        match StreamExt::next(&mut bstream).await {
-                            Some(Ok(ev)) => {
-                                let terminal = matches!(
-                                    ev.payload,
-                                    Some(pb::run_event::Payload::RunCompleted(_))
-                                );
-                                return Some((Ok(ev), (bstream, engine, run_id, terminal)));
-                            }
-                            Some(Err(_)) => {
-                                if let Ok(Some(run)) = engine.get_run(&run_id).await {
-                                    let ev = crate::engine::run_result_to_completed_event(&run);
-                                    return Some((Ok(ev), (bstream, engine, run_id, true)));
-                                }
-                            }
-                            None => {
-                                if let Ok(Some(run)) = engine.get_run(&run_id).await {
-                                    let ev = crate::engine::run_result_to_completed_event(&run);
-                                    return Some((Ok(ev), (bstream, engine, run_id, true)));
-                                }
-                                return None;
-                            }
-                        }
-                    }
-                },
-            );
-            return Ok(Response::new(Box::pin(stream)));
+            let engine = Arc::clone(&self.engine);
+            let (out_tx, out_rx) = mpsc::channel::<Result<pb::RunEvent, Status>>(128);
+            tokio::spawn(drive_live_stream(
+                engine,
+                run_id,
+                include_raw_logs,
+                Vec::new(),
+                rx,
+                out_tx,
+            ));
+            return Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))));
         }
 
         let run = self
@@ -168,9 +574,20 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found(format!("run '{run_id}' not found")))?;
-        let ev = crate::engine::run_result_to_completed_event(&run);
-        let stream = futures::stream::once(async move { Ok(ev) });
-        Ok(Response::new(Box::pin(stream)))
+        let engine = Arc::clone(&self.engine);
+        let (out_tx, out_rx) = mpsc::channel::<Result<pb::RunEvent, Status>>(32);
+        tokio::spawn(async move {
+            let mut seen_log_steps = HashSet::new();
+            replay_completed_run_events(
+                &engine,
+                &run,
+                include_raw_logs,
+                &mut seen_log_steps,
+                &out_tx,
+            )
+            .await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
     }
 
     async fn get_run_status(
@@ -179,6 +596,24 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
     ) -> Result<Response<pb::GetRunStatusResponse>, Status> {
         self.check_auth(&request)?;
         let req = request.into_inner();
+
+        if let Some(entry) = self.async_runs.read().await.get(&req.run_id).cloned() {
+            let guard = entry.lock().await;
+            let distilled_diagnostics_json = guard
+                .diagnostics
+                .iter()
+                .filter_map(|d| serde_json::to_string(d).ok())
+                .collect();
+            return Ok(Response::new(pb::GetRunStatusResponse {
+                run_id: req.run_id,
+                state: state_str_to_pb(&guard.state),
+                patch_to_feedback_ms: guard.patch_to_feedback_ms,
+                steps: guard.steps.iter().map(step_to_pb).collect(),
+                policy: guard.policy.as_ref().map(policy_to_pb),
+                distilled_diagnostics_json,
+            }));
+        }
+
         let run = self
             .engine
             .get_run(&req.run_id)
@@ -396,5 +831,386 @@ export default definePipeline({
                 .iter()
                 .any(|ev| matches!(ev.payload, Some(pb::run_event::Payload::RunCompleted(_))))
         );
+    }
+
+    #[tokio::test]
+    async fn issue_119_red_grpc_rejects_invalid_op_actor_and_enforces_agent_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit = AuditLog::open(&audit_path).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine);
+
+        let authed = |inner: pb::SubmitPatchRequest| {
+            let mut req = Request::new(inner);
+            req.metadata_mut()
+                .insert("authorization", "Bearer tok".parse().unwrap());
+            req
+        };
+
+        // 1. Reject OP_UNSPECIFIED (0) and unknown FileDelta.op values with InvalidArgument
+        for bad_op in [pb::file_delta::Op::Unspecified as i32, 99] {
+            let err = svc
+                .submit_patch(authed(pb::SubmitPatchRequest {
+                    repo_id: "mem".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![pb::FileDelta {
+                        path: "a.txt".into(),
+                        op: bad_op,
+                        content: b"hi".to_vec(),
+                        mode: 0,
+                    }],
+                    actor: Some(pb::Actor {
+                        kind: pb::actor::Kind::Human as i32,
+                        identity: "alice".into(),
+                        ..Default::default()
+                    }),
+                    target_steps: vec![],
+                    stage: "pre_pr".into(),
+                    speculative_queue: false,
+                    wait_for_completion: true,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // 2. Reject KIND_UNSPECIFIED (0) and unknown Actor.kind values with InvalidArgument
+        for bad_kind in [pb::actor::Kind::Unspecified as i32, 42] {
+            let err = svc
+                .submit_patch(authed(pb::SubmitPatchRequest {
+                    repo_id: "mem".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![],
+                    actor: Some(pb::Actor {
+                        kind: bad_kind,
+                        identity: "spoof".into(),
+                        ..Default::default()
+                    }),
+                    target_steps: vec![],
+                    stage: "pre_pr".into(),
+                    speculative_queue: false,
+                    wait_for_completion: true,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // 3. Omitted Actor (None) must NOT default to HUMAN: `.sumex/pipeline.ts` must trigger
+        //    PIPELINE_MODIFIED_BY_AGENT + HUMAN_REVIEW_REQUIRED, AuditLog records AGENT, and
+        //    executable FileDelta.mode (0o100755) must execute `./bin/run.sh` cleanly!
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "grpc-mode-policy",
+  steps: [step("exec", { command: ["./bin/run.sh"] })]
+});"#;
+        let resp = svc
+            .submit_patch(authed(pb::SubmitPatchRequest {
+                repo_id: "mem".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![
+                    pb::FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: pb::file_delta::Op::Upsert as i32,
+                        content: pipeline.as_bytes().to_vec(),
+                        mode: 0o100644,
+                    },
+                    pb::FileDelta {
+                        path: "bin/run.sh".into(),
+                        op: pb::file_delta::Op::Upsert as i32,
+                        content: b"#!/bin/sh\necho exec-ok\n".to_vec(),
+                        mode: 0o100755,
+                    },
+                ],
+                actor: None,
+                target_steps: vec![],
+                stage: "pre_pr".into(),
+                speculative_queue: false,
+                wait_for_completion: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.state, pb::RunState::Passed as i32);
+        let policy = resp.policy.expect("policy summary");
+        assert_eq!(policy.decision, "HUMANREVIEWREQUIRED");
+        assert!(
+            policy
+                .violations
+                .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string()),
+            "omitted actor must not bypass .sumex/ agent policy: {:?}",
+            policy.violations
+        );
+
+        let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
+        let entry: serde_json::Value =
+            serde_json::from_str(audit_raw.lines().last().unwrap()).unwrap();
+        assert_eq!(entry["actor"]["kind"], "AGENT");
+    }
+
+    #[tokio::test]
+    async fn issue_119_red_grpc_records_accepted_at_before_exec_and_honors_async_and_raw_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let secret_val = format!("sumex_grpc_sec_{}", "x".repeat(20));
+        let mut vault = SecretVault::new();
+        vault.insert("GRPC_SEC", &secret_val);
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok".into()),
+            audit,
+            None,
+            vault,
+        ));
+        let svc = ControlPlaneService::new(engine);
+
+        let slow_pipeline = format!(
+            r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "grpc-async",
+  steps: [step("slow", {{ cache_policy: "disabled", command: ["sh", "-c", "sleep 0.12 && echo 'hello-raw {secret_val}'"] }})]
+}});"#
+        );
+
+        // 1. Synchronous run records accepted_at_unix_ms BEFORE execution starts
+        let mut sync_req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![pb::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: pb::file_delta::Op::Upsert as i32,
+                content: slow_pipeline.as_bytes().to_vec(),
+                mode: 0o100644,
+            }],
+            actor: Some(pb::Actor {
+                kind: pb::actor::Kind::Human as i32,
+                identity: "tester".into(),
+                ..Default::default()
+            }),
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: true,
+        });
+        sync_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let t_before = unix_now_ms();
+        let sync_resp = svc.submit_patch(sync_req).await.unwrap().into_inner();
+        let t_after = unix_now_ms();
+        assert!(sync_resp.accepted_at_unix_ms >= t_before);
+        assert!(
+            t_after.saturating_sub(sync_resp.accepted_at_unix_ms) >= 80,
+            "accepted_at_unix_ms ({}) must be captured before execution (t_after={t_after})",
+            sync_resp.accepted_at_unix_ms
+        );
+
+        // 2. Async run (wait_for_completion = false) returns immediately with QUEUED state
+        let mut async_req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![pb::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: pb::file_delta::Op::Upsert as i32,
+                content: slow_pipeline.as_bytes().to_vec(),
+                mode: 0o100644,
+            }],
+            actor: Some(pb::Actor {
+                kind: pb::actor::Kind::Human as i32,
+                identity: "tester".into(),
+                ..Default::default()
+            }),
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: false,
+        });
+        async_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let start = std::time::Instant::now();
+        let async_resp = svc.submit_patch(async_req).await.unwrap().into_inner();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(80),
+            "wait_for_completion=false must return immediately, took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(async_resp.state, pb::RunState::Queued as i32);
+
+        // Immediate GetRunStatus must observe QUEUED or RUNNING (never NotFound or already Passed)
+        let mut st_req = Request::new(pb::GetRunStatusRequest {
+            run_id: async_resp.run_id.clone(),
+        });
+        st_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let st_early = svc.get_run_status(st_req).await.unwrap().into_inner();
+        assert!(
+            st_early.state == pb::RunState::Queued as i32
+                || st_early.state == pb::RunState::Running as i32,
+            "expected QUEUED or RUNNING while in-flight, got {}",
+            st_early.state
+        );
+
+        // Live StreamRunEvents with include_raw_logs = true delivers redacted LogChunk + RunCompleted
+        let mut s_raw_req = Request::new(pb::StreamRunEventsRequest {
+            run_id: async_resp.run_id.clone(),
+            include_raw_logs: true,
+        });
+        s_raw_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let mut raw_stream = svc.stream_run_events(s_raw_req).await.unwrap().into_inner();
+        let live_events = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut items = Vec::new();
+            while let Some(item) = futures::StreamExt::next(&mut raw_stream).await {
+                items.push(item.unwrap());
+            }
+            items
+        })
+        .await
+        .unwrap();
+        let live_logs: String = live_events
+            .iter()
+            .filter_map(|ev| match &ev.payload {
+                Some(pb::run_event::Payload::LogChunk(c)) => {
+                    Some(String::from_utf8_lossy(&c.chunk).to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            live_logs.contains("hello-raw"),
+            "expected live LogChunk when include_raw_logs=true, got {live_logs:?}"
+        );
+        assert!(
+            !live_logs.contains(&secret_val),
+            "LogChunk leaked unredacted secret"
+        );
+        assert!(
+            live_events
+                .iter()
+                .any(|ev| matches!(ev.payload, Some(pb::run_event::Payload::RunCompleted(_))))
+        );
+
+        // Post-completion GetRunStatus reports PASSED
+        let mut st_done_req = Request::new(pb::GetRunStatusRequest {
+            run_id: async_resp.run_id.clone(),
+        });
+        st_done_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let st_done = svc.get_run_status(st_done_req).await.unwrap().into_inner();
+        assert_eq!(st_done.state, pb::RunState::Passed as i32);
+        assert_eq!(st_done.steps.len(), 1);
+
+        // Replay StreamRunEvents with include_raw_logs = false emits NO LogChunk; with true emits LogChunk
+        let mut s_no_logs_req = Request::new(pb::StreamRunEventsRequest {
+            run_id: async_resp.run_id.clone(),
+            include_raw_logs: false,
+        });
+        s_no_logs_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let mut no_logs_stream = svc
+            .stream_run_events(s_no_logs_req)
+            .await
+            .unwrap()
+            .into_inner();
+        let mut no_logs_items = Vec::new();
+        while let Some(item) = futures::StreamExt::next(&mut no_logs_stream).await {
+            no_logs_items.push(item.unwrap());
+        }
+        assert!(
+            !no_logs_items
+                .iter()
+                .any(|ev| matches!(ev.payload, Some(pb::run_event::Payload::LogChunk(_)))),
+            "include_raw_logs=false must suppress LogChunk events"
+        );
+
+        let mut s_replay_raw = Request::new(pb::StreamRunEventsRequest {
+            run_id: async_resp.run_id,
+            include_raw_logs: true,
+        });
+        s_replay_raw
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let mut replay_raw_stream = svc
+            .stream_run_events(s_replay_raw)
+            .await
+            .unwrap()
+            .into_inner();
+        let mut replay_logs = String::new();
+        while let Some(item) = futures::StreamExt::next(&mut replay_raw_stream).await {
+            let ev = item.unwrap();
+            if let Some(pb::run_event::Payload::LogChunk(c)) = ev.payload {
+                replay_logs.push_str(&String::from_utf8_lossy(&c.chunk));
+            }
+        }
+        assert!(replay_logs.contains("hello-raw"));
+        assert!(!replay_logs.contains(&secret_val));
+
+        // 3. Async failure (missing .sumex/pipeline.ts) resolves cleanly to FAILED
+        let mut fail_req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: Some(pb::Actor {
+                kind: pb::actor::Kind::Human as i32,
+                identity: "tester".into(),
+                ..Default::default()
+            }),
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: false,
+        });
+        fail_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let fail_resp = svc.submit_patch(fail_req).await.unwrap().into_inner();
+        let mut s_fail = Request::new(pb::StreamRunEventsRequest {
+            run_id: fail_resp.run_id.clone(),
+            include_raw_logs: false,
+        });
+        s_fail
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let mut fail_stream = svc.stream_run_events(s_fail).await.unwrap().into_inner();
+        let fail_evs = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut items = Vec::new();
+            while let Some(item) = futures::StreamExt::next(&mut fail_stream).await {
+                items.push(item.unwrap());
+            }
+            items
+        })
+        .await
+        .unwrap();
+        assert!(fail_evs.iter().any(|ev| {
+            matches!(
+                &ev.payload,
+                Some(pb::run_event::Payload::RunCompleted(c))
+                    if c.final_state == pb::RunState::Failed as i32
+            )
+        }));
     }
 }
