@@ -170,11 +170,12 @@ impl PolicyEngine {
                 Regex::new(r"(?:\b(?:debug_)?assert\w*!|\bexpect\(|#\s*\[\s*(?:tokio::)?test\b)")
                     .unwrap()
             });
-            static SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(
-                    r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b|eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)",
-                )
-                .unwrap()
+            static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b)").unwrap()
+            });
+            static COMMENT_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)")
+                    .unwrap()
             });
 
             let code_hunks: Vec<&DiffHunk> = signals
@@ -185,8 +186,8 @@ impl PolicyEngine {
 
             let assert_removed = signals.deleted_test_file
                 || code_hunks.iter().any(|h| {
-                    let rem = ASSERT_RE.find_iter(&h.removed_lines.join("\n")).count();
-                    let add = ASSERT_RE.find_iter(&h.added_lines.join("\n")).count();
+                    let rem = ASSERT_RE.find_iter(&h.removed_code).count();
+                    let add = ASSERT_RE.find_iter(&h.added_code).count();
                     rem > add
                 });
 
@@ -199,8 +200,10 @@ impl PolicyEngine {
             }
 
             let suppress_added = code_hunks.iter().any(|h| {
-                let add = SUPPRESS_RE.find_iter(&h.added_lines.join("\n")).count();
-                let rem = SUPPRESS_RE.find_iter(&h.removed_lines.join("\n")).count();
+                let add = ATTR_SUPPRESS_RE.find_iter(&h.added_code).count()
+                    + COMMENT_SUPPRESS_RE.find_iter(&h.added_comments).count();
+                let rem = ATTR_SUPPRESS_RE.find_iter(&h.removed_code).count()
+                    + COMMENT_SUPPRESS_RE.find_iter(&h.removed_comments).count();
                 add > rem
             });
             if suppress_added {
@@ -269,12 +272,13 @@ impl PolicyEngine {
     }
 }
 
-#[derive(Default)]
 struct DiffHunk {
     old_path: Option<String>,
     new_path: Option<String>,
-    added_lines: Vec<String>,
-    removed_lines: Vec<String>,
+    added_code: String,
+    removed_code: String,
+    added_comments: String,
+    removed_comments: String,
 }
 
 impl DiffHunk {
@@ -283,6 +287,44 @@ impl DiffHunk {
             && self.old_path.as_deref().is_none_or(is_doc_or_non_code_path)
             && self.new_path.as_deref().is_none_or(is_doc_or_non_code_path)
     }
+
+    fn from_texts(
+        old_path: Option<String>,
+        new_path: Option<String>,
+        old_text: &str,
+        new_text: &str,
+    ) -> Self {
+        let old_is_rust = old_path
+            .as_deref()
+            .or(new_path.as_deref())
+            .is_some_and(is_rust_path);
+        let new_is_rust = new_path
+            .as_deref()
+            .or(old_path.as_deref())
+            .is_some_and(is_rust_path);
+        let old_masked = mask_strings_and_comments(old_text, old_is_rust);
+        let new_masked = mask_strings_and_comments(new_text, new_is_rust);
+        Self {
+            old_path,
+            new_path,
+            added_code: new_masked.code,
+            removed_code: old_masked.code,
+            added_comments: new_masked.comments,
+            removed_comments: old_masked.comments,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingHunk {
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+    has_changes: bool,
+}
+
+struct MaskedText {
+    code: String,
+    comments: String,
 }
 
 struct PatchSignals {
@@ -339,23 +381,17 @@ fn collect_patch_signals(
                 let new_text = String::from_utf8_lossy(&delta.content);
                 if let Some(prev_bytes) = &delta.previous_content {
                     let prev_text = String::from_utf8_lossy(prev_bytes);
-                    let (added, removed) = diff_lines(&prev_text, &new_text);
-                    added_lines.extend(added.iter().cloned());
-                    hunks.push(DiffHunk {
-                        old_path: hunk_path.clone(),
-                        new_path: hunk_path,
-                        added_lines: added,
-                        removed_lines: removed,
-                    });
+                    let (added, _) = diff_lines(&prev_text, &new_text);
+                    added_lines.extend(added);
+                    hunks.push(DiffHunk::from_texts(
+                        hunk_path.clone(),
+                        hunk_path,
+                        &prev_text,
+                        &new_text,
+                    ));
                 } else {
-                    let added: Vec<String> = new_text.lines().map(String::from).collect();
-                    added_lines.extend(added.iter().cloned());
-                    hunks.push(DiffHunk {
-                        old_path: None,
-                        new_path: hunk_path,
-                        added_lines: added,
-                        removed_lines: Vec::new(),
-                    });
+                    added_lines.extend(new_text.lines().map(String::from));
+                    hunks.push(DiffHunk::from_texts(None, hunk_path, "", &new_text));
                 }
             }
             PolicyFileOp::Delete => {
@@ -365,13 +401,7 @@ fn collect_patch_signals(
                 let effective_deleted = delta.previous_content.as_deref().unwrap_or(&delta.content);
                 if !effective_deleted.is_empty() {
                     let del_text = String::from_utf8_lossy(effective_deleted);
-                    let removed: Vec<String> = del_text.lines().map(String::from).collect();
-                    hunks.push(DiffHunk {
-                        old_path: hunk_path,
-                        new_path: None,
-                        added_lines: Vec::new(),
-                        removed_lines: removed,
-                    });
+                    hunks.push(DiffHunk::from_texts(hunk_path, None, &del_text, ""));
                 }
             }
         }
@@ -425,26 +455,28 @@ fn matches_sensitive_prefix(norm_path: &str, raw_prefix: &str) -> bool {
     !had_trailing_slash && !clean.contains('/') && norm_path.ends_with(&format!("/{clean}"))
 }
 
-fn flush_hunk(
+fn flush_pending_hunk(
     hunks: &mut Vec<DiffHunk>,
-    current: &mut DiffHunk,
+    pending: &mut PendingHunk,
     seen_file_header: bool,
     fallback_path: Option<&str>,
     current_old_path: &Option<String>,
     current_new_path: &Option<String>,
 ) {
-    if !current.added_lines.is_empty() || !current.removed_lines.is_empty() {
+    if pending.has_changes {
         let (old_path, new_path) = if seen_file_header {
             (current_old_path.clone(), current_new_path.clone())
         } else {
             let fb = fallback_path.map(str::to_string);
             (fb.clone(), fb)
         };
-        let mut hunk = std::mem::take(current);
-        hunk.old_path = old_path;
-        hunk.new_path = new_path;
-        hunks.push(hunk);
+        let old_text = pending.old_lines.join("\n");
+        let new_text = pending.new_lines.join("\n");
+        hunks.push(DiffHunk::from_texts(
+            old_path, new_path, &old_text, &new_text,
+        ));
     }
+    *pending = PendingHunk::default();
 }
 
 fn parse_unified_diff(
@@ -464,15 +496,15 @@ fn parse_unified_diff(
     let mut current_old_path: Option<String> = None;
     let mut current_new_path: Option<String> = None;
     let mut current_diff_paths: Vec<String> = Vec::new();
-    let mut current_hunk = DiffHunk::default();
+    let mut pending = PendingHunk::default();
 
     for raw_line in unified_diff.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if old_rem > 0 || new_rem > 0 {
             if line.starts_with("diff --git ") {
-                flush_hunk(
+                flush_pending_hunk(
                     hunks,
-                    &mut current_hunk,
+                    &mut pending,
                     seen_file_header,
                     fallback_path,
                     &current_old_path,
@@ -481,9 +513,9 @@ fn parse_unified_diff(
                 old_rem = 0;
                 new_rem = 0;
             } else if let Some((o, n)) = parse_hunk_header(line) {
-                flush_hunk(
+                flush_pending_hunk(
                     hunks,
-                    &mut current_hunk,
+                    &mut pending,
                     seen_file_header,
                     fallback_path,
                     &current_old_path,
@@ -495,19 +527,24 @@ fn parse_unified_diff(
             } else {
                 if let Some(added) = line.strip_prefix('+') {
                     added_lines.push(added.to_string());
-                    current_hunk.added_lines.push(added.to_string());
+                    pending.new_lines.push(added.to_string());
+                    pending.has_changes = true;
                     new_rem = new_rem.saturating_sub(1);
                 } else if let Some(removed) = line.strip_prefix('-') {
-                    current_hunk.removed_lines.push(removed.to_string());
+                    pending.old_lines.push(removed.to_string());
+                    pending.has_changes = true;
                     old_rem = old_rem.saturating_sub(1);
                 } else if line.starts_with(' ') || line.is_empty() {
+                    let ctx = line.strip_prefix(' ').unwrap_or("");
+                    pending.old_lines.push(ctx.to_string());
+                    pending.new_lines.push(ctx.to_string());
                     old_rem = old_rem.saturating_sub(1);
                     new_rem = new_rem.saturating_sub(1);
                 }
                 if old_rem == 0 && new_rem == 0 {
-                    flush_hunk(
+                    flush_pending_hunk(
                         hunks,
-                        &mut current_hunk,
+                        &mut pending,
                         seen_file_header,
                         fallback_path,
                         &current_old_path,
@@ -519,9 +556,9 @@ fn parse_unified_diff(
         }
 
         if let Some((o, n)) = parse_hunk_header(line) {
-            flush_hunk(
+            flush_pending_hunk(
                 hunks,
-                &mut current_hunk,
+                &mut pending,
                 seen_file_header,
                 fallback_path,
                 &current_old_path,
@@ -535,9 +572,9 @@ fn parse_unified_diff(
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush_hunk(
+            flush_pending_hunk(
                 hunks,
-                &mut current_hunk,
+                &mut pending,
                 seen_file_header,
                 fallback_path,
                 &current_old_path,
@@ -594,9 +631,9 @@ fn parse_unified_diff(
                 current_new_path = Some(norm);
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            flush_hunk(
+            flush_pending_hunk(
                 hunks,
-                &mut current_hunk,
+                &mut pending,
                 seen_file_header,
                 fallback_path,
                 &current_old_path,
@@ -644,14 +681,16 @@ fn parse_unified_diff(
             }
         } else if let Some(added) = line.strip_prefix('+') {
             added_lines.push(added.to_string());
-            current_hunk.added_lines.push(added.to_string());
+            pending.new_lines.push(added.to_string());
+            pending.has_changes = true;
         } else if let Some(removed) = line.strip_prefix('-') {
-            current_hunk.removed_lines.push(removed.to_string());
+            pending.old_lines.push(removed.to_string());
+            pending.has_changes = true;
         }
     }
-    flush_hunk(
+    flush_pending_hunk(
         hunks,
-        &mut current_hunk,
+        &mut pending,
         seen_file_header,
         fallback_path,
         &current_old_path,
@@ -817,6 +856,267 @@ fn is_doc_or_non_code_path(norm_path: &str) -> bool {
         ]
         .iter()
         .any(|ext| lower.ends_with(ext))
+}
+
+fn is_rust_path(norm_path: &str) -> bool {
+    norm_path.to_ascii_lowercase().ends_with(".rs")
+}
+
+fn is_ascii_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn match_rust_raw_string_start(chars: &[char], i: usize, is_rust: bool) -> Option<(usize, usize)> {
+    if i > 0 && is_ascii_ident_char(chars[i - 1]) {
+        return None;
+    }
+    let rest = &chars[i..];
+    let prefix_len = if rest.starts_with(&['r']) {
+        1
+    } else if rest.starts_with(&['b', 'r']) || rest.starts_with(&['c', 'r']) {
+        2
+    } else {
+        return None;
+    };
+    let hashes = rest[prefix_len..].iter().take_while(|&&c| c == '#').count();
+    if rest.get(prefix_len + hashes) == Some(&'"') && (hashes > 0 || is_rust) {
+        Some((prefix_len + hashes + 1, hashes))
+    } else {
+        None
+    }
+}
+
+fn is_rust_attr_start(chars: &[char], i: usize) -> bool {
+    let mut iter = chars[i + 1..]
+        .iter()
+        .skip_while(|c| matches!(c, ' ' | '\t'));
+    match iter.next() {
+        Some('[') => true,
+        Some('!') => iter.find(|c| !matches!(c, ' ' | '\t')) == Some(&'['),
+        _ => false,
+    }
+}
+
+fn is_orphan_closing_double_quote(chars: &[char], i: usize, at_line_start: bool) -> bool {
+    at_line_start
+        && chars
+            .get(i + 1)
+            .is_some_and(|c| matches!(*c, ';' | ',' | ')' | ']' | '}' | '#'))
+        && !chars[i + 1..]
+            .iter()
+            .take_while(|&&c| c != '\n')
+            .any(|&c| c == '"')
+}
+
+fn match_rust_char_literal(chars: &[char], i: usize) -> Option<usize> {
+    let rest = &chars[i + 1..];
+    let &first = rest.first()?;
+    if first == '\n' || first == '\'' {
+        return None;
+    }
+    if first != '\\' {
+        return (rest.get(1) == Some(&'\'')).then_some(3);
+    }
+    if rest.get(1).is_none_or(|&c| c == '\n') {
+        return None;
+    }
+    rest.get(2..)?
+        .iter()
+        .take(9)
+        .take_while(|&&c| c != '\n')
+        .position(|&c| c == '\'')
+        .map(|pos| pos + 4)
+}
+
+fn push_masked_char(c: char, code: &mut String, comments: &mut String) {
+    let out = if c == '\n' { '\n' } else { ' ' };
+    code.push(out);
+    comments.push(out);
+}
+
+fn scan_line_comment(rest: &[char], code: &mut String, comments: &mut String) -> usize {
+    let mut consumed = 0usize;
+    for &c in rest {
+        if c == '\n' {
+            break;
+        }
+        code.push(' ');
+        comments.push(c);
+        consumed += 1;
+    }
+    consumed
+}
+
+fn scan_block_comment(rest: &[char], code: &mut String, comments: &mut String) -> usize {
+    code.push_str("  ");
+    comments.push_str("/*");
+    for (offset, &c) in rest[2..].iter().enumerate() {
+        let k = offset + 2;
+        if c == '*' && rest.get(k + 1) == Some(&'/') {
+            code.push_str("  ");
+            comments.push_str("*/");
+            return k + 2;
+        }
+        if c == '\n' {
+            code.push('\n');
+            comments.push('\n');
+        } else {
+            code.push(' ');
+            comments.push(c);
+        }
+    }
+    rest.len()
+}
+
+fn scan_rust_raw_string(
+    rest: &[char],
+    open_len: usize,
+    hashes: usize,
+    code: &mut String,
+    comments: &mut String,
+) -> usize {
+    for _ in 0..open_len {
+        push_masked_char(' ', code, comments);
+    }
+    for (offset, &c) in rest[open_len..].iter().enumerate() {
+        let k = open_len + offset;
+        if c == '"' && (0..hashes).all(|h| rest.get(k + 1 + h) == Some(&'#')) {
+            for _ in 0..=hashes {
+                push_masked_char(' ', code, comments);
+            }
+            return k + hashes + 1;
+        }
+        push_masked_char(c, code, comments);
+    }
+    rest.len()
+}
+
+fn scan_quoted_string(
+    rest: &[char],
+    quote: char,
+    triple: bool,
+    stop_on_newline: bool,
+    code: &mut String,
+    comments: &mut String,
+) -> usize {
+    let delim_len = if triple { 3 } else { 1 };
+    for _ in 0..delim_len {
+        push_masked_char(quote, code, comments);
+    }
+    let mut skip_until = delim_len;
+    for (offset, &c) in rest[delim_len..].iter().enumerate() {
+        let k = delim_len + offset;
+        if k < skip_until {
+            continue;
+        }
+        if stop_on_newline && c == '\n' {
+            return k;
+        }
+        if c == '\\' && k + 1 < rest.len() {
+            push_masked_char(c, code, comments);
+            push_masked_char(rest[k + 1], code, comments);
+            skip_until = k + 2;
+            continue;
+        }
+        if triple && rest[k..].starts_with(&[quote, quote, quote]) {
+            for _ in 0..3 {
+                push_masked_char(quote, code, comments);
+            }
+            return k + 3;
+        }
+        push_masked_char(c, code, comments);
+        if !triple && c == quote {
+            return k + 1;
+        }
+    }
+    rest.len()
+}
+
+fn is_hash_comment(chars: &[char], i: usize, at_line_start: bool) -> bool {
+    if is_rust_attr_start(chars, i) {
+        return false;
+    }
+    let prev_is_hws = i > 0 && matches!(chars[i - 1], ' ' | '\t');
+    let next_is_hws_or_eol = chars
+        .get(i + 1)
+        .is_none_or(|c| matches!(*c, ' ' | '\t' | '\r' | '\n'));
+    at_line_start || prev_is_hws || next_is_hws_or_eol
+}
+
+fn mask_strings_and_comments(text: &str, is_rust: bool) -> MaskedText {
+    let chars: Vec<char> = text.chars().collect();
+    let mut code = String::with_capacity(text.len());
+    let mut comments = String::with_capacity(text.len());
+    let mut next_i = 0usize;
+    let mut at_line_start = true;
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if i < next_i {
+            continue;
+        }
+        if ch == '\n' {
+            code.push('\n');
+            comments.push('\n');
+            at_line_start = true;
+            continue;
+        }
+        let rest = &chars[i..];
+        if ch == '/' && rest.get(1) == Some(&'/') {
+            next_i = i + scan_line_comment(rest, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if ch == '/' && rest.get(1) == Some(&'*') {
+            next_i = i + scan_block_comment(rest, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if let Some((open_len, hashes)) = match_rust_raw_string_start(&chars, i, is_rust) {
+            next_i = i + scan_rust_raw_string(rest, open_len, hashes, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if ch == '#' && is_hash_comment(&chars, i, at_line_start) {
+            next_i = i + scan_line_comment(rest, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if (ch == '"' || (!is_rust && ch == '\'')) && rest.starts_with(&[ch, ch, ch]) {
+            next_i = i + scan_quoted_string(rest, ch, true, false, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if (ch == '"' || ch == '`')
+            && !(ch == '"' && is_orphan_closing_double_quote(&chars, i, at_line_start))
+        {
+            next_i = i + scan_quoted_string(rest, ch, false, false, &mut code, &mut comments);
+            at_line_start = false;
+            continue;
+        }
+        if ch == '\'' {
+            if is_rust {
+                if let Some(char_lit_len) = match_rust_char_literal(&chars, i) {
+                    for _ in 0..char_lit_len {
+                        push_masked_char(' ', &mut code, &mut comments);
+                    }
+                    next_i = i + char_lit_len;
+                    at_line_start = false;
+                    continue;
+                }
+            } else {
+                next_i = i + scan_quoted_string(rest, '\'', false, true, &mut code, &mut comments);
+                at_line_start = false;
+                continue;
+            }
+        }
+        code.push(ch);
+        comments.push(' ');
+        if !matches!(ch, ' ' | '\t' | '\r') {
+            at_line_start = false;
+        }
+    }
+
+    MaskedText { code, comments }
 }
 
 fn is_test_path(norm_path: &str) -> bool {
