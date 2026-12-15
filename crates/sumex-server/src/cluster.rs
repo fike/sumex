@@ -150,6 +150,8 @@ pub struct WorkerRegistry {
     cas: CasStore,
     queued_steps: AtomicU64,
     slot_notify: Notify,
+    wait_queue: Mutex<VecDeque<(u64, String)>>,
+    next_waiter_id: AtomicU64,
 }
 
 impl WorkerRegistry {
@@ -161,6 +163,8 @@ impl WorkerRegistry {
             cas,
             queued_steps: AtomicU64::new(0),
             slot_notify: Notify::new(),
+            wait_queue: Mutex::new(VecDeque::new()),
+            next_waiter_id: AtomicU64::new(1),
         }
     }
 
@@ -224,10 +228,15 @@ impl WorkerRegistry {
     }
 
     pub fn deregister_worker(&self, worker_id: &str) -> bool {
-        if let Ok(mut guard) = self.workers.lock() {
-            return guard.remove(worker_id).is_some();
+        let removed = if let Ok(mut guard) = self.workers.lock() {
+            guard.remove(worker_id).is_some()
+        } else {
+            false
+        };
+        if removed {
+            self.slot_notify.notify_waiters();
         }
-        false
+        removed
     }
 
     pub fn register_workspace(
@@ -383,6 +392,105 @@ impl WorkerRegistry {
         None
     }
 
+    fn pools_match(a: &str, b: &str) -> bool {
+        a == b || a == "*" || b == "*"
+    }
+
+    fn is_pool_head(&self, ticket_id: u64, pool: &str) -> bool {
+        let q = self
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (id, w_pool) in q.iter() {
+            if *id == ticket_id {
+                return true;
+            }
+            if Self::pools_match(w_pool, pool) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Reserves on the fast path only when no matching waiter is already queued, preventing
+    /// newly arriving steps from starving queued waiters.
+    fn try_reserve_fast_path(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+    ) -> Option<WorkerSlotLease> {
+        let q = self
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if q.iter().any(|(_, w_pool)| Self::pools_match(w_pool, pool)) {
+            return None;
+        }
+        self.try_reserve_resources(pool, repo_id, demand)
+    }
+
+    async fn acquire_worker_resources_with_mode(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        timeout: Duration,
+        wait_while_workers_active: bool,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        if let Some(lease) = self.try_reserve_fast_path(pool, repo_id, demand) {
+            return Ok(lease);
+        }
+
+        let queue_guard = QueueWaiterGuard::enter(self, pool);
+        let bounded_deadline = (!wait_while_workers_active).then(|| Instant::now() + timeout);
+        let mut no_worker_since: Option<Instant> = None;
+
+        loop {
+            let notified = self.slot_notify.notified();
+            tokio::pin!(notified);
+            // Register with Notify before checking queue head / capacity so wakeups are never lost.
+            notified.as_mut().enable();
+
+            if self.is_pool_head(queue_guard.ticket_id, pool)
+                && let Some(lease) = self.try_reserve_resources(pool, repo_id, demand)
+            {
+                drop(queue_guard);
+                return Ok(lease);
+            }
+
+            let wait_for = if let Some(deadline) = bounded_deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RunnerError::Remote(format!(
+                        "no ready worker available in pool '{pool}' within {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                (deadline - now).min(Duration::from_millis(200))
+            } else if self.active_worker_count(pool) > 0 {
+                no_worker_since = None;
+                Duration::from_millis(200)
+            } else {
+                let now = Instant::now();
+                let since = *no_worker_since.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(since);
+                if elapsed >= timeout {
+                    return Err(RunnerError::Remote(format!(
+                        "no ready worker available in pool '{pool}' within {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                (timeout - elapsed).min(Duration::from_millis(200))
+            };
+
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait_for) => {}
+            }
+        }
+    }
+
     pub async fn acquire_worker_slot(
         self: &Arc<Self>,
         pool: &str,
@@ -393,6 +501,7 @@ impl WorkerRegistry {
             .await
     }
 
+    /// Acquires worker capacity in FIFO order, failing if unavailable within `timeout`.
     pub async fn acquire_worker_resources(
         self: &Arc<Self>,
         pool: &str,
@@ -400,34 +509,21 @@ impl WorkerRegistry {
         demand: StepResourceDemand,
         timeout: Duration,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        if let Some(lease) = self.try_reserve_resources(pool, repo_id, demand) {
-            return Ok(lease);
-        }
+        self.acquire_worker_resources_with_mode(pool, repo_id, demand, timeout, false)
+            .await
+    }
 
-        let _queue_guard = QueueCounterGuard::enter(&self.queued_steps);
-        let deadline = Instant::now() + timeout;
-        loop {
-            let notified = self.slot_notify.notified();
-            tokio::pin!(notified);
-
-            if let Some(lease) = self.try_reserve_resources(pool, repo_id, demand) {
-                return Ok(lease);
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(RunnerError::Remote(format!(
-                    "no ready worker available in pool '{pool}' within {}ms",
-                    timeout.as_millis()
-                )));
-            }
-
-            let wait_for = (deadline - now).min(Duration::from_millis(200));
-            tokio::select! {
-                _ = &mut notified => {}
-                _ = tokio::time::sleep(wait_for) => {}
-            }
-        }
+    /// Queues in strict FIFO order while healthy workers exist in `pool`, failing only when zero
+    /// healthy workers remain continuously for `no_worker_timeout`.
+    pub async fn acquire_worker_resources_queued(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        no_worker_timeout: Duration,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources_with_mode(pool, repo_id, demand, no_worker_timeout, true)
+            .await
     }
 
     pub fn active_worker_count(&self, pool: &str) -> usize {
@@ -529,20 +625,43 @@ impl Drop for WorkerSlotLease {
     }
 }
 
-struct QueueCounterGuard<'a> {
-    counter: &'a AtomicU64,
+/// RAII guard that enqueues a FIFO waiter ticket on entry and removes it + notifies
+/// remaining waiters on drop so cancelled or satisfied heads immediately promote the next waiter.
+struct QueueWaiterGuard<'a> {
+    registry: &'a WorkerRegistry,
+    ticket_id: u64,
 }
 
-impl<'a> QueueCounterGuard<'a> {
-    fn enter(counter: &'a AtomicU64) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self { counter }
+impl<'a> QueueWaiterGuard<'a> {
+    fn enter(registry: &'a WorkerRegistry, pool: &str) -> Self {
+        let mut q = registry
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ticket_id = registry.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        q.push_back((ticket_id, pool.to_string()));
+        registry.queued_steps.fetch_add(1, Ordering::AcqRel);
+        Self {
+            registry,
+            ticket_id,
+        }
     }
 }
 
-impl Drop for QueueCounterGuard<'_> {
+impl Drop for QueueWaiterGuard<'_> {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        {
+            let mut q = self
+                .registry
+                .wait_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = q.iter().position(|(id, _)| *id == self.ticket_id) {
+                q.remove(pos);
+            }
+            self.registry.queued_steps.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.registry.slot_notify.notify_waiters();
     }
 }
 
@@ -1687,7 +1806,12 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             let is_last = attempt >= max_attempts;
             let lease = self
                 .registry
-                .acquire_worker_resources(&self.pool, &ctx.repo_id, demand, self.wait_timeout)
+                .acquire_worker_resources_queued(
+                    &self.pool,
+                    &ctx.repo_id,
+                    demand,
+                    self.wait_timeout,
+                )
                 .await?;
             match self
                 .dispatch_once_or_recover_stale(&lease.endpoint, &req)
