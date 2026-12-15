@@ -23,6 +23,46 @@ use walkdir::WalkDir;
 const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const VIRTUAL_NODES_PER_WORKER: usize = 64;
 const FETCH_BATCH_SIZE: usize = 128;
+const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const GRPC_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const GRPC_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const GRPC_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const REGISTRY_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const FETCH_BLOBS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_EXECUTE_RPC_OVERHEAD: Duration = Duration::from_secs(30);
+const MAX_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
+const MIN_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Applies bounded connect/RPC timeouts and TCP/HTTP2 keepalive defaults to a Tonic `Endpoint`.
+pub fn apply_grpc_endpoint_defaults(endpoint: Endpoint, rpc_timeout: Duration) -> Endpoint {
+    endpoint
+        .connect_timeout(GRPC_CONNECT_TIMEOUT)
+        .timeout(rpc_timeout)
+        .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
+        .http2_keep_alive_interval(GRPC_HTTP2_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(GRPC_HTTP2_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
+}
+
+/// Configures a Tonic gRPC `Endpoint` with bounded connect/RPC timeouts and TCP/HTTP2 keepalive.
+pub fn configure_grpc_endpoint(
+    endpoint: &str,
+    rpc_timeout: Duration,
+) -> std::result::Result<Endpoint, tonic::transport::Error> {
+    Ok(apply_grpc_endpoint_defaults(
+        Endpoint::from_shared(endpoint.to_string())?,
+        rpc_timeout,
+    ))
+}
+
+fn compute_execute_rpc_timeout(step_timeout_ms: u64, overhead: Duration) -> Duration {
+    let max_ms = MAX_EXECUTE_RPC_TIMEOUT.as_millis() as u64;
+    let step_dur = Duration::from_millis(step_timeout_ms.min(max_ms));
+    step_dur
+        .saturating_add(overhead)
+        .clamp(MIN_EXECUTE_RPC_TIMEOUT, MAX_EXECUTE_RPC_TIMEOUT)
+}
 
 /// Formats an HTTP endpoint URL (`http://<host>:<port>`), bracketing IPv6 literals.
 pub fn format_http_endpoint(host_or_ip: &str, port: u16) -> String {
@@ -1143,7 +1183,8 @@ impl WorkerNodeServiceImpl {
                         self.auth_token.as_deref(),
                     );
                     match dereg_req {
-                        Ok(req) => {
+                        Ok(mut req) => {
+                            req.set_timeout(REGISTRY_RPC_TIMEOUT);
                             if let Err(err) = client.deregister_worker(req).await {
                                 warn!(
                                     worker_id = %self.worker_id,
@@ -1194,9 +1235,8 @@ impl WorkerNodeServiceImpl {
                 return Ok(c.clone());
             }
         }
-        let channel = Endpoint::from_shared(endpoint.to_string())
+        let channel = configure_grpc_endpoint(endpoint, FETCH_BLOBS_RPC_TIMEOUT)
             .map_err(|e| Status::invalid_argument(format!("invalid control_plane_endpoint: {e}")))?
-            .connect_timeout(Duration::from_secs(5))
             .connect()
             .await
             .map_err(|e| Status::unavailable(format!("connect control plane {endpoint}: {e}")))?;
@@ -1287,13 +1327,14 @@ impl WorkerNodeServiceImpl {
                     let mut client = self
                         .get_registry_client(&req.control_plane_endpoint)
                         .await?;
-                    let fetch_req = with_bearer_auth(
+                    let mut fetch_req = with_bearer_auth(
                         pb::FetchBlobsRequest {
                             workspace_token: req.workspace_token.clone(),
                             sha256_digests: batch.to_vec(),
                         },
                         self.auth_token.as_deref(),
                     )?;
+                    fetch_req.set_timeout(FETCH_BLOBS_RPC_TIMEOUT);
                     let resp = match client.fetch_blobs(fetch_req).await {
                         Ok(r) => r.into_inner(),
                         Err(_) => {
@@ -1304,13 +1345,14 @@ impl WorkerNodeServiceImpl {
                             let mut retry_client = self
                                 .get_registry_client(&req.control_plane_endpoint)
                                 .await?;
-                            let retry_req = with_bearer_auth(
+                            let mut retry_req = with_bearer_auth(
                                 pb::FetchBlobsRequest {
                                     workspace_token: req.workspace_token.clone(),
                                     sha256_digests: batch.to_vec(),
                                 },
                                 self.auth_token.as_deref(),
                             )?;
+                            retry_req.set_timeout(FETCH_BLOBS_RPC_TIMEOUT);
                             retry_client.fetch_blobs(retry_req).await?.into_inner()
                         }
                     };
@@ -1685,6 +1727,7 @@ pub struct RemoteWorkerPoolRunner {
     pub control_plane_advertise_url: String,
     pub wait_timeout: Duration,
     pub max_dispatch_attempts: usize,
+    pub rpc_timeout_overhead: Duration,
     pub auth_token: Option<String>,
     channels: tokio::sync::Mutex<
         HashMap<String, pb::worker_node_service_client::WorkerNodeServiceClient<Channel>>,
@@ -1708,6 +1751,7 @@ impl RemoteWorkerPoolRunner {
             control_plane_advertise_url: control_plane_advertise_url.into(),
             wait_timeout: Duration::from_secs(300),
             max_dispatch_attempts: 3,
+            rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
             auth_token: None,
             channels: tokio::sync::Mutex::new(HashMap::new()),
         }
@@ -1722,6 +1766,7 @@ impl RemoteWorkerPoolRunner {
         &self,
         endpoint: &str,
         req: &pb::ExecuteRemoteStepRequest,
+        execute_timeout: Duration,
     ) -> Result<pb::ExecuteRemoteStepResponse, DispatchFailure> {
         let mut client = match self.get_worker_client(endpoint).await {
             Ok(c) => c,
@@ -1731,21 +1776,29 @@ impl RemoteWorkerPoolRunner {
             }
         };
 
-        let first_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
+        let mut first_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
             .map_err(|e| DispatchFailure::Fatal(RunnerError::Remote(e.to_string())))?;
+        first_req.set_timeout(execute_timeout);
         match client.execute_remote_step(first_req).await {
             Ok(resp) => Ok(resp.into_inner()),
             Err(status) if status.code() == tonic::Code::Unavailable => {
                 self.channels.lock().await.remove(endpoint);
                 if !status.message().contains("is draining")
                     && let Ok(mut fresh) = self.get_worker_client(endpoint).await
-                    && let Ok(ping_req) =
+                    && let Ok(mut ping_req) =
                         with_bearer_auth(pb::WorkerPingRequest {}, self.auth_token.as_deref())
+                    && {
+                        ping_req.set_timeout(PING_RPC_TIMEOUT);
+                        true
+                    }
                     && let Ok(ping) = fresh.ping(ping_req).await
                     && ping.get_ref().ready
                 {
-                    let retry_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
-                        .map_err(|e| DispatchFailure::Fatal(RunnerError::Remote(e.to_string())))?;
+                    let mut retry_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
+                        .map_err(|e| {
+                        DispatchFailure::Fatal(RunnerError::Remote(e.to_string()))
+                    })?;
+                    retry_req.set_timeout(execute_timeout);
                     match fresh.execute_remote_step(retry_req).await {
                         Ok(r) => return Ok(r.into_inner()),
                         Err(s) if s.code() == tonic::Code::Unavailable => {
@@ -1755,6 +1808,7 @@ impl RemoteWorkerPoolRunner {
                             )));
                         }
                         Err(s) => {
+                            self.channels.lock().await.remove(endpoint);
                             return Err(DispatchFailure::Fatal(RunnerError::Remote(
                                 s.message().to_string(),
                             )));
@@ -1765,9 +1819,12 @@ impl RemoteWorkerPoolRunner {
                     status.message().to_string(),
                 )))
             }
-            Err(status) => Err(DispatchFailure::Fatal(RunnerError::Remote(
-                status.message().to_string(),
-            ))),
+            Err(status) => {
+                self.channels.lock().await.remove(endpoint);
+                Err(DispatchFailure::Fatal(RunnerError::Remote(
+                    status.message().to_string(),
+                )))
+            }
         }
     }
 
@@ -1781,9 +1838,8 @@ impl RemoteWorkerPoolRunner {
                 return Ok(c.clone());
             }
         }
-        let channel = Endpoint::from_shared(endpoint.to_string())
+        let channel = configure_grpc_endpoint(endpoint, MAX_EXECUTE_RPC_TIMEOUT)
             .map_err(|e| RunnerError::Remote(format!("invalid worker endpoint '{endpoint}': {e}")))?
-            .connect_timeout(Duration::from_secs(5))
             .connect()
             .await
             .map_err(|e| RunnerError::Remote(format!("connect worker '{endpoint}': {e}")))?;
@@ -1835,6 +1891,8 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         };
 
         let demand = StepResourceDemand::from_step(step);
+        let execute_timeout =
+            compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
         let max_attempts = self.max_dispatch_attempts.max(1);
         let mut resp = None;
         for attempt in 1..=max_attempts {
@@ -1849,7 +1907,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                 )
                 .await?;
             match self
-                .dispatch_once_or_recover_stale(&lease.endpoint, &req)
+                .dispatch_once_or_recover_stale(&lease.endpoint, &req, execute_timeout)
                 .await
             {
                 Ok(ok) => {
@@ -2038,6 +2096,7 @@ pub struct K8sSandboxPoolRunner {
     client: reqwest::Client,
     cfg: K8sSandboxConfig,
     registry: Arc<WorkerRegistry>,
+    rpc_timeout_overhead: Duration,
 }
 
 impl K8sSandboxPoolRunner {
@@ -2053,7 +2112,13 @@ impl K8sSandboxPoolRunner {
             client,
             cfg,
             registry,
+            rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
         })
+    }
+
+    pub fn with_rpc_timeout_overhead(mut self, overhead: Duration) -> Self {
+        self.rpc_timeout_overhead = overhead;
+        self
     }
 
     fn claim_collection_url(&self) -> String {
@@ -2242,11 +2307,12 @@ impl K8sSandboxPoolRunner {
     async fn connect_ephemeral_worker(
         &self,
         pod_ip: &str,
+        rpc_timeout: Duration,
     ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
         let endpoint = format_http_endpoint(pod_ip, self.cfg.worker_port);
         let mut last_err = String::new();
         for _ in 0..8 {
-            match Endpoint::from_shared(endpoint.clone())
+            match configure_grpc_endpoint(&endpoint, rpc_timeout)
                 .map_err(|e| RunnerError::Remote(format!("invalid endpoint {endpoint}: {e}")))?
                 .connect_timeout(Duration::from_secs(3))
                 .connect()
@@ -2325,8 +2391,12 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             let step_json = serde_json::to_string(step)
                 .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
 
-            let mut client = self.connect_ephemeral_worker(&pod_ip).await?;
-            let rpc_req = with_bearer_auth(
+            let execute_timeout =
+                compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
+            let mut client = self
+                .connect_ephemeral_worker(&pod_ip, execute_timeout)
+                .await?;
+            let mut rpc_req = with_bearer_auth(
                 pb::ExecuteRemoteStepRequest {
                     run_id: ws_token.clone(),
                     workspace_token: ws_token,
@@ -2337,6 +2407,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 self.cfg.worker_auth_token.as_deref(),
             )
             .map_err(|e| RunnerError::Remote(e.to_string()))?;
+            rpc_req.set_timeout(execute_timeout);
             let resp = client
                 .execute_remote_step(rpc_req)
                 .await
@@ -5261,5 +5332,154 @@ mod tests {
                 "status {err_code} expected in error: {err}"
             );
         }
+    }
+
+    struct HungWorkerNodeService;
+
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for HungWorkerNodeService {
+        async fn ping(
+            &self,
+            _request: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "hung".into(),
+                backend: "mock".into(),
+                kernel_release: "test".into(),
+                ready: true,
+            }))
+        }
+
+        async fn execute_remote_step(
+            &self,
+            _request: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(Response::new(pb::ExecuteRemoteStepResponse::default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_execute_remote_step_enforces_bounded_rpc_timeout() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(
+                        HungWorkerNodeService,
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "hung-w1".into(),
+            endpoint: w_ep,
+            pool: "warm".into(),
+            backend: "mock".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+        });
+
+        let mut runner =
+            RemoteWorkerPoolRunner::new(registry.clone(), "warm", "http://127.0.0.1:50051");
+        runner.rpc_timeout_overhead = Duration::from_millis(40);
+        let mut step = mk_test_step("hung-step", vec!["echo", "hi"]);
+        step.resources.timeout_ms = 60;
+
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            runner.execute_step(ws_dir.path(), &step),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "execute_step hung past 500ms without gRPC timeout"
+        );
+        assert!(res.unwrap().is_err());
+
+        // Also verify K8sSandboxPoolRunner enforces bounded execute RPC timeout on hung ephemeral pod.
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(|| async { Json(json!({ "metadata": { "name": "hung-c" } })) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(move || async move {
+                    Json(json!({
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": "hung-pod", "podIPs": ["127.0.0.1"] }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                delete(|| async { Json(json!({ "status": "Success" })) }),
+            );
+        let k8s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+        let w_port = runner.registry.snapshot().workers[0]
+            .endpoint
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                ca_cert_pem: None,
+                worker_port: w_port,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_rpc_timeout_overhead(Duration::from_millis(40));
+        let k8s_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            k8s.execute_step(ws_dir.path(), &step),
+        )
+        .await;
+        assert!(
+            k8s_res.is_ok(),
+            "K8sSandboxPoolRunner hung past 500ms without gRPC timeout"
+        );
+        assert!(k8s_res.unwrap().is_err());
+
+        // Verify execute timeout clamping against extreme step timeout values.
+        assert_eq!(
+            compute_execute_rpc_timeout(0, Duration::from_millis(40)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            compute_execute_rpc_timeout(60_000, DEFAULT_EXECUTE_RPC_OVERHEAD),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            compute_execute_rpc_timeout(u64::MAX, DEFAULT_EXECUTE_RPC_OVERHEAD),
+            MAX_EXECUTE_RPC_TIMEOUT
+        );
     }
 }
