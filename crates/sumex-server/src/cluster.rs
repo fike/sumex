@@ -21,6 +21,9 @@ use ulid::Ulid;
 use walkdir::WalkDir;
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FETCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SINGLE_FETCH_BLOB_BYTES: usize = MAX_GRPC_MESSAGE_BYTES - 1024 * 1024;
+const MAX_FETCH_REQUEST_BYTES: usize = 1024 * 1024;
 const VIRTUAL_NODES_PER_WORKER: usize = 64;
 const FETCH_BATCH_SIZE: usize = 128;
 const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,6 +100,32 @@ pub fn socket_addr_to_http_endpoint(addr: std::net::SocketAddr) -> String {
         other => other,
     };
     format!("http://{resolved}")
+}
+
+fn blob_chunk_wire_len(chunk: &pb::BlobChunk) -> usize {
+    use prost::Message as _;
+    let inner = chunk.encoded_len();
+    1 + prost::length_delimiter_len(inner) + inner
+}
+
+fn build_budgeted_digest_batch(
+    remaining: &VecDeque<String>,
+    workspace_token: &str,
+    max_digests: usize,
+    max_request_bytes: usize,
+) -> Vec<String> {
+    let base_overhead = 2 + workspace_token.len() + 16;
+    let mut batch = Vec::with_capacity(max_digests.min(remaining.len()));
+    let mut used_bytes = base_overhead;
+    for digest in remaining.iter().take(max_digests) {
+        let entry_bytes = 2 + digest.len();
+        if !batch.is_empty() && used_bytes.saturating_add(entry_bytes) > max_request_bytes {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(entry_bytes);
+        batch.push(digest.clone());
+    }
+    batch
 }
 
 /// Consistent hash ring mapping `repo_id` onto preferred remote workers.
@@ -342,6 +371,16 @@ impl WorkerRegistry {
         workspace_token: &str,
         digests: &[String],
     ) -> Result<Vec<pb::BlobChunk>, Status> {
+        self.fetch_blobs_with_budget(workspace_token, digests, MAX_FETCH_RESPONSE_BYTES)
+            .await
+    }
+
+    async fn fetch_blobs_with_budget(
+        &self,
+        workspace_token: &str,
+        digests: &[String],
+        max_response_bytes: usize,
+    ) -> Result<Vec<pb::BlobChunk>, Status> {
         if workspace_token.trim().is_empty() {
             return Err(Status::permission_denied(
                 "invalid or expired workspace_token",
@@ -349,10 +388,13 @@ impl WorkerRegistry {
         }
 
         let mut normalized_digests = Vec::with_capacity(digests.len());
+        let mut seen = HashSet::with_capacity(digests.len());
         for digest in digests {
             let hex = sumex_core::cas::validate_sha256_hex(digest)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            normalized_digests.push(hex);
+            if seen.insert(hex.clone()) {
+                normalized_digests.push(hex);
+            }
         }
 
         let paths: Vec<(String, PathBuf)> = {
@@ -373,8 +415,26 @@ impl WorkerRegistry {
             resolved
         };
 
-        let mut chunks = Vec::with_capacity(paths.len());
+        let mut chunks = Vec::new();
+        let mut used_bytes = 0usize;
         for (hex_digest, path) in paths {
+            if let Ok(meta) = tokio::fs::metadata(&path).await
+                && meta.is_file()
+            {
+                let file_len = meta.len();
+                if file_len > MAX_SINGLE_FETCH_BLOB_BYTES as u64 {
+                    return Err(Status::resource_exhausted(format!(
+                        "blob '{hex_digest}' ({file_len} bytes) exceeds unary FetchBlobs limit"
+                    )));
+                }
+                let est_wire_len = (file_len as usize).saturating_add(80);
+                if !chunks.is_empty()
+                    && used_bytes.saturating_add(est_wire_len) > max_response_bytes
+                {
+                    break;
+                }
+            }
+
             let bytes = match tokio::fs::read(&path).await {
                 Ok(data) => data,
                 Err(_) => self
@@ -383,10 +443,23 @@ impl WorkerRegistry {
                     .await
                     .map_err(|e| Status::not_found(e.to_string()))?,
             };
-            chunks.push(pb::BlobChunk {
+            let chunk = pb::BlobChunk {
                 sha256: hex_digest,
                 data: bytes,
-            });
+            };
+            let wire_len = blob_chunk_wire_len(&chunk);
+            if wire_len > MAX_SINGLE_FETCH_BLOB_BYTES {
+                return Err(Status::resource_exhausted(format!(
+                    "blob '{}' ({} bytes) exceeds unary FetchBlobs limit",
+                    chunk.sha256,
+                    chunk.data.len()
+                )));
+            }
+            if !chunks.is_empty() && used_bytes.saturating_add(wire_len) > max_response_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(wire_len);
+            chunks.push(chunk);
         }
         Ok(chunks)
     }
@@ -1284,7 +1357,8 @@ impl WorkerNodeServiceImpl {
                 symlink_graph.insert(rel.clone(), target.clone());
                 sanitized_entries.push(MaterializedEntry::Symlink { rel, target });
             } else {
-                let hex = strip_sha256_prefix(&entry.sha256).to_string();
+                let hex = sumex_core::cas::validate_sha256_hex(&entry.sha256)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
                 sanitized_entries.push(MaterializedEntry::File {
                     rel,
                     hex,
@@ -1323,14 +1397,25 @@ impl WorkerNodeServiceImpl {
                         "missing blobs in L1 CAS but control_plane_endpoint is empty",
                     ));
                 }
-                for batch in missing_digests.chunks(FETCH_BATCH_SIZE) {
+                let mut remaining: VecDeque<String> = missing_digests.into_iter().collect();
+                let mut pending_set: HashSet<String> = remaining.iter().cloned().collect();
+                let mut batch_limit = FETCH_BATCH_SIZE;
+
+                while !remaining.is_empty() {
+                    let batch = build_budgeted_digest_batch(
+                        &remaining,
+                        &req.workspace_token,
+                        batch_limit,
+                        MAX_FETCH_REQUEST_BYTES,
+                    );
+                    let requested_count = batch.len();
                     let mut client = self
                         .get_registry_client(&req.control_plane_endpoint)
                         .await?;
                     let mut fetch_req = with_bearer_auth(
                         pb::FetchBlobsRequest {
                             workspace_token: req.workspace_token.clone(),
-                            sha256_digests: batch.to_vec(),
+                            sha256_digests: batch.clone(),
                         },
                         self.auth_token.as_deref(),
                     )?;
@@ -1348,19 +1433,54 @@ impl WorkerNodeServiceImpl {
                             let mut retry_req = with_bearer_auth(
                                 pb::FetchBlobsRequest {
                                     workspace_token: req.workspace_token.clone(),
-                                    sha256_digests: batch.to_vec(),
+                                    sha256_digests: batch,
                                 },
                                 self.auth_token.as_deref(),
                             )?;
                             retry_req.set_timeout(FETCH_BLOBS_RPC_TIMEOUT);
-                            retry_client.fetch_blobs(retry_req).await?.into_inner()
+                            match retry_client.fetch_blobs(retry_req).await {
+                                Ok(r) => r.into_inner(),
+                                Err(err) => {
+                                    self.control_plane_clients
+                                        .lock()
+                                        .await
+                                        .remove(&req.control_plane_endpoint);
+                                    return Err(err);
+                                }
+                            }
                         }
                     };
+                    if resp.blobs.is_empty() {
+                        return Err(Status::internal(
+                            "control plane returned empty FetchBlobsResponse for pending digests",
+                        ));
+                    }
+                    let mut batch_matched = 0usize;
+                    let mut batch_wire_bytes = 0usize;
                     for chunk in resp.blobs {
-                        self.l1_cas
-                            .put_verified(&chunk.sha256, &chunk.data)
+                        let chunk_hex = sumex_core::cas::validate_sha256_hex(&chunk.sha256)
                             .map_err(|e| Status::internal(e.to_string()))?;
-                        fetched += 1;
+                        batch_wire_bytes =
+                            batch_wire_bytes.saturating_add(blob_chunk_wire_len(&chunk));
+                        self.l1_cas
+                            .put_verified(&chunk_hex, &chunk.data)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                        if pending_set.remove(&chunk_hex) {
+                            batch_matched += 1;
+                            fetched += 1;
+                        }
+                    }
+                    if batch_matched == 0 {
+                        return Err(Status::internal(
+                            "control plane FetchBlobsResponse matched zero pending digests",
+                        ));
+                    }
+                    remaining.retain(|d| pending_set.contains(d));
+                    if batch_matched < requested_count && batch_wire_bytes > 0 {
+                        let avg = (batch_wire_bytes / batch_matched).max(1);
+                        batch_limit = (MAX_FETCH_RESPONSE_BYTES / avg).clamp(1, FETCH_BATCH_SIZE);
+                    } else if batch_matched == requested_count && batch_limit < FETCH_BATCH_SIZE {
+                        batch_limit = batch_limit.saturating_mul(2).min(FETCH_BATCH_SIZE);
                     }
                 }
             }
@@ -5481,5 +5601,195 @@ mod tests {
             compute_execute_rpc_timeout(u64::MAX, DEFAULT_EXECUTE_RPC_OVERHEAD),
             MAX_EXECUTE_RPC_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_blobs_budgets_responses_below_max_grpc_message_bytes_end_to_end() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let w_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+
+        // 6 distinct 12 MiB files = 72 MiB total (> MAX_GRPC_MESSAGE_BYTES = 64 MiB).
+        for idx in 0..6u8 {
+            let mut data = vec![b'a' + idx; 12 * 1024 * 1024];
+            data[0] = idx;
+            std::fs::write(ws_dir.path().join(format!("blob_{idx}.bin")), data).unwrap();
+        }
+
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+        let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+            WorkerRegistryGrpcService::new(registry.clone()),
+        )
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+            let _ = Server::builder()
+                .add_service(reg_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "big-fetch-w1".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            1,
+        ));
+        let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+        let w_grpc = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+            let _ = Server::builder()
+                .add_service(w_grpc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "big-fetch-w1".into(),
+            endpoint: w_ep,
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 1024,
+        });
+
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", cp_url);
+        let step = mk_test_step(
+            "check-72mib",
+            vec!["sh", "-c", "wc -c blob_0.bin blob_5.bin"],
+        );
+        let out = runner.execute_step(ws_dir.path(), &step).await.unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.blobs_fetched, 6);
+    }
+
+    #[tokio::test]
+    async fn fetch_blobs_with_budget_splits_batches_and_guards_oversized_single_blob() {
+        use prost::Message as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let mut by_hash = HashMap::new();
+        let mut digests = Vec::new();
+        for i in 0..3u8 {
+            let data = vec![b'x' + i; 128];
+            let hex = sumex_core::cas::sha256_hex(&data);
+            let p = dir.path().join(format!("f{i}.bin"));
+            std::fs::write(&p, &data).unwrap();
+            by_hash.insert(hex.clone(), p);
+            digests.push(hex);
+        }
+        let _guard = registry.register_workspace("ws_budget".into(), by_hash);
+
+        // Requesting duplicates deduplicates and respects byte budget.
+        let mut with_dup = digests.clone();
+        with_dup.push(digests[0].clone());
+        let first_batch = registry
+            .fetch_blobs_with_budget("ws_budget", &with_dup, 420)
+            .await
+            .unwrap();
+        assert_eq!(first_batch.len(), 2);
+        assert_eq!(
+            pb::FetchBlobsResponse {
+                blobs: first_batch.clone()
+            }
+            .encoded_len(),
+            first_batch.iter().map(blob_chunk_wire_len).sum::<usize>()
+        );
+        assert!(
+            pb::FetchBlobsResponse { blobs: first_batch }.encoded_len() <= 420,
+            "first batch exceeded budget"
+        );
+
+        // Even if budget is smaller than one blob (below MAX_SINGLE_FETCH_BLOB_BYTES),
+        // at least 1 blob is returned so workers make forward progress.
+        let single_over_budget = registry
+            .fetch_blobs_with_budget("ws_budget", &digests[2..], 10)
+            .await
+            .unwrap();
+        assert_eq!(single_over_budget.len(), 1);
+        assert_eq!(single_over_budget[0].sha256, digests[2]);
+
+        // Empty-response server guard prevents infinite fetch loop on worker.
+        struct EmptyFetchRegistry;
+        #[tonic::async_trait]
+        impl pb::worker_registry_service_server::WorkerRegistryService for EmptyFetchRegistry {
+            async fn register_worker(
+                &self,
+                _: Request<pb::RegisterWorkerRequest>,
+            ) -> Result<Response<pb::RegisterWorkerResponse>, Status> {
+                unreachable!()
+            }
+            async fn heartbeat(
+                &self,
+                _: Request<pb::HeartbeatRequest>,
+            ) -> Result<Response<pb::HeartbeatResponse>, Status> {
+                unreachable!()
+            }
+            async fn deregister_worker(
+                &self,
+                _: Request<pb::DeregisterWorkerRequest>,
+            ) -> Result<Response<pb::DeregisterWorkerResponse>, Status> {
+                unreachable!()
+            }
+            async fn fetch_blobs(
+                &self,
+                _: Request<pb::FetchBlobsRequest>,
+            ) -> Result<Response<pb::FetchBlobsResponse>, Status> {
+                Ok(Response::new(pb::FetchBlobsResponse { blobs: vec![] }))
+            }
+        }
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", cp_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(cp_listener);
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+                        EmptyFetchRegistry,
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let w_dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = WorkerNodeServiceImpl::new(
+            "empty-fetch-w".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            1,
+        );
+        let req = pb::ExecuteRemoteStepRequest {
+            run_id: "r".into(),
+            workspace_token: "t".into(),
+            control_plane_endpoint: cp_url,
+            files: vec![pb::WorkspaceFileEntry {
+                path: "missing.bin".into(),
+                sha256: digests[0].clone(),
+                mode: 0o644,
+                symlink_target: String::new(),
+            }],
+            step_spec_json: serde_json::to_string(&mk_test_step("s", vec!["true"])).unwrap(),
+        };
+        let err = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            &w_svc,
+            Request::new(req),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
     }
 }
