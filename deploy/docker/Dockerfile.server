@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libc-bin \
     procps \
+    tini \
     && rm -rf /var/lib/apt/lists/* \
     && ldconfig \
     && git config --system --add safe.directory '*' \
@@ -51,4 +52,4 @@ USER 10001:10001
 
 WORKDIR /var/lib/sumex
 
-ENTRYPOINT ["/usr/local/bin/sumex-server"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/sumex-server"]
