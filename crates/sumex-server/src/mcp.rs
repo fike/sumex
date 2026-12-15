@@ -1,7 +1,7 @@
 use crate::engine::{PatchSubmission, SumexEngine};
 use crate::github::GitHubPoller;
 use crate::scheduler::PipelineScheduler;
-use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -371,15 +371,15 @@ async fn handle_mcp_sse(
 async fn handle_mcp_post(
     State(state): State<HttpState>,
     headers: HeaderMap,
-    body: Bytes,
+    payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !state.engine.verify_bearer(auth) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    let raw: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
+    let raw: Value = match payload {
+        Ok(Json(v)) => v,
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1716,31 +1716,45 @@ export default definePipeline({
 
         let (app, _dir) = mk_test_router(Some("secret-tok")).await;
 
-        // 1. Direct handler auth check BEFORE JSON parsing (unauth + malformed JSON -> 401)
-        let dir2 = tempfile::tempdir().unwrap();
-        let cas2 = CasStore::open(dir2.path().join("cas")).await.unwrap();
-        let audit2 = AuditLog::open(dir2.path().join("audit.jsonl")).unwrap();
-        let engine2 = Arc::new(SumexEngine::new(
-            cas2,
-            Arc::new(LocalIsolatedRunner),
-            None,
-            Some("secret-tok".into()),
-            audit2,
-            None,
-            SecretVault::new(),
-        ));
-        let direct_state = HttpState {
-            engine: Arc::clone(&engine2),
-            github_poller: None,
-            scheduler: None,
-        };
-        let direct_unauth = handle_mcp_post(
-            State(direct_state.clone()),
-            axum::http::HeaderMap::new(),
-            axum::body::Bytes::from_static(b"{not-json"),
+        // 1. Auth runs BEFORE JSON extraction/parsing (unauth + malformed JSON -> 401; auth + malformed -> 400 -32700)
+        let unauth_malformed = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_malformed.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_no_ct = app
+            .clone()
+            .oneshot(Request::post("/mcp").body(Body::from("{not-json")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth_no_ct.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_malformed = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_malformed.status(), StatusCode::BAD_REQUEST);
+        let auth_malformed_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(auth_malformed.into_body(), usize::MAX)
+                .await
+                .unwrap(),
         )
-        .await;
-        assert_eq!(direct_unauth.status(), StatusCode::UNAUTHORIZED);
+        .unwrap();
+        assert_eq!(auth_malformed_json["error"]["code"], -32700);
 
         // 2. Notification omitting `id` returns HTTP 202 Accepted with empty body
         let notif_resp = app
@@ -2052,8 +2066,6 @@ export default definePipeline({
             .trim();
         let replay_json: Value = serde_json::from_str(replay_data_line).unwrap();
 
-        let stored_run = engine2.cas.get_run(&run_id).await.ok().flatten();
-        let _ = stored_run;
         // Re-construct live RunCompleted event from `run_result_to_completed_event` for direct shape comparison
         let live_ev = crate::engine::pb::RunEvent {
             run_id: run_id.clone(),
