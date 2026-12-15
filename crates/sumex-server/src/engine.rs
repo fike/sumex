@@ -342,15 +342,17 @@ impl SumexEngine {
 
         if sub.speculative_queue {
             let mut mq = self.merge_queue.lock().await;
-            mq.enqueue(QueuedPatch {
+            if mq.enqueue(QueuedPatch {
                 patch_id: run_id.clone(),
+                repo_id: sub.repo_id.clone(),
                 base_commit: sub.base_commit.clone(),
                 touched_paths: ws.touched_paths.clone(),
                 unified_diff: sub.unified_diff.clone(),
                 extra_files: sub.extra_files.clone(),
                 status: QueueItemStatus::Pending,
-            });
-            let _ = mq.plan_speculative_batches(4);
+            }) {
+                let _ = mq.plan_speculative_batches(4);
+            }
         }
 
         // 1. Policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
