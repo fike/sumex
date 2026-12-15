@@ -219,11 +219,12 @@ async fn register_with_retry(
     }
 }
 
-fn build_worker_extra_env(
+fn build_worker_extra_env_with(
     data_dir: &Path,
     toolchains_dir: Option<&Path>,
     disable_cache: bool,
     share_cargo_target: bool,
+    lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeMap<String, String>> {
     if disable_cache {
         return Ok(BTreeMap::new());
@@ -233,7 +234,30 @@ fn build_worker_extra_env(
         .unwrap_or_else(|| data_dir.join("toolchains"));
     let layout = ToolchainCacheLayout::initialize(&root)
         .with_context(|| format!("initialize toolchain cache at {}", root.display()))?;
-    Ok(layout.env_overrides(share_cargo_target))
+    // Never let an inherited host CARGO_TARGET_DIR bypass the worker's cache root;
+    // EnvLocalRunner / EnvOverlayRunner further isolate CARGO_TARGET_DIR per repo and slot.
+    Ok(layout.env_overrides_with(share_cargo_target, |key| {
+        if key == "CARGO_TARGET_DIR" {
+            None
+        } else {
+            lookup(key)
+        }
+    }))
+}
+
+fn build_worker_extra_env(
+    data_dir: &Path,
+    toolchains_dir: Option<&Path>,
+    disable_cache: bool,
+    share_cargo_target: bool,
+) -> Result<BTreeMap<String, String>> {
+    build_worker_extra_env_with(
+        data_dir,
+        toolchains_dir,
+        disable_cache,
+        share_cargo_target,
+        |key| std::env::var(key).ok(),
+    )
 }
 
 fn resolve_capacity_vcpus(
@@ -513,6 +537,11 @@ mod tests {
         assert!(dir.path().join("toolchains/go-build").is_dir());
         assert!(default_env.contains_key("GOCACHE"));
         assert!(default_env.contains_key("MAVEN_OPTS"));
+        assert!(
+            default_env["MAVEN_OPTS"].contains("-Daether.syncContext.named.factory=file-lock"),
+            "worker MAVEN_OPTS must enable file-lock sync context: {:?}",
+            default_env["MAVEN_OPTS"]
+        );
         assert!(!default_env.contains_key("CARGO_TARGET_DIR"));
 
         let custom_dir = dir.path().join("custom-tc");
@@ -520,9 +549,83 @@ mod tests {
             build_worker_extra_env(dir.path(), Some(&custom_dir), false, true).unwrap();
         assert!(custom_dir.join("cargo-target").is_dir());
         assert!(custom_env.contains_key("CARGO_TARGET_DIR"));
+        assert_eq!(
+            custom_env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(custom_dir.join("cargo-target").to_string_lossy().as_ref())
+        );
+
+        // Ambient host CARGO_TARGET_DIR must not override the worker's scoped cargo-target root.
+        let env_ignoring_ambient =
+            build_worker_extra_env_with(dir.path(), Some(&custom_dir), false, true, |k| {
+                if k == "CARGO_TARGET_DIR" {
+                    Some("/host/contaminated-target".to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            env_ignoring_ambient
+                .get("CARGO_TARGET_DIR")
+                .map(String::as_str),
+            Some(custom_dir.join("cargo-target").to_string_lossy().as_ref())
+        );
 
         let disabled = build_worker_extra_env(dir.path(), None, true, true).unwrap();
         assert!(disabled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn worker_shared_cargo_target_isolates_repos_and_concurrent_slots() {
+        use sumex_core::{
+            AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, IsolationTier,
+            ResourceLimits, Stage, StepSpec,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let tc = dir.path().join("tc");
+        let extra = build_worker_extra_env(dir.path(), Some(&tc), false, true).unwrap();
+        let runner = LocalIsolatedRunner::with_extra_env(extra);
+
+        let ws_a = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws_a.path().join("Cargo.toml"),
+            "[package]\nname = \"worker-repo-a\"\n",
+        )
+        .unwrap();
+        let ws_b = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws_b.path().join("Cargo.toml"),
+            "[package]\nname = \"worker-repo-b\"\n",
+        )
+        .unwrap();
+
+        let step = StepSpec {
+            id: "cargo-env".into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: vec!["printenv".into(), "CARGO_TARGET_DIR".into()],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+        };
+
+        let out_a = runner.execute_step(ws_a.path(), &step).await.unwrap();
+        let out_b = runner.execute_step(ws_b.path(), &step).await.unwrap();
+        let target_a = PathBuf::from(String::from_utf8_lossy(&out_a.stdout).trim());
+        let target_b = PathBuf::from(String::from_utf8_lossy(&out_b.stdout).trim());
+        assert_ne!(target_a, target_b);
+        assert!(target_a.starts_with(tc.join("cargo-target")));
+        assert!(target_b.starts_with(tc.join("cargo-target")));
     }
 
     #[test]
