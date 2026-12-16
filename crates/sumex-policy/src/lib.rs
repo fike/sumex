@@ -170,6 +170,9 @@ impl PolicyEngine {
                 Regex::new(r"(?:\b(?:debug_)?assert\w*!|\bexpect\(|#\s*\[\s*(?:tokio::)?test\b)")
                     .unwrap()
             });
+            static RUST_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?:\b(?:debug_)?assert\w*!|#\s*\[\s*(?:tokio::)?test\b)").unwrap()
+            });
             static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b)").unwrap()
             });
@@ -186,8 +189,18 @@ impl PolicyEngine {
 
             let assert_removed = signals.deleted_test_file
                 || code_hunks.iter().any(|h| {
-                    let rem = ASSERT_RE.find_iter(&h.removed_code).count();
-                    let add = ASSERT_RE.find_iter(&h.added_code).count();
+                    let old_re = if h.old_is_rust {
+                        &*RUST_ASSERT_RE
+                    } else {
+                        &*ASSERT_RE
+                    };
+                    let new_re = if h.new_is_rust {
+                        &*RUST_ASSERT_RE
+                    } else {
+                        &*ASSERT_RE
+                    };
+                    let rem = old_re.find_iter(&h.removed_code).count();
+                    let add = new_re.find_iter(&h.added_code).count();
                     rem > add
                 });
 
@@ -275,6 +288,8 @@ impl PolicyEngine {
 struct DiffHunk {
     old_path: Option<String>,
     new_path: Option<String>,
+    old_is_rust: bool,
+    new_is_rust: bool,
     added_code: String,
     removed_code: String,
     added_comments: String,
@@ -307,6 +322,8 @@ impl DiffHunk {
         Self {
             old_path,
             new_path,
+            old_is_rust,
+            new_is_rust,
             added_code: new_masked.code,
             removed_code: old_masked.code,
             added_comments: new_masked.comments,
@@ -3045,5 +3062,111 @@ mod tests {
         assert_eq!(m6.code, "         \n   \n   x=1   \naaa");
         assert_eq!(m6.comments, "         \n   \n       #c\n   ");
         assert_eq!(mask_strings_and_comments("\"\\\nx\"", false).code, "  \n  ");
+    }
+
+    #[test]
+    fn rust_expect_removal_is_not_test_assertion_while_rust_assert_and_js_expect_are_enforced() {
+        let engine = PolicyEngine::default();
+
+        // 1. Removing Rust `.expect(...)` when refactoring to explicit error handling must NOT
+        // trigger TEST_ASSERTIONS_REMOVED or escalate risk.
+        let rust_refactor = concat!(
+            "diff --git a/crates/sumex-server/src/main.rs b/crates/sumex-server/src/main.rs\n",
+            "--- a/crates/sumex-server/src/main.rs\n",
+            "+++ b/crates/sumex-server/src/main.rs\n",
+            "@@ -1,2 +1,5 @@\n",
+            "-let mut sigterm = signal(SignalKind::terminate()).expect(\"install SIGTERM handler\");\n",
+            "+match signal(SignalKind::terminate()) {\n",
+            "+    Ok(sigterm) => sigterm,\n",
+            "+    Err(_) => return,\n",
+            "+}\n",
+            "diff --git a/crates/sumex-server/tests/e2e.rs b/crates/sumex-server/tests/e2e.rs\n",
+            "--- a/crates/sumex-server/tests/e2e.rs\n",
+            "+++ b/crates/sumex-server/tests/e2e.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-let dir = TempDir::new().expect(\"create temp repo dir\");\n",
+            "+let dir = TempDir::new().unwrap_or_else(|e| panic!(\"tmp: {e}\"));\n",
+        );
+        let eval_refactor = engine.evaluate_patch(true, &[], rust_refactor, &[]);
+        assert!(
+            !eval_refactor
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "unexpected TEST_ASSERTIONS_REMOVED on Rust .expect() refactor: {:?}",
+            eval_refactor.violations
+        );
+        assert_ne!(eval_refactor.risk_level, RiskLevel::High);
+
+        // 2. Deleting a real Rust assertion and adding `.expect(...)` MUST still trigger
+        // TEST_ASSERTIONS_REMOVED (`.expect(` cannot disguise deleted Rust assertions).
+        let rust_disguised_removal = concat!(
+            "--- a/crates/foo/src/lib.rs\n",
+            "+++ b/crates/foo/src/lib.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-assert_eq!(a, b);\n",
+            "+let _ = val.expect(\"ok\");\n",
+        );
+        let eval_rust_del = engine.evaluate_patch(true, &[], rust_disguised_removal, &[]);
+        assert!(
+            eval_rust_del
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "expected TEST_ASSERTIONS_REMOVED when Rust assert_eq! is replaced by .expect(): {:?}",
+            eval_rust_del.violations
+        );
+        assert_eq!(eval_rust_del.risk_level, RiskLevel::High);
+        assert_eq!(eval_rust_del.decision, PolicyDecision::HumanReviewRequired);
+
+        // 3. Non-Rust (TS/JS) `expect(...)` remains a tracked test assertion: deleting fails,
+        // 1-for-1 refactoring passes.
+        let ts_removed = concat!(
+            "--- a/sdks/typescript/tests/pipeline.test.ts\n",
+            "+++ b/sdks/typescript/tests/pipeline.test.ts\n",
+            "@@ -1,2 +1,1 @@\n",
+            "-expect(result).toBe(1);\n",
+            "-expect(extra).toBe(2);\n",
+            "+const ok = true;\n",
+        );
+        let eval_ts_del = engine.evaluate_patch(true, &[], ts_removed, &[]);
+        assert!(
+            eval_ts_del
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "expected TEST_ASSERTIONS_REMOVED for deleted TS expect(): {:?}",
+            eval_ts_del.violations
+        );
+        assert_eq!(eval_ts_del.risk_level, RiskLevel::High);
+        assert_eq!(eval_ts_del.decision, PolicyDecision::HumanReviewRequired);
+
+        let ts_refactor = concat!(
+            "--- a/sdks/typescript/tests/pipeline.test.ts\n",
+            "+++ b/sdks/typescript/tests/pipeline.test.ts\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-expect(a).toBe(1);\n",
+            "+expect(b).toBe(1);\n",
+        );
+        let eval_ts_refactor = engine.evaluate_patch(true, &[], ts_refactor, &[]);
+        assert!(
+            !eval_ts_refactor
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "unexpected TEST_ASSERTIONS_REMOVED for TS expect() refactor: {:?}",
+            eval_ts_refactor.violations
+        );
+
+        // 4. `extra_files` path parity for `.rs` (prevents `old_is_rust`/`new_is_rust` bypass via API deltas)
+        let rust_delta = [PolicyFileDelta::upsert(
+            "crates/sumex-core/src/cas.rs",
+            b"let Ok(f) = File::open(p) else { return; };\n".to_vec(),
+        )
+        .with_previous_content(Some(b"let f = File::open(p).expect(\"open\");\n".to_vec()))];
+        let eval_delta = engine.evaluate_patch(true, &[], "", &rust_delta);
+        assert!(
+            !eval_delta
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "unexpected TEST_ASSERTIONS_REMOVED on Rust PolicyFileDelta .expect() removal: {:?}",
+            eval_delta.violations
+        );
     }
 }
