@@ -4,12 +4,46 @@ FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee82007
 WORKDIR /src
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
-COPY . .
+# Pre-compile workspace dependencies cleanly before copying source files so
+# source-only changes reuse the compiled dependency layer.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/sumex-core/Cargo.toml crates/sumex-core/Cargo.toml
+COPY crates/sumex-dsl/Cargo.toml crates/sumex-dsl/Cargo.toml
+COPY crates/sumex-runner/Cargo.toml crates/sumex-runner/Cargo.toml
+COPY crates/sumex-distill/Cargo.toml crates/sumex-distill/Cargo.toml
+COPY crates/sumex-policy/Cargo.toml crates/sumex-policy/Cargo.toml
+COPY crates/sumex-server/Cargo.toml crates/sumex-server/Cargo.toml
+COPY crates/sumex-server/build.rs crates/sumex-server/build.rs
+COPY crates/sumex-cli/Cargo.toml crates/sumex-cli/Cargo.toml
+COPY crates/sumex-cli/build.rs crates/sumex-cli/build.rs
+COPY proto ./proto
 
-RUN cargo build --release --locked -p sumex-server --bin sumex-server -p sumex-cli --bin sumex
+RUN set -eu; \
+    for c in sumex-core sumex-dsl sumex-runner sumex-distill sumex-policy sumex-server; do \
+      mkdir -p "crates/${c}/src"; \
+      printf '// stub\n' > "crates/${c}/src/lib.rs"; \
+    done; \
+    mkdir -p crates/sumex-server/src/bin crates/sumex-cli/src; \
+    printf 'fn main() {}\n' > crates/sumex-server/src/main.rs; \
+    printf 'fn main() {}\n' > crates/sumex-server/src/bin/sumex_worker.rs; \
+    printf 'fn main() {}\n' > crates/sumex-cli/src/main.rs
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --locked -p sumex-server --bin sumex-server -p sumex-cli --bin sumex
+
+COPY crates ./crates
+COPY integrations ./integrations
+
+RUN find crates integrations -type f -exec touch {} +
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --locked -p sumex-server --bin sumex-server -p sumex-cli --bin sumex
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
@@ -25,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libc-bin \
     procps \
+    sqlite3 \
     tini \
     && rm -rf /var/lib/apt/lists/* \
     && ldconfig \

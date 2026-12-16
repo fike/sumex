@@ -4,7 +4,10 @@
 /deploy
 /docs
 /sdks
+/site
+/.site-dist
 /target
+/target-k8s-release
 /dist
 /node_modules
 /mutants.out

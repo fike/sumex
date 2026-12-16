@@ -2,6 +2,12 @@
 {{- if lt (int64 .Values.workerPool.terminationGracePeriodSeconds) (int64 .Values.workerPool.drainTimeoutSecs) -}}
 {{- fail "workerPool.terminationGracePeriodSeconds must be >= workerPool.drainTimeoutSecs" -}}
 {{- end -}}
+{{- if and .Values.workerPool.grpcTls.enabled (not (or .Values.workerPool.grpcTls.existingSecret .Values.workerPool.grpcTls.certManager.enabled)) -}}
+{{- fail "workerPool.grpcTls.enabled requires workerPool.grpcTls.existingSecret or workerPool.grpcTls.certManager.enabled" -}}
+{{- end -}}
+{{- if and .Values.workerPool.grpcTls.enabled .Values.workerPool.grpcTls.certManager.enabled (empty .Values.workerPool.grpcTls.certManager.issuerRef.name) -}}
+{{- fail "workerPool.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,6 +42,10 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.workerPool.podSecurityContext | nindent 8 }}
+      {{- with .Values.workerPool.extraInitContainers }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: sumex-worker
           image: {{ include "sumex.image" (dict "image" .Values.workerPool.image "appVersion" .Chart.AppVersion) | quote }}
@@ -51,6 +61,16 @@ spec:
             - "--heartbeat-secs={{ .Values.workerPool.heartbeatSecs | int64 }}"
             {{- if .Values.workerPool.shareCargoTarget }}
             - "--share-cargo-target"
+            {{- end }}
+            {{- if .Values.workerPool.grpcTls.enabled }}
+            - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.workerPool.grpcTls.certFile }}"
+            - "--grpc-tls-key=/etc/sumex/tls/{{ .Values.workerPool.grpcTls.keyFile }}"
+            {{- if .Values.workerPool.grpcTls.caFile }}
+            - "--grpc-ca-cert=/etc/sumex/tls/{{ .Values.workerPool.grpcTls.caFile }}"
+            {{- end }}
+            {{- if .Values.workerPool.grpcTls.domainName }}
+            - "--grpc-tls-domain={{ .Values.workerPool.grpcTls.domainName }}"
+            {{- end }}
             {{- end }}
           env:
             - name: POD_IP
@@ -100,6 +120,11 @@ spec:
               mountPath: /var/lib/sumex-worker
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.workerPool.grpcTls.enabled }}
+            - name: grpc-tls
+              mountPath: /etc/sumex/tls
+              readOnly: true
+            {{- end }}
             {{- with .Values.workerPool.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -110,6 +135,12 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.workerPool.tmpSizeLimit | quote }}
+        {{- if .Values.workerPool.grpcTls.enabled }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ include "sumex.workerGrpcTlsSecret" . }}
+            defaultMode: 0440
+        {{- end }}
         {{- with .Values.workerPool.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

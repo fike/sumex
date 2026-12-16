@@ -6,7 +6,7 @@ Reference specification for the `sumex` CLI, `deploy/scripts/install.sh` release
 
 ## 1. `sumex` CLI
 
-Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`) and `--token <TOKEN>` (`SUMEX_AUTH_TOKEN`).
+Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`), `--token <TOKEN>` (`SUMEX_AUTH_TOKEN`), `--grpc-ca-cert <PATH>` (`SUMEX_GRPC_CA_CERT`), `--grpc-tls-cert <PATH>` (`SUMEX_GRPC_TLS_CERT`), `--grpc-tls-key <PATH>` (`SUMEX_GRPC_TLS_KEY`), and `--grpc-tls-domain <NAME>` (`SUMEX_GRPC_TLS_DOMAIN`). When any TLS flag is supplied, plaintext `http://` `--server` URLs are rejected.
 
 | Command | Flags / Args | Defaults & Behavior |
 | :--- | :--- | :--- |
@@ -42,6 +42,10 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token protecting all non-`/healthz` HTTP/SSE/MCP routes and all gRPC services (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`) |
 | `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Optional JSON secret map scrubbed by `SecretVault` alongside any `SUMEX_SECRET_<NAME>` host environment variables |
 | `--otlp-endpoint` | `SUMEX_OTLP_ENDPOINT` | `None` | Optional OTLP HTTP base endpoint for exporting OpenTelemetry metrics to `<endpoint>/v1/metrics` |
+| `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on gRPC listeners and cluster peers |
+| `--grpc-tls-key` | `SUMEX_GRPC_TLS_KEY` | `None` | PEM private key matching `--grpc-tls-cert` |
+| `--grpc-ca-cert` | `SUMEX_GRPC_CA_CERT` | `None` | PEM CA certificate verifying worker/CLI mTLS certificates and peer gRPC servers |
+| `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN domain override when connecting to remote workers |
 | `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS & action cache garbage collection interval in seconds (`0` disables) |
 | `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before periodic GC prunes unreferenced artifacts (7 days) |
 | `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Pipeline cron/interval scheduler tick period in seconds (`0` disables) |
@@ -116,6 +120,10 @@ Distributed worker node (`crates/sumex-server/src/bin/sumex_worker.rs`) used as 
 | `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http://$POD_IP:<port>` or `http://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` |
 | `--control-plane-url` | `SUMEX_CONTROL_PLANE_URL` | `None` | Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode) |
 | `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token sent to Control Plane (`WorkerRegistryService`) and required on incoming `WorkerNodeService` RPCs |
+| `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on `WorkerNodeService` and peer clients |
+| `--grpc-tls-key` | `SUMEX_GRPC_TLS_KEY` | `None` | PEM private key matching `--grpc-tls-cert` |
+| `--grpc-ca-cert` | `SUMEX_GRPC_CA_CERT` | `None` | PEM CA certificate verifying Control Plane identity and incoming mTLS clients |
+| `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN domain override when connecting to Control Plane |
 | `--pool` | `SUMEX_WORKER_POOL` | `warm` | Pool name advertised during registration |
 | `--max-slots` | `SUMEX_WORKER_MAX_SLOTS` | `4` | Maximum concurrent step execution slots |
 | `--capacity-vcpus` | `SUMEX_WORKER_CAPACITY_VCPUS` | OS/cgroup parallelism | Advertised vCPU capacity for weighted scheduling |

@@ -39,10 +39,12 @@ futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 axum = { version = "0.8.9", features = ["macros"] }
 tower = "0.5"
-tonic = "0.14.9"
+tonic = { version = "0.14.9", features = ["tls-aws-lc", "tls-webpki-roots"] }
 tonic-prost = "0.14.9"
 tonic-prost-build = "0.14.9"
 prost = "0.14.6"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rcgen = "0.13"
 
 # Storage & Serialization
 serde = { version = "1.0", features = ["derive"] }

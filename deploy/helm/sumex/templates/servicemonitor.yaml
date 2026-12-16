@@ -1,0 +1,40 @@
+{{- if .Values.controlPlane.metrics.serviceMonitor.enabled -}}
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "sumex.fullname" . }}-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+    {{- with .Values.controlPlane.metrics.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "sumex.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: control-plane
+  endpoints:
+    - port: http-mcp
+      path: {{ .Values.controlPlane.metrics.serviceMonitor.path | quote }}
+      scheme: {{ .Values.controlPlane.metrics.serviceMonitor.scheme }}
+      interval: {{ .Values.controlPlane.metrics.serviceMonitor.interval | quote }}
+      scrapeTimeout: {{ .Values.controlPlane.metrics.serviceMonitor.scrapeTimeout | quote }}
+      {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
+      bearerTokenSecret:
+        name: {{ default (printf "%s-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.existingSecret }}
+        key: {{ .Values.controlPlane.auth.secretKey }}
+      {{- end }}
+      {{- with .Values.controlPlane.metrics.serviceMonitor.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controlPlane.metrics.serviceMonitor.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

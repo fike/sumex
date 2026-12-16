@@ -88,6 +88,66 @@
             "httpPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
           }
         },
+        "grpcTls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "certFile": { "type": "string", "minLength": 1 },
+            "keyFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string", "minLength": 1 },
+            "domainName": { "type": "string" },
+            "certManager": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "issuerRef": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "minLength": 1 },
+                    "group": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "dnsNames": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "duration": { "type": "string", "minLength": 1 },
+                "renewBefore": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "properties": {
+            "serviceMonitor": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "interval": { "type": "string", "minLength": 1 },
+                "scrapeTimeout": { "type": "string", "minLength": 1 },
+                "path": { "type": "string", "minLength": 1 },
+                "scheme": { "type": "string", "enum": ["http", "https"] },
+                "additionalLabels": { "type": "object" },
+                "relabelings": { "type": "array", "items": { "type": "object" } },
+                "metricRelabelings": { "type": "array", "items": { "type": "object" } }
+              }
+            }
+          }
+        },
+        "backup": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "schedule": { "type": "string", "minLength": 1 },
+            "concurrencyPolicy": { "type": "string", "enum": ["Allow", "Forbid", "Replace"] },
+            "successfulJobsHistoryLimit": { "type": "integer", "minimum": 0 },
+            "failedJobsHistoryLimit": { "type": "integer", "minimum": 0 },
+            "retentionCount": { "type": "integer", "minimum": 1 },
+            "destinationClaim": { "type": "string" },
+            "destinationPath": { "type": "string", "minLength": 1 },
+            "resources": { "type": "object" }
+          }
+        },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
         "securityContext": {
           "type": "object",
@@ -126,7 +186,36 @@
         "shareCargoTarget": { "type": "boolean" },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
+        "grpcTls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "certFile": { "type": "string", "minLength": 1 },
+            "keyFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string", "minLength": 1 },
+            "domainName": { "type": "string" },
+            "certManager": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "issuerRef": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "minLength": 1 },
+                    "group": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "dnsNames": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "duration": { "type": "string", "minLength": 1 },
+                "renewBefore": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
         "extraEnv": { "type": "array", "items": { "type": "object" } },
+        "extraInitContainers": { "type": "array", "items": { "type": "object" } },
         "extraVolumes": { "type": "array", "items": { "type": "object" } },
         "extraVolumeMounts": { "type": "array", "items": { "type": "object" } },
         "pdb": {

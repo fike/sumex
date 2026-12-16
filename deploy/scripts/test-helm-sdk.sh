@@ -645,4 +645,98 @@ for dep_name in ("sumex-worker-warm",):
 assert mt_kata["spec"]["podTemplate"]["spec"].get("automountServiceAccountToken") is False
 PY
 
+echo "[5/5] Verifying gRPC TLS/mTLS, ServiceMonitor, backup CronJob, extraInitContainers, and image digests..."
+"${ROOT_DIR}/deploy/scripts/check-image-digests.sh"
+
+MTLS_OPS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.auth.existingSecret=my-auth \
+  --set controlPlane.grpcTls.enabled=true \
+  --set controlPlane.grpcTls.certManager.enabled=true \
+  --set controlPlane.grpcTls.certManager.issuerRef.name=sumex-internal-ca \
+  --set controlPlane.metrics.serviceMonitor.enabled=true \
+  --set controlPlane.backup.enabled=true \
+  --set controlPlane.backup.destinationClaim=sumex-backups \
+  --set workerPool.grpcTls.enabled=true \
+  --set workerPool.grpcTls.existingSecret=worker-grpc-tls \
+  --set 'workerPool.extraInitContainers[0].name=prepare-toolchains' \
+  --set 'workerPool.extraInitContainers[0].image=ghcr.io/fike/sumex-worker:v0.2.0-rust')"
+
+python3 - "$MTLS_OPS_YAML" <<'PY'
+import sys, yaml
+
+docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+
+def find_doc(kind, name):
+    for d in docs:
+        if d.get("kind") == kind and d.get("metadata", {}).get("name") == name:
+            return d
+    raise AssertionError(f"missing {kind}/{name}")
+
+cp = find_doc("Deployment", "sumex-control-plane")
+cp_pod = cp["spec"]["template"]["spec"]
+cp_ctr = cp_pod["containers"][0]
+cp_args = cp_ctr.get("args", [])
+assert "--control-plane-advertise-url=https://sumex-control-plane.sumex-system.svc.cluster.local:50051" in cp_args, cp_args
+assert "--grpc-tls-cert=/etc/sumex/tls/tls.crt" in cp_args, cp_args
+assert "--grpc-tls-key=/etc/sumex/tls/tls.key" in cp_args, cp_args
+assert "--grpc-ca-cert=/etc/sumex/tls/ca.crt" in cp_args, cp_args
+cp_vols = {v["name"]: v for v in cp_pod.get("volumes", [])}
+assert cp_vols["grpc-tls"]["secret"]["defaultMode"] == 0o440
+assert cp_vols["grpc-tls"]["secret"]["secretName"] == "sumex-cp-grpc-tls"
+
+worker = find_doc("Deployment", "sumex-worker-warm")
+w_pod = worker["spec"]["template"]["spec"]
+w_ctr = w_pod["containers"][0]
+w_args = w_ctr.get("args", [])
+assert "--control-plane-url=https://sumex-control-plane.sumex-system.svc.cluster.local:50051" in w_args, w_args
+assert "--grpc-tls-cert=/etc/sumex/tls/tls.crt" in w_args, w_args
+assert "--grpc-ca-cert=/etc/sumex/tls/ca.crt" in w_args, w_args
+assert w_pod["initContainers"][0]["name"] == "prepare-toolchains"
+w_vols = {v["name"]: v for v in w_pod.get("volumes", [])}
+assert w_vols["grpc-tls"]["secret"]["defaultMode"] == 0o440
+assert w_vols["grpc-tls"]["secret"]["secretName"] == "worker-grpc-tls"
+
+cert = find_doc("Certificate", "sumex-cp-grpc-tls")
+assert cert["apiVersion"] == "cert-manager.io/v1"
+assert cert["spec"]["secretName"] == "sumex-cp-grpc-tls"
+assert cert["spec"]["issuerRef"]["name"] == "sumex-internal-ca"
+
+sm = find_doc("ServiceMonitor", "sumex-control-plane")
+assert sm["apiVersion"] == "monitoring.coreos.com/v1"
+ep = sm["spec"]["endpoints"][0]
+assert ep["port"] == "http-mcp" and ep["path"] == "/metrics"
+assert ep["bearerTokenSecret"] == {"name": "my-auth", "key": "auth-token"}
+
+cj = find_doc("CronJob", "sumex-backup")
+assert cj["apiVersion"] == "batch/v1"
+cj_pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+assert cj_pod.get("automountServiceAccountToken") is False
+assert cj_pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]["labelSelector"]["matchLabels"]["app.kubernetes.io/component"] == "control-plane"
+cj_ctr = cj_pod["containers"][0]
+assert cj_ctr["securityContext"]["readOnlyRootFilesystem"] is True
+script = cj_ctr["command"][2]
+assert "sqlite3" in script and ".backup" in script and "audit.jsonl" in script
+PY
+
+# Verify fail-fast template guards reject insecure partial configs.
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.grpcTls.enabled=true >/dev/null 2>&1; then
+  echo "error: expected controlPlane.grpcTls.enabled without secret/certManager to fail" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.backup.enabled=true >/dev/null 2>&1; then
+  echo "error: expected controlPlane.backup.enabled without destinationClaim to fail" >&2
+  exit 1
+fi
+
+if command -v kubeconform >/dev/null 2>&1; then
+  TMP_KUBECONFORM="${TMP_DIR}/rendered.yaml"
+  printf '%s\n---\n%s\n' "$FULL_YAML" "$MTLS_OPS_YAML" > "$TMP_KUBECONFORM"
+  if ! kubeconform -strict -ignore-missing-schemas -summary "$TMP_KUBECONFORM"; then
+    if [[ "${SUMEX_REQUIRE_KUBECONFORM:-0}" == "1" ]]; then
+      exit 1
+    fi
+    echo "warning: kubeconform failed (skipping; set SUMEX_REQUIRE_KUBECONFORM=1 to require schema network checks)" >&2
+  fi
+fi
+
 echo "All @sumex/sdk and Helm chart verification checks passed."

@@ -1,0 +1,109 @@
+{{- if .Values.controlPlane.backup.enabled -}}
+{{- if not .Values.controlPlane.persistence.enabled -}}
+{{- fail "controlPlane.backup.enabled requires controlPlane.persistence.enabled=true" -}}
+{{- end -}}
+{{- if empty .Values.controlPlane.backup.destinationClaim -}}
+{{- fail "controlPlane.backup.destinationClaim is required when controlPlane.backup.enabled=true" -}}
+{{- end -}}
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "sumex.fullname" . }}-backup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.controlPlane.backup.schedule | quote }}
+  concurrencyPolicy: {{ .Values.controlPlane.backup.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.controlPlane.backup.successfulJobsHistoryLimit | int64 }}
+  failedJobsHistoryLimit: {{ .Values.controlPlane.backup.failedJobsHistoryLimit | int64 }}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "sumex.labels" . | nindent 12 }}
+            app.kubernetes.io/name: {{ include "sumex.name" . }}
+            app.kubernetes.io/component: backup
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.controlPlane.podSecurityContext | nindent 12 }}
+          # Co-locate backup pod with the single Control Plane replica so RWO CAS PVC mounts cleanly.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: {{ include "sumex.name" . }}
+                      app.kubernetes.io/instance: {{ .Release.Name }}
+                      app.kubernetes.io/component: control-plane
+                  topologyKey: kubernetes.io/hostname
+          containers:
+            - name: sumex-backup
+              image: {{ include "sumex.image" (dict "image" .Values.controlPlane.image "appVersion" .Chart.AppVersion) | quote }}
+              imagePullPolicy: {{ .Values.controlPlane.image.pullPolicy }}
+              command:
+                - /bin/sh
+                - -ceu
+                - |
+                  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+                  STAGE_DIR="${BACKUP_DEST}/sumex-${STAMP}.tmp"
+                  FINAL_DIR="${BACKUP_DEST}/sumex-${STAMP}"
+                  mkdir -p "${STAGE_DIR}"
+                  if [ -f "${SUMEX_DATA_DIR}/sumex.db" ]; then
+                    sqlite3 "${SUMEX_DATA_DIR}/sumex.db" ".timeout 10000" ".backup '${STAGE_DIR}/sumex.db'"
+                  fi
+                  if [ -f "${SUMEX_DATA_DIR}/audit.jsonl" ]; then
+                    cp "${SUMEX_DATA_DIR}/audit.jsonl" "${STAGE_DIR}/audit.jsonl"
+                  fi
+                  mv "${STAGE_DIR}" "${FINAL_DIR}"
+                  COUNT=0
+                  for entry in $(ls -1dt "${BACKUP_DEST}"/sumex-* 2>/dev/null || true); do
+                    case "${entry}" in
+                      *.tmp) continue ;;
+                    esac
+                    COUNT=$((COUNT + 1))
+                    if [ "${COUNT}" -gt "${BACKUP_RETENTION}" ]; then
+                      rm -rf "${entry}"
+                    fi
+                  done
+              env:
+                - name: TMPDIR
+                  value: /tmp
+                - name: SUMEX_DATA_DIR
+                  value: /var/lib/sumex
+                - name: BACKUP_DEST
+                  value: {{ .Values.controlPlane.backup.destinationPath | quote }}
+                - name: BACKUP_RETENTION
+                  value: {{ .Values.controlPlane.backup.retentionCount | int64 | quote }}
+              resources:
+                {{- toYaml .Values.controlPlane.backup.resources | nindent 16 }}
+              securityContext:
+                {{- toYaml .Values.controlPlane.securityContext | nindent 16 }}
+              volumeMounts:
+                - name: cas-data
+                  mountPath: /var/lib/sumex
+                - name: backups
+                  mountPath: {{ .Values.controlPlane.backup.destinationPath | quote }}
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: cas-data
+              persistentVolumeClaim:
+                claimName: {{ default (printf "%s-cas-data" (include "sumex.fullname" .)) .Values.controlPlane.persistence.existingClaim }}
+            - name: backups
+              persistentVolumeClaim:
+                claimName: {{ .Values.controlPlane.backup.destinationClaim | quote }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: {{ .Values.controlPlane.tmpSizeLimit | quote }}
+{{- end }}
