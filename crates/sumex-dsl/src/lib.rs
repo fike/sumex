@@ -189,7 +189,7 @@ pub fn transpile_ts_to_js(ts_source: &str) -> Result<String, DslError> {
 
 fn skip_ws_and_comments(js: &str, comment_spans: &[(usize, usize)], mut pos: usize) -> usize {
     loop {
-        while let Some(ch) = js[pos..].chars().next() {
+        while let Some(ch) = js.get(pos..).and_then(|s| s.chars().next()) {
             if ch.is_whitespace() {
                 pos += ch.len_utf8();
             } else {
@@ -217,8 +217,8 @@ fn mask_comments(src: &str, base_offset: usize, comment_spans: &[(usize, usize)]
         }
         let rel_start = c_start.saturating_sub(base_offset);
         let rel_end = c_end.min(range_end) - base_offset;
-        for b in &mut bytes[rel_start..rel_end] {
-            *b = b' ';
+        if let Some(slice) = bytes.get_mut(rel_start..rel_end) {
+            slice.fill(b' ');
         }
     }
     String::from_utf8_lossy(&bytes).into_owned()
@@ -231,27 +231,32 @@ fn resolve_named_import_key(
     local_name: &str,
     comment_spans: &[(usize, usize)],
 ) -> String {
-    let clean = mask_comments(&js[stmt_start..local_start], stmt_start, comment_spans);
+    let clean = mask_comments(
+        js.get(stmt_start..local_start).unwrap_or_default(),
+        stmt_start,
+        comment_spans,
+    );
     let trimmed = clean.trim_end();
-    if trimmed.ends_with(',') || trimmed.ends_with('{') || !trimmed.ends_with("as") {
+    if trimmed.ends_with(',') || trimmed.ends_with('{') {
         return local_name.to_string();
     }
-    let before_as = trimmed[..trimmed.len() - 2].trim_end();
+    let Some(before_as_raw) = trimmed.strip_suffix("as") else {
+        return local_name.to_string();
+    };
+    let before_as = before_as_raw.trim_end();
     if let Some(quote) = before_as
         .chars()
         .next_back()
         .filter(|&c| c == '"' || c == '\'')
+        && let Some(inner) = before_as.strip_suffix(quote)
+        && let Some((_, quoted_key)) = inner.rsplit_once(quote)
     {
-        let inner = &before_as[..before_as.len() - 1];
-        if let Some(open_idx) = inner.rfind(quote) {
-            return inner[open_idx + 1..].to_string();
-        }
+        return quoted_key.to_string();
     }
-    let start_idx = before_as
-        .char_indices()
-        .rfind(|&(_, ch)| ch.is_whitespace() || ch == ',' || ch == '{')
-        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
-    let imported = before_as[start_idx..].trim();
+    let imported = before_as
+        .rsplit_once(|ch: char| ch.is_whitespace() || ch == ',' || ch == '{')
+        .map_or(before_as, |(_, name)| name)
+        .trim();
     if imported.is_empty() {
         local_name.to_string()
     } else {
@@ -363,7 +368,7 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
                 decl_start,
                 "const __SUMEX_EXPORT__ = ".to_string(),
             ));
-            if !js[decl_end..stmt_end].contains(';') {
+            if !js.get(decl_end..stmt_end).unwrap_or_default().contains(';') {
                 edits.push((stmt_end, stmt_end, ";".to_string()));
             }
             continue;

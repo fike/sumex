@@ -339,7 +339,10 @@ fn extract_project_identity(dir: &Path, out: &mut Vec<u8>) {
             }
         }
         if !captured {
-            let slice = &raw.as_bytes()[..raw.len().min(1024)];
+            let slice = raw
+                .as_bytes()
+                .get(..raw.len().min(1024))
+                .unwrap_or_default();
             out.extend_from_slice(slice);
         }
     }
@@ -356,7 +359,7 @@ fn extract_project_identity(dir: &Path, out: &mut Vec<u8>) {
             }
         }
         if !captured {
-            let slice = &raw.as_bytes()[..raw.len().min(512)];
+            let slice = raw.as_bytes().get(..raw.len().min(512)).unwrap_or_default();
             out.extend_from_slice(slice);
         }
     }
@@ -522,8 +525,7 @@ pub struct EnvLocalRunner {
 }
 
 pub(crate) fn has_windows_drive_prefix(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    matches!(raw.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
 }
 
 /// Validates that `raw_workdir` is relative and resolves inside canonical `workspace_root` to an existing directory.
@@ -961,10 +963,12 @@ fn truncate_buf_to_limit(buf: &mut Vec<u8>, max_bytes: usize) {
     let marker_bytes = marker.as_bytes();
     if max_bytes >= marker_bytes.len() {
         let mut keep = max_bytes - marker_bytes.len();
-        if keep < buf.len() && (buf[keep] & 0b1100_0000) == 0b1000_0000 {
-            while keep > 0 && (buf[keep] & 0b1100_0000) == 0b1000_0000 {
-                keep -= 1;
-            }
+        while keep > 0
+            && buf
+                .get(keep)
+                .is_some_and(|b| (b & 0b1100_0000) == 0b1000_0000)
+        {
+            keep -= 1;
         }
         buf.truncate(keep);
         buf.extend_from_slice(marker_bytes);
@@ -999,7 +1003,7 @@ where
                         if buf.len() < max_bytes {
                             let avail = max_bytes - buf.len();
                             let take = avail.min(n);
-                            buf.extend_from_slice(&chunk[..take]);
+                            buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
                             if take < n {
                                 truncated = true;
                             }
@@ -1048,7 +1052,7 @@ fn append_capped_output(acc: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool, m
         return;
     }
     let avail = max_bytes.saturating_sub(acc.len());
-    acc.extend_from_slice(&chunk[..avail]);
+    acc.extend_from_slice(chunk.get(..avail).unwrap_or_default());
     truncate_buf_to_limit(acc, max_bytes);
     *truncated = true;
 }

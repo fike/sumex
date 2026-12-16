@@ -546,11 +546,9 @@ fn substitute_matrix_exprs(
 ) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(start) = rest.find("${{") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 3..];
-        if let Some(end) = after_open.find("}}") {
-            let expr = &after_open[..end];
+    while let Some((before, after_open)) = rest.split_once("${{") {
+        out.push_str(before);
+        if let Some((expr, after_close)) = after_open.split_once("}}") {
             if let Some(key) = parse_matrix_key(expr) {
                 if has_matrix {
                     if let Some(val) = row.get(key) {
@@ -565,7 +563,7 @@ fn substitute_matrix_exprs(
                 out.push_str(expr);
                 out.push_str("}}");
             }
-            rest = &after_open[end + 2..];
+            rest = after_close;
         } else {
             out.push_str("${{");
             rest = after_open;
@@ -612,10 +610,9 @@ fn extract_allowlisted_expr(val: &str) -> Option<(&'static str, String)> {
 
 fn collect_inline_secret_or_var_refs(script: &str, allowlist: &mut Vec<String>) {
     let mut rest = script;
-    while let Some(start) = rest.find("${{") {
-        let after = &rest[start + 3..];
-        if let Some(end) = after.find("}}") {
-            let expr = after[..end].trim();
+    while let Some((_, after)) = rest.split_once("${{") {
+        if let Some((raw_expr, after_close)) = after.split_once("}}") {
+            let expr = raw_expr.trim();
             for prefix in ["secrets.", "vars."] {
                 if let Some(ident) = expr.strip_prefix(prefix).map(str::trim)
                     && is_valid_env_ident(ident)
@@ -624,7 +621,7 @@ fn collect_inline_secret_or_var_refs(script: &str, allowlist: &mut Vec<String>) 
                     allowlist.push(ident.to_string());
                 }
             }
-            rest = &after[end + 2..];
+            rest = after_close;
         } else {
             break;
         }
@@ -717,7 +714,11 @@ fn make_step_id(job_id: &str, name: Option<&str>, idx: usize) -> String {
         (true, true) => format!("step-{idx}"),
     };
     if raw.len() > MAX_STEP_ID_LEN {
-        raw[..MAX_STEP_ID_LEN].trim_end_matches('-').to_string()
+        let cut = raw.floor_char_boundary(MAX_STEP_ID_LEN);
+        raw.get(..cut)
+            .unwrap_or(&raw)
+            .trim_end_matches('-')
+            .to_string()
     } else {
         raw
     }
@@ -733,7 +734,11 @@ fn allocate_unique_step_id(base: &str, used_ids: &mut HashSet<String>) -> String
         let suffix = format!("-{n}");
         let max_prefix = MAX_STEP_ID_LEN.saturating_sub(suffix.len());
         let prefix = if base_trimmed.len() > max_prefix {
-            base_trimmed[..max_prefix].trim_end_matches('-')
+            let cut = base_trimmed.floor_char_boundary(max_prefix);
+            base_trimmed
+                .get(..cut)
+                .unwrap_or(base_trimmed)
+                .trim_end_matches('-')
         } else {
             base_trimmed
         };

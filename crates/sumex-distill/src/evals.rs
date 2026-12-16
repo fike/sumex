@@ -76,7 +76,7 @@ impl EvalClient {
             "Rubric: {}\n\nStep Summary:\n{}\n\nPatch Diff:\n{}",
             spec.rubric,
             step_summary_json,
-            &unified_diff[..diff_end]
+            unified_diff.get(..diff_end).unwrap_or(unified_diff)
         );
 
         let profile = spec.model_profile.trim();
@@ -152,14 +152,14 @@ fn strip_markdown_code_fence(raw: &str) -> &str {
     let Some(inner) = rest.strip_suffix("```") else {
         return trimmed;
     };
-    let body = if let Some(nl) = inner.find('\n') {
-        let header = inner[..nl].trim();
+    let body = if let Some((header_raw, rest_body)) = inner.split_once('\n') {
+        let header = header_raw.trim();
         if header.is_empty()
             || header
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            &inner[nl + 1..]
+            rest_body
         } else {
             inner
         }

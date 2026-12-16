@@ -6,12 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sumex_core::cas::unix_now_ms;
-use sumex_core::{CasStore, IsolationTier, Stage, StepSpec, WorkspaceFileIndex};
+use sumex_core::{
+    CasStore, IsolationTier, Sha256Digest, Stage, StepSpec, WorkspaceFileIndex, WorkspaceRelPath,
+};
 use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use tokio::sync::{Notify, Semaphore};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -203,9 +206,12 @@ impl ConsistentHashRing {
 
 fn ring_hash(key: &str) -> u64 {
     let digest = Sha256::digest(key.as_bytes());
-    u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    let bytes = digest
+        .as_slice()
+        .first_chunk::<8>()
+        .copied()
+        .unwrap_or([0u8; 8]);
+    u64::from_be_bytes(bytes)
 }
 
 /// CPU and memory demand declared by a `StepSpec` for weighted cluster scheduling.
@@ -1201,27 +1207,9 @@ const SYMLINK_UNIX_MODE: u32 = 0o120000;
 
 /// Validates and normalizes a workspace-relative path, rejecting traversal or absolute paths.
 pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf, RunnerError> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(RunnerError::Remote(format!(
-            "invalid relative path '{raw}'"
-        )));
-    }
-    let mut clean = PathBuf::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(RunnerError::Remote(format!(
-                    "unsafe path component in '{raw}'"
-                )));
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(RunnerError::Remote(format!("empty relative path '{raw}'")));
-    }
-    Ok(clean)
+    WorkspaceRelPath::parse(raw)
+        .map(WorkspaceRelPath::into_path_buf)
+        .map_err(|e| RunnerError::Remote(e.to_string()))
 }
 
 /// Validates that a symlink's target is non-empty, relative, and lexically confined within `workspace_root`.
@@ -1361,6 +1349,7 @@ fn strip_sha256_prefix(digest: &str) -> &str {
 pub struct L1CasStore {
     root_dir: PathBuf,
     objects_dir: PathBuf,
+    objects_cap_dir: cap_std::fs::Dir,
     blob_count: AtomicU64,
 }
 
@@ -1369,6 +1358,9 @@ impl L1CasStore {
         let root_dir = root.as_ref().to_path_buf();
         let objects_dir = root_dir.join("l1-cas").join("objects");
         std::fs::create_dir_all(&objects_dir)?;
+        let objects_cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(&objects_dir, cap_std::ambient_authority())
+                .with_context(|| format!("open L1 CAS objects dir {}", objects_dir.display()))?;
         let count = WalkDir::new(&objects_dir)
             .into_iter()
             .flatten()
@@ -1379,6 +1371,7 @@ impl L1CasStore {
         Ok(Self {
             root_dir,
             objects_dir,
+            objects_cap_dir,
             blob_count: AtomicU64::new(count),
         })
     }
@@ -1391,63 +1384,67 @@ impl L1CasStore {
         self.blob_count.load(Ordering::Relaxed)
     }
 
-    fn normalize_hex(digest: &str) -> Result<String, RunnerError> {
-        sumex_core::cas::validate_sha256_hex(digest).map_err(|e| RunnerError::Remote(e.to_string()))
+    fn normalize_digest(digest: &str) -> Result<Sha256Digest, RunnerError> {
+        Sha256Digest::parse(digest).map_err(|e| RunnerError::Remote(e.to_string()))
     }
 
     pub fn object_path(&self, digest: &str) -> Result<PathBuf, RunnerError> {
-        let hex_digest = Self::normalize_hex(digest)?;
-        Ok(self.objects_dir.join(&hex_digest[..2]).join(&hex_digest))
+        let parsed = Self::normalize_digest(digest)?;
+        Ok(self.objects_dir.join(parsed.relative_object_path()))
     }
 
     pub fn has(&self, digest: &str) -> Result<bool, RunnerError> {
-        Ok(self.object_path(digest)?.exists())
+        let parsed = Self::normalize_digest(digest)?;
+        Ok(self.objects_cap_dir.exists(parsed.relative_object_path()))
     }
 
     pub fn get(&self, digest: &str) -> Result<Vec<u8>, RunnerError> {
-        let expected_hex = Self::normalize_hex(digest)?;
-        let path = self
-            .objects_dir
-            .join(&expected_hex[..2])
-            .join(&expected_hex);
-        let bytes = std::fs::read(&path)?;
+        let expected = Self::normalize_digest(digest)?;
+        let bytes = self.objects_cap_dir.read(expected.relative_object_path())?;
         let actual = hex::encode(Sha256::digest(&bytes));
-        if actual != expected_hex {
+        if actual != expected.hex() {
             return Err(RunnerError::Remote(format!(
-                "CAS digest mismatch: expected {expected_hex}, got {actual}"
+                "CAS digest mismatch: expected {}, got {actual}",
+                expected.hex()
             )));
         }
         Ok(bytes)
     }
 
     pub fn put_verified(&self, expected_digest: &str, data: &[u8]) -> Result<(), RunnerError> {
-        let expected_hex = Self::normalize_hex(expected_digest)?;
+        let expected = Self::normalize_digest(expected_digest)?;
         let actual = hex::encode(Sha256::digest(data));
-        if actual != expected_hex {
+        if actual != expected.hex() {
             return Err(RunnerError::Remote(format!(
-                "CAS digest mismatch: expected {expected_hex}, got {actual}"
+                "CAS digest mismatch: expected {}, got {actual}",
+                expected.hex()
             )));
         }
-        let target = self
-            .objects_dir
-            .join(&expected_hex[..2])
-            .join(&expected_hex);
-        if target.exists() {
+        let rel_path = expected.relative_object_path();
+        if self.objects_cap_dir.exists(&rel_path) {
             return Ok(());
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp_name = format!("{expected_hex}.tmp.{}", Ulid::generate());
-        let tmp_path = target.with_file_name(tmp_name);
-        std::fs::write(&tmp_path, data)?;
-        if std::fs::rename(&tmp_path, &target).is_err() && !target.exists() {
-            let _ = std::fs::remove_file(&tmp_path);
+        self.objects_cap_dir
+            .create_dir_all(expected.shard_prefix())?;
+        let tmp_rel = PathBuf::from(expected.shard_prefix()).join(format!(
+            "{}.tmp.{}",
+            expected.hex(),
+            Ulid::generate()
+        ));
+        self.objects_cap_dir.write(&tmp_rel, data)?;
+        if self
+            .objects_cap_dir
+            .rename(&tmp_rel, &self.objects_cap_dir, &rel_path)
+            .is_err()
+            && !self.objects_cap_dir.exists(&rel_path)
+        {
+            let _ = self.objects_cap_dir.remove_file(&tmp_rel);
             return Err(RunnerError::Remote(format!(
-                "failed persisting L1 CAS blob {expected_hex}"
+                "failed persisting L1 CAS blob {}",
+                expected.hex()
             )));
         }
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = self.objects_cap_dir.remove_file(&tmp_rel);
         self.blob_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -2431,40 +2428,40 @@ fn write_back_outputs(
     if files.is_empty() {
         return Ok(());
     }
+    let ws_cap_dir =
+        cap_std::fs::Dir::open_ambient_dir(workspace_root, cap_std::ambient_authority())
+            .map_err(|e| RunnerError::Remote(format!("open output workspace: {e}")))?;
     let blob_map: HashMap<String, &[u8]> = blobs
         .iter()
-        .map(|b| {
-            (
-                strip_sha256_prefix(b.sha256.as_str()).to_ascii_lowercase(),
-                b.data.as_slice(),
-            )
+        .filter_map(|b| {
+            Sha256Digest::parse(b.sha256.as_str())
+                .ok()
+                .map(|d| (d.hex().to_string(), b.data.as_slice()))
         })
         .collect();
     for f in files {
-        let rel = sanitize_rel_path(&f.path)?;
-        let expected_hex = strip_sha256_prefix(&f.sha256).to_ascii_lowercase();
-        if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let rel = WorkspaceRelPath::parse(&f.path)
+            .map_err(|e| RunnerError::Remote(e.to_string()))?
+            .into_path_buf();
+        let expected_digest =
+            Sha256Digest::parse(&f.sha256).map_err(|e| RunnerError::Remote(e.to_string()))?;
+        let Some(bytes) = blob_map.get(expected_digest.hex()) else {
             return Err(RunnerError::Remote(format!(
-                "invalid output sha256 digest '{}'",
-                f.sha256
-            )));
-        }
-        let Some(bytes) = blob_map.get(&expected_hex) else {
-            return Err(RunnerError::Remote(format!(
-                "missing output blob for '{}' ({expected_hex})",
-                f.path
+                "missing output blob for '{}' ({})",
+                f.path,
+                expected_digest.hex()
             )));
         };
         let actual_hex = hex::encode(Sha256::digest(bytes));
-        if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+        if !actual_hex.eq_ignore_ascii_case(expected_digest.hex()) {
             return Err(RunnerError::Remote(format!(
-                "output sha256 mismatch for '{}': expected {expected_hex}, got {actual_hex}",
-                f.path
+                "output sha256 mismatch for '{}': expected {}, got {actual_hex}",
+                f.path,
+                expected_digest.hex()
             )));
         }
         ensure_no_symlink_ancestors(workspace_root, &rel)?;
-        let dst = workspace_root.join(&rel);
-        if let Ok(meta) = std::fs::symlink_metadata(&dst)
+        if let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
             && meta.file_type().is_symlink()
         {
             return Err(RunnerError::Remote(format!(
@@ -2472,16 +2469,23 @@ fn write_back_outputs(
                 rel.display()
             )));
         }
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ws_cap_dir.create_dir_all(parent)?;
         }
-        std::fs::write(&dst, bytes)?;
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut out_file = ws_cap_dir.open_with(&rel, &opts)?;
+        out_file.write_all(bytes)?;
         #[cfg(unix)]
         {
             let sanitized_mode = f.mode & 0o777;
             if sanitized_mode != 0 {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(sanitized_mode))?;
+                out_file
+                    .into_std()
+                    .set_permissions(std::fs::Permissions::from_mode(sanitized_mode))?;
             }
         }
     }
@@ -3246,25 +3250,31 @@ impl K8sSandboxPoolRunner {
                     .json()
                     .await
                     .map_err(|e| RunnerError::Remote(format!("decode SandboxClaim JSON: {e}")))?;
-                let is_ready = doc["status"]["conditions"]
-                    .as_array()
+                let is_ready = doc
+                    .pointer("/status/conditions")
+                    .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter().any(|c| {
-                            c["type"].as_str() == Some("Ready")
-                                && c["status"].as_str() == Some("True")
+                            c.get("type").and_then(|v| v.as_str()) == Some("Ready")
+                                && c.get("status").and_then(|v| v.as_str()) == Some("True")
                         })
                     })
                     .unwrap_or(false);
 
                 if is_ready {
-                    let sb_name = doc["status"]["sandbox"]["name"]
-                        .as_str()
+                    let sb_name = doc
+                        .pointer("/status/sandbox/name")
+                        .and_then(|v| v.as_str())
                         .unwrap_or(claim_name)
                         .to_string();
-                    if let Some(ip) = doc["status"]["sandbox"]["podIPs"]
-                        .as_array()
+                    if let Some(ip) = doc
+                        .pointer("/status/sandbox/podIPs")
+                        .and_then(|v| v.as_array())
                         .and_then(|ips| ips.first())
-                        .and_then(|v| v.as_str().or_else(|| v["ip"].as_str()))
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("ip").and_then(|ip| ip.as_str()))
+                        })
                         && !ip.is_empty()
                     {
                         return Ok((sb_name, ip.to_string()));
@@ -3321,8 +3331,9 @@ impl K8sSandboxPoolRunner {
             .json()
             .await
             .map_err(|e| RunnerError::Remote(format!("decode pod JSON: {e}")))?;
-        Ok(doc["status"]["podIP"]
-            .as_str()
+        Ok(doc
+            .pointer("/status/podIP")
+            .and_then(|v| v.as_str())
             .filter(|ip| !ip.is_empty())
             .map(ToString::to_string))
     }

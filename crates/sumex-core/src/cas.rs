@@ -1,3 +1,4 @@
+use crate::boundary::Sha256Digest;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8,8 +9,11 @@ use sqlx::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::fs;
+
+static TEMP_BLOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CachedOutputFile {
@@ -154,6 +158,7 @@ impl Drop for ActiveRunGuard {
 #[derive(Clone)]
 pub struct CasStore {
     objects_dir: PathBuf,
+    objects_cap_dir: Arc<cap_std::fs::Dir>,
     pool: SqlitePool,
     active_runs: Arc<Mutex<ActiveRunsState>>,
 }
@@ -163,6 +168,10 @@ impl CasStore {
         let data_dir = data_dir.as_ref();
         let objects_dir = data_dir.join("cas").join("objects");
         fs::create_dir_all(&objects_dir).await?;
+        let objects_cap_dir = Arc::new(
+            cap_std::fs::Dir::open_ambient_dir(&objects_dir, cap_std::ambient_authority())
+                .with_context(|| format!("open CAS objects dir {}", objects_dir.display()))?,
+        );
 
         let db_path = data_dir.join("sumex.db");
         let opts = SqliteConnectOptions::new()
@@ -218,6 +227,7 @@ impl CasStore {
 
         Ok(Self {
             objects_dir,
+            objects_cap_dir,
             pool,
             active_runs: Arc::new(Mutex::new(ActiveRunsState::default())),
         })
@@ -241,50 +251,68 @@ impl CasStore {
 
     /// Stores arbitrary bytes in content-addressable storage atomically and returns `sha256:<hex>`.
     pub async fn put_blob(&self, bytes: &[u8]) -> Result<String> {
-        let digest = sha256_hex(bytes);
+        let digest = Sha256Digest::parse(&sha256_hex(bytes))?;
         {
             let mut guard = self
                 .active_runs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !guard.runs.is_empty() {
-                guard.pinned_hexes.insert(digest.clone());
+                guard.pinned_hexes.insert(digest.hex().to_string());
             }
         }
 
-        let subdir = self.objects_dir.join(&digest[..2]);
-        let path = subdir.join(&digest);
-        let tmp_prefix = format!(".{digest}.tmp.");
+        let shard = digest.shard_prefix().to_string();
+        let rel_path = digest.relative_object_path();
+        let tmp_rel = PathBuf::from(&shard).join(format!(
+            ".{}.tmp.{}.{}",
+            digest.hex(),
+            std::process::id(),
+            TEMP_BLOB_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cap_dir = Arc::clone(&self.objects_cap_dir);
         let payload = bytes.to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let needs_write = match std::fs::metadata(&path) {
+            let needs_write = match cap_dir.metadata(&rel_path) {
                 Ok(meta) => !meta.is_file() || meta.len() != payload.len() as u64,
                 Err(_) => true,
             };
             if needs_write {
-                std::fs::create_dir_all(&subdir)?;
-                let mut tmp = tempfile::Builder::new()
-                    .prefix(&tmp_prefix)
-                    .tempfile_in(&subdir)?;
-                tmp.as_file_mut().write_all(&payload)?;
-                tmp.as_file_mut().sync_all()?;
-                tmp.persist(&path).map_err(|e| e.error)?;
+                cap_dir.create_dir_all(&shard)?;
+                let mut opts = cap_std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                let mut tmp_file = cap_dir.open_with(&tmp_rel, &opts)?;
+                let res = (|| -> std::io::Result<()> {
+                    tmp_file.write_all(&payload)?;
+                    tmp_file.sync_all()?;
+                    drop(tmp_file);
+                    cap_dir.rename(&tmp_rel, &cap_dir, &rel_path)
+                })();
+                if res.is_err() {
+                    let _ = cap_dir.remove_file(&tmp_rel);
+                }
+                res?;
             }
             Ok(())
         })
         .await??;
 
-        Ok(format!("sha256:{digest}"))
+        Ok(digest.prefixed())
     }
 
     pub async fn get_blob(&self, hash: &str) -> Result<Vec<u8>> {
-        let hex = validate_sha256_hex(hash)?;
-        let path = self.objects_dir.join(&hex[..2]).join(&hex);
-        let bytes = fs::read(&path)
-            .await
-            .with_context(|| format!("missing CAS blob {hash}"))?;
+        let digest = Sha256Digest::parse(hash)?;
+        let rel_path = digest.relative_object_path();
+        let cap_dir = Arc::clone(&self.objects_cap_dir);
+        let hash_owned = hash.to_string();
+        let bytes = tokio::task::spawn_blocking(move || {
+            cap_dir
+                .read(&rel_path)
+                .with_context(|| format!("missing CAS blob {hash_owned}"))
+        })
+        .await??;
         let actual = sha256_hex(&bytes);
-        if actual != hex {
+        if actual != digest.hex() {
             anyhow::bail!("corrupted CAS blob {hash}: digest mismatch (actual sha256:{actual})");
         }
         Ok(bytes)
@@ -920,11 +948,7 @@ fn extract_sha256_digests(text: &str, out: &mut HashSet<String>) {
 
 /// Validates a SHA-256 hex digest (with optional `sha256:` prefix) and returns lowercase 64-char hex.
 pub fn validate_sha256_hex(hash: &str) -> Result<String> {
-    let raw = hash.strip_prefix("sha256:").unwrap_or(hash);
-    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        anyhow::bail!("invalid sha256 digest '{hash}'");
-    }
-    Ok(raw.to_ascii_lowercase())
+    Ok(Sha256Digest::parse(hash)?.hex().to_string())
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -1063,7 +1087,7 @@ mod tests {
             .path()
             .join("cas")
             .join("objects")
-            .join(&hex[..2])
+            .join(hex.get(..2).unwrap())
             .join(hex);
         std::fs::write(&blob_path, b"corrupted payload").unwrap();
         let err = cas.get_blob(&hash).await.unwrap_err();
@@ -1171,7 +1195,7 @@ mod tests {
         let cas = CasStore::open(dir.path()).await.unwrap();
         let payload = b"atomic cas payload bytes".to_vec();
         let digest = sha256_hex(&payload);
-        let blob_dir = cas.objects_dir.join(&digest[..2]);
+        let blob_dir = cas.objects_dir.join(digest.get(..2).unwrap());
         let blob_path = blob_dir.join(&digest);
         std::fs::create_dir_all(&blob_dir).unwrap();
         // Simulate a partial/truncated leftover file from a previous crash
@@ -1285,7 +1309,7 @@ mod tests {
         let backdate = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
         for h in [&cache_out_hash, &cache_log_hash] {
             let hx = h.strip_prefix("sha256:").unwrap();
-            let p = cas.objects_dir.join(&hx[..2]).join(hx);
+            let p = cas.objects_dir.join(hx.get(..2).unwrap()).join(hx);
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&p)
@@ -1298,7 +1322,10 @@ mod tests {
         let orphan_for_active = b"dedup blob re-used in active run";
         let _pre_existing = cas.put_blob(orphan_for_active).await.unwrap();
         let pre_hex = sha256_hex(orphan_for_active);
-        let pre_path = cas.objects_dir.join(&pre_hex[..2]).join(&pre_hex);
+        let pre_path = cas
+            .objects_dir
+            .join(pre_hex.get(..2).unwrap())
+            .join(&pre_hex);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&pre_path)
@@ -1350,7 +1377,7 @@ mod tests {
         let in_flight_hex = in_flight_hash.strip_prefix("sha256:").unwrap();
         let in_flight_path = cas
             .objects_dir
-            .join(&in_flight_hex[..2])
+            .join(in_flight_hex.get(..2).unwrap())
             .join(in_flight_hex);
         std::fs::OpenOptions::new()
             .write(true)
@@ -1379,7 +1406,7 @@ mod tests {
         let orphan_bytes = b"cannot-delete-me";
         let orphan_hash = cas.put_blob(orphan_bytes).await.unwrap();
         let hex = orphan_hash.strip_prefix("sha256:").unwrap();
-        let shard_dir = cas.objects_dir.join(&hex[..2]);
+        let shard_dir = cas.objects_dir.join(hex.get(..2).unwrap());
 
         // Skip assertion if running as root (uid 0 bypasses directory mode 0o555)
         let is_root = std::env::var("EUID").ok().as_deref() == Some("0")

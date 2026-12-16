@@ -17,8 +17,12 @@ impl Drop for ChildGuard {
 }
 
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
+    let listener =
+        TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind ephemeral port: {e}"));
+    listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("local addr: {e}"))
+        .port()
 }
 
 fn run_git(repo: &Path, args: &[&str]) {
@@ -26,7 +30,7 @@ fn run_git(repo: &Path, args: &[&str]) {
         .args(args)
         .current_dir(repo)
         .output()
-        .expect("spawn git");
+        .unwrap_or_else(|e| panic!("spawn git: {e}"));
     assert!(
         out.status.success(),
         "git {:?} failed: {}",
@@ -36,14 +40,15 @@ fn run_git(repo: &Path, args: &[&str]) {
 }
 
 fn init_temp_repo() -> TempDir {
-    let dir = TempDir::new().expect("create temp repo dir");
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("create temp repo dir: {e}"));
     let root = dir.path();
 
     run_git(root, &["init"]);
     run_git(root, &["config", "user.email", "sumex-e2e@example.com"]);
     run_git(root, &["config", "user.name", "Sumex E2E"]);
 
-    std::fs::create_dir_all(root.join(".sumex")).expect("create .sumex dir");
+    std::fs::create_dir_all(root.join(".sumex"))
+        .unwrap_or_else(|e| panic!("create .sumex dir: {e}"));
     std::fs::write(
         root.join(".sumex/pipeline.ts"),
         r#"import { definePipeline, step } from "@sumex/sdk";
@@ -66,8 +71,9 @@ export default definePipeline({
 });
 "#,
     )
-    .expect("write pipeline.ts");
-    std::fs::write(root.join("hello.txt"), "ok\n").expect("write hello.txt");
+    .unwrap_or_else(|e| panic!("write pipeline.ts: {e}"));
+    std::fs::write(root.join("hello.txt"), "ok\n")
+        .unwrap_or_else(|e| panic!("write hello.txt: {e}"));
 
     run_git(root, &["add", "."]);
     run_git(root, &["commit", "-m", "initial commit"]);
@@ -110,13 +116,15 @@ async fn mcp_call(
         }))
         .send()
         .await
-        .expect("send MCP request");
+        .unwrap_or_else(|e| panic!("send MCP request: {e}"));
     assert!(
         resp.status().is_success(),
         "MCP HTTP request failed with status {}",
         resp.status()
     );
-    resp.json::<Value>().await.expect("parse MCP JSON response")
+    resp.json::<Value>()
+        .await
+        .unwrap_or_else(|e| panic!("parse MCP JSON response: {e}"))
 }
 
 #[tokio::test]

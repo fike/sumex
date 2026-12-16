@@ -915,38 +915,27 @@ impl VirtualWorkspace {
             }
         }
 
+        let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
         for delta in extra_files {
             let rel = validate_rel_workspace_path(&delta.path)?;
             ensure_no_symlink_in_path(&root, &rel, matches!(delta.op, FileDeltaOp::Upsert))?;
-            let target = root.join(&rel);
             if !extra_file_preimages.contains_key(&delta.path)
-                && let Ok(meta) = std::fs::symlink_metadata(&target)
+                && let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
                 && meta.is_file()
             {
-                extra_file_preimages.insert(delta.path.clone(), std::fs::read(&target)?);
+                extra_file_preimages.insert(delta.path.clone(), ws_cap_dir.read(&rel)?);
             }
             touched_paths.push(delta.path.clone());
             index_refresh_paths.push(delta.path.clone());
             match delta.op {
                 FileDeltaOp::Upsert => {
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&target, &delta.content)?;
-                    #[cfg(unix)]
-                    if let Some(mode) = delta.mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(
-                            &target,
-                            std::fs::Permissions::from_mode(mode & 0o777),
-                        )?;
-                    }
+                    write_confined_file(&ws_cap_dir, &rel, &delta.content, delta.mode)?;
                 }
                 FileDeltaOp::Delete => {
-                    if let Ok(meta) = std::fs::symlink_metadata(&target)
+                    if let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
                         && !meta.file_type().is_dir()
                     {
-                        std::fs::remove_file(&target)?;
+                        ws_cap_dir.remove_file(&rel)?;
                     }
                 }
             }
@@ -959,14 +948,12 @@ impl VirtualWorkspace {
                 .any(|p| p.trim_start_matches("./") == ".sumex/pipeline.ts")
         {
             let local_pipeline = base.join(".sumex").join("pipeline.ts");
-            let target_pipeline = root.join(".sumex").join("pipeline.ts");
+            let pipeline_rel = Path::new(".sumex/pipeline.ts");
             if local_pipeline.exists() {
-                ensure_no_symlink_in_path(&root, Path::new(".sumex/pipeline.ts"), true)?;
-                if std::fs::symlink_metadata(&target_pipeline).is_err() {
-                    if let Some(p) = target_pipeline.parent() {
-                        std::fs::create_dir_all(p)?;
-                    }
-                    std::fs::copy(&local_pipeline, &target_pipeline)?;
+                ensure_no_symlink_in_path(&root, pipeline_rel, true)?;
+                if ws_cap_dir.symlink_metadata(pipeline_rel).is_err() {
+                    let bytes = std::fs::read(&local_pipeline)?;
+                    write_confined_file(&ws_cap_dir, pipeline_rel, &bytes, None)?;
                     index_refresh_paths.push(".sumex/pipeline.ts".to_string());
                 }
             }
@@ -1105,7 +1092,9 @@ fn parse_c_quoted_token(input: &str) -> Option<(String, &str)> {
     while let Some((idx, b)) = iter.next() {
         match b {
             b'"' => {
-                return Some((String::from_utf8_lossy(&out).into_owned(), &rest[idx + 1..]));
+                return rest
+                    .get(idx + 1..)
+                    .map(|tail| (String::from_utf8_lossy(&out).into_owned(), tail));
             }
             b'\\' => {
                 let (_, esc) = iter.next()?;
@@ -1189,15 +1178,15 @@ fn parse_diff_git_paths(rest: &str) -> Vec<String> {
         return out;
     }
     if let Some((left_raw, _)) = rest.split_once(" \"") {
-        let right_raw = &rest[left_raw.len() + 1..];
+        let right_raw = rest.get(left_raw.len() + 1..).unwrap_or_default();
         let left = parse_diff_header_path(left_raw);
         let right = parse_diff_header_path(right_raw);
         push_unique_p1_pair(&mut out, &left, &right);
         return out;
     }
     for (idx, _) in rest.match_indices(' ') {
-        let l = &rest[..idx];
-        let Some(r) = rest[idx..].strip_prefix(' ') else {
+        let l = rest.get(..idx).unwrap_or_default();
+        let Some(r) = rest.get(idx..).and_then(|s| s.strip_prefix(' ')) else {
             continue;
         };
         if let (Some(lp), Some(rp)) = (strip_p1_prefix(l), strip_p1_prefix(r))
@@ -1331,6 +1320,32 @@ pub fn collect_declared_output_files(
     Ok(collected)
 }
 
+fn write_confined_file(
+    ws_dir: &cap_std::fs::Dir,
+    rel: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), PatchError> {
+    if let Some(parent) = rel.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ws_dir.create_dir_all(parent)?;
+    }
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let mut file = ws_dir.open_with(rel, &opts)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    if let Some(raw_mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.into_std()
+            .set_permissions(std::fs::Permissions::from_mode(raw_mode & 0o777))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
+}
+
 /// Writes a single declared output file into `ws_root`, rejecting path traversal or symlink escapes.
 pub fn write_safe_output_file(
     ws_root: &Path,
@@ -1340,17 +1355,8 @@ pub fn write_safe_output_file(
 ) -> Result<(), PatchError> {
     let clean = validate_rel_workspace_path(rel_path)?;
     ensure_no_symlink_in_path(ws_root, &clean, true)?;
-    let dst = ws_root.join(&clean);
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&dst, bytes)?;
-    #[cfg(unix)]
-    if mode != 0 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode & 0o777))?;
-    }
-    Ok(())
+    let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(ws_root, cap_std::ambient_authority())?;
+    write_confined_file(&ws_cap_dir, &clean, bytes, (mode != 0).then_some(mode))
 }
 
 /// Restores collected declared output files into `ws_root` safely.
@@ -1365,25 +1371,9 @@ pub fn write_declared_outputs(
 }
 
 fn validate_rel_workspace_path(raw: &str) -> Result<PathBuf, PatchError> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(PatchError::UnsafePath(raw.to_string()));
-    }
-    let mut clean = PathBuf::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            std::path::Component::Normal(seg) => clean.push(seg),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir
-            | std::path::Component::RootDir
-            | std::path::Component::Prefix(_) => {
-                return Err(PatchError::UnsafePath(raw.to_string()));
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(PatchError::UnsafePath(raw.to_string()));
-    }
-    Ok(clean)
+    crate::boundary::WorkspaceRelPath::parse(raw)
+        .map(crate::boundary::WorkspaceRelPath::into_path_buf)
+        .map_err(|_| PatchError::UnsafePath(raw.to_string()))
 }
 
 fn ensure_no_symlink_in_path(root: &Path, rel: &Path, check_leaf: bool) -> Result<(), PatchError> {
@@ -1405,17 +1395,9 @@ fn ensure_no_symlink_in_path(root: &Path, rel: &Path, check_leaf: bool) -> Resul
 }
 
 fn validate_base_commit(commit: &str) -> Result<(), PatchError> {
-    if commit.is_empty()
-        || commit.starts_with('-')
-        || commit
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_ascii_control())
-    {
-        return Err(PatchError::UnsafePath(format!(
-            "unsafe base_commit: {commit}"
-        )));
-    }
-    Ok(())
+    crate::boundary::SafeGitRev::parse(commit)
+        .map(|_| ())
+        .map_err(|_| PatchError::UnsafePath(format!("unsafe base_commit: {commit}")))
 }
 
 fn is_valid_git_oid(oid: &str) -> bool {

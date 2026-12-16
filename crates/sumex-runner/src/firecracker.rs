@@ -121,8 +121,7 @@ impl VmSocketDir {
         if let Ok(td) = tempfile::Builder::new().prefix("sfx-").tempdir() {
             return Self::Temp(td);
         }
-        let fallback =
-            std::env::temp_dir().join(format!("sfx-{}", &generate_random_nonce_hex()[..12]));
+        let fallback = std::env::temp_dir().join(format!("sfx-{}", generate_short_nonce_hex()));
         let _ = std::fs::create_dir_all(&fallback);
         Self::Manual(fallback)
     }
@@ -219,6 +218,11 @@ fn generate_random_nonce_hex() -> String {
     format!("{:032x}", a ^ b.rotate_left(64))
 }
 
+fn generate_short_nonce_hex() -> String {
+    let hex = generate_random_nonce_hex();
+    hex.get(..12).unwrap_or(&hex).to_string()
+}
+
 #[derive(Debug, Clone)]
 struct FramingMarkers {
     tar_eof: String,
@@ -293,7 +297,7 @@ impl FirecrackerRunner {
     fn api_sock_path(&self, prefix: &str, slot_id: usize) -> PathBuf {
         self.socket_dir.path().join(format!(
             "{prefix}-{slot_id}-{}.sock",
-            &generate_random_nonce_hex()[..12]
+            generate_short_nonce_hex()
         ))
     }
 
@@ -328,7 +332,7 @@ impl FirecrackerRunner {
         let _ = std::fs::remove_file(&mem_path);
         let _ = std::fs::remove_file(&vsock_marker);
 
-        let nonce = &generate_random_nonce_hex()[..12];
+        let nonce = generate_short_nonce_hex();
         let state_tmp = state_path.with_file_name(format!("vmstate.snap.{nonce}.tmp"));
         let mem_tmp = mem_path.with_file_name(format!("mem.snap.{nonce}.tmp"));
         let marker_tmp = vsock_marker.with_file_name(format!("vsock.path.{nonce}.tmp"));
@@ -629,14 +633,14 @@ async fn fc_api(
         if n == 0 {
             break;
         }
-        buf.extend_from_slice(&tmp[..n]);
+        buf.extend_from_slice(tmp.get(..n).unwrap_or_default());
 
         if header_end.is_none()
             && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
         {
             let h_end = pos + 4;
             header_end = Some(h_end);
-            let headers_str = String::from_utf8_lossy(&buf[..pos]);
+            let headers_str = String::from_utf8_lossy(buf.get(..pos).unwrap_or_default());
             for line in headers_str.lines() {
                 if let Some((k, v)) = line.split_once(':')
                     && k.trim().eq_ignore_ascii_case("content-length")
@@ -673,7 +677,8 @@ fn has_complete_marker(buf: &[u8], marker: &[u8]) -> bool {
     let Some(pos) = find_bytes(buf, marker) else {
         return false;
     };
-    buf[pos + marker.len()..].contains(&b'\n')
+    buf.get(pos + marker.len()..)
+        .is_some_and(|tail| tail.contains(&b'\n'))
 }
 
 async fn read_vsock_handshake_banner(
@@ -697,12 +702,13 @@ async fn read_vsock_handshake_banner(
         if buf.len() + n > MAX_HANDSHAKE_BANNER_BYTES {
             return None;
         }
-        buf.extend_from_slice(&byte_chunk[..n]);
+        buf.extend_from_slice(byte_chunk.get(..n).unwrap_or_default());
 
         if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
-            let line = buf[..nl_pos].strip_suffix(b"\r").unwrap_or(&buf[..nl_pos]);
+            let head = buf.get(..nl_pos).unwrap_or_default();
+            let line = head.strip_suffix(b"\r").unwrap_or(head);
             if line == b"OK" || line.starts_with(b"OK ") {
-                return Some(buf[nl_pos + 1..].to_vec());
+                return Some(buf.get(nl_pos + 1..).unwrap_or_default().to_vec());
             }
             return None;
         }
@@ -825,7 +831,7 @@ async fn vsock_exec_bytes(
                                             "vsock output exceeded {MAX_VSOCK_OUTPUT_BYTES} byte limit"
                                         )));
                                     }
-                                    raw_buf.extend_from_slice(&chunk[..read_n]);
+                                    raw_buf.extend_from_slice(chunk.get(..read_n).unwrap_or_default());
                                 }
                                 Err(e) => {
                                     return Err(RunnerError::Firecracker(format!(
@@ -894,6 +900,18 @@ fn parse_framed_output_bytes(
     Ok((parsed.stdout, parsed.stderr, parsed.exit_code))
 }
 
+fn split_once_bytes<'a>(
+    haystack: &'a [u8],
+    delim: &[u8],
+    missing_msg: &str,
+) -> Result<(&'a [u8], &'a [u8]), RunnerError> {
+    let pos =
+        find_bytes(haystack, delim).ok_or_else(|| RunnerError::Firecracker(missing_msg.into()))?;
+    let head = haystack.get(..pos).unwrap_or_default();
+    let tail = haystack.get(pos + delim.len()..).unwrap_or_default();
+    Ok((head, tail))
+}
+
 fn parse_framed_output_with_outputs(
     raw: &[u8],
     markers: &FramingMarkers,
@@ -904,48 +922,45 @@ fn parse_framed_output_with_outputs(
     let outs_delim = format!("{}\n", markers.outputs_start);
     let exit_prefix = markers.exit_prefix.as_bytes();
 
-    let out_pos = find_bytes(raw, out_delim.as_bytes()).ok_or_else(|| {
-        RunnerError::Firecracker("missing stdout framing delimiter in guest response".into())
-    })?;
-    let after_out = &raw[out_pos + out_delim.len()..];
-
-    let err_pos = find_bytes(after_out, err_delim.as_bytes()).ok_or_else(|| {
-        RunnerError::Firecracker("missing stderr framing delimiter in guest response".into())
-    })?;
-    let stdout = &after_out[..err_pos];
-    let after_err = &after_out[err_pos + err_delim.len()..];
+    let (_, after_out) = split_once_bytes(
+        raw,
+        out_delim.as_bytes(),
+        "missing stdout framing delimiter in guest response",
+    )?;
+    let (stdout, after_err) = split_once_bytes(
+        after_out,
+        err_delim.as_bytes(),
+        "missing stderr framing delimiter in guest response",
+    )?;
 
     let (stderr, outputs_b64, exit_part) = if expect_outputs {
-        let outs_pos = find_bytes(after_err, outs_delim.as_bytes()).ok_or_else(|| {
-            RunnerError::Firecracker("missing outputs framing delimiter in guest response".into())
-        })?;
-        let stderr = &after_err[..outs_pos];
-        let after_outs = &after_err[outs_pos + outs_delim.len()..];
-        let exit_pos = find_bytes(after_outs, exit_prefix).ok_or_else(|| {
-            RunnerError::Firecracker("missing exit-code framing delimiter in guest response".into())
-        })?;
-        (
-            stderr,
-            Some(after_outs[..exit_pos].to_vec()),
-            &after_outs[exit_pos + exit_prefix.len()..],
-        )
+        let (stderr, after_outs) = split_once_bytes(
+            after_err,
+            outs_delim.as_bytes(),
+            "missing outputs framing delimiter in guest response",
+        )?;
+        let (outs_slice, exit_part) = split_once_bytes(
+            after_outs,
+            exit_prefix,
+            "missing exit-code framing delimiter in guest response",
+        )?;
+        (stderr, Some(outs_slice.to_vec()), exit_part)
     } else {
-        let exit_pos = find_bytes(after_err, exit_prefix).ok_or_else(|| {
-            RunnerError::Firecracker("missing exit-code framing delimiter in guest response".into())
-        })?;
-        (
-            &after_err[..exit_pos],
-            None,
-            &after_err[exit_pos + exit_prefix.len()..],
-        )
+        let (stderr, exit_part) = split_once_bytes(
+            after_err,
+            exit_prefix,
+            "missing exit-code framing delimiter in guest response",
+        )?;
+        (stderr, None, exit_part)
     };
 
     let nl_pos = exit_part.iter().position(|&b| b == b'\n').ok_or_else(|| {
         RunnerError::Firecracker("incomplete exit-code line in guest response".into())
     })?;
-    let exit_line = std::str::from_utf8(&exit_part[..nl_pos]).map_err(|e| {
-        RunnerError::Firecracker(format!("non-UTF-8 exit code in guest response: {e}"))
-    })?;
+    let exit_line =
+        std::str::from_utf8(exit_part.get(..nl_pos).unwrap_or_default()).map_err(|e| {
+            RunnerError::Firecracker(format!("non-UTF-8 exit code in guest response: {e}"))
+        })?;
     let exit_code = exit_line.trim().parse::<i32>().map_err(|e| {
         RunnerError::Firecracker(format!("invalid guest exit code '{exit_line}': {e}"))
     })?;
@@ -1080,8 +1095,7 @@ fn validate_guest_workdir(raw: &str) -> Result<String, RunnerError> {
 
 fn is_posix_env_ident(key: &str) -> bool {
     let bytes = key.as_bytes();
-    !bytes.is_empty()
-        && !bytes[0].is_ascii_digit()
+    bytes.first().is_some_and(|b| !b.is_ascii_digit())
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')

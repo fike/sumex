@@ -26,3 +26,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 ulid.workspace = true
+
+[lints]
+workspace = true

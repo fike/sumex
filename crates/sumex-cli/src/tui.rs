@@ -264,7 +264,10 @@ pub fn draw_run_ui(f: &mut Frame, resp: &pb::SubmitPatchResponse) {
             .borders(Borders::ALL)
             .title("Speculative Run"),
     );
-    f.render_widget(header, chunks[0]);
+    let [header_area, policy_area, table_area, diag_area, footer_area] = *chunks else {
+        return;
+    };
+    f.render_widget(header, header_area);
 
     let policy_lines = if let Some(pol) = &resp.policy {
         let violations = if pol.violations.is_empty() {
@@ -298,7 +301,7 @@ pub fn draw_run_ui(f: &mut Frame, resp: &pb::SubmitPatchResponse) {
                 .borders(Borders::ALL)
                 .title("Policy Verdict"),
         );
-    f.render_widget(policy_widget, chunks[1]);
+    f.render_widget(policy_widget, policy_area);
 
     let rows = resp.steps.iter().map(|s| {
         let st = pb::RunState::try_from(s.state)
@@ -330,7 +333,7 @@ pub fn draw_run_ui(f: &mut Frame, resp: &pb::SubmitPatchResponse) {
             .style(Style::default().add_modifier(Modifier::BOLD)),
     )
     .block(Block::default().borders(Borders::ALL).title("DAG Steps"));
-    f.render_widget(table, chunks[2]);
+    f.render_widget(table, table_area);
 
     let diag_text = format_diagnostics_fallback(resp, tone);
     let diag = Paragraph::new(diag_text).wrap(Wrap { trim: false }).block(
@@ -338,11 +341,11 @@ pub fn draw_run_ui(f: &mut Frame, resp: &pb::SubmitPatchResponse) {
             .borders(Borders::ALL)
             .title("Distilled Diagnostics"),
     );
-    f.render_widget(diag, chunks[3]);
+    f.render_widget(diag, diag_area);
 
     let footer = Paragraph::new("Press 'q', Esc, or Ctrl+C to exit TUI")
         .style(Style::default().fg(Color::DarkGray));
-    f.render_widget(footer, chunks[4]);
+    f.render_widget(footer, footer_area);
 }
 
 fn run_tui_loop<B: Backend, P>(
