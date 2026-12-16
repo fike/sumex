@@ -115,8 +115,11 @@ impl SpeculativeMergeQueue {
             return;
         };
         if passed {
-            let lane_repo = &self.queue[pos].repo_id;
-            let lane_base = &self.queue[pos].base_commit;
+            let Some(entry) = self.queue.get(pos) else {
+                return;
+            };
+            let lane_repo = &entry.repo_id;
+            let lane_base = &entry.base_commit;
             let is_lane_head = !self
                 .queue
                 .iter()

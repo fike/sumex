@@ -103,6 +103,13 @@ impl Default for PolicyEngine {
     }
 }
 
+pub(crate) fn compile_static_regex(pat: &str) -> Regex {
+    match Regex::new(pat) {
+        Ok(re) => re,
+        Err(err) => panic!("invalid static regex '{pat}': {err}"),
+    }
+}
+
 impl PolicyEngine {
     /// Two-stage Governance & Guardrails:
     /// - Stage 1 (Pre-PR): Secret leak blocking, Trust Separation (`.sumex/` edits), Test Integrity Delta.
@@ -124,20 +131,21 @@ impl PolicyEngine {
             static SECRET_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
                 vec![
                     (
-                        Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(),
+                        compile_static_regex(r"AKIA[0-9A-Z]{16}"),
                         "SECRET_LEAK_AWS_KEY",
                     ),
                     (
-                        Regex::new(r"(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}").unwrap(),
+                        compile_static_regex(r"(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}"),
                         "SECRET_LEAK_GITHUB_TOKEN",
                     ),
                     (
-                        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
+                        compile_static_regex(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
                         "SECRET_LEAK_PRIVATE_KEY",
                     ),
                     (
-                        Regex::new(r"(?:^|[^A-Za-z0-9_])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}")
-                            .unwrap(),
+                        compile_static_regex(
+                            r"(?:^|[^A-Za-z0-9_])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}",
+                        ),
                         "SECRET_LEAK_API_KEY",
                     ),
                 ]
@@ -167,18 +175,20 @@ impl PolicyEngine {
         // 3. Test Integrity Delta (anti-Reward Hacking)
         if self.detect_reward_hacking {
             static ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?:\b(?:debug_)?assert\w*!|\bexpect\(|#\s*\[\s*(?:tokio::)?test\b)")
-                    .unwrap()
+                compile_static_regex(
+                    r"(?:\b(?:debug_)?assert\w*!|\bexpect\(|#\s*\[\s*(?:tokio::)?test\b)",
+                )
             });
             static RUST_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?:\b(?:debug_)?assert\w*!|#\s*\[\s*(?:tokio::)?test\b)").unwrap()
+                compile_static_regex(r"(?:\b(?:debug_)?assert\w*!|#\s*\[\s*(?:tokio::)?test\b)")
             });
             static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b)").unwrap()
+                compile_static_regex(r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b)")
             });
             static COMMENT_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)")
-                    .unwrap()
+                compile_static_regex(
+                    r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)",
+                )
             });
 
             let code_hunks: Vec<&DiffHunk> = signals
@@ -238,12 +248,13 @@ impl PolicyEngine {
                     && !is_doc_or_non_code_path(p)
             });
             let touches_test_file = signals.non_deleted_paths.iter().any(|p| is_test_path(p));
-            let adds_inline_test = !signals.added_text.is_empty()
-                && Regex::new(
+            static INLINE_TEST_RE: LazyLock<Regex> = LazyLock::new(|| {
+                compile_static_regex(
                     r"(?m)^\s*(#\[test\]|#\[tokio::test\]|func Test|def test_|it\(|test\()",
                 )
-                .unwrap()
-                .is_match(&signals.added_text);
+            });
+            let adds_inline_test =
+                !signals.added_text.is_empty() && INLINE_TEST_RE.is_match(&signals.added_text);
 
             if touches_prod_src && !touches_test_file && !adds_inline_test {
                 push_violation(&mut violations, "MISSING_TESTS_FOR_CODE_CHANGE");
@@ -722,7 +733,9 @@ fn parse_c_quoted_token(input: &str) -> Option<(String, &str)> {
     while let Some((idx, b)) = iter.next() {
         match b {
             b'"' => {
-                return Some((String::from_utf8_lossy(&out).into_owned(), &rest[idx + 1..]));
+                return rest
+                    .get(idx + 1..)
+                    .map(|tail| (String::from_utf8_lossy(&out).into_owned(), tail));
             }
             b'\\' => {
                 let (_, esc) = iter.next()?;
@@ -806,15 +819,15 @@ fn parse_diff_git_paths(rest: &str) -> Vec<String> {
         return out;
     }
     if let Some((left_raw, _)) = rest.split_once(" \"") {
-        let right_raw = &rest[left_raw.len() + 1..];
+        let right_raw = rest.get(left_raw.len() + 1..).unwrap_or_default();
         let left = parse_diff_header_path(left_raw);
         let right = parse_diff_header_path(right_raw);
         push_unique_p1_pair(&mut out, &left, &right);
         return out;
     }
     for (idx, _) in rest.match_indices(' ') {
-        let l = &rest[..idx];
-        let Some(r) = rest[idx..].strip_prefix(' ') else {
+        let l = rest.get(..idx).unwrap_or_default();
+        let Some(r) = rest.get(idx..).and_then(|s| s.strip_prefix(' ')) else {
             continue;
         };
         if let (Some(lp), Some(rp)) = (strip_p1_prefix(l), strip_p1_prefix(r))
@@ -884,10 +897,13 @@ fn is_ascii_ident_char(c: char) -> bool {
 }
 
 fn match_rust_raw_string_start(chars: &[char], i: usize, is_rust: bool) -> Option<(usize, usize)> {
-    if i > 0 && is_ascii_ident_char(chars[i - 1]) {
+    if i.checked_sub(1)
+        .and_then(|idx| chars.get(idx))
+        .is_some_and(|&c| is_ascii_ident_char(c))
+    {
         return None;
     }
-    let rest = &chars[i..];
+    let rest = chars.get(i..)?;
     let prefix_len = if rest.starts_with(&['r']) {
         1
     } else if rest.starts_with(&['b', 'r']) || rest.starts_with(&['c', 'r']) {
@@ -895,7 +911,11 @@ fn match_rust_raw_string_start(chars: &[char], i: usize, is_rust: bool) -> Optio
     } else {
         return None;
     };
-    let hashes = rest[prefix_len..].iter().take_while(|&&c| c == '#').count();
+    let hashes = rest
+        .get(prefix_len..)?
+        .iter()
+        .take_while(|&&c| c == '#')
+        .count();
     if rest.get(prefix_len + hashes) == Some(&'"') && (hashes > 0 || is_rust) {
         Some((prefix_len + hashes + 1, hashes))
     } else {
@@ -904,9 +924,10 @@ fn match_rust_raw_string_start(chars: &[char], i: usize, is_rust: bool) -> Optio
 }
 
 fn is_rust_attr_start(chars: &[char], i: usize) -> bool {
-    let mut iter = chars[i + 1..]
-        .iter()
-        .skip_while(|c| matches!(c, ' ' | '\t'));
+    let Some(tail) = chars.get(i + 1..) else {
+        return false;
+    };
+    let mut iter = tail.iter().skip_while(|c| matches!(c, ' ' | '\t'));
     match iter.next() {
         Some('[') => true,
         Some('!') => iter.find(|c| !matches!(c, ' ' | '\t')) == Some(&'['),
@@ -919,14 +940,13 @@ fn is_orphan_closing_double_quote(chars: &[char], i: usize, at_line_start: bool)
         && chars
             .get(i + 1)
             .is_some_and(|c| matches!(*c, ';' | ',' | ')' | ']' | '}' | '#'))
-        && !chars[i + 1..]
-            .iter()
-            .take_while(|&&c| c != '\n')
-            .any(|&c| c == '"')
+        && chars
+            .get(i + 1..)
+            .is_some_and(|tail| !tail.iter().take_while(|&&c| c != '\n').any(|&c| c == '"'))
 }
 
 fn match_rust_char_literal(chars: &[char], i: usize) -> Option<usize> {
-    let rest = &chars[i + 1..];
+    let rest = chars.get(i + 1..)?;
     let &first = rest.first()?;
     if first == '\n' || first == '\'' {
         return None;
@@ -967,8 +987,7 @@ fn scan_line_comment(rest: &[char], code: &mut String, comments: &mut String) ->
 fn scan_block_comment(rest: &[char], code: &mut String, comments: &mut String) -> usize {
     code.push_str("  ");
     comments.push_str("/*");
-    for (offset, &c) in rest[2..].iter().enumerate() {
-        let k = offset + 2;
+    for (k, &c) in rest.iter().enumerate().skip(2) {
         if c == '*' && rest.get(k + 1) == Some(&'/') {
             code.push_str("  ");
             comments.push_str("*/");
@@ -995,8 +1014,7 @@ fn scan_rust_raw_string(
     for _ in 0..open_len {
         push_masked_char(' ', code, comments);
     }
-    for (offset, &c) in rest[open_len..].iter().enumerate() {
-        let k = open_len + offset;
+    for (k, &c) in rest.iter().enumerate().skip(open_len) {
         if c == '"' && (0..hashes).all(|h| rest.get(k + 1 + h) == Some(&'#')) {
             for _ in 0..=hashes {
                 push_masked_char(' ', code, comments);
@@ -1021,21 +1039,26 @@ fn scan_quoted_string(
         push_masked_char(quote, code, comments);
     }
     let mut skip_until = delim_len;
-    for (offset, &c) in rest[delim_len..].iter().enumerate() {
-        let k = delim_len + offset;
+    for (k, &c) in rest.iter().enumerate().skip(delim_len) {
         if k < skip_until {
             continue;
         }
         if stop_on_newline && c == '\n' {
             return k;
         }
-        if c == '\\' && k + 1 < rest.len() {
+        if c == '\\'
+            && let Some(&next_ch) = rest.get(k + 1)
+        {
             push_masked_char(c, code, comments);
-            push_masked_char(rest[k + 1], code, comments);
+            push_masked_char(next_ch, code, comments);
             skip_until = k + 2;
             continue;
         }
-        if triple && rest[k..].starts_with(&[quote, quote, quote]) {
+        if triple
+            && rest
+                .get(k..)
+                .is_some_and(|s| s.starts_with(&[quote, quote, quote]))
+        {
             for _ in 0..3 {
                 push_masked_char(quote, code, comments);
             }
@@ -1053,7 +1076,10 @@ fn is_hash_comment(chars: &[char], i: usize, at_line_start: bool) -> bool {
     if is_rust_attr_start(chars, i) {
         return false;
     }
-    let prev_is_hws = i > 0 && matches!(chars[i - 1], ' ' | '\t');
+    let prev_is_hws = i
+        .checked_sub(1)
+        .and_then(|idx| chars.get(idx))
+        .is_some_and(|&c| matches!(c, ' ' | '\t'));
     let next_is_hws_or_eol = chars
         .get(i + 1)
         .is_none_or(|c| matches!(*c, ' ' | '\t' | '\r' | '\n'));
@@ -1077,7 +1103,9 @@ fn mask_strings_and_comments(text: &str, is_rust: bool) -> MaskedText {
             at_line_start = true;
             continue;
         }
-        let rest = &chars[i..];
+        let Some(rest) = chars.get(i..) else {
+            continue;
+        };
         if ch == '/' && rest.get(1) == Some(&'/') {
             next_i = i + scan_line_comment(rest, &mut code, &mut comments);
             at_line_start = false;

@@ -128,18 +128,20 @@ impl SecretVault {
     /// Scrubs all known secret values + common token formats from UTF-8 text.
     pub fn redact_str(&self, input: &str) -> String {
         static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
+            crate::compile_static_regex(
                 r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
             )
-            .unwrap()
         });
         static GH_PAT_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap());
+            LazyLock::new(|| crate::compile_static_regex(r"github_pat_[A-Za-z0-9_]{20,}"));
         static GH_TOK_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"gh[pousr]_[A-Za-z0-9_]{20,}").unwrap());
-        static AWS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"AKIA[0-9A-Z]{16}").unwrap());
+            LazyLock::new(|| crate::compile_static_regex(r"gh[pousr]_[A-Za-z0-9_]{20,}"));
+        static AWS_RE: LazyLock<Regex> =
+            LazyLock::new(|| crate::compile_static_regex(r"AKIA[0-9A-Z]{16}"));
         static SK_RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:^|[^A-Za-z0-9_])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})").unwrap()
+            crate::compile_static_regex(
+                r"(?:^|[^A-Za-z0-9_])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})",
+            )
         });
 
         let marker_spans: Vec<(usize, usize)> = input
@@ -200,11 +202,11 @@ impl SecretVault {
         let mut out = String::with_capacity(input.len());
         let mut cursor = 0usize;
         for (start, end) in merged {
-            out.push_str(&input[cursor..start]);
+            out.push_str(input.get(cursor..start).unwrap_or_default());
             out.push_str(REDACTED_MARKER);
             cursor = end;
         }
-        out.push_str(&input[cursor..]);
+        out.push_str(input.get(cursor..).unwrap_or_default());
         out
     }
 

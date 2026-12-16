@@ -1092,7 +1092,9 @@ fn parse_c_quoted_token(input: &str) -> Option<(String, &str)> {
     while let Some((idx, b)) = iter.next() {
         match b {
             b'"' => {
-                return Some((String::from_utf8_lossy(&out).into_owned(), &rest[idx + 1..]));
+                return rest
+                    .get(idx + 1..)
+                    .map(|tail| (String::from_utf8_lossy(&out).into_owned(), tail));
             }
             b'\\' => {
                 let (_, esc) = iter.next()?;
@@ -1176,15 +1178,15 @@ fn parse_diff_git_paths(rest: &str) -> Vec<String> {
         return out;
     }
     if let Some((left_raw, _)) = rest.split_once(" \"") {
-        let right_raw = &rest[left_raw.len() + 1..];
+        let right_raw = rest.get(left_raw.len() + 1..).unwrap_or_default();
         let left = parse_diff_header_path(left_raw);
         let right = parse_diff_header_path(right_raw);
         push_unique_p1_pair(&mut out, &left, &right);
         return out;
     }
     for (idx, _) in rest.match_indices(' ') {
-        let l = &rest[..idx];
-        let Some(r) = rest[idx..].strip_prefix(' ') else {
+        let l = rest.get(..idx).unwrap_or_default();
+        let Some(r) = rest.get(idx..).and_then(|s| s.strip_prefix(' ')) else {
             continue;
         };
         if let (Some(lp), Some(rp)) = (strip_p1_prefix(l), strip_p1_prefix(r))

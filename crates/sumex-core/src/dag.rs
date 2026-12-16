@@ -412,7 +412,7 @@ impl DagSpec {
         let mut ready: VecDeque<String> = self
             .steps
             .iter()
-            .filter(|s| in_degree[&s.id] == 0)
+            .filter(|s| in_degree.get(&s.id).copied().unwrap_or(0) == 0)
             .map(|s| s.id.clone())
             .collect();
 

@@ -1087,7 +1087,7 @@ mod tests {
             .path()
             .join("cas")
             .join("objects")
-            .join(&hex[..2])
+            .join(hex.get(..2).unwrap())
             .join(hex);
         std::fs::write(&blob_path, b"corrupted payload").unwrap();
         let err = cas.get_blob(&hash).await.unwrap_err();
@@ -1195,7 +1195,7 @@ mod tests {
         let cas = CasStore::open(dir.path()).await.unwrap();
         let payload = b"atomic cas payload bytes".to_vec();
         let digest = sha256_hex(&payload);
-        let blob_dir = cas.objects_dir.join(&digest[..2]);
+        let blob_dir = cas.objects_dir.join(digest.get(..2).unwrap());
         let blob_path = blob_dir.join(&digest);
         std::fs::create_dir_all(&blob_dir).unwrap();
         // Simulate a partial/truncated leftover file from a previous crash
@@ -1309,7 +1309,7 @@ mod tests {
         let backdate = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
         for h in [&cache_out_hash, &cache_log_hash] {
             let hx = h.strip_prefix("sha256:").unwrap();
-            let p = cas.objects_dir.join(&hx[..2]).join(hx);
+            let p = cas.objects_dir.join(hx.get(..2).unwrap()).join(hx);
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&p)
@@ -1322,7 +1322,10 @@ mod tests {
         let orphan_for_active = b"dedup blob re-used in active run";
         let _pre_existing = cas.put_blob(orphan_for_active).await.unwrap();
         let pre_hex = sha256_hex(orphan_for_active);
-        let pre_path = cas.objects_dir.join(&pre_hex[..2]).join(&pre_hex);
+        let pre_path = cas
+            .objects_dir
+            .join(pre_hex.get(..2).unwrap())
+            .join(&pre_hex);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&pre_path)
@@ -1374,7 +1377,7 @@ mod tests {
         let in_flight_hex = in_flight_hash.strip_prefix("sha256:").unwrap();
         let in_flight_path = cas
             .objects_dir
-            .join(&in_flight_hex[..2])
+            .join(in_flight_hex.get(..2).unwrap())
             .join(in_flight_hex);
         std::fs::OpenOptions::new()
             .write(true)
@@ -1403,7 +1406,7 @@ mod tests {
         let orphan_bytes = b"cannot-delete-me";
         let orphan_hash = cas.put_blob(orphan_bytes).await.unwrap();
         let hex = orphan_hash.strip_prefix("sha256:").unwrap();
-        let shard_dir = cas.objects_dir.join(&hex[..2]);
+        let shard_dir = cas.objects_dir.join(hex.get(..2).unwrap());
 
         // Skip assertion if running as root (uid 0 bypasses directory mode 0o555)
         let is_root = std::env::var("EUID").ok().as_deref() == Some("0")

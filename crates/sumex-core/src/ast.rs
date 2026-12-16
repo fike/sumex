@@ -1202,6 +1202,10 @@ fn collect_special_ranges(node: Node<'_>, start: usize, end: usize, ranges: &mut
     }
 }
 
+fn utf8_slice(src: &[u8], start: usize, end: usize) -> &str {
+    std::str::from_utf8(src.get(start..end).unwrap_or_default()).unwrap_or("")
+}
+
 fn normalized_range(node: Node<'_>, src: &[u8], start: usize, end: usize) -> String {
     let end = end.min(src.len());
     if start >= end {
@@ -1210,26 +1214,25 @@ fn normalized_range(node: Node<'_>, src: &[u8], start: usize, end: usize) -> Str
     let mut spans = Vec::new();
     collect_special_ranges(node, start, end, &mut spans);
     if spans.is_empty() {
-        let slice = std::str::from_utf8(&src[start..end]).unwrap_or("");
-        return normalize_ws(slice);
+        return normalize_ws(utf8_slice(src, start, end));
     }
     let mut w = WsNormalizer::with_capacity(end - start);
     let mut pos = start;
     for span in spans {
         match span {
             RangeSpan::Comment(cs, ce) => {
-                w.push_code(std::str::from_utf8(&src[pos..cs]).unwrap_or(""));
+                w.push_code(utf8_slice(src, pos, cs));
                 w.push_comment();
                 pos = ce;
             }
             RangeSpan::Verbatim(vs, ve) => {
-                w.push_code(std::str::from_utf8(&src[pos..vs]).unwrap_or(""));
-                w.push_verbatim(std::str::from_utf8(&src[vs..ve]).unwrap_or(""));
+                w.push_code(utf8_slice(src, pos, vs));
+                w.push_verbatim(utf8_slice(src, vs, ve));
                 pos = ve;
             }
         }
     }
-    w.push_code(std::str::from_utf8(&src[pos..end]).unwrap_or(""));
+    w.push_code(utf8_slice(src, pos, end));
     w.finish()
 }
 
@@ -1349,7 +1352,7 @@ impl WsNormalizer {
             } else {
                 self.push_char(ch);
                 prev_ident = ch.is_ascii_alphanumeric() || ch == '_';
-                rest = &rest[ch.len_utf8()..];
+                rest = rest.get(ch.len_utf8()..).unwrap_or_default();
             }
         }
         rest
@@ -1382,7 +1385,7 @@ impl WsNormalizer {
                     tail = after_expr;
                 }
             } else {
-                let after_dollar = at_delim.strip_prefix('$').unwrap();
+                let after_dollar = at_delim.strip_prefix('$').unwrap_or(at_delim);
                 self.push_verbatim("$");
                 tail = after_dollar;
             }
@@ -1420,12 +1423,18 @@ fn strip_raw_prefix(rest: &str) -> Option<(&str, &str)> {
 
 fn split_raw_string_body(after_prefix: &str) -> Option<(&str, &str)> {
     let hashes = after_prefix.bytes().take_while(|&b| b == b'#').count();
-    if !after_prefix[hashes..].starts_with('"') {
+    if !after_prefix
+        .get(hashes..)
+        .is_some_and(|s| s.starts_with('"'))
+    {
         return None;
     }
     let open_len = hashes + 1;
     let close = format!("\"{}", "#".repeat(hashes));
-    let total_len = match after_prefix[open_len..].find(&close) {
+    let total_len = match after_prefix
+        .get(open_len..)
+        .and_then(|tail| tail.find(&close))
+    {
         Some(pos) => open_len + pos + close.len(),
         None => after_prefix.len(),
     };
