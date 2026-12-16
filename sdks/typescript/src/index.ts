@@ -41,7 +41,10 @@ export interface ResourceLimits {
 export interface StepInput {
   name?: string;
   stage?: Stage;
-  command: string[];
+  /** Single executable and argument array (mutually exclusive with `commands`). */
+  command?: string[];
+  /** Ordered multi-command argv arrays executed sequentially without shell interpolation. */
+  commands?: string[][];
   workdir?: string;
   depends_on?: string[];
   /** Self-step input globs (always hashed by exact file bytes). */
@@ -50,6 +53,8 @@ export interface StepInput {
   interface_inputs?: string[];
   outputs?: string[];
   env_allowlist?: string[];
+  /** Static declarative environment variables merged into the isolated step environment. */
+  env?: Record<string, string>;
   cache_policy?: CachePolicy;
   ast_early_cutoff?: AstEarlyCutoffConfig;
   flakiness?: FlakinessConfig;
@@ -88,8 +93,72 @@ export interface PipelineSpec {
 /** Configuration accepted by {@link definePipeline}. */
 export type PipelineInput = Omit<PipelineSpec, "schema_version">;
 
+function validateArgv(stepId: string, argv: unknown, label: string): void {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    throw new Error(`step '${stepId}' has empty ${label}`);
+  }
+  for (const arg of argv) {
+    if (typeof arg !== "string") {
+      throw new Error(`step '${stepId}' ${label} entries must be strings`);
+    }
+    if (arg.includes("\0")) {
+      throw new Error(`step '${stepId}' ${label} argument contains NUL byte`);
+    }
+  }
+  if (argv[0].trim().length === 0) {
+    throw new Error(`step '${stepId}' has blank program in ${label}`);
+  }
+}
+
+function validateStaticEnv(stepId: string, env: unknown): void {
+  if (env === undefined) {
+    return;
+  }
+  if (env === null || typeof env !== "object" || Array.isArray(env)) {
+    throw new Error(`step '${stepId}' env must be a plain string record`);
+  }
+  for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
+    if (key.length === 0 || /\s/.test(key) || key.includes("=") || key.includes("\0")) {
+      throw new Error(`step '${stepId}' has invalid env key '${key}'`);
+    }
+    if (typeof value !== "string" || value.includes("\0")) {
+      throw new Error(`step '${stepId}' has invalid env value for '${key}'`);
+    }
+  }
+}
+
+function validateStepConfig(stepId: string, config: StepInput): void {
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error(`step '${stepId}' config must be an object`);
+  }
+  if (config.command !== undefined && !Array.isArray(config.command)) {
+    throw new Error(`step '${stepId}' command must be an array of strings`);
+  }
+  if (config.commands !== undefined && !Array.isArray(config.commands)) {
+    throw new Error(`step '${stepId}' commands must be an array of string arrays`);
+  }
+  const hasCommand = Array.isArray(config.command) && config.command.length > 0;
+  const hasCommands = Array.isArray(config.commands) && config.commands.length > 0;
+  if (hasCommand && hasCommands) {
+    throw new Error(`step '${stepId}' cannot specify both 'command' and 'commands'`);
+  }
+  if (!hasCommand && !hasCommands) {
+    throw new Error(`step '${stepId}' must specify either 'command' or 'commands'`);
+  }
+  if (hasCommand) {
+    validateArgv(stepId, config.command, "command");
+  }
+  if (hasCommands) {
+    for (const subcmd of config.commands ?? []) {
+      validateArgv(stepId, subcmd, "commands entry");
+    }
+  }
+  validateStaticEnv(stepId, config.env);
+}
+
 /** Defines an individual DAG execution step. */
 export function step(id: string, config: StepInput): StepSpec {
+  validateStepConfig(id, config);
   return { ...config, id };
 }
 

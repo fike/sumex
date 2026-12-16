@@ -16,9 +16,75 @@ if (!srcSource.includes("export function definePipeline")) {
   throw new Error("src/index.ts missing definePipeline export");
 }
 
+const validationJs = `function validateArgv(stepId, argv, label) {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    throw new Error("step '" + stepId + "' has empty " + label);
+  }
+  for (const arg of argv) {
+    if (typeof arg !== "string") {
+      throw new Error("step '" + stepId + "' " + label + " entries must be strings");
+    }
+    if (arg.includes("\\0")) {
+      throw new Error("step '" + stepId + "' " + label + " argument contains NUL byte");
+    }
+  }
+  if (argv[0].trim().length === 0) {
+    throw new Error("step '" + stepId + "' has blank program in " + label);
+  }
+}
+
+function validateStaticEnv(stepId, env) {
+  if (env === undefined) {
+    return;
+  }
+  if (env === null || typeof env !== "object" || Array.isArray(env)) {
+    throw new Error("step '" + stepId + "' env must be a plain string record");
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (key.length === 0 || /\\s/.test(key) || key.includes("=") || key.includes("\\0")) {
+      throw new Error("step '" + stepId + "' has invalid env key '" + key + "'");
+    }
+    if (typeof value !== "string" || value.includes("\\0")) {
+      throw new Error("step '" + stepId + "' has invalid env value for '" + key + "'");
+    }
+  }
+}
+
+function validateStepConfig(stepId, config) {
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("step '" + stepId + "' config must be an object");
+  }
+  if (config.command !== undefined && !Array.isArray(config.command)) {
+    throw new Error("step '" + stepId + "' command must be an array of strings");
+  }
+  if (config.commands !== undefined && !Array.isArray(config.commands)) {
+    throw new Error("step '" + stepId + "' commands must be an array of string arrays");
+  }
+  const hasCommand = Array.isArray(config.command) && config.command.length > 0;
+  const hasCommands = Array.isArray(config.commands) && config.commands.length > 0;
+  if (hasCommand && hasCommands) {
+    throw new Error("step '" + stepId + "' cannot specify both 'command' and 'commands'");
+  }
+  if (!hasCommand && !hasCommands) {
+    throw new Error("step '" + stepId + "' must specify either 'command' or 'commands'");
+  }
+  if (hasCommand) {
+    validateArgv(stepId, config.command, "command");
+  }
+  if (hasCommands) {
+    for (const subcmd of config.commands) {
+      validateArgv(stepId, subcmd, "commands entry");
+    }
+  }
+  validateStaticEnv(stepId, config.env);
+}
+`;
+
 const esmJs = `// SPDX-License-Identifier: Apache-2.0
+${validationJs}
 export function step(id, config) {
-  return { id, ...config };
+  validateStepConfig(id, config);
+  return { ...config, id };
 }
 
 export function parallel(steps) {
@@ -26,13 +92,13 @@ export function parallel(steps) {
 }
 
 export function evalStep(id, config) {
-  return { id, ...config };
+  return { ...config, id };
 }
 
 export function definePipeline(config) {
   return {
-    schema_version: "1.0",
     ...config,
+    schema_version: "1.0",
   };
 }
 `;
@@ -40,8 +106,10 @@ export function definePipeline(config) {
 const cjsJs = `// SPDX-License-Identifier: Apache-2.0
 "use strict";
 
+${validationJs}
 function step(id, config) {
-  return Object.assign({ id }, config);
+  validateStepConfig(id, config);
+  return Object.assign({}, config, { id });
 }
 
 function parallel(steps) {
@@ -49,11 +117,11 @@ function parallel(steps) {
 }
 
 function evalStep(id, config) {
-  return Object.assign({ id }, config);
+  return Object.assign({}, config, { id });
 }
 
 function definePipeline(config) {
-  return Object.assign({ schema_version: "1.0" }, config);
+  return Object.assign({}, config, { schema_version: "1.0" });
 }
 
 module.exports = {
@@ -94,13 +162,15 @@ export interface ResourceLimits {
 export interface StepInput {
   name?: string;
   stage?: Stage;
-  command: string[];
+  command?: string[];
+  commands?: string[][];
   workdir?: string;
   depends_on?: string[];
   inputs?: string[];
   interface_inputs?: string[];
   outputs?: string[];
   env_allowlist?: string[];
+  env?: Record<string, string>;
   cache_policy?: CachePolicy;
   ast_early_cutoff?: AstEarlyCutoffConfig;
   flakiness?: FlakinessConfig;

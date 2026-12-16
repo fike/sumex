@@ -52,7 +52,67 @@ Math.random = () => 0.0;
   globalThis.Date = DeterministicDate;
 })();
 
+function __validateArgv(stepId, argv, label) {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    throw new Error(`step '${stepId}' has empty ${label}`);
+  }
+  for (const arg of argv) {
+    if (typeof arg !== "string") {
+      throw new Error(`step '${stepId}' ${label} entries must be strings`);
+    }
+    if (arg.includes("\0")) {
+      throw new Error(`step '${stepId}' ${label} argument contains NUL byte`);
+    }
+  }
+  if (argv[0].trim().length === 0) {
+    throw new Error(`step '${stepId}' has blank program in ${label}`);
+  }
+}
+
+function __validateStaticEnv(stepId, env) {
+  if (env === undefined) {
+    return;
+  }
+  if (env === null || typeof env !== "object" || Array.isArray(env)) {
+    throw new Error(`step '${stepId}' env must be a plain string record`);
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (key.length === 0 || /\s/.test(key) || key.includes("=") || key.includes("\0")) {
+      throw new Error(`step '${stepId}' has invalid env key '${key}'`);
+    }
+    if (typeof value !== "string" || value.includes("\0")) {
+      throw new Error(`step '${stepId}' has invalid env value for '${key}'`);
+    }
+  }
+}
+
 function step(id, config) {
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error(`step '${id}' config must be an object`);
+  }
+  if (config.command !== undefined && !Array.isArray(config.command)) {
+    throw new Error(`step '${id}' command must be an array of strings`);
+  }
+  if (config.commands !== undefined && !Array.isArray(config.commands)) {
+    throw new Error(`step '${id}' commands must be an array of string arrays`);
+  }
+  const hasCommand = Array.isArray(config.command) && config.command.length > 0;
+  const hasCommands = Array.isArray(config.commands) && config.commands.length > 0;
+  if (hasCommand && hasCommands) {
+    throw new Error(`step '${id}' cannot specify both 'command' and 'commands'`);
+  }
+  if (!hasCommand && !hasCommands) {
+    throw new Error(`step '${id}' must specify either 'command' or 'commands'`);
+  }
+  if (hasCommand) {
+    __validateArgv(id, config.command, "command");
+  }
+  if (hasCommands) {
+    for (const subcmd of config.commands) {
+      __validateArgv(id, subcmd, "commands entry");
+    }
+  }
+  __validateStaticEnv(id, config.env);
   return Object.assign({}, config, { id: id });
 }
 
@@ -742,5 +802,111 @@ mod tests {
             export default { name: u, steps: [] };
         "#;
         assert!(evaluate_pipeline_ts(import_meta).is_err());
+    }
+
+    #[test]
+    fn issue_73_parses_multi_command_and_static_env_and_rejects_invalid_configs() {
+        let ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+
+            export default definePipeline({
+                name: "multi-env-ci",
+                steps: [
+                    step("checks", {
+                        commands: [
+                            ["cargo", "fmt", "--all", "--", "--check"],
+                            ["cargo", "test", "--lib"],
+                        ],
+                        env: {
+                            RUST_BACKTRACE: "1",
+                            CARGO_TERM_COLOR: "always",
+                        },
+                    }),
+                    step("legacy", {
+                        depends_on: ["checks"],
+                        command: ["echo", "done"],
+                    }),
+                ],
+            });
+        "#;
+
+        let dag =
+            evaluate_pipeline_ts(ts).expect("multi-command & static env pipeline should pass");
+        assert_eq!(dag.steps.len(), 2);
+        assert!(dag.steps[0].command.is_empty());
+        assert_eq!(
+            dag.steps[0].commands,
+            vec![
+                vec!["cargo", "fmt", "--all", "--", "--check"],
+                vec!["cargo", "test", "--lib"],
+            ]
+        );
+        assert_eq!(
+            dag.steps[0].env.get("RUST_BACKTRACE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            dag.steps[0].env.get("CARGO_TERM_COLOR").map(String::as_str),
+            Some("always")
+        );
+        assert!(dag.steps[1].commands.is_empty());
+        assert!(dag.steps[1].env.is_empty());
+        assert_eq!(dag.steps[1].command, vec!["echo", "done"]);
+
+        for invalid_ts in [
+            // Both command and commands set
+            r#"
+                import { definePipeline, step } from "@sumex/sdk";
+                export default definePipeline({
+                    name: "bad",
+                    steps: [step("s", { command: ["true"], commands: [["false"]] })],
+                });
+            "#,
+            // Neither command nor commands set
+            r#"
+                import { definePipeline, step } from "@sumex/sdk";
+                export default definePipeline({
+                    name: "bad",
+                    steps: [step("s", {})],
+                });
+            "#,
+            // Empty inner subcommand
+            r#"
+                import { definePipeline, step } from "@sumex/sdk";
+                export default definePipeline({
+                    name: "bad",
+                    steps: [step("s", { commands: [["true"], []] })],
+                });
+            "#,
+            // Blank argv[0] in commands
+            r#"
+                import { definePipeline, step } from "@sumex/sdk";
+                export default definePipeline({
+                    name: "bad",
+                    steps: [step("s", { commands: [["   "]] })],
+                });
+            "#,
+            // Invalid env key containing '='
+            r#"
+                import { definePipeline, step } from "@sumex/sdk";
+                export default definePipeline({
+                    name: "bad",
+                    steps: [step("s", { command: ["true"], env: { "A=B": "1" } })],
+                });
+            "#,
+            // Non-string env value
+            r#"
+                import { definePipeline, step } from "@sumex/sdk";
+                export default definePipeline({
+                    name: "bad",
+                    steps: [step("s", { command: ["true"], env: { PORT: 8080 as any } })],
+                });
+            "#,
+        ] {
+            assert!(
+                evaluate_pipeline_ts(invalid_ts).is_err(),
+                "expected DSL rejection for: {invalid_ts}"
+            );
+        }
     }
 }

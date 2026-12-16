@@ -79,6 +79,8 @@ test("generated TypeScript declaration files export all SDK symbols", () => {
       "\"sarif\"",
       "IsolationTier",
       "StepInput",
+      "commands?: string[][]",
+      "env?: Record<string, string>",
       "interface_inputs",
       "StepSpec",
       "EvalInput",
@@ -92,5 +94,74 @@ test("generated TypeScript declaration files export all SDK symbols", () => {
     ]) {
       assert.ok(content.includes(sym), `${rel} missing symbol ${sym}`);
     }
+  }
+});
+
+test("step() supports commands and static env and validates invalid inputs across ESM and CJS", () => {
+  for (const sdk of [{ step, definePipeline }, cjsSdk]) {
+    const legacy = sdk.step("legacy", { command: ["echo", "ok"] });
+    assert.deepEqual(Object.keys(legacy).sort(), ["command", "id"]);
+
+    const multi = sdk.step("multi", {
+      commands: [
+        ["bun", "install", "--frozen-lockfile"],
+        ["bun", "test"],
+      ],
+      env: { CI: "true", NODE_ENV: "test" },
+    });
+    assert.equal(multi.id, "multi");
+    assert.deepEqual(multi.commands, [
+      ["bun", "install", "--frozen-lockfile"],
+      ["bun", "test"],
+    ]);
+    assert.deepEqual(multi.env, { CI: "true", NODE_ENV: "test" });
+    assert.equal("command" in multi, false);
+
+    const pipeline = sdk.definePipeline({ name: "multi-sdk", steps: [multi] });
+    assert.equal(pipeline.schema_version, "1.0");
+    assert.equal(pipeline.steps[0].id, "multi");
+
+    // Reject both empty, both set, blank/empty inner command, invalid env keys/values.
+    assert.throws(() => sdk.step("none", {}), /command/);
+    assert.throws(
+      () => sdk.step("both", { command: ["a"], commands: [["b"]] }),
+      /cannot specify both/,
+    );
+    assert.throws(
+      () => sdk.step("empty-inner", { commands: [["echo", "ok"], []] }),
+      /empty/,
+    );
+    assert.throws(
+      () => sdk.step("blank-prog", { commands: [["   "]] }),
+      /blank program/,
+    );
+    assert.throws(
+      () => sdk.step("nul-arg", { commands: [["echo", "bad\0arg"]] }),
+      /NUL/,
+    );
+    assert.throws(
+      () => sdk.step("bad-env-eq", { command: ["true"], env: { "A=B": "1" } }),
+      /invalid env key/,
+    );
+    assert.throws(
+      () => sdk.step("bad-env-empty", { command: ["true"], env: { "": "1" } }),
+      /invalid env key/,
+    );
+    assert.throws(
+      () => sdk.step("bad-env-ws", { command: ["true"], env: { "A B": "1" } }),
+      /invalid env key/,
+    );
+    assert.throws(
+      () => sdk.step("bad-env-nul-k", { command: ["true"], env: { "A\0B": "1" } }),
+      /invalid env key/,
+    );
+    assert.throws(
+      () => sdk.step("bad-env-val", { command: ["true"], env: { OK: 42 } }),
+      /invalid env value/,
+    );
+    assert.throws(
+      () => sdk.step("bad-env-nul-v", { command: ["true"], env: { OK: "bad\0val" } }),
+      /invalid env value/,
+    );
   }
 });

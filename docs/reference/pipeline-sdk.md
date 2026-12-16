@@ -9,7 +9,7 @@ Sumex pipelines live in `.sumex/pipeline.ts` and are evaluated deterministically
 Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime helpers and TypeScript IntelliSense:
 
 - **`definePipeline(config)`**: Produces a `schema_version: "1.0"` `PipelineSpec` from `PipelineInput` (`name`, `steps`, optional `evals`, and optional `schedule`).
-- **`step(id, config)`**: Declares an individual DAG node with command arguments, inputs, dependencies, caching, AST early cutoff, and resource bounds.
+- **`step(id, config)`**: Declares an individual DAG node with shell-free command vectors (`command` or `commands`), static `env`, inputs, dependencies, caching, AST early cutoff, and resource bounds.
 - **`parallel(steps)`**: Groups step definitions explicitly for parallel DAG wave execution.
 - **`evalStep(id, config)`**: Declares an LLM-as-a-Judge evaluation gate (`depends_on`, optional `model_profile`, `rubric`, `blocking`).
 
@@ -28,13 +28,15 @@ Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime help
 | :--- | :--- | :--- | :--- |
 | `name` | `string` | `undefined` | Human-readable display label for Check Runs |
 | `stage` | `"pre_pr" \| "post_merge" \| "post_pr" \| "release" \| "scheduled" \| "eval"` | `"pre_pr"` | Lifecycle filter selecting when the step runs (`post_pr` aliases `post_merge`) |
-| `command` | `string[]` | *Required* | Executable and argument array (executed directly without shell interpolation) |
+| `command` | `string[]` | `undefined` (*Either `command` or `commands` required*) | Single executable and argument array (executed directly without shell interpolation; mutually exclusive with `commands`) |
+| `commands` | `string[][]` | `undefined` (*Either `command` or `commands` required*) | Ordered multi-command argv arrays executed sequentially without shell interpolation, stopping on the first non-zero exit code under a shared `timeout_ms` budget |
 | `workdir` | `string` | `"."` | Relative working directory inside the materialized workspace |
 | `depends_on` | `string[]` | `[]` | Upstream step IDs forming DAG execution waves |
 | `inputs` | `string[]` | `["**/*"]` | Self-step input glob patterns (always hashed by exact SHA-256 file bytes) |
 | `interface_inputs` | `string[]` | `[]` | Optional upstream dependency interface globs eligible for `AST_EARLY_CUTOFF` (requires `depends_on`; when omitted and `ast_early_cutoff.enabled` is `true`, defaults to transitive `depends_on` step `inputs`) |
 | `outputs` | `string[]` | `[]` | Output glob patterns synced back from remote workers on live execution (`EXACT_CAS` and `AST_EARLY_CUTOFF` cache hits skip execution in `0 ms` and replay status, logs, and diagnostics without restoring build binaries) |
-| `env_allowlist` | `string[]` | `[]` | Additional environment variable names permitted inside the isolated step environment |
+| `env_allowlist` | `string[]` | `[]` | Additional host environment variable names permitted inside the isolated step environment |
+| `env` | `Record<string, string>` | `{}` | Static declarative environment variables merged into the isolated step environment and hashed into `EXACT_CAS` (secret and `LD_*` / `DYLD_*` dynamic-linker variables are blocked; runner-managed `CARGO_TARGET_DIR` slots cannot be overwritten) |
 | `cache_policy` | `"read_write" \| "read_only" \| "disabled"` | `"read_write"` | Content-addressed action cache behavior |
 | `ast_early_cutoff` | `{ enabled: boolean; languages?: ("rust" \| "typescript")[] }` | `{ enabled: false }` | Enables sound `tree-sitter` structural hashing over upstream dependency interfaces (`depends_on` / `interface_inputs`) once all transitive dependencies pass |
 | `flakiness` | `{ retry_on_fail: boolean; max_retries?: number }` | `{ retry_on_fail: false, max_retries: 2 }` | Automatic bounded re-execution for flaky failures |
@@ -55,7 +57,7 @@ Evaluation gates defined via `evalStep(id, config)` execute after all DAG waves 
 | Field | Type | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `depends_on` | `string[]` | *Required in TS* | Documented upstream step IDs (optional in Rust deserialization; evals currently run post-DAG) |
-| `model_profile` | `string` | `"default-judge"` | Named judge profile metadata (in `v0.1.0`, `EvalClient` sends the server's `--eval-model` setting; tracked in [`#73`](https://github.com/fike/sumex/issues/73)) |
+| `model_profile` | `string` | `"default-judge"` | Model identifier forwarded to the OpenAI-compatible eval endpoint (`EvalClient::run_eval`); when blank or `"default-judge"`, falls back to the server `--eval-model` setting |
 | `rubric` | `string` | *Required* | Natural-language evaluation prompt judged over the patch diff and step summary |
 | `blocking` | `boolean` | `false` | When `true`, failed eval verdicts fail the overall run |
 
@@ -73,3 +75,19 @@ schedule: {
   cron: "20 14 * * 0", // 5-field UTC cron, or interval_secs: 3600
 }
 ```
+
+## Isolated Step Environment & `ToolchainCacheLayout`
+
+Each step executes inside an environment cleared via `env_clear()` (`PATH`, `HOME`, `USER`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`), merged with `ToolchainCacheLayout` persistent worker directories (unless overridden by pre-set environment variables or runner-managed isolation slots), non-denied static `step.env`, and `step.env_allowlist`. See [from-ci-to-sumex.md](../explanation/from-ci-to-sumex.md) and [glossary.md](./glossary.md) for conceptual background.
+
+| Environment Variable | Subdirectory under `--toolchains-dir` | Toolchain |
+| :--- | :--- | :--- |
+| `GOCACHE` | `go-build` | Go compiler build cache |
+| `GOMODCACHE` | `go-mod` | Go module cache |
+| `CARGO_TARGET_DIR` | `cargo-target` | Rust Cargo target directory *(per-repo/slot isolated when shared)* |
+| `MAVEN_OPTS` | `m2-repository` | Maven repository + `file-lock` syncContext |
+| `npm_config_cache` | `npm-cache` | npm package cache |
+| `BUN_INSTALL_CACHE_DIR` | `bun-cache` | Bun install cache |
+| `UV_CACHE_DIR` | `uv-cache` | Python `uv` cache |
+| `PIP_CACHE_DIR` | `pip-cache` | Python `pip` cache |
+| `PLAYWRIGHT_BROWSERS_PATH` | `playwright-browsers` | Playwright browser binaries cache |

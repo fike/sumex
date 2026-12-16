@@ -88,6 +88,10 @@ pub struct ToolchainCacheLayout {
     pub cargo_target_dir: PathBuf,
     pub maven_repo_local: PathBuf,
     pub npm_cache: PathBuf,
+    pub bun_cache: PathBuf,
+    pub uv_cache: PathBuf,
+    pub pip_cache: PathBuf,
+    pub playwright_browsers: PathBuf,
 }
 
 impl ToolchainCacheLayout {
@@ -100,6 +104,10 @@ impl ToolchainCacheLayout {
             cargo_target_dir: root_dir.join("cargo-target"),
             maven_repo_local: root_dir.join("m2-repository"),
             npm_cache: root_dir.join("npm-cache"),
+            bun_cache: root_dir.join("bun-cache"),
+            uv_cache: root_dir.join("uv-cache"),
+            pip_cache: root_dir.join("pip-cache"),
+            playwright_browsers: root_dir.join("playwright-browsers"),
             root_dir,
         }
     }
@@ -113,6 +121,10 @@ impl ToolchainCacheLayout {
             &layout.cargo_target_dir,
             &layout.maven_repo_local,
             &layout.npm_cache,
+            &layout.bun_cache,
+            &layout.uv_cache,
+            &layout.pip_cache,
+            &layout.playwright_browsers,
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -135,6 +147,10 @@ impl ToolchainCacheLayout {
             ("GOCACHE", &self.go_cache),
             ("GOMODCACHE", &self.go_mod_cache),
             ("npm_config_cache", &self.npm_cache),
+            ("BUN_INSTALL_CACHE_DIR", &self.bun_cache),
+            ("UV_CACHE_DIR", &self.uv_cache),
+            ("PIP_CACHE_DIR", &self.pip_cache),
+            ("PLAYWRIGHT_BROWSERS_PATH", &self.playwright_browsers),
         ] {
             env.insert(
                 key.to_string(),
@@ -708,6 +724,7 @@ const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
     "AWS_SESSION_TOKEN",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
+    "LD_AUDIT",
 ];
 
 const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
@@ -716,10 +733,11 @@ const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
     "SUMEX_K8S_",
     "SUMEX_EVAL_",
     "DYLD_",
+    "LD_",
 ];
 
 /// Returns `true` if `key` is a sensitive Control Plane secret, credential, or dynamic-linker
-/// variable that must never be exposed via `step.env_allowlist`.
+/// variable that must never be exposed via `step.env_allowlist` or static `step.env`.
 pub fn is_denied_allowlist_env_var(key: &str) -> bool {
     let normalized = key.trim().to_ascii_uppercase();
     if normalized.is_empty() || normalized.contains('=') || normalized.contains('\0') {
@@ -733,10 +751,16 @@ pub fn is_denied_allowlist_env_var(key: &str) -> bool {
             .any(|prefix| normalized.starts_with(prefix))
 }
 
-/// Resolves declared `step.env_allowlist` keys against the host environment for action-key hashing.
-/// Denied variables resolve to `None` so host credentials never influence or leak into cache keys.
+pub(crate) fn is_denied_static_env_var(key: &str) -> bool {
+    is_denied_allowlist_env_var(key) || key.chars().any(char::is_whitespace)
+}
+
+/// Resolves declared `step.env_allowlist` keys against the host environment for action-key hashing,
+/// plus deterministic sorted static `step.env` entries when present.
+/// Denied variables resolve to `None` (allowlist) or are skipped (static) so secrets never leak into cache keys.
 pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)> {
-    step.env_allowlist
+    let mut resolved: Vec<(String, Option<String>)> = step
+        .env_allowlist
         .iter()
         .map(|key| {
             let val = (!is_denied_allowlist_env_var(key))
@@ -744,7 +768,41 @@ pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)>
                 .flatten();
             (key.clone(), val)
         })
-        .collect()
+        .collect();
+    for (key, val) in &step.env {
+        if !is_denied_static_env_var(key) && !val.contains('\0') {
+            resolved.push((format!("static:{key}"), Some(val.clone())));
+        }
+    }
+    resolved
+}
+
+fn insert_step_env_var(
+    env: &mut BTreeMap<String, String>,
+    key: &str,
+    val: String,
+    extra_env: &BTreeMap<String, String>,
+) {
+    if key == "CARGO_TARGET_DIR" && extra_env.contains_key("CARGO_TARGET_DIR") {
+        return;
+    }
+    if key == "MAVEN_OPTS"
+        && let Some(extra_maven) = extra_env.get("MAVEN_OPTS")
+    {
+        let mut merged = val;
+        for tok in split_quoted_flags(extra_maven) {
+            if tok.unquoted.starts_with("-Dmaven.repo.local=")
+                || tok
+                    .unquoted
+                    .starts_with("-Daether.syncContext.named.factory=")
+            {
+                merged = merge_maven_flag(Some(&merged), &tok.raw);
+            }
+        }
+        env.insert(key.to_string(), merged);
+    } else {
+        env.insert(key.to_string(), val);
+    }
 }
 
 fn build_step_env(
@@ -768,31 +826,18 @@ fn build_step_env(
     for (k, v) in extra_env {
         env.insert(k.clone(), v.clone());
     }
+    for (key, val) in &step.env {
+        if is_denied_static_env_var(key) || val.contains('\0') {
+            continue;
+        }
+        insert_step_env_var(&mut env, key, val.clone(), extra_env);
+    }
     for key in &step.env_allowlist {
         if is_denied_allowlist_env_var(key) {
             continue;
         }
-        if key == "CARGO_TARGET_DIR" && extra_env.contains_key("CARGO_TARGET_DIR") {
-            continue;
-        }
         if let Some(val) = lookup(key) {
-            if key == "MAVEN_OPTS"
-                && let Some(extra_maven) = extra_env.get("MAVEN_OPTS")
-            {
-                let mut merged = val;
-                for tok in split_quoted_flags(extra_maven) {
-                    if tok.unquoted.starts_with("-Dmaven.repo.local=")
-                        || tok
-                            .unquoted
-                            .starts_with("-Daether.syncContext.named.factory=")
-                    {
-                        merged = merge_maven_flag(Some(&merged), &tok.raw);
-                    }
-                }
-                env.insert(key.clone(), merged);
-            } else {
-                env.insert(key.clone(), val);
-            }
+            insert_step_env_var(&mut env, key, val, extra_env);
         }
     }
     env
@@ -993,21 +1038,32 @@ async fn drain_output_task_with_timeout(
     }
 }
 
-async fn execute_in_dir_with_env(
-    backend_name: &'static str,
+fn append_capped_output(acc: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool, max_bytes: usize) {
+    if *truncated || chunk.is_empty() {
+        return;
+    }
+    if acc.len() + chunk.len() <= max_bytes {
+        acc.extend_from_slice(chunk);
+        return;
+    }
+    let avail = max_bytes.saturating_sub(acc.len());
+    acc.extend_from_slice(&chunk[..avail]);
+    truncate_buf_to_limit(acc, max_bytes);
+    *truncated = true;
+}
+
+async fn run_single_command_with_timeout(
     workdir: &Path,
-    step: &StepSpec,
-    extra_env: &BTreeMap<String, String>,
-) -> Result<StepExecutionOutput, RunnerError> {
-    let (program, args) = step
-        .command
+    step_id: &str,
+    argv: &[String],
+    step_env: &BTreeMap<String, String>,
+    timeout: Duration,
+    step_timeout_ms: u64,
+    #[cfg(unix)] sigchld: &mut tokio::signal::unix::Signal,
+) -> Result<(i32, Vec<u8>, Vec<u8>), RunnerError> {
+    let (program, args) = argv
         .split_first()
-        .ok_or_else(|| RunnerError::EmptyCommand(step.id.clone()))?;
-
-    let t0 = Instant::now();
-
-    #[cfg(unix)]
-    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+        .ok_or_else(|| RunnerError::EmptyCommand(step_id.to_string()))?;
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -1017,7 +1073,7 @@ async fn execute_in_dir_with_env(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear()
-        .envs(build_step_env(step, extra_env, |k| std::env::var(k).ok()));
+        .envs(step_env);
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -1028,13 +1084,11 @@ async fn execute_in_dir_with_env(
     let stdout_task = spawn_pipe_reader(child.stdout.take());
     let stderr_task = spawn_pipe_reader(child.stderr.take());
 
-    let timeout = Duration::from_millis(step.resources.timeout_ms);
-
     #[cfg(unix)]
     let status = {
         let wait_fut = async {
             if let Some(pid) = child.id()
-                && wait_child_unreaped(pid, &mut sigchld).await?
+                && wait_child_unreaped(pid, sigchld).await?
             {
                 // Kill orphaned process-group children BEFORE `child.wait()` reaps `pid`,
                 // preventing any race with OS PID/PGID recycling.
@@ -1064,8 +1118,8 @@ async fn execute_in_dir_with_env(
                     let _ = h.await;
                 }
                 return Err(RunnerError::TimedOut {
-                    step: step.id.clone(),
-                    timeout_ms: step.resources.timeout_ms,
+                    step: step_id.to_string(),
+                    timeout_ms: step_timeout_ms,
                 });
             }
         }
@@ -1086,20 +1140,95 @@ async fn execute_in_dir_with_env(
                 let _ = h.await;
             }
             return Err(RunnerError::TimedOut {
-                step: step.id.clone(),
-                timeout_ms: step.resources.timeout_ms,
+                step: step_id.to_string(),
+                timeout_ms: step_timeout_ms,
             });
         }
     };
 
     let stdout = drain_output_task(stdout_task).await;
     let stderr = drain_output_task(stderr_task).await;
+    Ok((status.code().unwrap_or(-1), stdout, stderr))
+}
+
+async fn execute_in_dir_with_env(
+    backend_name: &'static str,
+    workdir: &Path,
+    step: &StepSpec,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<StepExecutionOutput, RunnerError> {
+    let commands = step.effective_commands();
+    if commands.is_empty()
+        || commands
+            .iter()
+            .any(|argv| argv.first().is_none_or(|p| p.trim().is_empty()))
+    {
+        return Err(RunnerError::EmptyCommand(step.id.clone()));
+    }
+
+    let step_env = build_step_env(step, extra_env, |k| std::env::var(k).ok());
+    let total_timeout = Duration::from_millis(step.resources.timeout_ms);
+    let t0 = Instant::now();
+    let deadline = t0 + total_timeout;
+
+    #[cfg(unix)]
+    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+
+    let mut stdout_acc = Vec::new();
+    let mut stderr_acc = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    let mut last_exit_code = 0;
+
+    for argv in commands {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(RunnerError::TimedOut {
+                step: step.id.clone(),
+                timeout_ms: step.resources.timeout_ms,
+            });
+        };
+        if remaining.is_zero() {
+            return Err(RunnerError::TimedOut {
+                step: step.id.clone(),
+                timeout_ms: step.resources.timeout_ms,
+            });
+        }
+
+        let (code, cmd_stdout, cmd_stderr) = run_single_command_with_timeout(
+            workdir,
+            &step.id,
+            argv,
+            &step_env,
+            remaining,
+            step.resources.timeout_ms,
+            #[cfg(unix)]
+            &mut sigchld,
+        )
+        .await?;
+
+        append_capped_output(
+            &mut stdout_acc,
+            &cmd_stdout,
+            &mut stdout_truncated,
+            MAX_STEP_OUTPUT_BYTES,
+        );
+        append_capped_output(
+            &mut stderr_acc,
+            &cmd_stderr,
+            &mut stderr_truncated,
+            MAX_STEP_OUTPUT_BYTES,
+        );
+        last_exit_code = code;
+        if code != 0 {
+            break;
+        }
+    }
 
     let duration_ms = t0.elapsed().as_millis() as u64;
     Ok(StepExecutionOutput {
-        exit_code: status.code().unwrap_or(-1),
-        stdout,
-        stderr,
+        exit_code: last_exit_code,
+        stdout: stdout_acc,
+        stderr: stderr_acc,
         duration_ms,
         vm_boot_ms: 0,
         runner_backend: backend_name.to_string(),
@@ -1122,12 +1251,14 @@ mod tests {
             name: None,
             stage: Stage::PrePr,
             command: cmd.into_iter().map(String::from).collect(),
+            commands: vec![],
             workdir: ".".into(),
             depends_on: vec![],
             inputs: vec![],
             interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec!["SUMEX_TEST_VAR".into()],
+            env: BTreeMap::new(),
             cache_policy: CachePolicy::Disabled,
             ast_early_cutoff: AstEarlyCutoffConfig::default(),
             flakiness: FlakinessConfig::default(),
@@ -1218,6 +1349,10 @@ mod tests {
         assert!(layout.cargo_target_dir.is_dir());
         assert!(layout.maven_repo_local.is_dir());
         assert!(layout.npm_cache.is_dir());
+        assert!(layout.bun_cache.is_dir());
+        assert!(layout.uv_cache.is_dir());
+        assert!(layout.pip_cache.is_dir());
+        assert!(layout.playwright_browsers.is_dir());
 
         let m2 = layout.maven_repo_local.display().to_string();
         assert_eq!(
@@ -1267,6 +1402,22 @@ mod tests {
             Some(&layout.npm_cache.to_string_lossy().into_owned())
         );
         assert_eq!(
+            no_cargo.get("BUN_INSTALL_CACHE_DIR"),
+            Some(&layout.bun_cache.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            no_cargo.get("UV_CACHE_DIR"),
+            Some(&layout.uv_cache.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            no_cargo.get("PIP_CACHE_DIR"),
+            Some(&layout.pip_cache.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            no_cargo.get("PLAYWRIGHT_BROWSERS_PATH"),
+            Some(&layout.playwright_browsers.to_string_lossy().into_owned())
+        );
+        assert_eq!(
             no_cargo.get("MAVEN_OPTS").map(String::as_str),
             Some(format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}").as_str())
         );
@@ -1304,6 +1455,10 @@ mod tests {
         assert!(proc_env.contains_key("GOCACHE"));
         assert!(proc_env.contains_key("GOMODCACHE"));
         assert!(proc_env.contains_key("npm_config_cache"));
+        assert!(proc_env.contains_key("BUN_INSTALL_CACHE_DIR"));
+        assert!(proc_env.contains_key("UV_CACHE_DIR"));
+        assert!(proc_env.contains_key("PIP_CACHE_DIR"));
+        assert!(proc_env.contains_key("PLAYWRIGHT_BROWSERS_PATH"));
         assert!(proc_env.contains_key("MAVEN_OPTS"));
         assert!(proc_env.contains_key("CARGO_TARGET_DIR"));
     }
@@ -1930,5 +2085,101 @@ mod tests {
         assert_eq!(resolved[1].0, "PATH");
         assert!(resolved[1].1.is_some());
         assert_eq!(resolved[2], ("SUMEX_MISSING_ENV_XYZ".to_string(), None));
+    }
+
+    #[tokio::test]
+    async fn issue_73_multi_command_static_env_and_timeout_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalIsolatedRunner;
+
+        // 1. Sequential multi-command execution concatenates stdout & stderr and injects static env.
+        let mut step = mk_step(vec![], 5000);
+        step.command.clear();
+        step.commands = vec![
+            vec!["printenv".into(), "STATIC_FOO".into()],
+            vec!["printf".into(), "second-out\\n".into()],
+        ];
+        step.env.insert("STATIC_FOO".into(), "hello-static".into());
+        step.env.insert("LD_AUDIT".into(), "/tmp/evil.so".into());
+        step.env
+            .insert("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into());
+
+        let out = runner.execute_step(dir.path(), &step).await.unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "hello-static\nsecond-out\n"
+        );
+        assert!(out.stderr.is_empty());
+
+        // 2. Stops immediately on first non-zero exit code without running remaining subcommands,
+        //    preserving stdout and stderr accumulated up to the failing command.
+        let marker = dir.path().join("ran-third.txt");
+        let missing = dir.path().join("does-not-exist-sumex");
+        let mut fail_step = mk_step(vec![], 5000);
+        fail_step.command.clear();
+        fail_step.commands = vec![
+            vec!["printf".into(), "first\\n".into()],
+            vec!["ls".into(), missing.display().to_string()],
+            vec!["touch".into(), marker.display().to_string()],
+        ];
+        let fail_out = runner.execute_step(dir.path(), &fail_step).await.unwrap();
+        assert_ne!(fail_out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&fail_out.stdout), "first\n");
+        assert!(!fail_out.stderr.is_empty());
+        assert!(
+            !marker.exists(),
+            "third subcommand must not run after failure"
+        );
+
+        // 3. Total timeout budget spans multiple subcommands.
+        let mut to_step = mk_step(vec![], 180);
+        to_step.command.clear();
+        to_step.commands = vec![
+            vec!["sleep".into(), "0.1".into()],
+            vec!["sleep".into(), "0.5".into()],
+        ];
+        let to_err = runner.execute_step(dir.path(), &to_step).await.unwrap_err();
+        assert!(matches!(to_err, RunnerError::TimedOut { .. }));
+
+        // 4. Static env invalidates cache key via resolve_allowlisted_env and protects CARGO_TARGET_DIR & linker vars.
+        let empty_env_step = mk_step(vec!["true"], 1000);
+        let base_resolved = resolve_allowlisted_env(&empty_env_step);
+        assert_eq!(base_resolved.len(), 1);
+        assert_eq!(base_resolved[0].0, "SUMEX_TEST_VAR");
+
+        let mut static_step = empty_env_step.clone();
+        static_step.env.insert("Z_VAR".into(), "2".into());
+        static_step.env.insert("A_VAR".into(), "1".into());
+        static_step.env.insert("LD_AUDIT".into(), "/bad.so".into());
+        static_step
+            .env
+            .insert("CARGO_TARGET_DIR".into(), "/host/escape".into());
+        let with_static = resolve_allowlisted_env(&static_step);
+        assert_eq!(
+            with_static,
+            vec![
+                ("SUMEX_TEST_VAR".to_string(), None),
+                ("static:A_VAR".to_string(), Some("1".to_string())),
+                (
+                    "static:CARGO_TARGET_DIR".to_string(),
+                    Some("/host/escape".to_string()),
+                ),
+                ("static:Z_VAR".to_string(), Some("2".to_string())),
+            ]
+        );
+
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            "/isolated/slot-0".to_string(),
+        );
+        let built = build_step_env(&static_step, &extra, |_| None);
+        assert_eq!(
+            built.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("/isolated/slot-0")
+        );
+        assert_eq!(built.get("A_VAR").map(String::as_str), Some("1"));
+        assert!(!built.contains_key("LD_AUDIT"));
     }
 }

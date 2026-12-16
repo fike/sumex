@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -20,6 +20,16 @@ pub enum DagError {
     DuplicateEvalId(String),
     #[error("step '{step}' has empty command")]
     EmptyCommand { step: String },
+    #[error("step '{step}' cannot specify both 'command' and 'commands'")]
+    ConflictingCommands { step: String },
+    #[error("step '{step}' command argument contains NUL byte")]
+    InvalidCommandArg { step: String },
+    #[error("step '{step}' has invalid env entry '{key}': {reason}")]
+    InvalidEnv {
+        step: String,
+        key: String,
+        reason: &'static str,
+    },
     #[error("step '{step}' depends on unknown step '{dep}'")]
     UnknownDependency { step: String, dep: String },
     #[error("step '{step}' declares interface_inputs without any depends_on upstream step")]
@@ -175,7 +185,10 @@ pub struct StepSpec {
     pub name: Option<String>,
     #[serde(default)]
     pub stage: Stage,
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<Vec<String>>,
     #[serde(default = "default_workdir")]
     pub workdir: String,
     #[serde(default)]
@@ -188,6 +201,8 @@ pub struct StepSpec {
     pub outputs: Vec<String>,
     #[serde(default)]
     pub env_allowlist: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub cache_policy: CachePolicy,
     #[serde(default)]
@@ -208,6 +223,36 @@ fn default_workdir() -> String {
 
 fn default_inputs() -> Vec<String> {
     vec!["**/*".to_string()]
+}
+
+impl StepSpec {
+    /// Returns the ordered list of argv slices to execute for this step.
+    /// Preserves `command` when non-empty for backward compatibility.
+    pub fn effective_commands(&self) -> Vec<&[String]> {
+        if !self.command.is_empty() {
+            vec![self.command.as_slice()]
+        } else {
+            self.commands.iter().map(Vec::as_slice).collect()
+        }
+    }
+
+    /// Returns canonical command tokens for CAS action-key hashing.
+    /// Keeps exact `command` tokens when `!self.command.is_empty()` for backward-compatible
+    /// cache keys, and encodes `commands` with length delimiters to avoid boundary collisions.
+    pub fn cache_command_tokens(&self) -> Vec<String> {
+        if !self.command.is_empty() {
+            return self.command.clone();
+        }
+        if self.commands.is_empty() {
+            return Vec::new();
+        }
+        let mut tokens = vec!["__sumex_commands_v1__".to_string()];
+        for subcmd in &self.commands {
+            tokens.push(subcmd.len().to_string());
+            tokens.extend(subcmd.iter().cloned());
+        }
+        tokens
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,11 +307,25 @@ impl DagSpec {
             if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
             }
-            if step.command.first().is_none_or(|c| c.trim().is_empty()) {
-                return Err(DagError::EmptyCommand {
-                    step: step.id.clone(),
-                });
+            match (!step.command.is_empty(), !step.commands.is_empty()) {
+                (true, true) => {
+                    return Err(DagError::ConflictingCommands {
+                        step: step.id.clone(),
+                    });
+                }
+                (false, false) => {
+                    return Err(DagError::EmptyCommand {
+                        step: step.id.clone(),
+                    });
+                }
+                (true, false) => validate_argv(&step.id, &step.command)?,
+                (false, true) => {
+                    for subcmd in &step.commands {
+                        validate_argv(&step.id, subcmd)?;
+                    }
+                }
             }
+            validate_step_env(&step.id, &step.env)?;
             if !is_safe_relative_path(&step.workdir, true) {
                 return Err(DagError::UnsafePath {
                     step: step.id.clone(),
@@ -492,6 +551,61 @@ impl DagSpec {
     }
 }
 
+fn validate_argv(step_id: &str, argv: &[String]) -> Result<(), DagError> {
+    if argv.first().is_none_or(|c| c.trim().is_empty()) {
+        return Err(DagError::EmptyCommand {
+            step: step_id.to_string(),
+        });
+    }
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        return Err(DagError::InvalidCommandArg {
+            step: step_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_step_env(step_id: &str, env: &BTreeMap<String, String>) -> Result<(), DagError> {
+    for (key, val) in env {
+        if key.is_empty() {
+            return Err(DagError::InvalidEnv {
+                step: step_id.to_string(),
+                key: key.clone(),
+                reason: "key must not be empty",
+            });
+        }
+        if key.chars().any(char::is_whitespace) {
+            return Err(DagError::InvalidEnv {
+                step: step_id.to_string(),
+                key: key.clone(),
+                reason: "key must not contain whitespace",
+            });
+        }
+        if key.contains('=') {
+            return Err(DagError::InvalidEnv {
+                step: step_id.to_string(),
+                key: key.clone(),
+                reason: "key must not contain '='",
+            });
+        }
+        if key.contains('\0') {
+            return Err(DagError::InvalidEnv {
+                step: step_id.to_string(),
+                key: key.clone(),
+                reason: "key must not contain NUL byte",
+            });
+        }
+        if val.contains('\0') {
+            return Err(DagError::InvalidEnv {
+                step: step_id.to_string(),
+                key: key.clone(),
+                reason: "value must not contain NUL byte",
+            });
+        }
+    }
+    Ok(())
+}
+
 fn has_windows_drive_prefix(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -519,12 +633,14 @@ mod tests {
             name: None,
             stage: Stage::PrePr,
             command: vec!["echo".into(), id.into()],
+            commands: vec![],
             workdir: ".".into(),
             depends_on: deps.iter().map(|s| s.to_string()).collect(),
             inputs: vec!["**/*".into()],
             interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec![],
+            env: BTreeMap::new(),
             cache_policy: CachePolicy::ReadWrite,
             ast_early_cutoff: AstEarlyCutoffConfig::default(),
             flakiness: FlakinessConfig::default(),
@@ -1253,5 +1369,191 @@ mod tests {
             DagError::InvalidGlob { ref step, field: "outputs", .. }
             if step == "s_out"
         ));
+    }
+
+    #[test]
+    fn issue_73_validates_multi_command_static_env_and_cache_tokens() {
+        // 1. Single-command step preserves backward-compatible tokens and effective_commands.
+        let single = mk_step("single", &[]);
+        assert_eq!(single.effective_commands(), vec![&single.command[..]]);
+        assert_eq!(single.cache_command_tokens(), vec!["echo", "single"]);
+
+        // 2. Empty StepSpec (neither command nor commands) produces empty effective_commands/tokens
+        //    and fails DAG validation with EmptyCommand.
+        let mut empty_both = mk_step("empty_both", &[]);
+        empty_both.command.clear();
+        assert!(empty_both.effective_commands().is_empty());
+        assert!(empty_both.cache_command_tokens().is_empty());
+        let err_empty = DagSpec {
+            schema_version: "1.0".into(),
+            name: "empty-both".into(),
+            steps: vec![empty_both],
+            evals: vec![],
+            schedule: None,
+        }
+        .validate_and_plan()
+        .unwrap_err();
+        assert!(matches!(
+            err_empty,
+            DagError::EmptyCommand { ref step } if step == "empty_both"
+        ));
+
+        // 3. Specifying both `command` and `commands` simultaneously is rejected.
+        let mut both_set = mk_step("both_set", &[]);
+        both_set.commands = vec![vec!["true".into()]];
+        let err_both = DagSpec {
+            schema_version: "1.0".into(),
+            name: "both-set".into(),
+            steps: vec![both_set],
+            evals: vec![],
+            schedule: None,
+        }
+        .validate_and_plan()
+        .unwrap_err();
+        assert!(matches!(
+            err_both,
+            DagError::ConflictingCommands { ref step } if step == "both_set"
+        ));
+
+        // 4. Multi-command JSON deserialization omits `command`, parses `commands` + `env`,
+        //    and produces unambiguous length-delimited cache tokens.
+        let multi_json = r#"{
+            "name": "multi-cmd",
+            "steps": [
+                {
+                    "id": "lint-and-test",
+                    "commands": [["cargo", "fmt"], ["cargo", "test", "--lib"]],
+                    "env": { "RUST_BACKTRACE": "1", "CARGO_TERM_COLOR": "always" }
+                }
+            ]
+        }"#;
+        let dag: DagSpec = serde_json::from_str(multi_json).unwrap();
+        assert!(dag.validate_and_plan().is_ok());
+        let multi_step = dag.step_by_id("lint-and-test").unwrap();
+        assert!(multi_step.command.is_empty());
+        assert_eq!(
+            multi_step.effective_commands(),
+            vec![
+                &["cargo".to_string(), "fmt".to_string()][..],
+                &["cargo".to_string(), "test".to_string(), "--lib".to_string()][..],
+            ]
+        );
+        assert_eq!(
+            multi_step.env.get("RUST_BACKTRACE").map(String::as_str),
+            Some("1")
+        );
+
+        let mut split_a = mk_step("split_a", &[]);
+        split_a.command.clear();
+        split_a.commands = vec![vec!["a".into(), "b".into()], vec!["c".into()]];
+
+        let mut split_b = mk_step("split_b", &[]);
+        split_b.command.clear();
+        split_b.commands = vec![vec!["a".into()], vec!["b".into(), "c".into()]];
+
+        let mut flat_c = mk_step("flat_c", &[]);
+        flat_c.command = vec!["a".into(), "b".into(), "c".into()];
+
+        assert_eq!(
+            split_a.cache_command_tokens(),
+            vec!["__sumex_commands_v1__", "2", "a", "b", "1", "c"]
+        );
+        assert_eq!(
+            split_b.cache_command_tokens(),
+            vec!["__sumex_commands_v1__", "1", "a", "2", "b", "c"]
+        );
+        assert_ne!(
+            split_a.cache_command_tokens(),
+            split_b.cache_command_tokens()
+        );
+        assert_ne!(
+            split_a.cache_command_tokens(),
+            flat_c.cache_command_tokens()
+        );
+
+        // 5. Multi-command rejects empty inner vectors, blank argv[0], and NUL bytes in args.
+        for bad_cmds in [
+            vec![vec![]],
+            vec![vec!["true".into()], vec![]],
+            vec![vec!["  \t".into()]],
+        ] {
+            let mut s = mk_step("bad_multi", &[]);
+            s.command.clear();
+            s.commands = bad_cmds;
+            let err = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-multi".into(),
+                steps: vec![s],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                DagError::EmptyCommand { ref step } if step == "bad_multi"
+            ));
+        }
+
+        let mut nul_single = mk_step("nul_single", &[]);
+        nul_single.command = vec!["echo".into(), "bad\0arg".into()];
+        assert!(matches!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "nul-single".into(),
+                steps: vec![nul_single],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .unwrap_err(),
+            DagError::InvalidCommandArg { ref step } if step == "nul_single"
+        ));
+
+        let mut nul_multi = mk_step("nul_multi", &[]);
+        nul_multi.command.clear();
+        nul_multi.commands = vec![vec!["true".into()], vec!["echo".into(), "bad\0arg".into()]];
+        assert!(matches!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "nul-multi".into(),
+                steps: vec![nul_multi],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .unwrap_err(),
+            DagError::InvalidCommandArg { ref step } if step == "nul_multi"
+        ));
+
+        // 6. Static env validation rejects empty, whitespace, '=', NUL in keys, and NUL in values.
+        for (bad_k, bad_v, expected_reason) in [
+            ("", "1", "empty"),
+            ("   ", "1", "whitespace"),
+            ("FOO BAR", "1", "whitespace"),
+            ("FOO=BAR", "1", "'='"),
+            ("FOO\0BAR", "1", "NUL"),
+            ("GOOD_KEY", "bad\0val", "NUL"),
+        ] {
+            let mut s = mk_step("bad_env", &[]);
+            s.env.insert(bad_k.into(), bad_v.into());
+            let err = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-env".into(),
+                steps: vec![s],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DagError::InvalidEnv { ref step, ref key, reason }
+                    if step == "bad_env" && key == bad_k && reason.contains(expected_reason)
+                ),
+                "expected InvalidEnv containing {expected_reason} for ({bad_k:?}, {bad_v:?}), got {err:?}"
+            );
+        }
     }
 }
