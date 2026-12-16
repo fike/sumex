@@ -94,7 +94,7 @@ impl SecretVault {
         let mut secrets: HashMap<String, SecretString> = HashMap::new();
 
         if let Some(path) = secrets_file {
-            let raw = std::fs::read_to_string(path)?;
+            let raw = Zeroizing::new(std::fs::read_to_string(path)?);
             let map: HashMap<String, String> = serde_json::from_str(&raw).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -129,7 +129,7 @@ impl SecretVault {
     pub fn redact_str(&self, input: &str) -> String {
         static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
             crate::compile_static_regex(
-                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:[ \t\r\n]*[A-Za-z0-9+/=]+)*)",
             )
         });
         static GH_PAT_RE: LazyLock<Regex> =
@@ -154,23 +154,23 @@ impl SecretVault {
 
         let mut ranges: Vec<(usize, usize)> = Vec::new();
 
-        let mut vals: Vec<&str> = self
+        for val in self
             .secrets
             .values()
             .map(SecretString::expose)
             .filter(|v| v.len() >= 4)
-            .collect();
-        if !vals.is_empty() {
-            vals.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
-            let alternation = vals
-                .into_iter()
-                .map(regex::escape)
-                .collect::<Vec<_>>()
-                .join("|");
-            if let Ok(re) = Regex::new(&alternation) {
-                for m in re.find_iter(input) {
-                    if !inside_marker(m.start(), m.end()) {
-                        ranges.push((m.start(), m.end()));
+        {
+            let Some(first) = input.find(val) else {
+                continue;
+            };
+            if let Some(after_first) = input.get(first..) {
+                for (rel, _) in after_first.char_indices() {
+                    let start = first + rel;
+                    if input.get(start..).is_some_and(|s| s.starts_with(val)) {
+                        let end = start + val.len();
+                        if !inside_marker(start, end) {
+                            ranges.push((start, end));
+                        }
                     }
                 }
             }
@@ -402,5 +402,57 @@ mod tests {
             vault.redact_str(&format!("bearer={raw_tok}")),
             "bearer=[REDACTED_BY_SUMEX]"
         );
+    }
+
+    #[test]
+    fn issue_164_redacts_overlapping_truncated_pem_and_many_secrets() {
+        let mut vault = SecretVault::new();
+        vault.insert("A", "abcd1234");
+        vault.insert("B", "1234wxyz");
+        vault.insert("SELF", "ababa");
+        vault.insert("UTF8", "éaéa");
+        vault.insert("MIN4", "sec4");
+
+        assert_eq!(
+            vault.redact_str("tok=abcd1234wxyz min=sec4"),
+            "tok=[REDACTED_BY_SUMEX] min=[REDACTED_BY_SUMEX]"
+        );
+        assert_eq!(
+            vault.redact_str("self=abababa mid=xababax"),
+            "self=[REDACTED_BY_SUMEX] mid=x[REDACTED_BY_SUMEX]x"
+        );
+        assert_eq!(vault.redact_str("u=éaéaéa"), "u=[REDACTED_BY_SUMEX]");
+
+        // Large secret count that exceeds regex NFA size limits must still redact every entry.
+        let mut large_vault = SecretVault::new();
+        let pad = "q".repeat(80);
+        for i in 0..15_000 {
+            large_vault.insert(format!("K{i}"), format!("huge_secret_{i:05}_{pad}"));
+        }
+        let first = format!("huge_secret_{:05}_{pad}", 0);
+        let last = format!("huge_secret_{:05}_{pad}", 14_999);
+        assert_eq!(
+            large_vault.redact_str(&format!("a={first} b={last}")),
+            "a=[REDACTED_BY_SUMEX] b=[REDACTED_BY_SUMEX]"
+        );
+
+        // Truncated PEM private key blocks (EOF after base64, before log text, header-only).
+        let trunc_eof = format!(
+            "key=-----BEGIN {}PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234/abc+def=",
+            "RSA "
+        );
+        assert_eq!(vault.redact_str(&trunc_eof), "key=[REDACTED_BY_SUMEX]");
+
+        let trunc_before_log = format!(
+            "pem=-----BEGIN {}PRIVATE KEY-----\nMIIEvQIBADAN\nBgkqhki=\n[INFO] done",
+            ""
+        );
+        assert_eq!(
+            vault.redact_str(&trunc_before_log),
+            "pem=[REDACTED_BY_SUMEX]\n[INFO] done"
+        );
+
+        let trunc_hdr_only = format!("hdr=-----BEGIN {}PRIVATE KEY-----", "EC ");
+        assert_eq!(vault.redact_str(&trunc_hdr_only), "hdr=[REDACTED_BY_SUMEX]");
     }
 }
