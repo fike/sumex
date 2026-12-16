@@ -604,7 +604,9 @@ impl SumexEngine {
                 if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
                     continue;
                 }
-                let step = dag.step_by_id(&step_id).unwrap().clone();
+                let Some(step) = dag.step_by_id(&step_id).cloned() else {
+                    continue;
+                };
                 let upstream_inputs = dag.upstream_interface_inputs(&step.id);
                 let resolved_env = sumex_runner::resolve_allowlisted_env(&step);
                 let cache_command = step.cache_command_tokens();

@@ -103,7 +103,11 @@ impl CronField {
             let mut v = start;
             while v <= end {
                 let normalized = if wrap_seven_to_zero && v == 7 { 0 } else { v };
-                allowed[(normalized - min) as usize] = true;
+                if let Some(slot) = normalized.checked_sub(min).map(usize::from)
+                    && let Some(entry) = allowed.get_mut(slot)
+                {
+                    *entry = true;
+                }
                 match v.checked_add(step) {
                     Some(next) if next > v => v = next,
                     _ => break,
@@ -145,18 +149,18 @@ impl CronSchedule {
     /// Parses a 5-field UTC cron expression (e.g. `*/15 3 * * 1-5`).
     pub fn parse(expr: &str) -> Result<Self> {
         let fields: Vec<&str> = expr.split_whitespace().collect();
-        if fields.len() != 5 {
+        let [minute_raw, hour_raw, dom_raw, month_raw, dow_raw] = fields.as_slice() else {
             anyhow::bail!(
                 "expected 5-field cron expression ('min hour dom month dow'), got {}",
                 fields.len()
             );
-        }
+        };
         Ok(Self {
-            minute: CronField::parse(fields[0], 0, 59, false)?,
-            hour: CronField::parse(fields[1], 0, 23, false)?,
-            day_of_month: CronField::parse(fields[2], 1, 31, false)?,
-            month: CronField::parse(fields[3], 1, 12, false)?,
-            day_of_week: CronField::parse(fields[4], 0, 6, true)?,
+            minute: CronField::parse(minute_raw, 0, 59, false)?,
+            hour: CronField::parse(hour_raw, 0, 23, false)?,
+            day_of_month: CronField::parse(dom_raw, 1, 31, false)?,
+            month: CronField::parse(month_raw, 1, 12, false)?,
+            day_of_week: CronField::parse(dow_raw, 0, 6, true)?,
         })
     }
 

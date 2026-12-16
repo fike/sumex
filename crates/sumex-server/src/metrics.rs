@@ -112,9 +112,9 @@ impl FixedHistogram {
         if !value.is_finite() || value < 0.0 {
             return;
         }
-        for (idx, &bound) in self.bounds.iter().enumerate() {
-            if value <= bound {
-                self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        for (bound, bucket) in self.bounds.iter().zip(self.buckets.iter()) {
+            if value <= *bound {
+                bucket.fetch_add(1, Ordering::Relaxed);
                 break;
             }
         }
@@ -129,9 +129,9 @@ impl FixedHistogram {
     pub fn snapshot(&self) -> (Vec<(f64, u64)>, u64, f64) {
         let mut cumulative = 0u64;
         let mut out = Vec::with_capacity(self.bounds.len());
-        for (idx, &bound) in self.bounds.iter().enumerate() {
-            cumulative += self.buckets[idx].load(Ordering::Relaxed);
-            out.push((bound, cumulative));
+        for (bound, bucket) in self.bounds.iter().zip(self.buckets.iter()) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            out.push((*bound, cumulative));
         }
         let total = self.count.load(Ordering::Relaxed);
         let sum = f64::from_bits(self.sum_bits.load(Ordering::Relaxed));

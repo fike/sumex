@@ -206,9 +206,12 @@ impl ConsistentHashRing {
 
 fn ring_hash(key: &str) -> u64 {
     let digest = Sha256::digest(key.as_bytes());
-    u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    let bytes = digest
+        .as_slice()
+        .first_chunk::<8>()
+        .copied()
+        .unwrap_or([0u8; 8]);
+    u64::from_be_bytes(bytes)
 }
 
 /// CPU and memory demand declared by a `StepSpec` for weighted cluster scheduling.
@@ -3247,25 +3250,31 @@ impl K8sSandboxPoolRunner {
                     .json()
                     .await
                     .map_err(|e| RunnerError::Remote(format!("decode SandboxClaim JSON: {e}")))?;
-                let is_ready = doc["status"]["conditions"]
-                    .as_array()
+                let is_ready = doc
+                    .pointer("/status/conditions")
+                    .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter().any(|c| {
-                            c["type"].as_str() == Some("Ready")
-                                && c["status"].as_str() == Some("True")
+                            c.get("type").and_then(|v| v.as_str()) == Some("Ready")
+                                && c.get("status").and_then(|v| v.as_str()) == Some("True")
                         })
                     })
                     .unwrap_or(false);
 
                 if is_ready {
-                    let sb_name = doc["status"]["sandbox"]["name"]
-                        .as_str()
+                    let sb_name = doc
+                        .pointer("/status/sandbox/name")
+                        .and_then(|v| v.as_str())
                         .unwrap_or(claim_name)
                         .to_string();
-                    if let Some(ip) = doc["status"]["sandbox"]["podIPs"]
-                        .as_array()
+                    if let Some(ip) = doc
+                        .pointer("/status/sandbox/podIPs")
+                        .and_then(|v| v.as_array())
                         .and_then(|ips| ips.first())
-                        .and_then(|v| v.as_str().or_else(|| v["ip"].as_str()))
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("ip").and_then(|ip| ip.as_str()))
+                        })
                         && !ip.is_empty()
                     {
                         return Ok((sb_name, ip.to_string()));
@@ -3322,8 +3331,9 @@ impl K8sSandboxPoolRunner {
             .json()
             .await
             .map_err(|e| RunnerError::Remote(format!("decode pod JSON: {e}")))?;
-        Ok(doc["status"]["podIP"]
-            .as_str()
+        Ok(doc
+            .pointer("/status/podIP")
+            .and_then(|v| v.as_str())
             .filter(|ip| !ip.is_empty())
             .map(ToString::to_string))
     }

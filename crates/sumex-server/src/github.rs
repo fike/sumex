@@ -232,8 +232,7 @@ pub fn build_check_run_annotations(
 }
 
 fn has_windows_drive_prefix(raw: &str) -> bool {
-    let b = raw.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    matches!(raw.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
 }
 
 fn clean_safe_rel_segments(raw: &str) -> Option<String> {
@@ -328,7 +327,13 @@ impl GitHubPoller {
             .user_agent("sumex-ci/0.1.0")
             .timeout(Duration::from_secs(15))
             .build()
-            .expect("reqwest client");
+            .unwrap_or_else(|err| {
+                warn!(
+                    error = %err,
+                    "failed to configure reqwest client; falling back to default client"
+                );
+                reqwest::Client::new()
+            });
         let loaded_cursors = config
             .state_path
             .as_deref()
@@ -1114,7 +1119,7 @@ impl GitHubPoller {
                 &format!("Sumex CI — Running PR #{}", pr.number),
                 &format!(
                     "Executing Pre-PR pipeline on `{}`...",
-                    &pr.head.sha[..pr.head.sha.len().min(12)]
+                    utf8_prefix(&pr.head.sha, 12)
                 ),
             )
             .await;
@@ -1325,7 +1330,7 @@ impl GitHubPoller {
                 &format!("Sumex CI/CD — Running `{branch}`"),
                 &format!(
                     "Executing pre_pr + post_merge stages on `{}`...",
-                    &sha[..sha.len().min(12)]
+                    utf8_prefix(sha, 12)
                 ),
             )
             .await;
@@ -2088,8 +2093,13 @@ impl GitHubPoller {
             "context": context,
             "description": description,
         });
-        if let Some(turl) = target_url {
-            body["target_url"] = serde_json::Value::String(turl.to_string());
+        if let Some(turl) = target_url
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert(
+                "target_url".to_string(),
+                serde_json::Value::String(turl.to_string()),
+            );
         }
 
         let mut req = self
@@ -2152,8 +2162,8 @@ impl GitHubPoller {
         ));
         md.push_str(&format!(
             "- **Commit:** `{}` | **Virtual Tree:** `{}`\n",
-            &res.base_commit[..res.base_commit.len().min(12)],
-            &res.virtual_tree_hash[..res.virtual_tree_hash.len().min(24)]
+            utf8_prefix(&res.base_commit, 12),
+            utf8_prefix(&res.virtual_tree_hash, 24)
         ));
         md.push_str(&format!(
             "- **Policy:** `{:?}` (Risk: `{:?}`) | **SLSA Provenance v1:** `{}`\n\n",
@@ -2260,7 +2270,7 @@ impl GitHubPoller {
         md.push_str("| :--- | :---: | :--- | ---: | :---: | :--- |\n");
         for s in &res.steps {
             let sicon = if s.state == "PASSED" { "✅" } else { "❌" };
-            let short_hash = &s.raw_log_cas_hash[..s.raw_log_cas_hash.len().min(19)];
+            let short_hash = utf8_prefix(&s.raw_log_cas_hash, 19);
             md.push_str(&format!(
                 "| `{}` | {} `{}` | `{}` | `{} ms` | `{}` | `{}` |\n",
                 s.step_id, sicon, s.state, s.cache_hit, s.duration_ms, s.exit_code, short_hash
@@ -2478,11 +2488,19 @@ impl GitHubPoller {
             "status": params.status,
             "output": clamp_check_run_output(params.output),
         });
-        if let Some(conc) = params.conclusion {
-            body["conclusion"] = serde_json::Value::String(conc.to_string());
-        }
-        if let Some(durl) = params.details_url {
-            body["details_url"] = serde_json::Value::String(durl.to_string());
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(conc) = params.conclusion {
+                obj.insert(
+                    "conclusion".to_string(),
+                    serde_json::Value::String(conc.to_string()),
+                );
+            }
+            if let Some(durl) = params.details_url {
+                obj.insert(
+                    "details_url".to_string(),
+                    serde_json::Value::String(durl.to_string()),
+                );
+            }
         }
         let mut req = self
             .http
@@ -2526,11 +2544,19 @@ impl GitHubPoller {
             "status": patch.status,
             "output": clamp_check_run_output(patch.output),
         });
-        if let Some(conc) = patch.conclusion {
-            body["conclusion"] = serde_json::Value::String(conc.to_string());
-        }
-        if let Some(durl) = patch.details_url {
-            body["details_url"] = serde_json::Value::String(durl.to_string());
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(conc) = patch.conclusion {
+                obj.insert(
+                    "conclusion".to_string(),
+                    serde_json::Value::String(conc.to_string()),
+                );
+            }
+            if let Some(durl) = patch.details_url {
+                obj.insert(
+                    "details_url".to_string(),
+                    serde_json::Value::String(durl.to_string()),
+                );
+            }
         }
         let mut req = self
             .http
@@ -2835,8 +2861,13 @@ impl GitHubPoller {
             "summary": truncate(&summary, 60000),
             "text": truncate(evidence_md, 60000),
         });
-        if !annotations.is_empty() {
-            output["annotations"] = serde_json::Value::Array(annotations);
+        if !annotations.is_empty()
+            && let Some(obj) = output.as_object_mut()
+        {
+            obj.insert(
+                "annotations".to_string(),
+                serde_json::Value::Array(annotations),
+            );
         }
         let durl = self.details_url_for(Some(&res.run_id), None);
         self.complete_check_run_inner(CompleteCheckRunParams {
@@ -3057,13 +3088,11 @@ fn parse_next_link(headers: &reqwest::header::HeaderMap, api_base: &str) -> Opti
             continue;
         };
         let mut rest = raw;
-        while let Some(lt) = rest.find('<') {
-            let after_lt = &rest[lt + 1..];
-            let Some(gt) = after_lt.find('>') else {
+        while let Some((_, after_lt)) = rest.split_once('<') {
+            let Some((raw_target_part, after_gt)) = after_lt.split_once('>') else {
                 break;
             };
-            let raw_target = after_lt[..gt].trim();
-            let after_gt = &after_lt[gt + 1..];
+            let raw_target = raw_target_part.trim();
             let mut in_quotes: Option<char> = None;
             let mut split_idx = after_gt.len();
             for (i, ch) in after_gt.char_indices() {
@@ -3078,12 +3107,17 @@ fn parse_next_link(headers: &reqwest::header::HeaderMap, api_base: &str) -> Opti
                     None => {}
                 }
             }
-            let params = &after_gt[..split_idx];
-            rest = if split_idx < after_gt.len() {
-                &after_gt[split_idx + 1..]
-            } else {
-                ""
+            let (params, remainder) = match after_gt.get(..split_idx) {
+                Some(p) => (
+                    p,
+                    after_gt
+                        .get(split_idx..)
+                        .and_then(|s| s.strip_prefix(','))
+                        .unwrap_or(""),
+                ),
+                None => (after_gt, ""),
             };
+            rest = remainder;
             let has_rel_next = params.split(';').any(|p| {
                 let Some((k, v)) = p.split_once('=') else {
                     return false;
@@ -3307,15 +3341,11 @@ fn format_console_log_section(raw_clean_log: &str, max_bytes: usize) -> String {
         raw_clean_log.to_string()
     } else {
         let head_budget = (max_bytes / 4).max(256);
-        let mut head_end = head_budget.min(raw_clean_log.len());
-        while head_end > 0 && !raw_clean_log.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        let tail_budget = max_bytes.saturating_sub(head_end + 140);
+        let head_part = utf8_prefix(raw_clean_log, head_budget);
+        let tail_budget = max_bytes.saturating_sub(head_part.len() + 140);
         let tail_part = truncate_tail_utf8(raw_clean_log, tail_budget);
         format!(
-            "{}\n\n... [truncated in the middle: total {byte_len} bytes / {line_count} lines — showing head and tail] ...\n\n{tail_part}",
-            &raw_clean_log[..head_end]
+            "{head_part}\n\n... [truncated in the middle: total {byte_len} bytes / {line_count} lines — showing head and tail] ...\n\n{tail_part}"
         )
     };
 
@@ -3459,8 +3489,10 @@ fn build_step_check_output(
     });
     if let Some(report) = diag_opt {
         let anns = build_check_run_annotations(std::slice::from_ref(report));
-        if !anns.is_empty() {
-            out["annotations"] = serde_json::Value::Array(anns);
+        if !anns.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("annotations".to_string(), serde_json::Value::Array(anns));
         }
     }
     out
@@ -3604,20 +3636,23 @@ fn sanitize_error_text(
     let prefix = "x-access-token:";
     let replacement = "x-access-token:[REDACTED]";
     let mut search_from = 0;
-    while let Some(rel) = cleaned[search_from..].to_ascii_lowercase().find(prefix) {
+    while let Some(tail) = cleaned.get(search_from..)
+        && let Some(rel) = tail.to_ascii_lowercase().find(prefix)
+    {
         let idx = search_from + rel;
         let tok_start = idx + prefix.len();
-        if cleaned[tok_start..].starts_with("[REDACTED]") {
+        let after_prefix = cleaned.get(tok_start..).unwrap_or("");
+        if after_prefix.starts_with("[REDACTED]") {
             search_from = tok_start + "[REDACTED]".len();
             continue;
         }
-        let end_rel = cleaned[tok_start..]
+        let end_rel = after_prefix
             .find(|c: char| {
                 c == '@'
                     || c.is_whitespace()
                     || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>' | '`')
             })
-            .unwrap_or_else(|| cleaned[tok_start..].len());
+            .unwrap_or(after_prefix.len());
         let end = tok_start + end_rel;
         cleaned.replace_range(idx..end, replacement);
         search_from = idx + replacement.len();
@@ -3773,7 +3808,7 @@ struct StickyRunEntry {
 }
 
 fn sticky_entry_for_run_result(res: &crate::engine::RunResult) -> StickyRunEntry {
-    let short_commit = &res.base_commit[..res.base_commit.len().min(12)];
+    let short_commit = utf8_prefix(&res.base_commit, 12);
     let summary = if res.state == "PASSED" {
         if res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired {
             if res.policy.violations.is_empty() {
@@ -3815,9 +3850,10 @@ fn encode_sticky_head_tag(entry: &StickyRunEntry) -> String {
 
 fn strip_history_block(body: &str) -> &str {
     if let Some(start) = body.rfind(STICKY_HISTORY_START)
-        && body[start..].contains(STICKY_HISTORY_END)
+        && let Some(tail) = body.get(start..)
+        && tail.contains(STICKY_HISTORY_END)
     {
-        return body[..start].trim_end();
+        return body.get(..start).unwrap_or("").trim_end();
     }
     body
 }
@@ -3827,10 +3863,10 @@ fn strip_markdown_code(raw: &str) -> String {
 }
 
 fn extract_state_token(cell: &str) -> String {
-    if let Some(start) = cell.find('`')
-        && let Some(end) = cell[start + 1..].find('`')
+    if let Some((_, after_open)) = cell.split_once('`')
+        && let Some((inside, _)) = after_open.split_once('`')
     {
-        return cell[start + 1..start + 1 + end].trim().to_string();
+        return inside.trim().to_string();
     }
     cell.split_whitespace()
         .find(|w| w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
@@ -3861,10 +3897,10 @@ fn parse_sticky_head_entry(comment_body: &str) -> Option<StickyRunEntry> {
         let trimmed = line.trim();
         if state.is_none()
             && trimmed.starts_with("### ")
-            && let Some(open) = trimmed.rfind("(`")
-            && let Some(close) = trimmed[open + 2..].find("`)")
+            && let Some((_, after_open)) = trimmed.rsplit_once("(`")
+            && let Some((inside, _)) = after_open.split_once("`)")
         {
-            state = Some(trimmed[open + 2..open + 2 + close].trim().to_string());
+            state = Some(inside.trim().to_string());
         }
         if let Some(rest) = trimmed.strip_prefix("- **Run ID:**")
             && let Some(val) = rest.split('`').nth(1)
@@ -3919,14 +3955,12 @@ fn split_unescaped_pipes(line: &str) -> Vec<String> {
 }
 
 fn parse_sticky_history(comment_body: &str) -> Vec<StickyRunEntry> {
-    let Some(start) = comment_body.rfind(STICKY_HISTORY_START) else {
+    let Some((_, after_start)) = comment_body.rsplit_once(STICKY_HISTORY_START) else {
         return Vec::new();
     };
-    let after_start = &comment_body[start + STICKY_HISTORY_START.len()..];
-    let Some(end_rel) = after_start.find(STICKY_HISTORY_END) else {
+    let Some((section, _)) = after_start.split_once(STICKY_HISTORY_END) else {
         return Vec::new();
     };
-    let section = &after_start[..end_rel];
     let mut entries = Vec::new();
     for line in section.lines() {
         let trimmed = line.trim();
@@ -3934,20 +3968,20 @@ fn parse_sticky_history(comment_body: &str) -> Vec<StickyRunEntry> {
             continue;
         }
         let cells = split_unescaped_pipes(trimmed);
-        if cells.len() < 6 {
+        let [c0, c1, c2, c3, c4, c5, ..] = cells.as_slice() else {
             continue;
-        }
-        let c0 = cells[0].trim();
+        };
+        let c0 = c0.trim();
         if c0 == "Commit" || c0.starts_with(":---") || c0.starts_with("---") {
             continue;
         }
         entries.push(StickyRunEntry {
             commit_sha: strip_markdown_code(c0),
-            state: extract_state_token(cells[1].trim()),
-            policy: strip_markdown_code(cells[2].trim()),
-            summary: unescape_table_cell(cells[3].trim()),
-            duration: strip_markdown_code(cells[4].trim()),
-            run_id: strip_markdown_code(cells[5].trim()),
+            state: extract_state_token(c1.trim()),
+            policy: strip_markdown_code(c2.trim()),
+            summary: unescape_table_cell(c3.trim()),
+            duration: strip_markdown_code(c4.trim()),
+            run_id: strip_markdown_code(c5.trim()),
         });
     }
     entries
@@ -4068,8 +4102,7 @@ fn compact_head_log_evidence(head_md: &str) -> String {
     if fits_pr_comment_limit(head_md) {
         return head_md.to_string();
     }
-    if let Some(idx) = head_md.find("\n#### Log Evidence") {
-        let prefix = &head_md[..idx];
+    if let Some((prefix, _)) = head_md.split_once("\n#### Log Evidence") {
         let note = "\n#### Log Evidence (extracted from SHA-256 CAS)\n\n_Omitted to fit GitHub's 65,536-character PR comment limit; inspect full step logs in CAS or Check Runs._\n";
         let candidate = format!("{prefix}{note}");
         if fits_pr_comment_limit(&candidate) {
@@ -4125,7 +4158,7 @@ fn compose_sticky_pr_comment(existing_comment_body: Option<&str>, new_head_md: &
 }
 
 fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
-    let short_sha = &sha[..sha.len().min(12)];
+    let short_sha = utf8_prefix(sha, 12);
     let summary_line = full_err
         .lines()
         .find(|l| !l.trim().is_empty())
@@ -4241,18 +4274,15 @@ fn format_diagnostic_bullet(
 fn tail_non_empty_lines(raw: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    lines.get(start..).unwrap_or_default().join("\n")
 }
 
 fn truncate_tail_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
-    let mut idx = s.len() - max_bytes;
-    while !s.is_char_boundary(idx) && idx < s.len() {
-        idx += 1;
-    }
-    &s[idx..]
+    let idx = s.ceil_char_boundary(s.len().saturating_sub(max_bytes));
+    s.get(idx..).unwrap_or("")
 }
 
 fn human_review_reason(res: &crate::engine::RunResult) -> String {
@@ -4421,6 +4451,11 @@ fn clamp_check_run_output(mut output: serde_json::Value) -> serde_json::Value {
     output
 }
 
+fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let end = s.floor_char_boundary(max_bytes);
+    s.get(..end).unwrap_or("")
+}
+
 fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         return s.to_string();
@@ -4429,13 +4464,7 @@ fn truncate(s: &str, max_len: usize) -> String {
         return s.chars().take(max_len).collect();
     }
     let limit = max_len.saturating_sub(3);
-    let end = s
-        .char_indices()
-        .take_while(|(idx, ch)| idx + ch.len_utf8() <= limit)
-        .map(|(idx, ch)| idx + ch.len_utf8())
-        .last()
-        .unwrap_or(0);
-    format!("{}...", &s[..end])
+    format!("{}...", utf8_prefix(s, limit))
 }
 
 fn is_safe_git_rev(rev: &str) -> bool {
@@ -9751,9 +9780,9 @@ export default definePipeline({
         let history = parse_sticky_history(body);
         assert_eq!(history.len(), 3, "history={history:?}");
         assert_eq!(history[0].state, "BLOCKED_BY_POLICY");
-        assert_eq!(history[0].commit_sha, block_sha[..12]);
+        assert_eq!(history[0].commit_sha, utf8_prefix(&block_sha, 12));
         assert_eq!(history[1].state, "FAILED");
-        assert_eq!(history[1].commit_sha, fail_sha[..12]);
+        assert_eq!(history[1].commit_sha, utf8_prefix(&fail_sha, 12));
         assert_eq!(history[2].state, "RUNNER_ERROR");
         assert_eq!(history[2].commit_sha, "deadbeefdead");
     }
