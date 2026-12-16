@@ -41,6 +41,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--repo-root` | `SUMEX_REPO_ROOT` | `None` | Base repository workspace root |
 | `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token protecting all non-`/healthz` HTTP/SSE/MCP routes and all gRPC services (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`) |
 | `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Optional JSON secret map scrubbed by `SecretVault` alongside any `SUMEX_SECRET_<NAME>` host environment variables |
+| `--otlp-endpoint` | `SUMEX_OTLP_ENDPOINT` | `None` | Optional OTLP HTTP base endpoint for exporting OpenTelemetry metrics to `<endpoint>/v1/metrics` |
 | `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS & action cache garbage collection interval in seconds (`0` disables) |
 | `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before periodic GC prunes unreferenced artifacts (7 days) |
 | `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Pipeline cron/interval scheduler tick period in seconds (`0` disables) |
@@ -148,7 +149,9 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/github/status` | `GET` | Yes | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
 | `/scheduler/status` | `GET` | Yes | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
 | `/cluster/status` | `GET` | Yes | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
-| `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, and diagnostics JSON *(in `v0.1.0`, SQLite `runs` returns empty `provenance_cas_hash` and `eval_verdicts`; persistence tracked in [`#65`](https://github.com/fike/sumex/issues/65))* |
+| `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/token/vCPU/latency/compression/convergence metrics and persistent SQLite FinOps gauges |
+| `/finops` | `GET` | Yes | Persistent Agentic FinOps JSON summary (`?repo_id=<REPO_ID>&since_ms=<UNIX_MS>`): convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups |
+| `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, and `provenance_cas_hash` JSON |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
 | `/admin/gc` | `POST` | Yes | Triggers an immediate CAS GC pass using a 7-day (`604800 s`) retention cutoff |
 
@@ -167,6 +170,9 @@ Tools are advertised via `tools/list` (`mcp_tool_definitions`) and executed via 
   - **Advertised `tools/list` `inputSchema` (`mcp.rs:517-528`):** `required: ["run_id"]` and properties `run_id` (`string`), `step_id` (`string`), and `max_diagnostics` (`integer`, default `10`).
   - **Actual handler behavior (`mcp.rs:451-468`):** Requires `run_id` and filters stored step diagnostics by optional `step_id`. In `v0.1.0`, `dispatch_tool` does **not** read or apply the `max_diagnostics` argument (`SumexEngine` caps diagnostics per step to `10` at distillation time in `crates/sumex-server/src/engine.rs:561`; honoring MCP `max_diagnostics` and `max_tokens` is tracked in [`#68`](https://github.com/fike/sumex/issues/68)).
   - **Response (`mcp.rs:467`):** Returns `{ run_id, diagnostics }`.
+- **`get_finops`**:
+  - **Input (`mcp.rs`):** Optional `repo_id` (`string`) and `since_ms` (`integer >= 0`).
+  - **Response:** Returns persistent `FinOpsSummary` JSON (`total_runs`, `passed_runs`, `failed_runs`, `blocked_runs`, `total_sessions`, `converged_sessions`, `abandoned_sessions`, `abandonment_rate`, `avg_convergence_loops`, `total_tokens_saved`, `total_compute_vcpu_ms`, `avg_patch_to_feedback_ms`, `cache_hits_exact`, `cache_hits_ast`, `cache_misses`, `by_repo`, `by_agent`).
 
 ### 4.3 gRPC Services (`proto/sumex/v1/*.proto`)
 
@@ -189,4 +195,4 @@ Sumex enforces deterministic governance before DAG dispatch and records tamper-e
   - `SecretVault` scrubs registered secret values (`--secrets-file` and `SUMEX_SECRET_*`) plus credential patterns from stdout/stderr before persisting logs to CAS, distilling diagnostics, or posting GitHub Check Runs.
   - Emits an unsigned, content-addressed **in-toto v1 / SLSA Provenance v1.0** (`https://slsa.dev/provenance/v1`) JSON statement into CAS (`#70` tracks optional DSSE / Cosign signing) and appends SHA-256 hash-chained entries to `audit.jsonl` (verifiable via `GET /audit/verify`).
 
-*(Note on Policy & Telemetry Scope: [`#64`](https://github.com/fike/sumex/issues/64) landed `PolicyEngine` scanning of `extra_files` contents and outbound GitHub PR `git diff <base_sha>...<head_sha>` + bot/agent actor detection; OTel metrics drop into a no-op meter until [`#65`](https://github.com/fike/sumex/issues/65). See [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).)*
+*(Note on Policy & Telemetry Scope: [`#64`](https://github.com/fike/sumex/issues/64) landed `PolicyEngine` scanning of `extra_files` contents and outbound GitHub PR `git diff <base_sha>...<head_sha>` + bot/agent actor detection; [`#65`](https://github.com/fike/sumex/issues/65) wired `opentelemetry_sdk::metrics::SdkMeterProvider` with optional OTLP HTTP/protobuf export (`--otlp-endpoint`), `/metrics`, `/finops`, and persistent SQLite FinOps/`eval_verdicts` storage. See [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).)*

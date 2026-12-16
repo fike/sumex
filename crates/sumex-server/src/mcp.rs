@@ -1,8 +1,8 @@
 use crate::engine::{PatchSubmission, SumexEngine};
 use crate::github::GitHubPoller;
 use crate::scheduler::PipelineScheduler;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use futures::stream;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -38,6 +39,8 @@ pub fn build_http_router(
         .route("/github/status", get(github_status))
         .route("/scheduler/status", get(scheduler_status))
         .route("/cluster/status", get(cluster_status))
+        .route("/metrics", get(get_metrics_prometheus))
+        .route("/finops", get(get_finops_summary))
         .route("/runs/{run_id}", get(get_run_http))
         .route("/runs/{run_id}/events", get(stream_run_events_sse))
         .route("/admin/gc", post(run_gc))
@@ -120,6 +123,61 @@ async fn cluster_status(State(state): State<HttpState>) -> Json<Value> {
             Json(json!({ "enabled": true, "cluster": snap }))
         }
         None => Json(json!({ "enabled": false })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FinOpsQuery {
+    repo_id: Option<String>,
+    since_ms: Option<i64>,
+}
+
+async fn get_metrics_prometheus(State(state): State<HttpState>) -> Response {
+    match state.engine.render_prometheus_metrics().await {
+        Ok(body) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_finops_summary(
+    State(state): State<HttpState>,
+    query: Result<Query<FinOpsQuery>, QueryRejection>,
+) -> Response {
+    let Query(q) = match query {
+        Ok(q) => q,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid query parameters: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    if let Some(since) = q.since_ms
+        && since < 0
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "since_ms must be a non-negative integer" })),
+        )
+            .into_response();
+    }
+    let repo_id = q
+        .repo_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state.engine.finops_summary(repo_id, q.since_ms).await {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -790,6 +848,27 @@ async fn dispatch_tool(
                 .collect();
             Ok(json!({ "run_id": run_id, "diagnostics": diags }))
         }
+        "get_finops" => {
+            let repo_id = optional_str_arg(args_obj, "repo_id")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let since_ms = match args_obj.get("since_ms") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v.as_i64().filter(|&n| n >= 0).ok_or_else(|| {
+                        ToolDispatchError::InvalidParams(
+                            "since_ms must be a non-negative integer".into(),
+                        )
+                    })?;
+                    Some(raw)
+                }
+            };
+            let summary = engine
+                .finops_summary(repo_id, since_ms)
+                .await
+                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?;
+            serde_json::to_value(&summary).map_err(|e| ToolDispatchError::Execution(e.to_string()))
+        }
         other => Err(ToolDispatchError::InvalidParams(format!(
             "unknown MCP tool: {other}"
         ))),
@@ -869,6 +948,17 @@ fn mcp_tool_definitions() -> Value {
                     "run_id": { "type": "string" },
                     "step_id": { "type": "string" },
                     "max_diagnostics": { "type": "integer", "default": 10 }
+                }
+            }
+        },
+        {
+            "name": "get_finops",
+            "description": "Retrieve persistent Agentic FinOps metrics including session convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_id": { "type": "string" },
+                    "since_ms": { "type": "integer", "minimum": 0 }
                 }
             }
         }
@@ -1504,6 +1594,8 @@ export default definePipeline({
             ("GET", "/github/status", None),
             ("GET", "/scheduler/status", None),
             ("GET", "/cluster/status", None),
+            ("GET", "/metrics", None),
+            ("GET", "/finops", None),
             ("GET", "/runs/run_missing", None),
             ("GET", "/runs/run_missing/events", None),
             ("POST", "/admin/gc", None),
@@ -2110,5 +2202,305 @@ export default definePipeline({
         }
         assert_eq!(live_json["state"], "PASSED");
         assert_eq!(replay_json["state"], "PASSED");
+    }
+
+    #[tokio::test]
+    async fn issue_65_metrics_and_finops_endpoints_and_mcp_tool_persist_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cas = CasStore::open(&data_dir).await.unwrap();
+        let audit = AuditLog::open(data_dir.join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("finops-tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let app = build_http_router(engine, None, None);
+
+        // Unauthorized /metrics and /finops return 401
+        for path in ["/metrics", "/finops"] {
+            let unauth = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Invalid /finops query parameters return 400
+        for bad_q in ["/finops?since_ms=abc", "/finops?since_ms=-5"] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::get(bad_q)
+                        .header("authorization", "Bearer finops-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                bad.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_q}"
+            );
+        }
+
+        let fail_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "http-finops",
+  steps: [step("check", { command: ["sh", "-c", "echo 'error[E0308]: fail' >&2; exit 1"], resources: { vcpus: 2 } })]
+});"#;
+        let pass_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "http-finops",
+  steps: [step("check", { command: ["sh", "-c", "echo ok"], resources: { vcpus: 2 } })]
+});"#;
+
+        // 1. Submit failing patch on repo-one (session s-http) + passing patch on repo-one + blocked on repo-two
+        for (id, repo, pipe, model, sid) in [
+            (1, "org/repo-one", fail_pipeline, "claude-sonnet", "s-http"),
+            (2, "org/repo-one", pass_pipeline, "claude-sonnet", "s-http"),
+            (3, "org/repo-two", pass_pipeline, "gpt-5", "s-other"),
+        ] {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_patch",
+                    "arguments": {
+                        "repo_id": repo,
+                        "base_commit": "HEAD",
+                        "unified_diff": if id == 3 {
+                            format!("diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+{}{}\n", "ghp_", "x".repeat(36))
+                        } else {
+                            String::new()
+                        },
+                        "extra_files": [{ "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": pipe }],
+                        "actor": { "agent_id": "mcp-bot", "model": model, "session_id": sid }
+                    }
+                }
+            })
+            .to_string();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::post("/mcp")
+                        .header("authorization", "Bearer finops-tok")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Verify GET /metrics content-type and Prometheus metrics
+        let m_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/metrics")
+                    .header("authorization", "Bearer finops-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        assert_eq!(
+            m_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        let m_text = String::from_utf8(
+            axum::body::to_bytes(m_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        for expected in [
+            "sumex_runs_total{state=\"PASSED\"} 1",
+            "sumex_runs_total{state=\"FAILED\"} 1",
+            "sumex_runs_total{state=\"BLOCKED_BY_POLICY\"} 1",
+            "sumex_step_cache_total{hit_kind=\"NONE\"} 2",
+            "sumex_patch_to_feedback_ms_bucket{le=\"+Inf\"} 3",
+            "sumex_distillation_compression_ratio_bucket{le=\"+Inf\"}",
+            "sumex_agent_convergence_loops_bucket{le=\"+Inf\"} 1",
+            "sumex_tokens_saved_total",
+            "sumex_compute_vcpu_ms_total",
+            "sumex_finops_abandonment_rate 0.5",
+        ] {
+            assert!(
+                m_text.contains(expected),
+                "missing '{expected}' in /metrics output:\n{m_text}"
+            );
+        }
+
+        // Verify GET /finops unfiltered and filtered by ?repo_id=
+        let f_all = app
+            .clone()
+            .oneshot(
+                Request::get("/finops")
+                    .header("authorization", "Bearer finops-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f_all.status(), StatusCode::OK);
+        let f_all_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(f_all.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f_all_json["total_runs"], 3);
+        assert_eq!(f_all_json["converged_sessions"], 1);
+        assert_eq!(f_all_json["abandoned_sessions"], 1);
+        assert_eq!(f_all_json["by_repo"].as_array().unwrap().len(), 2);
+        assert_eq!(f_all_json["by_agent"].as_array().unwrap().len(), 2);
+
+        let f_repo = app
+            .clone()
+            .oneshot(
+                Request::get("/finops?repo_id=org/repo-one")
+                    .header("authorization", "Bearer finops-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f_repo.status(), StatusCode::OK);
+        let f_repo_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(f_repo.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f_repo_json["total_runs"], 2);
+        assert_eq!(f_repo_json["abandonment_rate"], 0.0);
+
+        // Verify MCP `get_finops` tool + invalid since_ms validation
+        let mcp_finops_body = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "get_finops", "arguments": { "repo_id": "org/repo-one" } }
+        })
+        .to_string();
+        let mcp_finops = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer finops-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(mcp_finops_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_finops.status(), StatusCode::OK);
+        let mcp_finops_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(mcp_finops.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mcp_finops_json["result"]["structuredContent"]["total_runs"],
+            2
+        );
+
+        let mcp_bad_since = app
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer finops-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 100,
+                            "method": "tools/call",
+                            "params": { "name": "get_finops", "arguments": { "since_ms": -1 } }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mcp_bad_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(mcp_bad_since.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mcp_bad_json["error"]["code"], -32602);
+
+        // Simulate server restart: fresh SumexEngine & Router on the same SQLite DB retains /finops and /metrics totals!
+        let cas_reopened = CasStore::open(&data_dir).await.unwrap();
+        let audit_reopened = AuditLog::open(data_dir.join("audit.jsonl")).unwrap();
+        let engine_reopened = Arc::new(SumexEngine::new(
+            cas_reopened,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("finops-tok".into()),
+            audit_reopened,
+            None,
+            SecretVault::new(),
+        ));
+        let app_reopened = build_http_router(engine_reopened, None, None);
+
+        let f_reopened = app_reopened
+            .clone()
+            .oneshot(
+                Request::get("/finops")
+                    .header("authorization", "Bearer finops-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(f_reopened.status(), StatusCode::OK);
+        let f_reopened_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(f_reopened.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f_reopened_json["total_runs"], 3);
+        assert_eq!(f_reopened_json["converged_sessions"], 1);
+        assert_eq!(f_reopened_json["abandoned_sessions"], 1);
+
+        let m_reopened = app_reopened
+            .oneshot(
+                Request::get("/metrics")
+                    .header("authorization", "Bearer finops-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_reopened.status(), StatusCode::OK);
+        let m_reopened_text = String::from_utf8(
+            axum::body::to_bytes(m_reopened.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(m_reopened_text.contains("sumex_runs_total{state=\"PASSED\"} 1"));
+        assert!(m_reopened_text.contains("sumex_runs_total{state=\"FAILED\"} 1"));
+        assert!(m_reopened_text.contains("sumex_runs_total{state=\"BLOCKED_BY_POLICY\"} 1"));
+        assert!(m_reopened_text.contains("sumex_finops_abandonment_rate 0.5"));
     }
 }

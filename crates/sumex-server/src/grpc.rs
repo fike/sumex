@@ -353,6 +353,13 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                     steps_json: "[]".to_string(),
                     diagnostics_json: "[]".to_string(),
                     provenance_cas_hash: String::new(),
+                    actor_json: serde_json::to_string(&sub.actor).unwrap_or_default(),
+                    actor_id: sub.actor.identity.clone(),
+                    actor_kind: sub.actor.kind.clone(),
+                    model_name: sub.actor.model_name.clone(),
+                    session_id: sub.actor.session_id.clone(),
+                    eval_verdicts_json: "[]".to_string(),
+                    ..Default::default()
                 })
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
@@ -377,6 +384,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             let run_id_bg = run_id.clone();
             let repo_id_bg = sub.repo_id.clone();
             let base_commit_bg = sub.base_commit.clone();
+            let actor_bg = sub.actor.clone();
 
             tokio::spawn(async move {
                 {
@@ -385,7 +393,11 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 }
 
                 let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<pb::RunEvent>();
-                let exec_fut = engine.execute_patch_with_events(sub, Some(obs_tx));
+                let exec_fut = engine.execute_patch_with_events_and_id(
+                    sub,
+                    Some(obs_tx),
+                    Some(run_id_bg.clone()),
+                );
                 let forward_fut = async {
                     while let Some(mut ev) = obs_rx.recv().await {
                         ev.run_id = run_id_bg.clone();
@@ -416,26 +428,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 let (exec_res, ()) = tokio::join!(exec_fut, forward_fut);
 
                 match exec_res {
-                    Ok(mut res) => {
-                        res.run_id = run_id_bg.clone();
-                        let stored = StoredRun {
-                            run_id: res.run_id.clone(),
-                            repo_id: res.repo_id.clone(),
-                            base_commit: res.base_commit.clone(),
-                            virtual_tree_hash: res.virtual_tree_hash.clone(),
-                            state: res.state.clone(),
-                            patch_to_feedback_ms: res.patch_to_feedback_ms,
-                            policy_json: serde_json::to_string(&res.policy)
-                                .unwrap_or_else(|_| "{}".to_string()),
-                            steps_json: serde_json::to_string(&res.steps)
-                                .unwrap_or_else(|_| "[]".to_string()),
-                            diagnostics_json: serde_json::to_string(&res.diagnostics)
-                                .unwrap_or_else(|_| "[]".to_string()),
-                            provenance_cas_hash: res.provenance_cas_hash.clone(),
-                        };
-                        if let Err(e) = engine.cas.upsert_run(&stored).await {
-                            warn!(run_id = %run_id_bg, error = %e, "failed persisting async run result");
-                        }
+                    Ok(res) => {
                         let ev = run_result_to_completed_event(&res);
                         let mut guard = entry.lock().await;
                         guard.state = res.state;
@@ -450,20 +443,34 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         warn!(run_id = %run_id_bg, error = %err, "async submit_patch execution failed");
                         let elapsed_ms = unix_now_ms().saturating_sub(accepted_at_unix_ms);
                         let fail_policy = default_queued_policy();
-                        let stored = StoredRun {
-                            run_id: run_id_bg.clone(),
-                            repo_id: repo_id_bg,
-                            base_commit: base_commit_bg,
-                            virtual_tree_hash: String::new(),
-                            state: "FAILED".to_string(),
-                            patch_to_feedback_ms: elapsed_ms,
-                            policy_json: serde_json::to_string(&fail_policy)
-                                .unwrap_or_else(|_| "{}".to_string()),
-                            steps_json: "[]".to_string(),
-                            diagnostics_json: "[]".to_string(),
-                            provenance_cas_hash: String::new(),
+                        let needs_failed_row = match engine.cas.get_run(&run_id_bg).await {
+                            Ok(None) => true,
+                            Ok(Some(StoredRun { state, .. })) => state == "QUEUED",
+                            Err(_) => false,
                         };
-                        let _ = engine.cas.upsert_run(&stored).await;
+                        if needs_failed_row {
+                            let stored = StoredRun {
+                                run_id: run_id_bg.clone(),
+                                repo_id: repo_id_bg,
+                                base_commit: base_commit_bg,
+                                virtual_tree_hash: String::new(),
+                                state: "FAILED".to_string(),
+                                patch_to_feedback_ms: elapsed_ms,
+                                policy_json: serde_json::to_string(&fail_policy)
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                                steps_json: "[]".to_string(),
+                                diagnostics_json: "[]".to_string(),
+                                provenance_cas_hash: String::new(),
+                                actor_json: serde_json::to_string(&actor_bg).unwrap_or_default(),
+                                actor_id: actor_bg.identity.clone(),
+                                actor_kind: actor_bg.kind.clone(),
+                                model_name: actor_bg.model_name.clone(),
+                                session_id: actor_bg.session_id.clone(),
+                                eval_verdicts_json: "[]".to_string(),
+                                ..Default::default()
+                            };
+                            let _ = engine.cas.upsert_run(&stored).await;
+                        }
                         let ev = pb::RunEvent {
                             run_id: run_id_bg.clone(),
                             timestamp_unix_ms: unix_now_ms(),
@@ -1212,5 +1219,79 @@ export default definePipeline({{
                     if c.final_state == pb::RunState::Failed as i32
             )
         }));
+    }
+
+    #[tokio::test]
+    async fn issue_65_async_grpc_run_persists_single_finops_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine.clone());
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "grpc-finops",
+  steps: [step("ok", { command: ["echo", "hi"], resources: { vcpus: 2 } })]
+});"#;
+        let mut req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "org/grpc-async".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![pb::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: pb::file_delta::Op::Upsert as i32,
+                content: pipeline.as_bytes().to_vec(),
+                mode: 0o100644,
+            }],
+            actor: Some(pb::Actor {
+                kind: pb::actor::Kind::Agent as i32,
+                identity: "grpc-bot".into(),
+                model_name: "m-grpc".into(),
+                model_version: "1.0".into(),
+                session_id: "sess-grpc-1".into(),
+                origin_ref: "pr#42".into(),
+            }),
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: false,
+        });
+        req.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let resp = svc.submit_patch(req).await.unwrap().into_inner();
+
+        let mut s_req = Request::new(pb::StreamRunEventsRequest {
+            run_id: resp.run_id.clone(),
+            include_raw_logs: false,
+        });
+        s_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let mut stream = svc.stream_run_events(s_req).await.unwrap().into_inner();
+        while futures::StreamExt::next(&mut stream).await.is_some() {}
+
+        let summary = engine.finops_summary(None, None).await.unwrap();
+        assert_eq!(summary.total_runs, 1);
+        assert_eq!(summary.passed_runs, 1);
+        assert_eq!(summary.total_sessions, 1);
+        assert_eq!(summary.converged_sessions, 1);
+
+        let stored = engine.cas.get_run(&resp.run_id).await.unwrap().unwrap();
+        assert_eq!(stored.state, "PASSED");
+        assert_eq!(stored.actor_id, "grpc-bot");
+        assert_eq!(stored.model_name.as_deref(), Some("m-grpc"));
+        assert_eq!(stored.session_id.as_deref(), Some("sess-grpc-1"));
+        assert_eq!(stored.attempt_number, 1);
+        assert!(stored.compute_vcpu_ms >= 2);
+        assert_eq!(stored.cache_misses, 1);
     }
 }

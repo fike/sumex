@@ -65,6 +65,10 @@ struct Args {
     #[arg(long, env = "SUMEX_SECRETS_FILE")]
     secrets_file: Option<PathBuf>,
 
+    /// Optional OTLP HTTP base endpoint for exporting OpenTelemetry metrics (e.g. `http://127.0.0.1:4318`)
+    #[arg(long, env = "SUMEX_OTLP_ENDPOINT")]
+    otlp_endpoint: Option<String>,
+
     #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = RunnerBackend::Local)]
     runner: RunnerBackend,
 
@@ -488,6 +492,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
     let app_auth = load_github_app_auth(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
@@ -663,6 +668,10 @@ async fn main() -> Result<()> {
         http_addr = %args.http_addr,
         runner = runner.backend_name(),
         eval_enabled = args.eval_endpoint.is_some(),
+        otlp_enabled = args
+            .otlp_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
         github_repos = ?args.github_repos,
         data_dir = %args.data_dir.display(),
         "starting sumex-server (gRPC + MCP Streamable HTTP/SSE)"
@@ -693,6 +702,10 @@ async fn main() -> Result<()> {
         async { grpc_fut.await.map_err(anyhow::Error::from) },
         async { http_fut.await.map_err(anyhow::Error::from) }
     )?;
+
+    if let Err(e) = telemetry_guard.shutdown() {
+        tracing::warn!(error = %e, "failed to flush OpenTelemetry metrics on shutdown");
+    }
 
     Ok(())
 }
@@ -1066,5 +1079,19 @@ mod tests {
         ])
         .unwrap();
         assert!(load_github_app_auth(&missing_file).is_err());
+    }
+
+    #[test]
+    fn issue_65_parses_otlp_endpoint_flag() {
+        let default_args = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert!(default_args.otlp_endpoint.is_none());
+
+        let with_otlp =
+            Args::try_parse_from(["sumex-server", "--otlp-endpoint", "http://127.0.0.1:4318"])
+                .unwrap();
+        assert_eq!(
+            with_otlp.otlp_endpoint.as_deref(),
+            Some("http://127.0.0.1:4318")
+        );
     }
 }

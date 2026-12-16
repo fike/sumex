@@ -5,7 +5,10 @@ pub mod merge_queue;
 pub mod patch;
 
 pub use ast::{AstLanguage, extract_public_signatures, public_api_hash};
-pub use cas::{ActionCacheEntry, CasStore, GcStats, StoredRun};
+pub use cas::{
+    ActionCacheEntry, AgentFinOpsSummary, CasStore, FinOpsSummary, GcStats, RepoFinOpsSummary,
+    StoredRun,
+};
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,
     IsolationTier, ResourceLimits, ScheduleSpec, Stage, StepSpec,

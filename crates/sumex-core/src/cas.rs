@@ -5,7 +5,7 @@ use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,7 @@ pub struct ActionCacheEntry {
     pub outputs: Vec<CachedOutputFile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredRun {
     pub run_id: String,
     pub repo_id: String,
@@ -43,6 +43,79 @@ pub struct StoredRun {
     pub diagnostics_json: String,
     #[serde(default)]
     pub provenance_cas_hash: String,
+    #[serde(default)]
+    pub actor_json: String,
+    #[serde(default)]
+    pub actor_id: String,
+    #[serde(default)]
+    pub actor_kind: String,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub attempt_number: u64,
+    #[serde(default)]
+    pub tokens_saved: u64,
+    #[serde(default)]
+    pub compute_vcpu_ms: u64,
+    #[serde(default)]
+    pub cache_hits_exact: u64,
+    #[serde(default)]
+    pub cache_hits_ast: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
+    pub eval_verdicts_json: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RepoFinOpsSummary {
+    pub repo_id: String,
+    pub runs: u64,
+    pub passed_runs: u64,
+    pub failed_runs: u64,
+    pub blocked_runs: u64,
+    pub tokens_saved: u64,
+    pub compute_vcpu_ms: u64,
+    pub cache_hits_exact: u64,
+    pub cache_hits_ast: u64,
+    pub cache_misses: u64,
+    pub abandonment_rate: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AgentFinOpsSummary {
+    pub actor_id: String,
+    pub model_name: Option<String>,
+    pub runs: u64,
+    pub passed_runs: u64,
+    pub failed_runs: u64,
+    pub blocked_runs: u64,
+    pub tokens_saved: u64,
+    pub compute_vcpu_ms: u64,
+    pub compute_vcpu_seconds: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FinOpsSummary {
+    pub total_runs: u64,
+    pub passed_runs: u64,
+    pub failed_runs: u64,
+    pub blocked_runs: u64,
+    pub total_sessions: u64,
+    pub converged_sessions: u64,
+    pub abandoned_sessions: u64,
+    pub abandonment_rate: f64,
+    pub avg_convergence_loops: f64,
+    pub total_tokens_saved: u64,
+    pub total_compute_vcpu_ms: u64,
+    pub avg_patch_to_feedback_ms: f64,
+    pub cache_hits_exact: u64,
+    pub cache_hits_ast: u64,
+    pub cache_misses: u64,
+    pub by_repo: Vec<RepoFinOpsSummary>,
+    pub by_agent: Vec<AgentFinOpsSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +194,18 @@ impl CasStore {
                 steps_json TEXT NOT NULL,
                 diagnostics_json TEXT NOT NULL,
                 provenance_cas_hash TEXT NOT NULL DEFAULT '',
+                actor_json TEXT NOT NULL DEFAULT '',
+                actor_id TEXT NOT NULL DEFAULT '',
+                actor_kind TEXT NOT NULL DEFAULT '',
+                model_name TEXT,
+                session_id TEXT,
+                attempt_number INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
+                compute_vcpu_ms INTEGER NOT NULL DEFAULT 0,
+                cache_hits_exact INTEGER NOT NULL DEFAULT 0,
+                cache_hits_ast INTEGER NOT NULL DEFAULT 0,
+                cache_misses INTEGER NOT NULL DEFAULT 0,
+                eval_verdicts_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL
             );
             "#,
@@ -129,7 +214,7 @@ impl CasStore {
         .await?;
 
         ensure_action_cache_outputs_column(&pool).await?;
-        ensure_runs_provenance_column(&pool).await?;
+        ensure_runs_observability_columns(&pool).await?;
 
         Ok(Self {
             objects_dir,
@@ -260,11 +345,20 @@ impl CasStore {
 
     pub async fn upsert_run(&self, run: &StoredRun) -> Result<()> {
         let now = unix_now_ms() as i64;
+        let eval_verdicts_json = if run.eval_verdicts_json.is_empty() {
+            "[]"
+        } else {
+            run.eval_verdicts_json.as_str()
+        };
         sqlx::query(
             r#"
             INSERT OR REPLACE INTO runs
-                (run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms, policy_json, steps_json, diagnostics_json, provenance_cas_hash, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms,
+                 policy_json, steps_json, diagnostics_json, provenance_cas_hash,
+                 actor_json, actor_id, actor_kind, model_name, session_id, attempt_number,
+                 tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses,
+                 eval_verdicts_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&run.run_id)
@@ -277,6 +371,18 @@ impl CasStore {
         .bind(&run.steps_json)
         .bind(&run.diagnostics_json)
         .bind(&run.provenance_cas_hash)
+        .bind(&run.actor_json)
+        .bind(&run.actor_id)
+        .bind(&run.actor_kind)
+        .bind(&run.model_name)
+        .bind(&run.session_id)
+        .bind(run.attempt_number as i64)
+        .bind(run.tokens_saved as i64)
+        .bind(run.compute_vcpu_ms as i64)
+        .bind(run.cache_hits_exact as i64)
+        .bind(run.cache_hits_ast as i64)
+        .bind(run.cache_misses as i64)
+        .bind(eval_verdicts_json)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -285,7 +391,14 @@ impl CasStore {
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<StoredRun>> {
         let row = sqlx::query(
-            "SELECT run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms, policy_json, steps_json, diagnostics_json, provenance_cas_hash FROM runs WHERE run_id = ?",
+            r#"
+            SELECT run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms,
+                   policy_json, steps_json, diagnostics_json, provenance_cas_hash,
+                   actor_json, actor_id, actor_kind, model_name, session_id, attempt_number,
+                   tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses,
+                   eval_verdicts_json
+            FROM runs WHERE run_id = ?
+            "#,
         )
         .bind(run_id)
         .fetch_optional(&self.pool)
@@ -302,7 +415,238 @@ impl CasStore {
             steps_json: r.get("steps_json"),
             diagnostics_json: r.get("diagnostics_json"),
             provenance_cas_hash: r.get("provenance_cas_hash"),
+            actor_json: r.get("actor_json"),
+            actor_id: r.get("actor_id"),
+            actor_kind: r.get("actor_kind"),
+            model_name: r.get("model_name"),
+            session_id: r.get("session_id"),
+            attempt_number: r.get::<i64, _>("attempt_number") as u64,
+            tokens_saved: r.get::<i64, _>("tokens_saved") as u64,
+            compute_vcpu_ms: r.get::<i64, _>("compute_vcpu_ms") as u64,
+            cache_hits_exact: r.get::<i64, _>("cache_hits_exact") as u64,
+            cache_hits_ast: r.get::<i64, _>("cache_hits_ast") as u64,
+            cache_misses: r.get::<i64, _>("cache_misses") as u64,
+            eval_verdicts_json: r.get("eval_verdicts_json"),
         }))
+    }
+
+    /// Counts persisted terminal runs for a given `session_id` (excluding transient `QUEUED` rows).
+    pub async fn count_session_runs(&self, session_id: &str) -> Result<u64> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM runs WHERE session_id = ? AND state != 'QUEUED'",
+        )
+        .bind(sid)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count as u64)
+    }
+
+    /// Aggregates persistent Agentic FinOps telemetry across stored runs, optionally filtered by `repo_id` and `since_unix_ms`.
+    pub async fn finops_summary(
+        &self,
+        repo_id: Option<&str>,
+        since_unix_ms: Option<i64>,
+    ) -> Result<FinOpsSummary> {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT repo_id, state, patch_to_feedback_ms, actor_id, model_name, session_id, attempt_number, tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses FROM runs WHERE state != 'QUEUED'",
+        );
+        if let Some(repo) = repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND repo_id = ");
+            qb.push_bind(repo);
+        }
+        if let Some(since) = since_unix_ms {
+            qb.push(" AND created_at >= ");
+            qb.push_bind(since);
+        }
+        let rows = qb.build().fetch_all(&self.pool).await?;
+
+        #[derive(Default)]
+        struct SessionAgg {
+            has_passed: bool,
+            run_count: u64,
+            max_attempt: u64,
+        }
+
+        #[derive(Default)]
+        struct RepoAgg {
+            runs: u64,
+            passed_runs: u64,
+            failed_runs: u64,
+            blocked_runs: u64,
+            tokens_saved: u64,
+            compute_vcpu_ms: u64,
+            cache_hits_exact: u64,
+            cache_hits_ast: u64,
+            cache_misses: u64,
+            sessions: HashMap<String, bool>,
+        }
+
+        #[derive(Default)]
+        struct AgentAgg {
+            runs: u64,
+            passed_runs: u64,
+            failed_runs: u64,
+            blocked_runs: u64,
+            tokens_saved: u64,
+            compute_vcpu_ms: u64,
+        }
+
+        let mut total_runs = 0u64;
+        let mut passed_runs = 0u64;
+        let mut failed_runs = 0u64;
+        let mut blocked_runs = 0u64;
+        let mut total_patch_ms = 0u64;
+        let mut total_tokens_saved = 0u64;
+        let mut total_compute_vcpu_ms = 0u64;
+        let mut cache_hits_exact = 0u64;
+        let mut cache_hits_ast = 0u64;
+        let mut cache_misses = 0u64;
+
+        let mut sessions: HashMap<String, SessionAgg> = HashMap::new();
+        let mut repos: BTreeMap<String, RepoAgg> = BTreeMap::new();
+        let mut agents: BTreeMap<(String, Option<String>), AgentAgg> = BTreeMap::new();
+
+        for r in rows {
+            let row_repo: String = r.get("repo_id");
+            let state: String = r.get("state");
+            let patch_ms = r.get::<i64, _>("patch_to_feedback_ms") as u64;
+            let actor_id: String = r.get("actor_id");
+            let model_name: Option<String> = r
+                .get::<Option<String>, _>("model_name")
+                .filter(|m| !m.is_empty());
+            let session_id: Option<String> = r.get("session_id");
+            let attempt_number = r.get::<i64, _>("attempt_number") as u64;
+            let tokens_saved = r.get::<i64, _>("tokens_saved") as u64;
+            let compute_vcpu_ms = r.get::<i64, _>("compute_vcpu_ms") as u64;
+            let exact = r.get::<i64, _>("cache_hits_exact") as u64;
+            let ast = r.get::<i64, _>("cache_hits_ast") as u64;
+            let misses = r.get::<i64, _>("cache_misses") as u64;
+
+            total_runs += 1;
+            total_patch_ms = total_patch_ms.saturating_add(patch_ms);
+            total_tokens_saved = total_tokens_saved.saturating_add(tokens_saved);
+            total_compute_vcpu_ms = total_compute_vcpu_ms.saturating_add(compute_vcpu_ms);
+            cache_hits_exact = cache_hits_exact.saturating_add(exact);
+            cache_hits_ast = cache_hits_ast.saturating_add(ast);
+            cache_misses = cache_misses.saturating_add(misses);
+
+            let is_passed = state == "PASSED";
+            let is_failed = state == "FAILED";
+            let is_blocked = state == "BLOCKED_BY_POLICY";
+            if is_passed {
+                passed_runs += 1;
+            } else if is_failed {
+                failed_runs += 1;
+            } else if is_blocked {
+                blocked_runs += 1;
+            }
+
+            let repo_entry = repos.entry(row_repo).or_default();
+            repo_entry.runs += 1;
+            repo_entry.passed_runs += u64::from(is_passed);
+            repo_entry.failed_runs += u64::from(is_failed);
+            repo_entry.blocked_runs += u64::from(is_blocked);
+            repo_entry.tokens_saved = repo_entry.tokens_saved.saturating_add(tokens_saved);
+            repo_entry.compute_vcpu_ms = repo_entry.compute_vcpu_ms.saturating_add(compute_vcpu_ms);
+            repo_entry.cache_hits_exact = repo_entry.cache_hits_exact.saturating_add(exact);
+            repo_entry.cache_hits_ast = repo_entry.cache_hits_ast.saturating_add(ast);
+            repo_entry.cache_misses = repo_entry.cache_misses.saturating_add(misses);
+
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                let sess = sessions.entry(sid.clone()).or_default();
+                sess.run_count += 1;
+                sess.max_attempt = sess.max_attempt.max(attempt_number);
+                if is_passed {
+                    sess.has_passed = true;
+                }
+
+                let repo_passed = repo_entry.sessions.entry(sid).or_insert(false);
+                if is_passed {
+                    *repo_passed = true;
+                }
+            }
+
+            let agent_entry = agents.entry((actor_id, model_name)).or_default();
+            agent_entry.runs += 1;
+            agent_entry.passed_runs += u64::from(is_passed);
+            agent_entry.failed_runs += u64::from(is_failed);
+            agent_entry.blocked_runs += u64::from(is_blocked);
+            agent_entry.tokens_saved = agent_entry.tokens_saved.saturating_add(tokens_saved);
+            agent_entry.compute_vcpu_ms =
+                agent_entry.compute_vcpu_ms.saturating_add(compute_vcpu_ms);
+        }
+
+        let total_sessions = sessions.len() as u64;
+        let mut converged_sessions = 0u64;
+        let mut convergence_loops_sum = 0u64;
+        for sess in sessions.values() {
+            if sess.has_passed {
+                converged_sessions += 1;
+                convergence_loops_sum += sess.max_attempt.max(sess.run_count);
+            }
+        }
+        let abandoned_sessions = total_sessions - converged_sessions;
+
+        let by_repo = repos
+            .into_iter()
+            .map(|(repo_id, agg)| {
+                let repo_total_sessions = agg.sessions.len() as u64;
+                let repo_converged = agg.sessions.values().filter(|&&passed| passed).count() as u64;
+                let repo_abandoned = repo_total_sessions - repo_converged;
+                RepoFinOpsSummary {
+                    repo_id,
+                    runs: agg.runs,
+                    passed_runs: agg.passed_runs,
+                    failed_runs: agg.failed_runs,
+                    blocked_runs: agg.blocked_runs,
+                    tokens_saved: agg.tokens_saved,
+                    compute_vcpu_ms: agg.compute_vcpu_ms,
+                    cache_hits_exact: agg.cache_hits_exact,
+                    cache_hits_ast: agg.cache_hits_ast,
+                    cache_misses: agg.cache_misses,
+                    abandonment_rate: ratio_or_zero(repo_abandoned, repo_total_sessions),
+                }
+            })
+            .collect();
+
+        let by_agent = agents
+            .into_iter()
+            .map(|((actor_id, model_name), agg)| AgentFinOpsSummary {
+                actor_id,
+                model_name,
+                runs: agg.runs,
+                passed_runs: agg.passed_runs,
+                failed_runs: agg.failed_runs,
+                blocked_runs: agg.blocked_runs,
+                tokens_saved: agg.tokens_saved,
+                compute_vcpu_ms: agg.compute_vcpu_ms,
+                compute_vcpu_seconds: agg.compute_vcpu_ms as f64 / 1000.0,
+            })
+            .collect();
+
+        Ok(FinOpsSummary {
+            total_runs,
+            passed_runs,
+            failed_runs,
+            blocked_runs,
+            total_sessions,
+            converged_sessions,
+            abandoned_sessions,
+            abandonment_rate: ratio_or_zero(abandoned_sessions, total_sessions),
+            avg_convergence_loops: ratio_or_zero(convergence_loops_sum, converged_sessions),
+            total_tokens_saved,
+            total_compute_vcpu_ms,
+            avg_patch_to_feedback_ms: ratio_or_zero(total_patch_ms, total_runs),
+            cache_hits_exact,
+            cache_hits_ast,
+            cache_misses,
+            by_repo,
+            by_agent,
+        })
     }
 
     /// Prunes action_cache entries older than `max_age_secs` and removes unreferenced CAS blobs
@@ -445,19 +789,83 @@ async fn ensure_action_cache_outputs_column(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_runs_provenance_column(pool: &SqlitePool) -> Result<()> {
+const RUNS_MIGRATION_COLUMNS: &[(&str, &str)] = &[
+    (
+        "provenance_cas_hash",
+        "ALTER TABLE runs ADD COLUMN provenance_cas_hash TEXT NOT NULL DEFAULT '';",
+    ),
+    (
+        "actor_json",
+        "ALTER TABLE runs ADD COLUMN actor_json TEXT NOT NULL DEFAULT '';",
+    ),
+    (
+        "actor_id",
+        "ALTER TABLE runs ADD COLUMN actor_id TEXT NOT NULL DEFAULT '';",
+    ),
+    (
+        "actor_kind",
+        "ALTER TABLE runs ADD COLUMN actor_kind TEXT NOT NULL DEFAULT '';",
+    ),
+    ("model_name", "ALTER TABLE runs ADD COLUMN model_name TEXT;"),
+    ("session_id", "ALTER TABLE runs ADD COLUMN session_id TEXT;"),
+    (
+        "attempt_number",
+        "ALTER TABLE runs ADD COLUMN attempt_number INTEGER NOT NULL DEFAULT 0;",
+    ),
+    (
+        "tokens_saved",
+        "ALTER TABLE runs ADD COLUMN tokens_saved INTEGER NOT NULL DEFAULT 0;",
+    ),
+    (
+        "compute_vcpu_ms",
+        "ALTER TABLE runs ADD COLUMN compute_vcpu_ms INTEGER NOT NULL DEFAULT 0;",
+    ),
+    (
+        "cache_hits_exact",
+        "ALTER TABLE runs ADD COLUMN cache_hits_exact INTEGER NOT NULL DEFAULT 0;",
+    ),
+    (
+        "cache_hits_ast",
+        "ALTER TABLE runs ADD COLUMN cache_hits_ast INTEGER NOT NULL DEFAULT 0;",
+    ),
+    (
+        "cache_misses",
+        "ALTER TABLE runs ADD COLUMN cache_misses INTEGER NOT NULL DEFAULT 0;",
+    ),
+    (
+        "eval_verdicts_json",
+        "ALTER TABLE runs ADD COLUMN eval_verdicts_json TEXT NOT NULL DEFAULT '[]';",
+    ),
+];
+
+async fn ensure_runs_observability_columns(pool: &SqlitePool) -> Result<()> {
     let cols = sqlx::query("PRAGMA table_info(runs);")
         .fetch_all(pool)
         .await?;
-    if !cols
-        .iter()
-        .any(|row| row.get::<String, _>("name") == "provenance_cas_hash")
-    {
-        sqlx::query("ALTER TABLE runs ADD COLUMN provenance_cas_hash TEXT NOT NULL DEFAULT '';")
-            .execute(pool)
-            .await?;
+    let existing: HashSet<String> = cols
+        .into_iter()
+        .map(|row| row.get::<String, _>("name"))
+        .collect();
+    for &(col, alter_sql) in RUNS_MIGRATION_COLUMNS {
+        if !existing.contains(col) {
+            sqlx::query(alter_sql).execute(pool).await?;
+        }
     }
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_repo_created ON runs(repo_id, created_at);")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);")
+        .execute(pool)
+        .await?;
     Ok(())
+}
+
+fn ratio_or_zero(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
 }
 
 fn encode_cached_outputs(outputs: &[CachedOutputFile]) -> Result<String> {
@@ -574,6 +982,7 @@ mod tests {
             steps_json: format!("[{{\"raw_log_cas_hash\":\"{run_blob_hash}\"}}]"),
             diagnostics_json: "[]".into(),
             provenance_cas_hash: String::new(),
+            ..Default::default()
         };
         cas.upsert_run(&run).await.unwrap();
         let fetched_run = cas.get_run("run_gc_keep").await.unwrap().unwrap();
@@ -748,6 +1157,7 @@ mod tests {
             steps_json: "[]".into(),
             diagnostics_json: "[]".into(),
             provenance_cas_hash: prov_hash.clone(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -836,6 +1246,7 @@ mod tests {
             .to_string(),
             diagnostics_json: "[]".into(),
             provenance_cas_hash: prov_hash.clone(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -989,5 +1400,385 @@ mod tests {
         assert_eq!(stats.removed_blobs, 0);
         assert_eq!(stats.freed_bytes, 0);
         assert!(cas.get_blob(&orphan_hash).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn issue_65_finops_migrations_session_counts_and_rollups() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sumex.db");
+
+        // 1. Pre-create a legacy `runs` table WITHOUT provenance_cas_hash or observability columns,
+        //    and seed a legacy row to verify zero-data-loss migration.
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let legacy_pool = SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE action_cache (
+                action_key TEXT PRIMARY KEY,
+                exit_code INTEGER NOT NULL,
+                raw_log_cas_hash TEXT NOT NULL,
+                distilled_json TEXT,
+                duration_ms INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL,
+                base_commit TEXT NOT NULL,
+                virtual_tree_hash TEXT NOT NULL,
+                state TEXT NOT NULL,
+                patch_to_feedback_ms INTEGER NOT NULL,
+                policy_json TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                diagnostics_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO runs (
+                run_id, repo_id, base_commit, virtual_tree_hash, state,
+                patch_to_feedback_ms, policy_json, steps_json, diagnostics_json, created_at
+            ) VALUES (
+                'legacy_run_1', 'legacy/repo', 'abc', 'sha256:vt0', 'PASSED',
+                15, '{}', '[]', '[]', 1000
+            );
+            "#,
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+        drop(legacy_pool);
+
+        // Open CasStore -> migrates columns & creates indexes idempotently
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let legacy = cas.get_run("legacy_run_1").await.unwrap().unwrap();
+        assert_eq!(legacy.repo_id, "legacy/repo");
+        assert_eq!(legacy.state, "PASSED");
+        assert_eq!(legacy.patch_to_feedback_ms, 15);
+        assert_eq!(legacy.provenance_cas_hash, "");
+        assert_eq!(legacy.actor_json, "");
+        assert_eq!(legacy.actor_id, "");
+        assert_eq!(legacy.actor_kind, "");
+        assert_eq!(legacy.model_name, None);
+        assert_eq!(legacy.session_id, None);
+        assert_eq!(legacy.attempt_number, 0);
+        assert_eq!(legacy.tokens_saved, 0);
+        assert_eq!(legacy.compute_vcpu_ms, 0);
+        assert_eq!(legacy.cache_hits_exact, 0);
+        assert_eq!(legacy.cache_hits_ast, 0);
+        assert_eq!(legacy.cache_misses, 0);
+        assert_eq!(legacy.eval_verdicts_json, "[]");
+
+        // Verify expected indexes on `runs` exist
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'runs'",
+        )
+        .fetch_all(&cas.pool)
+        .await
+        .unwrap();
+        assert!(indexes.iter().any(|n| n == "idx_runs_repo_created"));
+        assert!(indexes.iter().any(|n| n == "idx_runs_session_id"));
+
+        // Reopen already-migrated DB -> idempotent, zero error
+        drop(cas);
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        // Filter out legacy row via since_unix_ms to verify empty FinOps zero-division guards
+        let now_cutoff = (unix_now_ms() + 60_000) as i64;
+        let empty = cas.finops_summary(None, Some(now_cutoff)).await.unwrap();
+        assert_eq!(empty.total_runs, 0);
+        assert_eq!(empty.total_sessions, 0);
+        assert_eq!(empty.abandonment_rate, 0.0);
+        assert_eq!(empty.avg_convergence_loops, 0.0);
+        assert_eq!(empty.avg_patch_to_feedback_ms, 0.0);
+        assert!(empty.by_repo.is_empty());
+        assert!(empty.by_agent.is_empty());
+
+        // Empty/whitespace session_id always returns 0
+        assert_eq!(cas.count_session_runs("").await.unwrap(), 0);
+        assert_eq!(cas.count_session_runs("   ").await.unwrap(), 0);
+
+        // Insert multi-repo, multi-model, session-tracked runs + transient QUEUED run
+        cas.upsert_run(&StoredRun {
+            run_id: "r_queued".into(),
+            repo_id: "org/alpha".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: String::new(),
+            state: "QUEUED".into(),
+            patch_to_feedback_ms: 999,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            actor_id: "agent-a".into(),
+            actor_kind: "AGENT".into(),
+            model_name: Some("claude-sonnet".into()),
+            session_id: Some("sess-conv".into()),
+            tokens_saved: 9999,
+            eval_verdicts_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Session `sess-conv` on org/alpha: attempt 1 FAILED, attempt 2 PASSED (2 loops)
+        cas.upsert_run(&StoredRun {
+            run_id: "r_a1".into(),
+            repo_id: "org/alpha".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:v1".into(),
+            state: "FAILED".into(),
+            patch_to_feedback_ms: 100,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            actor_json: "{\"identity\":\"agent-a\"}".into(),
+            actor_id: "agent-a".into(),
+            actor_kind: "AGENT".into(),
+            model_name: Some("claude-sonnet".into()),
+            session_id: Some("sess-conv".into()),
+            attempt_number: 1,
+            tokens_saved: 300,
+            compute_vcpu_ms: 1500,
+            cache_hits_exact: 1,
+            cache_hits_ast: 0,
+            cache_misses: 2,
+            eval_verdicts_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        cas.upsert_run(&StoredRun {
+            run_id: "r_a2".into(),
+            repo_id: "org/alpha".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:v2".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 60,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            actor_json: "{\"identity\":\"agent-a\"}".into(),
+            actor_id: "agent-a".into(),
+            actor_kind: "AGENT".into(),
+            model_name: Some("claude-sonnet".into()),
+            session_id: Some("sess-conv".into()),
+            attempt_number: 2,
+            tokens_saved: 500,
+            compute_vcpu_ms: 500,
+            cache_hits_exact: 2,
+            cache_hits_ast: 1,
+            cache_misses: 1,
+            eval_verdicts_json: "[{\"eval_id\":\"e1\",\"model\":\"m\",\"passed\":true,\"score\":1.0,\"reasoning\":\"ok\"}]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Session `sess-aband` on org/beta: BLOCKED_BY_POLICY (abandoned session!)
+        cas.upsert_run(&StoredRun {
+            run_id: "r_b1".into(),
+            repo_id: "org/beta".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:v3".into(),
+            state: "BLOCKED_BY_POLICY".into(),
+            patch_to_feedback_ms: 20,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            actor_json: "{\"identity\":\"agent-b\"}".into(),
+            actor_id: "agent-b".into(),
+            actor_kind: "AGENT".into(),
+            model_name: Some("gpt-5".into()),
+            session_id: Some("sess-aband".into()),
+            attempt_number: 1,
+            tokens_saved: 0,
+            compute_vcpu_ms: 0,
+            cache_hits_exact: 0,
+            cache_hits_ast: 0,
+            cache_misses: 0,
+            eval_verdicts_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Session `sess-single` on org/beta: PASSED on attempt 1 (1 loop)
+        cas.upsert_run(&StoredRun {
+            run_id: "r_b2".into(),
+            repo_id: "org/beta".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:v4".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 40,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            actor_json: "{\"identity\":\"agent-b\"}".into(),
+            actor_id: "agent-b".into(),
+            actor_kind: "AGENT".into(),
+            model_name: None,
+            session_id: Some("sess-single".into()),
+            attempt_number: 1,
+            tokens_saved: 120,
+            compute_vcpu_ms: 250,
+            cache_hits_exact: 0,
+            cache_hits_ast: 1,
+            cache_misses: 1,
+            eval_verdicts_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Reopen CasStore and verify count_session_runs excludes QUEUED and persists
+        drop(cas);
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        assert_eq!(cas.count_session_runs("sess-conv").await.unwrap(), 2);
+        assert_eq!(cas.count_session_runs("sess-aband").await.unwrap(), 1);
+        assert_eq!(cas.count_session_runs("sess-missing").await.unwrap(), 0);
+
+        let fetched_a2 = cas.get_run("r_a2").await.unwrap().unwrap();
+        assert_eq!(fetched_a2.actor_id, "agent-a");
+        assert_eq!(fetched_a2.actor_kind, "AGENT");
+        assert_eq!(fetched_a2.model_name.as_deref(), Some("claude-sonnet"));
+        assert_eq!(fetched_a2.session_id.as_deref(), Some("sess-conv"));
+        assert_eq!(fetched_a2.attempt_number, 2);
+        assert_eq!(fetched_a2.tokens_saved, 500);
+        assert_eq!(fetched_a2.compute_vcpu_ms, 500);
+        assert_eq!(fetched_a2.cache_hits_exact, 2);
+        assert_eq!(fetched_a2.cache_hits_ast, 1);
+        assert_eq!(fetched_a2.cache_misses, 1);
+        assert!(fetched_a2.eval_verdicts_json.contains("e1"));
+
+        // since_unix_ms = 2000 excludes legacy_run_1 (created_at=1000) and includes all 4 recent runs
+        let summary = cas.finops_summary(None, Some(2000)).await.unwrap();
+        assert_eq!(summary.total_runs, 4);
+        assert_eq!(summary.passed_runs, 2);
+        assert_eq!(summary.failed_runs, 1);
+        assert_eq!(summary.blocked_runs, 1);
+        assert_eq!(summary.total_sessions, 3);
+        assert_eq!(summary.converged_sessions, 2);
+        assert_eq!(summary.abandoned_sessions, 1);
+        assert!((summary.abandonment_rate - (1.0 / 3.0)).abs() < 1e-9);
+        // Converged sessions: sess-conv (2) + sess-single (1) -> avg = 1.5
+        assert!((summary.avg_convergence_loops - 1.5).abs() < 1e-9);
+        assert_eq!(summary.total_tokens_saved, 920);
+        assert_eq!(summary.total_compute_vcpu_ms, 2250);
+        // avg_patch_to_feedback_ms: (100 + 60 + 20 + 40) / 4 = 55.0
+        assert!((summary.avg_patch_to_feedback_ms - 55.0).abs() < 1e-9);
+        assert_eq!(summary.cache_hits_exact, 3);
+        assert_eq!(summary.cache_hits_ast, 2);
+        assert_eq!(summary.cache_misses, 4);
+
+        assert_eq!(summary.by_repo.len(), 2);
+        assert_eq!(summary.by_repo[0].repo_id, "org/alpha");
+        assert_eq!(summary.by_repo[0].runs, 2);
+        assert_eq!(summary.by_repo[0].passed_runs, 1);
+        assert_eq!(summary.by_repo[0].failed_runs, 1);
+        assert_eq!(summary.by_repo[0].blocked_runs, 0);
+        assert_eq!(summary.by_repo[0].tokens_saved, 800);
+        assert_eq!(summary.by_repo[0].compute_vcpu_ms, 2000);
+        assert_eq!(summary.by_repo[0].cache_hits_exact, 3);
+        assert_eq!(summary.by_repo[0].cache_hits_ast, 1);
+        assert_eq!(summary.by_repo[0].cache_misses, 3);
+        assert_eq!(summary.by_repo[0].abandonment_rate, 0.0);
+
+        assert_eq!(summary.by_repo[1].repo_id, "org/beta");
+        assert_eq!(summary.by_repo[1].runs, 2);
+        assert_eq!(summary.by_repo[1].passed_runs, 1);
+        assert_eq!(summary.by_repo[1].failed_runs, 0);
+        assert_eq!(summary.by_repo[1].blocked_runs, 1);
+        assert_eq!(summary.by_repo[1].tokens_saved, 120);
+        assert_eq!(summary.by_repo[1].compute_vcpu_ms, 250);
+        assert_eq!(summary.by_repo[1].cache_hits_exact, 0);
+        assert_eq!(summary.by_repo[1].cache_hits_ast, 1);
+        assert_eq!(summary.by_repo[1].cache_misses, 1);
+        assert!((summary.by_repo[1].abandonment_rate - 0.5).abs() < 1e-9);
+
+        // Grouped by (actor_id, model_name): (agent-a, claude-sonnet), (agent-b, None), (agent-b, gpt-5)
+        assert_eq!(summary.by_agent.len(), 3);
+        assert_eq!(summary.by_agent[0].actor_id, "agent-a");
+        assert_eq!(
+            summary.by_agent[0].model_name.as_deref(),
+            Some("claude-sonnet")
+        );
+        assert_eq!(summary.by_agent[0].runs, 2);
+        assert_eq!(summary.by_agent[0].passed_runs, 1);
+        assert_eq!(summary.by_agent[0].failed_runs, 1);
+        assert_eq!(summary.by_agent[0].blocked_runs, 0);
+        assert_eq!(summary.by_agent[0].tokens_saved, 800);
+        assert_eq!(summary.by_agent[0].compute_vcpu_ms, 2000);
+        assert!((summary.by_agent[0].compute_vcpu_seconds - 2.0).abs() < 1e-9);
+
+        assert_eq!(summary.by_agent[1].actor_id, "agent-b");
+        assert_eq!(summary.by_agent[1].model_name, None);
+        assert_eq!(summary.by_agent[1].runs, 1);
+        assert_eq!(summary.by_agent[1].passed_runs, 1);
+        assert_eq!(summary.by_agent[1].failed_runs, 0);
+        assert_eq!(summary.by_agent[1].blocked_runs, 0);
+        assert_eq!(summary.by_agent[1].tokens_saved, 120);
+        assert_eq!(summary.by_agent[1].compute_vcpu_ms, 250);
+        assert!((summary.by_agent[1].compute_vcpu_seconds - 0.25).abs() < 1e-9);
+
+        assert_eq!(summary.by_agent[2].actor_id, "agent-b");
+        assert_eq!(summary.by_agent[2].model_name.as_deref(), Some("gpt-5"));
+        assert_eq!(summary.by_agent[2].runs, 1);
+        assert_eq!(summary.by_agent[2].passed_runs, 0);
+        assert_eq!(summary.by_agent[2].failed_runs, 0);
+        assert_eq!(summary.by_agent[2].blocked_runs, 1);
+        assert_eq!(summary.by_agent[2].tokens_saved, 0);
+        assert_eq!(summary.by_agent[2].compute_vcpu_ms, 0);
+        assert_eq!(summary.by_agent[2].compute_vcpu_seconds, 0.0);
+
+        // Repo filter + whitespace repo filter + boundary created_at == since_unix_ms
+        let alpha_only = cas.finops_summary(Some("org/alpha"), None).await.unwrap();
+        assert_eq!(alpha_only.total_runs, 2);
+        assert_eq!(alpha_only.by_repo.len(), 1);
+        assert_eq!(alpha_only.by_repo[0].repo_id, "org/alpha");
+
+        let blank_repo_all = cas.finops_summary(Some("   "), None).await.unwrap();
+        assert_eq!(blank_repo_all.total_runs, 5); // includes legacy_run_1
+        assert_eq!(blank_repo_all.total_sessions, 3); // legacy_run_1 has session_id=None
+
+        let exact_since = cas
+            .finops_summary(Some("legacy/repo"), Some(1000))
+            .await
+            .unwrap();
+        assert_eq!(exact_since.total_runs, 1);
+        assert_eq!(exact_since.by_agent[0].actor_id, "");
+        assert_eq!(exact_since.by_agent[0].model_name, None);
+        let past_since = cas
+            .finops_summary(Some("legacy/repo"), Some(1001))
+            .await
+            .unwrap();
+        assert_eq!(past_since.total_runs, 0);
+    }
+
+    #[tokio::test]
+    async fn issue_65_finops_counts_legacy_sessions_without_attempt_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        for (id, state) in [("leg_1", "FAILED"), ("leg_2", "PASSED")] {
+            cas.upsert_run(&StoredRun {
+                run_id: id.into(),
+                repo_id: "org/legacy".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:v".into(),
+                state: state.into(),
+                patch_to_feedback_ms: 10,
+                policy_json: "{}".into(),
+                steps_json: "[]".into(),
+                diagnostics_json: "[]".into(),
+                session_id: Some("sess-zero-attempt".into()),
+                attempt_number: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let summary = cas.finops_summary(Some("org/legacy"), None).await.unwrap();
+        assert_eq!(summary.converged_sessions, 1);
+        assert!((summary.avg_convergence_loops - 2.0).abs() < 1e-9);
     }
 }
