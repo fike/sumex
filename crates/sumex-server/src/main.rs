@@ -245,6 +245,22 @@ struct Args {
     #[arg(long, env = "SUMEX_CLUSTER_POOL", default_value = "warm")]
     cluster_pool: String,
 
+    /// Maximum seconds to wait when 0 healthy workers are available in Pool A
+    #[arg(
+        long,
+        env = "SUMEX_CLUSTER_NO_WORKER_TIMEOUT_SECS",
+        default_value_t = sumex_server::cluster::DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS
+    )]
+    cluster_no_worker_timeout_secs: u64,
+
+    /// Maximum cumulative seconds a step may wait in the Pool A FIFO queue
+    #[arg(
+        long,
+        env = "SUMEX_CLUSTER_QUEUE_TIMEOUT_SECS",
+        default_value_t = sumex_server::cluster::DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS
+    )]
+    cluster_queue_timeout_secs: u64,
+
     /// Control Plane gRPC URL advertised to remote workers for FetchBlobs
     #[arg(long, env = "SUMEX_CONTROL_PLANE_ADVERTISE_URL")]
     control_plane_advertise_url: Option<String>,
@@ -271,6 +287,14 @@ struct Args {
 
     #[arg(long, env = "SUMEX_K8S_WORKER_PORT", default_value_t = 50052)]
     k8s_worker_port: u16,
+
+    /// Maximum seconds to wait for a Pool B Kubernetes `SandboxClaim` to become Ready with a pod IP
+    #[arg(
+        long,
+        env = "SUMEX_K8S_CLAIM_TIMEOUT_SECS",
+        default_value_t = sumex_server::cluster::DEFAULT_K8S_CLAIM_TIMEOUT_SECS
+    )]
+    k8s_claim_timeout_secs: u64,
 
     /// Concurrent local execution slots before spilling over when `--runner hybrid`
     #[arg(long, env = "SUMEX_LOCAL_SLOTS", default_value_t = 4)]
@@ -410,6 +434,9 @@ fn build_optional_k8s_runner_with_tls(
     if args.k8s_namespace.trim().is_empty() {
         anyhow::bail!("--k8s-namespace must not be empty");
     }
+    if args.k8s_claim_timeout_secs == 0 {
+        anyhow::bail!("--k8s-claim-timeout-secs must be >= 1");
+    }
     let (bearer_token, token_file) = if let Some(tok) = &args.k8s_token {
         let trimmed = tok.trim();
         if trimmed.is_empty() {
@@ -443,7 +470,7 @@ fn build_optional_k8s_runner_with_tls(
             ca_cert_pem,
             worker_port: args.k8s_worker_port,
             control_plane_advertise_url: advertise_url.to_string(),
-            claim_timeout: Duration::from_secs(30),
+            claim_timeout: Duration::from_secs(args.k8s_claim_timeout_secs),
             worker_auth_token: args.auth_token.clone(),
         },
         registry.clone(),
@@ -473,6 +500,29 @@ fn build_secret_vault(args: &Args) -> Result<SecretVault> {
         }
     }
     Ok(secrets)
+}
+
+fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
+    if args.cluster_no_worker_timeout_secs == 0 {
+        anyhow::bail!("--cluster-no-worker-timeout-secs must be >= 1");
+    }
+    if args.cluster_queue_timeout_secs == 0 {
+        anyhow::bail!("--cluster-queue-timeout-secs must be >= 1");
+    }
+    if args.k8s_claim_timeout_secs == 0 {
+        anyhow::bail!("--k8s-claim-timeout-secs must be >= 1");
+    }
+    Ok(())
+}
+
+fn build_remote_pool_runner_with_timeouts(
+    registry: Arc<WorkerRegistry>,
+    args: &Args,
+    advertise_url: String,
+) -> RemoteWorkerPoolRunner {
+    RemoteWorkerPoolRunner::new(registry, args.cluster_pool.clone(), advertise_url)
+        .with_no_worker_timeout(Duration::from_secs(args.cluster_no_worker_timeout_secs))
+        .with_queue_timeout(Duration::from_secs(args.cluster_queue_timeout_secs))
 }
 
 fn validate_github_app_args(args: &Args) -> Result<()> {
@@ -551,6 +601,7 @@ async fn main() -> Result<()> {
     let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
     let grpc_tls_enabled = grpc_server_tls.is_some();
     let app_auth = load_github_app_auth(&args)?;
+    validate_cluster_timeout_args(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
     let secrets = build_secret_vault(&args)?;
@@ -593,9 +644,9 @@ async fn main() -> Result<()> {
         }
         RunnerBackend::Cluster => {
             let warm_pool: Arc<dyn SandboxRunner> = Arc::new(
-                RemoteWorkerPoolRunner::new(
+                build_remote_pool_runner_with_timeouts(
                     worker_registry.clone(),
-                    args.cluster_pool.clone(),
+                    &args,
                     advertise_url.clone(),
                 )
                 .with_auth_token(args.auth_token.clone())
@@ -629,9 +680,9 @@ async fn main() -> Result<()> {
                     .unwrap_or((args.local_slots.max(1) as u32) * 2)
             });
             let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(
-                RemoteWorkerPoolRunner::new(
+                build_remote_pool_runner_with_timeouts(
                     worker_registry.clone(),
-                    args.cluster_pool.clone(),
+                    &args,
                     advertise_url.clone(),
                 )
                 .with_auth_token(args.auth_token.clone())
@@ -984,6 +1035,90 @@ mod issue_112_k8s_runner_tests {
             "expected retried request with tok-main-2 to reach 403, got: {err}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod cluster_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn issue_151_parses_validates_and_wires_cluster_and_claim_timeouts() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert_eq!(defaults.cluster_no_worker_timeout_secs, 600);
+        assert_eq!(defaults.cluster_queue_timeout_secs, 1800);
+        assert_eq!(defaults.k8s_claim_timeout_secs, 120);
+        validate_cluster_timeout_args(&defaults).unwrap();
+
+        let custom = Args::try_parse_from([
+            "sumex-server",
+            "--cluster-pool",
+            "gpu-warm",
+            "--cluster-no-worker-timeout-secs",
+            "900",
+            "--cluster-queue-timeout-secs",
+            "3600",
+            "--k8s-claim-timeout-secs",
+            "180",
+        ])
+        .unwrap();
+        validate_cluster_timeout_args(&custom).unwrap();
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cas = rt.block_on(CasStore::open(cas_dir.path())).unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let runner = build_remote_pool_runner_with_timeouts(
+            registry.clone(),
+            &custom,
+            "http://127.0.0.1:50051".to_string(),
+        );
+        assert_eq!(runner.pool, "gpu-warm");
+        assert_eq!(runner.wait_timeout, Duration::from_secs(900));
+        assert_eq!(runner.queue_timeout, Duration::from_secs(3600));
+
+        for (flag, args_vec) in [
+            (
+                "--cluster-no-worker-timeout-secs",
+                vec!["sumex-server", "--cluster-no-worker-timeout-secs", "0"],
+            ),
+            (
+                "--cluster-queue-timeout-secs",
+                vec!["sumex-server", "--cluster-queue-timeout-secs", "0"],
+            ),
+            (
+                "--k8s-claim-timeout-secs",
+                vec!["sumex-server", "--k8s-claim-timeout-secs", "0"],
+            ),
+        ] {
+            let parsed = Args::try_parse_from(args_vec).unwrap();
+            let err = validate_cluster_timeout_args(&parsed).unwrap_err();
+            assert!(
+                err.to_string().contains(flag),
+                "expected error referencing {flag}, got: {err}"
+            );
+        }
+
+        let k8s_zero = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-claim-timeout-secs",
+            "0",
+        ])
+        .unwrap();
+        let k8s_err =
+            match build_optional_k8s_runner(&k8s_zero, "http://127.0.0.1:50051", &registry) {
+                Ok(_) => panic!("expected zero k8s claim timeout to fail"),
+                Err(e) => e,
+            };
+        assert!(
+            k8s_err.to_string().contains("--k8s-claim-timeout-secs"),
+            "unexpected k8s zero timeout error: {k8s_err}"
+        );
     }
 }
 

@@ -19,6 +19,8 @@ controlPlane:
   # Execution mode: local | overlay | cluster | hybrid | k8s-sandbox
   runner: hybrid
   clusterPool: warm
+  clusterNoWorkerTimeoutSecs: 600
+  clusterQueueTimeoutSecs: 1800
   hybrid:
     localSlots: 4
     localBackend: local
@@ -244,6 +246,7 @@ kataPool:
   warmReplicas: 2
   runtimeClassName: kata-clh-runtime-rs
   workerPort: 50052
+  claimTimeoutSecs: 120
   cacheSizeLimit: 2Gi
   tmpSizeLimit: 1Gi
   networkPolicyManagement: Managed

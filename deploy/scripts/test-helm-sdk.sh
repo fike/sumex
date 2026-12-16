@@ -61,10 +61,14 @@ DEFAULT_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system)"
 grep -q "kind: PersistentVolumeClaim" <<< "$DEFAULT_YAML"
 grep -q "sumex-worker-warm" <<< "$DEFAULT_YAML"
 grep -q -- "--runner=hybrid" <<< "$DEFAULT_YAML"
+grep -q -- "--cluster-no-worker-timeout-secs=600" <<< "$DEFAULT_YAML"
+grep -q -- "--cluster-queue-timeout-secs=1800" <<< "$DEFAULT_YAML"
 
 FULL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set controlPlane.runner=cluster \
   --set controlPlane.clusterPool=gpu-warm \
+  --set controlPlane.clusterNoWorkerTimeoutSecs=900 \
+  --set controlPlane.clusterQueueTimeoutSecs=3600 \
   --set controlPlane.gc.intervalSecs=1200000 \
   --set controlPlane.gc.maxAgeSecs=6048000 \
   --set 'controlPlane.github.repos[0]=org/repo' \
@@ -73,6 +77,7 @@ FULL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set controlPlane.github.appId=1234567 \
   --set controlPlane.github.appInstallationId=45123456 \
   --set kataPool.enabled=true \
+  --set kataPool.claimTimeoutSecs=180 \
   --set workerPool.autoscaling.keda.enabled=true \
   --set networkPolicy.enabled=true \
   --set controlPlane.ingress.enabled=true \
@@ -158,6 +163,9 @@ cp_ctr = cp_pod["containers"][0]
 assert_tmp_mount(cp_pod, cp_ctr, "full control-plane")
 cp_args = cp_ctr.get("args", [])
 assert "--cluster-pool=gpu-warm" in cp_args, f"expected controlPlane.clusterPool wired in args: {cp_args}"
+assert "--cluster-no-worker-timeout-secs=900" in cp_args, f"expected controlPlane.clusterNoWorkerTimeoutSecs wired in args: {cp_args}"
+assert "--cluster-queue-timeout-secs=3600" in cp_args, f"expected controlPlane.clusterQueueTimeoutSecs wired in args: {cp_args}"
+assert "--k8s-claim-timeout-secs=180" in cp_args, f"expected kataPool.claimTimeoutSecs wired in args: {cp_args}"
 assert "--gc-interval-secs=1200000" in cp_args, f"gc.intervalSecs rendered unexpectedly (scientific notation?): {cp_args}"
 assert "--gc-max-age-secs=6048000" in cp_args, f"gc.maxAgeSecs rendered unexpectedly (scientific notation?): {cp_args}"
 assert "--github-poll-secs=1200000" in cp_args, f"github.pollSecs rendered unexpectedly: {cp_args}"
@@ -311,6 +319,16 @@ K8S_SANDBOX_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-syste
   --set controlPlane.runner=k8s-sandbox \
   --set kataPool.enabled=true)"
 grep -q -- "--runner=k8s-sandbox" <<< "$K8S_SANDBOX_YAML"
+
+for bad_timeout in \
+  "controlPlane.clusterNoWorkerTimeoutSecs=0" \
+  "controlPlane.clusterQueueTimeoutSecs=0" \
+  "kataPool.claimTimeoutSecs=0"; do
+  if run_helm template sumex "$CHART_REL" --namespace sumex-system --set "$bad_timeout" >/dev/null 2>&1; then
+    echo "error: expected Helm validation failure for ${bad_timeout}" >&2
+    exit 1
+  fi
+done
 
 # Issue #89: Portable Pool B Kata offlineCache (PVC existingClaim & OCI imageVolume) + extension hooks
 KATA_PVC_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
