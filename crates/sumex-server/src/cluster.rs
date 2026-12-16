@@ -480,11 +480,34 @@ impl WorkerRegistry {
     }
 
     pub fn deregister_worker(&self, worker_id: &str) -> bool {
+        self.deregister_worker_with_guard(worker_id, None)
+    }
+
+    /// Deregisters `worker_id` only if its active registration generation matches `generation`,
+    /// preventing stale RPC failures from evicting a newer worker generation.
+    pub fn deregister_worker_if_generation(&self, worker_id: &str, generation: u64) -> bool {
+        self.deregister_worker_with_guard(worker_id, Some(generation))
+    }
+
+    fn deregister_worker_with_guard(
+        &self,
+        worker_id: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
         let removed = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(expected_gen) = expected_generation
+                && state
+                    .worker_generations
+                    .get(worker_id)
+                    .map(|g| g.generation)
+                    != Some(expected_gen)
+            {
+                return false;
+            }
             let removed = state.workers.remove(worker_id).is_some();
             if removed {
                 state.prune_idle_generations();
@@ -1431,7 +1454,23 @@ impl L1CasStore {
             expected.hex(),
             Ulid::generate()
         ));
-        self.objects_cap_dir.write(&tmp_rel, data)?;
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut tmp_file = self.objects_cap_dir.open_with(&tmp_rel, &opts)?;
+        let write_res = (|| -> std::io::Result<()> {
+            tmp_file.write_all(data)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let std_file = tmp_file.into_std();
+                std_file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+            return Err(err.into());
+        }
         if self
             .objects_cap_dir
             .rename(&tmp_rel, &self.objects_cap_dir, &rel_path)
@@ -1930,6 +1969,12 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             .acquire()
             .await
             .map_err(|e| Status::internal(format!("slot semaphore closed: {e}")))?;
+        if self.is_draining() {
+            return Err(Status::unavailable(format!(
+                "worker '{}' is draining",
+                self.worker_id
+            )));
+        }
 
         let (ws_dir, l1_cache_hits, blobs_fetched) = self.materialize_workspace(&req).await?;
 
@@ -1939,7 +1984,11 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        let (output_files, output_blobs) = collect_declared_outputs(ws_dir.path(), &step.outputs)?;
+        let (output_files, output_blobs) = if out.exit_code == 0 && !step.outputs.is_empty() {
+            collect_declared_outputs(ws_dir.path(), &step.outputs)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok(Response::new(pb::ExecuteRemoteStepResponse {
             exit_code: out.exit_code,
@@ -1961,38 +2010,24 @@ fn collect_declared_outputs(
     ws_root: &Path,
     outputs: &[String],
 ) -> Result<(Vec<pb::WorkspaceFileEntry>, Vec<pb::BlobChunk>), Status> {
+    collect_declared_outputs_with_limit(ws_root, outputs, MAX_FETCH_RESPONSE_BYTES)
+}
+
+fn collect_declared_outputs_with_limit(
+    ws_root: &Path,
+    outputs: &[String],
+    max_total_bytes: usize,
+) -> Result<(Vec<pb::WorkspaceFileEntry>, Vec<pb::BlobChunk>), Status> {
     if outputs.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let mut builder = GlobSetBuilder::new();
-    for raw in outputs {
-        if raw.is_empty()
-            || raw.contains('\0')
-            || Path::new(raw).components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(Status::invalid_argument(format!(
-                "unsafe output glob '{raw}'"
-            )));
-        }
-        let pat = raw.strip_prefix("./").unwrap_or(raw);
-        let glob = Glob::new(pat)
-            .map_err(|e| Status::invalid_argument(format!("invalid output glob '{raw}': {e}")))?;
-        builder.add(glob);
-    }
-    let globset: GlobSet = builder
-        .build()
-        .map_err(|e| Status::internal(format!("build output globset: {e}")))?;
+    let matcher = sumex_core::patch::OutputMatcher::new(outputs)
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
     let mut files = Vec::new();
     let mut blobs = Vec::new();
     let mut seen_hashes = HashSet::new();
+    let mut total_bytes = 0usize;
 
     for entry_res in WalkDir::new(ws_root)
         .min_depth(1)
@@ -2008,26 +2043,55 @@ fn collect_declared_outputs(
             .path()
             .strip_prefix(ws_root)
             .map_err(|e| Status::internal(format!("strip workspace prefix: {e}")))?;
-        if !globset.is_match(rel) {
+        if !matcher.is_match(rel) {
             continue;
         }
         let rel_str = rel
             .to_str()
             .ok_or_else(|| Status::invalid_argument("non-UTF-8 output path"))?
             .to_string();
+        let meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|e| Status::internal(format!("stat output {rel_str}: {e}")))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(Status::invalid_argument(format!(
+                "refusing non-regular output '{rel_str}'"
+            )));
+        }
+        if meta.len() > max_total_bytes as u64 {
+            return Err(Status::resource_exhausted(format!(
+                "declared output '{rel_str}' ({} bytes) exceeds remote output limit ({max_total_bytes} bytes)",
+                meta.len()
+            )));
+        }
         let data = std::fs::read(entry.path())
             .map_err(|e| Status::internal(format!("read output {rel_str}: {e}")))?;
         let sha = hex::encode(Sha256::digest(&data));
         let mode = read_unix_mode(entry.path());
+        total_bytes =
+            total_bytes.saturating_add(rel_str.len().saturating_add(sha.len()).saturating_add(16));
+        if seen_hashes.insert(sha.clone()) {
+            let chunk = pb::BlobChunk {
+                sha256: sha.clone(),
+                data,
+            };
+            total_bytes = total_bytes.saturating_add(blob_chunk_wire_len(&chunk));
+            if total_bytes > max_total_bytes {
+                return Err(Status::resource_exhausted(format!(
+                    "declared outputs exceed remote output limit ({max_total_bytes} bytes)"
+                )));
+            }
+            blobs.push(chunk);
+        } else if total_bytes > max_total_bytes {
+            return Err(Status::resource_exhausted(format!(
+                "declared outputs exceed remote output limit ({max_total_bytes} bytes)"
+            )));
+        }
         files.push(pb::WorkspaceFileEntry {
             path: rel_str,
-            sha256: sha.clone(),
+            sha256: sha,
             mode,
             symlink_target: String::new(),
         });
-        if seen_hashes.insert(sha.clone()) {
-            blobs.push(pb::BlobChunk { sha256: sha, data });
-        }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((files, blobs))
@@ -2422,12 +2486,22 @@ fn build_workspace_manifest(
 
 fn write_back_outputs(
     workspace_root: &Path,
+    step: &StepSpec,
+    exit_code: i32,
     files: &[pb::WorkspaceFileEntry],
     blobs: &[pb::BlobChunk],
 ) -> Result<(), RunnerError> {
     if files.is_empty() {
         return Ok(());
     }
+    if exit_code != 0 || step.outputs.is_empty() {
+        return Err(RunnerError::Remote(format!(
+            "refusing remote output write-back for step '{}' (exit_code={exit_code}, declared_outputs={})",
+            step.id,
+            step.outputs.len()
+        )));
+    }
+    let matcher = sumex_core::patch::OutputMatcher::new(&step.outputs)?;
     let ws_cap_dir =
         cap_std::fs::Dir::open_ambient_dir(workspace_root, cap_std::ambient_authority())
             .map_err(|e| RunnerError::Remote(format!("open output workspace: {e}")))?;
@@ -2439,13 +2513,26 @@ fn write_back_outputs(
                 .map(|d| (d.hex().to_string(), b.data.as_slice()))
         })
         .collect();
+    let mut validated: Vec<(PathBuf, &[u8], u32)> = Vec::with_capacity(files.len());
     for f in files {
+        if !f.symlink_target.is_empty() {
+            return Err(RunnerError::Remote(format!(
+                "refusing symlink output '{}' for step '{}'",
+                f.path, step.id
+            )));
+        }
         let rel = WorkspaceRelPath::parse(&f.path)
             .map_err(|e| RunnerError::Remote(e.to_string()))?
             .into_path_buf();
+        if !matcher.is_match(&rel) {
+            return Err(RunnerError::Remote(format!(
+                "undeclared remote output '{}' for step '{}'",
+                f.path, step.id
+            )));
+        }
         let expected_digest =
             Sha256Digest::parse(&f.sha256).map_err(|e| RunnerError::Remote(e.to_string()))?;
-        let Some(bytes) = blob_map.get(expected_digest.hex()) else {
+        let Some(bytes) = blob_map.get(expected_digest.hex()).copied() else {
             return Err(RunnerError::Remote(format!(
                 "missing output blob for '{}' ({})",
                 f.path,
@@ -2469,18 +2556,23 @@ fn write_back_outputs(
                 rel.display()
             )));
         }
+        validated.push((rel, bytes, f.mode));
+    }
+
+    for (rel, bytes, mode) in validated {
         if let Some(parent) = rel.parent()
             && !parent.as_os_str().is_empty()
         {
             ws_cap_dir.create_dir_all(parent)?;
         }
+        let _ = ws_cap_dir.remove_file(&rel);
         let mut opts = cap_std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         let mut out_file = ws_cap_dir.open_with(&rel, &opts)?;
         out_file.write_all(bytes)?;
         #[cfg(unix)]
         {
-            let sanitized_mode = f.mode & 0o777;
+            let sanitized_mode = mode & 0o777;
             if sanitized_mode != 0 {
                 use std::os::unix::fs::PermissionsExt;
                 out_file
@@ -2790,9 +2882,11 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                 Err(DispatchFailure::Fatal(err)) => return Err(err),
                 Err(DispatchFailure::RetryablePeer(err)) => {
                     let failed_wid = lease.worker_id.clone();
+                    let failed_gen = lease.generation;
                     let failed_ep = lease.endpoint.clone();
                     self.evict_channel(&failed_ep).await;
-                    self.registry.deregister_worker(&failed_wid);
+                    self.registry
+                        .deregister_worker_if_generation(&failed_wid, failed_gen);
                     drop(lease);
                     if is_last {
                         return Err(err);
@@ -2808,7 +2902,13 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         }
         let resp = resp.ok_or_else(|| RunnerError::Remote("worker dispatch exhausted".into()))?;
 
-        write_back_outputs(workspace_root, &resp.output_files, &resp.output_blobs)?;
+        write_back_outputs(
+            workspace_root,
+            step,
+            resp.exit_code,
+            &resp.output_files,
+            &resp.output_blobs,
+        )?;
 
         Ok(StepExecutionOutput {
             exit_code: resp.exit_code,
@@ -3209,7 +3309,7 @@ impl K8sSandboxPoolRunner {
         {
             Ok(r) => r,
             Err(e) => {
-                if !e.is_timeout() {
+                if e.is_connect() {
                     guard.disarm();
                 }
                 return Err(RunnerError::Remote(format!(
@@ -3219,7 +3319,14 @@ impl K8sSandboxPoolRunner {
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            if status != reqwest::StatusCode::CONFLICT {
+            if matches!(
+                status,
+                reqwest::StatusCode::BAD_REQUEST
+                    | reqwest::StatusCode::UNAUTHORIZED
+                    | reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::NOT_FOUND
+                    | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            ) {
                 guard.disarm();
             }
             let text = resp.text().await.unwrap_or_default();
@@ -3464,7 +3571,13 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 .map_err(|e| RunnerError::Remote(e.message().to_string()))?
                 .into_inner();
 
-            write_back_outputs(workspace_root, &resp.output_files, &resp.output_blobs)?;
+            write_back_outputs(
+                workspace_root,
+                step,
+                resp.exit_code,
+                &resp.output_files,
+                &resp.output_blobs,
+            )?;
 
             let worker_label = if resp.worker_id.is_empty() {
                 sandbox_name
@@ -3802,7 +3915,7 @@ impl SandboxRunner for HybridSpilloverRunner {
                     .execute_step_with_context(workspace_root, step, ctx)
                     .await;
             }
-            if step.isolation == IsolationTier::EphemeralVm && self.has_remote_capacity_path() {
+            if self.has_remote_capacity_path() {
                 return self
                     .remote_pool_a
                     .execute_step_with_context(workspace_root, step, ctx)
@@ -5105,10 +5218,14 @@ mod tests {
 
         let payload = b"#!/bin/sh\necho hi\n";
         let valid_sha = hex::encode(Sha256::digest(payload));
+        let mut step = mk_test_step("wb", vec!["true"]);
+        step.outputs = vec!["**/*".into()];
 
         // 1. Valid output write-back preserves executable mode 0o755.
         write_back_outputs(
             &ws,
+            &step,
+            0,
             &[pb::WorkspaceFileEntry {
                 path: "bin/run.sh".into(),
                 sha256: valid_sha.clone(),
@@ -5136,6 +5253,8 @@ mod tests {
         // 2. Reject SHA-256 mismatch and invalid hex digest.
         let mismatch = write_back_outputs(
             &ws,
+            &step,
+            0,
             &[pb::WorkspaceFileEntry {
                 path: "bin/bad.sh".into(),
                 sha256: valid_sha,
@@ -5152,6 +5271,8 @@ mod tests {
 
         let invalid_hex = write_back_outputs(
             &ws,
+            &step,
+            0,
             &[pb::WorkspaceFileEntry {
                 path: "bin/badhex.sh".into(),
                 sha256: "not-a-sha256".into(),
@@ -5170,6 +5291,8 @@ mod tests {
             let pwn_sha = hex::encode(Sha256::digest(pwn_bytes));
             let err_anc = write_back_outputs(
                 &ws,
+                &step,
+                0,
                 &[pb::WorkspaceFileEntry {
                     path: "out_link_dir/pwn.txt".into(),
                     sha256: pwn_sha.clone(),
@@ -5187,6 +5310,8 @@ mod tests {
             std::os::unix::fs::symlink(&outside_victim, ws.join("leaf_link.txt")).unwrap();
             let err_leaf = write_back_outputs(
                 &ws,
+                &step,
+                0,
                 &[pb::WorkspaceFileEntry {
                     path: "leaf_link.txt".into(),
                     sha256: pwn_sha.clone(),
@@ -8812,5 +8937,486 @@ mod issue_112_k8s_token_tests {
             !saw_401.load(Ordering::SeqCst),
             "mtime change from symlink swap must proactively reload token before TTL"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_165_red_l1_cas_readonly_and_worker_outputs_and_drain_and_hybrid_offload() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. P0-4: L1CasStore::put_verified sets blob permissions to 0o444.
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(dir.path()).unwrap());
+        let data = b"l1-readonly-blob-165";
+        let hex = sumex_core::cas::sha256_hex(data);
+        l1.put_verified(&hex, data).unwrap();
+        let obj_mode = std::fs::metadata(l1.object_path(&hex).unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            obj_mode, 0o444,
+            "L1 CAS blob must be stored read-only 0o444"
+        );
+
+        // 2. P0-3: execute_remote_step must NOT collect declared outputs when exit_code != 0.
+        let worker_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "w-fail-out".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1.clone(),
+            1,
+        ));
+        let mut fail_step = mk_step(
+            "fail-out",
+            vec![
+                "sh",
+                "-c",
+                "mkdir -p dist && echo bad > dist/out.txt && exit 1",
+            ],
+        );
+        fail_step.outputs = vec!["dist/**".into()];
+        let fail_resp = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            worker_svc.as_ref(),
+            Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r1".into(),
+                workspace_token: "ws1".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![],
+                step_spec_json: serde_json::to_string(&fail_step).unwrap(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_ne!(fail_resp.exit_code, 0);
+        assert!(
+            fail_resp.output_files.is_empty() && fail_resp.output_blobs.is_empty(),
+            "failed step must never collect declared outputs"
+        );
+
+        // 3. P2: execute_remote_step re-checks is_draining() right after slot_sem.acquire().await.
+        let slow_step = mk_step("slow", vec!["sleep", "0.2"]);
+        let svc_c1 = worker_svc.clone();
+        let t_hold = tokio::spawn(async move {
+            pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+                svc_c1.as_ref(),
+                Request::new(pb::ExecuteRemoteStepRequest {
+                    run_id: "r-hold".into(),
+                    workspace_token: "ws-hold".into(),
+                    control_plane_endpoint: String::new(),
+                    files: vec![],
+                    step_spec_json: serde_json::to_string(&slow_step).unwrap(),
+                }),
+            )
+            .await
+        });
+        for _ in 0..50 {
+            if worker_svc.active_slots_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let fast_step = mk_step("queued-drain", vec!["echo", "should-not-run"]);
+        let svc_c2 = worker_svc.clone();
+        let t_queued = tokio::spawn(async move {
+            pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+                svc_c2.as_ref(),
+                Request::new(pb::ExecuteRemoteStepRequest {
+                    run_id: "r-q".into(),
+                    workspace_token: "ws-q".into(),
+                    control_plane_endpoint: String::new(),
+                    files: vec![],
+                    step_spec_json: serde_json::to_string(&fast_step).unwrap(),
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        worker_svc.start_drain();
+        let _ = t_hold.await.unwrap().unwrap();
+        let queued_res = t_queued.await.unwrap().unwrap_err();
+        assert_eq!(
+            queued_res.code(),
+            tonic::Code::Unavailable,
+            "queued step must fail with Unavailable when worker drains during semaphore wait"
+        );
+
+        // 4. P1: HybridSpilloverRunner offloads HIGH-risk Auto isolation to Pool A when Pool B is None.
+        let cas = CasStore::open(dir.path().join("cp_cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "pool-a-1".into(),
+            endpoint: "http://127.0.0.1:59999".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 1,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 2048,
+        });
+        struct FailIfLocalRunner;
+        #[async_trait]
+        impl SandboxRunner for FailIfLocalRunner {
+            fn backend_name(&self) -> &'static str {
+                "local_forbidden"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                panic!("HIGH-risk Auto step executed locally instead of Pool A");
+            }
+        }
+        struct MockPoolARunner;
+        #[async_trait]
+        impl SandboxRunner for MockPoolARunner {
+            fn backend_name(&self) -> &'static str {
+                "remote_pool_a_mock"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: b"pool-a-ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "remote_pool_a_mock".into(),
+                    worker_id: Some("pool-a-1".into()),
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                })
+            }
+        }
+        let hybrid = HybridSpilloverRunner::new(
+            Arc::new(FailIfLocalRunner),
+            Arc::new(MockPoolARunner),
+            None,
+            registry,
+            HybridSpilloverConfig {
+                local_slots: 4,
+                local_vcpus: 4,
+                pool: "warm".into(),
+                queue_for_autoscaler: false,
+            },
+        );
+        let auto_step = mk_step("fork-pr-auto", vec!["true"]);
+        let high_ctx = StepDispatchContext {
+            repo_id: "org/fork".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+        let out = hybrid
+            .execute_step_with_context(dir.path(), &auto_step, &high_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.runner_backend, "remote_pool_a_mock");
+    }
+
+    #[tokio::test]
+    async fn issue_165_red_k8s_claim_guard_cleanup_on_5xx_and_reset_vs_disarm_on_4xx() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let post_status = Arc::new(AtomicU32::new(500));
+        let delete_calls = Arc::new(AtomicU32::new(0));
+        let ps = post_status.clone();
+        let dc = delete_calls.clone();
+
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(move || {
+                    let ps = ps.clone();
+                    async move {
+                        let code = StatusCode::from_u16(ps.load(Ordering::SeqCst) as u16).unwrap();
+                        (code, Json(json!({ "message": "boom" })))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                delete(move || {
+                    let dc = dc.clone();
+                    async move {
+                        dc.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, Json(json!({ "status": "Success" })))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let k8s = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(1),
+                worker_auth_token: None,
+            },
+            registry.clone(),
+        )
+        .unwrap();
+
+        let step = mk_step("claim", vec!["true"]);
+        // 500 Internal Server Error -> must NOT disarm; cleanup DELETE must run!
+        assert!(k8s.execute_step(dir.path(), &step).await.is_err());
+        assert_eq!(
+            delete_calls.load(Ordering::SeqCst),
+            1,
+            "HTTP 500 on SandboxClaim POST must run cleanup DELETE"
+        );
+
+        // Definitive 422 / 403 / 400 -> must disarm without extra DELETE!
+        for code in [400u32, 403, 422] {
+            post_status.store(code, Ordering::SeqCst);
+            assert!(k8s.execute_step(dir.path(), &step).await.is_err());
+        }
+        assert_eq!(
+            delete_calls.load(Ordering::SeqCst),
+            1,
+            "definitive 4xx must disarm without DELETE"
+        );
+
+        // Mid-stream transport reset (EOF after partial HTTP write without headers) -> must run cleanup DELETE!
+        let reset_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reset_addr = reset_listener.local_addr().unwrap();
+        let reset_deletes = Arc::new(AtomicU32::new(0));
+        let rd = reset_deletes.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = reset_listener.accept().await {
+                let rd = rd.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("DELETE ") {
+                        rd.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                            .await;
+                    } else {
+                        // Drop immediately after reading POST request without sending HTTP status -> hyper IncompleteMessage error
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+        let k8s_reset = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{reset_addr}"),
+                namespace: "ns".into(),
+                warm_pool: "kata".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(1),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap();
+        assert!(k8s_reset.execute_step(dir.path(), &step).await.is_err());
+        assert_eq!(
+            reset_deletes.load(Ordering::SeqCst),
+            1,
+            "transport EOF after POST must leave SandboxClaimGuard armed for DELETE"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_165_write_back_validates_outputs_unlinks_hardlinks_caps_size_and_fences_generation()
+     {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // 1. P0-3: write_back_outputs rejects non-zero exit_code, empty step.outputs, and undeclared paths atomically.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let good_data = b"compiled-artifact";
+        let good_sha = hex::encode(Sha256::digest(good_data));
+        let evil_data = b"fn main() { panic!(\"pwn\"); }";
+        let evil_sha = hex::encode(Sha256::digest(evil_data));
+
+        let mut step_empty = mk_step("empty-outs", vec!["true"]);
+        step_empty.outputs = vec![];
+        let empty_err = write_back_outputs(
+            &ws,
+            &step_empty,
+            0,
+            &[pb::WorkspaceFileEntry {
+                path: "build.rs".into(),
+                sha256: evil_sha.clone(),
+                mode: 0o644,
+                symlink_target: String::new(),
+            }],
+            &[pb::BlobChunk {
+                sha256: evil_sha.clone(),
+                data: evil_data.to_vec(),
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            empty_err
+                .to_string()
+                .contains("refusing remote output write-back")
+        );
+        assert!(!ws.join("build.rs").exists());
+
+        let mut step_dist = mk_step("dist-outs", vec!["true"]);
+        step_dist.outputs = vec!["dist/*.bin".into()];
+        let fail_err = write_back_outputs(
+            &ws,
+            &step_dist,
+            1,
+            &[pb::WorkspaceFileEntry {
+                path: "dist/app.bin".into(),
+                sha256: good_sha.clone(),
+                mode: 0o755,
+                symlink_target: String::new(),
+            }],
+            &[pb::BlobChunk {
+                sha256: good_sha.clone(),
+                data: good_data.to_vec(),
+            }],
+        )
+        .unwrap_err();
+        assert!(fail_err.to_string().contains("exit_code=1"));
+        assert!(!ws.join("dist/app.bin").exists());
+
+        // Mixed [valid, undeclared] must reject BEFORE writing even the valid entry.
+        let undecl_err = write_back_outputs(
+            &ws,
+            &step_dist,
+            0,
+            &[
+                pb::WorkspaceFileEntry {
+                    path: "dist/app.bin".into(),
+                    sha256: good_sha.clone(),
+                    mode: 0o755,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "build.rs".into(),
+                    sha256: evil_sha.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                },
+            ],
+            &[
+                pb::BlobChunk {
+                    sha256: good_sha.clone(),
+                    data: good_data.to_vec(),
+                },
+                pb::BlobChunk {
+                    sha256: evil_sha,
+                    data: evil_data.to_vec(),
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(undecl_err.to_string().contains("undeclared remote output"));
+        assert!(!ws.join("dist/app.bin").exists());
+        assert!(!ws.join("build.rs").exists());
+
+        // 2. P0-4: write_back_outputs unlinks existing hardlinked file before writing so lowerdir/CAS inode stays intact.
+        let lower_dir = dir.path().join("lower");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        let cas_src = lower_dir.join("seed.bin");
+        std::fs::write(&cas_src, b"original-lowerdir-bytes").unwrap();
+        std::fs::set_permissions(&cas_src, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::create_dir_all(ws.join("dist")).unwrap();
+        let ws_out = ws.join("dist/app.bin");
+        std::fs::hard_link(&cas_src, &ws_out).unwrap();
+        let orig_ino = std::fs::metadata(&cas_src).unwrap().ino();
+
+        write_back_outputs(
+            &ws,
+            &step_dist,
+            0,
+            &[pb::WorkspaceFileEntry {
+                path: "dist/app.bin".into(),
+                sha256: good_sha.clone(),
+                mode: 0o755,
+                symlink_target: String::new(),
+            }],
+            &[pb::BlobChunk {
+                sha256: good_sha,
+                data: good_data.to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&cas_src).unwrap(), b"original-lowerdir-bytes");
+        assert_eq!(std::fs::read(&ws_out).unwrap(), good_data);
+        assert_ne!(std::fs::metadata(&ws_out).unwrap().ino(), orig_ino);
+
+        // 3. P0-3: collect_declared_outputs_with_limit rejects oversized outputs cleanly.
+        let big_ws = dir.path().join("big_ws");
+        std::fs::create_dir_all(big_ws.join("dist")).unwrap();
+        std::fs::write(big_ws.join("dist/large.bin"), vec![0xAAu8; 2048]).unwrap();
+        let cap_err =
+            collect_declared_outputs_with_limit(&big_ws, &["dist/**".into()], 1024).unwrap_err();
+        assert_eq!(cap_err.code(), tonic::Code::ResourceExhausted);
+
+        // 4. P2: deregister_worker_if_generation ignores stale generation and evicts matching generation.
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-fence".into(),
+            endpoint: "http://127.0.0.1:54001".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+        });
+        let lease_gen1 = registry
+            .acquire_worker_slot("warm", "org/repo", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let gen1 = lease_gen1.generation;
+        // Worker restarts on new endpoint -> generation increments.
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-fence".into(),
+            endpoint: "http://127.0.0.1:54002".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+        });
+        assert!(!registry.deregister_worker_if_generation("w-fence", gen1));
+        assert_eq!(registry.active_worker_count("warm"), 1);
+
+        let lease_gen2 = registry
+            .acquire_worker_slot("warm", "org/repo", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let gen2 = lease_gen2.generation;
+        assert_ne!(gen1, gen2);
+        assert!(registry.deregister_worker_if_generation("w-fence", gen2));
+        assert_eq!(registry.active_worker_count("warm"), 0);
+        drop(lease_gen1);
+        drop(lease_gen2);
     }
 }
