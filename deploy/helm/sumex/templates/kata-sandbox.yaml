@@ -1,4 +1,13 @@
 {{- if .Values.kataPool.enabled -}}
+{{- if and .Values.kataPool.grpcTls.enabled (not (or .Values.kataPool.grpcTls.existingSecret .Values.kataPool.grpcTls.certManager.enabled)) -}}
+{{- fail "kataPool.grpcTls.enabled requires kataPool.grpcTls.existingSecret or kataPool.grpcTls.certManager.enabled" -}}
+{{- end -}}
+{{- if and .Values.kataPool.grpcTls.enabled .Values.kataPool.grpcTls.certManager.enabled (empty .Values.kataPool.grpcTls.certManager.issuerRef.name) -}}
+{{- fail "kataPool.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true" -}}
+{{- end -}}
+{{- if ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.kataPool.grpcTls.enabled)) -}}
+{{- fail "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true" -}}
+{{- end -}}
 {{- if .Values.kataPool.offlineCache.enabled -}}
 {{- $hasPvc := not (empty .Values.kataPool.offlineCache.existingClaim) -}}
 {{- $hasImg := not (empty .Values.kataPool.offlineCache.imageVolume.image) -}}
@@ -194,6 +203,16 @@ spec:
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
+            {{- if .Values.kataPool.grpcTls.enabled }}
+            - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.certFile }}"
+            - "--grpc-tls-key=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.keyFile }}"
+            {{- if .Values.kataPool.grpcTls.caFile }}
+            - "--grpc-ca-cert=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.caFile }}"
+            {{- end }}
+            {{- if .Values.kataPool.grpcTls.domainName }}
+            - "--grpc-tls-domain={{ .Values.kataPool.grpcTls.domainName }}"
+            {{- end }}
+            {{- end }}
           env:
             - name: TMPDIR
               value: /tmp
@@ -243,6 +262,11 @@ spec:
               subPath: {{ .Values.kataPool.offlineCache.subPath | quote }}
               {{- end }}
             {{- end }}
+            {{- if .Values.kataPool.grpcTls.enabled }}
+            - name: grpc-tls
+              mountPath: /etc/sumex/tls
+              readOnly: true
+            {{- end }}
             {{- with .Values.kataPool.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -264,6 +288,12 @@ spec:
             reference: {{ .Values.kataPool.offlineCache.imageVolume.image | quote }}
             pullPolicy: {{ .Values.kataPool.offlineCache.imageVolume.pullPolicy }}
           {{- end }}
+        {{- end }}
+        {{- if .Values.kataPool.grpcTls.enabled }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ include "sumex.kataGrpcTlsSecret" . }}
+            defaultMode: 0440
         {{- end }}
         {{- with .Values.kataPool.extraVolumes }}
         {{- toYaml . | nindent 8 }}

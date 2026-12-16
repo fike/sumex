@@ -97,7 +97,7 @@
             "existingSecret": { "type": "string" },
             "certFile": { "type": "string", "minLength": 1 },
             "keyFile": { "type": "string", "minLength": 1 },
-            "caFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string" },
             "domainName": { "type": "string" },
             "certManager": {
               "type": "object",
@@ -195,7 +195,7 @@
             "existingSecret": { "type": "string" },
             "certFile": { "type": "string", "minLength": 1 },
             "keyFile": { "type": "string", "minLength": 1 },
-            "caFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string" },
             "domainName": { "type": "string" },
             "certManager": {
               "type": "object",
@@ -301,6 +301,34 @@
           "type": "object",
           "properties": {
             "extraEgress": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "grpcTls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "certFile": { "type": "string", "minLength": 1 },
+            "keyFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string" },
+            "domainName": { "type": "string" },
+            "certManager": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "issuerRef": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "minLength": 1 },
+                    "group": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "dnsNames": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "duration": { "type": "string", "minLength": 1 },
+                "renewBefore": { "type": "string", "minLength": 1 }
+              }
+            }
           }
         },
         "offlineCache": {

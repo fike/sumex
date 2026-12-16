@@ -8,6 +8,9 @@
 {{- if and .Values.workerPool.grpcTls.enabled .Values.workerPool.grpcTls.certManager.enabled (empty .Values.workerPool.grpcTls.certManager.issuerRef.name) -}}
 {{- fail "workerPool.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true" -}}
 {{- end -}}
+{{- if ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.workerPool.grpcTls.enabled)) -}}
+{{- fail "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

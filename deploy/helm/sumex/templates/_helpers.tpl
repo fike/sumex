@@ -83,3 +83,31 @@ Worker Pool gRPC TLS Secret name (explicit or cert-manager generated).
 {{- define "sumex.workerGrpcTlsSecret" -}}
 {{- default (printf "%s-worker-grpc-tls" (include "sumex.fullname" .)) .Values.workerPool.grpcTls.existingSecret -}}
 {{- end }}
+
+{{/*
+Kata Pool gRPC TLS Secret name (explicit or cert-manager generated).
+*/}}
+{{- define "sumex.kataGrpcTlsSecret" -}}
+{{- default (printf "%s-kata-grpc-tls" (include "sumex.fullname" .)) .Values.kataPool.grpcTls.existingSecret -}}
+{{- end }}
+
+{{/*
+Effective Control Plane gRPC TLS SAN override when dialing worker/Kata pods by POD_IP.
+*/}}
+{{- define "sumex.controlPlaneGrpcTlsDomain" -}}
+{{- if .Values.controlPlane.grpcTls.domainName -}}
+{{- .Values.controlPlane.grpcTls.domainName -}}
+{{- else if .Values.controlPlane.grpcTls.enabled -}}
+{{- $wpOn := .Values.workerPool.enabled -}}
+{{- $kpOn := .Values.kataPool.enabled -}}
+{{- $wpCertMgr := and $wpOn .Values.workerPool.grpcTls.enabled .Values.workerPool.grpcTls.certManager.enabled (empty .Values.workerPool.grpcTls.certManager.dnsNames) -}}
+{{- $kpCertMgr := and $kpOn .Values.kataPool.enabled .Values.kataPool.grpcTls.enabled .Values.kataPool.grpcTls.certManager.enabled (empty .Values.kataPool.grpcTls.certManager.dnsNames) -}}
+{{- if and $wpCertMgr $kpCertMgr -}}
+{{- printf "%s-worker.%s.pod.cluster.local" (include "sumex.fullname" .) .Release.Namespace -}}
+{{- else if and $wpCertMgr (not $kpOn) -}}
+{{- printf "%s-worker-%s.%s.svc.cluster.local" (include "sumex.fullname" .) .Values.workerPool.pool .Release.Namespace -}}
+{{- else if and $kpCertMgr (not $wpOn) -}}
+{{- printf "%s-kata-pool.%s.svc.cluster.local" (include "sumex.fullname" .) .Release.Namespace -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

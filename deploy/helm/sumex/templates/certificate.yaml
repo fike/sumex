@@ -24,12 +24,17 @@ spec:
     {{- if .Values.controlPlane.grpcTls.certManager.dnsNames }}
     {{- toYaml .Values.controlPlane.grpcTls.certManager.dnsNames | nindent 4 }}
     {{- else }}
-    - {{ printf "%s-control-plane" (include "sumex.fullname" .) | quote }}
-    - {{ printf "%s-control-plane.%s.svc" (include "sumex.fullname" .) .Release.Namespace | quote }}
-    - {{ printf "%s-control-plane.%s.svc.cluster.local" (include "sumex.fullname" .) .Release.Namespace | quote }}
+    {{- $cpDns := list (printf "%s-control-plane" (include "sumex.fullname" .)) (printf "%s-control-plane.%s.svc" (include "sumex.fullname" .) .Release.Namespace) (printf "%s-control-plane.%s.svc.cluster.local" (include "sumex.fullname" .) .Release.Namespace) }}
+    {{- if and .Values.workerPool.enabled .Values.workerPool.grpcTls.domainName }}
+    {{- $cpDns = append $cpDns .Values.workerPool.grpcTls.domainName }}
+    {{- end }}
+    {{- if and .Values.kataPool.enabled .Values.kataPool.grpcTls.domainName }}
+    {{- $cpDns = append $cpDns .Values.kataPool.grpcTls.domainName }}
+    {{- end }}
+    {{- toYaml ($cpDns | uniq) | nindent 4 }}
     {{- end }}
 {{- end }}
-{{- if and .Values.workerPool.enabled .Values.workerPool.grpcTls.enabled .Values.workerPool.grpcTls.certManager.enabled -}}
+{{ if and .Values.workerPool.enabled .Values.workerPool.grpcTls.enabled .Values.workerPool.grpcTls.certManager.enabled -}}
 ---
 # SPDX-License-Identifier: Apache-2.0
 apiVersion: cert-manager.io/v1
@@ -56,7 +61,44 @@ spec:
     {{- if .Values.workerPool.grpcTls.certManager.dnsNames }}
     {{- toYaml .Values.workerPool.grpcTls.certManager.dnsNames | nindent 4 }}
     {{- else }}
-    - {{ printf "%s-worker-%s" (include "sumex.fullname" .) .Values.workerPool.pool | quote }}
-    - {{ printf "*.%s.pod.%s" .Release.Namespace .Values.workerPool.pool | quote }}
+    {{- $workerDns := list (printf "%s-worker-%s" (include "sumex.fullname" .) .Values.workerPool.pool) (printf "%s-worker-%s.%s.svc" (include "sumex.fullname" .) .Values.workerPool.pool .Release.Namespace) (printf "%s-worker-%s.%s.svc.cluster.local" (include "sumex.fullname" .) .Values.workerPool.pool .Release.Namespace) (printf "*.%s.pod.cluster.local" .Release.Namespace) }}
+    {{- if .Values.controlPlane.grpcTls.domainName }}
+    {{- $workerDns = append $workerDns .Values.controlPlane.grpcTls.domainName }}
+    {{- end }}
+    {{- toYaml ($workerDns | uniq) | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{ if and .Values.kataPool.enabled .Values.kataPool.grpcTls.enabled .Values.kataPool.grpcTls.certManager.enabled -}}
+---
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "sumex.fullname" . }}-kata-grpc-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: kata-pool
+spec:
+  secretName: {{ include "sumex.kataGrpcTlsSecret" . }}
+  duration: {{ .Values.kataPool.grpcTls.certManager.duration | quote }}
+  renewBefore: {{ .Values.kataPool.grpcTls.certManager.renewBefore | quote }}
+  usages:
+    - server auth
+    - client auth
+  issuerRef:
+    name: {{ .Values.kataPool.grpcTls.certManager.issuerRef.name | quote }}
+    kind: {{ .Values.kataPool.grpcTls.certManager.issuerRef.kind | quote }}
+    group: {{ .Values.kataPool.grpcTls.certManager.issuerRef.group | quote }}
+  dnsNames:
+    {{- if .Values.kataPool.grpcTls.certManager.dnsNames }}
+    {{- toYaml .Values.kataPool.grpcTls.certManager.dnsNames | nindent 4 }}
+    {{- else }}
+    {{- $kataDns := list (printf "%s-kata-pool" (include "sumex.fullname" .)) (printf "%s-kata-pool.%s.svc" (include "sumex.fullname" .) .Release.Namespace) (printf "%s-kata-pool.%s.svc.cluster.local" (include "sumex.fullname" .) .Release.Namespace) (printf "*.%s.pod.cluster.local" .Release.Namespace) }}
+    {{- if .Values.controlPlane.grpcTls.domainName }}
+    {{- $kataDns = append $kataDns .Values.controlPlane.grpcTls.domainName }}
+    {{- end }}
+    {{- toYaml ($kataDns | uniq) | nindent 4 }}
     {{- end }}
 {{- end }}

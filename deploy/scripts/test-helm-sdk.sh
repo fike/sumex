@@ -971,10 +971,75 @@ if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPl
   echo "error: expected controlPlane.grpcTls.enabled without secret/certManager to fail" >&2
   exit 1
 fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.grpcTls.enabled=true --set controlPlane.grpcTls.existingSecret=cp-tls >/dev/null 2>&1; then
+  echo "error: expected mismatched controlPlane/workerPool grpcTls to fail" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.grpcTls.enabled=true --set controlPlane.grpcTls.existingSecret=cp-tls --set workerPool.grpcTls.enabled=true --set workerPool.grpcTls.existingSecret=wp-tls --set kataPool.enabled=true >/dev/null 2>&1; then
+  echo "error: expected mismatched controlPlane/kataPool grpcTls to fail" >&2
+  exit 1
+fi
 if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.backup.enabled=true >/dev/null 2>&1; then
   echo "error: expected controlPlane.backup.enabled without destinationClaim to fail" >&2
   exit 1
 fi
+
+KATA_MTLS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set kataPool.enabled=true \
+  --set controlPlane.grpcTls.enabled=true \
+  --set controlPlane.grpcTls.certManager.enabled=true \
+  --set controlPlane.grpcTls.certManager.issuerRef.name=sumex-internal-ca \
+  --set workerPool.grpcTls.enabled=true \
+  --set workerPool.grpcTls.certManager.enabled=true \
+  --set workerPool.grpcTls.certManager.issuerRef.name=sumex-internal-ca \
+  --set kataPool.grpcTls.enabled=true \
+  --set kataPool.grpcTls.certManager.enabled=true \
+  --set kataPool.grpcTls.certManager.issuerRef.name=sumex-internal-ca)"
+
+SERVER_ONLY_TLS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.grpcTls.enabled=true \
+  --set controlPlane.grpcTls.existingSecret=cp-tls \
+  --set controlPlane.grpcTls.caFile="" \
+  --set workerPool.grpcTls.enabled=true \
+  --set workerPool.grpcTls.existingSecret=wp-tls \
+  --set workerPool.grpcTls.caFile="")"
+
+python3 - "$KATA_MTLS_YAML" "$SERVER_ONLY_TLS_YAML" <<'PY'
+import sys, yaml
+
+kata_docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+srv_docs = [d for d in yaml.safe_load_all(sys.argv[2]) if d]
+
+def find_doc(docs, kind, name):
+    for d in docs:
+        if d.get("kind") == kind and d.get("metadata", {}).get("name") == name:
+            return d
+    raise AssertionError(f"missing {kind}/{name}")
+
+cp_args = find_doc(kata_docs, "Deployment", "sumex-control-plane")["spec"]["template"]["spec"]["containers"][0]["args"]
+assert "--grpc-tls-domain=sumex-worker.sumex-system.pod.cluster.local" in cp_args, cp_args
+
+w_cert = find_doc(kata_docs, "Certificate", "sumex-worker-grpc-tls")
+assert "*.sumex-system.pod.cluster.local" in w_cert["spec"]["dnsNames"]
+assert "sumex-worker-warm.sumex-system.svc.cluster.local" in w_cert["spec"]["dnsNames"]
+
+k_cert = find_doc(kata_docs, "Certificate", "sumex-kata-grpc-tls")
+assert "*.sumex-system.pod.cluster.local" in k_cert["spec"]["dnsNames"]
+assert "sumex-kata-pool.sumex-system.svc.cluster.local" in k_cert["spec"]["dnsNames"]
+
+kata_pod = find_doc(kata_docs, "SandboxTemplate", "sumex-kata-template")["spec"]["podTemplate"]["spec"]
+kata_args = kata_pod["containers"][0]["args"]
+assert "--grpc-tls-cert=/etc/sumex/tls/tls.crt" in kata_args, kata_args
+assert "--grpc-tls-key=/etc/sumex/tls/tls.key" in kata_args, kata_args
+assert "--grpc-ca-cert=/etc/sumex/tls/ca.crt" in kata_args, kata_args
+kata_vols = {v["name"]: v for v in kata_pod["volumes"]}
+assert kata_vols["grpc-tls"]["secret"] == {"secretName": "sumex-kata-grpc-tls", "defaultMode": 0o440}
+
+srv_cp_args = find_doc(srv_docs, "Deployment", "sumex-control-plane")["spec"]["template"]["spec"]["containers"][0]["args"]
+assert not any(a.startswith("--grpc-ca-cert=") for a in srv_cp_args), srv_cp_args
+srv_w_args = find_doc(srv_docs, "Deployment", "sumex-worker-warm")["spec"]["template"]["spec"]["containers"][0]["args"]
+assert not any(a.startswith("--grpc-ca-cert=") for a in srv_w_args), srv_w_args
+PY
 
 if command -v kubeconform >/dev/null 2>&1; then
   TMP_KUBECONFORM="${TMP_DIR}/rendered.yaml"

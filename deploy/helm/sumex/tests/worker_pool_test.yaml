@@ -137,3 +137,14 @@ tests:
             ports:
               - protocol: TCP
                 port: 50053
+
+  - it: rejects workerPool grpcTls enabled when controlPlane grpcTls is disabled
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      controlPlane.grpcTls.enabled: false
+      workerPool.grpcTls.enabled: true
+      workerPool.grpcTls.existingSecret: worker-tls
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true"

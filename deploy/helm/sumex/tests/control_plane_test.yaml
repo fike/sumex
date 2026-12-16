@@ -92,6 +92,9 @@ tests:
       controlPlane.grpcTls.enabled: true
       controlPlane.grpcTls.certManager.enabled: true
       controlPlane.grpcTls.certManager.issuerRef.name: internal-ca
+      workerPool.grpcTls.enabled: true
+      workerPool.grpcTls.certManager.enabled: true
+      workerPool.grpcTls.certManager.issuerRef.name: internal-ca
     asserts:
       - template: templates/control-plane-deployment.yaml
         contains:
@@ -107,6 +110,10 @@ tests:
           content: "--grpc-tls-key=/etc/sumex/tls/tls.key"
       - template: templates/control-plane-deployment.yaml
         contains:
+          path: spec.template.spec.containers[0].args
+          content: "--grpc-tls-domain=sumex-worker-warm.sumex-system.svc.cluster.local"
+      - template: templates/control-plane-deployment.yaml
+        contains:
           path: spec.template.spec.volumes
           content:
             name: grpc-tls
@@ -114,12 +121,72 @@ tests:
               secretName: sumex-cp-grpc-tls
               defaultMode: 288
       - template: templates/certificate.yaml
+        documentIndex: 0
         isKind:
           of: Certificate
       - template: templates/certificate.yaml
+        documentIndex: 0
         equal:
           path: spec.issuerRef.name
           value: internal-ca
+      - template: templates/certificate.yaml
+        documentIndex: 1
+        equal:
+          path: metadata.name
+          value: sumex-worker-grpc-tls
+      - template: templates/certificate.yaml
+        documentIndex: 1
+        contains:
+          path: spec.dnsNames
+          content: "sumex-worker-warm.sumex-system.svc.cluster.local"
+      - template: templates/certificate.yaml
+        documentIndex: 1
+        contains:
+          path: spec.dnsNames
+          content: "*.sumex-system.pod.cluster.local"
+
+  - it: supports server-only gRPC TLS with empty caFile
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.grpcTls.enabled: true
+      controlPlane.grpcTls.existingSecret: cp-tls
+      controlPlane.grpcTls.caFile: ""
+      workerPool.grpcTls.enabled: true
+      workerPool.grpcTls.existingSecret: wp-tls
+      workerPool.grpcTls.caFile: ""
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--grpc-tls-cert=/etc/sumex/tls/tls.crt"
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: "--grpc-ca-cert=/etc/sumex/tls/"
+
+  - it: rejects mismatched controlPlane and workerPool grpcTls enabled state
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.grpcTls.enabled: true
+      controlPlane.grpcTls.existingSecret: cp-tls
+      workerPool.enabled: true
+      workerPool.grpcTls.enabled: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true"
+
+  - it: rejects mismatched controlPlane and kataPool grpcTls enabled state
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.grpcTls.enabled: true
+      controlPlane.grpcTls.existingSecret: cp-tls
+      workerPool.enabled: false
+      kataPool.enabled: true
+      kataPool.grpcTls.enabled: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true"
 
   - it: rejects grpcTls enabled without existingSecret or certManager
     templates:

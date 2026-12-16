@@ -58,7 +58,10 @@ helm template sumex "$CHART_REL" --namespace sumex-system \
   --set controlPlane.grpcTls.certManager.issuerRef.name=internal-ca \
   --set controlPlane.metrics.serviceMonitor.enabled=true \
   --set workerPool.grpcTls.enabled=true \
-  --set workerPool.grpcTls.existingSecret=worker-grpc-tls > "${RENDERED_DIR}/helm-full.yaml"
+  --set workerPool.grpcTls.existingSecret=worker-grpc-tls \
+  --set kataPool.grpcTls.enabled=true \
+  --set kataPool.grpcTls.certManager.enabled=true \
+  --set kataPool.grpcTls.certManager.issuerRef.name=internal-ca > "${RENDERED_DIR}/helm-full.yaml"
 
 echo "[4/7] Validating Kubernetes schemas with kubeconform..."
 SCHEMA_DIR="${KUBECONFORM_SCHEMA_DIR:-/usr/local/share/kubeconform-schemas}"
