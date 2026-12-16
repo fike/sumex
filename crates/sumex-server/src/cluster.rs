@@ -2152,6 +2152,16 @@ const REQUIRED_MANIFEST_GLOBS: &[&str] = &[
     ".cargo/config.toml",
     "rust-toolchain.toml",
     "rust-toolchain",
+    "**/src/lib.rs",
+    "**/src/main.rs",
+    "**/src/bin/*.rs",
+    "**/src/bin/*/main.rs",
+    "**/build.rs",
+    "clippy.toml",
+    ".clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "deny.toml",
     "package.json",
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -2212,13 +2222,18 @@ struct StepManifestFilter {
 }
 
 impl StepManifestFilter {
-    fn from_step(step: &StepSpec) -> Option<Self> {
+    fn from_step(step: &StepSpec, upstream_inputs: &[String]) -> Option<Self> {
         if step.inputs.is_empty() {
             return None;
         }
         let workdir_prefix = normalize_workdir_prefix(&step.workdir).ok()?;
         let mut builder = GlobSetBuilder::new();
-        for raw in &step.inputs {
+        for raw in step
+            .inputs
+            .iter()
+            .chain(step.interface_inputs.iter())
+            .chain(upstream_inputs.iter())
+        {
             let trimmed = raw.strip_prefix("./").unwrap_or(raw);
             if trimmed.is_empty() || trimmed.contains('\0') {
                 return None;
@@ -2301,7 +2316,7 @@ fn build_workspace_manifest(
             (&ctx.file_hashes, &ctx.symlinks)
         };
 
-    let filter = StepManifestFilter::from_step(step);
+    let filter = StepManifestFilter::from_step(step, &ctx.upstream_inputs);
     let (included_files, included_symlinks) = if let Some(ref filter) = filter {
         let mut norm_files = Vec::with_capacity(file_hashes.len());
         for rel_path in file_hashes.keys() {
@@ -4900,6 +4915,7 @@ mod tests {
             risk_level: "LOW".into(),
             file_hashes: index.files().clone(),
             symlinks: index.symlinks().clone(),
+            ..StepDispatchContext::default()
         };
 
         let mut runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url);
@@ -7861,6 +7877,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("crates/other/src/lib.rs"), "pub fn other() {}\n").unwrap();
+        std::fs::write(
+            root.join("crates/other/src/internal.rs"),
+            "pub fn internal() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("clippy.toml"),
+            "too-many-arguments-threshold = 8\n",
+        )
+        .unwrap();
         std::fs::write(root.join("crates/other/assets/huge.bin"), vec![b'X'; 4096]).unwrap();
         std::fs::write(root.join("docs/manual.txt"), "unrelated doc\n").unwrap();
         std::fs::write(root.join("README.md"), "linked readme\n").unwrap();
@@ -7884,6 +7910,7 @@ mod tests {
             risk_level: "LOW".into(),
             file_hashes: index.files().clone(),
             symlinks: index.symlinks().clone(),
+            ..StepDispatchContext::default()
         };
 
         // 1. Empty `step.inputs` -> full manifest
@@ -7929,6 +7956,8 @@ mod tests {
         assert!(paths.contains("crates/api/Cargo.toml"));
         assert!(paths.contains("crates/api/tsconfig.build.json"));
         assert!(paths.contains("crates/other/Cargo.toml"));
+        assert!(paths.contains("crates/other/src/lib.rs"));
+        assert!(paths.contains("clippy.toml"));
         #[cfg(unix)]
         {
             assert!(paths.contains(".claude/skills"));
@@ -7937,12 +7966,12 @@ mod tests {
             assert!(paths.contains("README.md"));
         }
 
-        // Filtered out: unrelated large blobs, other crate sources, docs, unreferenced `.agents`
+        // Filtered out: unrelated large blobs, other crate non-entrypoint sources, docs, unreferenced `.agents`
         assert!(
             !paths.contains("crates/other/assets/huge.bin"),
             "unrelated huge.bin must be filtered out: {paths:?}"
         );
-        assert!(!paths.contains("crates/other/src/lib.rs"));
+        assert!(!paths.contains("crates/other/src/internal.rs"));
         assert!(!paths.contains("docs/manual.txt"));
         assert!(!paths.contains(".agents/unrelated.txt"));
 
@@ -7979,6 +8008,181 @@ mod tests {
                     .any(|e| e.path == "docs/unrelated_escape")
             );
         }
+    }
+
+    #[test]
+    fn step_manifest_filter_retains_cargo_workspace_entrypoints_configs_and_upstream_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("crates/cli/src/bin/sub_tool")).unwrap();
+        std::fs::create_dir_all(root.join("crates/shared/src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\", \"crates/cli\", \"crates/shared\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/core/src/lib.rs"),
+            "pub fn core_api() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/core/src/secret_mod.rs"),
+            "pub fn iface_api() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/cli/Cargo.toml"),
+            "[package]\nname = \"cli\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("crates/cli/src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.join("crates/cli/src/extra.rs"),
+            "pub fn extra_helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/cli/src/bin/extra_tool.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/cli/src/bin/sub_tool/main.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("crates/cli/build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.join("crates/shared/Cargo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/shared/src/lib.rs"),
+            "pub fn shared() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/shared/src/helper.rs"),
+            "pub fn helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("clippy.toml"),
+            "too-many-arguments-threshold = 8\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".clippy.toml"), "disallowed-methods = []\n").unwrap();
+        std::fs::write(root.join("rustfmt.toml"), "edition = \"2024\"\n").unwrap();
+        std::fs::write(root.join(".rustfmt.toml"), "max_width = 100\n").unwrap();
+        std::fs::write(
+            root.join("deny.toml"),
+            "[licenses]\nallow = [\"Apache-2.0\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/guide.md"), "# User Guide\n").unwrap();
+
+        let index = WorkspaceFileIndex::scan(root).unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: "org/multi".into(),
+            risk_level: "LOW".into(),
+            file_hashes: index.files().clone(),
+            symlinks: index.symlinks().clone(),
+            upstream_inputs: vec!["crates/shared/**".into()],
+        };
+
+        let mut scoped_step = mk_test_step("core-scoped", vec!["cargo", "metadata"]);
+        scoped_step.inputs = vec!["crates/core/src/lib.rs".into()];
+        scoped_step.interface_inputs = vec!["crates/core/src/secret_mod.rs".into()];
+
+        let (entries, _) = build_workspace_manifest(root, &scoped_step, &ctx).unwrap();
+        let paths: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+
+        // Retained: step.inputs, step.interface_inputs, ctx.upstream_inputs, member entrypoints & build.rs, Rust tool configs
+        assert!(paths.contains("Cargo.toml"));
+        assert!(paths.contains("crates/core/Cargo.toml"));
+        assert!(paths.contains("crates/core/src/lib.rs"));
+        assert!(paths.contains("crates/core/src/secret_mod.rs"));
+        assert!(paths.contains("crates/cli/Cargo.toml"));
+        assert!(paths.contains("crates/cli/src/main.rs"));
+        assert!(paths.contains("crates/cli/src/bin/extra_tool.rs"));
+        assert!(paths.contains("crates/cli/src/bin/sub_tool/main.rs"));
+        assert!(paths.contains("crates/cli/build.rs"));
+        assert!(paths.contains("crates/shared/Cargo.toml"));
+        assert!(paths.contains("crates/shared/src/lib.rs"));
+        assert!(paths.contains("crates/shared/src/helper.rs"));
+        assert!(paths.contains("clippy.toml"));
+        assert!(paths.contains(".clippy.toml"));
+        assert!(paths.contains("rustfmt.toml"));
+        assert!(paths.contains(".rustfmt.toml"));
+        assert!(paths.contains("deny.toml"));
+
+        // Filtered out: non-entrypoint files in unrelated crates and docs
+        assert!(!paths.contains("crates/cli/src/extra.rs"));
+        assert!(!paths.contains("docs/guide.md"));
+
+        // Stage filtered entries into a clean tempdir and verify `cargo metadata` succeeds
+        let staged = tempfile::tempdir().unwrap();
+        for entry in &entries {
+            let dst = staged.path().join(&entry.path);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::copy(root.join(&entry.path), &dst).unwrap();
+        }
+        assert!(!staged.path().join("crates/cli/src/extra.rs").exists());
+        assert!(!staged.path().join("docs/guide.md").exists());
+
+        let meta_out = std::process::Command::new("cargo")
+            .args([
+                "metadata",
+                "--manifest-path",
+                &staged.path().join("Cargo.toml").to_string_lossy(),
+                "--no-deps",
+                "--format-version",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            meta_out.status.success(),
+            "cargo metadata failed on filtered workspace: {}",
+            String::from_utf8_lossy(&meta_out.stderr)
+        );
+        let meta_stdout = String::from_utf8_lossy(&meta_out.stdout);
+        assert!(meta_stdout.contains("\"core\""));
+        assert!(meta_stdout.contains("\"cli\""));
+        assert!(meta_stdout.contains("\"shared\""));
+
+        // Empty `step.inputs` with non-empty `ctx.upstream_inputs` still produces full manifest
+        let empty_inputs_step = mk_test_step("full", vec!["true"]);
+        let (full_entries, _) = build_workspace_manifest(root, &empty_inputs_step, &ctx).unwrap();
+        assert_eq!(
+            full_entries.len(),
+            index.files().len() + index.symlinks().len()
+        );
+
+        // Invalid glob in `interface_inputs` or `upstream_inputs` safely falls back to full manifest
+        let mut bad_iface_step = scoped_step.clone();
+        bad_iface_step.interface_inputs = vec!["crates/{unclosed".into()];
+        let (bad_iface_entries, _) = build_workspace_manifest(root, &bad_iface_step, &ctx).unwrap();
+        assert_eq!(bad_iface_entries.len(), full_entries.len());
+
+        let mut bad_upstream_ctx = ctx.clone();
+        bad_upstream_ctx.upstream_inputs = vec!["[unclosed".into()];
+        let (bad_upstream_entries, _) =
+            build_workspace_manifest(root, &scoped_step, &bad_upstream_ctx).unwrap();
+        assert_eq!(bad_upstream_entries.len(), full_entries.len());
     }
 
     #[cfg(unix)]
