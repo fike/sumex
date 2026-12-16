@@ -58,6 +58,8 @@ spec:
             - "--data-dir=/var/lib/sumex"
             - "--runner={{ .Values.controlPlane.runner }}"
             - "--cluster-pool={{ .Values.controlPlane.clusterPool }}"
+            - "--cluster-no-worker-timeout-secs={{ .Values.controlPlane.clusterNoWorkerTimeoutSecs | int64 }}"
+            - "--cluster-queue-timeout-secs={{ .Values.controlPlane.clusterQueueTimeoutSecs | int64 }}"
             - "--local-slots={{ .Values.controlPlane.hybrid.localSlots | int64 }}"
             - "--hybrid-local-backend={{ .Values.controlPlane.hybrid.localBackend }}"
             {{- if .Values.controlPlane.hybrid.queueForAutoscaler }}
@@ -74,6 +76,7 @@ spec:
             - "--k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token"
             - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
             - "--k8s-worker-port={{ .Values.kataPool.workerPort | int64 }}"
+            - "--k8s-claim-timeout-secs={{ .Values.kataPool.claimTimeoutSecs | int64 }}"
             {{- end }}
             {{- if .Values.controlPlane.github.repos }}
             - "--github-repo={{ join "," .Values.controlPlane.github.repos }}"

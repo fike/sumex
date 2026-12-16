@@ -36,6 +36,9 @@ const PING_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_EXECUTE_RPC_OVERHEAD: Duration = Duration::from_secs(30);
 const MAX_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
 const MIN_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_millis(50);
+pub const DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS: u64 = 1800;
+pub const DEFAULT_K8S_CLAIM_TIMEOUT_SECS: u64 = 120;
 
 /// Applies bounded connect/RPC timeouts and TCP/HTTP2 keepalive defaults to a Tonic `Endpoint`.
 pub fn apply_grpc_endpoint_defaults(endpoint: Endpoint, rpc_timeout: Duration) -> Endpoint {
@@ -750,13 +753,14 @@ impl WorkerRegistry {
         self.try_reserve_resources(pool, repo_id, demand)
     }
 
-    async fn acquire_worker_resources_with_mode(
+    async fn acquire_worker_resources_with_bounds(
         self: &Arc<Self>,
         pool: &str,
         repo_id: &str,
         demand: StepResourceDemand,
         timeout: Duration,
         wait_while_workers_active: bool,
+        max_queue_wait: Option<Duration>,
     ) -> Result<WorkerSlotLease, RunnerError> {
         if let Some(lease) = self.try_reserve_fast_path(pool, repo_id, demand) {
             return Ok(lease);
@@ -764,6 +768,11 @@ impl WorkerRegistry {
 
         let queue_guard = QueueWaiterGuard::enter(self, pool);
         let bounded_deadline = (!wait_while_workers_active).then(|| Instant::now() + timeout);
+        let queue_deadline = if wait_while_workers_active {
+            max_queue_wait.map(|d| Instant::now() + d)
+        } else {
+            None
+        };
         let mut no_worker_since: Option<Instant> = None;
 
         loop {
@@ -788,20 +797,47 @@ impl WorkerRegistry {
                     )));
                 }
                 (deadline - now).min(Duration::from_millis(200))
-            } else if self.active_worker_count(pool) > 0 {
-                no_worker_since = None;
-                Duration::from_millis(200)
             } else {
+                let active_workers = self.active_worker_count(pool);
                 let now = Instant::now();
-                let since = *no_worker_since.get_or_insert(now);
-                let elapsed = now.saturating_duration_since(since);
-                if elapsed >= timeout {
-                    return Err(RunnerError::Remote(format!(
-                        "no ready worker available in pool '{pool}' within {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-                (timeout - elapsed).min(Duration::from_millis(200))
+                let no_worker_remaining = if active_workers > 0 {
+                    no_worker_since = None;
+                    None
+                } else {
+                    let since = *no_worker_since.get_or_insert(now);
+                    let elapsed = now.saturating_duration_since(since);
+                    if elapsed >= timeout {
+                        return Err(RunnerError::Remote(format!(
+                            "no ready worker available in pool '{pool}' within {}ms (0 healthy workers registered)",
+                            timeout.as_millis()
+                        )));
+                    }
+                    Some(timeout - elapsed)
+                };
+
+                let queue_remaining = if let Some(q_deadline) = queue_deadline {
+                    if now >= q_deadline {
+                        return Err(format_queue_timeout_error(
+                            pool,
+                            max_queue_wait.unwrap_or_default(),
+                            active_workers,
+                            self.queued_steps.load(Ordering::Acquire),
+                        ));
+                    }
+                    Some(q_deadline - now)
+                } else {
+                    None
+                };
+
+                [
+                    Some(Duration::from_millis(200)),
+                    no_worker_remaining,
+                    queue_remaining,
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(Duration::from_millis(200))
             };
 
             tokio::select! {
@@ -829,7 +865,7 @@ impl WorkerRegistry {
         demand: StepResourceDemand,
         timeout: Duration,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        self.acquire_worker_resources_with_mode(pool, repo_id, demand, timeout, false)
+        self.acquire_worker_resources_with_bounds(pool, repo_id, demand, timeout, false, None)
             .await
     }
 
@@ -842,8 +878,30 @@ impl WorkerRegistry {
         demand: StepResourceDemand,
         no_worker_timeout: Duration,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        self.acquire_worker_resources_with_mode(pool, repo_id, demand, no_worker_timeout, true)
+        self.acquire_worker_resources_queued_bounded(pool, repo_id, demand, no_worker_timeout, None)
             .await
+    }
+
+    /// Queues in strict FIFO order while healthy workers exist in `pool`, enforcing both a
+    /// continuous zero-worker timeout (`no_worker_timeout`) and an optional overall busy-queue
+    /// deadline (`max_queue_wait`).
+    pub async fn acquire_worker_resources_queued_bounded(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        no_worker_timeout: Duration,
+        max_queue_wait: Option<Duration>,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources_with_bounds(
+            pool,
+            repo_id,
+            demand,
+            no_worker_timeout,
+            true,
+            max_queue_wait,
+        )
+        .await
     }
 
     pub fn topology_version(&self) -> u64 {
@@ -2421,12 +2479,25 @@ struct ChannelCache {
     seen_topology_version: u64,
 }
 
+fn format_queue_timeout_error(
+    pool: &str,
+    timeout: Duration,
+    active_workers: usize,
+    queued_steps: u64,
+) -> RunnerError {
+    RunnerError::Remote(format!(
+        "step queued in pool '{pool}' timed out after {}ms ({active_workers} active workers, {queued_steps} queued steps)",
+        timeout.as_millis()
+    ))
+}
+
 /// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
 pub struct RemoteWorkerPoolRunner {
     pub registry: Arc<WorkerRegistry>,
     pub pool: String,
     pub control_plane_advertise_url: String,
     pub wait_timeout: Duration,
+    pub queue_timeout: Duration,
     pub max_dispatch_attempts: usize,
     pub rpc_timeout_overhead: Duration,
     pub auth_token: Option<String>,
@@ -2449,13 +2520,30 @@ impl RemoteWorkerPoolRunner {
             registry,
             pool: pool.into(),
             control_plane_advertise_url: control_plane_advertise_url.into(),
-            wait_timeout: Duration::from_secs(300),
+            wait_timeout: Duration::from_secs(DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS),
+            queue_timeout: Duration::from_secs(DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS),
             max_dispatch_attempts: 3,
             rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
             auth_token: None,
             grpc_client_tls: None,
             channels: tokio::sync::Mutex::new(ChannelCache::default()),
         }
+    }
+
+    pub fn with_no_worker_timeout(mut self, timeout: Duration) -> Self {
+        self.wait_timeout = timeout;
+        self
+    }
+
+    pub fn with_queue_timeout(mut self, timeout: Duration) -> Self {
+        self.queue_timeout = timeout;
+        self
+    }
+
+    fn total_queue_timeout_error(&self) -> RunnerError {
+        let active = self.registry.active_worker_count(&self.pool);
+        let queued = self.registry.snapshot().queued_steps;
+        format_queue_timeout_error(&self.pool, self.queue_timeout, active, queued)
     }
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
@@ -2638,17 +2726,39 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
         let max_attempts = self.max_dispatch_attempts.max(1);
         let mut resp = None;
+        let mut queue_elapsed = Duration::ZERO;
         for attempt in 1..=max_attempts {
             let is_last = attempt >= max_attempts;
-            let lease = self
+            let remaining_queue_wait = self.queue_timeout.saturating_sub(queue_elapsed);
+            if remaining_queue_wait.is_zero() {
+                return Err(self.total_queue_timeout_error());
+            }
+            let q_start = Instant::now();
+            let lease = match self
                 .registry
-                .acquire_worker_resources_queued(
+                .acquire_worker_resources_queued_bounded(
                     &self.pool,
                     &ctx.repo_id,
                     demand,
                     self.wait_timeout,
+                    Some(remaining_queue_wait),
                 )
-                .await?;
+                .await
+            {
+                Ok(lease) => {
+                    queue_elapsed = queue_elapsed.saturating_add(q_start.elapsed());
+                    lease
+                }
+                Err(err) => {
+                    if attempt > 1
+                        && queue_elapsed > Duration::ZERO
+                        && err.to_string().contains("step queued in pool")
+                    {
+                        return Err(self.total_queue_timeout_error());
+                    }
+                    return Err(err);
+                }
+            };
             self.prune_stale_channels().await;
             match self
                 .dispatch_once_or_recover_stale(&lease.endpoint, &req, execute_timeout)
@@ -5941,6 +6051,286 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.worker_id, "worker-scaled");
+        assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_acquire_bounded_fails_when_workers_stay_busy_past_queue_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        register_test_worker(&registry, "worker-busy", "warm", 1, 1);
+
+        let demand = StepResourceDemand::default();
+        let holder = registry
+            .acquire_worker_resources_queued_bounded(
+                "warm",
+                "org/repo",
+                demand,
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+
+        let reg1 = registry.clone();
+        let first_waiter = tokio::spawn(async move {
+            reg1.acquire_worker_resources_queued_bounded(
+                "warm",
+                "org/repo",
+                demand,
+                Duration::from_secs(5),
+                Some(Duration::from_millis(60)),
+            )
+            .await
+        });
+        wait_for_queued_steps(&registry, 1).await;
+
+        let reg2 = registry.clone();
+        let second_waiter = tokio::spawn(async move {
+            reg2.acquire_worker_resources_queued_bounded(
+                "warm",
+                "org/repo",
+                demand,
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+        });
+        wait_for_queued_steps(&registry, 2).await;
+
+        let err = tokio::time::timeout(Duration::from_millis(250), first_waiter)
+            .await
+            .expect("bounded queue waiter must time out despite active busy worker")
+            .unwrap()
+            .err()
+            .expect("expected queue timeout error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("step queued in pool 'warm' timed out after 60ms")
+                && msg.contains("1 active workers"),
+            "unexpected bounded queue timeout message: {msg}"
+        );
+
+        drop(holder);
+        let second_lease = tokio::time::timeout(Duration::from_millis(200), second_waiter)
+            .await
+            .expect("second waiter must be promoted after holder drops")
+            .unwrap()
+            .unwrap();
+        drop(second_lease);
+        assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_acquire_bounded_succeeds_past_no_worker_timeout_within_queue_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        register_test_worker(&registry, "worker-busy", "warm", 1, 1);
+
+        let demand = StepResourceDemand::default();
+        let holder = registry
+            .acquire_worker_resources_queued_bounded(
+                "warm",
+                "org/repo",
+                demand,
+                Duration::from_millis(40),
+                Some(Duration::from_millis(500)),
+            )
+            .await
+            .unwrap();
+
+        let reg = registry.clone();
+        let waiter = tokio::spawn(async move {
+            reg.acquire_worker_resources_queued_bounded(
+                "warm",
+                "org/repo",
+                demand,
+                Duration::from_millis(40),
+                Some(Duration::from_millis(500)),
+            )
+            .await
+        });
+        wait_for_queued_steps(&registry, 1).await;
+
+        // Hold busy beyond no_worker_timeout (40ms) but well below queue_timeout (500ms).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(registry.snapshot().queued_steps, 1);
+        drop(holder);
+
+        let lease = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("waiter must stay queued while worker is active within queue_timeout")
+            .unwrap()
+            .unwrap();
+        drop(lease);
+        assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_acquire_bounded_enforces_no_worker_timeout_before_long_queue_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let start = Instant::now();
+        let err = registry
+            .acquire_worker_resources_queued_bounded(
+                "warm",
+                "org/repo",
+                StepResourceDemand::default(),
+                Duration::from_millis(50),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .err()
+            .expect("0-worker pool must fail at no_worker_timeout before long queue_timeout");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no ready worker available in pool 'warm' within 50ms")
+                && msg.contains("0 healthy workers registered"),
+            "unexpected 0-worker timeout error: {msg}"
+        );
+        assert!(start.elapsed() < Duration::from_millis(300));
+        assert_eq!(registry.snapshot().queued_steps, 0);
+    }
+
+    #[tokio::test]
+    async fn remote_worker_pool_runner_defaults_and_cumulative_queue_timeout_across_retries() {
+        let cas_dir = tempfile::tempdir().unwrap();
+        let w1_dir = tempfile::tempdir().unwrap();
+        let w2_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("in.txt"), "ok\n").unwrap();
+
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let defaults_runner =
+            RemoteWorkerPoolRunner::new(registry.clone(), "warm", "http://127.0.0.1:50051");
+        assert_eq!(
+            defaults_runner.wait_timeout,
+            Duration::from_secs(DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            defaults_runner.queue_timeout,
+            Duration::from_secs(DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS)
+        );
+
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+        let reg_svc = WorkerRegistryGrpcService::new(registry.clone());
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg_svc),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(reg_listener))
+                .await;
+        });
+
+        let spawn_w = |wid: &str, dir: &Path| {
+            let wid = wid.to_string();
+            let dir = dir.to_path_buf();
+            async move {
+                let l1 = Arc::new(L1CasStore::open(&dir).unwrap());
+                let svc = Arc::new(WorkerNodeServiceImpl::new(
+                    wid.clone(),
+                    Arc::new(LocalIsolatedRunner),
+                    l1,
+                    1,
+                ));
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let ep = format!("http://{}", listener.local_addr().unwrap());
+                let svc_srv = svc.clone();
+                tokio::spawn(async move {
+                    let _ = Server::builder()
+                        .add_service(
+                            pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(
+                                svc_srv,
+                            ),
+                        )
+                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                            listener,
+                        ))
+                        .await;
+                });
+                (wid, ep, svc)
+            }
+        };
+
+        let (w1_id, w1_ep, w1_svc) = spawn_w("w-drain", w1_dir.path()).await;
+        let (w2_id, w2_ep, _w2_svc) = spawn_w("w-busy", w2_dir.path()).await;
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w1_id,
+            endpoint: w1_ep,
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+        });
+        let holder_1 = registry
+            .acquire_worker_slot("warm", "org/retry-budget", Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: w2_id,
+            endpoint: w2_ep,
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+        });
+        let holder_2 = registry
+            .acquire_worker_slot("warm", "org/retry-budget", Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        w1_svc.start_drain();
+
+        let runner = Arc::new(
+            RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
+                .with_no_worker_timeout(Duration::from_secs(5))
+                .with_queue_timeout(Duration::from_millis(140)),
+        );
+        assert_eq!(runner.wait_timeout, Duration::from_secs(5));
+        assert_eq!(runner.queue_timeout, Duration::from_millis(140));
+
+        let step = mk_test_step("retry-budget-step", vec!["cat", "in.txt"]);
+        let ws = ws_dir.path().to_path_buf();
+        let runner_task = runner.clone();
+        let started_at = Instant::now();
+        let exec_handle = tokio::spawn(async move { runner_task.execute_step(&ws, &step).await });
+        wait_for_queued_steps(&registry, 1).await;
+
+        // Burn 95ms of the 140ms cumulative queue budget before waking attempt 1 on draining w1.
+        tokio::time::sleep(Duration::from_millis(95)).await;
+        drop(holder_1);
+
+        // Attempt 2 must only receive the ~45ms remaining budget, not a fresh 140ms wait.
+        let err = tokio::time::timeout(Duration::from_millis(200), exec_handle)
+            .await
+            .expect("cumulative queue budget must expire before a second full 140ms wait")
+            .unwrap()
+            .expect_err("expected cumulative queue timeout error");
+        let total_elapsed = started_at.elapsed();
+        let msg = err.to_string();
+        assert!(
+            total_elapsed < Duration::from_millis(205),
+            "expected total wait near 140ms, took {:?}",
+            total_elapsed
+        );
+        assert!(
+            msg.contains("step queued in pool 'warm' timed out after 140ms"),
+            "unexpected cumulative retry timeout message: {msg}"
+        );
+
+        drop(holder_2);
         assert_eq!(registry.snapshot().queued_steps, 0);
     }
 

@@ -70,6 +70,8 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--cluster-pool` | `SUMEX_CLUSTER_POOL` | `warm` | Remote Pool A worker pool name used when `--runner cluster` or `hybrid` |
+| `--cluster-no-worker-timeout-secs` | `SUMEX_CLUSTER_NO_WORKER_TIMEOUT_SECS` | `600` | Maximum continuous seconds to wait when `0` healthy Pool A workers exist (must be `>= 1`) |
+| `--cluster-queue-timeout-secs` | `SUMEX_CLUSTER_QUEUE_TIMEOUT_SECS` | `1800` | Maximum cumulative seconds a step may wait in the Pool A FIFO queue across retries (must be `>= 1`) |
 | `--control-plane-advertise-url` | `SUMEX_CONTROL_PLANE_ADVERTISE_URL` | `http://<grpc_ip_or_127.0.0.1>:<grpc_port>` | Control Plane gRPC URL advertised to remote workers for `FetchBlobs` |
 | `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods (must be paired with `--k8s-warm-pool`) |
 | `--k8s-namespace` | `SUMEX_K8S_NAMESPACE` | `default` | Kubernetes namespace hosting `SandboxWarmPool` / `SandboxClaim` resources |
@@ -78,6 +80,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--k8s-token-file` | `SUMEX_K8S_TOKEN_FILE` | `None` | Path to Kubernetes ServiceAccount token file (validated at startup and dynamically reloaded on TTL, file mtime / symlink rotation, and `401 Unauthorized`) |
 | `--k8s-ca-cert` | `SUMEX_K8S_CA_CERT` | `None` | Path to cluster CA certificate PEM for Kubernetes TLS verification |
 | `--k8s-worker-port` | `SUMEX_K8S_WORKER_PORT` | `50052` | gRPC `WorkerNodeService` port inside claimed Pool B Kata pods |
+| `--k8s-claim-timeout-secs` | `SUMEX_K8S_CLAIM_TIMEOUT_SECS` | `120` | Maximum seconds to wait for a Pool B Kubernetes `SandboxClaim` to become Ready with a pod IP (must be `>= 1`) |
 
 ### 2.4 Outbound GitHub Poller & LLM-as-a-Judge Evals
 

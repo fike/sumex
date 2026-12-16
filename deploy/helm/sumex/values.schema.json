@@ -15,6 +15,8 @@
           "type": "string",
           "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
         },
+        "clusterNoWorkerTimeoutSecs": { "type": "integer", "minimum": 1 },
+        "clusterQueueTimeoutSecs": { "type": "integer", "minimum": 1 },
         "hybrid": {
           "type": "object",
           "properties": {
@@ -291,6 +293,7 @@
         "warmReplicas": { "type": "integer", "minimum": 0 },
         "runtimeClassName": { "type": "string", "minLength": 1 },
         "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "claimTimeoutSecs": { "type": "integer", "minimum": 1 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
         "networkPolicyManagement": { "type": "string", "enum": ["Managed", "Unmanaged"] },

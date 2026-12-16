@@ -1052,6 +1052,35 @@ fn append_capped_output(acc: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool, m
     *truncated = true;
 }
 
+const ETXTBSY_MAX_SPAWN_ATTEMPTS: usize = 8;
+
+async fn retry_spawn_on_etxtbsy<T, F>(mut spawn_fn: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut backoff_ms = 1u64;
+    for attempt in 1..=ETXTBSY_MAX_SPAWN_ATTEMPTS {
+        match spawn_fn() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < ETXTBSY_MAX_SPAWN_ATTEMPTS =>
+            {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = backoff_ms.saturating_mul(2).min(64);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("ETXTBSY_MAX_SPAWN_ATTEMPTS is >= 1")
+}
+
+pub(crate) async fn spawn_command_retrying_etxtbsy(
+    cmd: &mut Command,
+) -> std::io::Result<tokio::process::Child> {
+    retry_spawn_on_etxtbsy(|| cmd.spawn()).await
+}
+
 async fn run_single_command_with_timeout(
     workdir: &Path,
     step_id: &str,
@@ -1077,7 +1106,7 @@ async fn run_single_command_with_timeout(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_command_retrying_etxtbsy(&mut cmd).await?;
     #[cfg(unix)]
     let mut pg_guard = ProcessGroupGuard::new(child.id());
 
@@ -2181,5 +2210,55 @@ mod tests {
         );
         assert_eq!(built.get("A_VAR").map(String::as_str), Some("1"));
         assert!(!built.contains_key("LD_AUDIT"));
+    }
+
+    #[tokio::test]
+    async fn retry_spawn_on_etxtbsy_recovers_transient_busy_and_bounds_retries() {
+        let busy_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                "simulated Text file busy",
+            )
+        };
+
+        // 1. Transient ExecutableFileBusy recovers within retry budget.
+        let mut transient_attempts = 0usize;
+        let recovered = retry_spawn_on_etxtbsy(|| {
+            transient_attempts += 1;
+            if transient_attempts < 3 {
+                Err(busy_err())
+            } else {
+                Ok("spawned")
+            }
+        })
+        .await
+        .expect("transient ExecutableFileBusy must recover");
+        assert_eq!(recovered, "spawned");
+        assert_eq!(transient_attempts, 3);
+
+        // 2. Non-ExecutableFileBusy error fails immediately on first attempt.
+        let mut not_found_attempts = 0usize;
+        let not_found = retry_spawn_on_etxtbsy::<(), _>(|| {
+            not_found_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing binary",
+            ))
+        })
+        .await
+        .expect_err("non-ETXTBSY error must fail without retry");
+        assert_eq!(not_found.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(not_found_attempts, 1);
+
+        // 3. Persistent ExecutableFileBusy stops at ETXTBSY_MAX_SPAWN_ATTEMPTS.
+        let mut persistent_attempts = 0usize;
+        let persistent = retry_spawn_on_etxtbsy::<(), _>(|| {
+            persistent_attempts += 1;
+            Err(busy_err())
+        })
+        .await
+        .expect_err("persistent ExecutableFileBusy must fail after bounded retries");
+        assert_eq!(persistent.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(persistent_attempts, ETXTBSY_MAX_SPAWN_ATTEMPTS);
     }
 }
