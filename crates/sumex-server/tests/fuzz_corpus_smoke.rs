@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::{Path, PathBuf};
+use sumex_core::{AstLanguage, DistillerKind, public_api_hash};
+use sumex_distill::distill_output;
+use sumex_dsl::evaluate_pipeline_ts;
+use sumex_policy::{PolicyEngine, PolicyFileDelta};
+
+fn corpus_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus")
+}
+
+fn load_corpus(target: &str) -> Vec<(String, Vec<u8>)> {
+    let dir = corpus_root().join(target);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("missing corpus dir {}: {e}", dir.display()))
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "expected non-empty seed corpus in {}",
+        dir.display()
+    );
+    files
+        .into_iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("seed")
+                .to_string();
+            let bytes = match std::fs::read(&p) {
+                Ok(b) => b,
+                Err(e) => panic!("read seed file {}: {e}", p.display()),
+            };
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn mutations(seed: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    out.push(seed.to_vec());
+
+    let half = seed.len() / 2;
+    out.push(seed.get(..half).unwrap_or_default().to_vec());
+
+    let mut flipped = seed.to_vec();
+    if let Some(first) = flipped.first_mut() {
+        *first ^= 0x5a;
+    }
+    if let Some(last) = flipped.last_mut() {
+        *last ^= 0xa5;
+    }
+    out.push(flipped);
+
+    let mut bad_utf8 = vec![0xff, 0xfe, 0x00, 0x80];
+    bad_utf8.extend_from_slice(seed.get(..seed.len().min(64)).unwrap_or_default());
+    out.push(bad_utf8);
+
+    out
+}
+
+#[test]
+fn replay_dsl_eval_corpus_smoke() {
+    for (name, bytes) in load_corpus("fuzz_dsl_eval") {
+        for input in mutations(&bytes) {
+            if let Ok(src) = std::str::from_utf8(&input) {
+                let res = evaluate_pipeline_ts(src);
+                if name == "01_valid.ts" && input == bytes {
+                    assert!(res.is_ok(), "expected valid seed 01_valid.ts to evaluate");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_policy_diff_corpus_smoke() {
+    let engine = PolicyEngine::default();
+    for (_name, bytes) in load_corpus("fuzz_policy_diff") {
+        for input in mutations(&bytes) {
+            let diff = String::from_utf8_lossy(&input);
+            let ev1 = engine.evaluate_patch(
+                true,
+                &[".sumex/pipeline.ts".to_string(), "src/lib.rs".to_string()],
+                &diff,
+                &[PolicyFileDelta::upsert("src/lib.rs", input.clone())],
+            );
+            assert!(ev1.blast_radius_score.is_finite());
+            let ev2 = engine.evaluate_patch(false, &["README.md".to_string()], &diff, &[]);
+            assert!(ev2.blast_radius_score.is_finite());
+        }
+    }
+}
+
+#[test]
+fn replay_ast_hash_corpus_smoke() {
+    for (_name, bytes) in load_corpus("fuzz_ast_hash") {
+        for input in mutations(&bytes) {
+            let src = String::from_utf8_lossy(&input);
+            for lang in [AstLanguage::Rust, AstLanguage::TypeScript, AstLanguage::Tsx] {
+                let h = public_api_hash(lang, &src);
+                let hex_part = h.strip_prefix("exact:").unwrap_or(&h);
+                assert!(
+                    hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "unexpected public_api_hash format: {h}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_distill_corpus_smoke() {
+    for (_name, bytes) in load_corpus("fuzz_distill") {
+        for input in mutations(&bytes) {
+            let (stdout, stderr) = input.split_at(input.len() / 2);
+            for kind in [
+                DistillerKind::Auto,
+                DistillerKind::Cargo,
+                DistillerKind::Tsc,
+                DistillerKind::Pytest,
+                DistillerKind::Go,
+                DistillerKind::Sarif,
+                DistillerKind::Generic,
+            ] {
+                let out = distill_output(
+                    "fuzz-smoke",
+                    "step",
+                    &kind,
+                    stdout,
+                    stderr,
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    None,
+                    50,
+                );
+                assert!(out.diagnostics.len() <= 50);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_gha_yaml_corpus_smoke() {
+    for (name, bytes) in load_corpus("fuzz_gha_yaml") {
+        for input in mutations(&bytes) {
+            if let Ok(src) = std::str::from_utf8(&input) {
+                let res = serde_saphyr::from_str::<serde_json::Value>(src);
+                if name == "01_valid.yml" && input == bytes {
+                    assert!(res.is_ok(), "expected valid seed 01_valid.yml to parse");
+                }
+            }
+        }
+    }
+}

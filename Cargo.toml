@@ -9,6 +9,7 @@ members = [
     "crates/sumex-server",
     "crates/sumex-cli",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -89,6 +90,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 ratatui = "0.30.2"
 crossterm = "0.29"
+proptest = "1.6"
 
 [workspace.lints.clippy]
 string_slice = "deny"

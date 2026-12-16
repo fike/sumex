@@ -1,0 +1,10 @@
+name: Anchors
+jobs:
+  base: &shared
+    runs-on: macos-14
+    strategy:
+      matrix:
+        mode: [debug, release]
+    steps:
+      - run: echo "${{ matrix.mode }}"
+  dup: *shared

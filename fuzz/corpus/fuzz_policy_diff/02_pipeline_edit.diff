@@ -1,0 +1,6 @@
+diff --git a/.sumex/pipeline.ts b/.sumex/pipeline.ts
+--- a/.sumex/pipeline.ts
++++ b/.sumex/pipeline.ts
+@@ -1,3 +1,3 @@
+ // edit pipeline
++export const X = 1;
