@@ -132,8 +132,78 @@ pub struct GcStats {
 #[derive(Default)]
 struct ActiveRunsState {
     next_token: u64,
-    runs: HashMap<u64, u64>,
-    pinned_hexes: HashSet<String>,
+    epoch: u64,
+    runs: HashMap<u64, (u64, HashSet<String>)>,
+    pinned_counts: HashMap<String, usize>,
+}
+
+impl ActiveRunsState {
+    fn pin_for_active_runs(&mut self, hex: &str) {
+        let mut added = 0usize;
+        for (_, set) in self.runs.values_mut() {
+            if set.insert(hex.to_string()) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            *self.pinned_counts.entry(hex.to_string()).or_insert(0) += added;
+        }
+    }
+
+    fn unpin_run(&mut self, token: u64) {
+        if let Some((_, hexes)) = self.runs.remove(&token) {
+            for hex in hexes {
+                if let Some(cnt) = self.pinned_counts.get_mut(&hex) {
+                    if *cnt <= 1 {
+                        self.pinned_counts.remove(&hex);
+                    } else {
+                        *cnt -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn protect_after_ms(
+        &self,
+        explicit_grace_cutoff: Option<u64>,
+        start_epoch: u64,
+        gc_start_ms: u64,
+    ) -> Option<u64> {
+        let active_cutoff = self
+            .runs
+            .values()
+            .map(|(start_ms, _)| *start_ms)
+            .min()
+            .map(|min_start| min_start.saturating_sub(5_000))
+            .or_else(|| (self.epoch != start_epoch).then(|| gc_start_ms.saturating_sub(5_000)));
+        match (active_cutoff, explicit_grace_cutoff) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn should_preserve_blob(
+        &self,
+        hex: &str,
+        mtime_ms: Option<u64>,
+        explicit_grace_cutoff: Option<u64>,
+        start_epoch: u64,
+        gc_start_ms: u64,
+    ) -> bool {
+        if self.pinned_counts.contains_key(hex) {
+            return true;
+        }
+        if let Some(cutoff) = self.protect_after_ms(explicit_grace_cutoff, start_epoch, gc_start_ms)
+            && let Some(m) = mtime_ms
+            && m >= cutoff
+        {
+            return true;
+        }
+        false
+    }
 }
 
 /// RAII lease protecting CAS blobs written or deduplicated during an active run from GC.
@@ -148,10 +218,7 @@ impl Drop for ActiveRunGuard {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.runs.remove(&self.token);
-        if guard.runs.is_empty() {
-            guard.pinned_hexes.clear();
-        }
+        guard.unpin_run(self.token);
     }
 }
 
@@ -242,7 +309,8 @@ impl CasStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let token = guard.next_token;
         guard.next_token = guard.next_token.wrapping_add(1);
-        guard.runs.insert(token, now_ms);
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.runs.insert(token, (now_ms, HashSet::new()));
         ActiveRunGuard {
             token,
             state: Arc::clone(&self.active_runs),
@@ -257,9 +325,7 @@ impl CasStore {
                 .active_runs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !guard.runs.is_empty() {
-                guard.pinned_hexes.insert(digest.hex().to_string());
-            }
+            guard.pin_for_active_runs(digest.hex());
         }
 
         let shard = digest.shard_prefix().to_string();
@@ -691,6 +757,12 @@ impl CasStore {
         min_blob_age_secs: u64,
     ) -> Result<GcStats> {
         let now_ms = unix_now_ms();
+        let start_epoch = {
+            self.active_runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .epoch
+        };
         let max_age_ms = max_age_secs.saturating_mul(1000);
         let cutoff_ms = i64::try_from(now_ms.saturating_sub(max_age_ms)).unwrap_or(i64::MAX);
         let res = sqlx::query("DELETE FROM action_cache WHERE created_at < ?")
@@ -727,31 +799,14 @@ impl CasStore {
             }
         }
 
-        let protect_after_ms: Option<u64> = {
-            let guard = self
-                .active_runs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            live_hashes.extend(guard.pinned_hexes.iter().cloned());
-            let active_cutoff = guard
-                .runs
-                .values()
-                .min()
-                .map(|min_start| min_start.saturating_sub(5_000));
-            let explicit_grace = if min_blob_age_secs > 0 {
-                Some(now_ms.saturating_sub(min_blob_age_secs.saturating_mul(1000)))
-            } else {
-                None
-            };
-            match (active_cutoff, explicit_grace) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }
+        let explicit_grace = if min_blob_age_secs > 0 {
+            Some(now_ms.saturating_sub(min_blob_age_secs.saturating_mul(1000)))
+        } else {
+            None
         };
 
         let objects_dir = self.objects_dir.clone();
+        let active_runs = Arc::clone(&self.active_runs);
         let (removed_blobs, freed_bytes) =
             tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
                 let mut removed = 0u64;
@@ -774,16 +829,25 @@ impl CasStore {
                     let Ok(meta) = entry.metadata() else {
                         continue;
                     };
-                    if let Some(cutoff) = protect_after_ms
-                        && let Ok(mtime) = meta.modified()
-                    {
-                        let mtime_ms = mtime
+                    let mtime_ms = meta.modified().ok().map(|mtime| {
+                        mtime
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        if mtime_ms >= cutoff {
-                            continue;
-                        }
+                            .unwrap_or(0)
+                    });
+                    // Hold `active_runs` lock across pin/grace verification and unlink so
+                    // concurrent `put_blob` deduplication cannot race with `remove_file`.
+                    let guard = active_runs
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.should_preserve_blob(
+                        &key,
+                        mtime_ms,
+                        explicit_grace,
+                        start_epoch,
+                        now_ms,
+                    ) {
+                        continue;
                     }
                     if std::fs::remove_file(entry.path()).is_ok() {
                         removed += 1;
@@ -1807,5 +1871,176 @@ mod tests {
         let summary = cas.finops_summary(Some("org/legacy"), None).await.unwrap();
         assert_eq!(summary.converged_sessions, 1);
         assert!((summary.avg_convergence_loops - 2.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn issue_165_active_run_guard_unpins_per_run_immediately_and_protects_concurrent_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        // Pre-existing unreferenced blobs backdated 120s.
+        let pre_1_bytes = b"pre-existing-dedup-run1-165";
+        let pre_1_hash = cas.put_blob(pre_1_bytes).await.unwrap();
+        let pre_existing_bytes = b"pre-existing-dedup-blob-165";
+        let pre_existing_hash = cas.put_blob(pre_existing_bytes).await.unwrap();
+        let backdate = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        for h in [&pre_1_hash, &pre_existing_hash] {
+            let hx = h.strip_prefix("sha256:").unwrap();
+            let p = cas.objects_dir.join(hx.get(..2).unwrap()).join(hx);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(backdate)
+                .unwrap();
+        }
+
+        // Run 1 starts, writes blob_1 and deduplicates pre_1; Run 2 starts, deduplicates pre_existing, and writes blob_2.
+        let guard_1 = cas.enter_active_run();
+        let blob_1 = cas.put_blob(b"run-1-only-blob").await.unwrap();
+        let dedup_1 = cas.put_blob(pre_1_bytes).await.unwrap();
+        assert_eq!(dedup_1, pre_1_hash);
+
+        let guard_2 = cas.enter_active_run();
+        let blob_shared = cas.put_blob(b"shared-while-both-active").await.unwrap();
+        let dedup_2 = cas.put_blob(pre_existing_bytes).await.unwrap();
+        let blob_2 = cas.put_blob(b"run-2-only-blob").await.unwrap();
+        assert_eq!(dedup_2, pre_existing_hash);
+
+        // Drop guard_1 while guard_2 is still active -> Run 1's pins (blob_1, dedup_1) MUST be cleared
+        // immediately from pinned_counts, and aged dedup_1 is pruned immediately by gc(0)!
+        drop(guard_1);
+        {
+            let st = cas.active_runs.lock().unwrap();
+            let b1_hex = blob_1.strip_prefix("sha256:").unwrap();
+            let d1_hex = dedup_1.strip_prefix("sha256:").unwrap();
+            let b2_hex = blob_2.strip_prefix("sha256:").unwrap();
+            assert!(!st.pinned_counts.contains_key(b1_hex));
+            assert!(!st.pinned_counts.contains_key(d1_hex));
+            assert!(st.pinned_counts.contains_key(b2_hex));
+        }
+        let stats_mid = cas.gc(0).await.unwrap();
+        assert_eq!(stats_mid.removed_blobs, 1);
+        assert!(cas.get_blob(&dedup_1).await.is_err());
+        assert!(cas.get_blob(&blob_shared).await.is_ok());
+        assert!(cas.get_blob(&dedup_2).await.is_ok());
+        assert!(cas.get_blob(&blob_2).await.is_ok());
+
+        // Drop guard_2 -> all remaining unreferenced blobs are unpinned and pruned by gc(0).
+        drop(guard_2);
+        {
+            let st = cas.active_runs.lock().unwrap();
+            assert!(st.pinned_counts.is_empty());
+        }
+        let stats_end = cas.gc(0).await.unwrap();
+        assert_eq!(stats_end.removed_blobs, 4);
+        assert!(cas.get_blob(&blob_1).await.is_err());
+        assert!(cas.get_blob(&blob_shared).await.is_err());
+        assert!(cas.get_blob(&dedup_2).await.is_err());
+        assert!(cas.get_blob(&blob_2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn issue_165_gc_with_grace_protects_concurrent_runs_starting_mid_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        // Seed 64 unreferenced blobs in shard dirs so WalkDir takes non-trivial time, plus an aged blob
+        // that a concurrent run deduplicates mid-WalkDir.
+        let dedup_payload = b"concurrent-dedup-target-165";
+        let dedup_hash = cas.put_blob(dedup_payload).await.unwrap();
+        let dedup_hex = dedup_hash.strip_prefix("sha256:").unwrap();
+        let dedup_path = cas
+            .objects_dir
+            .join(dedup_hex.get(..2).unwrap())
+            .join(dedup_hex);
+        let backdate = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dedup_path)
+            .unwrap()
+            .set_modified(backdate)
+            .unwrap();
+
+        for i in 0..64u32 {
+            let _ = cas
+                .put_blob(format!("noise-blob-{i}").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        let cas_gc = cas.clone();
+        let cas_run = cas.clone();
+        let (tx_start, rx_start) = tokio::sync::oneshot::channel::<()>();
+        let gc_task = tokio::spawn(async move {
+            let _ = tx_start.send(());
+            cas_gc.gc(0).await.unwrap()
+        });
+        let run_task = tokio::spawn(async move {
+            let _ = rx_start.await;
+            let guard = cas_run.enter_active_run();
+            let h_new = cas_run
+                .put_blob(b"concurrent-fresh-blob-165")
+                .await
+                .unwrap();
+            let h_dedup = cas_run.put_blob(dedup_payload).await.unwrap();
+            // Even after gc finishes, while guard is still held both blobs must be readable!
+            (guard, h_new, h_dedup)
+        });
+
+        let (_gc_stats, run_res) = tokio::join!(gc_task, run_task);
+        let (guard, h_new, h_dedup) = run_res.unwrap();
+        assert!(
+            cas.get_blob(&h_new).await.is_ok(),
+            "concurrently written blob was deleted during active run"
+        );
+        assert!(
+            cas.get_blob(&h_dedup).await.is_ok(),
+            "concurrently deduplicated blob was deleted during active run"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn issue_165_active_runs_state_protect_after_and_pin_refcounts_exact_boundaries() {
+        let mut st = ActiveRunsState::default();
+        // Calling pin_for_active_runs when no runs exist must NOT insert zero-count entries.
+        st.pin_for_active_runs("deadbeef");
+        assert!(st.pinned_counts.is_empty());
+        assert_eq!(st.protect_after_ms(None, 0, 50_000), None);
+        assert!(!st.should_preserve_blob("deadbeef", Some(50_000), None, 0, 50_000));
+
+        // Explicit grace only
+        assert_eq!(st.protect_after_ms(Some(40_000), 0, 50_000), Some(40_000));
+        assert!(st.should_preserve_blob("deadbeef", Some(40_000), Some(40_000), 0, 50_000));
+        assert!(!st.should_preserve_blob("deadbeef", Some(39_999), Some(40_000), 0, 50_000));
+        assert!(!st.should_preserve_blob("deadbeef", None, Some(40_000), 0, 50_000));
+
+        // Concurrent epoch started & finished during GC -> never returns None!
+        st.epoch = 1;
+        assert_eq!(st.protect_after_ms(None, 0, 50_000), Some(45_000));
+        assert_eq!(st.protect_after_ms(Some(40_000), 0, 50_000), Some(40_000));
+        assert_eq!(st.protect_after_ms(Some(48_000), 0, 50_000), Some(45_000));
+
+        // Active run cutoff picks min(start_ms) - 5000 and min(active, explicit).
+        st.runs.insert(1, (30_000, HashSet::new()));
+        st.runs.insert(2, (60_000, HashSet::new()));
+        assert_eq!(st.protect_after_ms(None, 1, 70_000), Some(25_000));
+        assert_eq!(st.protect_after_ms(Some(20_000), 1, 70_000), Some(20_000));
+        assert_eq!(st.protect_after_ms(Some(28_000), 1, 70_000), Some(25_000));
+
+        // Pinning increments by number of active runs inserting hex; duplicate pin on same run does not double-count.
+        st.pin_for_active_runs("abcd");
+        assert_eq!(st.pinned_counts.get("abcd"), Some(&2));
+        st.pin_for_active_runs("abcd");
+        assert_eq!(st.pinned_counts.get("abcd"), Some(&2));
+
+        st.unpin_run(1);
+        assert_eq!(st.pinned_counts.get("abcd"), Some(&1));
+        assert!(st.should_preserve_blob("abcd", Some(0), None, 1, 70_000));
+
+        st.unpin_run(2);
+        assert!(!st.pinned_counts.contains_key("abcd"));
+        assert!(!st.should_preserve_blob("abcd", Some(0), None, 1, 70_000));
     }
 }
