@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use sumex_core::CasStore;
+use sumex_policy::{AuditLog, SecretVault};
+use sumex_runner::LocalIsolatedRunner;
+use sumex_server::engine::SumexEngine;
+use sumex_server::github::{GitHubConfig, GitHubPoller};
+use sumex_server::mcp::build_http_router;
+use tokio::sync::Mutex;
+
+#[tokio::test]
+async fn mcp_2025_03_26_conformance_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("data"))
+        .await
+        .expect("open cas");
+    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).expect("open audit");
+    let token = "mcp_contract_token";
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some(token.to_string()),
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+
+    let app = build_http_router(engine, None, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mcp_url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("reqwest client");
+
+    // 1. initialize -> protocolVersion 2025-03-26, capabilities.tools, serverInfo.name
+    let init_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "contract-suite", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .expect("initialize");
+    assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+    let init_json: Value = init_resp.json().await.expect("init json");
+    assert_eq!(init_json["jsonrpc"], "2.0");
+    assert_eq!(init_json["id"], 1);
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+    assert!(init_json["result"]["capabilities"]["tools"].is_object());
+    assert!(
+        init_json["result"]["serverInfo"]["name"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    // 2. notifications/initialized without `id` -> 202 Accepted with empty body
+    let notif_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .expect("notifications/initialized");
+    assert_eq!(notif_resp.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(
+        notif_resp.bytes().await.expect("notif body").is_empty(),
+        "notifications without id must return empty body"
+    );
+
+    // 3. ping -> result: {}
+    let ping_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+        .send()
+        .await
+        .expect("ping");
+    assert_eq!(ping_resp.status(), reqwest::StatusCode::OK);
+    let ping_json: Value = ping_resp.json().await.expect("ping json");
+    assert_eq!(ping_json["result"], json!({}));
+
+    // 4. tools/list -> exact 4 tools with object inputSchema
+    let list_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+        .send()
+        .await
+        .expect("tools/list");
+    assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
+    let list_json: Value = list_resp.json().await.expect("tools/list json");
+    let tools = list_json["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "submit_patch",
+            "get_run_status",
+            "get_distilled_diagnostics",
+            "get_finops",
+        ]
+    );
+    for t in tools {
+        assert_eq!(t["inputSchema"]["type"], "object");
+        assert!(t["inputSchema"]["properties"].is_object());
+    }
+
+    // 5. Malformed JSON -> 400 or JSON-RPC -32700 (never 500)
+    let bad_json_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .body("{not-valid-json")
+        .send()
+        .await
+        .expect("malformed json");
+    assert_ne!(
+        bad_json_resp.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let bad_status = bad_json_resp.status();
+    let bad_val: Value = bad_json_resp.json().await.expect("parse error body");
+    assert!(
+        bad_status == reqwest::StatusCode::BAD_REQUEST || bad_val["error"]["code"] == -32700,
+        "unexpected parse error response: {bad_status} {bad_val:?}"
+    );
+
+    // 6. Unknown JSON-RPC method -> -32601
+    let unknown_method_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 4, "method": "sumex/nonexistent" }))
+        .send()
+        .await
+        .expect("unknown method");
+    assert_eq!(unknown_method_resp.status(), reqwest::StatusCode::OK);
+    let unknown_method_json: Value = unknown_method_resp.json().await.expect("json");
+    assert_eq!(unknown_method_json["error"]["code"], -32601);
+
+    // 7. Unknown tool -> InvalidParams (-32602) or isError: true
+    let unknown_tool_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "nonexistent_tool", "arguments": {} }
+        }))
+        .send()
+        .await
+        .expect("unknown tool");
+    let unknown_tool_json: Value = unknown_tool_resp.json().await.expect("json");
+    assert!(
+        unknown_tool_json["error"]["code"] == -32602
+            || unknown_tool_json["result"]["isError"] == true,
+        "expected -32602 or isError=true, got {unknown_tool_json:?}"
+    );
+
+    // 8. Invalid tools/call params (arguments not an object) -> -32602
+    let bad_args_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "get_run_status", "arguments": "bad" }
+        }))
+        .send()
+        .await
+        .expect("bad tool args");
+    let bad_args_json: Value = bad_args_resp.json().await.expect("json");
+    assert_eq!(bad_args_json["error"]["code"], -32602);
+
+    // 9. GET /mcp SSE stream -> 200 OK with text/event-stream content type
+    let sse_resp = client
+        .get(&mcp_url)
+        .bearer_auth(token)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .expect("GET /mcp SSE");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let ctype = sse_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ctype.contains("text/event-stream"),
+        "expected text/event-stream, got {ctype}"
+    );
+}
+
+#[derive(Clone)]
+struct ContractGhState {
+    base_url: Arc<Mutex<String>>,
+    pr1_sha: String,
+    pr2_sha: String,
+    base_sha: String,
+    contract_violated: Arc<AtomicBool>,
+    contract_errors: Arc<Mutex<Vec<String>>>,
+    patch_403_triggered: Arc<AtomicBool>,
+    post_comment_fallback_count: Arc<AtomicUsize>,
+    page2_fetched: Arc<AtomicBool>,
+    check_runs_recorded: Arc<Mutex<Vec<Value>>>,
+    statuses_recorded: Arc<Mutex<Vec<(String, Value)>>>,
+    polls_on_pulls: Arc<AtomicUsize>,
+    return_429_on_pulls: Arc<AtomicBool>,
+}
+
+async fn flag_contract_violation(st: &ContractGhState, msg: String) -> (StatusCode, Json<Value>) {
+    st.contract_violated.store(true, Ordering::SeqCst);
+    st.contract_errors.lock().await.push(msg.clone());
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "message": msg })),
+    )
+}
+
+fn validate_check_run_payload(v: &Value) -> Option<String> {
+    let status = v.get("status").and_then(|s| s.as_str());
+    if status == Some("completed") && v.get("conclusion").and_then(|c| c.as_str()).is_none() {
+        return Some("completed check-run missing conclusion".to_string());
+    }
+    let output = v.get("output");
+    if let Some(title) = output.and_then(|o| o.get("title")).and_then(|t| t.as_str())
+        && title.chars().count() > 255
+    {
+        return Some(format!(
+            "check-run title exceeded 255 chars ({})",
+            title.chars().count()
+        ));
+    }
+    if let Some(summary) = output
+        .and_then(|o| o.get("summary"))
+        .and_then(|s| s.as_str())
+        && summary.chars().count() > 65_535
+    {
+        return Some(format!(
+            "check-run summary exceeded 65535 chars ({})",
+            summary.chars().count()
+        ));
+    }
+    if let Some(text) = output.and_then(|o| o.get("text")).and_then(|t| t.as_str())
+        && text.chars().count() > 65_535
+    {
+        return Some(format!(
+            "check-run text exceeded 65535 chars ({})",
+            text.chars().count()
+        ));
+    }
+    if let Some(anns) = output
+        .and_then(|o| o.get("annotations"))
+        .and_then(|a| a.as_array())
+        && anns.len() > 50
+    {
+        return Some(format!(
+            "check-run annotations exceeded 50 items ({})",
+            anns.len()
+        ));
+    }
+    None
+}
+
+#[tokio::test]
+async fn github_rest_api_strict_contract_and_rate_limit_backoff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repos_root = dir.path().join("repos");
+    let repo_dir = repos_root.join("acme/contract");
+    std::fs::create_dir_all(repo_dir.join(".sumex")).expect("create .sumex");
+    std::fs::create_dir_all(repo_dir.join("src")).expect("create src");
+
+    // Step generates >65 KiB noisy logs, >255 char diagnostic line, and >55 cargo JSON diagnostics
+    // to force Sumex truncation & annotation batching limits under strict GitHub API validation.
+    let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "contract-check",
+  steps: [step("noisy", {
+    cache_policy: "disabled",
+    distiller: "cargo",
+    command: ["sh", "-c", "if [ -f FAIL_FLAG ]; then i=1; while [ $i -le 60 ]; do printf '{\"reason\":\"compiler-message\",\"message\":{\"code\":{\"code\":\"E0308\"},\"level\":\"error\",\"message\":\"very_long_error_%0400d\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":1,\"column_start\":1,\"is_primary\":true}]}}\n' $i; i=$((i+1)); done; python3 -c 'print(\"X\" * 80000)' 1>&2; exit 1; else echo ok; fi"]
+  })]
+});"#;
+    std::fs::write(repo_dir.join(".sumex/pipeline.ts"), pipeline).expect("write pipeline");
+    std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n")
+        .expect("write lib.rs");
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    let git_rev = || {
+        String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .expect("git rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string()
+    };
+
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "ci@sumex.dev"]);
+    git(&["config", "user.name", "Sumex"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    let base_sha = git_rev();
+
+    git(&["checkout", "-q", "-b", "pr-noisy"]);
+    std::fs::write(repo_dir.join("FAIL_FLAG"), "1\n").expect("write FAIL_FLAG");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "noisy fail pr"]);
+    let pr1_sha = git_rev();
+
+    git(&["checkout", "-q", "-b", "pr-clean", &base_sha]);
+    std::fs::write(repo_dir.join("src/clean.rs"), "pub fn c() -> u32 { 2 }\n")
+        .expect("write clean");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "clean pr page 2"]);
+    let pr2_sha = git_rev();
+    git(&["checkout", "-q", "main"]);
+
+    let st = ContractGhState {
+        base_url: Arc::new(Mutex::new(String::new())),
+        pr1_sha: pr1_sha.clone(),
+        pr2_sha: pr2_sha.clone(),
+        base_sha: base_sha.clone(),
+        contract_violated: Arc::new(AtomicBool::new(false)),
+        contract_errors: Arc::new(Mutex::new(vec![])),
+        patch_403_triggered: Arc::new(AtomicBool::new(false)),
+        post_comment_fallback_count: Arc::new(AtomicUsize::new(0)),
+        page2_fetched: Arc::new(AtomicBool::new(false)),
+        check_runs_recorded: Arc::new(Mutex::new(vec![])),
+        statuses_recorded: Arc::new(Mutex::new(vec![])),
+        polls_on_pulls: Arc::new(AtomicUsize::new(0)),
+        return_429_on_pulls: Arc::new(AtomicBool::new(false)),
+    };
+
+    let app = Router::new()
+        .route("/user", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/repos/acme/contract/pulls",
+            get(
+                |State(s): State<ContractGhState>,
+                 Query(params): Query<HashMap<String, String>>,
+                 headers: HeaderMap| async move {
+                    s.polls_on_pulls.fetch_add(1, Ordering::SeqCst);
+                    if s.return_429_on_pulls.load(Ordering::SeqCst) {
+                        let mut hdrs = HeaderMap::new();
+                        hdrs.insert("retry-after", HeaderValue::from_static("5"));
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            hdrs,
+                            Json(json!({ "message": "rate limit exceeded" })),
+                        )
+                            .into_response();
+                    }
+                    let page = params.get("page").map(String::as_str).unwrap_or("1");
+                    if page == "1"
+                        && headers
+                            .get("if-none-match")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("\"etag-pulls-v1\"")
+                    {
+                        return (StatusCode::NOT_MODIFIED, HeaderMap::new()).into_response();
+                    }
+                    if page == "2" {
+                        s.page2_fetched.store(true, Ordering::SeqCst);
+                        return (
+                            StatusCode::OK,
+                            Json(json!([{
+                                "number": 2,
+                                "title": "Clean PR page 2",
+                                "head": { "sha": s.pr2_sha, "ref": "pr-clean" },
+                                "base": { "sha": s.base_sha, "ref": "main" },
+                                "user": { "login": "fike", "type": "User" }
+                            }])),
+                        )
+                            .into_response();
+                    }
+                    let base = s.base_url.lock().await.clone();
+                    let next_link = format!("<{base}/repos/acme/contract/pulls?page=2>; rel=\"next\"");
+                    let mut hdrs = HeaderMap::new();
+                    hdrs.insert("etag", HeaderValue::from_static("\"etag-pulls-v1\""));
+                    hdrs.insert(
+                        "link",
+                        HeaderValue::from_str(&next_link).expect("valid link header"),
+                    );
+                    (
+                        StatusCode::OK,
+                        hdrs,
+                        Json(json!([{
+                            "number": 1,
+                            "title": "Noisy fail PR",
+                            "head": { "sha": s.pr1_sha, "ref": "pr-noisy" },
+                            "base": { "sha": s.base_sha, "ref": "main" },
+                            "user": { "login": "fike", "type": "User" }
+                        }])),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/contract/check-runs",
+            post(|State(s): State<ContractGhState>, Json(v): Json<Value>| async move {
+                if let Some(err) = validate_check_run_payload(&v) {
+                    return flag_contract_violation(&s, err).await.into_response();
+                }
+                s.check_runs_recorded.lock().await.push(v);
+                (
+                    StatusCode::CREATED,
+                    Json(json!({ "id": 601, "html_url": "https://github.com/acme/contract/runs/601" })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/repos/acme/contract/check-runs/{id}",
+            patch(|State(s): State<ContractGhState>, Json(v): Json<Value>| async move {
+                if let Some(err) = validate_check_run_payload(&v) {
+                    return flag_contract_violation(&s, err).await.into_response();
+                }
+                s.check_runs_recorded.lock().await.push(v);
+                (
+                    StatusCode::OK,
+                    Json(json!({ "id": 601, "html_url": "https://github.com/acme/contract/runs/601" })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/repos/acme/contract/statuses/{sha}",
+            post(
+                |State(s): State<ContractGhState>,
+                 Path(sha): Path<String>,
+                 Json(v): Json<Value>| async move {
+                    let state = v["state"].as_str().unwrap_or("");
+                    if !matches!(state, "error" | "failure" | "pending" | "success") {
+                        return flag_contract_violation(&s, format!("invalid status state: {state}"))
+                            .await
+                            .into_response();
+                    }
+                    if let Some(desc) = v["description"].as_str()
+                        && desc.chars().count() > 140
+                    {
+                        return flag_contract_violation(
+                            &s,
+                            format!("status description > 140 chars ({})", desc.chars().count()),
+                        )
+                        .await
+                        .into_response();
+                    }
+                    s.statuses_recorded.lock().await.push((sha, v));
+                    (StatusCode::CREATED, Json(json!({ "id": 1 }))).into_response()
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/contract/issues/{pr}/comments",
+            get(|Path(pr): Path<u64>| async move {
+                if pr == 1 {
+                    // Existing sticky comment without `user` field triggers PATCH -> 403 -> POST fallback
+                    Json(json!([{
+                        "id": 77,
+                        "body": "<!-- sumex-ci-evidence -->\nold comment"
+                    }]))
+                } else {
+                    Json(json!([]))
+                }
+            })
+            .post(|State(s): State<ContractGhState>, Json(v): Json<Value>| async move {
+                if let Some(body) = v["body"].as_str()
+                    && body.chars().count() > 65_536
+                {
+                    return flag_contract_violation(
+                        &s,
+                        format!("comment body > 65536 chars ({})", body.chars().count()),
+                    )
+                    .await
+                    .into_response();
+                }
+                s.post_comment_fallback_count.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "id": 88,
+                        "html_url": "https://github.com/acme/contract/pull/1#issuecomment-88"
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/repos/acme/contract/issues/comments/{id}",
+            patch(|State(s): State<ContractGhState>, Json(v): Json<Value>| async move {
+                if let Some(body) = v["body"].as_str()
+                    && body.chars().count() > 65_536
+                {
+                    return flag_contract_violation(
+                        &s,
+                        format!("patch comment body > 65536 chars ({})", body.chars().count()),
+                    )
+                    .await
+                    .into_response();
+                }
+                s.patch_403_triggered.store(true, Ordering::SeqCst);
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "message": "Resource not accessible by integration" })),
+                )
+                    .into_response()
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    *st.base_url.lock().await = base_url.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cas = CasStore::open(dir.path().join("data"))
+        .await
+        .expect("open cas");
+    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).expect("open audit");
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+    let poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/contract".into()],
+            token: Some("pat_contract".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: base_url.clone(),
+            git_clone_base_url: repos_root.to_string_lossy().to_string(),
+            mirrors_dir: dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine.clone(),
+    );
+
+    // 1. Poll 1: multi-page Link pagination, noisy PR #1 truncation & 403 PATCH->POST fallback
+    poller.poll_repo("acme/contract").await.expect("poll 1");
+    assert!(
+        !st.contract_violated.load(Ordering::SeqCst),
+        "strict GitHub API contract violations: {:?}",
+        *st.contract_errors.lock().await
+    );
+    assert!(
+        st.page2_fetched.load(Ordering::SeqCst),
+        "expected Link rel=\"next\" page 2 to be fetched"
+    );
+    assert!(
+        st.patch_403_triggered.load(Ordering::SeqCst),
+        "expected existing sticky comment PATCH to hit 403"
+    );
+    assert!(
+        st.post_comment_fallback_count.load(Ordering::SeqCst) >= 2,
+        "expected POST comment fallback for PR #1 plus new comment on PR #2"
+    );
+
+    // 2. Poll 2: ETag `If-None-Match` -> 304 Not Modified hit
+    poller.poll_repo("acme/contract").await.expect("poll 2");
+    assert!(
+        poller.telemetry.read().await.not_modified_304_hits >= 1,
+        "expected 304 Not Modified ETag cache hit"
+    );
+
+    // 3. Poll 3 on a fresh poller: 429 Too Many Requests with Retry-After -> backoff skips poll 4
+    st.return_429_on_pulls.store(true, Ordering::SeqCst);
+    let poller_rl = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/contract".into()],
+            token: Some("pat_contract".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: base_url,
+            git_clone_base_url: repos_root.to_string_lossy().to_string(),
+            mirrors_dir: dir.path().join("mirrors2"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine,
+    );
+    let calls_before = st.polls_on_pulls.load(Ordering::SeqCst);
+    let err = poller_rl
+        .poll_repo("acme/contract")
+        .await
+        .expect_err("expected 429 error");
+    assert!(err.to_string().contains("429"), "unexpected err: {err}");
+    assert!(
+        poller_rl.telemetry.read().await.rate_limit_until_unix_ms > 0,
+        "expected rate_limit_until_unix_ms to be set"
+    );
+    let calls_after_429 = st.polls_on_pulls.load(Ordering::SeqCst);
+    assert_eq!(calls_after_429, calls_before + 1);
+
+    // Immediate next poll must skip HTTP calls while backoff is active.
+    poller_rl
+        .poll_repo("acme/contract")
+        .await
+        .expect("backoff poll skipped cleanly");
+    assert_eq!(st.polls_on_pulls.load(Ordering::SeqCst), calls_after_429);
+}
