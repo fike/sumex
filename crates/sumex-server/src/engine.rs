@@ -1552,6 +1552,7 @@ export default definePipeline({
             path: ".sumex/pipeline.ts".into(),
             op: sumex_core::FileDeltaOp::Upsert,
             content: pipeline.as_bytes().to_vec(),
+            mode: None,
         }];
         let actor = AuditActor {
             kind: "HUMAN".into(),
@@ -1628,11 +1629,13 @@ export default definePipeline({
                     path: ".sumex/pipeline.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: wave_pipeline.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "seed.txt".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: seed.as_bytes().to_vec(),
+                    mode: None,
                 },
             ]
         };
@@ -1733,26 +1736,31 @@ export default definePipeline({
                     path: ".sumex/pipeline.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: pipeline.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "core/src/lib.rs".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: core_rs.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "ui/src/Button.tsx".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: ui_tsx.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "app/src/main.rs".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: app_rs.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "unrelated/note.txt".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: unrelated_txt.as_bytes().to_vec(),
+                    mode: None,
                 },
             ];
             PatchSubmission {
@@ -1913,16 +1921,19 @@ export default definePipeline({
                     path: ".sumex/pipeline.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: ts_pipeline.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "pkg/src/index.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: pkg_ts.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "web/src/app.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: web_ts.as_bytes().to_vec(),
+                    mode: None,
                 },
             ],
             actor: actor.clone(),
@@ -2052,11 +2063,13 @@ export default definePipeline({{
                     path: ".sumex/pipeline.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: pipeline.as_bytes().to_vec(),
+                    mode: None,
                 },
                 sumex_core::FileDelta {
                     path: "src/lib.rs".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: src_rs.as_bytes().to_vec(),
+                    mode: None,
                 },
             ],
             actor: actor.clone(),
@@ -2202,16 +2215,19 @@ export default definePipeline({
                             path: ".sumex/pipeline.ts".into(),
                             op: sumex_core::FileDeltaOp::Upsert,
                             content: pipeline_ts.as_bytes().to_vec(),
+                            mode: None,
                         },
                         sumex_core::FileDelta {
                             path: "src/lib.rs".into(),
                             op: sumex_core::FileDeltaOp::Upsert,
                             content: source_rs.into_bytes(),
+                            mode: None,
                         },
                         sumex_core::FileDelta {
                             path: "err.json".into(),
                             op: sumex_core::FileDeltaOp::Upsert,
                             content: format!("{cargo_json}\n").into_bytes(),
+                            mode: None,
                         },
                     ],
                     actor: AuditActor {
@@ -2618,16 +2634,19 @@ export default definePipeline({
                 path: ".sumex/pipeline.ts".into(),
                 op: sumex_core::FileDeltaOp::Upsert,
                 content: pipeline.as_bytes().to_vec(),
+                mode: None,
             },
             sumex_core::FileDelta {
                 path: "seed.txt".into(),
                 op: sumex_core::FileDeltaOp::Upsert,
                 content: b"tool-bin".to_vec(),
+                mode: None,
             },
             sumex_core::FileDelta {
                 path: "consume.flag".into(),
                 op: sumex_core::FileDeltaOp::Upsert,
                 content: b"v1".to_vec(),
+                mode: None,
             },
         ];
 
@@ -2796,6 +2815,7 @@ export default definePipeline({
                         path: ".sumex/pipeline.ts".into(),
                         op: sumex_core::FileDeltaOp::Upsert,
                         content: abort_pipeline.as_bytes().to_vec(),
+                        mode: None,
                     }],
                     actor: actor.clone(),
                     stages: vec![],
@@ -2897,11 +2917,13 @@ export default definePipeline({
                 path: ".sumex/pipeline.ts".into(),
                 op: sumex_core::FileDeltaOp::Upsert,
                 content: staged_eval_pipeline.as_bytes().to_vec(),
+                mode: None,
             },
             sumex_core::FileDelta {
                 path: "seed.txt".into(),
                 op: sumex_core::FileDeltaOp::Upsert,
                 content: b"payload".to_vec(),
+                mode: None,
             },
         ];
 

@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sumex_core::Stage;
 use sumex_core::cas::unix_now_ms;
 use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::AuditActor;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 const MAX_RECENT_RUNS: usize = 50;
@@ -46,7 +47,6 @@ impl CronField {
         if trimmed.is_empty() {
             anyhow::bail!("empty cron field");
         }
-        let is_wildcard = trimmed == "*";
         let size = (max - min + 1) as usize;
         let mut allowed = vec![false; size];
         let max_input = if wrap_seven_to_zero { 7 } else { max };
@@ -70,7 +70,7 @@ impl CronField {
             };
 
             let (start, end) = if range_part == "*" {
-                (min, max_input)
+                (min, max)
             } else if let Some((s_str, e_str)) = range_part.split_once('-') {
                 let s: u8 = s_str
                     .trim()
@@ -88,7 +88,12 @@ impl CronField {
                 let v: u8 = range_part
                     .parse()
                     .with_context(|| format!("invalid cron value '{range_part}'"))?;
-                (v, if part.contains('/') { max_input } else { v })
+                let end = if part.contains('/') {
+                    if wrap_seven_to_zero && v == 7 { 7 } else { max }
+                } else {
+                    v
+                };
+                (v, end)
             };
 
             if start < min || end > max_input {
@@ -105,6 +110,8 @@ impl CronField {
                 }
             }
         }
+
+        let is_wildcard = allowed.iter().all(|&b| b);
 
         Ok(Self {
             allowed,
@@ -202,14 +209,61 @@ struct ScheduledTarget {
     pipeline_ts: String,
 }
 
+const MAX_CRON_LOOKBACK_MINS: u64 = 1440;
+
+struct InFlightGuard {
+    key: Option<String>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    idle_notify: Arc<Notify>,
+}
+
+impl InFlightGuard {
+    fn new(key: String, in_flight: Arc<Mutex<HashSet<String>>>, idle_notify: Arc<Notify>) -> Self {
+        Self {
+            key: Some(key),
+            in_flight,
+            idle_notify,
+        }
+    }
+
+    async fn release(mut self) {
+        if let Some(key) = self.key.take() {
+            self.in_flight.lock().await.remove(&key);
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        if let Ok(mut guard) = self.in_flight.try_lock() {
+            guard.remove(&key);
+            self.idle_notify.notify_waiters();
+        } else {
+            let in_flight = Arc::clone(&self.in_flight);
+            let idle_notify = Arc::clone(&self.idle_notify);
+            tokio::spawn(async move {
+                in_flight.lock().await.remove(&key);
+                idle_notify.notify_waiters();
+            });
+        }
+    }
+}
+
 /// Background scheduler executing `.sumex/pipeline.ts` pipelines with `schedule` blocks.
 pub struct PipelineScheduler {
     engine: Arc<SumexEngine>,
     repo_root: Option<PathBuf>,
     mirrors_dir: Option<PathBuf>,
+    last_tick_unix_secs: Mutex<Option<u64>>,
     last_cron_minute: Mutex<HashMap<String, u64>>,
-    last_interval_secs: Mutex<HashMap<String, u64>>,
-    pub telemetry: RwLock<SchedulerTelemetry>,
+    last_interval_secs: Arc<Mutex<HashMap<String, u64>>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    idle_notify: Arc<Notify>,
+    pub telemetry: Arc<RwLock<SchedulerTelemetry>>,
 }
 
 impl PipelineScheduler {
@@ -222,9 +276,23 @@ impl PipelineScheduler {
             engine,
             repo_root,
             mirrors_dir,
+            last_tick_unix_secs: Mutex::new(None),
             last_cron_minute: Mutex::new(HashMap::new()),
-            last_interval_secs: Mutex::new(HashMap::new()),
-            telemetry: RwLock::new(SchedulerTelemetry::default()),
+            last_interval_secs: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            idle_notify: Arc::new(Notify::new()),
+            telemetry: Arc::new(RwLock::new(SchedulerTelemetry::default())),
+        }
+    }
+
+    /// Waits until all currently spawned scheduled runs finish.
+    pub async fn wait_for_idle(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            if self.in_flight.lock().await.is_empty() {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -236,6 +304,7 @@ impl PipelineScheduler {
         tokio::spawn(async move {
             info!(tick_secs, "starting Sumex pipeline cron scheduler");
             let mut ticker = tokio::time::interval(Duration::from_secs(tick_secs));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
@@ -247,7 +316,7 @@ impl PipelineScheduler {
         });
     }
 
-    /// Evaluates all discovered pipelines at `now_unix_secs` and triggers due scheduled runs.
+    /// Evaluates all discovered pipelines over `(last_tick, now_unix_secs]` and spawns due runs asynchronously.
     pub async fn tick_at(&self, now_unix_secs: u64) -> Result<usize> {
         {
             let mut t = self.telemetry.write().await;
@@ -255,7 +324,32 @@ impl PipelineScheduler {
             t.last_tick_unix_ms = now_unix_secs * 1000;
         }
 
-        let targets = self.discover_targets();
+        let prev_tick_secs = {
+            let mut guard = self.last_tick_unix_secs.lock().await;
+            let prev = *guard;
+            *guard = Some(match prev {
+                Some(p) => p.max(now_unix_secs),
+                None => now_unix_secs,
+            });
+            prev
+        };
+
+        let now_min = now_unix_secs / 60;
+        let start_min = match prev_tick_secs {
+            Some(prev) if now_unix_secs >= prev => {
+                (prev / 60).max(now_min.saturating_sub(MAX_CRON_LOOKBACK_MINS))
+            }
+            _ => now_min,
+        };
+
+        let repo_root = self.repo_root.clone();
+        let mirrors_dir = self.mirrors_dir.clone();
+        let targets = tokio::task::spawn_blocking(move || {
+            discover_targets_blocking(repo_root.as_deref(), mirrors_dir.as_deref())
+        })
+        .await
+        .context("discover_targets task failed")?;
+
         let mut launched = 0usize;
 
         for target in targets {
@@ -270,21 +364,28 @@ impl PipelineScheduler {
                 continue;
             };
 
+            if self.in_flight.lock().await.contains(&target.key) {
+                continue;
+            }
+
+            let mut is_interval_run = false;
+            let mut matched_cron_min: Option<u64> = None;
+
             let due = if let Some(cron_expr) = &sched.cron {
                 match CronSchedule::parse(cron_expr) {
                     Ok(cron) => {
-                        let minute_slot = now_unix_secs / 60;
-                        if cron.matches_unix_secs(now_unix_secs) {
-                            let mut seen = self.last_cron_minute.lock().await;
-                            if seen.get(&target.key) == Some(&minute_slot) {
-                                false
-                            } else {
-                                seen.insert(target.key.clone(), minute_slot);
-                                true
+                        let seen = self.last_cron_minute.lock().await;
+                        let last_seen = seen.get(&target.key).copied();
+                        for m in (start_min..=now_min).rev() {
+                            if last_seen.is_some_and(|s| m <= s) {
+                                break;
                             }
-                        } else {
-                            false
+                            if cron.matches_unix_secs(m * 60) {
+                                matched_cron_min = Some(m);
+                                break;
+                            }
                         }
+                        matched_cron_min.is_some()
                     }
                     Err(e) => {
                         warn!(repo = %target.repo_id, cron = %cron_expr, error = %e, "invalid cron schedule in pipeline.ts");
@@ -292,23 +393,34 @@ impl PipelineScheduler {
                     }
                 }
             } else if let Some(interval) = sched.interval_secs.filter(|&i| i > 0) {
-                let mut seen = self.last_interval_secs.lock().await;
+                let seen = self.last_interval_secs.lock().await;
                 let is_due = seen
                     .get(&target.key)
                     .map(|prev| now_unix_secs.saturating_sub(*prev) >= interval)
                     .unwrap_or(true);
                 if is_due {
-                    seen.insert(target.key.clone(), now_unix_secs);
-                    true
-                } else {
-                    false
+                    is_interval_run = true;
                 }
+                is_due
             } else {
                 false
             };
 
             if !due {
                 continue;
+            }
+
+            {
+                let mut inflight = self.in_flight.lock().await;
+                if !inflight.insert(target.key.clone()) {
+                    continue;
+                }
+            }
+            if let Some(m) = matched_cron_min {
+                self.last_cron_minute
+                    .lock()
+                    .await
+                    .insert(target.key.clone(), m);
             }
 
             let stages = if dag.steps.iter().any(|s| s.stage == Stage::Scheduled) {
@@ -324,93 +436,142 @@ impl PipelineScheduler {
                 "triggering scheduled pipeline run"
             );
 
-            match self
-                .engine
-                .execute_patch_in_dir(
-                    PatchSubmission {
-                        repo_id: target.repo_id.clone(),
-                        base_commit: target.base_commit.clone(),
-                        unified_diff: String::new(),
-                        extra_files: vec![],
-                        actor: AuditActor {
-                            kind: "SYSTEM".into(),
-                            identity: "sumex-scheduler".into(),
-                            model_name: None,
-                            model_version: None,
-                            session_id: Some(format!("cron-{}-{now_unix_secs}", target.key)),
-                            origin_ref: Some("schedule".into()),
+            launched += 1;
+
+            let engine = Arc::clone(&self.engine);
+            let telemetry = Arc::clone(&self.telemetry);
+            let last_interval_secs = Arc::clone(&self.last_interval_secs);
+            let in_flight = Arc::clone(&self.in_flight);
+            let idle_notify = Arc::clone(&self.idle_notify);
+            let pipeline_name = dag.name;
+
+            tokio::spawn(async move {
+                let guard = InFlightGuard::new(
+                    target.key.clone(),
+                    Arc::clone(&in_flight),
+                    Arc::clone(&idle_notify),
+                );
+                let wall_start_secs = unix_now_ms() / 1000;
+                let exec_start = Instant::now();
+
+                let exec_res = engine
+                    .execute_patch_in_dir(
+                        PatchSubmission {
+                            repo_id: target.repo_id.clone(),
+                            base_commit: target.base_commit,
+                            unified_diff: String::new(),
+                            extra_files: vec![],
+                            actor: AuditActor {
+                                kind: "SYSTEM".into(),
+                                identity: "sumex-scheduler".into(),
+                                model_name: None,
+                                model_version: None,
+                                session_id: Some(format!("cron-{}-{now_unix_secs}", target.key)),
+                                origin_ref: Some("schedule".into()),
+                            },
+                            target_steps: vec![],
+                            stages,
+                            speculative_queue: false,
+                            preapplied_diff: false,
                         },
-                        target_steps: vec![],
-                        stages,
-                        speculative_queue: false,
-                        preapplied_diff: false,
-                    },
-                    target.repo_path,
-                )
-                .await
-            {
-                Ok(res) => {
-                    launched += 1;
-                    let mut t = self.telemetry.write().await;
-                    t.triggered_runs += 1;
-                    t.recent_runs.push(ScheduledRunRecord {
-                        repo_id: target.repo_id,
-                        pipeline_name: dag.name,
-                        run_id: res.run_id,
-                        state: res.state,
-                        triggered_at_unix_ms: now_unix_secs * 1000,
-                        latency_ms: res.patch_to_feedback_ms,
-                    });
-                    if t.recent_runs.len() > MAX_RECENT_RUNS {
-                        let excess = t.recent_runs.len() - MAX_RECENT_RUNS;
-                        t.recent_runs.drain(..excess);
+                        target.repo_path,
+                    )
+                    .await;
+
+                let wall_now_secs = unix_now_ms() / 1000;
+                let elapsed_secs = exec_start.elapsed().as_secs();
+                let completed_secs = if now_unix_secs.abs_diff(wall_start_secs) <= 60 {
+                    wall_now_secs
+                } else {
+                    now_unix_secs.saturating_add(elapsed_secs)
+                };
+                if is_interval_run {
+                    last_interval_secs
+                        .lock()
+                        .await
+                        .insert(target.key.clone(), completed_secs);
+                }
+
+                match exec_res {
+                    Ok(res) => {
+                        let mut t = telemetry.write().await;
+                        t.triggered_runs += 1;
+                        t.recent_runs.push(ScheduledRunRecord {
+                            repo_id: target.repo_id,
+                            pipeline_name,
+                            run_id: res.run_id,
+                            state: res.state,
+                            triggered_at_unix_ms: now_unix_secs * 1000,
+                            latency_ms: res.patch_to_feedback_ms,
+                        });
+                        if t.recent_runs.len() > MAX_RECENT_RUNS {
+                            let excess = t.recent_runs.len() - MAX_RECENT_RUNS;
+                            t.recent_runs.drain(..excess);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(repo = %target.repo_id, error = %e, "scheduled run execution failed");
                     }
                 }
-                Err(e) => {
-                    warn!(repo = %target.repo_id, error = %e, "scheduled run execution failed");
-                }
-            }
+
+                guard.release().await;
+            });
         }
 
         Ok(launched)
     }
+}
 
-    fn discover_targets(&self) -> Vec<ScheduledTarget> {
-        let mut targets = Vec::new();
-        let mut seen_names = HashSet::new();
+fn sorted_dir_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    paths
+}
 
-        if let Some(root) = &self.repo_root {
-            let direct = root.join(".sumex").join("pipeline.ts");
-            if direct.exists()
-                && let Ok(ts) = std::fs::read_to_string(&direct)
-            {
-                let key = root
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("root")
-                    .to_string();
-                seen_names.insert(key.clone());
+fn canonical_target_key(path: &Path) -> (PathBuf, String) {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = canon.to_string_lossy().to_string();
+    (canon, key)
+}
+
+fn discover_targets_blocking(
+    repo_root: Option<&Path>,
+    mirrors_dir: Option<&Path>,
+) -> Vec<ScheduledTarget> {
+    let mut targets = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    if let Some(root) = repo_root {
+        let direct = root.join(".sumex").join("pipeline.ts");
+        if direct.exists()
+            && let Ok(ts) = std::fs::read_to_string(&direct)
+        {
+            let (canon, key) = canonical_target_key(root);
+            if seen_paths.insert(canon) {
                 targets.push(ScheduledTarget {
                     key,
                     repo_id: root.to_string_lossy().to_string(),
-                    repo_path: root.clone(),
+                    repo_path: root.to_path_buf(),
                     base_commit: git_rev_parse_head(root),
                     pipeline_ts: ts,
                 });
-            } else if let Ok(entries) = std::fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let p = path.join(".sumex").join("pipeline.ts");
-                    if p.exists()
-                        && let Ok(ts) = std::fs::read_to_string(&p)
-                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    {
-                        seen_names.insert(name.to_string());
+            }
+        } else {
+            for path in sorted_dir_paths(root) {
+                if !path.is_dir() {
+                    continue;
+                }
+                let p = path.join(".sumex").join("pipeline.ts");
+                if p.exists()
+                    && let Ok(ts) = std::fs::read_to_string(&p)
+                {
+                    let (canon, key) = canonical_target_key(&path);
+                    if seen_paths.insert(canon) {
                         targets.push(ScheduledTarget {
-                            key: name.to_string(),
+                            key,
                             repo_id: path.to_string_lossy().to_string(),
                             repo_path: path.clone(),
                             base_commit: git_rev_parse_head(&path),
@@ -420,46 +581,56 @@ impl PipelineScheduler {
                 }
             }
         }
+    }
 
-        if let Some(mirrors) = &self.mirrors_dir
-            && let Ok(entries) = std::fs::read_dir(mirrors)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let Some(slug) = dir_name.strip_suffix(".git") else {
-                    continue;
-                };
-                let short_name = slug.split("__").last().unwrap_or(slug);
-                if seen_names.contains(short_name) || seen_names.contains(slug) {
-                    continue;
-                }
-                if let Some(ts) = git_show_head_pipeline(&path) {
-                    seen_names.insert(slug.to_string());
-                    targets.push(ScheduledTarget {
-                        key: slug.to_string(),
-                        repo_id: path.to_string_lossy().to_string(),
-                        repo_path: path.clone(),
-                        base_commit: git_rev_parse_head(&path),
-                        pipeline_ts: ts,
-                    });
-                }
+    if let Some(mirrors) = mirrors_dir {
+        for path in sorted_dir_paths(mirrors) {
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !dir_name.ends_with(".git") {
+                continue;
+            }
+            let (canon, key) = canonical_target_key(&path);
+            if seen_paths.contains(&canon) {
+                continue;
+            }
+            if let Some(ts) = git_show_head_pipeline(&path) {
+                seen_paths.insert(canon);
+                targets.push(ScheduledTarget {
+                    key,
+                    repo_id: path.to_string_lossy().to_string(),
+                    repo_path: path.clone(),
+                    base_commit: git_rev_parse_head(&path),
+                    pipeline_ts: ts,
+                });
             }
         }
-
-        targets
     }
+
+    targets
+}
+
+fn git_command(repo_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_dir);
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
 }
 
 fn git_rev_parse_head(repo_dir: &Path) -> String {
-    Command::new("git")
+    git_command(repo_dir)
         .args(["rev-parse", "HEAD"])
-        .current_dir(repo_dir)
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -469,9 +640,8 @@ fn git_rev_parse_head(repo_dir: &Path) -> String {
 }
 
 fn git_show_head_pipeline(repo_dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = git_command(repo_dir)
         .args(["show", "HEAD:.sumex/pipeline.ts"])
-        .current_dir(repo_dir)
         .output()
         .ok()?;
     if out.status.success() {
@@ -569,17 +739,192 @@ export default definePipeline({
         // 04:30:10 UTC: both cron (30 4 * * *) and initial interval trigger once
         let ts = 20_527 * 86_400 + 4 * 3600 + 30 * 60 + 10;
         assert_eq!(scheduler.tick_at(ts).await.unwrap(), 2);
+        scheduler.wait_for_idle().await;
 
         // Same UTC minute (+25s): cron must not re-fire, interval (600s) not yet due
         assert_eq!(scheduler.tick_at(ts + 25).await.unwrap(), 0);
 
         // +650s: interval triggers again, cron does not (hour 04:41)
         assert_eq!(scheduler.tick_at(ts + 650).await.unwrap(), 1);
+        scheduler.wait_for_idle().await;
 
         let telemetry = scheduler.telemetry.read().await.clone();
         assert_eq!(telemetry.total_ticks, 3);
         assert_eq!(telemetry.triggered_runs, 3);
         assert_eq!(telemetry.recent_runs.len(), 3);
         assert!(telemetry.recent_runs.iter().all(|r| r.state == "PASSED"));
+    }
+
+    #[test]
+    fn issue_119_red_cron_dow_step_and_wildcard_or_semantics() {
+        // 2026-03-15 00:00:00 UTC is Sunday (dow = 0), 2026-03-16 is Monday (dow = 1),
+        // 2026-03-17 is Tuesday (dow = 2), 2026-03-18 is Wednesday (dow = 3),
+        // 2026-03-20 is Friday (dow = 5).
+        let sun = 20_527 * 86_400;
+        let mon = sun + 86_400;
+        let tue = mon + 86_400;
+        let wed = tue + 86_400;
+        let fri = wed + 2 * 86_400;
+
+        // `1/2` in day_of_week must match Mon(1), Wed(3), Fri(5) and MUST NOT wrap 7 -> 0 to match Sun(0)!
+        let dow_1_2 = CronSchedule::parse("0 0 * * 1/2").unwrap();
+        assert!(
+            !dow_1_2.matches_unix_secs(sun),
+            "1/2 must not enable Sunday"
+        );
+        assert!(dow_1_2.matches_unix_secs(mon));
+        assert!(!dow_1_2.matches_unix_secs(tue));
+        assert!(dow_1_2.matches_unix_secs(wed));
+        assert!(dow_1_2.matches_unix_secs(fri));
+
+        // `7/2` in day_of_week must match Sunday(0) only
+        let dow_7_2 = CronSchedule::parse("0 0 * * 7/2").unwrap();
+        assert!(dow_7_2.matches_unix_secs(sun));
+        assert!(!dow_7_2.matches_unix_secs(mon));
+        assert!(!dow_7_2.matches_unix_secs(tue));
+
+        // `0 0 */1 * 1` must fire ONLY on Mondays, NOT daily!
+        let dom_star1_mon = CronSchedule::parse("0 0 */1 * 1").unwrap();
+        assert!(dom_star1_mon.matches_unix_secs(mon));
+        assert!(
+            !dom_star1_mon.matches_unix_secs(sun),
+            "0 0 */1 * 1 must not match Sunday"
+        );
+        assert!(
+            !dom_star1_mon.matches_unix_secs(tue),
+            "0 0 */1 * 1 must not match Tuesday"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_119_red_scheduler_async_window_cooldown_and_mirror_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let mirrors_dir = dir.path().join("mirrors");
+
+        // 1. Two bare/non-checkout mirrors sharing basename `api` + a local `repos/api` checkout:
+        //    NONE of them may collide or be skipped!
+        let local_api = repos_root.join("api");
+        std::fs::create_dir_all(local_api.join(".sumex")).unwrap();
+        std::fs::write(
+            local_api.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "local-api",
+  schedule: { cron: "30 4 * * *" },
+  steps: [step("slow", { cache_policy: "disabled", command: ["sleep", "0.25"] })]
+});"#,
+        )
+        .unwrap();
+
+        let mk_git_mirror = |slug: &str, cron_expr: &str| {
+            let src = dir.path().join(format!("src_{slug}"));
+            std::fs::create_dir_all(src.join(".sumex")).unwrap();
+            std::fs::write(
+                src.join(".sumex/pipeline.ts"),
+                format!(
+                    r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "{slug}",
+  schedule: {{ cron: "{cron_expr}" }},
+  steps: [step("ok", {{ cache_policy: "disabled", command: ["true"] }})]
+}});"#
+                ),
+            )
+            .unwrap();
+            let git = |cwd: &Path, args: &[&str]| {
+                let o = Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "git {args:?} failed");
+            };
+            git(&src, &["init"]);
+            git(&src, &["config", "user.email", "s@example.com"]);
+            git(&src, &["config", "user.name", "Sched"]);
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-m", "init"]);
+
+            std::fs::create_dir_all(&mirrors_dir).unwrap();
+            let mirror = mirrors_dir.join(format!("{slug}.git"));
+            git(
+                dir.path(),
+                &[
+                    "clone",
+                    "--quiet",
+                    "--no-checkout",
+                    src.to_str().unwrap(),
+                    mirror.to_str().unwrap(),
+                ],
+            );
+        };
+
+        mk_git_mirror("acme__api", "31 4 * * *");
+        mk_git_mirror("other__api", "32 4 * * *");
+
+        let iv_repo = repos_root.join("cooldown");
+        std::fs::create_dir_all(iv_repo.join(".sumex")).unwrap();
+        std::fs::write(
+            iv_repo.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "iv-cooldown",
+  schedule: { interval_secs: 2 },
+  steps: [step("slow_iv", { cache_policy: "disabled", command: ["sleep", "1.1"] })]
+});"#,
+        )
+        .unwrap();
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(repos_root.clone()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let scheduler = PipelineScheduler::new(engine, Some(repos_root), Some(mirrors_dir));
+
+        // Tick 1 at 04:30:10 UTC: `local-api` (cron 30 4) and `iv-cooldown` launch asynchronously.
+        // `tick_at` MUST return immediately (< 200ms) rather than blocking 1.1s inline!
+        let ts_0430 = 20_527 * 86_400 + 4 * 3600 + 30 * 60 + 10;
+        let t0 = std::time::Instant::now();
+        let launched_1 = scheduler.tick_at(ts_0430).await.unwrap();
+        assert_eq!(launched_1, 2);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "tick_at must spawn asynchronously without blocking, took {:?}",
+            t0.elapsed()
+        );
+
+        // Tick 2 while `iv-cooldown` is still in-flight: must NOT duplicate `iv-cooldown`,
+        // while jumping to 04:33:10 UTC (skipping 04:31 and 04:32!) discovers & fires BOTH
+        // `acme__api` (31 4) AND `other__api` (32 4) via the `(last_tick, now]` window!
+        let ts_0433 = ts_0430 + 180;
+        let launched_2 = scheduler.tick_at(ts_0433).await.unwrap();
+        assert_eq!(
+            launched_2, 2,
+            "both colliding-short-name mirrors must fire on skipped (last_tick, now] minutes"
+        );
+
+        // Wait for all 4 background runs (including `slow_iv` taking 1.1s) to finish
+        scheduler.wait_for_idle().await;
+        assert_eq!(scheduler.telemetry.read().await.triggered_runs, 4);
+
+        // `iv-cooldown` took 1.1s (completed at ts_0430 + 1s). With `interval_secs = 2`,
+        // ticking at `ts_0430 + 2` (only 1s after completion!) MUST NOT re-fire,
+        // while ticking at `ts_0430 + 3` (2s after completion) DOES re-fire!
+        assert_eq!(
+            scheduler.tick_at(ts_0430 + 2).await.unwrap(),
+            0,
+            "interval cooldown must measure from completion timestamp, not start-of-tick"
+        );
+        assert_eq!(scheduler.tick_at(ts_0430 + 3).await.unwrap(), 1);
+        scheduler.wait_for_idle().await;
+        assert_eq!(scheduler.telemetry.read().await.triggered_runs, 5);
     }
 }

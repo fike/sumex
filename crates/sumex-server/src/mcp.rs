@@ -1,38 +1,19 @@
 use crate::engine::{PatchSubmission, SumexEngine};
 use crate::github::GitHubPoller;
 use crate::scheduler::PipelineScheduler;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::StreamExt;
 use futures::stream;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
 use sumex_core::{FileDelta, FileDeltaOp};
-
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: String,
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
-#[derive(Debug, Serialize)]
-struct JsonRpcResponse {
-    jsonrpc: &'static str,
-    id: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<Value>,
-}
 
 #[derive(Clone)]
 pub struct HttpState {
@@ -153,6 +134,62 @@ async fn get_run_http(
     }
 }
 
+fn pb_run_state_str(state: i32) -> &'static str {
+    use crate::engine::pb::RunState;
+    match RunState::try_from(state) {
+        Ok(RunState::Queued) => "QUEUED",
+        Ok(RunState::Running) => "RUNNING",
+        Ok(RunState::Passed) => "PASSED",
+        Ok(RunState::Failed) => "FAILED",
+        Ok(RunState::BlockedByPolicy) => "BLOCKED_BY_POLICY",
+        Ok(RunState::Cancelled) => "CANCELLED",
+        Ok(RunState::Unspecified) | Err(_) => "UNSPECIFIED",
+    }
+}
+
+fn pb_cache_hit_str(hit: i32) -> &'static str {
+    use crate::engine::pb::CacheHitKind;
+    match CacheHitKind::try_from(hit) {
+        Ok(CacheHitKind::CacheHitExactCas) => "EXACT_CAS",
+        Ok(CacheHitKind::CacheHitAstEarlyCutoff) => "AST_EARLY_CUTOFF",
+        Ok(CacheHitKind::CacheHitNone) | Err(_) => "NONE",
+    }
+}
+
+fn normalize_policy_decision_str(raw: &str) -> &str {
+    match raw {
+        "HUMANREVIEWREQUIRED" => "HUMAN_REVIEW_REQUIRED",
+        "AUTOMERGE" => "AUTO_MERGE",
+        other => other,
+    }
+}
+
+fn pb_policy_to_json(p: &crate::engine::pb::PolicySummary) -> Value {
+    json!({
+        "risk_level": p.risk_level,
+        "decision": normalize_policy_decision_str(&p.decision),
+        "violations": p.violations,
+        "blast_radius_score": p.blast_radius_score,
+    })
+}
+
+fn pb_step_to_json(s: &crate::engine::pb::StepSummary) -> Value {
+    json!({
+        "step_id": s.step_id,
+        "state": pb_run_state_str(s.state),
+        "cache_hit": pb_cache_hit_str(s.cache_hit),
+        "duration_ms": s.duration_ms,
+        "exit_code": s.exit_code,
+        "flaky_detected": s.flaky_detected,
+        "raw_log_cas_hash": s.raw_log_cas_hash,
+        "runner_backend": s.runner_backend,
+        "vm_boot_ms": s.vm_boot_ms,
+        "worker_id": (!s.worker_id.is_empty()).then_some(&s.worker_id),
+        "l1_cache_hits": s.l1_cache_hits,
+        "blobs_fetched": s.blobs_fetched,
+    })
+}
+
 fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, String)> {
     use crate::engine::pb::run_event::Payload;
     let payload = ev.payload.as_ref()?;
@@ -187,7 +224,7 @@ fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, S
             "policy_evaluated",
             json!({
                 "run_id": ev.run_id,
-                "decision": p.policy.as_ref().map(|x| x.decision.as_str()).unwrap_or(""),
+                "decision": p.policy.as_ref().map(|x| normalize_policy_decision_str(&x.decision)).unwrap_or(""),
                 "risk_level": p.policy.as_ref().map(|x| x.risk_level.as_str()).unwrap_or(""),
             }),
         ),
@@ -195,8 +232,11 @@ fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, S
             "run_completed",
             json!({
                 "run_id": ev.run_id,
+                "state": pb_run_state_str(c.final_state),
                 "patch_to_feedback_ms": c.patch_to_feedback_ms,
                 "provenance_cas_hash": c.provenance_cas_hash,
+                "policy": c.policy.as_ref().map(pb_policy_to_json),
+                "steps": c.steps.iter().map(pb_step_to_json).collect::<Vec<_>>(),
             }),
         ),
         Payload::LogChunk(l) => (
@@ -210,6 +250,21 @@ fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, S
         ),
     };
     Some((name, val.to_string()))
+}
+
+fn is_terminal_run_state(state: &str) -> bool {
+    matches!(
+        state,
+        "PASSED" | "FAILED" | "BLOCKED_BY_POLICY" | "CANCELLED"
+    )
+}
+
+fn run_completed_sse_event(run: &crate::engine::RunResult) -> Event {
+    let ev = crate::engine::run_result_to_completed_event(run);
+    let data = run_event_to_sse(&ev)
+        .map(|(_, d)| d)
+        .unwrap_or_else(|| "{}".to_string());
+    Event::default().event("run_completed").data(data)
 }
 
 async fn stream_run_events_sse(
@@ -240,23 +295,21 @@ async fn stream_run_events_sse(
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Ok(Some(run)) = engine.get_run(&run_id).await {
-                                let data =
-                                    serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
-                                let event = Event::default().event("run_completed").data(data);
+                            if let Ok(Some(run)) = engine.get_run(&run_id).await
+                                && is_terminal_run_state(&run.state)
+                            {
                                 return Some((
-                                    Ok::<Event, Infallible>(event),
+                                    Ok::<Event, Infallible>(run_completed_sse_event(&run)),
                                     (rx, engine, run_id, true),
                                 ));
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            if let Ok(Some(run)) = engine.get_run(&run_id).await {
-                                let data =
-                                    serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
-                                let event = Event::default().event("run_completed").data(data);
+                            if let Ok(Some(run)) = engine.get_run(&run_id).await
+                                && is_terminal_run_state(&run.state)
+                            {
                                 return Some((
-                                    Ok::<Event, Infallible>(event),
+                                    Ok::<Event, Infallible>(run_completed_sse_event(&run)),
                                     (rx, engine, run_id, true),
                                 ));
                             }
@@ -273,10 +326,8 @@ async fn stream_run_events_sse(
 
     match state.engine.get_run(&run_id).await {
         Ok(Some(run)) => {
-            let data = serde_json::to_string(&run).unwrap_or_else(|_| "{}".into());
-            let sse_stream = stream::once(async move {
-                Ok::<Event, Infallible>(Event::default().event("run_completed").data(data))
-            });
+            let sse_stream =
+                stream::once(async move { Ok::<Event, Infallible>(run_completed_sse_event(&run)) });
             Ok(Sse::new(sse_stream)
                 .keep_alive(KeepAlive::default())
                 .into_response())
@@ -300,19 +351,141 @@ async fn run_gc(State(state): State<HttpState>) -> (StatusCode, Json<Value>) {
     }
 }
 
-async fn handle_mcp_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+async fn handle_mcp_sse(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let initial = stream::once(async { Ok(Event::default().event("endpoint").data("/mcp")) });
-    Sse::new(initial).keep_alive(KeepAlive::default())
+    let open_stream = initial.chain(stream::pending());
+    Ok(Sse::new(open_stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("keepalive"),
+    ))
 }
 
 async fn handle_mcp_post(
     State(state): State<HttpState>,
-    Json(req): Json<JsonRpcRequest>,
-) -> Json<JsonRpcResponse> {
-    let engine = &state.engine;
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
 
-    let id = req.id.clone().unwrap_or(Value::Null);
-    let resp = match req.method.as_str() {
+    let raw: Value = match payload {
+        Ok(Json(v)) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(err_resp(Value::Null, -32700, &format!("parse error: {e}"))),
+            )
+                .into_response();
+        }
+    };
+
+    match raw {
+        Value::Object(_) => match process_jsonrpc_item(&state.engine, raw).await {
+            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            None => (StatusCode::ACCEPTED, axum::body::Body::empty()).into_response(),
+        },
+        Value::Array(items) => {
+            if items.is_empty() {
+                return (
+                    StatusCode::OK,
+                    Json(err_resp(
+                        Value::Null,
+                        -32600,
+                        "invalid request: empty batch",
+                    )),
+                )
+                    .into_response();
+            }
+            let mut responses = Vec::new();
+            for item in items {
+                if let Some(resp) = process_jsonrpc_item(&state.engine, item).await {
+                    responses.push(resp);
+                }
+            }
+            if responses.is_empty() {
+                (StatusCode::ACCEPTED, axum::body::Body::empty()).into_response()
+            } else {
+                (StatusCode::OK, Json(Value::Array(responses))).into_response()
+            }
+        }
+        _ => (
+            StatusCode::OK,
+            Json(err_resp(
+                Value::Null,
+                -32600,
+                "invalid request: expected JSON object or array",
+            )),
+        )
+            .into_response(),
+    }
+}
+
+async fn process_jsonrpc_item(engine: &SumexEngine, raw: Value) -> Option<Value> {
+    let Some(obj) = raw.as_object() else {
+        return Some(err_resp(
+            Value::Null,
+            -32600,
+            "invalid request: expected JSON object",
+        ));
+    };
+
+    let has_id = obj.contains_key("id");
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    if has_id && !id.is_string() && !id.is_number() && !id.is_null() {
+        return Some(err_resp(
+            Value::Null,
+            -32600,
+            "invalid request: id must be string, number, or null",
+        ));
+    }
+
+    if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Some(err_resp(
+            id,
+            -32600,
+            "invalid request: jsonrpc must be \"2.0\"",
+        ));
+    }
+
+    let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
+        return Some(err_resp(
+            id,
+            -32600,
+            "invalid request: missing string method",
+        ));
+    };
+
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() || v.is_array() => v.clone(),
+        Some(_) => {
+            if !has_id {
+                return None;
+            }
+            return Some(err_resp(
+                id,
+                -32602,
+                "invalid params: expected object or array",
+            ));
+        }
+    };
+
+    // JSON-RPC 2.0 notifications omit `id` and MUST NOT receive a response body.
+    if !has_id {
+        return None;
+    }
+
+    let resp = match method {
         "initialize" => ok_resp(
             id,
             json!({
@@ -321,15 +494,26 @@ async fn handle_mcp_post(
                 "serverInfo": { "name": "sumex-mcp", "version": "0.1.0" }
             }),
         ),
-        "notifications/initialized" => ok_resp(id, json!({})),
+        "notifications/initialized" | "ping" => ok_resp(id, json!({})),
         "tools/list" => ok_resp(id, json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
+            let Some(p_obj) = params.as_object() else {
+                return Some(err_resp(id, -32602, "invalid params: expected object"));
+            };
+            let Some(name) = p_obj.get("name").and_then(|v| v.as_str()) else {
+                return Some(err_resp(id, -32602, "invalid params: missing tool name"));
+            };
+            let args = match p_obj.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(err_resp(
+                        id,
+                        -32602,
+                        "invalid params: arguments must be an object",
+                    ));
+                }
+            };
             match dispatch_tool(engine, name, args).await {
                 Ok(payload) => ok_resp(
                     id,
@@ -339,7 +523,8 @@ async fn handle_mcp_post(
                         "isError": false
                     }),
                 ),
-                Err(msg) => ok_resp(
+                Err(ToolDispatchError::InvalidParams(msg)) => err_resp(id, -32602, &msg),
+                Err(ToolDispatchError::Execution(msg)) => ok_resp(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": msg }],
@@ -348,78 +533,163 @@ async fn handle_mcp_post(
                 ),
             }
         }
-        other => JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: None,
-            error: Some(json!({ "code": -32601, "message": format!("method not found: {other}") })),
-        },
+        other => err_resp(id, -32601, &format!("method not found: {other}")),
     };
 
-    Json(resp)
+    Some(resp)
 }
 
-fn ok_resp(id: Value, result: Value) -> JsonRpcResponse {
-    JsonRpcResponse {
-        jsonrpc: "2.0",
-        id,
-        result: Some(result),
-        error: None,
+fn ok_resp(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn err_resp(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+enum ToolDispatchError {
+    InvalidParams(String),
+    Execution(String),
+}
+
+fn optional_str_arg<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, ToolDispatchError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| ToolDispatchError::InvalidParams(format!("{key} must be a string"))),
     }
 }
 
-async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<Value, String> {
+async fn dispatch_tool(
+    engine: &SumexEngine,
+    name: &str,
+    args: Value,
+) -> Result<Value, ToolDispatchError> {
+    let args_obj = args
+        .as_object()
+        .ok_or_else(|| ToolDispatchError::InvalidParams("arguments must be an object".into()))?;
+
     match name {
         "submit_patch" => {
-            let repo_id = args
+            let repo_id = args_obj
                 .get("repo_id")
                 .and_then(|v| v.as_str())
-                .ok_or("missing required field: repo_id")?
+                .ok_or_else(|| {
+                    ToolDispatchError::InvalidParams("missing required field: repo_id".into())
+                })?
                 .to_string();
-            let base_commit = args
-                .get("base_commit")
-                .and_then(|v| v.as_str())
+            let base_commit = optional_str_arg(args_obj, "base_commit")?
                 .unwrap_or("HEAD")
                 .to_string();
-            let unified_diff = args
-                .get("unified_diff")
-                .and_then(|v| v.as_str())
+            let unified_diff = optional_str_arg(args_obj, "unified_diff")?
                 .unwrap_or("")
                 .to_string();
 
             let mut extra_files = Vec::new();
-            if let Some(arr) = args.get("extra_files").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let path = item
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .ok_or("extra_files item missing path")?
-                        .to_string();
-                    let op = match item.get("op").and_then(|v| v.as_str()) {
-                        Some("delete") => FileDeltaOp::Delete,
-                        _ => FileDeltaOp::Upsert,
-                    };
-                    let content = item
-                        .get("content_utf8")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .as_bytes()
-                        .to_vec();
-                    extra_files.push(FileDelta { path, op, content });
+            match args_obj.get("extra_files") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(arr)) => {
+                    for item in arr {
+                        let item_obj = item.as_object().ok_or_else(|| {
+                            ToolDispatchError::InvalidParams(
+                                "extra_files items must be objects".into(),
+                            )
+                        })?;
+                        let path = item_obj
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                ToolDispatchError::InvalidParams(
+                                    "extra_files item missing string path".into(),
+                                )
+                            })?
+                            .to_string();
+                        let op = match item_obj.get("op").and_then(|v| v.as_str()) {
+                            Some("upsert") => FileDeltaOp::Upsert,
+                            Some("delete") => FileDeltaOp::Delete,
+                            other => {
+                                return Err(ToolDispatchError::InvalidParams(format!(
+                                    "invalid extra_files[].op {other:?} for '{path}' (expected \"upsert\" or \"delete\")"
+                                )));
+                            }
+                        };
+                        let content = optional_str_arg(item_obj, "content_utf8")?
+                            .unwrap_or("")
+                            .as_bytes()
+                            .to_vec();
+                        let mode = match item_obj.get("mode") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => {
+                                let raw = v
+                                    .as_u64()
+                                    .and_then(|n| u32::try_from(n).ok())
+                                    .ok_or_else(|| {
+                                        ToolDispatchError::InvalidParams(format!(
+                                            "invalid extra_files[].mode for '{path}' (expected non-negative u32 integer)"
+                                        ))
+                                    })?;
+                                (raw != 0).then_some(raw)
+                            }
+                        };
+                        extra_files.push(FileDelta {
+                            path,
+                            op,
+                            content,
+                            mode,
+                        });
+                    }
+                }
+                Some(_) => {
+                    return Err(ToolDispatchError::InvalidParams(
+                        "extra_files must be an array".into(),
+                    ));
                 }
             }
 
-            let target_steps = args
-                .get("target_steps")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let target_steps = match args_obj.get("target_steps") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str().map(String::from).ok_or_else(|| {
+                            ToolDispatchError::InvalidParams(
+                                "target_steps items must be strings".into(),
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => {
+                    return Err(ToolDispatchError::InvalidParams(
+                        "target_steps must be an array of strings".into(),
+                    ));
+                }
+            };
 
-            let actor_obj = args.get("actor");
+            let actor_obj = match args_obj.get("actor") {
+                None | Some(Value::Null) => None,
+                Some(v) if v.is_object() => Some(v),
+                Some(_) => {
+                    return Err(ToolDispatchError::InvalidParams(
+                        "actor must be an object".into(),
+                    ));
+                }
+            };
             let actor = sumex_policy::AuditActor {
                 kind: "AGENT".into(),
                 identity: actor_obj
@@ -441,12 +711,15 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
                     .and_then(|v| v.as_str())
                     .map(String::from),
             };
-            let speculative_queue = args
-                .get("speculative_queue")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let stages =
-                crate::engine::parse_stage_filter(args.get("stage").and_then(|v| v.as_str()))?;
+            let speculative_queue = match args_obj.get("speculative_queue") {
+                None | Some(Value::Null) => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    ToolDispatchError::InvalidParams("speculative_queue must be a boolean".into())
+                })?,
+            };
+            let stage_arg = optional_str_arg(args_obj, "stage")?;
+            let stages = crate::engine::parse_stage_filter(stage_arg)
+                .map_err(ToolDispatchError::InvalidParams)?;
 
             let res = engine
                 .execute_patch(PatchSubmission {
@@ -461,7 +734,7 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
                     preapplied_diff: false,
                 })
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?;
 
             Ok(json!({
                 "run_id": res.run_id,
@@ -477,15 +750,17 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
             }))
         }
         "get_run_status" => {
-            let run_id = args
+            let run_id = args_obj
                 .get("run_id")
                 .and_then(|v| v.as_str())
-                .ok_or("missing required field: run_id")?;
+                .ok_or_else(|| {
+                    ToolDispatchError::InvalidParams("missing required field: run_id".into())
+                })?;
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("run '{run_id}' not found"))?;
+                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?
+                .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
             Ok(json!({
                 "run_id": run.run_id,
                 "state": run.state,
@@ -496,16 +771,18 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
             }))
         }
         "get_distilled_diagnostics" => {
-            let run_id = args
+            let run_id = args_obj
                 .get("run_id")
                 .and_then(|v| v.as_str())
-                .ok_or("missing required field: run_id")?;
-            let step_filter = args.get("step_id").and_then(|v| v.as_str());
+                .ok_or_else(|| {
+                    ToolDispatchError::InvalidParams("missing required field: run_id".into())
+                })?;
+            let step_filter = optional_str_arg(args_obj, "step_id")?;
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("run '{run_id}' not found"))?;
+                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?
+                .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
             let diags: Vec<_> = run
                 .diagnostics
                 .into_iter()
@@ -513,7 +790,9 @@ async fn dispatch_tool(engine: &SumexEngine, name: &str, args: Value) -> Result<
                 .collect();
             Ok(json!({ "run_id": run_id, "diagnostics": diags }))
         }
-        other => Err(format!("unknown MCP tool: {other}")),
+        other => Err(ToolDispatchError::InvalidParams(format!(
+            "unknown MCP tool: {other}"
+        ))),
     }
 }
 
@@ -537,9 +816,29 @@ fn mcp_tool_definitions() -> Value {
                             "properties": {
                                 "path": { "type": "string" },
                                 "op": { "type": "string", "enum": ["upsert", "delete"] },
-                                "content_utf8": { "type": "string" }
+                                "content_utf8": { "type": "string" },
+                                "mode": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "description": "Optional Unix file mode (e.g. 0o100755 / 33261 for executable scripts)"
+                                }
                             }
                         }
+                    },
+                    "actor": {
+                        "type": "object",
+                        "description": "Agent actor metadata recorded in AuditLog and SLSA provenance",
+                        "properties": {
+                            "agent_id": { "type": "string" },
+                            "model": { "type": "string" },
+                            "session_id": { "type": "string" },
+                            "origin_ref": { "type": "string" }
+                        }
+                    },
+                    "speculative_queue": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Enqueue patch into the OCC SpeculativeMergeQueue"
                     },
                     "target_steps": { "type": "array", "items": { "type": "string" } },
                     "stage": {
@@ -1346,6 +1645,7 @@ export default definePipeline({
                     path: ".sumex/pipeline.ts".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
                     content: pipeline.as_bytes().to_vec(),
+                    mode: None,
                 }],
                 actor: sumex_policy::AuditActor {
                     kind: "HUMAN".into(),
@@ -1408,5 +1708,407 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn issue_119_red_mcp_protocol_2025_03_26_auth_op_mode_schema_and_sse() {
+        use futures::StreamExt;
+
+        let (app, _dir) = mk_test_router(Some("secret-tok")).await;
+
+        // 1. Auth runs BEFORE JSON extraction/parsing (unauth + malformed JSON -> 401; auth + malformed -> 400 -32700)
+        let unauth_malformed = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_malformed.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_no_ct = app
+            .clone()
+            .oneshot(Request::post("/mcp").body(Body::from("{not-json")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth_no_ct.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_malformed = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_malformed.status(), StatusCode::BAD_REQUEST);
+        let auth_malformed_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(auth_malformed.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(auth_malformed_json["error"]["code"], -32700);
+
+        // 2. Notification omitting `id` returns HTTP 202 Accepted with empty body
+        let notif_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+        let notif_bytes = axum::body::to_bytes(notif_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(notif_bytes.is_empty(), "notification body must be empty");
+
+        // 3. Mandatory `ping` method returns `{}`
+        let ping_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ping_resp.status(), StatusCode::OK);
+        let ping_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ping_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ping_json["id"], 77);
+        assert_eq!(ping_json["result"], json!({}));
+
+        // 4. Invalid `jsonrpc` version returns -32600 Invalid Request
+        let bad_ver = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bad_ver_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_ver.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_ver_json["error"]["code"], -32600);
+
+        // 5. Batch JSON-RPC request & all-notification batch
+        let batch_notif = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_notif.status(), StatusCode::ACCEPTED);
+        assert!(
+            axum::body::to_bytes(batch_notif.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let batch_mixed = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":12,"method":"ping"}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_mixed.status(), StatusCode::OK);
+        let batch_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(batch_mixed.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let batch_arr = batch_json.as_array().unwrap();
+        assert_eq!(batch_arr.len(), 1);
+        assert_eq!(batch_arr[0]["id"], 12);
+
+        // 6. Strict `extra_files[].op` validation: reject "DELETE" / "remove" / missing with -32602
+        for bad_op in [json!("DELETE"), json!("remove"), Value::Null] {
+            let bad_op_body = json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_patch",
+                    "arguments": {
+                        "repo_id": "mem",
+                        "base_commit": "HEAD",
+                        "unified_diff": "",
+                        "extra_files": [{ "path": "a.txt", "op": bad_op }]
+                    }
+                }
+            })
+            .to_string();
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::post("/mcp")
+                        .header("authorization", "Bearer secret-tok")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad_op_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                v["error"]["code"], -32602,
+                "expected -32602 for bad op {bad_op:?}, got {v}"
+            );
+        }
+
+        // Invalid `mode` returns -32602; valid executable `mode` (0o100755) executes `./bin/tool.sh`
+        let bad_mode_body = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "extra_files": [{ "path": "a.sh", "op": "upsert", "content_utf8": "hi", "mode": "755" }]
+                }
+            }
+        })
+        .to_string();
+        let bad_mode_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_mode_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bad_mode_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_mode_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_mode_json["error"]["code"], -32602);
+
+        let exec_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mcp-mode",
+  steps: [step("run", { command: ["./bin/tool.sh"] })]
+});"#;
+        let exec_body = json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": exec_pipeline },
+                        { "path": "bin/tool.sh", "op": "upsert", "content_utf8": "#!/bin/sh\necho mcp-exec-ok\n", "mode": 0o100755 }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let exec_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(exec_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let exec_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(exec_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            exec_json["result"]["structuredContent"]["state"], "PASSED",
+            "MCP extra_files[].mode=0o100755 must allow ./bin/tool.sh execution: {exec_json}"
+        );
+
+        // 7. tools/list schema declares `actor`, `speculative_queue`, and `extra_files[].mode`
+        let tools_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":24,"method":"tools/list"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tools_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tools_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let submit_schema = &tools_json["result"]["tools"][0]["inputSchema"];
+        assert!(submit_schema["properties"]["actor"].is_object());
+        assert!(submit_schema["properties"]["speculative_queue"].is_object());
+        assert!(
+            submit_schema["properties"]["extra_files"]["items"]["properties"]["mode"].is_object()
+        );
+
+        // 8. `GET /mcp` emits initial `endpoint` event and stays open (does not immediately return EOF)
+        let sse_mcp = app
+            .clone()
+            .oneshot(
+                Request::get("/mcp")
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_mcp.status(), StatusCode::OK);
+        let mut body_stream = sse_mcp.into_body().into_data_stream();
+        let first_frame =
+            tokio::time::timeout(std::time::Duration::from_secs(1), body_stream.next())
+                .await
+                .unwrap()
+                .expect("initial endpoint event")
+                .unwrap();
+        assert!(String::from_utf8_lossy(&first_frame).contains("event: endpoint"));
+        let next_frame =
+            tokio::time::timeout(std::time::Duration::from_millis(80), body_stream.next()).await;
+        assert!(
+            next_frame.is_err(),
+            "GET /mcp SSE stream must remain open instead of closing immediately: {next_frame:?}"
+        );
+
+        // 9. Live vs replay `run_completed` SSE events emit aligned JSON shapes
+        let run_id = exec_json["result"]["structuredContent"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let replay_resp = app
+            .oneshot(
+                Request::get(format!("/runs/{run_id}/events"))
+                    .header("authorization", "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let replay_text = String::from_utf8(
+            axum::body::to_bytes(replay_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let replay_data_line = replay_text
+            .lines()
+            .find_map(|l| l.strip_prefix("data:"))
+            .unwrap()
+            .trim();
+        let replay_json: Value = serde_json::from_str(replay_data_line).unwrap();
+
+        // Re-construct live RunCompleted event from `run_result_to_completed_event` for direct shape comparison
+        let live_ev = crate::engine::pb::RunEvent {
+            run_id: run_id.clone(),
+            timestamp_unix_ms: 1,
+            payload: Some(crate::engine::pb::run_event::Payload::RunCompleted(
+                crate::engine::pb::RunCompletedEvent {
+                    final_state: crate::engine::pb::RunState::Passed as i32,
+                    patch_to_feedback_ms: replay_json["patch_to_feedback_ms"].as_u64().unwrap(),
+                    steps: vec![],
+                    policy: Some(crate::engine::pb::PolicySummary {
+                        risk_level: "HIGH".into(),
+                        decision: "HUMANREVIEWREQUIRED".into(),
+                        violations: vec!["PIPELINE_MODIFIED_BY_AGENT".into()],
+                        blast_radius_score: 0.5,
+                    }),
+                    provenance_cas_hash: replay_json["provenance_cas_hash"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                },
+            )),
+        };
+        let (ev_name, live_data_str) = run_event_to_sse(&live_ev).unwrap();
+        assert_eq!(ev_name, "run_completed");
+        let live_json: Value = serde_json::from_str(&live_data_str).unwrap();
+        for key in [
+            "run_id",
+            "state",
+            "patch_to_feedback_ms",
+            "provenance_cas_hash",
+            "policy",
+            "steps",
+        ] {
+            assert!(
+                live_json.get(key).is_some(),
+                "live run_completed missing {key}: {live_json}"
+            );
+            assert!(
+                replay_json.get(key).is_some(),
+                "replay run_completed missing {key}: {replay_json}"
+            );
+        }
+        assert_eq!(live_json["state"], "PASSED");
+        assert_eq!(replay_json["state"], "PASSED");
     }
 }
