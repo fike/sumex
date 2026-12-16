@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+name: macOS CLI & installer smoke
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'crates/sumex-cli/**'
+      - 'deploy/scripts/install.sh'
+      - 'deploy/scripts/package-release.sh'
+      - 'deploy/scripts/test-install.sh'
+      - '.github/workflows/macos-smoke.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: macOS smoke (macos-15)
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify macOS Bash 3.2 syntax compatibility
+        run: |
+          /bin/bash --version
+          /bin/bash -n deploy/scripts/install.sh
+
+      - name: Verify Rust (>= 1.98) and build prerequisites via rustup
+        run: |
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "error: rustup not found on macOS runner" >&2
+            exit 1
+          fi
+          if ! command -v rustc >/dev/null 2>&1 || ! python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+          raise SystemExit(0 if m and tuple(int(x) for x in m.groups()) >= (1, 98, 0) else 1)
+          PY
+          then
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+          rustc --version
+          cargo --version
+          python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+          if not m or tuple(int(x) for x in m.groups()) < (1, 98, 0):
+              raise SystemExit(f"Rust >= 1.98.0 required, found: {out}")
+          print(f"Verified {out} >= 1.98.0")
+          PY
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+          if ! command -v protoc >/dev/null 2>&1; then
+            brew install protobuf
+          fi
+          protoc --version
+
+          if ! command -v sha256sum >/dev/null 2>&1; then
+            if [[ -x "/opt/homebrew/opt/coreutils/libexec/gnubin/sha256sum" ]]; then
+              echo "/opt/homebrew/opt/coreutils/libexec/gnubin" >> "$GITHUB_PATH"
+            else
+              mkdir -p "${RUNNER_TEMP}/bin"
+              printf '#!/usr/bin/env sh\nexec /usr/bin/shasum -a 256 "$@"\n' > "${RUNNER_TEMP}/bin/sha256sum"
+              chmod 0755 "${RUNNER_TEMP}/bin/sha256sum"
+              echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+            fi
+          fi
+
+      - name: Run sumex-cli unit and integration tests
+        run: GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli
+
+      - name: Run release installer and packaging E2E checks
+        run: ./deploy/scripts/test-install.sh
+
+      - name: Run release binary smoke check
+        run: |
+          cargo build --release --locked -p sumex-cli --bin sumex
+          ./target/release/sumex --help >/dev/null

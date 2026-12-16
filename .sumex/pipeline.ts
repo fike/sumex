@@ -2,7 +2,7 @@ import { definePipeline, step } from "@sumex/sdk";
 
 export default definePipeline({
   name: "sumex-self-ci",
-  schedule: { cron: "20 14 * * 0" },
+  schedule: { cron: "35 14 * * 0" },
   steps: [
     step("fmt", {
       command: ["cargo", "fmt", "--all", "--", "--check"],
@@ -125,6 +125,17 @@ export default definePipeline({
       ],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
+    step("verify-install", {
+      command: ["./deploy/scripts/test-install.sh"],
+      inputs: ["deploy/scripts/install.sh", "deploy/scripts/test-install.sh"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+    }),
+    step("verify-scorecard-compare", {
+      command: ["./deploy/scripts/test-scorecard-compare.sh"],
+      inputs: ["deploy/scripts/run-scorecard.sh", "deploy/scripts/test-scorecard-compare.sh"],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
+    }),
     step("publish-gh-pages", {
       stage: "post_merge",
       depends_on: ["verify-site", "sast-uirapia"],
@@ -152,11 +163,12 @@ export default definePipeline({
     }),
     step("ossf-scorecard", {
       stage: "scheduled",
-      command: ["./deploy/scripts/run-scorecard.sh"],
+      command: ["./deploy/scripts/run-scorecard.sh", "--compare-api"],
       inputs: [
         "LICENSE",
         "SECURITY.md",
         ".github/dependabot.yml",
+        ".github/workflows/**",
         "deploy/**/*",
         ".sumex/pipeline.ts",
       ],
