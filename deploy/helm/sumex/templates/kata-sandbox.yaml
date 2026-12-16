@@ -1,4 +1,13 @@
 {{- if .Values.kataPool.enabled -}}
+{{- if and .Values.kataPool.grpcTls.enabled (not (or .Values.kataPool.grpcTls.existingSecret .Values.kataPool.grpcTls.certManager.enabled)) -}}
+{{- fail "kataPool.grpcTls.enabled requires kataPool.grpcTls.existingSecret or kataPool.grpcTls.certManager.enabled" -}}
+{{- end -}}
+{{- if and .Values.kataPool.grpcTls.enabled .Values.kataPool.grpcTls.certManager.enabled (empty .Values.kataPool.grpcTls.certManager.issuerRef.name) -}}
+{{- fail "kataPool.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true" -}}
+{{- end -}}
+{{- if ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.kataPool.grpcTls.enabled)) -}}
+{{- fail "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true" -}}
+{{- end -}}
 {{- if .Values.kataPool.offlineCache.enabled -}}
 {{- $hasPvc := not (empty .Values.kataPool.offlineCache.existingClaim) -}}
 {{- $hasImg := not (empty .Values.kataPool.offlineCache.imageVolume.image) -}}
@@ -65,6 +74,10 @@ spec:
         app.kubernetes.io/component: kata-pool
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       runtimeClassName: {{ .Values.kataPool.runtimeClassName | quote }}
       securityContext:
         fsGroup: 10001
@@ -101,9 +114,45 @@ spec:
                 ln -s "${CACHE_CARGO}/advisory-db" "${CARGO_HOME}/advisory-db"
               fi
               if [ "${SUMEX_CARGO_OFFLINE}" = "true" ]; then
-                if [ -f "${CACHE_CARGO}/config.toml" ] && ! grep -Eq '^[[:space:]]*\[net\]' "${CACHE_CARGO}/config.toml"; then
-                  cat "${CACHE_CARGO}/config.toml" > "${CARGO_HOME}/config.toml"
-                  printf '\n[net]\noffline = true\n' >> "${CARGO_HOME}/config.toml"
+                if [ -f "${CACHE_CARGO}/config.toml" ]; then
+                  awk '
+                    BEGIN { in_net = 0; seen_net = 0; set_offline = 0 }
+                    /^[[:space:]]*\[[^#]*\]([[:space:]]*(#.*)?)?$/ {
+                      if (in_net && !set_offline) {
+                        print "offline = true"
+                        set_offline = 1
+                      }
+                      if ($0 ~ /^[[:space:]]*\[[[:space:]]*net[[:space:]]*\]([[:space:]]*(#.*)?)?$/) {
+                        in_net = 1
+                        seen_net = 1
+                      } else {
+                        in_net = 0
+                      }
+                      print
+                      next
+                    }
+                    {
+                      if (in_net && $0 ~ /^[[:space:]]*offline[[:space:]]*=/) {
+                        if (!set_offline) {
+                          print "offline = true"
+                          set_offline = 1
+                        }
+                        next
+                      }
+                      print
+                    }
+                    END {
+                      if (!seen_net) {
+                        if (NR > 0) {
+                          print ""
+                        }
+                        print "[net]"
+                        print "offline = true"
+                      } else if (in_net && !set_offline) {
+                        print "offline = true"
+                      }
+                    }
+                  ' "${CACHE_CARGO}/config.toml" > "${CARGO_HOME}/config.toml"
                 else
                   printf '[net]\noffline = true\n' > "${CARGO_HOME}/config.toml"
                 fi
@@ -117,6 +166,8 @@ spec:
               value: {{ .Values.kataPool.offlineCache.mountPath | quote }}
             - name: SUMEX_CARGO_OFFLINE
               value: {{ .Values.kataPool.offlineCache.cargoOffline | quote }}
+          resources:
+            {{- toYaml .Values.kataPool.offlineCache.resources | nindent 12 }}
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
@@ -152,6 +203,16 @@ spec:
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
+            {{- if .Values.kataPool.grpcTls.enabled }}
+            - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.certFile }}"
+            - "--grpc-tls-key=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.keyFile }}"
+            {{- if .Values.kataPool.grpcTls.caFile }}
+            - "--grpc-ca-cert=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.caFile }}"
+            {{- end }}
+            {{- if .Values.kataPool.grpcTls.domainName }}
+            - "--grpc-tls-domain={{ .Values.kataPool.grpcTls.domainName }}"
+            {{- end }}
+            {{- end }}
           env:
             - name: TMPDIR
               value: /tmp
@@ -201,6 +262,11 @@ spec:
               subPath: {{ .Values.kataPool.offlineCache.subPath | quote }}
               {{- end }}
             {{- end }}
+            {{- if .Values.kataPool.grpcTls.enabled }}
+            - name: grpc-tls
+              mountPath: /etc/sumex/tls
+              readOnly: true
+            {{- end }}
             {{- with .Values.kataPool.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -222,6 +288,12 @@ spec:
             reference: {{ .Values.kataPool.offlineCache.imageVolume.image | quote }}
             pullPolicy: {{ .Values.kataPool.offlineCache.imageVolume.pullPolicy }}
           {{- end }}
+        {{- end }}
+        {{- if .Values.kataPool.grpcTls.enabled }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ include "sumex.kataGrpcTlsSecret" . }}
+            defaultMode: 0440
         {{- end }}
         {{- with .Values.kataPool.extraVolumes }}
         {{- toYaml . | nindent 8 }}

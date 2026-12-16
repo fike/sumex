@@ -6,6 +6,7 @@ release:
 templates:
   - templates/kata-sandbox.yaml
   - templates/backup-cronjob.yaml
+  - templates/certificate.yaml
 tests:
   - it: disables kataPool and backup CronJob by default
     asserts:
@@ -23,6 +24,8 @@ tests:
       kataPool.enabled: true
       kataPool.offlineCache.enabled: true
       kataPool.offlineCache.existingClaim: cargo-offline-pvc
+      imagePullSecrets:
+        - name: regcred
     asserts:
       - documentIndex: 0
         isKind:
@@ -31,6 +34,11 @@ tests:
         equal:
           path: spec.podTemplate.spec.automountServiceAccountToken
           value: false
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.imagePullSecrets
+          content:
+            name: regcred
       - documentIndex: 0
         contains:
           path: spec.networkPolicy.egress[1].ports
@@ -47,6 +55,14 @@ tests:
         equal:
           path: spec.podTemplate.spec.initContainers[0].name
           value: stage-offline-cache
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.initContainers[0].resources.requests.cpu
+          value: 50m
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.initContainers[0].resources.limits.memory
+          value: 128Mi
       - documentIndex: 0
         matchRegex:
           path: spec.podTemplate.spec.initContainers[0].command[2]
@@ -71,12 +87,95 @@ tests:
       - failedTemplate:
           errorMessage: "kataPool.offlineCache.cargoHome must reside under /var/lib/sumex-worker so registry/src stays writable on the ephemeral emptyDir"
 
+  - it: wires gRPC mTLS secret, flags, and cert-manager Certificate into Kata SandboxTemplate
+    templates:
+      - templates/kata-sandbox.yaml
+      - templates/certificate.yaml
+    set:
+      kataPool.enabled: true
+      controlPlane.grpcTls.enabled: true
+      controlPlane.grpcTls.certManager.enabled: true
+      controlPlane.grpcTls.certManager.issuerRef.name: internal-ca
+      workerPool.grpcTls.enabled: true
+      workerPool.grpcTls.certManager.enabled: true
+      workerPool.grpcTls.certManager.issuerRef.name: internal-ca
+      kataPool.grpcTls.enabled: true
+      kataPool.grpcTls.certManager.enabled: true
+      kataPool.grpcTls.certManager.issuerRef.name: internal-ca
+    asserts:
+      - template: templates/kata-sandbox.yaml
+        documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--grpc-tls-cert=/etc/sumex/tls/tls.crt"
+      - template: templates/kata-sandbox.yaml
+        documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--grpc-tls-key=/etc/sumex/tls/tls.key"
+      - template: templates/kata-sandbox.yaml
+        documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--grpc-ca-cert=/etc/sumex/tls/ca.crt"
+      - template: templates/kata-sandbox.yaml
+        documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].volumeMounts
+          content:
+            name: grpc-tls
+            mountPath: /etc/sumex/tls
+            readOnly: true
+      - template: templates/kata-sandbox.yaml
+        documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.volumes
+          content:
+            name: grpc-tls
+            secret:
+              secretName: sumex-kata-grpc-tls
+              defaultMode: 288
+      - template: templates/certificate.yaml
+        documentIndex: 2
+        equal:
+          path: metadata.name
+          value: sumex-kata-grpc-tls
+      - template: templates/certificate.yaml
+        documentIndex: 2
+        contains:
+          path: spec.dnsNames
+          content: "sumex-kata-pool.sumex-system.svc.cluster.local"
+      - template: templates/certificate.yaml
+        documentIndex: 2
+        contains:
+          path: spec.dnsNames
+          content: "*.sumex-system.pod.cluster.local"
+
+  - it: rejects kataPool grpcTls enabled without controlPlane grpcTls
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      controlPlane.grpcTls.enabled: false
+      kataPool.grpcTls.enabled: true
+      kataPool.grpcTls.existingSecret: kata-tls
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true"
+
   - it: renders hardened backup CronJob when persistence and destinationClaim are set
     templates:
       - templates/backup-cronjob.yaml
     set:
       controlPlane.backup.enabled: true
       controlPlane.backup.destinationClaim: sumex-backups
+      controlPlane.nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      controlPlane.tolerations:
+        - key: dedicated
+          operator: Equal
+          value: sumex
+          effect: NoSchedule
     asserts:
       - isKind:
           of: CronJob
@@ -84,11 +183,37 @@ tests:
           path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken
           value: false
       - equal:
+          path: spec.jobTemplate.spec.template.spec.nodeSelector["node-role.kubernetes.io/control-plane"]
+          value: "true"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.tolerations
+          content:
+            key: dedicated
+            operator: Equal
+            value: sumex
+            effect: NoSchedule
+      - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
       - matchRegex:
           path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
           pattern: "sqlite3"
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: "sumex-\\*\\.tmp"
+
+  - it: rejects backup CronJob when persistence uses ReadWriteOncePod
+    templates:
+      - templates/backup-cronjob.yaml
+    set:
+      controlPlane.persistence.enabled: true
+      controlPlane.persistence.accessModes:
+        - ReadWriteOncePod
+      controlPlane.backup.enabled: true
+      controlPlane.backup.destinationClaim: sumex-backups
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.backup.enabled is incompatible with ReadWriteOncePod persistence accessModes"
 
   - it: rejects backup CronJob when persistence is disabled or destinationClaim is empty
     templates:

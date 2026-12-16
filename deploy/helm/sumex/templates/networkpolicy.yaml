@@ -59,6 +59,28 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- if .Values.workerPool.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: worker-pool
+      ports:
+        - protocol: TCP
+          port: 50052
+    {{- end }}
+    {{- if .Values.kataPool.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: kata-pool
+      ports:
+        - protocol: TCP
+          port: {{ .Values.kataPool.workerPort | int64 }}
+    {{- end }}
     {{- with .Values.networkPolicy.controlPlane.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

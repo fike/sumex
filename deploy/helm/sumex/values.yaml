@@ -252,6 +252,22 @@ kataPool:
   networkPolicyManagement: Managed
   networkPolicy:
     extraEgress: []
+  grpcTls:
+    enabled: false
+    existingSecret: ""
+    certFile: tls.crt
+    keyFile: tls.key
+    caFile: ca.crt
+    domainName: ""
+    certManager:
+      enabled: false
+      issuerRef:
+        name: ""
+        kind: ClusterIssuer
+        group: cert-manager.io
+      dnsNames: []
+      duration: 2160h
+      renewBefore: 360h
   offlineCache:
     enabled: false
     mountPath: /var/cache/sumex-offline
@@ -263,6 +279,13 @@ kataPool:
     imageVolume:
       image: ""
       pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
   extraInitContainers: []
   extraVolumes: []
   extraVolumeMounts: []

@@ -97,7 +97,7 @@
             "existingSecret": { "type": "string" },
             "certFile": { "type": "string", "minLength": 1 },
             "keyFile": { "type": "string", "minLength": 1 },
-            "caFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string" },
             "domainName": { "type": "string" },
             "certManager": {
               "type": "object",
@@ -195,7 +195,7 @@
             "existingSecret": { "type": "string" },
             "certFile": { "type": "string", "minLength": 1 },
             "keyFile": { "type": "string", "minLength": 1 },
-            "caFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string" },
             "domainName": { "type": "string" },
             "certManager": {
               "type": "object",
@@ -303,6 +303,34 @@
             "extraEgress": { "type": "array", "items": { "type": "object" } }
           }
         },
+        "grpcTls": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "certFile": { "type": "string", "minLength": 1 },
+            "keyFile": { "type": "string", "minLength": 1 },
+            "caFile": { "type": "string" },
+            "domainName": { "type": "string" },
+            "certManager": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "issuerRef": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "minLength": 1 },
+                    "group": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "dnsNames": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "duration": { "type": "string", "minLength": 1 },
+                "renewBefore": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
         "offlineCache": {
           "type": "object",
           "properties": {
@@ -319,7 +347,8 @@
                 "image": { "type": "string" },
                 "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
               }
-            }
+            },
+            "resources": { "type": "object" }
           }
         },
         "extraInitContainers": { "type": "array", "items": { "type": "object" } },
@@ -483,6 +512,62 @@
                       }
                     },
                     "required": ["imageVolume"]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workerPool": {
+            "type": "object",
+            "properties": {
+              "pdb": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "const": true }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["pdb"]
+          }
+        },
+        "required": ["workerPool"]
+      },
+      "then": {
+        "properties": {
+          "workerPool": {
+            "type": "object",
+            "properties": {
+              "pdb": {
+                "type": "object",
+                "anyOf": [
+                  {
+                    "properties": {
+                      "minAvailable": {
+                        "oneOf": [
+                          { "type": "integer", "minimum": 0 },
+                          { "type": "string", "pattern": "^[0-9]+%$" }
+                        ]
+                      }
+                    },
+                    "required": ["minAvailable"]
+                  },
+                  {
+                    "properties": {
+                      "maxUnavailable": {
+                        "oneOf": [
+                          { "type": "integer", "minimum": 0 },
+                          { "type": "string", "pattern": "^[0-9]+%$" }
+                        ]
+                      }
+                    },
+                    "required": ["maxUnavailable"]
                   }
                 ]
               }

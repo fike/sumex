@@ -13,6 +13,12 @@
 {{- if and .Values.controlPlane.grpcTls.enabled .Values.controlPlane.grpcTls.certManager.enabled (empty .Values.controlPlane.grpcTls.certManager.issuerRef.name) -}}
 {{- fail "controlPlane.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true" -}}
 {{- end -}}
+{{- if and .Values.workerPool.enabled (ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.workerPool.grpcTls.enabled))) -}}
+{{- fail "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true" -}}
+{{- end -}}
+{{- if and .Values.kataPool.enabled (ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.kataPool.grpcTls.enabled))) -}}
+{{- fail "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -42,6 +48,9 @@ spec:
         app.kubernetes.io/component: control-plane
     spec:
       serviceAccountName: {{ include "sumex.serviceAccountName" . }}
+      {{- if not .Values.kataPool.enabled }}
+      automountServiceAccountToken: false
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -103,8 +112,9 @@ spec:
             {{- if .Values.controlPlane.grpcTls.caFile }}
             - "--grpc-ca-cert=/etc/sumex/tls/{{ .Values.controlPlane.grpcTls.caFile }}"
             {{- end }}
-            {{- if .Values.controlPlane.grpcTls.domainName }}
-            - "--grpc-tls-domain={{ .Values.controlPlane.grpcTls.domainName }}"
+            {{- $cpTlsDomain := include "sumex.controlPlaneGrpcTlsDomain" . -}}
+            {{- if $cpTlsDomain }}
+            - "--grpc-tls-domain={{ $cpTlsDomain }}"
             {{- end }}
             {{- end }}
           env:

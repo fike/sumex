@@ -2,6 +2,9 @@
 {{- if not .Values.controlPlane.persistence.enabled -}}
 {{- fail "controlPlane.backup.enabled requires controlPlane.persistence.enabled=true" -}}
 {{- end -}}
+{{- if has "ReadWriteOncePod" .Values.controlPlane.persistence.accessModes -}}
+{{- fail "controlPlane.backup.enabled is incompatible with ReadWriteOncePod persistence accessModes" -}}
+{{- end -}}
 {{- if empty .Values.controlPlane.backup.destinationClaim -}}
 {{- fail "controlPlane.backup.destinationClaim is required when controlPlane.backup.enabled=true" -}}
 {{- end -}}
@@ -47,6 +50,14 @@ spec:
                       app.kubernetes.io/instance: {{ .Release.Name }}
                       app.kubernetes.io/component: control-plane
                   topologyKey: kubernetes.io/hostname
+          {{- with .Values.controlPlane.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.controlPlane.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           containers:
             - name: sumex-backup
               image: {{ include "sumex.image" (dict "image" .Values.controlPlane.image "appVersion" .Chart.AppVersion) | quote }}
@@ -66,6 +77,7 @@ spec:
                     cp "${SUMEX_DATA_DIR}/audit.jsonl" "${STAGE_DIR}/audit.jsonl"
                   fi
                   mv "${STAGE_DIR}" "${FINAL_DIR}"
+                  find "${BACKUP_DEST}" -maxdepth 1 -mindepth 1 -type d -name 'sumex-*.tmp' -mmin +60 ! -path "${STAGE_DIR}" -exec rm -rf {} + || true
                   COUNT=0
                   for entry in $(ls -1dt "${BACKUP_DEST}"/sumex-* 2>/dev/null || true); do
                     case "${entry}" in

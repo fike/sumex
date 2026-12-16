@@ -97,3 +97,63 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "workerPool.terminationGracePeriodSeconds must be >= workerPool.drainTimeoutSecs"
+
+  - it: permits control-plane egress to worker-pool and kata-pool when egressEnabled is true
+    templates:
+      - templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      networkPolicy.controlPlane.egressEnabled: true
+      workerPool.enabled: true
+      kataPool.enabled: true
+      kataPool.workerPort: 50053
+    asserts:
+      - documentIndex: 0
+        isKind:
+          of: NetworkPolicy
+      - documentIndex: 0
+        contains:
+          path: spec.egress
+          content:
+            to:
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: sumex
+                    app.kubernetes.io/instance: sumex
+                    app.kubernetes.io/component: worker-pool
+            ports:
+              - protocol: TCP
+                port: 50052
+      - documentIndex: 0
+        contains:
+          path: spec.egress
+          content:
+            to:
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: sumex
+                    app.kubernetes.io/instance: sumex
+                    app.kubernetes.io/component: kata-pool
+            ports:
+              - protocol: TCP
+                port: 50053
+
+  - it: rejects workerPool grpcTls enabled when controlPlane grpcTls is disabled
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      controlPlane.grpcTls.enabled: false
+      workerPool.grpcTls.enabled: true
+      workerPool.grpcTls.existingSecret: worker-tls
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true"
+
+  - it: rejects empty PodDisruptionBudget when both minAvailable and maxUnavailable are null
+    templates:
+      - templates/worker-pdb.yaml
+    set:
+      workerPool.pdb.enabled: true
+      workerPool.pdb.minAvailable: null
+    asserts:
+      - failedTemplate: {}

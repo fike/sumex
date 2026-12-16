@@ -12,6 +12,11 @@ _hardened_sc := {
 	"capabilities": {"drop": ["ALL"]},
 }
 
+_default_resources := {
+	"requests": {"cpu": "100m", "memory": "128Mi"},
+	"limits": {"cpu": "500m", "memory": "256Mi"},
+}
+
 test_valid_worker_deployment_passes if {
 	res := deny with input as {
 		"apiVersion": "apps/v1",
@@ -24,6 +29,7 @@ test_valid_worker_deployment_passes if {
 				"containers": [{
 					"name": "sumex-worker",
 					"args": ["--drain-timeout-secs=30"],
+					"resources": _default_resources,
 					"securityContext": _hardened_sc,
 				}],
 				"volumes": [{
@@ -92,7 +98,11 @@ test_sandbox_with_udp_and_tcp_dns_passes if {
 			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
 			"podTemplate": {"spec": {
 				"automountServiceAccountToken": false,
-				"containers": [{"name": "sumex-worker", "securityContext": _hardened_sc}],
+				"containers": [{
+					"name": "sumex-worker",
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
 			}},
 		},
 	}
@@ -163,4 +173,121 @@ test_control_plane_replicas_gt_1_denied if {
 	}
 	some msg in res
 	contains(msg, "replicas")
+}
+
+test_control_plane_without_k8s_api_requires_automount_false if {
+	res := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"containers": [{
+					"name": "sumex-server",
+					"args": ["--runner=hybrid"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "automountServiceAccountToken")
+}
+
+test_control_plane_network_policy_dns_only_egress_denied if {
+	res := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-control-plane", "labels": {"app.kubernetes.io/component": "control-plane"}},
+		"spec": {
+			"policyTypes": ["Ingress", "Egress"],
+			"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}],
+		},
+	}
+	some msg in res
+	contains(msg, "worker-pool/kata-pool")
+}
+
+test_control_plane_network_policy_with_worker_egress_passes if {
+	res := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-control-plane", "labels": {"app.kubernetes.io/component": "control-plane"}},
+		"spec": {
+			"policyTypes": ["Ingress", "Egress"],
+			"egress": [
+				{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+				{"ports": [{"protocol": "TCP", "port": 50052}]},
+			],
+		},
+	}
+	count(res) == 0
+}
+
+test_control_plane_service_missing_instance_label_denied if {
+	res := deny with input as {
+		"kind": "Service",
+		"metadata": {
+			"name": "sumex-control-plane",
+			"labels": {"app.kubernetes.io/name": "sumex", "app.kubernetes.io/component": "control-plane"},
+		},
+	}
+	some msg in res
+	contains(msg, "app.kubernetes.io/instance")
+}
+
+test_empty_pdb_denied if {
+	res := deny with input as {
+		"kind": "PodDisruptionBudget",
+		"metadata": {"name": "sumex-worker-warm"},
+		"spec": {},
+	}
+	some msg in res
+	contains(msg, "minAvailable or maxUnavailable")
+}
+
+test_invalid_pod_wildcard_san_denied if {
+	res := deny with input as {
+		"kind": "Certificate",
+		"metadata": {"name": "sumex-worker-grpc-tls"},
+		"spec": {"dnsNames": ["*.sumex-system.pod.warm"]},
+	}
+	some msg in res
+	contains(msg, ".pod.cluster.local")
+}
+
+test_container_missing_resources_denied if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"initContainers": [{"name": "stage-offline-cache", "securityContext": _hardened_sc}],
+				"containers": [{"name": "sumex-worker", "resources": _default_resources, "securityContext": _hardened_sc}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "resources.requests and resources.limits")
+}
+
+test_overlay_daemonset_dev_kvm_denied if {
+	res := deny with input as {
+		"kind": "DaemonSet",
+		"metadata": {"name": "sumex-runner"},
+		"spec": {"template": {"spec": {
+			"automountServiceAccountToken": false,
+			"containers": [{
+				"name": "sumex-runner",
+				"args": ["--runner=overlay"],
+				"resources": _default_resources,
+				"securityContext": _hardened_sc,
+				"volumeMounts": [{"name": "dev-kvm", "mountPath": "/dev/kvm"}],
+			}],
+			"volumes": [{"name": "dev-kvm", "hostPath": {"path": "/dev/kvm"}}],
+		}}},
+	}
+	some msg in res
+	contains(msg, "/dev/kvm")
 }

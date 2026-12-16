@@ -80,6 +80,7 @@ FULL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set kataPool.claimTimeoutSecs=180 \
   --set workerPool.autoscaling.keda.enabled=true \
   --set networkPolicy.enabled=true \
+  --set networkPolicy.controlPlane.egressEnabled=true \
   --set controlPlane.ingress.enabled=true \
   --set controlPlane.auth.existingSecret=my-auth \
   --set workerPool.pdb.enabled=true)"
@@ -150,6 +151,9 @@ assert not any(d.get("kind") == "NetworkPolicy" for d in default_docs), "Network
 default_cp = find_doc(default_docs, "Deployment", "sumex-control-plane")
 assert default_cp["spec"].get("strategy", {}).get("type") == "Recreate", (
     "control-plane with persistence.enabled=true must use Recreate strategy to avoid RWO Multi-Attach deadlock"
+)
+assert default_cp["spec"]["template"]["spec"].get("automountServiceAccountToken") is False, (
+    "control-plane without kataPool must set automountServiceAccountToken: false"
 )
 assert_tmp_mount(default_cp["spec"]["template"]["spec"], default_cp["spec"]["template"]["spec"]["containers"][0], "default control-plane")
 default_worker = find_doc(default_docs, "Deployment", "sumex-worker-warm")
@@ -252,6 +256,22 @@ grpc_components = {
 assert {"worker-pool", "kata-pool"}.issubset(grpc_components), (
     f"control-plane gRPC ingress must allow worker-pool and kata-pool: {grpc_components}"
 )
+assert "Egress" in cp_np.get("spec", {}).get("policyTypes", []), "expected Egress in control-plane NetworkPolicy"
+cp_egress_ports = {
+    (p.get("protocol"), p.get("port"))
+    for rule in cp_np["spec"].get("egress", [])
+    for p in rule.get("ports", [])
+}
+assert ("UDP", 53) in cp_egress_ports and ("TCP", 53) in cp_egress_ports, cp_egress_ports
+cp_egress_components = {
+    peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
+    for rule in cp_np["spec"].get("egress", [])
+    for peer in rule.get("to", [])
+}
+assert {"worker-pool", "kata-pool"}.issubset(cp_egress_components), (
+    f"control-plane egress must allow worker-pool and kata-pool: {cp_egress_components}"
+)
+assert ("TCP", 50052) in cp_egress_ports, cp_egress_ports
 
 worker_np = find_doc(full_docs, "NetworkPolicy", "sumex-worker-isolation")
 assert set(worker_np.get("spec", {}).get("policyTypes", [])) == {"Ingress", "Egress"}
@@ -456,6 +476,44 @@ assert os.path.isdir(os.path.join(sim_cargo_home, "registry/src")) and not os.pa
 with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
     cfg_txt = fh.read()
 assert "[net]\noffline = true" in cfg_txt, f"unexpected config.toml: {cfg_txt!r}"
+
+# Preserve [source.*] and [net] mirror settings when [net] already exists
+with open(os.path.join(sim_cache, "config.toml"), "w", encoding="utf-8") as fh:
+    fh.write(
+        '[source.crates-io]\nreplace-with = "vendored-sources"\n'
+        '[source.vendored-sources]\ndirectory = "/var/cache/sumex-offline/vendor"\n'
+        '[net]\nretry = 2\noffline = false\n'
+    )
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_preserve = fh.read()
+assert '[source.crates-io]' in cfg_preserve and 'replace-with = "vendored-sources"' in cfg_preserve, cfg_preserve
+assert '[source.vendored-sources]' in cfg_preserve and 'retry = 2' in cfg_preserve, cfg_preserve
+assert 'offline = true' in cfg_preserve and 'offline = false' not in cfg_preserve, cfg_preserve
+
+# Insert offline = true into existing [net] section before next section when omitted
+with open(os.path.join(sim_cache, "config.toml"), "w", encoding="utf-8") as fh:
+    fh.write('[net]\nretry = 3\n\n[source.crates-io]\nreplace-with = "mirror"\n')
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_insert = fh.read()
+assert '[net]' in cfg_insert and 'retry = 3' in cfg_insert and 'offline = true' in cfg_insert, cfg_insert
+assert '[source.crates-io]' in cfg_insert and 'replace-with = "mirror"' in cfg_insert, cfg_insert
+try:
+    import tomllib
+    parsed = tomllib.loads(cfg_insert)
+    assert parsed["net"]["offline"] is True and parsed["net"]["retry"] == 3, parsed
+    assert parsed["source"]["crates-io"]["replace-with"] == "mirror", parsed
+except ImportError:
+    pass
+
+# Append [net] when config.toml exists without [net]
+with open(os.path.join(sim_cache, "config.toml"), "w", encoding="utf-8") as fh:
+    fh.write('[source.crates-io]\nreplace-with = "mirror"\n')
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_append = fh.read()
+assert '[source.crates-io]' in cfg_append and '[net]\noffline = true' in cfg_append, cfg_append
 PY
 
 echo "[5/5] Testing values.schema.json rejection on invalid values and raw K8s manifests..."
@@ -827,6 +885,15 @@ assert ds_ctr.get("securityContext", {}).get("runAsNonRoot") is True
 assert any(a.startswith("--runner=") for a in ds_ctr.get("args", [])), (
     f"DaemonSet must pass explicit --runner flag: {ds_ctr.get('args')}"
 )
+assert "dev-kvm" not in ds_vols, f"overlay DaemonSet must not define unused dev-kvm volume: {ds_vols}"
+assert not any(m.get("name") == "dev-kvm" for m in ds_ctr.get("volumeMounts", [])), (
+    "overlay DaemonSet must not mount unused /dev/kvm"
+)
+assert ds_ctr.get("resources", {}).get("requests") and ds_ctr.get("resources", {}).get("limits"), (
+    f"DaemonSet container missing resources: {ds_ctr.get('resources')}"
+)
+assert ds_ctr.get("livenessProbe", {}).get("httpGet", {}).get("path") == "/healthz"
+assert ds_ctr.get("readinessProbe", {}).get("httpGet", {}).get("path") == "/healthz"
 
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
     mt_docs = [d for d in yaml.safe_load_all(fh) if d]
@@ -866,10 +933,11 @@ MTLS_OPS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set 'workerPool.extraInitContainers[0].name=prepare-toolchains' \
   --set 'workerPool.extraInitContainers[0].image=ghcr.io/fike/sumex-worker:v0.2.0-rust')"
 
-python3 - "$MTLS_OPS_YAML" <<'PY'
-import sys, yaml
+python3 - "$MTLS_OPS_YAML" "$TMP_DIR" <<'PY'
+import os, subprocess, sys, time, yaml
 
 docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+tmp_root = sys.argv[2]
 
 def find_doc(kind, name):
     for d in docs:
@@ -908,6 +976,11 @@ assert cert["spec"]["issuerRef"]["name"] == "sumex-internal-ca"
 
 sm = find_doc("ServiceMonitor", "sumex-control-plane")
 assert sm["apiVersion"] == "monitoring.coreos.com/v1"
+cp_svc = find_doc("Service", "sumex-control-plane")
+for k, v in sm["spec"]["selector"]["matchLabels"].items():
+    assert cp_svc["metadata"]["labels"].get(k) == v, (
+        f"ServiceMonitor selector {k}={v} missing from Service labels: {cp_svc['metadata']['labels']}"
+    )
 ep = sm["spec"]["endpoints"][0]
 assert ep["port"] == "http-mcp" and ep["path"] == "/metrics"
 assert ep["bearerTokenSecret"] == {"name": "my-auth", "key": "auth-token"}
@@ -921,17 +994,113 @@ cj_ctr = cj_pod["containers"][0]
 assert cj_ctr["securityContext"]["readOnlyRootFilesystem"] is True
 script = cj_ctr["command"][2]
 assert "sqlite3" in script and ".backup" in script and "audit.jsonl" in script
+
+# Execute backup script against simulated data and backup dirs to verify stale *.tmp pruning
+sim_data = os.path.join(tmp_root, "sim-backup-data")
+sim_dest = os.path.join(tmp_root, "sim-backup-dest")
+os.makedirs(sim_data, exist_ok=True)
+os.makedirs(sim_dest, exist_ok=True)
+with open(os.path.join(sim_data, "audit.jsonl"), "w", encoding="utf-8") as fh:
+    fh.write('{"event":"test"}\n')
+stale_tmp = os.path.join(sim_dest, "sumex-20260101T000000Z.tmp")
+fresh_tmp = os.path.join(sim_dest, "sumex-20990101T000000Z.tmp")
+os.makedirs(stale_tmp, exist_ok=True)
+os.makedirs(fresh_tmp, exist_ok=True)
+old_ts = time.time() - 7200
+os.utime(stale_tmp, (old_ts, old_ts))
+b_env = os.environ.copy()
+b_env["SUMEX_DATA_DIR"] = sim_data
+b_env["BACKUP_DEST"] = sim_dest
+b_env["BACKUP_RETENTION"] = "2"
+subprocess.run(["/bin/sh", "-ceu", script], env=b_env, check=True)
+assert not os.path.exists(stale_tmp), "stale orphaned *.tmp backup dir must be pruned"
+assert os.path.exists(fresh_tmp), "fresh concurrent *.tmp backup dir must be preserved"
 PY
+
+grep -qE '^HEALTHCHECK ' "${ROOT_DIR}/deploy/docker/Dockerfile.worker"
 
 # Verify fail-fast template guards reject insecure partial configs.
 if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.grpcTls.enabled=true >/dev/null 2>&1; then
   echo "error: expected controlPlane.grpcTls.enabled without secret/certManager to fail" >&2
   exit 1
 fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.grpcTls.enabled=true --set controlPlane.grpcTls.existingSecret=cp-tls >/dev/null 2>&1; then
+  echo "error: expected mismatched controlPlane/workerPool grpcTls to fail" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.grpcTls.enabled=true --set controlPlane.grpcTls.existingSecret=cp-tls --set workerPool.grpcTls.enabled=true --set workerPool.grpcTls.existingSecret=wp-tls --set kataPool.enabled=true >/dev/null 2>&1; then
+  echo "error: expected mismatched controlPlane/kataPool grpcTls to fail" >&2
+  exit 1
+fi
 if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.backup.enabled=true >/dev/null 2>&1; then
   echo "error: expected controlPlane.backup.enabled without destinationClaim to fail" >&2
   exit 1
 fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.backup.enabled=true --set controlPlane.backup.destinationClaim=sumex-backups --set 'controlPlane.persistence.accessModes[0]=ReadWriteOncePod' >/dev/null 2>&1; then
+  echo "error: expected controlPlane.backup.enabled with ReadWriteOncePod to fail" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set workerPool.pdb.enabled=true --set workerPool.pdb.minAvailable=null >/dev/null 2>&1; then
+  echo "error: expected empty workerPool.pdb (both minAvailable and maxUnavailable null) to fail" >&2
+  exit 1
+fi
+
+KATA_MTLS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set kataPool.enabled=true \
+  --set controlPlane.grpcTls.enabled=true \
+  --set controlPlane.grpcTls.certManager.enabled=true \
+  --set controlPlane.grpcTls.certManager.issuerRef.name=sumex-internal-ca \
+  --set workerPool.grpcTls.enabled=true \
+  --set workerPool.grpcTls.certManager.enabled=true \
+  --set workerPool.grpcTls.certManager.issuerRef.name=sumex-internal-ca \
+  --set kataPool.grpcTls.enabled=true \
+  --set kataPool.grpcTls.certManager.enabled=true \
+  --set kataPool.grpcTls.certManager.issuerRef.name=sumex-internal-ca)"
+
+SERVER_ONLY_TLS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set controlPlane.grpcTls.enabled=true \
+  --set controlPlane.grpcTls.existingSecret=cp-tls \
+  --set controlPlane.grpcTls.caFile="" \
+  --set workerPool.grpcTls.enabled=true \
+  --set workerPool.grpcTls.existingSecret=wp-tls \
+  --set workerPool.grpcTls.caFile="")"
+
+python3 - "$KATA_MTLS_YAML" "$SERVER_ONLY_TLS_YAML" <<'PY'
+import sys, yaml
+
+kata_docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+srv_docs = [d for d in yaml.safe_load_all(sys.argv[2]) if d]
+
+def find_doc(docs, kind, name):
+    for d in docs:
+        if d.get("kind") == kind and d.get("metadata", {}).get("name") == name:
+            return d
+    raise AssertionError(f"missing {kind}/{name}")
+
+cp_args = find_doc(kata_docs, "Deployment", "sumex-control-plane")["spec"]["template"]["spec"]["containers"][0]["args"]
+assert "--grpc-tls-domain=sumex-worker.sumex-system.pod.cluster.local" in cp_args, cp_args
+
+w_cert = find_doc(kata_docs, "Certificate", "sumex-worker-grpc-tls")
+assert "*.sumex-system.pod.cluster.local" in w_cert["spec"]["dnsNames"]
+assert "sumex-worker-warm.sumex-system.svc.cluster.local" in w_cert["spec"]["dnsNames"]
+
+k_cert = find_doc(kata_docs, "Certificate", "sumex-kata-grpc-tls")
+assert "*.sumex-system.pod.cluster.local" in k_cert["spec"]["dnsNames"]
+assert "sumex-kata-pool.sumex-system.svc.cluster.local" in k_cert["spec"]["dnsNames"]
+
+kata_pod = find_doc(kata_docs, "SandboxTemplate", "sumex-kata-template")["spec"]["podTemplate"]["spec"]
+kata_args = kata_pod["containers"][0]["args"]
+assert "--grpc-tls-cert=/etc/sumex/tls/tls.crt" in kata_args, kata_args
+assert "--grpc-tls-key=/etc/sumex/tls/tls.key" in kata_args, kata_args
+assert "--grpc-ca-cert=/etc/sumex/tls/ca.crt" in kata_args, kata_args
+kata_vols = {v["name"]: v for v in kata_pod["volumes"]}
+assert kata_vols["grpc-tls"]["secret"] == {"secretName": "sumex-kata-grpc-tls", "defaultMode": 0o440}
+
+srv_cp_args = find_doc(srv_docs, "Deployment", "sumex-control-plane")["spec"]["template"]["spec"]["containers"][0]["args"]
+assert not any(a.startswith("--grpc-ca-cert=") for a in srv_cp_args), srv_cp_args
+srv_w_args = find_doc(srv_docs, "Deployment", "sumex-worker-warm")["spec"]["template"]["spec"]["containers"][0]["args"]
+assert not any(a.startswith("--grpc-ca-cert=") for a in srv_w_args), srv_w_args
+PY
 
 if command -v kubeconform >/dev/null 2>&1; then
   TMP_KUBECONFORM="${TMP_DIR}/rendered.yaml"

@@ -76,6 +76,9 @@ ENV HOME=/var/lib/sumex-worker \
 
 EXPOSE 50052
 
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/50052"]
+
 USER 10001:10001
 
 WORKDIR /var/lib/sumex-worker
