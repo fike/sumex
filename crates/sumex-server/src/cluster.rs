@@ -14,7 +14,7 @@ use sumex_core::cas::unix_now_ms;
 use sumex_core::{CasStore, IsolationTier, Stage, StepSpec, WorkspaceFileIndex};
 use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use tokio::sync::{Notify, Semaphore};
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
 use ulid::Ulid;
@@ -59,6 +59,26 @@ pub fn configure_grpc_endpoint(
     ))
 }
 
+/// Configures a Tonic gRPC `Endpoint` with bounded timeouts/keepalive and optional TLS / mTLS.
+pub fn configure_grpc_endpoint_with_tls(
+    endpoint: &str,
+    rpc_timeout: Duration,
+    client_tls: Option<&ClientTlsConfig>,
+) -> Result<Endpoint> {
+    crate::tls::enforce_tls_endpoint_scheme(endpoint, client_tls.is_some())?;
+    let mut ep = apply_grpc_endpoint_defaults(
+        Endpoint::from_shared(endpoint.to_string())
+            .with_context(|| format!("invalid gRPC endpoint '{endpoint}'"))?,
+        rpc_timeout,
+    );
+    if let Some(tls) = client_tls {
+        ep = ep
+            .tls_config(tls.clone())
+            .with_context(|| format!("apply gRPC TLS config for '{endpoint}'"))?;
+    }
+    Ok(ep)
+}
+
 fn compute_execute_rpc_timeout(step_timeout_ms: u64, overhead: Duration) -> Duration {
     let max_ms = MAX_EXECUTE_RPC_TIMEOUT.as_millis() as u64;
     let step_dur = Duration::from_millis(step_timeout_ms.min(max_ms));
@@ -67,8 +87,9 @@ fn compute_execute_rpc_timeout(step_timeout_ms: u64, overhead: Duration) -> Dura
         .clamp(MIN_EXECUTE_RPC_TIMEOUT, MAX_EXECUTE_RPC_TIMEOUT)
 }
 
-/// Formats an HTTP endpoint URL (`http://<host>:<port>`), bracketing IPv6 literals.
-pub fn format_http_endpoint(host_or_ip: &str, port: u16) -> String {
+/// Formats a gRPC endpoint URL (`http(s)://<host>:<port>`), bracketing IPv6 literals.
+pub fn format_grpc_endpoint(host_or_ip: &str, port: u16, tls_enabled: bool) -> String {
+    let scheme = if tls_enabled { "https" } else { "http" };
     let trimmed = host_or_ip.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -76,18 +97,24 @@ pub fn format_http_endpoint(host_or_ip: &str, port: u16) -> String {
         .unwrap_or(trimmed);
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         let addr = std::net::SocketAddr::new(ip, port);
-        return format!("http://{addr}");
+        return format!("{scheme}://{addr}");
     }
     if unbracketed.contains(':') {
-        format!("http://[{unbracketed}]:{port}")
+        format!("{scheme}://[{unbracketed}]:{port}")
     } else {
-        format!("http://{unbracketed}:{port}")
+        format!("{scheme}://{unbracketed}:{port}")
     }
 }
 
-/// Formats an HTTP endpoint URL from a bound `SocketAddr`, mapping unspecified
+/// Formats an HTTP endpoint URL (`http://<host>:<port>`), bracketing IPv6 literals.
+pub fn format_http_endpoint(host_or_ip: &str, port: u16) -> String {
+    format_grpc_endpoint(host_or_ip, port, false)
+}
+
+/// Formats a gRPC endpoint URL from a bound `SocketAddr`, mapping unspecified
 /// `0.0.0.0` / `::` addresses to loopback (`127.0.0.1` / `[::1]`) and bracketing IPv6.
-pub fn socket_addr_to_http_endpoint(addr: std::net::SocketAddr) -> String {
+pub fn socket_addr_to_grpc_endpoint(addr: std::net::SocketAddr, tls_enabled: bool) -> String {
+    let scheme = if tls_enabled { "https" } else { "http" };
     let resolved = match addr {
         std::net::SocketAddr::V4(v4) if v4.ip().is_unspecified() => std::net::SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -99,7 +126,13 @@ pub fn socket_addr_to_http_endpoint(addr: std::net::SocketAddr) -> String {
         ),
         other => other,
     };
-    format!("http://{resolved}")
+    format!("{scheme}://{resolved}")
+}
+
+/// Formats an HTTP endpoint URL from a bound `SocketAddr`, mapping unspecified
+/// `0.0.0.0` / `::` addresses to loopback (`127.0.0.1` / `[::1]`) and bracketing IPv6.
+pub fn socket_addr_to_http_endpoint(addr: std::net::SocketAddr) -> String {
+    socket_addr_to_grpc_endpoint(addr, false)
 }
 
 fn blob_chunk_wire_len(chunk: &pb::BlobChunk) -> usize {
@@ -1376,6 +1409,7 @@ pub struct WorkerNodeServiceImpl {
         HashMap<String, pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>>,
     >,
     auth_token: Option<String>,
+    grpc_client_tls: Option<ClientTlsConfig>,
 }
 
 impl WorkerNodeServiceImpl {
@@ -1396,11 +1430,17 @@ impl WorkerNodeServiceImpl {
             fetch_lock: tokio::sync::Mutex::new(()),
             control_plane_clients: tokio::sync::Mutex::new(HashMap::new()),
             auth_token: None,
+            grpc_client_tls: None,
         }
     }
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         self.auth_token = token;
+        self
+    }
+
+    pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
+        self.grpc_client_tls = client_tls;
         self
     }
 
@@ -1520,11 +1560,15 @@ impl WorkerNodeServiceImpl {
                 return Ok(c.clone());
             }
         }
-        let channel = configure_grpc_endpoint(endpoint, FETCH_BLOBS_RPC_TIMEOUT)
-            .map_err(|e| Status::invalid_argument(format!("invalid control_plane_endpoint: {e}")))?
-            .connect()
-            .await
-            .map_err(|e| Status::unavailable(format!("connect control plane {endpoint}: {e}")))?;
+        let channel = configure_grpc_endpoint_with_tls(
+            endpoint,
+            FETCH_BLOBS_RPC_TIMEOUT,
+            self.grpc_client_tls.as_ref(),
+        )
+        .map_err(|e| Status::invalid_argument(format!("invalid control_plane_endpoint: {e}")))?
+        .connect()
+        .await
+        .map_err(|e| Status::unavailable(format!("connect control plane {endpoint}: {e}")))?;
         let client = pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -2386,6 +2430,7 @@ pub struct RemoteWorkerPoolRunner {
     pub max_dispatch_attempts: usize,
     pub rpc_timeout_overhead: Duration,
     pub auth_token: Option<String>,
+    grpc_client_tls: Option<ClientTlsConfig>,
     channels: tokio::sync::Mutex<ChannelCache>,
 }
 
@@ -2408,12 +2453,18 @@ impl RemoteWorkerPoolRunner {
             max_dispatch_attempts: 3,
             rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
             auth_token: None,
+            grpc_client_tls: None,
             channels: tokio::sync::Mutex::new(ChannelCache::default()),
         }
     }
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         self.auth_token = token;
+        self
+    }
+
+    pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
+        self.grpc_client_tls = client_tls;
         self
     }
 
@@ -2440,11 +2491,15 @@ impl RemoteWorkerPoolRunner {
         &self,
         endpoint: &str,
     ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
-        let channel = configure_grpc_endpoint(endpoint, MAX_EXECUTE_RPC_TIMEOUT)
-            .map_err(|e| RunnerError::Remote(format!("invalid worker endpoint '{endpoint}': {e}")))?
-            .connect()
-            .await
-            .map_err(|e| RunnerError::Remote(format!("connect worker '{endpoint}': {e}")))?;
+        let channel = configure_grpc_endpoint_with_tls(
+            endpoint,
+            MAX_EXECUTE_RPC_TIMEOUT,
+            self.grpc_client_tls.as_ref(),
+        )
+        .map_err(|e| RunnerError::Remote(format!("invalid worker endpoint '{endpoint}': {e}")))?
+        .connect()
+        .await
+        .map_err(|e| RunnerError::Remote(format!("connect worker '{endpoint}': {e}")))?;
         Ok(
             pb::worker_node_service_client::WorkerNodeServiceClient::new(channel)
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
@@ -2937,6 +2992,7 @@ pub struct K8sSandboxPoolRunner {
     tokens: Arc<K8sTokenProvider>,
     registry: Arc<WorkerRegistry>,
     rpc_timeout_overhead: Duration,
+    grpc_client_tls: Option<ClientTlsConfig>,
 }
 
 impl K8sSandboxPoolRunner {
@@ -2959,7 +3015,13 @@ impl K8sSandboxPoolRunner {
             tokens,
             registry,
             rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
+            grpc_client_tls: None,
         })
+    }
+
+    pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
+        self.grpc_client_tls = client_tls;
+        self
     }
 
     pub fn with_rpc_timeout_overhead(mut self, overhead: Duration) -> Self {
@@ -3156,14 +3218,19 @@ impl K8sSandboxPoolRunner {
         pod_ip: &str,
         rpc_timeout: Duration,
     ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
-        let endpoint = format_http_endpoint(pod_ip, self.cfg.worker_port);
+        let endpoint =
+            format_grpc_endpoint(pod_ip, self.cfg.worker_port, self.grpc_client_tls.is_some());
         let mut last_err = String::new();
         for _ in 0..8 {
-            match configure_grpc_endpoint(&endpoint, rpc_timeout)
-                .map_err(|e| RunnerError::Remote(format!("invalid endpoint {endpoint}: {e}")))?
-                .connect_timeout(Duration::from_secs(3))
-                .connect()
-                .await
+            match configure_grpc_endpoint_with_tls(
+                &endpoint,
+                rpc_timeout,
+                self.grpc_client_tls.as_ref(),
+            )
+            .map_err(|e| RunnerError::Remote(format!("invalid endpoint {endpoint}: {e}")))?
+            .connect_timeout(Duration::from_secs(3))
+            .connect()
+            .await
             {
                 Ok(ch) => {
                     return Ok(

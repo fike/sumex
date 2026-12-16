@@ -7,6 +7,12 @@
 {{- if gt (int64 .Values.controlPlane.replicas) 1 -}}
 {{- fail "controlPlane.replicas must be <= 1 to prevent SQLite WAL and audit.jsonl corruption" -}}
 {{- end -}}
+{{- if and .Values.controlPlane.grpcTls.enabled (not (or .Values.controlPlane.grpcTls.existingSecret .Values.controlPlane.grpcTls.certManager.enabled)) -}}
+{{- fail "controlPlane.grpcTls.enabled requires controlPlane.grpcTls.existingSecret or controlPlane.grpcTls.certManager.enabled" -}}
+{{- end -}}
+{{- if and .Values.controlPlane.grpcTls.enabled .Values.controlPlane.grpcTls.certManager.enabled (empty .Values.controlPlane.grpcTls.certManager.issuerRef.name) -}}
+{{- fail "controlPlane.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -88,6 +94,16 @@ spec:
             - "--eval-endpoint={{ .Values.controlPlane.eval.endpoint }}"
             - "--eval-model={{ .Values.controlPlane.eval.model }}"
             {{- end }}
+            {{- if .Values.controlPlane.grpcTls.enabled }}
+            - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.controlPlane.grpcTls.certFile }}"
+            - "--grpc-tls-key=/etc/sumex/tls/{{ .Values.controlPlane.grpcTls.keyFile }}"
+            {{- if .Values.controlPlane.grpcTls.caFile }}
+            - "--grpc-ca-cert=/etc/sumex/tls/{{ .Values.controlPlane.grpcTls.caFile }}"
+            {{- end }}
+            {{- if .Values.controlPlane.grpcTls.domainName }}
+            - "--grpc-tls-domain={{ .Values.controlPlane.grpcTls.domainName }}"
+            {{- end }}
+            {{- end }}
           env:
             - name: TMPDIR
               value: /tmp
@@ -147,6 +163,11 @@ spec:
               mountPath: /etc/sumex/github-app
               readOnly: true
             {{- end }}
+            {{- if .Values.controlPlane.grpcTls.enabled }}
+            - name: grpc-tls
+              mountPath: /etc/sumex/tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: cas-data
           {{- if .Values.controlPlane.persistence.enabled }}
@@ -166,6 +187,12 @@ spec:
             items:
               - key: {{ .Values.controlPlane.github.appPrivateKeyKey }}
                 path: {{ .Values.controlPlane.github.appPrivateKeyKey }}
+        {{- end }}
+        {{- if .Values.controlPlane.grpcTls.enabled }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ include "sumex.controlPlaneGrpcTlsSecret" . }}
+            defaultMode: 0440
         {{- end }}
       {{- with .Values.controlPlane.nodeSelector }}
       nodeSelector:

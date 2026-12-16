@@ -20,7 +20,8 @@ use sumex_server::github::{GitHubAppAuth, GitHubConfig, GitHubPoller};
 use sumex_server::grpc::ControlPlaneService;
 use sumex_server::mcp;
 use sumex_server::scheduler::PipelineScheduler;
-use tonic::transport::Server;
+use sumex_server::tls::GrpcTlsOptions;
+use tonic::transport::{ClientTlsConfig, Server, ServerTlsConfig};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -295,6 +296,22 @@ struct Args {
         default_value_t = false
     )]
     hybrid_queue_for_autoscaler: bool,
+
+    /// Optional PEM certificate file enabling TLS (or mTLS with `--grpc-ca-cert`) on gRPC listeners and cluster peers
+    #[arg(long, env = "SUMEX_GRPC_TLS_CERT")]
+    grpc_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key file matching `--grpc-tls-cert`
+    #[arg(long, env = "SUMEX_GRPC_TLS_KEY")]
+    grpc_tls_key: Option<PathBuf>,
+
+    /// Optional PEM CA certificate file to verify worker/CLI mTLS client certs and peer gRPC endpoints
+    #[arg(long, env = "SUMEX_GRPC_CA_CERT")]
+    grpc_ca_cert: Option<PathBuf>,
+
+    /// Optional TLS server SAN domain override when connecting to remote workers
+    #[arg(long, env = "SUMEX_GRPC_TLS_DOMAIN")]
+    grpc_tls_domain: Option<String>,
 }
 
 fn build_policy_engine(args: &Args) -> PolicyEngine {
@@ -317,13 +334,40 @@ fn build_policy_engine(args: &Args) -> PolicyEngine {
     policy
 }
 
-fn default_advertise_url(explicit: Option<String>, grpc_addr: SocketAddr) -> String {
+fn default_advertise_url_with_tls(
+    explicit: Option<String>,
+    grpc_addr: SocketAddr,
+    tls_enabled: bool,
+) -> String {
     if let Some(url) = explicit
         && !url.trim().is_empty()
     {
         return url;
     }
-    sumex_server::cluster::socket_addr_to_http_endpoint(grpc_addr)
+    sumex_server::cluster::socket_addr_to_grpc_endpoint(grpc_addr, tls_enabled)
+}
+
+#[cfg(test)]
+fn default_advertise_url(explicit: Option<String>, grpc_addr: SocketAddr) -> String {
+    default_advertise_url_with_tls(explicit, grpc_addr, false)
+}
+
+fn grpc_tls_options(args: &Args) -> GrpcTlsOptions {
+    GrpcTlsOptions {
+        cert_path: args.grpc_tls_cert.clone(),
+        key_path: args.grpc_tls_key.clone(),
+        ca_cert_path: args.grpc_ca_cert.clone(),
+        domain_name: args.grpc_tls_domain.clone(),
+    }
+}
+
+fn build_grpc_tls_configs(
+    args: &Args,
+) -> Result<(Option<ServerTlsConfig>, Option<ClientTlsConfig>)> {
+    let opts = grpc_tls_options(args);
+    let server_tls = opts.build_server_tls_config()?;
+    let client_tls = opts.build_client_tls_config()?;
+    Ok((server_tls, client_tls))
 }
 
 fn should_expose_worker_registry(runner: &RunnerBackend) -> bool {
@@ -333,10 +377,11 @@ fn should_expose_worker_registry(runner: &RunnerBackend) -> bool {
     )
 }
 
-fn build_optional_k8s_runner(
+fn build_optional_k8s_runner_with_tls(
     args: &Args,
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
+    grpc_client_tls: Option<ClientTlsConfig>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
     let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
         (Some(api_url), Some(warm_pool)) => {
@@ -402,8 +447,18 @@ fn build_optional_k8s_runner(
             worker_auth_token: args.auth_token.clone(),
         },
         registry.clone(),
-    )?;
+    )?
+    .with_grpc_tls(grpc_client_tls);
     Ok(Some(Arc::new(k8s_runner)))
+}
+
+#[cfg(test)]
+fn build_optional_k8s_runner(
+    args: &Args,
+    advertise_url: &str,
+    registry: &Arc<WorkerRegistry>,
+) -> Result<Option<Arc<dyn SandboxRunner>>> {
+    build_optional_k8s_runner_with_tls(args, advertise_url, registry, None)
 }
 
 fn build_secret_vault(args: &Args) -> Result<SecretVault> {
@@ -493,6 +548,8 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
+    let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
+    let grpc_tls_enabled = grpc_server_tls.is_some();
     let app_auth = load_github_app_auth(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
@@ -508,8 +565,15 @@ async fn main() -> Result<()> {
 
     let cluster_enabled = should_expose_worker_registry(&args.runner);
     let worker_registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
-    let advertise_url =
-        default_advertise_url(args.control_plane_advertise_url.clone(), args.grpc_addr);
+    let advertise_url = default_advertise_url_with_tls(
+        args.control_plane_advertise_url.clone(),
+        args.grpc_addr,
+        grpc_tls_enabled,
+    );
+    sumex_server::tls::enforce_tls_endpoint_scheme(
+        &advertise_url,
+        grpc_tls_enabled || grpc_client_tls.is_some(),
+    )?;
 
     let runner: Arc<dyn SandboxRunner> = match args.runner {
         RunnerBackend::Local => Arc::new(LocalIsolatedRunner),
@@ -534,10 +598,15 @@ async fn main() -> Result<()> {
                     args.cluster_pool.clone(),
                     advertise_url.clone(),
                 )
-                .with_auth_token(args.auth_token.clone()),
+                .with_auth_token(args.auth_token.clone())
+                .with_grpc_tls(grpc_client_tls.clone()),
             );
-            let ephemeral_pool =
-                build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?;
+            let ephemeral_pool = build_optional_k8s_runner_with_tls(
+                &args,
+                &advertise_url,
+                &worker_registry,
+                grpc_client_tls.clone(),
+            )?;
             Arc::new(TieredClusterRunner::new(warm_pool, ephemeral_pool))
         }
         RunnerBackend::Hybrid => {
@@ -565,10 +634,15 @@ async fn main() -> Result<()> {
                     args.cluster_pool.clone(),
                     advertise_url.clone(),
                 )
-                .with_auth_token(args.auth_token.clone()),
+                .with_auth_token(args.auth_token.clone())
+                .with_grpc_tls(grpc_client_tls.clone()),
             );
-            let ephemeral_pool_b =
-                build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?;
+            let ephemeral_pool_b = build_optional_k8s_runner_with_tls(
+                &args,
+                &advertise_url,
+                &worker_registry,
+                grpc_client_tls.clone(),
+            )?;
             Arc::new(HybridSpilloverRunner::new(
                 local_runner,
                 remote_pool_a,
@@ -582,11 +656,13 @@ async fn main() -> Result<()> {
                 },
             ))
         }
-        RunnerBackend::K8sSandbox => {
-            build_optional_k8s_runner(&args, &advertise_url, &worker_registry)?.context(
-                "--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox",
-            )?
-        }
+        RunnerBackend::K8sSandbox => build_optional_k8s_runner_with_tls(
+            &args,
+            &advertise_url,
+            &worker_registry,
+            grpc_client_tls,
+        )?
+        .context("--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox")?,
     };
 
     let policy = build_policy_engine(&args);
@@ -665,6 +741,7 @@ async fn main() -> Result<()> {
 
     info!(
         grpc_addr = %args.grpc_addr,
+        grpc_tls_enabled = grpc_tls_enabled,
         http_addr = %args.http_addr,
         runner = runner.backend_name(),
         eval_enabled = args.eval_endpoint.is_some(),
@@ -687,7 +764,13 @@ async fn main() -> Result<()> {
     });
 
     let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
-    let grpc_fut = Server::builder()
+    let mut grpc_builder = Server::builder();
+    if let Some(tls) = grpc_server_tls {
+        grpc_builder = grpc_builder
+            .tls_config(tls)
+            .context("configure gRPC TLS on sumex-server")?;
+    }
+    let grpc_fut = grpc_builder
         .add_service(grpc_service)
         .add_optional_service(worker_registry_service)
         .serve_with_incoming_shutdown(grpc_incoming, async move {
@@ -1093,5 +1176,36 @@ mod tests {
             with_otlp.otlp_endpoint.as_deref(),
             Some("http://127.0.0.1:4318")
         );
+    }
+
+    #[test]
+    fn issue_123_parses_and_validates_grpc_tls_flags() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert!(!grpc_tls_options(&defaults).is_enabled());
+        let (srv, cli) = build_grpc_tls_configs(&defaults).unwrap();
+        assert!(srv.is_none());
+        assert!(cli.is_none());
+        assert_eq!(
+            default_advertise_url_with_tls(None, "0.0.0.0:50051".parse().unwrap(), true),
+            "https://127.0.0.1:50051"
+        );
+
+        let partial =
+            Args::try_parse_from(["sumex-server", "--grpc-tls-cert", "/tmp/srv.crt"]).unwrap();
+        assert!(build_grpc_tls_configs(&partial).is_err());
+
+        let parsed = Args::try_parse_from([
+            "sumex-server",
+            "--grpc-tls-cert",
+            "/tmp/srv.crt",
+            "--grpc-tls-key",
+            "/tmp/srv.key",
+            "--grpc-ca-cert",
+            "/tmp/ca.crt",
+            "--grpc-tls-domain",
+            "worker.sumex.svc",
+        ])
+        .unwrap();
+        assert_eq!(parsed.grpc_tls_domain.as_deref(), Some("worker.sumex.svc"));
     }
 }

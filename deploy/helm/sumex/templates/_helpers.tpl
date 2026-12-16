@@ -66,5 +66,20 @@ Render container image reference (digest takes precedence over tag).
 Control Plane internal gRPC URL inside the cluster.
 */}}
 {{- define "sumex.controlPlaneGrpcUrl" -}}
-{{- printf "http://%s-control-plane.%s.svc.cluster.local:%d" (include "sumex.fullname" .) .Release.Namespace (int64 .Values.controlPlane.service.grpcPort) -}}
+{{- $scheme := ternary "https" "http" .Values.controlPlane.grpcTls.enabled -}}
+{{- printf "%s://%s-control-plane.%s.svc.cluster.local:%d" $scheme (include "sumex.fullname" .) .Release.Namespace (int64 .Values.controlPlane.service.grpcPort) -}}
+{{- end }}
+
+{{/*
+Control Plane gRPC TLS Secret name (explicit or cert-manager generated).
+*/}}
+{{- define "sumex.controlPlaneGrpcTlsSecret" -}}
+{{- default (printf "%s-cp-grpc-tls" (include "sumex.fullname" .)) .Values.controlPlane.grpcTls.existingSecret -}}
+{{- end }}
+
+{{/*
+Worker Pool gRPC TLS Secret name (explicit or cert-manager generated).
+*/}}
+{{- define "sumex.workerGrpcTlsSecret" -}}
+{{- default (printf "%s-worker-grpc-tls" (include "sumex.fullname" .)) .Values.workerPool.grpcTls.existingSecret -}}
 {{- end }}

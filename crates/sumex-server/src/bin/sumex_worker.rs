@@ -11,7 +11,8 @@ use sumex_runner::{
 };
 use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
 use sumex_server::engine::pb;
-use tonic::transport::{Endpoint, Server};
+use sumex_server::tls::GrpcTlsOptions;
+use tonic::transport::{ClientTlsConfig, Server};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use ulid::Ulid;
@@ -128,6 +129,22 @@ struct Args {
     /// Optional Bearer token authenticating Control Plane <-> Worker gRPC RPCs
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     auth_token: Option<String>,
+
+    /// Optional PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on WorkerNodeService and peer clients
+    #[arg(long, env = "SUMEX_GRPC_TLS_CERT")]
+    grpc_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key matching `--grpc-tls-cert`
+    #[arg(long, env = "SUMEX_GRPC_TLS_KEY")]
+    grpc_tls_key: Option<PathBuf>,
+
+    /// Optional PEM CA certificate verifying Control Plane peer identity and mTLS clients
+    #[arg(long, env = "SUMEX_GRPC_CA_CERT")]
+    grpc_ca_cert: Option<PathBuf>,
+
+    /// Optional TLS server SAN domain override when connecting to the Control Plane
+    #[arg(long, env = "SUMEX_GRPC_TLS_DOMAIN")]
+    grpc_tls_domain: Option<String>,
 }
 
 fn resolve_worker_id(explicit: Option<String>) -> String {
@@ -144,10 +161,11 @@ fn resolve_worker_id(explicit: Option<String>) -> String {
     format!("worker-{}", Ulid::generate().to_string().to_lowercase())
 }
 
-fn resolve_advertise_endpoint_with_pod_ip(
+fn resolve_advertise_endpoint_with_pod_ip_and_tls(
     explicit: Option<String>,
     pod_ip: Option<String>,
     listen_addr: SocketAddr,
+    tls_enabled: bool,
 ) -> String {
     if let Some(ep) = explicit
         && !ep.trim().is_empty()
@@ -157,23 +175,72 @@ fn resolve_advertise_endpoint_with_pod_ip(
     if let Some(pod_ip) = pod_ip
         && !pod_ip.trim().is_empty()
     {
-        return sumex_server::cluster::format_http_endpoint(&pod_ip, listen_addr.port());
+        return sumex_server::cluster::format_grpc_endpoint(
+            &pod_ip,
+            listen_addr.port(),
+            tls_enabled,
+        );
     }
-    sumex_server::cluster::socket_addr_to_http_endpoint(listen_addr)
+    sumex_server::cluster::socket_addr_to_grpc_endpoint(listen_addr, tls_enabled)
 }
 
-fn resolve_advertise_endpoint(explicit: Option<String>, listen_addr: SocketAddr) -> String {
-    resolve_advertise_endpoint_with_pod_ip(explicit, std::env::var("POD_IP").ok(), listen_addr)
+#[cfg(test)]
+fn resolve_advertise_endpoint_with_pod_ip(
+    explicit: Option<String>,
+    pod_ip: Option<String>,
+    listen_addr: SocketAddr,
+) -> String {
+    resolve_advertise_endpoint_with_pod_ip_and_tls(explicit, pod_ip, listen_addr, false)
 }
 
+fn resolve_advertise_endpoint(
+    explicit: Option<String>,
+    listen_addr: SocketAddr,
+    tls_enabled: bool,
+) -> String {
+    resolve_advertise_endpoint_with_pod_ip_and_tls(
+        explicit,
+        std::env::var("POD_IP").ok(),
+        listen_addr,
+        tls_enabled,
+    )
+}
+
+fn worker_grpc_tls_options(args: &Args) -> GrpcTlsOptions {
+    GrpcTlsOptions {
+        cert_path: args.grpc_tls_cert.clone(),
+        key_path: args.grpc_tls_key.clone(),
+        ca_cert_path: args.grpc_ca_cert.clone(),
+        domain_name: args.grpc_tls_domain.clone(),
+    }
+}
+
+async fn connect_registry_client_with_options(
+    url: &str,
+    rpc_timeout: Duration,
+    client_tls: Option<&ClientTlsConfig>,
+) -> Result<
+    pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
+> {
+    let channel =
+        sumex_server::cluster::configure_grpc_endpoint_with_tls(url, rpc_timeout, client_tls)?
+            .connect()
+            .await?;
+    Ok(
+        pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+    )
+}
+
+#[cfg(test)]
 async fn connect_registry_client_with_timeout(
     url: &str,
     rpc_timeout: Duration,
 ) -> Result<
     pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
 > {
-    let endpoint = Endpoint::from_shared(url.to_string())?;
-    let channel = sumex_server::cluster::apply_grpc_endpoint_defaults(endpoint, rpc_timeout)
+    let channel = sumex_server::cluster::configure_grpc_endpoint(url, rpc_timeout)?
         .connect()
         .await?;
     Ok(
@@ -185,10 +252,11 @@ async fn connect_registry_client_with_timeout(
 
 async fn connect_registry_client(
     url: &str,
+    client_tls: Option<&ClientTlsConfig>,
 ) -> Result<
     pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
 > {
-    connect_registry_client_with_timeout(url, Duration::from_secs(15)).await
+    connect_registry_client_with_options(url, Duration::from_secs(15), client_tls).await
 }
 
 async fn register_with_retry(
@@ -196,6 +264,7 @@ async fn register_with_retry(
     req: &pb::RegisterWorkerRequest,
     node: &WorkerNodeServiceImpl,
     auth_token: Option<&str>,
+    client_tls: Option<&ClientTlsConfig>,
 ) -> Option<
     pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
 > {
@@ -205,7 +274,7 @@ async fn register_with_retry(
             return None;
         }
         attempt = attempt.saturating_add(1);
-        match connect_registry_client(cp_url).await {
+        match connect_registry_client(cp_url, client_tls).await {
             Ok(mut client) => {
                 match sumex_server::cluster::with_bearer_auth(req.clone(), auth_token) {
                     Ok(auth_req) => match client.register_worker(auth_req).await {
@@ -366,8 +435,21 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let tls_opts = worker_grpc_tls_options(&args);
+    let grpc_server_tls = tls_opts.build_server_tls_config()?;
+    let grpc_client_tls = tls_opts.build_client_tls_config()?;
+    let tls_enabled = grpc_server_tls.is_some();
+
     let worker_id = resolve_worker_id(args.worker_id);
-    let advertise_endpoint = resolve_advertise_endpoint(args.advertise_endpoint, args.listen_addr);
+    let advertise_endpoint =
+        resolve_advertise_endpoint(args.advertise_endpoint, args.listen_addr, tls_enabled);
+    sumex_server::tls::enforce_tls_endpoint_scheme(
+        &advertise_endpoint,
+        tls_enabled || grpc_client_tls.is_some(),
+    )?;
+    if let Some(ref cp_url) = args.control_plane_url {
+        sumex_server::tls::enforce_tls_endpoint_scheme(cp_url, grpc_client_tls.is_some())?;
+    }
     let l1_cas = Arc::new(
         L1CasStore::open(&args.data_dir)
             .with_context(|| format!("open L1 CAS at {}", args.data_dir.display()))?,
@@ -418,7 +500,8 @@ async fn main() -> Result<()> {
             l1_cas.clone(),
             args.max_slots,
         )
-        .with_auth_token(args.auth_token.clone()),
+        .with_auth_token(args.auth_token.clone())
+        .with_grpc_tls(grpc_client_tls.clone()),
     );
 
     let grpc_svc =
@@ -433,6 +516,7 @@ async fn main() -> Result<()> {
         worker_id = %worker_id,
         listen_addr = %args.listen_addr,
         advertise_endpoint = %advertise_endpoint,
+        grpc_tls_enabled = tls_enabled,
         pool = %args.pool,
         backend = %backend_name,
         max_slots = args.max_slots,
@@ -459,12 +543,19 @@ async fn main() -> Result<()> {
         let hb_secs = args.heartbeat_secs.max(1);
         let reg_req = register_req.clone();
         let auth_tok = args.auth_token.clone();
+        let client_tls = grpc_client_tls.clone();
 
         tokio::spawn(async move {
             // Brief yield so gRPC server binds before Control Plane dispatches to it.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let Some(mut client) =
-                register_with_retry(&cp_url, &reg_req, &node, auth_tok.as_deref()).await
+            let Some(mut client) = register_with_retry(
+                &cp_url,
+                &reg_req,
+                &node,
+                auth_tok.as_deref(),
+                client_tls.as_ref(),
+            )
+            .await
             else {
                 return;
             };
@@ -490,9 +581,14 @@ async fn main() -> Result<()> {
                         if node.is_draining() {
                             break;
                         }
-                        let Some(new_client) =
-                            register_with_retry(&cp_url, &reg_req, &node, auth_tok.as_deref())
-                                .await
+                        let Some(new_client) = register_with_retry(
+                            &cp_url,
+                            &reg_req,
+                            &node,
+                            auth_tok.as_deref(),
+                            client_tls.as_ref(),
+                        )
+                        .await
                         else {
                             break;
                         };
@@ -506,7 +602,13 @@ async fn main() -> Result<()> {
     let drain_timeout = Duration::from_secs(args.drain_timeout_secs);
     let cp_down = args.control_plane_url;
     let node_down = node_svc;
-    Server::builder()
+    let mut builder = Server::builder();
+    if let Some(tls) = grpc_server_tls {
+        builder = builder
+            .tls_config(tls)
+            .context("configure gRPC TLS on sumex-worker")?;
+    }
+    builder
         .add_service(grpc_svc)
         .serve_with_shutdown(args.listen_addr, async move {
             shutdown_signal().await;
@@ -534,12 +636,26 @@ mod tests {
         assert_eq!(
             resolve_advertise_endpoint(
                 Some("http://10.0.0.5:50052".into()),
-                "0.0.0.0:50052".parse().unwrap()
+                "0.0.0.0:50052".parse().unwrap(),
+                false,
             ),
             "http://10.0.0.5:50052"
         );
-        let fallback = resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap());
+        let fallback = resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap(), false);
         assert!(fallback.ends_with(":50059"));
+        assert_eq!(
+            resolve_advertise_endpoint(None, "127.0.0.1:50059".parse().unwrap(), true),
+            "https://127.0.0.1:50059"
+        );
+        assert_eq!(
+            resolve_advertise_endpoint_with_pod_ip_and_tls(
+                None,
+                Some("10.42.0.8".into()),
+                "0.0.0.0:50052".parse().unwrap(),
+                true,
+            ),
+            "https://10.42.0.8:50052"
+        );
         assert_eq!(
             resolve_advertise_endpoint_with_pod_ip(None, None, "[::]:50059".parse().unwrap()),
             "http://[::1]:50059"
@@ -796,7 +912,7 @@ mod tests {
         assert!(res.unwrap().is_err());
 
         // Also verify default connect_registry_client works cleanly (e.g. heartbeat).
-        let mut default_client = connect_registry_client(&url).await.unwrap();
+        let mut default_client = connect_registry_client(&url, None).await.unwrap();
         let hb = default_client
             .heartbeat(pb::HeartbeatRequest::default())
             .await
@@ -817,7 +933,7 @@ mod tests {
                     .serve_with_incoming(incoming)
                     .await;
             });
-            let mut v6_client = connect_registry_client(&v6_url).await.unwrap();
+            let mut v6_client = connect_registry_client(&v6_url, None).await.unwrap();
             let v6_hb = v6_client
                 .heartbeat(pb::HeartbeatRequest::default())
                 .await
@@ -825,5 +941,25 @@ mod tests {
                 .into_inner();
             assert!(v6_hb.ok);
         }
+    }
+
+    #[test]
+    fn parses_worker_grpc_tls_flags() {
+        let parsed = Args::try_parse_from([
+            "sumex-worker",
+            "--grpc-tls-cert",
+            "/tmp/w.crt",
+            "--grpc-tls-key",
+            "/tmp/w.key",
+            "--grpc-ca-cert",
+            "/tmp/ca.crt",
+            "--grpc-tls-domain",
+            "control-plane.sumex.svc",
+        ])
+        .unwrap();
+        let opts = worker_grpc_tls_options(&parsed);
+        assert!(opts.is_enabled());
+        assert!(opts.has_identity());
+        assert_eq!(opts.domain_name.as_deref(), Some("control-plane.sumex.svc"));
     }
 }

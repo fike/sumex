@@ -1,0 +1,62 @@
+{{- if and .Values.controlPlane.grpcTls.enabled .Values.controlPlane.grpcTls.certManager.enabled -}}
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "sumex.fullname" . }}-cp-grpc-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+spec:
+  secretName: {{ include "sumex.controlPlaneGrpcTlsSecret" . }}
+  duration: {{ .Values.controlPlane.grpcTls.certManager.duration | quote }}
+  renewBefore: {{ .Values.controlPlane.grpcTls.certManager.renewBefore | quote }}
+  usages:
+    - server auth
+    - client auth
+  issuerRef:
+    name: {{ .Values.controlPlane.grpcTls.certManager.issuerRef.name | quote }}
+    kind: {{ .Values.controlPlane.grpcTls.certManager.issuerRef.kind | quote }}
+    group: {{ .Values.controlPlane.grpcTls.certManager.issuerRef.group | quote }}
+  dnsNames:
+    {{- if .Values.controlPlane.grpcTls.certManager.dnsNames }}
+    {{- toYaml .Values.controlPlane.grpcTls.certManager.dnsNames | nindent 4 }}
+    {{- else }}
+    - {{ printf "%s-control-plane" (include "sumex.fullname" .) | quote }}
+    - {{ printf "%s-control-plane.%s.svc" (include "sumex.fullname" .) .Release.Namespace | quote }}
+    - {{ printf "%s-control-plane.%s.svc.cluster.local" (include "sumex.fullname" .) .Release.Namespace | quote }}
+    {{- end }}
+{{- end }}
+{{- if and .Values.workerPool.enabled .Values.workerPool.grpcTls.enabled .Values.workerPool.grpcTls.certManager.enabled -}}
+---
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "sumex.fullname" . }}-worker-grpc-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+spec:
+  secretName: {{ include "sumex.workerGrpcTlsSecret" . }}
+  duration: {{ .Values.workerPool.grpcTls.certManager.duration | quote }}
+  renewBefore: {{ .Values.workerPool.grpcTls.certManager.renewBefore | quote }}
+  usages:
+    - server auth
+    - client auth
+  issuerRef:
+    name: {{ .Values.workerPool.grpcTls.certManager.issuerRef.name | quote }}
+    kind: {{ .Values.workerPool.grpcTls.certManager.issuerRef.kind | quote }}
+    group: {{ .Values.workerPool.grpcTls.certManager.issuerRef.group | quote }}
+  dnsNames:
+    {{- if .Values.workerPool.grpcTls.certManager.dnsNames }}
+    {{- toYaml .Values.workerPool.grpcTls.certManager.dnsNames | nindent 4 }}
+    {{- else }}
+    - {{ printf "%s-worker-%s" (include "sumex.fullname" .) .Values.workerPool.pool | quote }}
+    - {{ printf "*.%s.pod.%s" .Release.Namespace .Values.workerPool.pool | quote }}
+    {{- end }}
+{{- end }}

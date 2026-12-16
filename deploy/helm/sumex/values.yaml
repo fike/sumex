@@ -59,6 +59,51 @@ controlPlane:
     httpPort: 8080
     annotations: {}
 
+  grpcTls:
+    enabled: false
+    existingSecret: ""
+    certFile: tls.crt
+    keyFile: tls.key
+    caFile: ca.crt
+    domainName: ""
+    certManager:
+      enabled: false
+      issuerRef:
+        name: ""
+        kind: ClusterIssuer
+        group: cert-manager.io
+      dnsNames: []
+      duration: 2160h
+      renewBefore: 360h
+
+  metrics:
+    serviceMonitor:
+      enabled: false
+      interval: 30s
+      scrapeTimeout: 10s
+      path: /metrics
+      scheme: http
+      additionalLabels: {}
+      relabelings: []
+      metricRelabelings: []
+
+  backup:
+    enabled: false
+    schedule: "0 3 * * *"
+    concurrencyPolicy: Forbid
+    successfulJobsHistoryLimit: 3
+    failedJobsHistoryLimit: 3
+    retentionCount: 7
+    destinationClaim: ""
+    destinationPath: /backups
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
   ingress:
     enabled: false
     className: ""
@@ -125,7 +170,24 @@ workerPool:
   shareCargoTarget: false
   cacheSizeLimit: 10Gi
   tmpSizeLimit: 2Gi
+  grpcTls:
+    enabled: false
+    existingSecret: ""
+    certFile: tls.crt
+    keyFile: tls.key
+    caFile: ca.crt
+    domainName: ""
+    certManager:
+      enabled: false
+      issuerRef:
+        name: ""
+        kind: ClusterIssuer
+        group: cert-manager.io
+      dnsNames: []
+      duration: 2160h
+      renewBefore: 360h
   extraEnv: []
+  extraInitContainers: []
   extraVolumes: []
   extraVolumeMounts: []
 

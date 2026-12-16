@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tonic::Request;
 use tonic::metadata::MetadataValue;
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 pub mod pb {
     tonic::include_proto!("sumex.v1");
@@ -23,8 +24,43 @@ struct Cli {
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     token: Option<String>,
 
+    /// Optional PEM CA certificate verifying `sumex-server` gRPC TLS
+    #[arg(long, env = "SUMEX_GRPC_CA_CERT")]
+    grpc_ca_cert: Option<PathBuf>,
+
+    /// Optional PEM client certificate for gRPC mutual TLS (mTLS)
+    #[arg(long, env = "SUMEX_GRPC_TLS_CERT")]
+    grpc_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM client private key matching `--grpc-tls-cert`
+    #[arg(long, env = "SUMEX_GRPC_TLS_KEY")]
+    grpc_tls_key: Option<PathBuf>,
+
+    /// Optional TLS server SAN domain override when connecting to `sumex-server`
+    #[arg(long, env = "SUMEX_GRPC_TLS_DOMAIN")]
+    grpc_tls_domain: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CliGrpcTlsOptions {
+    ca_cert_path: Option<PathBuf>,
+    cert_path: Option<PathBuf>,
+    key_path: Option<PathBuf>,
+    domain_name: Option<String>,
+}
+
+impl Cli {
+    fn grpc_tls_options(&self) -> CliGrpcTlsOptions {
+        CliGrpcTlsOptions {
+            ca_cert_path: self.grpc_ca_cert.clone(),
+            cert_path: self.grpc_tls_cert.clone(),
+            key_path: self.grpc_tls_key.clone(),
+            domain_name: self.grpc_tls_domain.clone(),
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -74,6 +110,9 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let server_url = cli.server.clone();
+    let tls_opts = cli.grpc_tls_options();
+    let auth_token = cli.token.clone();
 
     match cli.command {
         Commands::Init { agents, force } => {
@@ -110,13 +149,10 @@ async fn main() -> Result<()> {
             let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
             let patch = collect_workspace_patch(&repo_root)?;
 
-            let mut client =
-                pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
-                    .await
-                    .with_context(|| format!("failed to connect to {}", cli.server))?;
+            let mut client = connect_control_plane(&server_url, &tls_opts).await?;
 
             let mut req = build_submit_patch_request(repo, patch, step, stage);
-            attach_auth(&mut req, cli.token.as_deref())?;
+            attach_auth(&mut req, auth_token.as_deref())?;
 
             let resp = client.submit_patch(req).await?.into_inner();
             if tui {
@@ -146,21 +182,19 @@ async fn main() -> Result<()> {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
             let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
-            // Validate static auth token formatting upfront before entering the watch loop.
-            attach_auth(&mut Request::new(()), cli.token.as_deref())?;
+            // Validate static auth token and TLS config upfront before entering the watch loop.
+            attach_auth(&mut Request::new(()), auth_token.as_deref())?;
+            let _ = build_cli_endpoint(&server_url, &tls_opts)?;
             println!("Watching {} (polling every {}ms)...", repo, interval_ms);
             let mut last_sig = String::new();
             loop {
                 if let Some(outcome) =
                     watch_once(&repo_root, &repo, &step, &stage, &mut last_sig, |raw_req| {
-                        let server = cli.server.clone();
-                        let token = cli.token.clone();
+                        let server = server_url.clone();
+                        let token = auth_token.clone();
+                        let tls_opts = tls_opts.clone();
                         async move {
-                            let mut client = pb::control_plane_client::ControlPlaneClient::connect(
-                                server.clone(),
-                            )
-                            .await
-                            .with_context(|| format!("failed to connect to {server}"))?;
+                            let mut client = connect_control_plane(&server, &tls_opts).await?;
                             let mut req = Request::new(raw_req);
                             attach_auth(&mut req, token.as_deref())?;
                             Ok(client.submit_patch(req).await?.into_inner())
@@ -177,12 +211,9 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Status { run_id } => {
-            let mut client =
-                pb::control_plane_client::ControlPlaneClient::connect(cli.server.clone())
-                    .await
-                    .with_context(|| format!("failed to connect to {}", cli.server))?;
+            let mut client = connect_control_plane(&server_url, &tls_opts).await?;
             let mut req = Request::new(pb::GetRunStatusRequest { run_id });
-            attach_auth(&mut req, cli.token.as_deref())?;
+            attach_auth(&mut req, auth_token.as_deref())?;
             let resp = client.get_run_status(req).await?.into_inner();
             print!("{}", format_status_summary(&resp));
         }
@@ -227,6 +258,76 @@ fn attach_auth<T>(req: &mut Request<T>, token: Option<&str>) -> Result<()> {
         req.metadata_mut().insert("authorization", val);
     }
     Ok(())
+}
+
+fn read_non_empty_pem(path: &Path, label: &str) -> Result<Vec<u8>> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("read {label} at {}", path.display()))?;
+    anyhow::ensure!(
+        !bytes.iter().all(|b| b.is_ascii_whitespace()),
+        "{label} at {} is empty",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+fn build_cli_endpoint(server: &str, tls_opts: &CliGrpcTlsOptions) -> Result<Endpoint> {
+    match (&tls_opts.cert_path, &tls_opts.key_path) {
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--grpc-tls-cert and --grpc-tls-key must be provided together")
+        }
+        _ => {}
+    }
+    let trimmed_domain = tls_opts
+        .domain_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_tls_flags =
+        tls_opts.ca_cert_path.is_some() || tls_opts.cert_path.is_some() || trimmed_domain.is_some();
+    let lower = server.trim().to_ascii_lowercase();
+    let is_https = lower.starts_with("https://");
+    if has_tls_flags && !is_https {
+        anyhow::bail!(
+            "plaintext gRPC server '{server}' rejected while TLS/mTLS flags are set; use https://"
+        );
+    }
+
+    let mut endpoint = Endpoint::from_shared(server.to_string())
+        .with_context(|| format!("invalid server URL '{server}'"))?;
+    if is_https || has_tls_flags {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut tls = ClientTlsConfig::new();
+        if let Some(ca_path) = &tls_opts.ca_cert_path {
+            let ca = read_non_empty_pem(ca_path, "gRPC CA certificate")?;
+            tls = tls.ca_certificate(Certificate::from_pem(ca));
+        } else {
+            tls = tls.with_webpki_roots();
+        }
+        if let (Some(cert_path), Some(key_path)) = (&tls_opts.cert_path, &tls_opts.key_path) {
+            let cert = read_non_empty_pem(cert_path, "gRPC client certificate")?;
+            let key = read_non_empty_pem(key_path, "gRPC client private key")?;
+            tls = tls.identity(Identity::from_pem(cert, key));
+        }
+        if let Some(domain) = trimmed_domain {
+            tls = tls.domain_name(domain.to_string());
+        }
+        endpoint = endpoint
+            .tls_config(tls)
+            .with_context(|| format!("configure TLS for '{server}'"))?;
+    }
+    Ok(endpoint)
+}
+
+async fn connect_control_plane(
+    server: &str,
+    tls_opts: &CliGrpcTlsOptions,
+) -> Result<pb::control_plane_client::ControlPlaneClient<tonic::transport::Channel>> {
+    let channel = build_cli_endpoint(server, tls_opts)?
+        .connect()
+        .await
+        .with_context(|| format!("failed to connect to {server}"))?;
+    Ok(pb::control_plane_client::ControlPlaneClient::new(channel))
 }
 
 const MAX_UNTRACKED_FILE_BYTES: u64 = 1024 * 1024;
@@ -1042,5 +1143,160 @@ mod tests {
         assert!(!is_safe_untracked_rel_path(".sumex-data-self/cas.db"));
         assert!(!is_safe_untracked_rel_path("target/debug/x"));
         assert!(is_safe_untracked_rel_path("src/target_utils.rs"));
+    }
+
+    #[tokio::test]
+    async fn parses_tls_flags_and_completes_mtls_handshake_with_server() {
+        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+        use rustls::pki_types::CertificateDer;
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut srv_params =
+            CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+        let mut cli_params = CertificateParams::new(vec!["sumex-cli".into()]).unwrap();
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_key = KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("cli.crt");
+        let key_path = dir.path().join("cli.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&cert_path, cli_cert.pem()).unwrap();
+        std::fs::write(&key_path, cli_key.serialize_pem()).unwrap();
+
+        // Reject partial cert/key and plaintext http:// when TLS flags are provided.
+        let partial = Cli::try_parse_from([
+            "sumex",
+            "--server",
+            "https://127.0.0.1:50051",
+            "--grpc-tls-cert",
+            cert_path.to_str().unwrap(),
+            "status",
+            "run_1",
+        ])
+        .unwrap();
+        assert!(build_cli_endpoint(&partial.server, &partial.grpc_tls_options()).is_err());
+
+        let plaintext = Cli::try_parse_from([
+            "sumex",
+            "--server",
+            "http://127.0.0.1:50051",
+            "--grpc-ca-cert",
+            ca_path.to_str().unwrap(),
+            "status",
+            "run_1",
+        ])
+        .unwrap();
+        assert!(build_cli_endpoint(&plaintext.server, &plaintext.grpc_tls_options()).is_err());
+
+        // Real mTLS TLS handshake against a rustls server requiring client certificates.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .unwrap();
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(srv_cert.der().to_vec())],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(srv_key.serialize_der()).into(),
+            )
+            .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let srv_cfg = Arc::new(srv_cfg);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let srv_cfg_thread = srv_cfg.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut conn = rustls::ServerConnection::new(srv_cfg_thread.clone()).unwrap();
+                let ok = (|| -> std::io::Result<bool> {
+                    while conn.is_handshaking() {
+                        conn.complete_io(&mut stream)?;
+                    }
+                    let has_peer_cert = conn.peer_certificates().is_some_and(|c| !c.is_empty());
+                    // Send empty HTTP/2 SETTINGS frame so client h2 preface completes cleanly.
+                    let mut tls_stream = rustls::Stream::new(&mut conn, &mut stream);
+                    let _ = tls_stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+                    let _ = tls_stream.flush();
+                    Ok(has_peer_cert)
+                })()
+                .unwrap_or(false);
+                let _ = done_tx.send(ok);
+            }
+        });
+
+        // 1. Client with CA + client cert + key + SAN succeeds mTLS handshake.
+        let ok_cli = Cli::try_parse_from([
+            "sumex",
+            "--server",
+            &format!("https://127.0.0.1:{port}"),
+            "--grpc-ca-cert",
+            ca_path.to_str().unwrap(),
+            "--grpc-tls-cert",
+            cert_path.to_str().unwrap(),
+            "--grpc-tls-key",
+            key_path.to_str().unwrap(),
+            "--grpc-tls-domain",
+            "localhost",
+            "status",
+            "run_mtls_ok",
+        ])
+        .unwrap();
+        let ch = build_cli_endpoint(&ok_cli.server, &ok_cli.grpc_tls_options())
+            .unwrap()
+            .connect()
+            .await;
+        assert!(ch.is_ok(), "mTLS connect should succeed: {:?}", ch.err());
+        assert!(done_rx.recv().unwrap());
+
+        // 2. Client WITHOUT client cert fails mTLS handshake/RPC.
+        let no_cert_cli = Cli::try_parse_from([
+            "sumex",
+            "--server",
+            &format!("https://127.0.0.1:{port}"),
+            "--grpc-ca-cert",
+            ca_path.to_str().unwrap(),
+            "--grpc-tls-domain",
+            "localhost",
+            "status",
+            "run_mtls_fail",
+        ])
+        .unwrap();
+        let no_cert_ep =
+            build_cli_endpoint(&no_cert_cli.server, &no_cert_cli.grpc_tls_options()).unwrap();
+        if let Ok(channel) = no_cert_ep.connect().await {
+            let mut client = pb::control_plane_client::ControlPlaneClient::new(channel);
+            assert!(
+                client
+                    .get_run_status(pb::GetRunStatusRequest { run_id: "x".into() })
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(!done_rx.recv().unwrap());
     }
 }
