@@ -23,6 +23,7 @@ MAX_AGE_DAYS="${SCORECARD_MAX_AGE_DAYS:-14}"
 MAX_DIVERGENCE="${SCORECARD_MAX_DIVERGENCE:-1}"
 FORCE_LOCAL_ONLY=0
 REQUIRE_REPO_MODE=0
+OFFLINE_MODE="${SCORECARD_OFFLINE:-0}"
 
 usage() {
   cat <<'EOF'
@@ -39,7 +40,8 @@ Options:
   --repo <github.com/owner/repo> Repository identifier for --repo mode and API lookups
                                  (default: github.com/fike/sumex; env: SCORECARD_REPO)
   --repo-mode                    Force --repo=<repo> mode (requires GITHUB_AUTH_TOKEN)
-  --local-only                   Force --local=/repo mode even if GITHUB_AUTH_TOKEN is set
+  --local-only                   Force --local=<repo> mode even if GITHUB_AUTH_TOKEN is set
+  --offline                      Skip network-only Vulnerabilities check (7 local supply-chain checks)
   --api-url <https://...>        Override Scorecard API JSON URL (env: SCORECARD_API_URL)
   --local-json <path>            Use pre-generated local Scorecard JSON (skips Docker)
   --api-json <path>              Use pre-generated API Scorecard JSON (implies --compare-api)
@@ -75,6 +77,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --local-only)
       FORCE_LOCAL_ONLY=1
+      shift
+      ;;
+    --offline)
+      OFFLINE_MODE=1
       shift
       ;;
     --repo)
@@ -175,6 +181,18 @@ if [[ -z "$API_URL" ]]; then
   API_URL="https://api.securityscorecards.dev/projects/${SCORECARD_REPO}"
 fi
 
+if [[ -z "$LOCAL_JSON" && "$OFFLINE_MODE" != "1" ]]; then
+  case "${CARGO_NET_OFFLINE:-}" in
+    [Tt][Rr][Uu][Ee]|1)
+      OFFLINE_MODE=1
+      ;;
+  esac
+  CFG_TOML="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
+  if [[ "$OFFLINE_MODE" != "1" && -n "${CFG_TOML}" && -f "$CFG_TOML" ]] && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true' "$CFG_TOML"; then
+    OFFLINE_MODE=1
+  fi
+fi
+
 TMP_DIR="$(mktemp -d)"
 SNAP_DIR="${TMP_DIR}/repo"
 OUT_JSON="${TMP_DIR}/scorecard.json"
@@ -199,16 +217,29 @@ else
     exit 1
   fi
 
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "error: docker is required to run Scorecard container (or pass --local-json)" >&2
+  USE_NATIVE=0
+  if [[ "${SCORECARD_FORCE_DOCKER:-0}" != "1" ]] && command -v scorecard >/dev/null 2>&1; then
+    USE_NATIVE=1
+  elif ! command -v docker >/dev/null 2>&1; then
+    echo "error: neither native scorecard binary nor docker is available (or pass --local-json)" >&2
     exit 1
   fi
 
+  SC_CHECK_FLAGS=()
+  if [[ "$OFFLINE_MODE" == "1" ]]; then
+    SC_CHECK_FLAGS=("--checks=Binary-Artifacts,Dangerous-Workflow,Dependency-Update-Tool,License,Pinned-Dependencies,Security-Policy,Token-Permissions")
+  fi
+
   if [[ "$FORCE_LOCAL_ONLY" -eq 0 && -n "${GITHUB_AUTH_TOKEN:-}" ]]; then
-    echo "Running OpenSSF Scorecard (${SCORECARD_IMAGE}, --repo=${SCORECARD_REPO})..."
-    docker run --rm -e GITHUB_AUTH_TOKEN "$SCORECARD_IMAGE" \
-      --repo="$SCORECARD_REPO" \
-      --format=json > "$OUT_JSON" || true
+    if [[ "$USE_NATIVE" -eq 1 ]]; then
+      echo "Running OpenSSF Scorecard (native scorecard, --repo=${SCORECARD_REPO})..."
+      scorecard --repo="$SCORECARD_REPO" --format=json ${SC_CHECK_FLAGS[@]+"${SC_CHECK_FLAGS[@]}"} > "$OUT_JSON" || true
+    else
+      echo "Running OpenSSF Scorecard (${SCORECARD_IMAGE}, --repo=${SCORECARD_REPO})..."
+      docker run --rm -e GITHUB_AUTH_TOKEN "$SCORECARD_IMAGE" \
+        --repo="$SCORECARD_REPO" \
+        --format=json ${SC_CHECK_FLAGS[@]+"${SC_CHECK_FLAGS[@]}"} > "$OUT_JSON" || true
+    fi
   else
     mkdir -p "$SNAP_DIR"
     if [[ -e "${ROOT_DIR}/.git" ]]; then
@@ -225,10 +256,15 @@ else
     chmod 0755 "$TMP_DIR"
     chmod -R a+rX "$SNAP_DIR"
 
-    echo "Running OpenSSF Scorecard (${SCORECARD_IMAGE}, --local=/repo)..."
-    docker run --rm -v "${SNAP_DIR}:/repo:ro" "$SCORECARD_IMAGE" \
-      --local=/repo \
-      --format=json > "$OUT_JSON" || true
+    if [[ "$USE_NATIVE" -eq 1 ]]; then
+      echo "Running OpenSSF Scorecard (native scorecard, --local=snapshot)..."
+      scorecard --local="$SNAP_DIR" --format=json ${SC_CHECK_FLAGS[@]+"${SC_CHECK_FLAGS[@]}"} > "$OUT_JSON" || true
+    else
+      echo "Running OpenSSF Scorecard (${SCORECARD_IMAGE}, --local=/repo)..."
+      docker run --rm -v "${SNAP_DIR}:/repo:ro" "$SCORECARD_IMAGE" \
+        --local=/repo \
+        --format=json ${SC_CHECK_FLAGS[@]+"${SC_CHECK_FLAGS[@]}"} > "$OUT_JSON" || true
+    fi
   fi
 
   if [[ ! -s "$OUT_JSON" ]]; then
@@ -274,7 +310,8 @@ python3 - \
   "$NOW_ISO" \
   "$MAX_AGE_DAYS" \
   "$MAX_DIVERGENCE" \
-  "$STRICT_API" <<'PY'
+  "$STRICT_API" \
+  "$OFFLINE_MODE" <<'PY'
 from datetime import datetime, timezone
 import json
 import re
@@ -288,10 +325,12 @@ import sys
     max_age_days_raw,
     max_divergence_raw,
     strict_api_flag,
-) = sys.argv[1:8]
+    offline_flag,
+) = sys.argv[1:9]
 
 compare_api = compare_api_flag == "1"
 strict_api = strict_api_flag == "1"
+offline_mode = offline_flag == "1"
 max_age_days = int(max_age_days_raw)
 max_divergence = int(max_divergence_raw)
 
@@ -349,8 +388,9 @@ required_mins = {
     "Pinned-Dependencies": 10,
     "Security-Policy": 10,
     "Token-Permissions": 10,
-    "Vulnerabilities": 10,
 }
+if not offline_mode:
+    required_mins["Vulnerabilities"] = 10
 
 local_scores = extract_scores(local_data)
 print(f"OpenSSF Scorecard Aggregate: {local_data.get('score', '?')}/10")
