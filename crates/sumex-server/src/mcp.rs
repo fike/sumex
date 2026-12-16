@@ -91,8 +91,14 @@ async fn audit_verify(State(state): State<HttpState>) -> Result<Json<Value>, Sta
 }
 
 async fn queue_snapshot(State(state): State<HttpState>) -> Json<Value> {
-    let mq = state.engine.merge_queue.lock().await;
-    let (active, merged, rejected) = mq.snapshot();
+    let (active, merged, rejected) = {
+        let mq = state
+            .engine
+            .merge_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        mq.snapshot()
+    };
     Json(json!({ "active": active, "merged": merged, "rejected": rejected }))
 }
 
