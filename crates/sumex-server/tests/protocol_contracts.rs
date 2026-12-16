@@ -661,3 +661,343 @@ export default definePipeline({
         .expect("backoff poll skipped cleanly");
     assert_eq!(st.polls_on_pulls.load(Ordering::SeqCst), calls_after_429);
 }
+
+#[tokio::test]
+async fn issue_165_red_mcp_max_diagnostics_error_redaction_and_queued_sse_guard() {
+    use sumex_server::engine::pb;
+    use sumex_server::grpc::ControlPlaneService;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::Request;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("data"))
+        .await
+        .expect("open cas");
+    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).expect("open audit");
+    let secret_tok = format!("mcp_sec_{}", "x".repeat(20));
+    let mut vault = SecretVault::new();
+    vault.insert("SECRET_KEY", &secret_tok);
+
+    let auth_tok = "contract_tok_165";
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some(auth_tok.to_string()),
+        audit,
+        None,
+        vault,
+    ));
+
+    // Seed a stale QUEUED row in SQLite with no live channel in engine.events.
+    let stale_policy_json = serde_json::to_string(&sumex_policy::PolicyEvaluation {
+        risk_level: sumex_policy::RiskLevel::Low,
+        decision: sumex_policy::PolicyDecision::Allow,
+        violations: vec![],
+        blast_radius_score: 0.0,
+    })
+    .expect("serialize policy");
+    engine
+        .cas
+        .upsert_run(&sumex_core::StoredRun {
+            run_id: "run_stale_queued".into(),
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: String::new(),
+            state: "QUEUED".into(),
+            patch_to_feedback_ms: 0,
+            policy_json: stale_policy_json,
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("seed queued row");
+
+    let app = build_http_router(engine.clone(), None, None);
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http");
+    let http_addr = http_listener.local_addr().expect("http addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+
+    let cp_svc = ControlPlaneService::new(engine);
+    let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind grpc");
+    let grpc_addr = grpc_listener.local_addr().expect("grpc addr");
+    tokio::spawn(async move {
+        let incoming = TcpListenerStream::new(grpc_listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(pb::control_plane_server::ControlPlaneServer::new(cp_svc))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("reqwest client");
+    let base_http = format!("http://{http_addr}");
+    let mcp_url = format!("{base_http}/mcp");
+
+    // 1. /healthz and MCP initialize return dynamic package version.
+    let hz: Value = client
+        .get(format!("{base_http}/healthz"))
+        .send()
+        .await
+        .expect("healthz")
+        .json()
+        .await
+        .expect("healthz json");
+    assert_eq!(hz["version"], env!("CARGO_PKG_VERSION"));
+
+    // 2. GET /runs/{queued_run_id}/events must NEVER emit premature `run_completed` with "QUEUED".
+    let queued_sse = client
+        .get(format!("{base_http}/runs/run_stale_queued/events"))
+        .bearer_auth(auth_tok)
+        .send()
+        .await
+        .expect("queued sse");
+    assert_ne!(queued_sse.status(), reqwest::StatusCode::OK);
+    let queued_body = queued_sse.text().await.unwrap_or_default();
+    assert!(!queued_body.contains("QUEUED"));
+
+    // 3. Submit a failing pipeline producing 4 cargo diagnostics, then verify `max_diagnostics`.
+    let fail_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "multi-diag",
+  steps: [step("lint", {
+    cache_policy: "disabled",
+    distiller: "cargo",
+    command: ["sh", "-c", "i=1; while [ $i -le 4 ]; do printf '{\"reason\":\"compiler-message\",\"message\":{\"code\":{\"code\":\"E0308\"},\"level\":\"error\",\"message\":\"diag_%d\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":1,\"column_start\":1,\"is_primary\":true}]}}\n' $i; i=$((i+1)); done; exit 1"]
+  })]
+});"#;
+    let sub_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "extra_files": [{
+                        "path": ".sumex/pipeline.ts",
+                        "op": "upsert",
+                        "content_utf8": fail_pipeline
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("submit failing patch")
+        .json()
+        .await
+        .expect("json");
+    let run_id = sub_resp["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_string();
+
+    let diag_capped: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "get_distilled_diagnostics",
+                "arguments": { "run_id": run_id, "max_diagnostics": 2 }
+            }
+        }))
+        .send()
+        .await
+        .expect("get_distilled_diagnostics")
+        .json()
+        .await
+        .expect("json");
+    let d_arr = diag_capped["result"]["structuredContent"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(d_arr.len(), 1);
+    assert_eq!(
+        d_arr[0]["diagnostics"].as_array().unwrap().len(),
+        2,
+        "max_diagnostics=2 must truncate returned diagnostics to 2"
+    );
+    assert_eq!(d_arr[0]["truncated_count"], 2);
+
+    let diag_zero: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "get_distilled_diagnostics",
+                "arguments": { "run_id": run_id, "max_diagnostics": 0 }
+            }
+        }))
+        .send()
+        .await
+        .expect("get_distilled_diagnostics 0")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        diag_zero["result"]["structuredContent"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let diag_neg: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "get_distilled_diagnostics",
+                "arguments": { "run_id": run_id, "max_diagnostics": -1 }
+            }
+        }))
+        .send()
+        .await
+        .expect("get_distilled_diagnostics -1")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(diag_neg["error"]["code"], -32602);
+
+    // 4. Execution errors containing vaulted secrets must be redacted in MCP and gRPC.
+    let ok_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ok-p",
+  steps: [step("ok", { command: ["true"] })]
+});"#;
+    let secret_target = format!("missing_{secret_tok}");
+    let mcp_err_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "target_steps": [secret_target],
+                    "extra_files": [{
+                        "path": ".sumex/pipeline.ts",
+                        "op": "upsert",
+                        "content_utf8": ok_pipeline
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("mcp err")
+        .json()
+        .await
+        .expect("json");
+    let mcp_err_txt = mcp_err_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        !mcp_err_txt.contains(&secret_tok),
+        "MCP execution error leaked raw secret: {mcp_err_txt}"
+    );
+
+    let mut cp_c =
+        pb::control_plane_client::ControlPlaneClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .expect("connect cp");
+    let mut g_err_req = Request::new(pb::SubmitPatchRequest {
+        repo_id: "mem".into(),
+        base_commit: "HEAD".into(),
+        unified_diff: String::new(),
+        extra_files: vec![pb::FileDelta {
+            path: ".sumex/pipeline.ts".into(),
+            op: pb::file_delta::Op::Upsert as i32,
+            content: ok_pipeline.as_bytes().to_vec(),
+            mode: 0o100644,
+        }],
+        actor: None,
+        target_steps: vec![secret_target],
+        stage: "pre_pr".into(),
+        speculative_queue: false,
+        wait_for_completion: true,
+    });
+    g_err_req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {auth_tok}").parse().unwrap(),
+    );
+    let g_err = cp_c.submit_patch(g_err_req).await.unwrap_err();
+    assert!(
+        !g_err.message().contains(&secret_tok),
+        "gRPC error leaked raw secret: {}",
+        g_err.message()
+    );
+
+    // 5. Async gRPC submit_patch immediately followed by HTTP SSE /runs/{id}/events receives PASSED, never QUEUED.
+    let slow_ok = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "async-sse",
+  steps: [step("ok", { cache_policy: "disabled", command: ["sleep", "0.08"] })]
+});"#;
+    let mut g_async_req = Request::new(pb::SubmitPatchRequest {
+        repo_id: "mem".into(),
+        base_commit: "HEAD".into(),
+        unified_diff: String::new(),
+        extra_files: vec![pb::FileDelta {
+            path: ".sumex/pipeline.ts".into(),
+            op: pb::file_delta::Op::Upsert as i32,
+            content: slow_ok.as_bytes().to_vec(),
+            mode: 0o100644,
+        }],
+        actor: None,
+        target_steps: vec![],
+        stage: "pre_pr".into(),
+        speculative_queue: false,
+        wait_for_completion: false,
+    });
+    g_async_req.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {auth_tok}").parse().unwrap(),
+    );
+    let async_resp = cp_c.submit_patch(g_async_req).await.unwrap().into_inner();
+    assert_eq!(async_resp.state, pb::RunState::Queued as i32);
+
+    let live_sse = client
+        .get(format!("{base_http}/runs/{}/events", async_resp.run_id))
+        .bearer_auth(auth_tok)
+        .send()
+        .await
+        .expect("live sse");
+    assert_eq!(live_sse.status(), reqwest::StatusCode::OK);
+    let live_body = live_sse.text().await.expect("live sse body");
+    assert!(
+        live_body.contains("event: run_completed") && live_body.contains("\"state\":\"PASSED\""),
+        "expected terminal PASSED event, got:\n{live_body}"
+    );
+    assert!(
+        !live_body.contains("\"state\":\"QUEUED\""),
+        "SSE stream emitted premature QUEUED run_completed:\n{live_body}"
+    );
+}

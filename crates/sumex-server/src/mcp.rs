@@ -72,7 +72,11 @@ async fn require_bearer_middleware(
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "status": "ok", "service": "sumex-server", "version": "0.1.0" }))
+    Json(json!({
+        "status": "ok",
+        "service": "sumex-server",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
 }
 
 async fn audit_verify(State(state): State<HttpState>) -> Result<Json<Value>, StatusCode> {
@@ -389,13 +393,14 @@ async fn stream_run_events_sse(
     }
 
     match state.engine.get_run(&run_id).await {
-        Ok(Some(run)) => {
+        Ok(Some(run)) if is_terminal_run_state(&run.state) => {
             let sse_stream =
                 stream::once(async move { Ok::<Event, Infallible>(run_completed_sse_event(&run)) });
             Ok(Sse::new(sse_stream)
                 .keep_alive(KeepAlive::default())
                 .into_response())
         }
+        Ok(Some(_)) => Err(StatusCode::CONFLICT),
         Ok(None) => Err(StatusCode::NOT_FOUND),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -555,7 +560,7 @@ async fn process_jsonrpc_item(engine: &SumexEngine, raw: Value) -> Option<Value>
             json!({
                 "protocolVersion": "2025-03-26",
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "sumex-mcp", "version": "0.1.0" }
+                "serverInfo": { "name": "sumex-mcp", "version": env!("CARGO_PKG_VERSION") }
             }),
         ),
         "notifications/initialized" | "ping" => ok_resp(id, json!({})),
@@ -798,7 +803,9 @@ async fn dispatch_tool(
                     preapplied_diff: false,
                 })
                 .await
-                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?;
+                .map_err(|e| {
+                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
+                })?;
 
             Ok(json!({
                 "run_id": res.run_id,
@@ -823,7 +830,9 @@ async fn dispatch_tool(
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?
+                .map_err(|e| {
+                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
+                })?
                 .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
             Ok(json!({
                 "run_id": run.run_id,
@@ -842,16 +851,43 @@ async fn dispatch_tool(
                     ToolDispatchError::InvalidParams("missing required field: run_id".into())
                 })?;
             let step_filter = optional_str_arg(args_obj, "step_id")?;
+            let max_diagnostics: usize = match args_obj.get("max_diagnostics") {
+                None | Some(Value::Null) => 10,
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        ToolDispatchError::InvalidParams(
+                            "max_diagnostics must be a non-negative integer".into(),
+                        )
+                    })?;
+                    usize::try_from(raw).unwrap_or(usize::MAX)
+                }
+            };
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?
+                .map_err(|e| {
+                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
+                })?
                 .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
-            let diags: Vec<_> = run
+            let mut diags = Vec::new();
+            let mut remaining = max_diagnostics;
+            for mut d in run
                 .diagnostics
                 .into_iter()
                 .filter(|d| step_filter.map(|s| d.step_id == s).unwrap_or(true))
-                .collect();
+            {
+                if remaining == 0 || diags.len() >= max_diagnostics {
+                    break;
+                }
+                if d.diagnostics.len() > remaining {
+                    d.truncated_count = d
+                        .truncated_count
+                        .saturating_add(d.diagnostics.len() - remaining);
+                    d.diagnostics.truncate(remaining);
+                }
+                remaining = remaining.saturating_sub(d.diagnostics.len());
+                diags.push(d);
+            }
             Ok(json!({ "run_id": run_id, "diagnostics": diags }))
         }
         "get_finops" => {
@@ -953,7 +989,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "run_id": { "type": "string" },
                     "step_id": { "type": "string" },
-                    "max_diagnostics": { "type": "integer", "default": 10 }
+                    "max_diagnostics": { "type": "integer", "minimum": 0, "default": 10 }
                 }
             }
         },
