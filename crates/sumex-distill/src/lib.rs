@@ -298,13 +298,24 @@ fn parse_cargo_json(stdout: &str, workspace_root: Option<&Path>) -> Vec<Distille
     diags
 }
 
+fn compile_static_regex(pat: &str) -> Regex {
+    match Regex::new(pat) {
+        Ok(re) => re,
+        Err(err) => panic!("invalid static regex '{pat}': {err}"),
+    }
+}
+
 fn parse_rustc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
-    let err_re = Regex::new(r"(?m)^error(?:\[(E\d+)\])?: (.+)$").unwrap();
-    let next_block_re = Regex::new(r"(?m)^(?:error|warning)(?:\[[^\]]+\])?:").unwrap();
-    let loc_re = Regex::new(r"-->\s+([^:\n]+):(\d+):(\d+)").unwrap();
+    use std::sync::LazyLock;
+    static ERR_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"(?m)^error(?:\[(E\d+)\])?: (.+)$"));
+    static NEXT_BLOCK_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"(?m)^(?:error|warning)(?:\[[^\]]+\])?:"));
+    static LOC_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"-->\s+([^:\n]+):(\d+):(\d+)"));
     let mut diags = Vec::new();
 
-    for cap in err_re.captures_iter(text) {
+    for cap in ERR_RE.captures_iter(text) {
         let code = cap.get(1).map(|m| m.as_str().to_string());
         let message = cap
             .get(2)
@@ -313,18 +324,22 @@ fn parse_rustc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledD
         if message.starts_with("could not compile") || message.starts_with("aborting due to") {
             continue;
         }
-        let tail = &text[cap.get(0).unwrap().end()..];
-        let block_end = next_block_re.find(tail).map_or(tail.len(), |m| m.start());
+        let tail = cap
+            .get(0)
+            .and_then(|m| text.get(m.end()..))
+            .unwrap_or_default();
+        let block_end = NEXT_BLOCK_RE.find(tail).map_or(tail.len(), |m| m.start());
         let search_end = tail.floor_char_boundary(block_end.min(300));
-        let (file, line, col) = if let Some(lcap) = loc_re.captures(&tail[..search_end]) {
-            (
-                Some(lcap[1].to_string()),
-                lcap[2].parse().ok(),
-                lcap[3].parse().ok(),
-            )
-        } else {
-            (None, None, None)
-        };
+        let (file, line, col) =
+            if let Some(lcap) = LOC_RE.captures(tail.get(..search_end).unwrap_or(tail)) {
+                (
+                    Some(lcap[1].to_string()),
+                    lcap[2].parse().ok(),
+                    lcap[3].parse().ok(),
+                )
+            } else {
+                (None, None, None)
+            };
         let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
         let id = format!("diag_{}", diags.len() + 1);
         diags.push(DistilledDiagnostic {
@@ -347,14 +362,19 @@ fn parse_rustc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledD
 }
 
 fn parse_tsc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
-    let classic_re = Regex::new(r"^([^\s(]+)\((\d+),(\d+)\):\s+error\s+(TS\d+):\s+(.+)$").unwrap();
-    let pretty_re = Regex::new(r"^([^\s:]+):(\d+):(\d+)\s+-\s+error\s+(TS\d+):\s+(.+)$").unwrap();
+    use std::sync::LazyLock;
+    static CLASSIC_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(r"^([^\s(]+)\((\d+),(\d+)\):\s+error\s+(TS\d+):\s+(.+)$")
+    });
+    static PRETTY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(r"^([^\s:]+):(\d+):(\d+)\s+-\s+error\s+(TS\d+):\s+(.+)$")
+    });
     let mut diags = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
-        let Some(cap) = classic_re
+        let Some(cap) = CLASSIC_RE
             .captures(line)
-            .or_else(|| pretty_re.captures(line))
+            .or_else(|| PRETTY_RE.captures(line))
         else {
             continue;
         };
@@ -395,9 +415,13 @@ fn extract_traceback_exception(
     pytest_frame_re: &Regex,
     exc_line_re: &Regex,
 ) -> String {
-    let mut frame_indent = lines[frame_idx].len() - lines[frame_idx].trim_start().len();
+    let frame_line = lines.get(frame_idx).copied().unwrap_or_default();
+    let mut frame_indent = frame_line.len() - frame_line.trim_start().len();
     let end = (frame_idx + 128).min(lines.len());
-    for raw in &lines[(frame_idx + 1).min(lines.len())..end] {
+    for raw in lines
+        .get((frame_idx + 1).min(lines.len())..end)
+        .unwrap_or_default()
+    {
         let t = raw.trim();
         if t.is_empty() {
             break;
@@ -429,17 +453,26 @@ fn extract_traceback_exception(
 
 fn parse_pytest_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
     use std::collections::HashSet;
+    use std::sync::LazyLock;
 
     let lines: Vec<&str> = text.lines().collect();
-    let pytest_frame_re = Regex::new(
-        r"^([^\s:]+\.py):(\d+):\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure))(?::\s*(.+))?$",
-    )
-    .unwrap();
-    let py_lint_re =
-        Regex::new(r"^([^\s:]+\.pyi?):(\d+)(?::(\d+))?:\s*([A-Z]+\d+|error):?\s+(.+)$").unwrap();
-    let traceback_re =
-        Regex::new(r#"^File "([^"]+\.py)", line (\d+)(?:, in ([A-Za-z0-9_<>.]+))?"#).unwrap();
-    let exc_line_re = Regex::new(r"^[A-Za-z_][A-Za-z0-9_.]*(?::(?:\s.*|$))?$").unwrap();
+    static PYTEST_FRAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(
+            r"^([^\s:]+\.py):(\d+):\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure))(?::\s*(.+))?$",
+        )
+    });
+    static PY_LINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(r"^([^\s:]+\.pyi?):(\d+)(?::(\d+))?:\s*([A-Z]+\d+|error):?\s+(.+)$")
+    });
+    static TRACEBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(r#"^File "([^"]+\.py)", line (\d+)(?:, in ([A-Za-z0-9_<>.]+))?"#)
+    });
+    static EXC_LINE_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"^[A-Za-z_][A-Za-z0-9_.]*(?::(?:\s.*|$))?$"));
+    let pytest_frame_re = &*PYTEST_FRAME_RE;
+    let py_lint_re = &*PY_LINT_RE;
+    let traceback_re = &*TRACEBACK_RE;
+    let exc_line_re = &*EXC_LINE_RE;
 
     let mut diags = Vec::new();
     let mut seen: HashSet<(String, Option<usize>, String)> = HashSet::new();
@@ -452,7 +485,9 @@ fn parse_pytest_text(text: &str, workspace_root: Option<&Path>) -> Vec<Distilled
             let exc = cap[3].to_string();
             let inline_msg = cap.get(4).map(|m| m.as_str().trim().to_string());
 
-            let e_lines: Vec<String> = lines[idx.saturating_sub(12)..idx]
+            let e_lines: Vec<String> = lines
+                .get(idx.saturating_sub(12)..idx)
+                .unwrap_or_default()
                 .iter()
                 .rev()
                 .take_while(|l| {
@@ -530,9 +565,9 @@ fn parse_pytest_text(text: &str, workspace_root: Option<&Path>) -> Vec<Distilled
             let exc_line = extract_traceback_exception(
                 &lines,
                 idx,
-                &traceback_re,
-                &pytest_frame_re,
-                &exc_line_re,
+                traceback_re,
+                pytest_frame_re,
+                exc_line_re,
             );
             if seen.insert((file.clone(), line_no, exc_line.clone())) {
                 let ast_context = extract_snippet(workspace_root, Some(&file), line_no);
@@ -565,12 +600,24 @@ fn parse_pytest_text(text: &str, workspace_root: Option<&Path>) -> Vec<Distilled
 
 fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
     use std::collections::{HashMap, HashSet};
+    use std::sync::LazyLock;
 
-    let run_re = Regex::new(r"^===\s+(?:RUN|CONT)\s+([A-Za-z0-9_./-]+)").unwrap();
-    let pause_re = Regex::new(r"^===\s+PAUSE\s+([A-Za-z0-9_./-]+)").unwrap();
-    let pass_re = Regex::new(r"^---\s+(?:PASS|SKIP):\s+([A-Za-z0-9_./-]+)").unwrap();
-    let fail_re = Regex::new(r"^---\s+FAIL:\s+([A-Za-z0-9_./-]+)").unwrap();
-    let go_loc_re = Regex::new(r"^[ \t]*(?:\./)?([^\s:]+\.go):(\d+)(?::(\d+))?:\s*(.+)$").unwrap();
+    static RUN_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"^===\s+(?:RUN|CONT)\s+([A-Za-z0-9_./-]+)"));
+    static PAUSE_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"^===\s+PAUSE\s+([A-Za-z0-9_./-]+)"));
+    static PASS_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"^---\s+(?:PASS|SKIP):\s+([A-Za-z0-9_./-]+)"));
+    static FAIL_RE: LazyLock<Regex> =
+        LazyLock::new(|| compile_static_regex(r"^---\s+FAIL:\s+([A-Za-z0-9_./-]+)"));
+    static GO_LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(r"^[ \t]*(?:\./)?([^\s:]+\.go):(\d+)(?::(\d+))?:\s*(.+)$")
+    });
+    let run_re = &*RUN_RE;
+    let pause_re = &*PAUSE_RE;
+    let pass_re = &*PASS_RE;
+    let fail_re = &*FAIL_RE;
+    let go_loc_re = &*GO_LOC_RE;
 
     let mut diags: Vec<DistilledDiagnostic> = Vec::new();
     let mut current_test: Option<String> = None;
@@ -700,10 +747,12 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
 }
 
 fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
-    let re =
-        Regex::new(r"(?m)^([^\s:]+):(\d+)(?::(\d+))?:\s*(?:error|ERROR|FAILED):\s*(.+)$").unwrap();
+    use std::sync::LazyLock;
+    static GENERIC_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(r"(?m)^([^\s:]+):(\d+)(?::(\d+))?:\s*(?:error|ERROR|FAILED):\s*(.+)$")
+    });
     let mut diags = Vec::new();
-    for cap in re.captures_iter(text) {
+    for cap in GENERIC_RE.captures_iter(text) {
         let file = Some(cap[1].to_string());
         let line: Option<usize> = cap[2].parse().ok();
         let col: Option<usize> = cap.get(3).and_then(|m| m.as_str().parse().ok());
@@ -777,16 +826,18 @@ fn extract_sarif_value(raw: &str) -> Option<serde_json::Value> {
     let mut offset = 0usize;
     let mut candidates = 0usize;
     for line in raw.split_inclusive('\n') {
-        let leading_ws = line.len() - line.trim_start().len();
-        let trimmed_line = &line[leading_ws..];
+        let trimmed_line = line.trim_start();
+        let leading_ws = line.len() - trimmed_line.len();
         if trimmed_line.starts_with('{') {
             candidates += 1;
             if candidates > 32 {
                 break;
             }
-            if let Some(Ok(val)) = serde_json::Deserializer::from_str(&raw[offset + leading_ws..])
-                .into_iter::<serde_json::Value>()
-                .next()
+            if let Some(Ok(val)) = serde_json::Deserializer::from_str(
+                raw.get(offset + leading_ws..).unwrap_or_default(),
+            )
+            .into_iter::<serde_json::Value>()
+            .next()
                 && is_sarif_2_1_0_obj(&val)
             {
                 return Some(val);
@@ -1171,10 +1222,10 @@ fn percent_decode_path(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+    while let Some(cur) = bytes.get(i).copied() {
+        if cur == b'%'
+            && let (Some(b1), Some(b2)) = (bytes.get(i + 1).copied(), bytes.get(i + 2).copied())
+            && let (Some(hi), Some(lo)) = (hex_val(b1), hex_val(b2))
         {
             let b = (hi << 4) | lo;
             if b == 0 {
@@ -1184,20 +1235,24 @@ fn percent_decode_path(input: &str) -> Option<String> {
             i += 3;
             continue;
         }
-        if bytes[i] == 0 {
+        if cur == 0 {
             return None;
         }
-        out.push(bytes[i]);
+        out.push(cur);
         i += 1;
     }
     String::from_utf8(out).ok()
 }
 
 fn strip_file_scheme(raw: &str) -> (&str, bool) {
-    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
-        let rest = &raw[7..];
-        if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("localhost") {
-            let after_host = &rest[9..];
+    if let Some(prefix) = raw.get(..7)
+        && prefix.eq_ignore_ascii_case("file://")
+    {
+        let rest = raw.get(7..).unwrap_or_default();
+        if let Some(host) = rest.get(..9)
+            && host.eq_ignore_ascii_case("localhost")
+        {
+            let after_host = rest.get(9..).unwrap_or_default();
             if after_host.is_empty() || after_host.starts_with('/') {
                 return (after_host, true);
             }
@@ -1209,8 +1264,7 @@ fn strip_file_scheme(raw: &str) -> (&str, bool) {
 }
 
 fn has_windows_drive_prefix(raw: &str) -> bool {
-    let b = raw.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    matches!(raw.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
 }
 
 fn normalize_sarif_uri(
@@ -1223,9 +1277,7 @@ fn normalize_sarif_uri(
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    if trimmed.contains("://")
-        && !(trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://"))
-    {
+    if trimmed.contains("://") && !strip_file_scheme(trimmed).1 {
         return None;
     }
 
@@ -1298,7 +1350,9 @@ fn normalize_cwe_token(raw: &str) -> Option<String> {
     }
     let lower = trimmed.to_ascii_lowercase();
     if let Some(idx) = lower.find("cwe-") {
-        let digits: String = trimmed[idx + 4..]
+        let digits: String = trimmed
+            .get(idx + 4..)
+            .unwrap_or_default()
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
@@ -1307,7 +1361,9 @@ fn normalize_cwe_token(raw: &str) -> Option<String> {
         }
     }
     if lower.starts_with("cwe:") {
-        let digits: String = trimmed[4..]
+        let digits: String = trimmed
+            .get(4..)
+            .unwrap_or_default()
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
@@ -1680,13 +1736,13 @@ fn extract_snippet(
     let start = line_no.saturating_sub(2).max(1);
     let end = (line_no + 1).min(lines.len());
     let snippet = (start..=end)
-        .map(|i| format!("{i:>4} | {}", lines[i - 1]))
+        .filter_map(|i| lines.get(i - 1).map(|line| format!("{i:>4} | {line}")))
         .collect::<Vec<_>>()
         .join("\n");
 
     // Simple heuristic for enclosing function/struct signature in Phase 1 (tree-sitter in Phase 2)
     let enclosing = (0..line_no).rev().find_map(|idx| {
-        let l = lines[idx].trim();
+        let l = lines.get(idx)?.trim();
         if l.starts_with("pub fn ")
             || l.starts_with("fn ")
             || l.starts_with("pub async fn ")
@@ -1715,11 +1771,14 @@ fn extract_snippet(
 }
 
 fn strip_ansi(input: &str) -> String {
+    use std::sync::LazyLock;
     // Strip OSC sequences (e.g. OSC 8 hyperlinks terminated by BEL or ST),
     // ECMA-48 CSI sequences (including private `?` and colon-delimited SGR),
     // and common 2-byte character-set/Fe ESC sequences.
-    let ansi = Regex::new(r"(?s)\x1b\].*?(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]").unwrap();
-    ansi.replace_all(input, "").to_string()
+    static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(r"(?s)\x1b\].*?(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
+    });
+    ANSI_RE.replace_all(input, "").to_string()
 }
 
 #[cfg(test)]
