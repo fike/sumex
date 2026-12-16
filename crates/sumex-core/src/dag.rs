@@ -104,6 +104,8 @@ pub enum DistillerKind {
     Tsc,
     Pytest,
     Go,
+    #[serde(rename = "sarif")]
+    Sarif,
     Generic,
 }
 
@@ -710,6 +712,16 @@ mod tests {
         .unwrap();
         assert_eq!(go_dag.steps[0].distiller, DistillerKind::Go);
         assert_eq!(go_dag.steps[0].isolation, IsolationTier::EphemeralVm);
+
+        let sarif_dag: DagSpec = serde_json::from_str(
+            r#"{ "name": "sarif-ci", "steps": [{ "id": "sast", "command": ["uirapia", "scan", "."], "distiller": "sarif" }] }"#,
+        )
+        .unwrap();
+        assert_eq!(sarif_dag.steps[0].distiller, DistillerKind::Sarif);
+        assert_eq!(
+            serde_json::to_string(&DistillerKind::Sarif).unwrap(),
+            "\"sarif\""
+        );
 
         let warm_dag: DagSpec = serde_json::from_str(
             r#"{ "name": "warm-ci", "steps": [{ "id": "t", "command": ["echo", "ok"], "isolation": "warm" }] }"#,

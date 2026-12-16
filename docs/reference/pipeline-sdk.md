@@ -39,7 +39,7 @@ Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime help
 | `ast_early_cutoff` | `{ enabled: boolean; languages?: ("rust" \| "typescript")[] }` | `{ enabled: false }` | Enables sound `tree-sitter` structural hashing over upstream dependency interfaces (`depends_on` / `interface_inputs`) once all transitive dependencies pass |
 | `flakiness` | `{ retry_on_fail: boolean; max_retries?: number }` | `{ retry_on_fail: false, max_retries: 2 }` | Automatic bounded re-execution for flaky failures |
 | `resources` | `{ vcpus?: number; memory_mb?: number; timeout_ms?: number }` | `{ vcpus: 1, memory_mb: 512, timeout_ms: 60000 }` | Compute reservation hints and enforced per-step execution timeout (`timeout_ms`) |
-| `distiller` | `"auto" \| "cargo" \| "tsc" \| "pytest" \| "go" \| "generic"` | `"auto"` | Output parser preset for structured JSON diagnostics *(Phase 1 line-prefix `AstContext`)* |
+| `distiller` | `"auto" \| "cargo" \| "tsc" \| "pytest" \| "go" \| "sarif" \| "generic"` | `"auto"` | Output parser preset for structured JSON diagnostics *(Phase 1 line-prefix `AstContext`)* |
 | `isolation` | `"auto" \| "warm" \| "ephemeral_vm"` | `"auto"` | Execution tier selector across Pool A warm workers and Pool B microVMs (`cluster` / `hybrid` modes) |
 
 > [!WARNING]

@@ -3,6 +3,7 @@ pub use evals::{EvalClient, EvalConfig, EvalVerdict};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use sumex_core::DistillerKind;
 
@@ -54,6 +55,8 @@ pub struct DistilledDiagnostics {
     pub raw_log_cas_hash: String,
     pub diagnostics: Vec<DistilledDiagnostic>,
     pub truncated_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
 }
 
 /// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics.
@@ -79,6 +82,7 @@ pub fn distill_output(
         format!("{stdout_str}\n{stderr_str}")
     };
 
+    let mut recognized_sarif = false;
     let mut all_diags = match kind {
         DistillerKind::Cargo => {
             let mut d = parse_cargo_json(&stdout_str, workspace_root);
@@ -88,31 +92,49 @@ pub fn distill_output(
             d
         }
         DistillerKind::Tsc => parse_tsc_text(&combined, workspace_root),
-        DistillerKind::Auto => {
-            let cargo = parse_cargo_json(&stdout_str, workspace_root);
-            if !cargo.is_empty() {
-                cargo
+        DistillerKind::Sarif => {
+            if let Some(d) = parse_sarif_json_in_workspace(&stdout_str, workspace_root)
+                .or_else(|| parse_sarif_json_in_workspace(&stderr_str, workspace_root))
+                .or_else(|| parse_sarif_json_in_workspace(&combined, workspace_root))
+            {
+                recognized_sarif = true;
+                d
             } else {
-                let rustc = parse_rustc_text(&combined, workspace_root);
-                // Only let rustc text pre-empt tsc/pytest/go/generic when it matched
-                // an unmistakable rustc error code (`E0308`) or `--> file:line:col` span.
-                if rustc.iter().any(|d| d.code.is_some() || d.file.is_some()) {
-                    rustc
+                vec![]
+            }
+        }
+        DistillerKind::Auto => {
+            if let Some(sarif_diags) = parse_sarif_json_in_workspace(&stdout_str, workspace_root)
+                .or_else(|| parse_sarif_json_in_workspace(&stderr_str, workspace_root))
+            {
+                recognized_sarif = true;
+                sarif_diags
+            } else {
+                let cargo = parse_cargo_json(&stdout_str, workspace_root);
+                if !cargo.is_empty() {
+                    cargo
                 } else {
-                    let mut d = parse_tsc_text(&combined, workspace_root);
-                    if d.is_empty() {
-                        d = parse_pytest_text(&combined, workspace_root);
+                    let rustc = parse_rustc_text(&combined, workspace_root);
+                    // Only let rustc text pre-empt tsc/pytest/go/generic when it matched
+                    // an unmistakable rustc error code (`E0308`) or `--> file:line:col` span.
+                    if rustc.iter().any(|d| d.code.is_some() || d.file.is_some()) {
+                        rustc
+                    } else {
+                        let mut d = parse_tsc_text(&combined, workspace_root);
+                        if d.is_empty() {
+                            d = parse_pytest_text(&combined, workspace_root);
+                        }
+                        if d.is_empty() {
+                            d = parse_go_text(&combined, workspace_root);
+                        }
+                        if d.is_empty() {
+                            d = parse_generic(&combined, workspace_root);
+                        }
+                        if d.is_empty() {
+                            d = rustc;
+                        }
+                        d
                     }
-                    if d.is_empty() {
-                        d = parse_go_text(&combined, workspace_root);
-                    }
-                    if d.is_empty() {
-                        d = parse_generic(&combined, workspace_root);
-                    }
-                    if d.is_empty() {
-                        d = rustc;
-                    }
-                    d
                 }
             }
         }
@@ -121,7 +143,7 @@ pub fn distill_output(
         DistillerKind::Generic => parse_generic(&combined, workspace_root),
     };
 
-    if all_diags.is_empty() && !combined.trim().is_empty() {
+    if !recognized_sarif && all_diags.is_empty() && !combined.trim().is_empty() {
         let tail: Vec<&str> = combined
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -169,6 +191,7 @@ pub fn distill_output(
         raw_log_cas_hash: raw_log_cas_hash.to_string(),
         diagnostics: all_diags,
         truncated_count,
+        workdir: None,
     };
 
     let serialized_len = serde_json::to_string(&report).map(|s| s.len()).unwrap_or(0);
@@ -702,6 +725,922 @@ fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
         });
     }
     diags
+}
+
+/// Returns `true` when either stdout or stderr carries an OASIS SARIF 2.1.0 JSON payload.
+pub fn is_sarif_payload(raw_stdout: &[u8], raw_stderr: &[u8]) -> bool {
+    for raw in [raw_stdout, raw_stderr] {
+        if raw.is_empty() {
+            continue;
+        }
+        let clean = strip_ansi(&String::from_utf8_lossy(raw));
+        if clean.contains("2.1.0")
+            && clean.contains("\"runs\"")
+            && extract_sarif_value(&clean).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses an OASIS SARIF 2.1.0 JSON payload into distilled diagnostics.
+pub fn parse_sarif_json(raw: &str) -> Vec<DistilledDiagnostic> {
+    let clean = strip_ansi(raw);
+    parse_sarif_json_in_workspace(&clean, None).unwrap_or_default()
+}
+
+fn is_sarif_2_1_0_obj(val: &serde_json::Value) -> bool {
+    val.as_object().is_some_and(|obj| {
+        obj.get("version").and_then(|v| v.as_str()) == Some("2.1.0")
+            && obj.get("runs").and_then(|r| r.as_array()).is_some()
+    })
+}
+
+fn extract_sarif_value(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && is_sarif_2_1_0_obj(&val)
+        {
+            return Some(val);
+        }
+        if let Some(Ok(val)) = serde_json::Deserializer::from_str(trimmed)
+            .into_iter::<serde_json::Value>()
+            .next()
+            && is_sarif_2_1_0_obj(&val)
+        {
+            return Some(val);
+        }
+    }
+
+    let mut offset = 0usize;
+    let mut candidates = 0usize;
+    for line in raw.split_inclusive('\n') {
+        let leading_ws = line.len() - line.trim_start().len();
+        let trimmed_line = &line[leading_ws..];
+        if trimmed_line.starts_with('{') {
+            candidates += 1;
+            if candidates > 32 {
+                break;
+            }
+            if let Some(Ok(val)) = serde_json::Deserializer::from_str(&raw[offset + leading_ws..])
+                .into_iter::<serde_json::Value>()
+                .next()
+                && is_sarif_2_1_0_obj(&val)
+            {
+                return Some(val);
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn parse_sarif_json_in_workspace(
+    raw: &str,
+    workspace_root: Option<&Path>,
+) -> Option<Vec<DistilledDiagnostic>> {
+    let root = extract_sarif_value(raw)?;
+    let runs = root.get("runs")?.as_array()?;
+    let mut diags = Vec::new();
+
+    for run in runs {
+        let driver_rules = run
+            .pointer("/tool/driver/rules")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let extensions = run
+            .pointer("/tool/extensions")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let global_msgs = run.pointer("/tool/driver/globalMessageStrings");
+        let taxonomies = run
+            .get("taxonomies")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let uri_bases = collect_sarif_uri_bases(run);
+
+        let Some(results) = run.get("results").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        for result in results {
+            let kind = result
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fail");
+            if matches!(kind, "pass" | "notApplicable") || is_sarif_result_suppressed(result) {
+                continue;
+            }
+
+            let rule = resolve_sarif_rule(result, driver_rules, extensions);
+            let code = result
+                .get("ruleId")
+                .and_then(|v| v.as_str())
+                .or_else(|| result.pointer("/rule/id").and_then(|v| v.as_str()))
+                .or_else(|| rule.and_then(|r| r.get("id")).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let severity = map_sarif_severity(result, rule, kind);
+            let message = extract_sarif_message(result, rule, global_msgs, code.as_deref());
+            let loc = extract_sarif_location(result, &uri_bases, workspace_root);
+            let ws_ctx = extract_snippet(workspace_root, loc.file.as_deref(), loc.line);
+            let enclosing = loc
+                .symbol_signature
+                .clone()
+                .or_else(|| ws_ctx.as_ref().and_then(|c| c.enclosing_symbol.clone()));
+            let ast_context = if let Some(snip) = loc.snippet {
+                Some(AstContext {
+                    enclosing_symbol: enclosing.clone(),
+                    snippet: snip,
+                })
+            } else {
+                ws_ctx.map(|mut ctx| {
+                    if ctx.enclosing_symbol.is_none() {
+                        ctx.enclosing_symbol = enclosing.clone();
+                    }
+                    ctx
+                })
+            };
+
+            let (hint, is_security) = extract_sarif_hint_and_security(result, rule, taxonomies);
+            let clean_stack_trace = extract_sarif_code_flow(result, &uri_bases, workspace_root);
+
+            diags.push(DistilledDiagnostic {
+                id: String::new(),
+                severity: severity.to_string(),
+                category: if is_security {
+                    "security".to_string()
+                } else {
+                    "sarif".to_string()
+                },
+                code,
+                file: loc.file,
+                line: loc.line,
+                column: loc.column,
+                end_line: loc.end_line,
+                symbol_signature: enclosing,
+                ast_context,
+                message,
+                clean_stack_trace,
+                hint,
+            });
+        }
+    }
+
+    diags.sort_by_key(|d| match d.severity.as_str() {
+        "error" => 0u8,
+        "warning" => 1u8,
+        _ => 2u8,
+    });
+    for (idx, d) in diags.iter_mut().enumerate() {
+        d.id = format!("diag_{}", idx + 1);
+    }
+
+    Some(diags)
+}
+
+fn collect_sarif_uri_bases(run: &serde_json::Value) -> HashMap<String, String> {
+    let mut bases = HashMap::new();
+    if let Some(obj) = run.get("originalUriBaseIds").and_then(|v| v.as_object()) {
+        for (key, val) in obj {
+            if let Some(uri) = val.get("uri").and_then(|v| v.as_str()) {
+                bases.insert(key.clone(), uri.to_string());
+            }
+        }
+    }
+    bases
+}
+
+fn is_sarif_result_suppressed(result: &serde_json::Value) -> bool {
+    result
+        .get("suppressions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|s| s.get("status").and_then(|v| v.as_str()) != Some("rejected"))
+        })
+}
+
+fn resolve_sarif_rule<'a>(
+    result: &serde_json::Value,
+    driver_rules: &'a [serde_json::Value],
+    extensions: &'a [serde_json::Value],
+) -> Option<&'a serde_json::Value> {
+    let tc_idx = result
+        .pointer("/rule/toolComponent/index")
+        .and_then(|v| v.as_i64());
+    let rule_idx = result
+        .pointer("/rule/index")
+        .and_then(|v| v.as_u64())
+        .or_else(|| result.get("ruleIndex").and_then(|v| v.as_u64()));
+
+    if let Some(idx) = rule_idx {
+        let idx = idx as usize;
+        if let Some(tc) = tc_idx
+            && tc >= 0
+        {
+            if let Some(found) = extensions
+                .get(tc as usize)
+                .and_then(|e| e.get("rules"))
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.get(idx))
+            {
+                return Some(found);
+            }
+        } else if let Some(found) = driver_rules.get(idx) {
+            return Some(found);
+        }
+    }
+
+    let rule_id = result
+        .get("ruleId")
+        .and_then(|v| v.as_str())
+        .or_else(|| result.pointer("/rule/id").and_then(|v| v.as_str()))?;
+
+    driver_rules
+        .iter()
+        .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(rule_id))
+        .or_else(|| {
+            extensions.iter().find_map(|ext| {
+                ext.get("rules").and_then(|r| r.as_array()).and_then(|arr| {
+                    arr.iter()
+                        .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(rule_id))
+                })
+            })
+        })
+}
+
+fn map_sarif_severity(
+    result: &serde_json::Value,
+    rule: Option<&serde_json::Value>,
+    kind: &str,
+) -> &'static str {
+    let raw_level = result
+        .get("level")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            rule.and_then(|r| r.pointer("/defaultConfiguration/level"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or(if kind == "fail" { "warning" } else { "note" });
+
+    match raw_level.trim().to_ascii_lowercase().as_str() {
+        "error" => "error",
+        "warning" => "warning",
+        "note" | "none" | "info" => "notice",
+        _ => "warning",
+    }
+}
+
+fn extract_sarif_message(
+    result: &serde_json::Value,
+    rule: Option<&serde_json::Value>,
+    global_msgs: Option<&serde_json::Value>,
+    rule_id: Option<&str>,
+) -> String {
+    if let Some(msg) = result.get("message") {
+        if let Some(text) = msg
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return text.to_string();
+        }
+        if let Some(md) = msg
+            .get("markdown")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return md.to_string();
+        }
+        if let Some(msg_id) = msg.get("id").and_then(|v| v.as_str()) {
+            let tmpl = rule
+                .and_then(|r| r.get("messageStrings"))
+                .and_then(|ms| ms.get(msg_id))
+                .or_else(|| global_msgs.and_then(|gm| gm.get(msg_id)))
+                .and_then(|entry| {
+                    entry
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| entry.get("markdown").and_then(|v| v.as_str()))
+                });
+            if let Some(template) = tmpl {
+                let mut rendered = template.to_string();
+                if let Some(args) = msg.get("arguments").and_then(|v| v.as_array()) {
+                    for (i, arg) in args.iter().enumerate() {
+                        if let Some(arg_s) = arg.as_str() {
+                            rendered = rendered.replace(&format!("{{{i}}}"), arg_s);
+                        }
+                    }
+                }
+                let trimmed = rendered.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+
+    rule.and_then(|r| r.pointer("/shortDescription/text"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            rule.and_then(|r| r.pointer("/fullDescription/text"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| rule.and_then(|r| r.get("name")).and_then(|v| v.as_str()))
+        .or(rule_id)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("SARIF finding")
+        .to_string()
+}
+
+struct SarifLocation {
+    file: Option<String>,
+    line: Option<usize>,
+    column: Option<usize>,
+    end_line: Option<usize>,
+    symbol_signature: Option<String>,
+    snippet: Option<String>,
+}
+
+fn extract_sarif_location(
+    result: &serde_json::Value,
+    uri_bases: &HashMap<String, String>,
+    workspace_root: Option<&Path>,
+) -> SarifLocation {
+    let locations = result.get("locations").and_then(|v| v.as_array());
+    let primary = locations.and_then(|arr| {
+        arr.iter()
+            .find(|l| l.get("physicalLocation").is_some())
+            .or_else(|| arr.first())
+    });
+
+    let symbol_signature = primary
+        .and_then(|l| l.get("logicalLocations"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|ll| {
+            ll.get("fullyQualifiedName")
+                .and_then(|v| v.as_str())
+                .or_else(|| ll.get("decoratedName").and_then(|v| v.as_str()))
+                .or_else(|| ll.get("name").and_then(|v| v.as_str()))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let Some(phys) = primary.and_then(|l| l.get("physicalLocation")) else {
+        return SarifLocation {
+            file: None,
+            line: None,
+            column: None,
+            end_line: None,
+            symbol_signature,
+            snippet: None,
+        };
+    };
+
+    let artifact = phys.get("artifactLocation");
+    let raw_uri = artifact.and_then(|a| a.get("uri")).and_then(|v| v.as_str());
+    let uri_base_id = artifact
+        .and_then(|a| a.get("uriBaseId"))
+        .and_then(|v| v.as_str());
+    let file = raw_uri.and_then(|u| normalize_sarif_uri(u, uri_base_id, uri_bases, workspace_root));
+
+    let region = phys.get("region");
+    let line = region
+        .and_then(|r| r.get("startLine"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| n as usize);
+    let column = region
+        .and_then(|r| r.get("startColumn"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| n as usize);
+    let end_line = region
+        .and_then(|r| r.get("endLine"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| {
+            let e = n as usize;
+            line.map_or(e, |s| e.max(s))
+        })
+        .or(line);
+
+    let snippet = region
+        .and_then(|r| r.pointer("/snippet/text"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            phys.pointer("/contextRegion/snippet/text")
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|s| !s.trim().is_empty());
+
+    SarifLocation {
+        file,
+        line,
+        column,
+        end_line,
+        symbol_signature,
+        snippet,
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let b = (hi << 4) | lo;
+            if b == 0 {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == 0 {
+            return None;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn strip_file_scheme(raw: &str) -> (&str, bool) {
+    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
+        let rest = &raw[7..];
+        if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("localhost") {
+            let after_host = &rest[9..];
+            if after_host.is_empty() || after_host.starts_with('/') {
+                return (after_host, true);
+            }
+        }
+        (rest, true)
+    } else {
+        (raw, false)
+    }
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn normalize_sarif_uri(
+    raw: &str,
+    uri_base_id: Option<&str>,
+    uri_bases: &HashMap<String, String>,
+    workspace_root: Option<&Path>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    if trimmed.contains("://")
+        && !(trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+
+    let (after_scheme, had_file_scheme) = strip_file_scheme(trimmed);
+    let mut decoded = percent_decode_path(after_scheme)?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+
+    if let Some(root) = workspace_root {
+        let p = Path::new(&decoded);
+        if let Ok(rel) = p.strip_prefix(root) {
+            decoded = rel.to_string_lossy().into_owned();
+        } else if let Ok(canon_root) = std::fs::canonicalize(root)
+            && let Ok(rel) = p.strip_prefix(&canon_root)
+        {
+            decoded = rel.to_string_lossy().into_owned();
+        }
+    }
+
+    if decoded.starts_with('/')
+        && let Some(base_uri) = uri_base_id.and_then(|id| uri_bases.get(id))
+    {
+        let (base_after, _) = strip_file_scheme(base_uri.trim());
+        if let Some(base_decoded) = percent_decode_path(base_after) {
+            let base_clean = base_decoded.trim_end_matches('/');
+            if !base_clean.is_empty()
+                && let Some(rest) = decoded.strip_prefix(base_clean)
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                decoded = rest.trim_start_matches('/').to_string();
+            }
+        }
+    }
+
+    let candidate = if decoded.starts_with('/') {
+        if had_file_scheme {
+            decoded.trim_start_matches('/')
+        } else {
+            return None;
+        }
+    } else {
+        decoded.as_str()
+    };
+
+    if candidate.is_empty() || candidate.starts_with('\\') || has_windows_drive_prefix(candidate) {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    for seg in candidate.split(['/', '\\']) {
+        if seg == ".." {
+            return None;
+        }
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn normalize_cwe_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find("cwe-") {
+        let digits: String = trimmed[idx + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return Some(format!("CWE-{digits}"));
+        }
+    }
+    if lower.starts_with("cwe:") {
+        let digits: String = trimmed[4..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return Some(format!("CWE-{digits}"));
+        }
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Some(format!("CWE-{trimmed}"));
+    }
+    None
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+struct SarifSecurityMetadata {
+    cwes: Vec<String>,
+    reachability: Option<String>,
+    epss: Option<String>,
+    kev: bool,
+    security_severity: Option<String>,
+    has_security_tag: bool,
+}
+
+impl SarifSecurityMetadata {
+    fn new() -> Self {
+        Self {
+            cwes: Vec::new(),
+            reachability: None,
+            epss: None,
+            kev: false,
+            security_severity: None,
+            has_security_tag: false,
+        }
+    }
+
+    fn is_security(&self) -> bool {
+        !self.cwes.is_empty()
+            || self.reachability.is_some()
+            || self.epss.is_some()
+            || self.kev
+            || self.security_severity.is_some()
+            || self.has_security_tag
+    }
+
+    fn inspect_properties(&mut self, props: &serde_json::Value) {
+        if let Some(cwe_val) = props.get("cwe").or_else(|| props.get("cwes")) {
+            match cwe_val {
+                serde_json::Value::String(s) => {
+                    if let Some(c) = normalize_cwe_token(s) {
+                        push_unique(&mut self.cwes, c);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str()
+                            && let Some(c) = normalize_cwe_token(s)
+                        {
+                            push_unique(&mut self.cwes, c);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(tags) = props.get("tags").and_then(|v| v.as_array()) {
+            for t in tags.iter().filter_map(|v| v.as_str()) {
+                let lt = t.trim().to_ascii_lowercase();
+                if lt.contains("security") {
+                    self.has_security_tag = true;
+                }
+                if lt == "kev" || lt == "cisa-kev" || lt.ends_with("/kev") {
+                    self.kev = true;
+                }
+                if let Some(c) = normalize_cwe_token(t) {
+                    push_unique(&mut self.cwes, c);
+                }
+                if self.reachability.is_none()
+                    && let Some(val) = lt.strip_prefix("reachability:")
+                    && !val.is_empty()
+                {
+                    self.reachability = Some(val.to_string());
+                }
+            }
+        }
+        if self.reachability.is_none()
+            && let Some(r_val) = props
+                .get("reachability")
+                .or_else(|| props.get("reachability_status"))
+                .or_else(|| props.get("reachable"))
+                .or_else(|| props.get("is_reachable"))
+        {
+            self.reachability = match r_val {
+                serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                serde_json::Value::Bool(b) => {
+                    Some(if *b { "reachable" } else { "unreachable" }.into())
+                }
+                serde_json::Value::Object(obj) => obj
+                    .get("status")
+                    .or_else(|| obj.get("state"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                _ => None,
+            };
+        }
+        if self.epss.is_none()
+            && let Some(e_val) = props
+                .get("epss")
+                .or_else(|| props.get("epss_score"))
+                .or_else(|| props.get("epssScore"))
+        {
+            self.epss = match e_val {
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                serde_json::Value::Object(obj) => obj.get("score").and_then(|score| {
+                    if let Some(n) = score.as_f64() {
+                        Some(format!("{n}"))
+                    } else {
+                        score
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    }
+                }),
+                _ => None,
+            };
+        }
+        if !self.kev
+            && let Some(k_val) = props
+                .get("kev")
+                .or_else(|| props.get("in_kev"))
+                .or_else(|| props.get("inKev"))
+                .or_else(|| props.get("cisa_kev"))
+                .or_else(|| props.get("known_exploited"))
+        {
+            self.kev = match k_val {
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::String(s) => {
+                    let ls = s.trim().to_ascii_lowercase();
+                    !ls.is_empty() && !matches!(ls.as_str(), "false" | "no" | "0" | "none")
+                }
+                serde_json::Value::Object(obj) => obj
+                    .get("listed")
+                    .or_else(|| obj.get("known_exploited"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                _ => false,
+            };
+        }
+        if self.security_severity.is_none()
+            && let Some(ss) = props
+                .get("security-severity")
+                .or_else(|| props.get("cvss"))
+                .or_else(|| props.get("cvss_score"))
+        {
+            self.security_severity = match ss {
+                serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+        }
+    }
+
+    fn inspect_taxon_ref(&mut self, tref: &serde_json::Value, taxonomies: &[serde_json::Value]) {
+        let target = tref.get("target").unwrap_or(tref);
+        let tc_name = target
+            .pointer("/toolComponent/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if let Some(id) = target.get("id").and_then(|v| v.as_str()) {
+            if (tc_name.eq_ignore_ascii_case("CWE") || id.to_ascii_lowercase().contains("cwe"))
+                && let Some(c) = normalize_cwe_token(id)
+            {
+                push_unique(&mut self.cwes, c);
+            }
+            return;
+        }
+        if let Some(idx) = target.get("index").and_then(|v| v.as_u64()) {
+            let tc_idx = target
+                .pointer("/toolComponent/index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if let Some(tax) = taxonomies.get(tc_idx) {
+                let tax_name = tax.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(tid) = tax
+                    .get("taxa")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.get(idx as usize))
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                    && (tax_name.eq_ignore_ascii_case("CWE")
+                        || tid.to_ascii_lowercase().contains("cwe"))
+                    && let Some(c) = normalize_cwe_token(tid)
+                {
+                    push_unique(&mut self.cwes, c);
+                }
+            }
+        }
+    }
+}
+
+fn extract_sarif_hint_and_security(
+    result: &serde_json::Value,
+    rule: Option<&serde_json::Value>,
+    taxonomies: &[serde_json::Value],
+) -> (Option<String>, bool) {
+    let mut meta = SarifSecurityMetadata::new();
+
+    if let Some(rp) = rule.and_then(|r| r.get("properties")) {
+        meta.inspect_properties(rp);
+    }
+    if let Some(p) = result.get("properties") {
+        meta.inspect_properties(p);
+    }
+    if let Some(taxa) = result.get("taxa").and_then(|v| v.as_array()) {
+        for tref in taxa {
+            meta.inspect_taxon_ref(tref, taxonomies);
+        }
+    }
+    if let Some(rels) = rule
+        .and_then(|r| r.get("relationships"))
+        .and_then(|v| v.as_array())
+    {
+        for rel in rels {
+            meta.inspect_taxon_ref(rel, taxonomies);
+        }
+    }
+
+    let is_security = meta.is_security();
+
+    let remediation = rule
+        .and_then(|r| r.pointer("/help/text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rule.and_then(|r| r.pointer("/help/markdown"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            result
+                .pointer("/fixes/0/description/text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let help_uri = rule
+        .and_then(|r| r.get("helpUri"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut meta_parts = Vec::new();
+    if !meta.cwes.is_empty() {
+        meta_parts.push(meta.cwes.join(", "));
+    }
+    if let Some(r) = meta.reachability {
+        meta_parts.push(format!("reachability: {r}"));
+    }
+    if let Some(e) = meta.epss {
+        meta_parts.push(format!("EPSS: {e}"));
+    }
+    if meta.kev {
+        meta_parts.push("KEV: known exploited".to_string());
+    }
+    if let Some(ss) = meta.security_severity {
+        meta_parts.push(format!("security-severity: {ss}"));
+    }
+
+    let hint = match (remediation, meta_parts.is_empty(), help_uri) {
+        (Some(rem), false, _) => Some(format!("{rem} [{}]", meta_parts.join(" | "))),
+        (Some(rem), true, _) => Some(rem.to_string()),
+        (None, false, Some(uri)) => Some(format!("{} | Docs: {uri}", meta_parts.join(" | "))),
+        (None, false, None) => Some(meta_parts.join(" | ")),
+        (None, true, Some(uri)) => Some(format!("Docs: {uri}")),
+        (None, true, None) => None,
+    };
+
+    (hint, is_security)
+}
+
+fn extract_sarif_code_flow(
+    result: &serde_json::Value,
+    uri_bases: &HashMap<String, String>,
+    workspace_root: Option<&Path>,
+) -> Vec<String> {
+    let mut trace = Vec::new();
+    let Some(tfl) = result
+        .pointer("/codeFlows/0/threadFlows/0/locations")
+        .and_then(|v| v.as_array())
+    else {
+        return trace;
+    };
+    for step in tfl.iter().take(5) {
+        let loc = step.get("location").unwrap_or(step);
+        let phys = loc.get("physicalLocation");
+        let file = phys
+            .and_then(|p| p.pointer("/artifactLocation/uri"))
+            .and_then(|v| v.as_str())
+            .and_then(|u| {
+                let bid = phys
+                    .and_then(|p| p.pointer("/artifactLocation/uriBaseId"))
+                    .and_then(|v| v.as_str());
+                normalize_sarif_uri(u, bid, uri_bases, workspace_root)
+            });
+        let line = phys
+            .and_then(|p| p.pointer("/region/startLine"))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0);
+        let msg = loc
+            .pointer("/message/text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (file, line, msg) {
+            (Some(f), Some(l), Some(m)) => trace.push(format!("{f}:{l} ({m})")),
+            (Some(f), Some(l), None) => trace.push(format!("{f}:{l}")),
+            (Some(f), None, Some(m)) => trace.push(format!("{f} ({m})")),
+            (_, _, Some(m)) => trace.push(m.to_string()),
+            _ => {}
+        }
+    }
+    trace
 }
 
 const MAX_SNIPPET_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -1445,5 +2384,383 @@ pkg/other.go:7:3: syntax error\n";
         );
         assert_eq!(rep.diagnostics.len(), 1);
         assert_eq!(rep.diagnostics[0].code.as_deref(), Some("TS2322"));
+    }
+
+    #[test]
+    fn distills_sarif_2_1_0_with_remediation_security_metadata_and_file_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/my file.rs"),
+            "pub fn query(input: &str) {\n    run_sql(\n        input,\n    );\n}\n",
+        )
+        .unwrap();
+
+        let ws_uri_base = format!(
+            "file://{}/",
+            dir.path().to_string_lossy().trim_end_matches('/')
+        );
+        let sarif = serde_json::json!({
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "uirapia",
+                        "rules": [
+                            {
+                                "id": "UIR-001",
+                                "defaultConfiguration": { "level": "warning" },
+                                "help": { "text": "Use parameterized SQL queries." },
+                                "properties": {
+                                    "tags": ["security", "external/cwe/cwe-89"],
+                                    "security-severity": "9.8"
+                                }
+                            },
+                            {
+                                "id": "UIR-002",
+                                "help": { "markdown": "Escape **HTML** output." }
+                            },
+                            {
+                                "id": "UIR-003",
+                                "shortDescription": { "text": "Informational finding" }
+                            }
+                        ]
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": "UIR-002",
+                        "level": "note",
+                        "message": { "text": "Potential XSS sink" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "file://localhost/src/web.rs" },
+                                "region": {
+                                    "startLine": 12,
+                                    "startColumn": 3,
+                                    "snippet": { "text": "render(raw_html)" }
+                                }
+                            }
+                        }],
+                        "taxa": [{ "id": "CWE-79", "toolComponent": { "name": "CWE" } }]
+                    },
+                    {
+                        "ruleId": "UIR-003",
+                        "kind": "informational",
+                        "message": { "text": "Third-party notice" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "./src/notice.rs" },
+                                "region": { "startLine": 7 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "UIR-003",
+                        "level": "none",
+                        "message": { "text": "Explicit none level" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "file:///src/none_level.rs" },
+                                "region": { "startLine": 9 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "UIR-001",
+                        "level": "error",
+                        "message": { "text": "Unsanitized SQL input" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": format!("{ws_uri_base}src/my%20file.rs") },
+                                "region": { "startLine": 2, "startColumn": 5, "endLine": 3 }
+                            },
+                            "logicalLocations": [{
+                                "fullyQualifiedName": "crate::db::query",
+                                "kind": "function"
+                            }]
+                        }],
+                        "properties": {
+                            "reachability": "reachable",
+                            "epss": 0.942,
+                            "kev": true
+                        }
+                    },
+                    {
+                        "ruleId": "UIR-002",
+                        "level": "warning",
+                        "message": { "text": "Suppressed finding" },
+                        "suppressions": [{ "kind": "inSource", "status": "accepted" }],
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/suppressed.rs" },
+                                "region": { "startLine": 1 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "UIR-002",
+                        "kind": "pass",
+                        "message": { "text": "Passed check" }
+                    },
+                    {
+                        "ruleId": "UIR-002",
+                        "level": "warning",
+                        "message": { "text": "Rejected suppression stays" },
+                        "suppressions": [{ "kind": "inSource", "status": "rejected" }],
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/kept.rs" },
+                                "region": { "startLine": 4 }
+                            }
+                        }]
+                    }
+                ]
+            }]
+        })
+        .to_string();
+
+        let direct = parse_sarif_json(&sarif);
+        assert_eq!(direct.len(), 5);
+
+        let with_banner = format!("\x1b[33mScanning workspace...\x1b[0m\n{sarif}\nScan done.\n");
+        assert!(is_sarif_payload(with_banner.as_bytes(), b""));
+
+        let rep = distill_output(
+            "run_sarif",
+            "sast",
+            &DistillerKind::Auto,
+            with_banner.as_bytes(),
+            b"",
+            "sha256:sarif",
+            Some(dir.path()),
+            10,
+        );
+        assert_eq!(rep.workdir, None);
+        let serialized = serde_json::to_string(&rep).unwrap();
+        assert!(!serialized.contains("\"workdir\""));
+        assert_eq!(rep.diagnostics.len(), 5);
+
+        // Highest severity (`error`) is sorted first.
+        let d0 = &rep.diagnostics[0];
+        assert_eq!(d0.code.as_deref(), Some("UIR-001"));
+        assert_eq!(d0.severity, "error");
+        assert_eq!(d0.category, "security");
+        assert_eq!(d0.file.as_deref(), Some("src/my file.rs"));
+        assert_eq!(d0.line, Some(2));
+        assert_eq!(d0.column, Some(5));
+        assert_eq!(d0.end_line, Some(3));
+        assert_eq!(d0.symbol_signature.as_deref(), Some("crate::db::query"));
+        assert!(
+            d0.ast_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.snippet.contains("run_sql"))
+        );
+        let hint0 = d0.hint.as_deref().unwrap();
+        assert!(hint0.contains("Use parameterized SQL queries."));
+        assert!(hint0.contains("CWE-89"));
+        assert!(hint0.contains("reachability: reachable"));
+        assert!(hint0.contains("EPSS: 0.942"));
+        assert!(hint0.contains("KEV"));
+
+        // Rejected-suppression warning precedes notices.
+        assert_eq!(rep.diagnostics[1].severity, "warning");
+        assert_eq!(rep.diagnostics[1].file.as_deref(), Some("src/kept.rs"));
+
+        // `note` and `none` map to `notice`, preserving SARIF snippet and CWE-79.
+        let d2 = &rep.diagnostics[2];
+        assert_eq!(d2.severity, "notice");
+        assert_eq!(d2.file.as_deref(), Some("src/web.rs"));
+        assert_eq!(
+            d2.ast_context.as_ref().map(|c| c.snippet.as_str()),
+            Some("render(raw_html)")
+        );
+        assert!(
+            d2.hint
+                .as_deref()
+                .unwrap()
+                .contains("Escape **HTML** output.")
+        );
+        assert!(d2.hint.as_deref().unwrap().contains("CWE-79"));
+
+        assert_eq!(rep.diagnostics[3].severity, "notice");
+        assert_eq!(rep.diagnostics[3].file.as_deref(), Some("src/notice.rs"));
+        assert_eq!(rep.diagnostics[4].severity, "notice");
+        assert_eq!(
+            rep.diagnostics[4].file.as_deref(),
+            Some("src/none_level.rs")
+        );
+    }
+
+    #[test]
+    fn sarif_handles_empty_results_and_rejects_unsafe_uris() {
+        let empty_sarif =
+            r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"uirapia"}},"results":[]}]}"#;
+        assert!(is_sarif_payload(empty_sarif.as_bytes(), b""));
+        for kind in [&DistillerKind::Sarif, &DistillerKind::Auto] {
+            let rep = distill_output(
+                "run_clean",
+                "sast",
+                kind,
+                empty_sarif.as_bytes(),
+                b"",
+                "sha256:empty",
+                None,
+                10,
+            );
+            assert!(
+                rep.diagnostics.is_empty(),
+                "clean SARIF must not emit fallback error for {kind:?}: {:?}",
+                rep.diagnostics
+            );
+        }
+
+        // Non-SARIF crash text under DistillerKind::Sarif falls back to runtime error.
+        let crash = distill_output(
+            "run_crash",
+            "sast",
+            &DistillerKind::Sarif,
+            b"",
+            b"fatal: scanner crashed\n",
+            "sha256:crash",
+            None,
+            10,
+        );
+        assert_eq!(crash.diagnostics.len(), 1);
+        assert_eq!(crash.diagnostics[0].category, "runtime_error");
+
+        // Unsafe / traversal / absolute / non-file URIs must be sanitized to file: None.
+        let unsafe_uris = [
+            "../outside.rs",
+            "src/%2e%2e/secret.rs",
+            "file:///../secret.rs",
+            "file:///tmp/ws/../../etc/passwd",
+            "src/bad%00.rs",
+            "/etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "https://example.com/a.rs",
+        ];
+        let results: Vec<serde_json::Value> = unsafe_uris
+            .iter()
+            .enumerate()
+            .map(|(i, uri)| {
+                serde_json::json!({
+                    "ruleId": format!("BAD-{i}"),
+                    "level": "error",
+                    "message": { "text": format!("bad path {uri}") },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": uri },
+                            "region": { "startLine": 1 }
+                        }
+                    }]
+                })
+            })
+            .collect();
+        let bad_sarif = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{ "tool": { "driver": { "name": "test" } }, "results": results }]
+        })
+        .to_string();
+        let ws = tempfile::tempdir().unwrap();
+        let bad_rep = distill_output(
+            "run_bad_uri",
+            "sast",
+            &DistillerKind::Sarif,
+            bad_sarif.as_bytes(),
+            b"",
+            "sha256:baduri",
+            Some(ws.path()),
+            20,
+        );
+        assert_eq!(bad_rep.diagnostics.len(), unsafe_uris.len());
+        for d in &bad_rep.diagnostics {
+            assert_eq!(d.file, None, "unsafe URI leaked as file: {:?}", d);
+        }
+
+        // Normal compiler/test log is NOT detected as SARIF payload.
+        assert!(!is_sarif_payload(
+            b"running 3 tests\nversion 2.1.0 runs ok\n",
+            b""
+        ));
+
+        // Extension rules, messageStrings interpolation, originalUriBaseIds, and codeFlows.
+        let ext_sarif = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": { "name": "scanner" },
+                    "extensions": [{
+                        "name": "sec-pack",
+                        "rules": [{
+                            "id": "EXT-101",
+                            "defaultConfiguration": { "level": "warning" },
+                            "messageStrings": {
+                                "default": { "text": "Tainted flow from {0} to {1}" }
+                            },
+                            "relationships": [{
+                                "target": { "id": "CWE-22", "toolComponent": { "name": "CWE" } }
+                            }],
+                            "helpUri": "https://example.test/rules/EXT-101"
+                        }]
+                    }]
+                },
+                "originalUriBaseIds": {
+                    "%SRCROOT%": { "uri": "file:///custom/workspace/" }
+                },
+                "results": [{
+                    "rule": { "index": 0, "toolComponent": { "index": 0 } },
+                    "message": { "id": "default", "arguments": ["req.query", "fs.readFile"] },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": {
+                                "uri": "file:///custom/workspace/api/handler.ts",
+                                "uriBaseId": "%SRCROOT%"
+                            },
+                            "region": { "startLine": 18, "startColumn": 9 }
+                        }
+                    }],
+                    "codeFlows": [{
+                        "threadFlows": [{
+                            "locations": [{
+                                "location": {
+                                    "physicalLocation": {
+                                        "artifactLocation": { "uri": "api/routes.ts" },
+                                        "region": { "startLine": 5 }
+                                    },
+                                    "message": { "text": "entry point" }
+                                }
+                            }]
+                        }]
+                    }],
+                    "properties": {
+                        "reachable": false,
+                        "epss": { "score": 0.12 },
+                        "kev": { "listed": false }
+                    }
+                }]
+            }]
+        })
+        .to_string();
+        let ext_diags = parse_sarif_json(&ext_sarif);
+        assert_eq!(ext_diags.len(), 1);
+        assert_eq!(ext_diags[0].code.as_deref(), Some("EXT-101"));
+        assert_eq!(ext_diags[0].severity, "warning");
+        assert_eq!(ext_diags[0].file.as_deref(), Some("api/handler.ts"));
+        assert_eq!(
+            ext_diags[0].message,
+            "Tainted flow from req.query to fs.readFile"
+        );
+        assert_eq!(
+            ext_diags[0].clean_stack_trace,
+            vec!["api/routes.ts:5 (entry point)"]
+        );
+        let ext_hint = ext_diags[0].hint.as_deref().unwrap();
+        assert!(ext_hint.contains("CWE-22"));
+        assert!(ext_hint.contains("reachability: unreachable"));
+        assert!(ext_hint.contains("EPSS: 0.12"));
+        assert!(!ext_hint.contains("KEV"));
+        assert!(ext_hint.contains("Docs: https://example.test/rules/EXT-101"));
     }
 }

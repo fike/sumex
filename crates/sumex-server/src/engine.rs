@@ -643,6 +643,21 @@ impl SumexEngine {
                         if let Some(dj) = &cached.distilled_json
                             && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
                         {
+                            emit_run_event(
+                                tx,
+                                observer.as_ref(),
+                                pb::RunEvent {
+                                    run_id: run_id.clone(),
+                                    timestamp_unix_ms: unix_now_ms(),
+                                    payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                                        pb::DiagnosticsReadyEvent {
+                                            step_id: step.id.clone(),
+                                            distilled_json: dj.clone(),
+                                            compression_ratio: diag.compression.compression_ratio,
+                                        },
+                                    )),
+                                },
+                            );
                             all_diagnostics.push(diag);
                         }
                         emit_run_event(
@@ -735,8 +750,15 @@ impl SumexEngine {
                     let passed = exec.exit_code == 0;
                     let mut distilled_opt: Option<DistilledDiagnostics> = None;
                     let mut distilled_json: Option<String> = None;
+                    let should_distill = !passed
+                        || step.distiller == sumex_core::DistillerKind::Sarif
+                        || (step.distiller == sumex_core::DistillerKind::Auto
+                            && sumex_distill::is_sarif_payload(&clean_stdout, &clean_stderr));
 
-                    if !passed {
+                    if should_distill {
+                        let diag_ws =
+                            sumex_runner::resolve_contained_workdir(&ws_root, &step.workdir)
+                                .unwrap_or_else(|_| ws_root.clone());
                         let mut diag = distill_output(
                             &run_id_c,
                             &step.id,
@@ -744,32 +766,38 @@ impl SumexEngine {
                             &clean_stdout,
                             &clean_stderr,
                             &raw_log_hash,
-                            Some(&ws_root),
+                            Some(&diag_ws),
                             10,
                         );
+                        let trimmed_wd = step.workdir.trim();
+                        diag.workdir =
+                            (!trimmed_wd.is_empty() && trimmed_wd != "." && trimmed_wd != "./")
+                                .then(|| trimmed_wd.to_string());
                         diag.flakiness.reexecutions = reexecutions;
                         diag.flakiness.flaky_detected = flaky_detected;
                         diag.flakiness.verified_deterministic = !flaky_detected;
                         redact_diagnostics(&mut diag, &secrets);
 
-                        let dj = serde_json::to_string(&diag)?;
-                        emit_run_event(
-                            &tx_c,
-                            observer_c.as_ref(),
-                            pb::RunEvent {
-                                run_id: run_id_c.clone(),
-                                timestamp_unix_ms: unix_now_ms(),
-                                payload: Some(pb::run_event::Payload::DiagnosticsReady(
-                                    pb::DiagnosticsReadyEvent {
-                                        step_id: step.id.clone(),
-                                        distilled_json: dj.clone(),
-                                        compression_ratio: diag.compression.compression_ratio,
-                                    },
-                                )),
-                            },
-                        );
-                        distilled_json = Some(dj);
-                        distilled_opt = Some(diag);
+                        if !passed || !diag.diagnostics.is_empty() {
+                            let dj = serde_json::to_string(&diag)?;
+                            emit_run_event(
+                                &tx_c,
+                                observer_c.as_ref(),
+                                pb::RunEvent {
+                                    run_id: run_id_c.clone(),
+                                    timestamp_unix_ms: unix_now_ms(),
+                                    payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                                        pb::DiagnosticsReadyEvent {
+                                            step_id: step.id.clone(),
+                                            distilled_json: dj.clone(),
+                                            compression_ratio: diag.compression.compression_ratio,
+                                        },
+                                    )),
+                                },
+                            );
+                            distilled_json = Some(dj);
+                            distilled_opt = Some(diag);
+                        }
                     }
 
                     if passed && step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
@@ -2261,6 +2289,7 @@ export default definePipeline({
                 hint: Some(format!("try {vault_secret}")),
             }],
             truncated_count: 0,
+            workdir: None,
         };
         redact_diagnostics(&mut synthetic, &engine.secrets);
         let red_json = serde_json::to_string(&synthetic).unwrap();
@@ -2963,5 +2992,250 @@ export default definePipeline({
             .await
             .unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod issue_106_sarif_tests {
+    use super::*;
+    use sumex_runner::LocalIsolatedRunner;
+
+    #[tokio::test]
+    async fn exit_zero_sarif_and_auto_distill_with_workdir_redaction_and_cas_replay() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo_dir = outer.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("packages/api/src")).unwrap();
+        std::fs::write(
+            repo_dir.join("packages/api/src/handler.ts"),
+            "export function handle(x: string) {\n  return eval(x);\n}\n",
+        )
+        .unwrap();
+
+        let vault_secret = format!("sumex_sarif_tok_{}", "q".repeat(20));
+        let sarif_pkg = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "uirapia",
+                        "rules": [{
+                            "id": "JS-EVAL",
+                            "help": { "text": "Avoid dynamic evaluation." },
+                            "properties": { "cwe": ["CWE-95"] }
+                        }]
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": "JS-EVAL",
+                        "level": "warning",
+                        "message": { "text": format!("Dangerous eval leak {vault_secret}") },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/handler.ts" },
+                                "region": { "startLine": 2, "startColumn": 10 }
+                            }
+                        }]
+                    },
+                    {
+                        "ruleId": "JS-INFO",
+                        "level": "note",
+                        "message": { "text": "Advisory check" },
+                        "locations": [{
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": "src/handler.ts" },
+                                "region": { "startLine": 1 }
+                            }
+                        }]
+                    }
+                ]
+            }]
+        })
+        .to_string();
+        std::fs::write(repo_dir.join("packages/api/report.sarif"), &sarif_pkg).unwrap();
+
+        let sarif_auto = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": { "driver": { "name": "auto-scan" } },
+                "results": [{
+                    "ruleId": "AUTO-1",
+                    "level": "warning",
+                    "message": { "text": "Auto-detected warning" },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": "packages/api/src/handler.ts" },
+                            "region": { "startLine": 1 }
+                        }
+                    }]
+                }]
+            }]
+        })
+        .to_string();
+        std::fs::write(repo_dir.join("auto.sarif"), &sarif_auto).unwrap();
+
+        let sarif_clean = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{ "tool": { "driver": { "name": "clean" } }, "results": [] }]
+        })
+        .to_string();
+        std::fs::write(repo_dir.join("clean.sarif"), &sarif_clean).unwrap();
+
+        let pipeline_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sarif-exit0-ci",
+  steps: [
+    step("sarif-explicit", {
+      workdir: "packages/api",
+      distiller: "sarif",
+      command: ["cat", "report.sarif"]
+    }),
+    step("sarif-auto", {
+      distiller: "auto",
+      command: ["cat", "auto.sarif"]
+    }),
+    step("sarif-clean", {
+      distiller: "sarif",
+      command: ["cat", "clean.sarif"]
+    }),
+    step("plain-pass", {
+      distiller: "auto",
+      command: ["echo", "all good"]
+    })
+  ]
+});"#;
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
+        let mut vault = SecretVault::new();
+        vault.insert("SARIF_SECRET", &vault_secret);
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault,
+        );
+
+        let sub = PatchSubmission {
+            repo_id: repo_dir.to_string_lossy().to_string(),
+            base_commit: String::new(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: AuditActor {
+                kind: "HUMAN".into(),
+                identity: "sarif-tester".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let res = engine
+            .execute_patch_with_options(
+                sub.clone(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.clone()),
+                    ..Default::default()
+                },
+                Some(ev_tx),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.state, "PASSED");
+        assert_eq!(res.steps.len(), 4);
+        assert_eq!(
+            res.diagnostics.len(),
+            2,
+            "expected diagnostics only for sarif-explicit and sarif-auto, got {:?}",
+            res.diagnostics
+        );
+
+        let pkg_rep = res
+            .diagnostics
+            .iter()
+            .find(|r| r.step_id == "sarif-explicit")
+            .unwrap();
+        assert_eq!(pkg_rep.workdir.as_deref(), Some("packages/api"));
+        assert_eq!(pkg_rep.diagnostics.len(), 2);
+        assert_eq!(pkg_rep.diagnostics[0].severity, "warning");
+        assert!(!pkg_rep.diagnostics[0].message.contains(&vault_secret));
+        assert!(
+            pkg_rep.diagnostics[0]
+                .ast_context
+                .as_ref()
+                .is_some_and(|c| c.snippet.contains("eval(x)"))
+        );
+        assert_eq!(pkg_rep.diagnostics[1].severity, "notice");
+
+        let auto_rep = res
+            .diagnostics
+            .iter()
+            .find(|r| r.step_id == "sarif-auto")
+            .unwrap();
+        assert_eq!(auto_rep.workdir, None);
+        assert_eq!(auto_rep.diagnostics.len(), 1);
+
+        // Persisted run retains workdir and redacted diagnostics.
+        let stored = engine.get_run(&res.run_id).await.unwrap().unwrap();
+        assert_eq!(stored.diagnostics.len(), 2);
+        assert!(
+            !serde_json::to_string(&stored.diagnostics)
+                .unwrap()
+                .contains(&vault_secret)
+        );
+
+        let mut diag_steps = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let Some(pb::run_event::Payload::DiagnosticsReady(d)) = ev.payload {
+                assert!(!d.distilled_json.contains(&vault_secret));
+                diag_steps.push(d.step_id);
+            }
+        }
+        diag_steps.sort();
+        assert_eq!(diag_steps, vec!["sarif-auto", "sarif-explicit"]);
+
+        // Second run hits EXACT_CAS and replays SARIF diagnostics + DiagnosticsReady events.
+        let (ev_tx2, mut ev_rx2) = mpsc::unbounded_channel();
+        let res2 = engine
+            .execute_patch_with_options(
+                sub,
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir),
+                    ..Default::default()
+                },
+                Some(ev_tx2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.state, "PASSED");
+        assert!(res2.steps.iter().all(|s| s.cache_hit == "EXACT_CAS"));
+        assert_eq!(res2.diagnostics.len(), 2);
+        let pkg_rep2 = res2
+            .diagnostics
+            .iter()
+            .find(|r| r.step_id == "sarif-explicit")
+            .unwrap();
+        assert_eq!(pkg_rep2.workdir.as_deref(), Some("packages/api"));
+
+        let mut cached_diag_steps = Vec::new();
+        while let Ok(ev) = ev_rx2.try_recv() {
+            if let Some(pb::run_event::Payload::DiagnosticsReady(d)) = ev.payload {
+                cached_diag_steps.push(d.step_id);
+            }
+        }
+        cached_diag_steps.sort();
+        assert_eq!(cached_diag_steps, vec!["sarif-auto", "sarif-explicit"]);
     }
 }
