@@ -12,5 +12,7 @@ pub use dag::{
 };
 pub use merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue};
 pub use patch::{
-    ActionKeyInputs, FileDelta, FileDeltaOp, PatchError, VirtualWorkspace, WorkspaceFileIndex,
+    ActionKeyInputs, BaseTreeCacheStats, CachedWorkspaceProvider, FileDelta, FileDeltaOp,
+    MaterializedBaseTree, PatchError, VirtualWorkspace, WorkspaceFileIndex, WorkspaceProvider,
+    global_workspace_provider,
 };

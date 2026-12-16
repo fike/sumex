@@ -1,11 +1,12 @@
 use crate::cas::sha256_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use tempfile::TempDir;
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -288,6 +289,166 @@ impl WorkspaceFileIndex {
             hex::encode(hasher.finalize())
         )))
     }
+
+    /// Incrementally refreshes only `rel_paths` in this index without re-scanning untouched files.
+    /// Preserves `WorkspaceFileIndex::scan` pruning rules (depth-1 `.git`, `target`, `node_modules`)
+    /// and invalidates `ast_cache` entries for refreshed paths.
+    pub fn refresh_paths(
+        &mut self,
+        root: &Path,
+        rel_paths: &[String],
+    ) -> Result<(), std::io::Error> {
+        let root_meta = std::fs::symlink_metadata(root)?;
+        if !root_meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("workspace root '{}' is not a directory", root.display()),
+            ));
+        }
+
+        for raw in rel_paths {
+            let clean_rel = normalize_refresh_rel_path(raw)?;
+            if clean_rel.as_os_str().is_empty() {
+                continue;
+            }
+            self.ast_cache.remove(&clean_rel);
+
+            if is_pruned_workspace_rel_path(&clean_rel) {
+                self.remove_exact_entry(&clean_rel);
+                continue;
+            }
+
+            if has_blocked_ancestor(root, &clean_rel)? {
+                self.remove_self_and_descendants(&clean_rel);
+                continue;
+            }
+
+            let abs = root.join(&clean_rel);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = std::fs::read_link(&abs)?;
+                    let key_str = clean_rel.to_string_lossy().to_string();
+                    self.remove_self_and_descendants(&clean_rel);
+                    self.symlinks
+                        .insert(key_str, target.to_string_lossy().to_string());
+                    self.path_symlinks
+                        .insert(clean_rel, target.into_os_string());
+                }
+                Ok(meta) if meta.file_type().is_file() => {
+                    let bytes = std::fs::read(&abs)?;
+                    let digest = sha256_hex(&bytes);
+                    let exec_mode = read_exec_bits(&meta);
+                    let key_str = clean_rel.to_string_lossy().to_string();
+                    self.remove_self_and_descendants(&clean_rel);
+                    self.files.insert(key_str, digest.clone());
+                    self.path_files.insert(
+                        clean_rel,
+                        IndexedFileMeta {
+                            sha256: digest,
+                            exec_mode,
+                        },
+                    );
+                }
+                Ok(meta) if meta.file_type().is_dir() => {
+                    self.remove_exact_entry(&clean_rel);
+                }
+                Ok(_) => {
+                    self.remove_self_and_descendants(&clean_rel);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.remove_self_and_descendants(&clean_rel);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_exact_entry(&mut self, clean_rel: &Path) {
+        self.ast_cache.remove(clean_rel);
+        let key_str = clean_rel.to_string_lossy().to_string();
+        self.files.remove(&key_str);
+        self.symlinks.remove(&key_str);
+        self.path_files.remove(clean_rel);
+        self.path_symlinks.remove(clean_rel);
+    }
+
+    fn remove_self_and_descendants(&mut self, clean_rel: &Path) {
+        let dead_files: Vec<PathBuf> = self
+            .path_files
+            .keys()
+            .filter(|p| p.starts_with(clean_rel))
+            .cloned()
+            .collect();
+        for p in dead_files {
+            self.path_files.remove(&p);
+            self.ast_cache.remove(&p);
+            self.files.remove(&p.to_string_lossy().to_string());
+        }
+        let dead_symlinks: Vec<PathBuf> = self
+            .path_symlinks
+            .keys()
+            .filter(|p| p.starts_with(clean_rel))
+            .cloned()
+            .collect();
+        for p in dead_symlinks {
+            self.path_symlinks.remove(&p);
+            self.ast_cache.remove(&p);
+            self.symlinks.remove(&p.to_string_lossy().to_string());
+        }
+    }
+}
+
+fn normalize_refresh_rel_path(raw: &str) -> Result<PathBuf, std::io::Error> {
+    if raw.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("NUL byte in relative path: {raw}"),
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsafe relative path in refresh_paths: {raw}"),
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn is_pruned_workspace_rel_path(clean_rel: &Path) -> bool {
+    let mut comps = clean_rel.components();
+    let Some(std::path::Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    comps.next().is_some() && (first == ".git" || first == "target" || first == "node_modules")
+}
+
+fn has_blocked_ancestor(root: &Path, clean_rel: &Path) -> Result<bool, std::io::Error> {
+    let Some(parent) = clean_rel.parent() else {
+        return Ok(false);
+    };
+    let mut cur = root.to_path_buf();
+    for comp in parent.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn should_descend_workspace_entry(entry: &walkdir::DirEntry, extra_root_dir: Option<&str>) -> bool {
@@ -421,6 +582,232 @@ fn resolve_allowed_languages(enabled_languages: &[String]) -> Vec<crate::ast::As
     }
 }
 
+/// Default capacity for the bounded process-global `base_commit` tree cache.
+pub const DEFAULT_BASE_TREE_CACHE_CAPACITY: usize = 4;
+
+/// Result returned by [`WorkspaceProvider::materialize_base`].
+#[derive(Debug, Clone)]
+pub struct MaterializedBaseTree {
+    pub extracted_via_git: bool,
+    pub base_index: Option<WorkspaceFileIndex>,
+}
+
+/// Strategy trait for materializing a workspace base tree before applying speculative diffs/deltas.
+pub trait WorkspaceProvider: Send + Sync {
+    fn materialize_base(
+        &self,
+        base_repo: &Path,
+        base_commit: &str,
+        dst: &Path,
+    ) -> Result<MaterializedBaseTree, PatchError>;
+}
+
+/// Snapshot of [`CachedWorkspaceProvider`] hit/miss/eviction metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BaseTreeCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub cached_entries: usize,
+}
+
+#[derive(Debug)]
+struct CachedBaseTree {
+    _dir: TempDir,
+    root: PathBuf,
+    index: WorkspaceFileIndex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BaseTreeCacheKey {
+    canonical_repo: PathBuf,
+    commit_oid: String,
+}
+
+#[derive(Debug)]
+struct BaseTreeCache {
+    capacity: usize,
+    entries: HashMap<BaseTreeCacheKey, Arc<CachedBaseTree>>,
+    lru_order: VecDeque<BaseTreeCacheKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl BaseTreeCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn touch_lru(&mut self, key: &BaseTreeCacheKey) {
+        if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(key.clone());
+    }
+}
+
+/// Bounded LRU cache of extracted immutable `base_commit` trees and precomputed [`WorkspaceFileIndex`]es.
+#[derive(Debug)]
+pub struct CachedWorkspaceProvider {
+    cache: Mutex<BaseTreeCache>,
+}
+
+impl CachedWorkspaceProvider {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            cache: Mutex::new(BaseTreeCache::new(capacity)),
+        }
+    }
+
+    pub fn stats(&self) -> BaseTreeCacheStats {
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        BaseTreeCacheStats {
+            hits: guard.hits,
+            misses: guard.misses,
+            evictions: guard.evictions,
+            cached_entries: guard.entries.len(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .capacity
+    }
+
+    fn record_miss(&self) {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.misses += 1;
+    }
+
+    fn get_cached(&self, key: &BaseTreeCacheKey) -> Option<Arc<CachedBaseTree>> {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entries.get(key).cloned()?;
+        guard.touch_lru(key);
+        guard.hits += 1;
+        Some(entry)
+    }
+
+    fn insert_or_get(
+        &self,
+        key: BaseTreeCacheKey,
+        entry: Arc<CachedBaseTree>,
+    ) -> Arc<CachedBaseTree> {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.entries.get(&key).cloned() {
+            guard.touch_lru(&key);
+            guard.hits += 1;
+            return existing;
+        }
+        guard.misses += 1;
+        while guard.entries.len() >= guard.capacity {
+            let Some(evicted_key) = guard.lru_order.pop_front() else {
+                break;
+            };
+            if guard.entries.remove(&evicted_key).is_some() {
+                guard.evictions += 1;
+            }
+        }
+        guard.lru_order.push_back(key.clone());
+        guard.entries.insert(key, entry.clone());
+        entry
+    }
+}
+
+impl Default for CachedWorkspaceProvider {
+    fn default() -> Self {
+        Self::new(DEFAULT_BASE_TREE_CACHE_CAPACITY)
+    }
+}
+
+impl WorkspaceProvider for CachedWorkspaceProvider {
+    fn materialize_base(
+        &self,
+        base_repo: &Path,
+        base_commit: &str,
+        dst: &Path,
+    ) -> Result<MaterializedBaseTree, PatchError> {
+        if !base_commit.is_empty() {
+            validate_base_commit(base_commit)?;
+        }
+
+        if !base_commit.is_empty()
+            && is_git_repo(base_repo)
+            && let Ok(commit_oid) = resolve_git_commit_oid(base_repo, base_commit)
+            && let Ok(canonical_repo) = std::fs::canonicalize(base_repo)
+        {
+            let key = BaseTreeCacheKey {
+                canonical_repo,
+                commit_oid: commit_oid.clone(),
+            };
+            if let Some(cached) = self.get_cached(&key) {
+                copy_tree_with_filter(&cached.root, dst, false)?;
+                return Ok(MaterializedBaseTree {
+                    extracted_via_git: true,
+                    base_index: Some(cached.index.clone()),
+                });
+            }
+
+            if self.capacity() == 0 {
+                extract_git_commit(base_repo, &commit_oid, dst)?;
+                self.record_miss();
+                return Ok(MaterializedBaseTree {
+                    extracted_via_git: true,
+                    base_index: None,
+                });
+            }
+
+            let cache_dir = TempDir::new()?;
+            extract_git_commit(base_repo, &commit_oid, cache_dir.path())?;
+            let index = WorkspaceFileIndex::scan(cache_dir.path())?;
+            let entry = Arc::new(CachedBaseTree {
+                root: cache_dir.path().to_path_buf(),
+                _dir: cache_dir,
+                index,
+            });
+            let cached = self.insert_or_get(key, entry);
+            copy_tree_with_filter(&cached.root, dst, false)?;
+            return Ok(MaterializedBaseTree {
+                extracted_via_git: true,
+                base_index: Some(cached.index.clone()),
+            });
+        }
+
+        copy_tree(base_repo, dst)?;
+        Ok(MaterializedBaseTree {
+            extracted_via_git: false,
+            base_index: None,
+        })
+    }
+}
+
+/// Returns the process-global bounded `base_commit` workspace provider.
+pub fn global_workspace_provider() -> &'static CachedWorkspaceProvider {
+    static PROVIDER: OnceLock<CachedWorkspaceProvider> = OnceLock::new();
+    PROVIDER.get_or_init(CachedWorkspaceProvider::default)
+}
+
 /// Ephemeral virtual workspace materialized from a base repo + unified diff + extra deltas.
 pub struct VirtualWorkspace {
     _dir: TempDir,
@@ -454,6 +841,25 @@ impl VirtualWorkspace {
         extra_files: &[FileDelta],
         apply_unified_diff: bool,
     ) -> Result<Self, PatchError> {
+        Self::materialize_with_provider(
+            base_repo,
+            base_commit,
+            unified_diff,
+            extra_files,
+            apply_unified_diff,
+            global_workspace_provider(),
+        )
+    }
+
+    /// Materializes a virtual workspace using a custom [`WorkspaceProvider`].
+    pub fn materialize_with_provider(
+        base_repo: Option<&Path>,
+        base_commit: &str,
+        unified_diff: &str,
+        extra_files: &[FileDelta],
+        apply_unified_diff: bool,
+        provider: &dyn WorkspaceProvider,
+    ) -> Result<Self, PatchError> {
         if !base_commit.is_empty() {
             validate_base_commit(base_commit)?;
         }
@@ -461,24 +867,33 @@ impl VirtualWorkspace {
         let dir = TempDir::new()?;
         let root = dir.path().to_path_buf();
         let mut touched_paths = Vec::new();
+        let mut index_refresh_paths = Vec::new();
         let mut extra_file_preimages = BTreeMap::new();
         let mut extracted_git_base: Option<&Path> = None;
+        let mut incremental_index: Option<WorkspaceFileIndex>;
 
         if let Some(base) = base_repo
             && base.exists()
         {
-            let extracted_via_git = is_git_repo(base)
-                && !base_commit.is_empty()
-                && extract_git_commit(base, base_commit, &root).is_ok();
-            if !extracted_via_git {
-                copy_tree(base, &root)?;
-            } else {
+            let provided = provider.materialize_base(base, base_commit, &root)?;
+            if provided.extracted_via_git {
                 extracted_git_base = Some(base);
             }
+            incremental_index = provided.base_index;
+        } else {
+            incremental_index = Some(WorkspaceFileIndex::default());
         }
 
+        let mut diff_parse_incomplete = false;
         if !unified_diff.trim().is_empty() {
-            touched_paths.extend(extract_touched_paths_from_diff(unified_diff));
+            let diff_paths = extract_touched_paths_from_diff(unified_diff);
+            if apply_unified_diff {
+                if diff_paths.is_empty() || diff_paths.iter().any(|p| p.contains('\u{FFFD}')) {
+                    diff_parse_incomplete = true;
+                }
+                index_refresh_paths.extend(diff_paths.iter().cloned());
+            }
+            touched_paths.extend(diff_paths);
 
             if apply_unified_diff {
                 let mut patch_tmp = tempfile::NamedTempFile::new()?;
@@ -511,6 +926,7 @@ impl VirtualWorkspace {
                 extra_file_preimages.insert(delta.path.clone(), std::fs::read(&target)?);
             }
             touched_paths.push(delta.path.clone());
+            index_refresh_paths.push(delta.path.clone());
             match delta.op {
                 FileDeltaOp::Upsert => {
                     if let Some(parent) = target.parent() {
@@ -551,13 +967,24 @@ impl VirtualWorkspace {
                         std::fs::create_dir_all(p)?;
                     }
                     std::fs::copy(&local_pipeline, &target_pipeline)?;
+                    index_refresh_paths.push(".sumex/pipeline.ts".to_string());
                 }
             }
         }
 
         touched_paths.sort();
         touched_paths.dedup();
-        let initial_index = WorkspaceFileIndex::scan(&root)?;
+        let initial_index = match incremental_index.take() {
+            Some(mut idx) if !diff_parse_incomplete => {
+                if !index_refresh_paths.is_empty() {
+                    index_refresh_paths.sort();
+                    index_refresh_paths.dedup();
+                    idx.refresh_paths(&root, &index_refresh_paths)?;
+                }
+                idx
+            }
+            _ => WorkspaceFileIndex::scan(&root)?,
+        };
         let virtual_tree_hash = format!("sha256:{}", initial_index.tree_hash());
 
         Ok(Self {
@@ -1026,6 +1453,15 @@ fn git_command(cwd: &Path) -> Command {
     cmd
 }
 
+fn resolve_git_commit_oid(repo: &Path, commit: &str) -> Result<String, PatchError> {
+    validate_base_commit(commit)?;
+    let commit_spec = format!("{commit}^{{commit}}");
+    let rev_out = git_command(repo)
+        .args(["rev-parse", "--verify", "--end-of-options", &commit_spec])
+        .output()?;
+    Ok(parse_verified_tree_oid(&rev_out)?.to_ascii_lowercase())
+}
+
 fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), PatchError> {
     validate_base_commit(commit)?;
     let tree_spec = format!("{commit}^{{tree}}");
@@ -1092,10 +1528,14 @@ fn run_streaming_tar_pipeline(
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    copy_tree_with_filter(src, dst, true)
+}
+
+fn copy_tree_with_filter(src: &Path, dst: &Path, filter_noise: bool) -> Result<(), std::io::Error> {
     for entry_res in WalkDir::new(src)
         .min_depth(1)
         .into_iter()
-        .filter_entry(|e| should_descend_workspace_entry(e, Some(".sumex-data")))
+        .filter_entry(|e| !filter_noise || should_descend_workspace_entry(e, Some(".sumex-data")))
     {
         let entry = entry_res.map_err(std::io::Error::from)?;
         let Ok(rel) = entry.path().strip_prefix(src) else {
@@ -3087,6 +3527,704 @@ mod tests {
                     .initial_index
                     .compute_action_key("run", &cmd, ".", &["bin/**".into()])
                     .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn issue_66_red_refresh_paths_matches_full_scan_and_invalidates_ast_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/target")).unwrap();
+        std::fs::create_dir_all(root.join("up")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("src/old.rs"), "pub fn old() {}\n").unwrap();
+        std::fs::write(root.join("src/target/mod.rs"), "pub fn t() {}\n").unwrap();
+        std::fs::write(root.join("up/lib.rs"), "pub fn api(x: u32) -> u32 { x }\n").unwrap();
+        std::fs::write(root.join("target/debug/bin"), "bin").unwrap();
+        std::fs::write(root.join(".git/objects/x"), "git").unwrap();
+        std::fs::write(root.join("node_modules/pkg/i.js"), "js").unwrap();
+        std::fs::write(root.join("run.sh"), "#!/bin/sh\necho 1\n").unwrap();
+        std::fs::create_dir_all(root.join("dir_to_file")).unwrap();
+        std::fs::write(root.join("dir_to_file/inner.txt"), "inner").unwrap();
+        std::fs::write(root.join("file_to_dir"), "was_file").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("main.rs", root.join("src/alias.rs")).unwrap();
+            std::os::unix::fs::symlink("old.rs", root.join("src/del_link.rs")).unwrap();
+        }
+
+        let mut idx = WorkspaceFileIndex::scan(root).unwrap();
+        let ast_inputs = ActionKeyInputs {
+            repo_id: "r",
+            step_id: "s",
+            command: &["cargo".into()],
+            workdir: ".",
+            self_inputs: &["src/**".into()],
+            upstream_inputs: &["up/**".into()],
+            outputs: &[],
+            env_vars: &[],
+        };
+        let ast_before = idx
+            .compute_ast_action_key(root, &ast_inputs, &["rust".into()])
+            .unwrap()
+            .unwrap();
+
+        // Apply mutations: add, modify, delete, chmod +x, AST signature change, dir->file, file->dir, symlink add/retarget/delete, ignored dirs
+        std::fs::write(root.join("src/added.rs"), "pub fn added() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("src/old.rs")).unwrap();
+        std::fs::write(root.join("up/lib.rs"), "pub fn api(x: u64) -> u64 { x }\n").unwrap();
+        std::fs::write(root.join("target/debug/new"), "ignored").unwrap();
+        std::fs::write(root.join(".git/objects/y"), "ignored").unwrap();
+        std::fs::write(root.join("node_modules/pkg/z.js"), "ignored").unwrap();
+        std::fs::write(root.join("src/target/mod.rs"), "pub fn t2() {}\n").unwrap();
+        std::fs::remove_dir_all(root.join("dir_to_file")).unwrap();
+        std::fs::write(root.join("dir_to_file"), "now_file").unwrap();
+        std::fs::remove_file(root.join("file_to_dir")).unwrap();
+        std::fs::create_dir_all(root.join("file_to_dir")).unwrap();
+        std::fs::write(root.join("file_to_dir/nested.txt"), "nested").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::remove_file(root.join("src/alias.rs")).unwrap();
+            std::os::unix::fs::symlink("added.rs", root.join("src/alias.rs")).unwrap();
+            std::fs::remove_file(root.join("src/del_link.rs")).unwrap();
+            std::os::unix::fs::symlink("main.rs", root.join("src/new_link.rs")).unwrap();
+        }
+
+        let touched = vec![
+            "./src/added.rs".to_string(),
+            "src/main.rs".to_string(),
+            "src/old.rs".to_string(),
+            "up/lib.rs".to_string(),
+            "target/debug/new".to_string(),
+            ".git/objects/y".to_string(),
+            "node_modules/pkg/z.js".to_string(),
+            "src/target/mod.rs".to_string(),
+            "run.sh".to_string(),
+            "dir_to_file".to_string(),
+            "file_to_dir".to_string(),
+            "file_to_dir/nested.txt".to_string(),
+            "src/alias.rs".to_string(),
+            "src/del_link.rs".to_string(),
+            "src/new_link.rs".to_string(),
+            "".to_string(),
+            ".".to_string(),
+        ];
+        idx.refresh_paths(root, &touched).unwrap();
+
+        let full = WorkspaceFileIndex::scan(root).unwrap();
+        assert_eq!(idx.files(), full.files());
+        assert_eq!(idx.symlinks(), full.symlinks());
+        assert_eq!(idx.tree_hash(), full.tree_hash());
+        assert_eq!(
+            idx.compute_scoped_action_key(&ast_inputs).unwrap(),
+            full.compute_scoped_action_key(&ast_inputs).unwrap()
+        );
+        let ast_after = idx
+            .compute_ast_action_key(root, &ast_inputs, &["rust".into()])
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            ast_after, ast_before,
+            "refresh_paths must invalidate ast_cache for touched upstream files"
+        );
+        let mut full_mut = full;
+        assert_eq!(
+            ast_after,
+            full_mut
+                .compute_ast_action_key(root, &ast_inputs, &["rust".into()])
+                .unwrap()
+                .unwrap()
+        );
+
+        // Unsafe path and missing root must return Err
+        assert!(idx.refresh_paths(root, &["../escape".to_string()]).is_err());
+        assert!(idx.refresh_paths(root, &["/abs".to_string()]).is_err());
+        assert!(idx.refresh_paths(root, &["a\0b".to_string()]).is_err());
+        assert!(
+            idx.refresh_paths(&dir.path().join("missing"), &["src/main.rs".to_string()])
+                .is_err()
+        );
+        assert!(
+            idx.refresh_paths(&root.join("src/main.rs"), &[]).is_err(),
+            "non-directory root must return Err"
+        );
+
+        // Edge transitions: file <-> symlink, blocked symlink ancestor, root file named `target`, sibling prefix safety
+        let edge_dir = tempfile::tempdir().unwrap();
+        let eroot = edge_dir.path();
+        std::fs::create_dir_all(eroot.join("real_dir")).unwrap();
+        std::fs::write(eroot.join("real_dir/secret.rs"), "pub fn s() {}\n").unwrap();
+        std::fs::write(eroot.join("dir_prefix"), "keep_sibling").unwrap();
+        std::fs::create_dir_all(eroot.join("dir")).unwrap();
+        std::fs::write(eroot.join("dir/a.txt"), "a").unwrap();
+        std::fs::write(eroot.join("flip"), "regular").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("real_dir", eroot.join("sym_dir")).unwrap();
+            std::os::unix::fs::symlink("dir_prefix", eroot.join("sym_to_file")).unwrap();
+        }
+        let mut eidx = WorkspaceFileIndex::scan(eroot).unwrap();
+        // Inject stale entry under symlinked dir & verify refresh_paths purges it instead of indexing through symlink
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(eroot.join("flip")).unwrap();
+            std::os::unix::fs::symlink("dir_prefix", eroot.join("flip")).unwrap();
+            std::fs::remove_file(eroot.join("sym_to_file")).unwrap();
+            std::fs::write(eroot.join("sym_to_file"), "now_regular").unwrap();
+            std::fs::remove_dir_all(eroot.join("dir")).unwrap();
+            std::os::unix::fs::symlink("dir_prefix", eroot.join("dir")).unwrap();
+        }
+        std::fs::write(eroot.join("target"), "root_file_named_target").unwrap();
+        eidx.refresh_paths(
+            eroot,
+            &[
+                "flip".into(),
+                "sym_to_file".into(),
+                "dir".into(),
+                "sym_dir/secret.rs".into(),
+                "target".into(),
+                "missing_dir/ghost.rs".into(),
+            ],
+        )
+        .unwrap();
+        let efull = WorkspaceFileIndex::scan(eroot).unwrap();
+        assert_eq!(eidx.files(), efull.files());
+        assert_eq!(eidx.symlinks(), efull.symlinks());
+        assert_eq!(eidx.tree_hash(), efull.tree_hash());
+        assert!(eidx.files().contains_key("target"));
+        assert!(eidx.files().contains_key("dir_prefix"));
+        assert!(!eidx.files().contains_key("sym_dir/secret.rs"));
+
+        // Refreshing an existing directory path keeps its indexed children
+        assert!(eidx.files().contains_key("real_dir/secret.rs"));
+        eidx.refresh_paths(eroot, &["real_dir".into()]).unwrap();
+        assert!(eidx.files().contains_key("real_dir/secret.rs"));
+
+        // Replacing a directory with a non-regular special file (FIFO) purges stale children
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::create_dir_all(eroot.join("fifo_dir")).unwrap();
+            std::fs::write(eroot.join("fifo_dir/child.txt"), "child").unwrap();
+            let mut fidx = WorkspaceFileIndex::scan(eroot).unwrap();
+            assert!(fidx.files().contains_key("fifo_dir/child.txt"));
+            std::fs::remove_dir_all(eroot.join("fifo_dir")).unwrap();
+            if let Ok(st) = Command::new("mkfifo").arg(eroot.join("fifo_dir")).status()
+                && st.success()
+            {
+                fidx.refresh_paths(eroot, &["fifo_dir".into()]).unwrap();
+                assert!(!fidx.files().contains_key("fifo_dir/child.txt"));
+            }
+
+            // Non-NotFound I/O errors (PermissionDenied) must propagate in refresh_paths & has_blocked_ancestor
+            let locked = eroot.join("locked_dir");
+            std::fs::create_dir_all(locked.join("sub")).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::symlink_metadata(locked.join("probe")).is_err() {
+                assert!(
+                    fidx.refresh_paths(eroot, &["locked_dir/leaf".into()])
+                        .is_err()
+                );
+                assert!(
+                    fidx.refresh_paths(eroot, &["locked_dir/sub/leaf".into()])
+                        .is_err()
+                );
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn issue_66_red_base_commit_cache_hit_lru_eviction_and_diff_parity() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_command(&repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "cache-test@example.com"]);
+        git(&["config", "user.name", "Cache Test"]);
+
+        std::fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "keep\n").unwrap();
+        std::fs::write(repo.join("old_name.txt"), "rename me\n").unwrap();
+        std::fs::write(repo.join("to_delete.txt"), "bye\n").unwrap();
+        std::fs::write(repo.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("keep.txt", repo.join("link.txt")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c1"]);
+        let c1 = git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        git(&["add", "src/lib.rs"]);
+        git(&["commit", "-m", "c2"]);
+        let c2 = git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 3 }\n").unwrap();
+        git(&["add", "src/lib.rs"]);
+        git(&["commit", "-m", "c3"]);
+        let c3 = git(&["rev-parse", "HEAD"]);
+
+        // Dirty untracked local `.sumex/pipeline.ts` should be carried over without polluting cached tree
+        std::fs::create_dir_all(repo.join(".sumex")).unwrap();
+        std::fs::write(repo.join(".sumex/pipeline.ts"), "// untracked\n").unwrap();
+        std::fs::write(repo.join("dirty_untracked.txt"), "dirty\n").unwrap();
+
+        let provider = CachedWorkspaceProvider::new(2);
+
+        // 1. First c1 materialization -> miss
+        let ws_c1_first =
+            VirtualWorkspace::materialize_with_provider(Some(&repo), &c1, "", &[], true, &provider)
+                .unwrap();
+        assert_eq!(
+            provider.stats(),
+            BaseTreeCacheStats {
+                hits: 0,
+                misses: 1,
+                evictions: 0,
+                cached_entries: 1,
+            }
+        );
+
+        // 2. Second c1 materialization with rich diff (modify, add, delete, chmod +x, rename, symlink) -> cache HIT!
+        let rich_diff = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn v() -> i32 { 1 }\n",
+            "+pub fn v() -> i32 { 42 }\n",
+            "diff --git a/added.txt b/added.txt\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/added.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+added\n",
+            "diff --git a/to_delete.txt b/to_delete.txt\n",
+            "deleted file mode 100644\n",
+            "--- a/to_delete.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+            "diff --git a/run.sh b/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/old_name.txt b/new_name.txt\n",
+            "similarity index 100%\n",
+            "rename from old_name.txt\n",
+            "rename to new_name.txt\n",
+            "diff --git a/new_sym b/new_sym\n",
+            "new file mode 120000\n",
+            "--- /dev/null\n",
+            "+++ b/new_sym\n",
+            "@@ -0,0 +1 @@\n",
+            "+keep.txt\n",
+            "\\ No newline at end of file\n",
+        );
+        let ws_c1_patched = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            &c1,
+            rich_diff,
+            &[FileDelta {
+                path: "extra.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"pub fn ex() {}\n".to_vec(),
+                mode: Some(0o755),
+            }],
+            true,
+            &provider,
+        )
+        .unwrap();
+        assert_eq!(
+            provider.stats(),
+            BaseTreeCacheStats {
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+                cached_entries: 1,
+            }
+        );
+
+        let full_scan = WorkspaceFileIndex::scan(&ws_c1_patched.root).unwrap();
+        assert_eq!(ws_c1_patched.initial_index.files(), full_scan.files());
+        assert_eq!(ws_c1_patched.initial_index.symlinks(), full_scan.symlinks());
+        assert_eq!(
+            ws_c1_patched.initial_index.tree_hash(),
+            full_scan.tree_hash()
+        );
+        let action_inputs = ActionKeyInputs {
+            repo_id: "r",
+            step_id: "s",
+            command: &["test".into()],
+            workdir: ".",
+            self_inputs: &["**/*".into()],
+            upstream_inputs: &[],
+            outputs: &[],
+            env_vars: &[],
+        };
+        assert_eq!(
+            ws_c1_patched
+                .initial_index
+                .compute_scoped_action_key(&action_inputs)
+                .unwrap(),
+            full_scan.compute_scoped_action_key(&action_inputs).unwrap()
+        );
+        assert_eq!(
+            ws_c1_first.initial_index.files().get("src/lib.rs"),
+            Some(&sha256_hex(b"pub fn v() -> i32 { 1 }\n"))
+        );
+        assert!(!ws_c1_patched.root.join("dirty_untracked.txt").exists());
+        assert!(ws_c1_patched.root.join(".sumex/pipeline.ts").exists());
+
+        // 3. Mutable ref resolution: `HEAD` -> c3 (miss), then `HEAD` again -> hit!
+        let _ws_head_1 = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            "HEAD",
+            "",
+            &[],
+            true,
+            &provider,
+        )
+        .unwrap();
+        assert_eq!(provider.stats().misses, 2);
+        assert_eq!(provider.stats().cached_entries, 2);
+        let _ws_head_2 = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            "HEAD",
+            "",
+            &[],
+            true,
+            &provider,
+        )
+        .unwrap();
+        assert_eq!(provider.stats().hits, 2);
+
+        // 4. Touch c1 to verify LRU (c1 becomes MRU, c3 becomes LRU), then insert c2 -> evicts c3 (not c1)!
+        let _ws_c1_touch =
+            VirtualWorkspace::materialize_with_provider(Some(&repo), &c1, "", &[], true, &provider)
+                .unwrap();
+        assert_eq!(provider.stats().hits, 3);
+        let _ws_c2 =
+            VirtualWorkspace::materialize_with_provider(Some(&repo), &c2, "", &[], true, &provider)
+                .unwrap();
+        assert_eq!(
+            provider.stats(),
+            BaseTreeCacheStats {
+                hits: 3,
+                misses: 3,
+                evictions: 1,
+                cached_entries: 2,
+            }
+        );
+        // c1 must still hit!
+        let _ws_c1_still_hit =
+            VirtualWorkspace::materialize_with_provider(Some(&repo), &c1, "", &[], true, &provider)
+                .unwrap();
+        assert_eq!(provider.stats().hits, 4);
+        // c3 was evicted, so requesting c3 misses and evicts c2!
+        let _ws_c3_re =
+            VirtualWorkspace::materialize_with_provider(Some(&repo), &c3, "", &[], true, &provider)
+                .unwrap();
+        assert_eq!(provider.stats().misses, 4);
+        assert_eq!(provider.stats().evictions, 2);
+
+        // 5. Capacity == 0 disables caching cleanly without failing or storing entries
+        let zero_provider = CachedWorkspaceProvider::new(0);
+        let ws_zero = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            &c1,
+            "",
+            &[],
+            true,
+            &zero_provider,
+        )
+        .unwrap();
+        assert!(ws_zero.root.join("src/lib.rs").exists());
+        assert_eq!(
+            zero_provider.stats(),
+            BaseTreeCacheStats {
+                hits: 0,
+                misses: 1,
+                evictions: 0,
+                cached_entries: 0,
+            }
+        );
+
+        // 6. apply_unified_diff == false with cached base commit preserves touched_paths and skips applying diff
+        let diff_c1_c2 = git(&["diff", &format!("{c1}...{c2}")]);
+        let ws_preapplied = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            &c2,
+            &diff_c1_c2,
+            &[],
+            false,
+            &provider,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws_preapplied.root.join("src/lib.rs")).unwrap(),
+            "pub fn v() -> i32 { 2 }\n"
+        );
+        assert!(
+            ws_preapplied
+                .touched_paths
+                .contains(&"src/lib.rs".to_string())
+        );
+        assert_eq!(
+            ws_preapplied.initial_index.tree_hash(),
+            WorkspaceFileIndex::scan(&ws_preapplied.root)
+                .unwrap()
+                .tree_hash()
+        );
+
+        // 7. Direct provider.materialize_base rejects unsafe commit flags
+        let tmp_dst = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            provider.materialize_base(&repo, "--output=/tmp/bad.tar", tmp_dst.path()),
+            Err(PatchError::UnsafePath(_))
+        ));
+
+        // 8. Held Arc<CachedBaseTree> stays valid on disk even when another insert evicts it from the cache
+        let cap1 = CachedWorkspaceProvider::new(1);
+        let key_c1 = BaseTreeCacheKey {
+            canonical_repo: std::fs::canonicalize(&repo).unwrap(),
+            commit_oid: c1.clone(),
+        };
+        let ws_cap1_a =
+            VirtualWorkspace::materialize_with_provider(Some(&repo), &c1, "", &[], true, &cap1)
+                .unwrap();
+        assert!(ws_cap1_a.root.join("src/lib.rs").exists());
+        let held_arc = cap1.get_cached(&key_c1).unwrap();
+        assert!(held_arc.root.join("src/lib.rs").exists());
+        let _ws_cap1_b =
+            VirtualWorkspace::materialize_with_provider(Some(&repo), &c2, "", &[], true, &cap1)
+                .unwrap();
+        assert_eq!(cap1.stats().evictions, 1);
+        assert_eq!(cap1.stats().cached_entries, 1);
+        assert!(
+            held_arc.root.join("src/lib.rs").exists(),
+            "evicted CachedBaseTree TempDir must stay intact while borrowed via Arc"
+        );
+        let held_root_path = held_arc.root.clone();
+        drop(held_arc);
+        assert!(
+            !held_root_path.exists(),
+            "dropping last Arc must remove evicted TempDir"
+        );
+
+        // 9. Duplicate concurrent insert_or_get reuses existing entry and increments hits without evicting
+        let dup_entry = Arc::new(CachedBaseTree {
+            _dir: tempfile::tempdir().unwrap(),
+            root: tmp_dst.path().to_path_buf(),
+            index: WorkspaceFileIndex::default(),
+        });
+        let key_c2 = BaseTreeCacheKey {
+            canonical_repo: std::fs::canonicalize(&repo).unwrap(),
+            commit_oid: c2.clone(),
+        };
+        let prev_stats = cap1.stats();
+        let reused = cap1.insert_or_get(key_c2, dup_entry);
+        assert_ne!(reused.root, tmp_dst.path());
+        assert_eq!(cap1.stats().hits, prev_stats.hits + 1);
+        assert_eq!(cap1.stats().misses, prev_stats.misses);
+        assert_eq!(cap1.stats().evictions, prev_stats.evictions);
+
+        // 10. Custom WorkspaceProvider returning base_index=None falls back cleanly to full WorkspaceFileIndex::scan
+        struct NoIndexProvider;
+        impl WorkspaceProvider for NoIndexProvider {
+            fn materialize_base(
+                &self,
+                base_repo: &Path,
+                _base_commit: &str,
+                dst: &Path,
+            ) -> Result<MaterializedBaseTree, PatchError> {
+                copy_tree(base_repo, dst)?;
+                Ok(MaterializedBaseTree {
+                    extracted_via_git: false,
+                    base_index: None,
+                })
+            }
+        }
+        let ws_custom = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            &c1,
+            "",
+            &[],
+            true,
+            &NoIndexProvider,
+        )
+        .unwrap();
+        assert!(
+            ws_custom
+                .initial_index
+                .files()
+                .contains_key("dirty_untracked.txt")
+        );
+        assert!(ws_custom.root.join("src/lib.rs").exists());
+
+        // 11. Concurrent threads materializing the same commit share/use cached base safely
+        let conc_provider = Arc::new(CachedWorkspaceProvider::default());
+        assert_eq!(conc_provider.capacity(), DEFAULT_BASE_TREE_CACHE_CAPACITY);
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..4 {
+                let p = conc_provider.clone();
+                let r = repo.as_path();
+                let commit = c1.as_str();
+                handles.push(s.spawn(move || {
+                    VirtualWorkspace::materialize_with_provider(
+                        Some(r),
+                        commit,
+                        "",
+                        &[FileDelta {
+                            path: format!("thread_{i}.txt"),
+                            op: FileDeltaOp::Upsert,
+                            content: format!("t{i}").into_bytes(),
+                            mode: None,
+                        }],
+                        true,
+                        p.as_ref(),
+                    )
+                    .unwrap()
+                }));
+            }
+            for h in handles {
+                let ws = h.join().unwrap();
+                assert!(ws.root.join("src/lib.rs").exists());
+                assert_eq!(
+                    ws.initial_index.tree_hash(),
+                    WorkspaceFileIndex::scan(&ws.root).unwrap().tree_hash()
+                );
+            }
+        });
+        assert_eq!(conc_provider.stats().cached_entries, 1);
+        assert_eq!(conc_provider.stats().hits + conc_provider.stats().misses, 4);
+
+        // 12. Committed `.sumex-data/committed.txt` is preserved by cached exact copy (unlike copy_tree noise filter)
+        std::fs::create_dir_all(repo.join(".sumex-data")).unwrap();
+        std::fs::write(repo.join(".sumex-data/committed.txt"), "tracked-data\n").unwrap();
+        git(&["add", "-f", ".sumex-data/committed.txt"]);
+        git(&["commit", "-m", "c4 with sumex-data"]);
+        let c4 = git(&["rev-parse", "HEAD"]);
+        let _ws_c4_miss = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            &c4,
+            "",
+            &[],
+            true,
+            conc_provider.as_ref(),
+        )
+        .unwrap();
+        let ws_c4_hit = VirtualWorkspace::materialize_with_provider(
+            Some(&repo),
+            &c4,
+            "",
+            &[],
+            true,
+            conc_provider.as_ref(),
+        )
+        .unwrap();
+        assert!(ws_c4_hit.root.join(".sumex-data/committed.txt").exists());
+        assert_eq!(
+            ws_c4_hit.initial_index.tree_hash(),
+            WorkspaceFileIndex::scan(&ws_c4_hit.root)
+                .unwrap()
+                .tree_hash()
+        );
+
+        // 13. global_workspace_provider returns the singleton instance
+        assert!(std::ptr::eq(
+            global_workspace_provider(),
+            global_workspace_provider()
+        ));
+
+        // 14. Sentinel provider proves incremental refresh skips rescanning untouched files on normal diffs,
+        //     and falls back to full scan when diff contains non-UTF-8 C-quoted paths (`\u{FFFD}`).
+        struct SentinelProvider;
+        impl WorkspaceProvider for SentinelProvider {
+            fn materialize_base(
+                &self,
+                base_repo: &Path,
+                _base_commit: &str,
+                dst: &Path,
+            ) -> Result<MaterializedBaseTree, PatchError> {
+                copy_tree(base_repo, dst)?;
+                let mut idx = WorkspaceFileIndex::scan(dst)?;
+                idx.files
+                    .insert("untouched.txt".into(), "sentinel-untouched".into());
+                Ok(MaterializedBaseTree {
+                    extracted_via_git: false,
+                    base_index: Some(idx),
+                })
+            }
+        }
+        let sent_base = tempfile::tempdir().unwrap();
+        std::fs::write(sent_base.path().join("untouched.txt"), "real-content\n").unwrap();
+        std::fs::write(sent_base.path().join("edit.txt"), "before\n").unwrap();
+        let normal_diff = "--- a/edit.txt\n+++ b/edit.txt\n@@ -1 +1 @@\n-before\n+after\n";
+        let ws_inc = VirtualWorkspace::materialize_with_provider(
+            Some(sent_base.path()),
+            "",
+            normal_diff,
+            &[],
+            true,
+            &SentinelProvider,
+        )
+        .unwrap();
+        assert_eq!(
+            ws_inc
+                .initial_index
+                .files()
+                .get("untouched.txt")
+                .map(String::as_str),
+            Some("sentinel-untouched"),
+            "normal diff must use incremental refresh_paths without full scan"
+        );
+
+        #[cfg(unix)]
+        {
+            let non_utf8_diff = "diff --git \"a/bad\\377.rs\" \"b/bad\\377.rs\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/bad\\377.rs\"\n@@ -0,0 +1 @@\n+pub fn x() {}\n";
+            let ws_fallback_scan = VirtualWorkspace::materialize_with_provider(
+                Some(sent_base.path()),
+                "",
+                non_utf8_diff,
+                &[],
+                true,
+                &SentinelProvider,
+            )
+            .unwrap();
+            assert_eq!(
+                ws_fallback_scan
+                    .initial_index
+                    .files()
+                    .get("untouched.txt")
+                    .map(String::as_str),
+                Some(sha256_hex(b"real-content\n").as_str()),
+                "non-UTF-8 diff path must trigger full WorkspaceFileIndex::scan fallback"
             );
         }
     }
