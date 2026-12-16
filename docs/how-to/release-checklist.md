@@ -32,20 +32,25 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
 
    ```bash
    uirapia scan .
-   cargo audit
-   cargo deny check
+   ./deploy/scripts/audit-rustsec.sh
+   ./deploy/scripts/check-cargo-deny.sh
+   ./deploy/scripts/run-fuzz.sh --smoke
    ```
 
-4. **Docs, Site Bundle, Agent Harness, Installer & Scorecard Compare Suites:**
+4. **Docs, Site Bundle, Agent Harness, Infra Policies, Helm/SDK & Scorecard Suites:**
 
    ```bash
+   ./deploy/scripts/lint-scripts.sh
+   actionlint
    ./deploy/scripts/test-site-build.sh
    ./deploy/scripts/test-sync-agents.sh
+   ./deploy/scripts/test-helm-sdk.sh
+   ./deploy/scripts/verify-infra-policies.sh
+   ./deploy/scripts/test-docker-compose.sh --static-only
    ./deploy/scripts/test-scorecard-compare.sh
+   ./deploy/scripts/test-mutants-diff.sh
    ./deploy/scripts/test-install.sh
    ```
-
-   *(If `deploy/helm/sumex/` or `sdks/typescript/` changed in the release window, also run `./deploy/scripts/test-helm-sdk.sh`.)*
 
 5. **Release Archive Packaging & Tag Verification:**
 
@@ -71,7 +76,7 @@ Sumex operates a **Two-Plane Hybrid CI/CD Architecture**:
 
 ### Enforced Local Thresholds & Expected Local vs. API Variance
 
-`deploy/scripts/run-scorecard.sh` enforces 8 checks locally via the pinned container image (`SCORECARD_IMAGE`):
+`deploy/scripts/run-scorecard.sh` enforces 8 checks locally via a native `scorecard` binary (when installed) or the pinned container image (`SCORECARD_IMAGE`), and also supports `--offline` (7 checks excluding `Vulnerabilities`, used on `pre_pr` runs while `audit-rustsec.sh` checks RustSec advisories):
 
 - `Binary-Artifacts`: `10/10`
 - `Dangerous-Workflow`: `10/10`
@@ -100,7 +105,10 @@ With `--compare-api` (or `SCORECARD_COMPARE_API=1`), `run-scorecard.sh` fetches 
 # 3. Run full GitHub API mode locally using GITHUB_AUTH_TOKEN
 GITHUB_AUTH_TOKEN="$(gh auth token)" ./deploy/scripts/run-scorecard.sh --repo=github.com/fike/sumex --compare-api
 
-# 4. Run deterministic offline regression tests (no Docker or network required)
+# 5. Run PR-safe offline Scorecard gate (used by ossf-scorecard-pr on workflow/deploy PRs)
+./deploy/scripts/run-scorecard.sh --local-only --offline
+
+# 6. Run deterministic offline regression tests (no Docker or network required)
 ./deploy/scripts/test-scorecard-compare.sh
 ```
 

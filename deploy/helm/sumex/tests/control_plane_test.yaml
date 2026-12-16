@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: control-plane deployment & fail-fast guards
+release:
+  name: sumex
+  namespace: sumex-system
+templates:
+  - templates/control-plane-deployment.yaml
+  - templates/certificate.yaml
+tests:
+  - it: renders single-replica Recreate deployment with hybrid defaults and hardened securityContext
+    templates:
+      - templates/control-plane-deployment.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Deployment
+      - equal:
+          path: metadata.name
+          value: sumex-control-plane
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--runner=hybrid"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--cluster-no-worker-timeout-secs=600"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--cluster-queue-timeout-secs=1800"
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - contains:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          content: ALL
+
+  - it: formats large integer args without scientific notation and sets secret defaultMode 0440
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.gc.intervalSecs: 1200000
+      controlPlane.gc.maxAgeSecs: 6048000
+      controlPlane.github.repos:
+        - fike/sumex
+      controlPlane.github.pollSecs: 1200000
+      controlPlane.github.existingSecret: gh-sec
+      controlPlane.github.appId: 1234567
+      controlPlane.github.appInstallationId: 45123456
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--gc-interval-secs=1200000"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--gc-max-age-secs=6048000"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--github-poll-secs=1200000"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--github-app-id=1234567"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--github-app-installation-id=45123456"
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: github-app-key
+            secret:
+              secretName: gh-sec
+              defaultMode: 288
+              items:
+                - key: github-app.pem
+                  path: github-app.pem
+
+  - it: enables gRPC mTLS with cert-manager Certificate and 0440 secret volume
+    set:
+      controlPlane.grpcTls.enabled: true
+      controlPlane.grpcTls.certManager.enabled: true
+      controlPlane.grpcTls.certManager.issuerRef.name: internal-ca
+    asserts:
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--control-plane-advertise-url=https://sumex-control-plane.sumex-system.svc.cluster.local:50051"
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--grpc-tls-cert=/etc/sumex/tls/tls.crt"
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--grpc-tls-key=/etc/sumex/tls/tls.key"
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.volumes
+          content:
+            name: grpc-tls
+            secret:
+              secretName: sumex-cp-grpc-tls
+              defaultMode: 288
+      - template: templates/certificate.yaml
+        isKind:
+          of: Certificate
+      - template: templates/certificate.yaml
+        equal:
+          path: spec.issuerRef.name
+          value: internal-ca
+
+  - it: rejects grpcTls enabled without existingSecret or certManager
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.grpcTls.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.grpcTls.enabled requires controlPlane.grpcTls.existingSecret or controlPlane.grpcTls.certManager.enabled"
+
+  - it: rejects grpcTls certManager enabled without issuerRef.name
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.grpcTls.enabled: true
+      controlPlane.grpcTls.certManager.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true"

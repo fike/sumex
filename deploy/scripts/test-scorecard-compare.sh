@@ -64,6 +64,11 @@ base_api = {
 files = {
     "local_exact.json": make_doc("2026-12-15T14:35:00Z", 9.8, base_local),
     "local_license9.json": make_doc("2026-12-15T14:35:00Z", 9.6, {**base_local, "License": 9}),
+    "local_offline7.json": make_doc(
+        "2026-12-15T14:35:00Z",
+        9.9,
+        {k: v for k, v in {**base_local, "License": 9}.items() if k != "Vulnerabilities"},
+    ),
     "local_bad_dw.json": make_doc("2026-12-15T14:35:00Z", 8.5, {**base_local, "Dangerous-Workflow": 5}),
     "local_bad_tp.json": make_doc("2026-12-15T14:35:00Z", 8.0, {**base_local, "Token-Permissions": 0}),
     "api_fresh.json": make_doc("2026-12-14T14:15:30.123456789Z", 9.2, base_api),
@@ -115,7 +120,7 @@ assert_fails() {
 
 write_fixtures
 
-echo "[1/8] Testing matching local + API Scorecard JSONs (CLI flag and env toggle)..."
+echo "[1/9] Testing matching local + API Scorecard JSONs (CLI flag and env toggle)..."
 out1="$("$RUNNER" \
   --compare-api \
   --local-json "${TMP_DIR}/local_exact.json" \
@@ -129,7 +134,7 @@ SCORECARD_COMPARE_API=1 "$RUNNER" \
   --api-json "${TMP_DIR}/api_fresh.json" \
   --now-iso "2026-12-15T14:35:00Z" >/dev/null
 
-echo "[2/8] Testing allowed License 9/10 (local) vs 10/10 (API) variance..."
+echo "[2/9] Testing allowed License 9/10 (local) vs 10/10 (API) variance..."
 out2="$("$RUNNER" \
   --compare-api \
   --local-json "${TMP_DIR}/local_license9.json" \
@@ -137,7 +142,7 @@ out2="$("$RUNNER" \
   --now-iso "2026-12-15T14:35:00Z")"
 grep -q "\[allowed\].*License" <<< "$out2"
 
-echo "[3/8] Testing unexpected check divergence and missing API check rejection..."
+echo "[3/9] Testing unexpected check divergence and missing API check rejection..."
 assert_fails "Pinned-Dependencies 10 vs 7 divergence" \
   "$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_exact.json" \
@@ -156,14 +161,14 @@ assert_fails "missing required check in API JSON" \
   --api-json "${TMP_DIR}/api_missing_check.json" \
   --now-iso "2026-12-15T14:35:00Z"
 
-echo "[4/8] Testing below-minimum Dangerous-Workflow and Token-Permissions rejection..."
+echo "[4/9] Testing below-minimum Dangerous-Workflow and Token-Permissions rejection..."
 assert_fails "Dangerous-Workflow 5 < 10" \
   "$RUNNER" --local-json "${TMP_DIR}/local_bad_dw.json"
 
 assert_fails "Token-Permissions 0 < 10" \
   "$RUNNER" --local-json "${TMP_DIR}/local_bad_tp.json"
 
-echo "[5/8] Testing 14-day freshness boundary and >14-day staleness failure..."
+echo "[5/9] Testing 14-day freshness boundary and >14-day staleness failure..."
 "$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_license9.json" \
   --api-json "${TMP_DIR}/api_boundary_14d.json" \
@@ -175,7 +180,7 @@ assert_fails "stale API publication (> 14 days)" \
   --api-json "${TMP_DIR}/api_stale_15d.json" \
   --now-iso "2026-12-15T14:35:00Z"
 
-echo "[6/8] Testing API-only governance baseline warning vs strict/hard failures..."
+echo "[6/9] Testing API-only governance baseline warning vs strict/hard failures..."
 out6="$("$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_license9.json" \
   --api-json "${TMP_DIR}/api_warn_only.json" \
@@ -194,7 +199,7 @@ assert_fails "Maintained=0 violates hard floor even without --strict-api" \
   --api-json "${TMP_DIR}/api_unmaintained.json" \
   --now-iso "2026-12-15T14:35:00Z"
 
-echo "[7/8] Testing malformed inputs, missing date, and insecure API URL rejection..."
+echo "[7/9] Testing malformed inputs, missing date, and insecure API URL rejection..."
 assert_fails "missing API date" \
   "$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_exact.json" \
@@ -209,8 +214,56 @@ assert_fails "insecure http:// --api-url" \
 assert_fails "--repo-mode without GITHUB_AUTH_TOKEN" \
   env -u GITHUB_AUTH_TOKEN "$RUNNER" --repo-mode
 
-echo "[8/8] Testing --help output and shell syntax..."
+echo "[8/9] Testing --help output and shell syntax..."
 "$RUNNER" --help >/dev/null
 bash -n "$RUNNER"
+
+echo "[9/9] Testing native scorecard binary dispatch & offline mode without Docker..."
+MOCK_BIN="${TMP_DIR}/mock-bin"
+mkdir -p "$MOCK_BIN"
+for tool in bash git tar xargs cp chmod mkdir mktemp rm cat grep env dirname; do
+  if tool_path="$(command -v "$tool" 2>/dev/null)" && [[ "$tool_path" == /* ]]; then
+    ln -sf "$tool_path" "${MOCK_BIN}/${tool}"
+  fi
+done
+if [[ -x /usr/bin/python3 ]]; then
+  ln -sf /usr/bin/python3 "${MOCK_BIN}/python3"
+elif tool_path="$(command -v python3 2>/dev/null)"; then
+  ln -sf "$tool_path" "${MOCK_BIN}/python3"
+fi
+cat > "${MOCK_BIN}/scorecard" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case " \$* " in
+  *"--checks=Binary-Artifacts,Dangerous-Workflow,Dependency-Update-Tool,License,Pinned-Dependencies,Security-Policy,Token-Permissions"*) ;;
+  *)
+    echo "expected offline --checks filter, got: \$*" >&2
+    exit 2
+    ;;
+esac
+cat "${TMP_DIR}/local_offline7.json"
+EOF
+chmod +x "${MOCK_BIN}/scorecard"
+
+out9="$(PATH="$MOCK_BIN" "$RUNNER" --local-only --offline)"
+grep -q "native scorecard" <<< "$out9"
+grep -q "All 7 required local OpenSSF Scorecard checks met their target scores." <<< "$out9"
+
+cat > "${MOCK_BIN}/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "error: docker must not be invoked when native scorecard is present" >&2
+exit 99
+EOF
+chmod +x "${MOCK_BIN}/docker"
+PATH="${MOCK_BIN}:${PATH}" "$RUNNER" --local-only --offline >/dev/null
+rm -f "${MOCK_BIN}/docker"
+
+cat > "${MOCK_BIN}/scorecard" <<EOF
+#!/usr/bin/env bash
+cat "${TMP_DIR}/local_bad_dw.json"
+EOF
+chmod +x "${MOCK_BIN}/scorecard"
+assert_fails "native offline rejects Dangerous-Workflow 5 < 10" \
+  env PATH="$MOCK_BIN" "$RUNNER" --local-only --offline
 
 echo "All OpenSSF Scorecard comparison and threshold checks passed."
