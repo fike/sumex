@@ -46,11 +46,24 @@ Math.random = () => 0.0;
     return new OriginalDate(OriginalDate.UTC(...args));
   }
   DeterministicDate.prototype = OriginalDate.prototype;
+  Object.defineProperty(OriginalDate.prototype, "constructor", {
+    value: DeterministicDate,
+    writable: true,
+    configurable: true,
+  });
   DeterministicDate.now = () => 0;
   DeterministicDate.parse = OriginalDate.parse;
   DeterministicDate.UTC = OriginalDate.UTC;
   globalThis.Date = DeterministicDate;
 })();
+Object.defineProperty(globalThis, "performance", {
+  value: Object.freeze({
+    timeOrigin: 0,
+    now: () => 0,
+  }),
+  writable: false,
+  configurable: false,
+});
 
 function __validateArgv(stepId, argv, label) {
   if (!Array.isArray(argv) || argv.length === 0) {
@@ -321,6 +334,11 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
         let stmt_end = stmt_span.end as usize;
 
         if mdecl.is_import() {
+            if mdecl.source().and_then(|s| s.value.as_str()) != Some("@sumex/sdk") {
+                return Err(DslError::SandboxError(
+                    "unsupported module import; only '@sumex/sdk' is allowed".to_string(),
+                ));
+            }
             let mut bindings = Vec::new();
             for entry in module_record
                 .import_entries
@@ -912,6 +930,57 @@ mod tests {
                 evaluate_pipeline_ts(invalid_ts).is_err(),
                 "expected DSL rejection for: {invalid_ts}"
             );
+        }
+    }
+
+    #[test]
+    fn issue_164_locks_date_constructor_stubs_performance_and_rejects_lone_surrogate_imports() {
+        let ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+
+            const ctorNow = (new Date()).constructor.now();
+            const DateCtor = (new Date()).constructor;
+            const ctorInst = new DateCtor().getTime();
+            const protoCtorMatch = Date.prototype.constructor === Date;
+            const perfNow = performance.now();
+            const perfOrigin = performance.timeOrigin;
+            const perfFrozen = Object.isFrozen(performance);
+            try {
+                (performance as any).now = () => 999;
+                (globalThis as any).performance = { now: () => 999, timeOrigin: 999 };
+            } catch (_) {}
+            const perfStillZero = performance.now() === 0 && performance.timeOrigin === 0;
+            if (ctorNow !== 0 || ctorInst !== 0 || !protoCtorMatch) {
+                throw new Error(`non-deterministic Date constructor: ${ctorNow}:${ctorInst}:${protoCtorMatch}`);
+            }
+            if (perfNow !== 0 || perfOrigin !== 0 || !perfFrozen || !perfStillZero) {
+                throw new Error(`non-deterministic performance: now=${perfNow}, origin=${perfOrigin}`);
+            }
+            export default definePipeline({
+                name: `${ctorNow}:${ctorInst}:${perfNow}:${perfOrigin}`,
+                steps: [step("ok", { command: ["echo", "ok"] })],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(ts).expect("locked Date ctor & performance should pass");
+        assert_eq!(dag.name, "0:0:0:0");
+
+        for surrogate_import in [
+            "import \"\\uD800\";\nexport default { name: \"bad\", steps: [] };\n",
+            "import { step } from \"\\uD800\";\nexport default { name: \"bad\", steps: [step(\"s\", { command: [\"true\"] })] };\n",
+            "import sdk from \"\\uDC00\";\nexport default sdk.definePipeline({ name: \"bad\", steps: [] });\n",
+        ] {
+            let err_js = wrap_for_sandbox(surrogate_import).unwrap_err();
+            assert!(
+                matches!(err_js, DslError::SandboxError(_)),
+                "expected SandboxError for surrogate JS import, got: {err_js:?}"
+            );
+            if !surrogate_import.starts_with("import \"") {
+                let err_ts = evaluate_pipeline_ts(surrogate_import).unwrap_err();
+                assert!(
+                    matches!(err_ts, DslError::SandboxError(_)),
+                    "expected SandboxError for surrogate TS import, got: {err_ts:?}"
+                );
+            }
         }
     }
 }
