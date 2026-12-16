@@ -23,6 +23,8 @@ tests:
       kataPool.enabled: true
       kataPool.offlineCache.enabled: true
       kataPool.offlineCache.existingClaim: cargo-offline-pvc
+      imagePullSecrets:
+        - name: regcred
     asserts:
       - documentIndex: 0
         isKind:
@@ -31,6 +33,11 @@ tests:
         equal:
           path: spec.podTemplate.spec.automountServiceAccountToken
           value: false
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.imagePullSecrets
+          content:
+            name: regcred
       - documentIndex: 0
         contains:
           path: spec.networkPolicy.egress[1].ports
@@ -47,6 +54,14 @@ tests:
         equal:
           path: spec.podTemplate.spec.initContainers[0].name
           value: stage-offline-cache
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.initContainers[0].resources.requests.cpu
+          value: 50m
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.initContainers[0].resources.limits.memory
+          value: 128Mi
       - documentIndex: 0
         matchRegex:
           path: spec.podTemplate.spec.initContainers[0].command[2]

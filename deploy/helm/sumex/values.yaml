@@ -263,6 +263,13 @@ kataPool:
     imageVolume:
       image: ""
       pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
   extraInitContainers: []
   extraVolumes: []
   extraVolumeMounts: []

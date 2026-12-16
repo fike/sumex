@@ -456,6 +456,44 @@ assert os.path.isdir(os.path.join(sim_cargo_home, "registry/src")) and not os.pa
 with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
     cfg_txt = fh.read()
 assert "[net]\noffline = true" in cfg_txt, f"unexpected config.toml: {cfg_txt!r}"
+
+# Preserve [source.*] and [net] mirror settings when [net] already exists
+with open(os.path.join(sim_cache, "config.toml"), "w", encoding="utf-8") as fh:
+    fh.write(
+        '[source.crates-io]\nreplace-with = "vendored-sources"\n'
+        '[source.vendored-sources]\ndirectory = "/var/cache/sumex-offline/vendor"\n'
+        '[net]\nretry = 2\noffline = false\n'
+    )
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_preserve = fh.read()
+assert '[source.crates-io]' in cfg_preserve and 'replace-with = "vendored-sources"' in cfg_preserve, cfg_preserve
+assert '[source.vendored-sources]' in cfg_preserve and 'retry = 2' in cfg_preserve, cfg_preserve
+assert 'offline = true' in cfg_preserve and 'offline = false' not in cfg_preserve, cfg_preserve
+
+# Insert offline = true into existing [net] section before next section when omitted
+with open(os.path.join(sim_cache, "config.toml"), "w", encoding="utf-8") as fh:
+    fh.write('[net]\nretry = 3\n\n[source.crates-io]\nreplace-with = "mirror"\n')
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_insert = fh.read()
+assert '[net]' in cfg_insert and 'retry = 3' in cfg_insert and 'offline = true' in cfg_insert, cfg_insert
+assert '[source.crates-io]' in cfg_insert and 'replace-with = "mirror"' in cfg_insert, cfg_insert
+try:
+    import tomllib
+    parsed = tomllib.loads(cfg_insert)
+    assert parsed["net"]["offline"] is True and parsed["net"]["retry"] == 3, parsed
+    assert parsed["source"]["crates-io"]["replace-with"] == "mirror", parsed
+except ImportError:
+    pass
+
+# Append [net] when config.toml exists without [net]
+with open(os.path.join(sim_cache, "config.toml"), "w", encoding="utf-8") as fh:
+    fh.write('[source.crates-io]\nreplace-with = "mirror"\n')
+subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
+with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
+    cfg_append = fh.read()
+assert '[source.crates-io]' in cfg_append and '[net]\noffline = true' in cfg_append, cfg_append
 PY
 
 echo "[5/5] Testing values.schema.json rejection on invalid values and raw K8s manifests..."
@@ -908,6 +946,11 @@ assert cert["spec"]["issuerRef"]["name"] == "sumex-internal-ca"
 
 sm = find_doc("ServiceMonitor", "sumex-control-plane")
 assert sm["apiVersion"] == "monitoring.coreos.com/v1"
+cp_svc = find_doc("Service", "sumex-control-plane")
+for k, v in sm["spec"]["selector"]["matchLabels"].items():
+    assert cp_svc["metadata"]["labels"].get(k) == v, (
+        f"ServiceMonitor selector {k}={v} missing from Service labels: {cp_svc['metadata']['labels']}"
+    )
 ep = sm["spec"]["endpoints"][0]
 assert ep["port"] == "http-mcp" and ep["path"] == "/metrics"
 assert ep["bearerTokenSecret"] == {"name": "my-auth", "key": "auth-token"}

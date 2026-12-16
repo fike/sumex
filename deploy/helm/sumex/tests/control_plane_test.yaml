@@ -5,6 +5,8 @@ release:
   namespace: sumex-system
 templates:
   - templates/control-plane-deployment.yaml
+  - templates/control-plane-service.yaml
+  - templates/servicemonitor.yaml
   - templates/certificate.yaml
 tests:
   - it: renders single-replica Recreate deployment with hybrid defaults and hardened securityContext
@@ -137,3 +139,23 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "controlPlane.grpcTls.certManager.issuerRef.name is required when certManager.enabled is true"
+
+  - it: aligns control-plane Service labels with ServiceMonitor selector
+    templates:
+      - templates/control-plane-service.yaml
+      - templates/servicemonitor.yaml
+    set:
+      controlPlane.metrics.serviceMonitor.enabled: true
+    asserts:
+      - template: templates/control-plane-service.yaml
+        equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: sumex
+      - template: templates/servicemonitor.yaml
+        equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: sumex
+      - template: templates/servicemonitor.yaml
+        equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/component"]
+          value: control-plane

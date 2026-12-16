@@ -319,7 +319,8 @@
                 "image": { "type": "string" },
                 "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
               }
-            }
+            },
+            "resources": { "type": "object" }
           }
         },
         "extraInitContainers": { "type": "array", "items": { "type": "object" } },

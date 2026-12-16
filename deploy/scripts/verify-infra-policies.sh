@@ -47,6 +47,7 @@ helm template sumex "$CHART_REL" --namespace sumex-system \
   --set kataPool.offlineCache.existingClaim=cargo-cache \
   --set workerPool.autoscaling.keda.enabled=true \
   --set networkPolicy.enabled=true \
+  --set networkPolicy.controlPlane.egressEnabled=true \
   --set controlPlane.ingress.enabled=true \
   --set controlPlane.auth.existingSecret=my-auth \
   --set workerPool.pdb.enabled=true \
