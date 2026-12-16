@@ -148,3 +148,12 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true"
+
+  - it: rejects empty PodDisruptionBudget when both minAvailable and maxUnavailable are null
+    templates:
+      - templates/worker-pdb.yaml
+    set:
+      workerPool.pdb.enabled: true
+      workerPool.pdb.minAvailable: null
+    asserts:
+      - failedTemplate: {}

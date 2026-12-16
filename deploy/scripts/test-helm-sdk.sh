@@ -151,6 +151,9 @@ default_cp = find_doc(default_docs, "Deployment", "sumex-control-plane")
 assert default_cp["spec"].get("strategy", {}).get("type") == "Recreate", (
     "control-plane with persistence.enabled=true must use Recreate strategy to avoid RWO Multi-Attach deadlock"
 )
+assert default_cp["spec"]["template"]["spec"].get("automountServiceAccountToken") is False, (
+    "control-plane without kataPool must set automountServiceAccountToken: false"
+)
 assert_tmp_mount(default_cp["spec"]["template"]["spec"], default_cp["spec"]["template"]["spec"]["containers"][0], "default control-plane")
 default_worker = find_doc(default_docs, "Deployment", "sumex-worker-warm")
 assert default_worker["spec"]["template"]["spec"].get("automountServiceAccountToken") is False, "default worker automountServiceAccountToken must be false"
@@ -865,6 +868,15 @@ assert ds_ctr.get("securityContext", {}).get("runAsNonRoot") is True
 assert any(a.startswith("--runner=") for a in ds_ctr.get("args", [])), (
     f"DaemonSet must pass explicit --runner flag: {ds_ctr.get('args')}"
 )
+assert "dev-kvm" not in ds_vols, f"overlay DaemonSet must not define unused dev-kvm volume: {ds_vols}"
+assert not any(m.get("name") == "dev-kvm" for m in ds_ctr.get("volumeMounts", [])), (
+    "overlay DaemonSet must not mount unused /dev/kvm"
+)
+assert ds_ctr.get("resources", {}).get("requests") and ds_ctr.get("resources", {}).get("limits"), (
+    f"DaemonSet container missing resources: {ds_ctr.get('resources')}"
+)
+assert ds_ctr.get("livenessProbe", {}).get("httpGet", {}).get("path") == "/healthz"
+assert ds_ctr.get("readinessProbe", {}).get("httpGet", {}).get("path") == "/healthz"
 
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
     mt_docs = [d for d in yaml.safe_load_all(fh) if d]
@@ -904,10 +916,11 @@ MTLS_OPS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set 'workerPool.extraInitContainers[0].name=prepare-toolchains' \
   --set 'workerPool.extraInitContainers[0].image=ghcr.io/fike/sumex-worker:v0.2.0-rust')"
 
-python3 - "$MTLS_OPS_YAML" <<'PY'
-import sys, yaml
+python3 - "$MTLS_OPS_YAML" "$TMP_DIR" <<'PY'
+import os, subprocess, sys, time, yaml
 
 docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+tmp_root = sys.argv[2]
 
 def find_doc(kind, name):
     for d in docs:
@@ -964,7 +977,30 @@ cj_ctr = cj_pod["containers"][0]
 assert cj_ctr["securityContext"]["readOnlyRootFilesystem"] is True
 script = cj_ctr["command"][2]
 assert "sqlite3" in script and ".backup" in script and "audit.jsonl" in script
+
+# Execute backup script against simulated data and backup dirs to verify stale *.tmp pruning
+sim_data = os.path.join(tmp_root, "sim-backup-data")
+sim_dest = os.path.join(tmp_root, "sim-backup-dest")
+os.makedirs(sim_data, exist_ok=True)
+os.makedirs(sim_dest, exist_ok=True)
+with open(os.path.join(sim_data, "audit.jsonl"), "w", encoding="utf-8") as fh:
+    fh.write('{"event":"test"}\n')
+stale_tmp = os.path.join(sim_dest, "sumex-20260101T000000Z.tmp")
+fresh_tmp = os.path.join(sim_dest, "sumex-20990101T000000Z.tmp")
+os.makedirs(stale_tmp, exist_ok=True)
+os.makedirs(fresh_tmp, exist_ok=True)
+old_ts = time.time() - 7200
+os.utime(stale_tmp, (old_ts, old_ts))
+b_env = os.environ.copy()
+b_env["SUMEX_DATA_DIR"] = sim_data
+b_env["BACKUP_DEST"] = sim_dest
+b_env["BACKUP_RETENTION"] = "2"
+subprocess.run(["/bin/sh", "-ceu", script], env=b_env, check=True)
+assert not os.path.exists(stale_tmp), "stale orphaned *.tmp backup dir must be pruned"
+assert os.path.exists(fresh_tmp), "fresh concurrent *.tmp backup dir must be preserved"
 PY
+
+grep -qE '^HEALTHCHECK ' "${ROOT_DIR}/deploy/docker/Dockerfile.worker"
 
 # Verify fail-fast template guards reject insecure partial configs.
 if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.grpcTls.enabled=true >/dev/null 2>&1; then
@@ -981,6 +1017,14 @@ if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPl
 fi
 if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.backup.enabled=true >/dev/null 2>&1; then
   echo "error: expected controlPlane.backup.enabled without destinationClaim to fail" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set controlPlane.backup.enabled=true --set controlPlane.backup.destinationClaim=sumex-backups --set 'controlPlane.persistence.accessModes[0]=ReadWriteOncePod' >/dev/null 2>&1; then
+  echo "error: expected controlPlane.backup.enabled with ReadWriteOncePod to fail" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --namespace sumex-system --set workerPool.pdb.enabled=true --set workerPool.pdb.minAvailable=null >/dev/null 2>&1; then
+  echo "error: expected empty workerPool.pdb (both minAvailable and maxUnavailable null) to fail" >&2
   exit 1
 fi
 

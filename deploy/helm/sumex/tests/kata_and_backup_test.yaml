@@ -169,6 +169,13 @@ tests:
     set:
       controlPlane.backup.enabled: true
       controlPlane.backup.destinationClaim: sumex-backups
+      controlPlane.nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      controlPlane.tolerations:
+        - key: dedicated
+          operator: Equal
+          value: sumex
+          effect: NoSchedule
     asserts:
       - isKind:
           of: CronJob
@@ -176,11 +183,37 @@ tests:
           path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken
           value: false
       - equal:
+          path: spec.jobTemplate.spec.template.spec.nodeSelector["node-role.kubernetes.io/control-plane"]
+          value: "true"
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.tolerations
+          content:
+            key: dedicated
+            operator: Equal
+            value: sumex
+            effect: NoSchedule
+      - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
       - matchRegex:
           path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
           pattern: "sqlite3"
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: "sumex-\\*\\.tmp"
+
+  - it: rejects backup CronJob when persistence uses ReadWriteOncePod
+    templates:
+      - templates/backup-cronjob.yaml
+    set:
+      controlPlane.persistence.enabled: true
+      controlPlane.persistence.accessModes:
+        - ReadWriteOncePod
+      controlPlane.backup.enabled: true
+      controlPlane.backup.destinationClaim: sumex-backups
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.backup.enabled is incompatible with ReadWriteOncePod persistence accessModes"
 
   - it: rejects backup CronJob when persistence is disabled or destinationClaim is empty
     templates:

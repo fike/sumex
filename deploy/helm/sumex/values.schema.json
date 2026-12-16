@@ -519,6 +519,62 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "workerPool": {
+            "type": "object",
+            "properties": {
+              "pdb": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "const": true }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["pdb"]
+          }
+        },
+        "required": ["workerPool"]
+      },
+      "then": {
+        "properties": {
+          "workerPool": {
+            "type": "object",
+            "properties": {
+              "pdb": {
+                "type": "object",
+                "anyOf": [
+                  {
+                    "properties": {
+                      "minAvailable": {
+                        "oneOf": [
+                          { "type": "integer", "minimum": 0 },
+                          { "type": "string", "pattern": "^[0-9]+%$" }
+                        ]
+                      }
+                    },
+                    "required": ["minAvailable"]
+                  },
+                  {
+                    "properties": {
+                      "maxUnavailable": {
+                        "oneOf": [
+                          { "type": "integer", "minimum": 0 },
+                          { "type": "string", "pattern": "^[0-9]+%$" }
+                        ]
+                      }
+                    },
+                    "required": ["maxUnavailable"]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   ]
 }

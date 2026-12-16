@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 {{ if and .Values.workerPool.enabled .Values.workerPool.pdb.enabled -}}
+{{- if and (kindIs "invalid" .Values.workerPool.pdb.maxUnavailable) (kindIs "invalid" .Values.workerPool.pdb.minAvailable) -}}
+{{- fail "workerPool.pdb.enabled requires either workerPool.pdb.minAvailable or workerPool.pdb.maxUnavailable" -}}
+{{- end -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

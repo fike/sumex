@@ -34,6 +34,25 @@ spec:
               name: grpc
             - containerPort: 8080
               name: http-mcp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http-mcp
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http-mcp
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
@@ -44,8 +63,6 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: dev-kvm
-              mountPath: /dev/kvm
             - name: dev-fuse
               mountPath: /dev/fuse
             - name: sumex-cas
@@ -53,10 +70,6 @@ spec:
             - name: tmp
               mountPath: /tmp
       volumes:
-        - name: dev-kvm
-          hostPath:
-            path: /dev/kvm
-            type: CharDevice
         - name: dev-fuse
           hostPath:
             path: /dev/fuse

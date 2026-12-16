@@ -26,6 +26,9 @@ tests:
       - equal:
           path: spec.strategy.type
           value: Recreate
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--runner=hybrid"
@@ -187,6 +190,15 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true"
+
+  - it: mounts ServiceAccount token only when kataPool is enabled
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      kataPool.enabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.automountServiceAccountToken
 
   - it: rejects grpcTls enabled without existingSecret or certManager
     templates:

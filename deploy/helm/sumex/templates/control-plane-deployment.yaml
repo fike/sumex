@@ -48,6 +48,9 @@ spec:
         app.kubernetes.io/component: control-plane
     spec:
       serviceAccountName: {{ include "sumex.serviceAccountName" . }}
+      {{- if not .Values.kataPool.enabled }}
+      automountServiceAccountToken: false
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
