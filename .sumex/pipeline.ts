@@ -189,8 +189,8 @@ export default definePipeline({
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("audit-rustsec", {
-      command: ["cargo", "audit"],
-      inputs: ["Cargo.toml", "Cargo.lock"],
+      command: ["./deploy/scripts/audit-rustsec.sh"],
+      inputs: ["Cargo.toml", "Cargo.lock", "deploy/scripts/audit-rustsec.sh"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
     step("ossf-scorecard", {
