@@ -15,6 +15,7 @@ description = "Core DAG planner, content-addressed storage, AST early cutoff, an
 
 [dependencies]
 anyhow.workspace = true
+cap-std.workspace = true
 globset.workspace = true
 hex.workspace = true
 serde.workspace = true

@@ -3,7 +3,7 @@ pub mod secrets;
 pub mod slsa;
 
 pub use audit::{AuditActor, AuditEntry, AuditLog};
-pub use secrets::SecretVault;
+pub use secrets::{SecretString, SecretVault};
 pub use slsa::{SlsaStatement, build_slsa_provenance};
 
 use regex::Regex;

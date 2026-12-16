@@ -1,3 +1,4 @@
+use crate::boundary::{BoundaryError, ValidatedGlob, is_safe_relative_path_str};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use thiserror::Error;
@@ -326,7 +327,7 @@ impl DagSpec {
                 }
             }
             validate_step_env(&step.id, &step.env)?;
-            if !is_safe_relative_path(&step.workdir, true) {
+            if !is_safe_relative_path_str(&step.workdir, true) {
                 return Err(DagError::UnsafePath {
                     step: step.id.clone(),
                     field: "workdir",
@@ -339,20 +340,23 @@ impl DagSpec {
                 ("outputs", &step.outputs),
             ] {
                 for p in paths {
-                    if !is_safe_relative_path(p, false) {
-                        return Err(DagError::UnsafePath {
-                            step: step.id.clone(),
-                            field,
-                            path: p.clone(),
-                        });
-                    }
-                    if let Err(err) = globset::Glob::new(p) {
-                        return Err(DagError::InvalidGlob {
-                            step: step.id.clone(),
-                            field,
-                            pattern: p.clone(),
-                            reason: err.to_string(),
-                        });
+                    match ValidatedGlob::parse(p) {
+                        Ok(_) => {}
+                        Err(BoundaryError::InvalidGlob { pattern, reason }) => {
+                            return Err(DagError::InvalidGlob {
+                                step: step.id.clone(),
+                                field,
+                                pattern,
+                                reason,
+                            });
+                        }
+                        Err(_) => {
+                            return Err(DagError::UnsafePath {
+                                step: step.id.clone(),
+                                field,
+                                path: p.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -604,23 +608,6 @@ fn validate_step_env(step_id: &str, env: &BTreeMap<String, String>) -> Result<()
         }
     }
     Ok(())
-}
-
-fn has_windows_drive_prefix(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn is_safe_relative_path(raw: &str, allow_empty: bool) -> bool {
-    if (!allow_empty && raw.is_empty())
-        || raw.contains('\0')
-        || raw.starts_with('/')
-        || raw.starts_with('\\')
-        || has_windows_drive_prefix(raw)
-    {
-        return false;
-    }
-    !raw.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 #[cfg(test)]

@@ -4439,13 +4439,7 @@ fn truncate(s: &str, max_len: usize) -> String {
 }
 
 fn is_safe_git_rev(rev: &str) -> bool {
-    !rev.is_empty()
-        && !rev.starts_with('-')
-        && !rev.contains("..")
-        && !rev.contains("@{")
-        && rev
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+    sumex_core::SafeGitRev::parse(rev).is_ok()
 }
 
 fn is_untrusted_pr(repo: &str, pr: &GhPullRequest) -> bool {

@@ -3,15 +3,66 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::LazyLock;
+use zeroize::Zeroizing;
 
 const REDACTED_MARKER: &str = "[REDACTED_BY_SUMEX]";
+
+/// Memory-zeroizing, redact-on-display wrapper for sensitive credential values.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(Zeroizing<String>);
+
+impl SecretString {
+    /// Wraps a secret string value so memory is wiped when dropped.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    /// Exposes the underlying plaintext secret slice strictly at trusted use sites.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the byte length of the wrapped secret.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when the wrapped secret is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretString([REDACTED])")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
 
 /// Control Plane secret store (never stored inside user repositories).
 /// Automatically redacts registered secret values and common credential patterns
 /// from stdout/stderr before writing to CAS, distilling diagnostics, or posting to GitHub.
 #[derive(Clone, Default)]
 pub struct SecretVault {
-    secrets: HashMap<String, String>,
+    secrets: HashMap<String, SecretString>,
 }
 
 impl fmt::Debug for SecretVault {
@@ -40,7 +91,7 @@ impl SecretVault {
         secrets_file: Option<&Path>,
         env_vars: impl IntoIterator<Item = (String, String)>,
     ) -> std::io::Result<Self> {
-        let mut secrets = HashMap::new();
+        let mut secrets: HashMap<String, SecretString> = HashMap::new();
 
         if let Some(path) = secrets_file {
             let raw = std::fs::read_to_string(path)?;
@@ -50,7 +101,7 @@ impl SecretVault {
                     format!("invalid secrets JSON in {}: {e}", path.display()),
                 )
             })?;
-            secrets.extend(map);
+            secrets.extend(map.into_iter().map(|(k, v)| (k, SecretString::new(v))));
         }
 
         for (k, v) in env_vars {
@@ -58,7 +109,7 @@ impl SecretVault {
                 && !name.is_empty()
                 && !v.is_empty()
             {
-                secrets.insert(name.to_string(), v);
+                secrets.insert(name.to_string(), SecretString::new(v));
             }
         }
 
@@ -66,7 +117,12 @@ impl SecretVault {
     }
 
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.secrets.insert(key.into(), value.into());
+        self.insert_secret(key, SecretString::new(value));
+    }
+
+    /// Inserts a typed `SecretString` entry into the vault.
+    pub fn insert_secret(&mut self, key: impl Into<String>, value: SecretString) {
+        self.secrets.insert(key.into(), value);
     }
 
     /// Scrubs all known secret values + common token formats from UTF-8 text.
@@ -99,7 +155,7 @@ impl SecretVault {
         let mut vals: Vec<&str> = self
             .secrets
             .values()
-            .map(String::as_str)
+            .map(SecretString::expose)
             .filter(|v| v.len() >= 4)
             .collect();
         if !vals.is_empty() {
@@ -320,6 +376,29 @@ mod tests {
             format!(
                 "pem=[REDACTED_BY_SUMEX] pat=[REDACTED_BY_SUMEX] o=[REDACTED_BY_SUMEX] aws=[REDACTED_BY_SUMEX] p=[REDACTED_BY_SUMEX] a=[REDACTED_BY_SUMEX] [REDACTED_BY_SUMEX]=ok {benign_pkg}"
             )
+        );
+    }
+
+    #[test]
+    fn secret_string_redacts_debug_display_and_redacts_in_vault() {
+        let raw_tok = format!("dyn_tok_{}", "z".repeat(16));
+        let secret: SecretString = raw_tok.as_str().into();
+        let owned: SecretString = raw_tok.clone().into();
+        assert_eq!(secret, owned);
+        assert_eq!(secret.expose(), raw_tok);
+        assert_eq!(secret.len(), raw_tok.len());
+        assert!(!secret.is_empty());
+        assert!(SecretString::new("").is_empty());
+        assert_eq!(format!("{secret:?}"), "SecretString([REDACTED])");
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert!(!format!("{secret:?}").contains(&raw_tok));
+        assert!(!format!("{secret}").contains(&raw_tok));
+
+        let mut vault = SecretVault::new();
+        vault.insert_secret("DYN_TOK", secret);
+        assert_eq!(
+            vault.redact_str(&format!("bearer={raw_tok}")),
+            "bearer=[REDACTED_BY_SUMEX]"
         );
     }
 }
