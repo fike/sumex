@@ -274,8 +274,8 @@ export default definePipeline({
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
     }),
     step("lint-actions", {
-      command: ["actionlint"],
-      inputs: [".github/workflows/**"],
+      command: ["./deploy/scripts/lint-scripts.sh", "--actions"],
+      inputs: [".github/workflows/**", "deploy/scripts/lint-scripts.sh"],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
     }),
     step("verify-helm-sdk", {
