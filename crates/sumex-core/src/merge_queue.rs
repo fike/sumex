@@ -39,6 +39,7 @@ pub struct SpeculativeMergeQueue {
     queue: VecDeque<QueuedPatch>,
     merged: Vec<String>,
     rejected: Vec<String>,
+    passed_ready: HashSet<String>,
 }
 
 impl SpeculativeMergeQueue {
@@ -105,11 +106,14 @@ impl SpeculativeMergeQueue {
     }
 
     /// Records the outcome of a patch in the queue:
-    /// - If the patch `patch_id` passed and is at the head of its `(repo_id, base_commit)` lane,
-    ///   it is promoted to `Merged` and popped.
+    /// - If `patch_id` passed and is at the head of its `(repo_id, base_commit)` lane,
+    ///   it is promoted to `Merged` and popped along with any contiguous subsequent
+    ///   same-lane patches already recorded in `passed_ready`.
+    /// - If `patch_id` passed out of order (`!is_lane_head`), it is recorded in `passed_ready`
+    ///   until its lane head clears.
     /// - If any patch `patch_id` failed, it is ejected (`Rejected`), and all subsequent
     ///   speculative patches in the same `(repo_id, base_commit)` lane are reset to `Pending`
-    ///   so the next `plan_speculative_batches` immediately re-speculates cleanly.
+    ///   and invalidated from `passed_ready` so the next `plan_speculative_batches` re-speculates cleanly.
     pub fn report_outcome(&mut self, patch_id: &str, passed: bool) {
         let Some(pos) = self.queue.iter().position(|p| p.patch_id == patch_id) else {
             return;
@@ -118,18 +122,37 @@ impl SpeculativeMergeQueue {
             let Some(entry) = self.queue.get(pos) else {
                 return;
             };
-            let lane_repo = &entry.repo_id;
-            let lane_base = &entry.base_commit;
+            let lane_repo = entry.repo_id.clone();
+            let lane_base = entry.base_commit.clone();
             let is_lane_head = !self
                 .queue
                 .iter()
                 .take(pos)
-                .any(|p| p.repo_id == *lane_repo && p.base_commit == *lane_base);
-            if is_lane_head && let Some(mut done) = self.queue.remove(pos) {
+                .any(|p| p.repo_id == lane_repo && p.base_commit == lane_base);
+            if !is_lane_head {
+                self.passed_ready.insert(patch_id.to_string());
+                return;
+            }
+            if let Some(mut done) = self.queue.remove(pos) {
                 done.status = QueueItemStatus::Merged;
                 self.merged.push(done.patch_id);
             }
+            while let Some((next_pos, next_id)) =
+                self.queue.iter().enumerate().find_map(|(idx, item)| {
+                    (item.repo_id == lane_repo && item.base_commit == lane_base)
+                        .then(|| (idx, item.patch_id.clone()))
+                })
+            {
+                if !self.passed_ready.remove(&next_id) {
+                    break;
+                }
+                if let Some(mut next_done) = self.queue.remove(next_pos) {
+                    next_done.status = QueueItemStatus::Merged;
+                    self.merged.push(next_done.patch_id);
+                }
+            }
         } else if let Some(mut failed) = self.queue.remove(pos) {
+            self.passed_ready.remove(&failed.patch_id);
             failed.status = QueueItemStatus::Rejected;
             let lane_repo = failed.repo_id;
             let lane_base = failed.base_commit;
@@ -137,6 +160,7 @@ impl SpeculativeMergeQueue {
             for item in self.queue.iter_mut().skip(pos) {
                 if item.repo_id == lane_repo && item.base_commit == lane_base {
                     item.status = QueueItemStatus::Pending;
+                    self.passed_ready.remove(&item.patch_id);
                 }
             }
         }
@@ -279,5 +303,96 @@ mod tests {
         assert_eq!(rem[1].status, QueueItemStatus::Pending);
         assert_eq!(rem[2].patch_id, "A_c2");
         assert_eq!(rem[2].status, QueueItemStatus::Speculating);
+    }
+
+    #[test]
+    fn issue_165_cascades_out_of_order_passes_and_invalidates_passed_ready_on_failure() {
+        // 1. Out-of-order passes [P2, P3] hold until lane head P1 passes, then cascade-pop [P1, P2, P3].
+        let mut q = SpeculativeMergeQueue::new();
+        assert!(q.enqueue(mk_patch("P1", &["src/a.rs"])));
+        assert!(q.enqueue(mk_patch("P2", &["src/b.rs"])));
+        assert!(q.enqueue(mk_patch("P3", &["src/c.rs"])));
+        assert!(q.enqueue(mk_patch("P4", &["src/d.rs"])));
+        let _ = q.plan_speculative_batches(4);
+
+        q.report_outcome("P2", true);
+        q.report_outcome("P4", true);
+        assert!(q.snapshot().1.is_empty());
+
+        // P1 passes -> cascades P2, stops before P3 (not yet passed), so P4 stays queued!
+        q.report_outcome("P1", true);
+        let (active, merged, rejected) = q.snapshot();
+        assert_eq!(merged, vec!["P1", "P2"]);
+        assert!(rejected.is_empty());
+        let rem_ids: Vec<_> = active.iter().map(|p| p.patch_id.as_str()).collect();
+        assert_eq!(rem_ids, vec!["P3", "P4"]);
+
+        // P3 passes -> cascades P3 and P4 cleanly!
+        q.report_outcome("P3", true);
+        let (active, merged, _) = q.snapshot();
+        assert!(active.is_empty());
+        assert_eq!(merged, vec!["P1", "P2", "P3", "P4"]);
+
+        // 2. Failure invalidates subsequent passed_ready entries in the same lane.
+        let mut q2 = SpeculativeMergeQueue::new();
+        assert!(q2.enqueue(mk_patch("Q1", &["src/a.rs"])));
+        assert!(q2.enqueue(mk_patch("Q2", &["src/b.rs"])));
+        assert!(q2.enqueue(mk_patch("Q3", &["src/c.rs"])));
+        let _ = q2.plan_speculative_batches(4);
+
+        q2.report_outcome("Q3", true);
+        q2.report_outcome("Q2", false);
+        let (rem, merged, rejected) = q2.snapshot();
+        assert_eq!(rejected, vec!["Q2"]);
+        assert!(merged.is_empty());
+        assert_eq!(rem[0].patch_id, "Q1");
+        assert_eq!(rem[0].status, QueueItemStatus::Speculating);
+        assert_eq!(rem[1].patch_id, "Q3");
+        assert_eq!(rem[1].status, QueueItemStatus::Pending);
+        assert!(q2.passed_ready.is_empty());
+
+        // Q1 passes -> Q3 must NOT cascade because Q2 failed after Q3 passed!
+        q2.report_outcome("Q1", true);
+        let (rem, merged, _) = q2.snapshot();
+        assert_eq!(merged, vec!["Q1"]);
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].patch_id, "Q3");
+        assert_eq!(rem[0].status, QueueItemStatus::Pending);
+
+        // Re-speculate Q3 and report pass -> merges cleanly.
+        let _ = q2.plan_speculative_batches(4);
+        q2.report_outcome("Q3", true);
+        assert!(q2.snapshot().0.is_empty());
+        assert_eq!(q2.snapshot().1, vec!["Q1", "Q3"]);
+
+        // 3. Cross-lane interleaving: cascading in lane A never pops lane B head or ready items.
+        let mut q3 = SpeculativeMergeQueue::new();
+        assert!(q3.enqueue(mk_patch_scoped("repo-b", "c1", "B1", &["src/b1.rs"])));
+        assert!(q3.enqueue(mk_patch_scoped("repo-a", "c1", "A1", &["src/a1.rs"])));
+        assert!(q3.enqueue(mk_patch_scoped("repo-b", "c1", "B2", &["src/b2.rs"])));
+        assert!(q3.enqueue(mk_patch_scoped("repo-a", "c1", "A2", &["src/a2.rs"])));
+        let _ = q3.plan_speculative_batches(4);
+
+        q3.report_outcome("A2", true);
+        q3.report_outcome("B2", true);
+        q3.report_outcome("A1", true);
+        let (rem3, merged3, _) = q3.snapshot();
+        assert_eq!(merged3, vec!["A1", "A2"]);
+        let rem3_ids: Vec<_> = rem3.iter().map(|p| p.patch_id.as_str()).collect();
+        assert_eq!(rem3_ids, vec!["B1", "B2"]);
+
+        q3.report_outcome("B1", true);
+        assert!(q3.snapshot().0.is_empty());
+        assert_eq!(q3.snapshot().1, vec!["A1", "A2", "B1", "B2"]);
+        assert!(q3.passed_ready.is_empty());
+
+        // 4. Failing a patch previously recorded in passed_ready clears it from passed_ready.
+        let mut q4 = SpeculativeMergeQueue::new();
+        assert!(q4.enqueue(mk_patch("R1", &["src/a.rs"])));
+        assert!(q4.enqueue(mk_patch("R2", &["src/b.rs"])));
+        q4.report_outcome("R2", true);
+        assert!(q4.passed_ready.contains("R2"));
+        q4.report_outcome("R2", false);
+        assert!(q4.passed_ready.is_empty());
     }
 }
