@@ -80,6 +80,7 @@ FULL_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set kataPool.claimTimeoutSecs=180 \
   --set workerPool.autoscaling.keda.enabled=true \
   --set networkPolicy.enabled=true \
+  --set networkPolicy.controlPlane.egressEnabled=true \
   --set controlPlane.ingress.enabled=true \
   --set controlPlane.auth.existingSecret=my-auth \
   --set workerPool.pdb.enabled=true)"
@@ -255,6 +256,22 @@ grpc_components = {
 assert {"worker-pool", "kata-pool"}.issubset(grpc_components), (
     f"control-plane gRPC ingress must allow worker-pool and kata-pool: {grpc_components}"
 )
+assert "Egress" in cp_np.get("spec", {}).get("policyTypes", []), "expected Egress in control-plane NetworkPolicy"
+cp_egress_ports = {
+    (p.get("protocol"), p.get("port"))
+    for rule in cp_np["spec"].get("egress", [])
+    for p in rule.get("ports", [])
+}
+assert ("UDP", 53) in cp_egress_ports and ("TCP", 53) in cp_egress_ports, cp_egress_ports
+cp_egress_components = {
+    peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
+    for rule in cp_np["spec"].get("egress", [])
+    for peer in rule.get("to", [])
+}
+assert {"worker-pool", "kata-pool"}.issubset(cp_egress_components), (
+    f"control-plane egress must allow worker-pool and kata-pool: {cp_egress_components}"
+)
+assert ("TCP", 50052) in cp_egress_ports, cp_egress_ports
 
 worker_np = find_doc(full_docs, "NetworkPolicy", "sumex-worker-isolation")
 assert set(worker_np.get("spec", {}).get("policyTypes", [])) == {"Ingress", "Egress"}

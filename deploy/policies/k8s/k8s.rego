@@ -183,3 +183,138 @@ deny contains msg if {
 	input.spec.replicas > 1
 	msg := sprintf("Deployment '%s': control-plane replicas=%v must be <= 1", [input.metadata.name, input.spec.replicas])
 }
+
+# 8. Control plane Deployment without --k8s-api-url must disable ServiceAccount token automount.
+_uses_k8s_api(pod_spec) if {
+	some ctr in pod_spec.containers
+	some arg in object.get(ctr, "args", [])
+	startswith(arg, "--k8s-api-url=")
+}
+
+deny contains msg if {
+	input.kind == "Deployment"
+	contains(input.metadata.name, "control-plane")
+	pod_spec := input.spec.template.spec
+	not _uses_k8s_api(pod_spec)
+	object.get(pod_spec, "automountServiceAccountToken", true) != false
+	msg := sprintf("Deployment '%s': control-plane without --k8s-api-url must set automountServiceAccountToken: false", [input.metadata.name])
+}
+
+# 9. Control-plane NetworkPolicy with Egress must allow DNS (UDP/TCP 53) and at least one non-DNS egress rule.
+_np_allows_dns(egress_rules, proto) if {
+	some rule in egress_rules
+	some port in object.get(rule, "ports", [])
+	upper(object.get(port, "protocol", "")) == proto
+	port.port == 53
+}
+
+_np_has_non_dns_egress(egress_rules) if {
+	some rule in egress_rules
+	some port in object.get(rule, "ports", [])
+	port.port != 53
+}
+
+_np_has_non_dns_egress(egress_rules) if {
+	some rule in egress_rules
+	count(object.get(rule, "ports", [])) == 0
+	count(object.get(rule, "to", [])) > 0
+}
+
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "control-plane"
+	"Egress" in object.get(input.spec, "policyTypes", [])
+	egress := object.get(input.spec, "egress", [])
+	not _np_allows_dns(egress, "UDP")
+	msg := sprintf("NetworkPolicy '%s': control-plane Egress must allow UDP port 53 DNS", [input.metadata.name])
+}
+
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "control-plane"
+	"Egress" in object.get(input.spec, "policyTypes", [])
+	egress := object.get(input.spec, "egress", [])
+	not _np_allows_dns(egress, "TCP")
+	msg := sprintf("NetworkPolicy '%s': control-plane Egress must allow TCP port 53 DNS", [input.metadata.name])
+}
+
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "control-plane"
+	"Egress" in object.get(input.spec, "policyTypes", [])
+	egress := object.get(input.spec, "egress", [])
+	not _np_has_non_dns_egress(egress)
+	msg := sprintf("NetworkPolicy '%s': control-plane Egress must allow worker-pool/kata-pool or extraEgress beyond DNS", [input.metadata.name])
+}
+
+# 10. Helm control-plane Service must carry app.kubernetes.io/instance to match ServiceMonitor selector.
+deny contains msg if {
+	input.kind == "Service"
+	labels := object.get(input.metadata, "labels", {})
+	object.get(labels, "app.kubernetes.io/component", "") == "control-plane"
+	object.get(labels, "app.kubernetes.io/instance", "") == ""
+	msg := sprintf("Service '%s': control-plane Service must set metadata.labels['app.kubernetes.io/instance'] for ServiceMonitor matching", [input.metadata.name])
+}
+
+deny contains msg if {
+	input.kind == "ServiceMonitor"
+	match := object.get(input.spec, ["selector", "matchLabels"], {})
+	object.get(match, "app.kubernetes.io/component", "") == "control-plane"
+	object.get(match, "app.kubernetes.io/instance", "") == ""
+	msg := sprintf("ServiceMonitor '%s': selector.matchLabels must include 'app.kubernetes.io/instance'", [input.metadata.name])
+}
+
+# 11. PodDisruptionBudget must define minAvailable or maxUnavailable.
+deny contains msg if {
+	input.kind == "PodDisruptionBudget"
+	spec := object.get(input, "spec", {})
+	object.get(spec, "minAvailable", null) == null
+	object.get(spec, "maxUnavailable", null) == null
+	msg := sprintf("PodDisruptionBudget '%s': spec must set minAvailable or maxUnavailable", [input.metadata.name])
+}
+
+# 12. cert-manager Certificate pod wildcard SANs must use .pod.cluster.local (never *.<ns>.pod.<pool>).
+deny contains msg if {
+	input.kind == "Certificate"
+	some dns in object.get(input.spec, "dnsNames", [])
+	contains(dns, ".pod.")
+	not endswith(dns, ".pod.cluster.local")
+	msg := sprintf("Certificate '%s': pod DNS SAN '%s' must end with '.pod.cluster.local'", [input.metadata.name, dns])
+}
+
+# 13. All containers and initContainers must define CPU/memory requests and limits.
+_has_resources(ctr) if {
+	req := object.get(ctr, ["resources", "requests"], {})
+	lim := object.get(ctr, ["resources", "limits"], {})
+	object.get(req, "cpu", "") != ""
+	object.get(req, "memory", "") != ""
+	object.get(lim, "cpu", "") != ""
+	object.get(lim, "memory", "") != ""
+}
+
+deny contains msg if {
+	some ctr in containers
+	not _has_resources(ctr)
+	msg := sprintf("%s '%s' container '%s': resources.requests and resources.limits (cpu, memory) must be set", [input.kind, input.metadata.name, ctr.name])
+}
+
+# 14. Overlay/local DaemonSets must not mount unused /dev/kvm hostPath devices.
+_mounts_dev_kvm(pod_spec) if {
+	some vol in object.get(pod_spec, "volumes", [])
+	object.get(vol, ["hostPath", "path"], "") == "/dev/kvm"
+}
+
+_mounts_dev_kvm(pod_spec) if {
+	some ctr in object.get(pod_spec, "containers", [])
+	some vm in object.get(ctr, "volumeMounts", [])
+	vm.mountPath == "/dev/kvm"
+}
+
+deny contains msg if {
+	input.kind == "DaemonSet"
+	some ctr in input.spec.template.spec.containers
+	some arg in object.get(ctr, "args", [])
+	arg in {"--runner=overlay", "--runner=local"}
+	_mounts_dev_kvm(input.spec.template.spec)
+	msg := sprintf("DaemonSet '%s': %s must not mount unused /dev/kvm", [input.metadata.name, arg])
+}
