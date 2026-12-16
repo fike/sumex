@@ -572,10 +572,11 @@ impl SumexEngine {
                 let step = dag.step_by_id(&step_id).unwrap().clone();
                 let upstream_inputs = dag.upstream_interface_inputs(&step.id);
                 let resolved_env = sumex_runner::resolve_allowlisted_env(&step);
+                let cache_command = step.cache_command_tokens();
                 let key_inputs = sumex_core::ActionKeyInputs {
                     repo_id: &sub.repo_id,
                     step_id: &step.id,
-                    command: &step.command,
+                    command: &cache_command,
                     workdir: &step.workdir,
                     self_inputs: &step.inputs,
                     upstream_inputs: &upstream_inputs,

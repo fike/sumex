@@ -79,8 +79,15 @@ impl EvalClient {
             &unified_diff[..diff_end]
         );
 
+        let profile = spec.model_profile.trim();
+        let model = if profile.is_empty() || profile.eq_ignore_ascii_case("default-judge") {
+            self.config.model.as_str()
+        } else {
+            profile
+        };
+
         let body = serde_json::json!({
-            "model": self.config.model,
+            "model": model,
             "temperature": 0.0,
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -122,7 +129,7 @@ impl EvalClient {
 
         Ok(EvalVerdict {
             eval_id: spec.id.clone(),
-            model: self.config.model.clone(),
+            model: model.to_string(),
             passed: parsed
                 .get("passed")
                 .and_then(|v| v.as_bool())
@@ -360,5 +367,135 @@ mod tests {
         );
         assert_eq!(client_timeout.model(), "local-vllm");
         assert!(client_timeout.run_eval(&spec, "", "[]").await.is_err());
+    }
+
+    async fn spawn_capturing_mock_openai(
+        content: String,
+    ) -> (String, tokio::sync::oneshot::Receiver<serde_json::Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                if let Some(end) = header_end
+                    && let Ok(req_json) =
+                        serde_json::from_slice::<serde_json::Value>(&raw[end..end + content_length])
+                {
+                    let _ = tx.send(req_json);
+                }
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "content": content } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/v1"), rx)
+    }
+
+    #[tokio::test]
+    async fn issue_73_eval_client_honors_model_profile_and_truncates_multibyte_utf8_safely() {
+        // 1. Explicit `model_profile` overrides `config.model` in both outgoing JSON and EvalVerdict.model.
+        let (url_override, rx_override) = spawn_capturing_mock_openai(
+            r#"{"passed":true,"score":0.95,"reasoning":"override ok"}"#.into(),
+        )
+        .await;
+        let client_override = EvalClient::new(EvalConfig {
+            base_url: url_override,
+            model: "local-vllm".into(),
+            api_key: None,
+        });
+        let spec_override = EvalSpec {
+            id: "arch".into(),
+            depends_on: vec![],
+            model_profile: "  gpt-judge-mini  ".into(),
+            rubric: "review".into(),
+            blocking: true,
+        };
+        let multi_byte_diff = format!("{}ação🦀漢字TAIL_OMITTED", "x".repeat(7992));
+        let v_override = client_override
+            .run_eval(&spec_override, &multi_byte_diff, "[]")
+            .await
+            .unwrap();
+        assert_eq!(v_override.model, "gpt-judge-mini");
+        assert!(v_override.passed);
+
+        let sent = rx_override.await.unwrap();
+        assert_eq!(sent["model"], "gpt-judge-mini");
+        let user_content = sent["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_content.contains("TAIL_OMITTED"));
+        let diff_part = user_content.split("Patch Diff:\n").nth(1).unwrap();
+        assert!(diff_part.len() <= 8000);
+        assert!(diff_part.ends_with("ação"));
+
+        // 2. Empty, whitespace, and `"default-judge"` fall back to `config.model`.
+        for fallback_profile in ["", "   ", "default-judge", "Default-Judge"] {
+            let (url_fb, rx_fb) = spawn_capturing_mock_openai(
+                r#"{"passed":true,"score":0.8,"reasoning":"fallback ok"}"#.into(),
+            )
+            .await;
+            let client_fb = EvalClient::new(EvalConfig {
+                base_url: url_fb,
+                model: "server-eval-model".into(),
+                api_key: None,
+            });
+            let spec_fb = EvalSpec {
+                id: "fb".into(),
+                depends_on: vec![],
+                model_profile: fallback_profile.into(),
+                rubric: "review".into(),
+                blocking: false,
+            };
+            let pt_cjk_diff = format!("{}ç漢TAIL_OMITTED", "y".repeat(7999));
+            let v_fb = client_fb
+                .run_eval(&spec_fb, &pt_cjk_diff, "[]")
+                .await
+                .unwrap();
+            assert_eq!(v_fb.model, "server-eval-model");
+            let sent_fb = rx_fb.await.unwrap();
+            assert_eq!(sent_fb["model"], "server-eval-model");
+            let diff_fb = sent_fb["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .split("Patch Diff:\n")
+                .nth(1)
+                .unwrap();
+            assert_eq!(diff_fb.len(), 7999);
+            assert!(!diff_fb.contains("TAIL_OMITTED"));
+        }
     }
 }

@@ -462,7 +462,12 @@ impl SandboxRunner for FirecrackerRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        if step.command.is_empty() {
+        let commands = step.effective_commands();
+        if commands.is_empty()
+            || commands
+                .iter()
+                .any(|argv| argv.first().is_none_or(|p| p.trim().is_empty()))
+        {
             return Err(RunnerError::EmptyCommand(step.id.clone()));
         }
         let _ = validate_guest_workdir(&step.workdir)?;
@@ -1073,14 +1078,57 @@ fn validate_guest_workdir(raw: &str) -> Result<String, RunnerError> {
     }
 }
 
+fn is_posix_env_ident(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && !bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 fn build_guest_script(
     tar_b64: &str,
     step: &StepSpec,
     markers: &FramingMarkers,
 ) -> Result<String, RunnerError> {
+    let commands = step.effective_commands();
+    if commands.is_empty()
+        || commands
+            .iter()
+            .any(|argv| argv.first().is_none_or(|p| p.trim().is_empty()))
+    {
+        return Err(RunnerError::EmptyCommand(step.id.clone()));
+    }
     let rel_workdir = validate_guest_workdir(&step.workdir)?;
     let workdir = shell_escape(&rel_workdir);
-    let cmd_str = shell_join(&step.command);
+
+    let mut env_exports = String::new();
+    let mut env_prefix_args: Vec<String> = Vec::new();
+    for (k, v) in &step.env {
+        if crate::is_denied_static_env_var(k) || v.contains('\0') {
+            continue;
+        }
+        if is_posix_env_ident(k) {
+            env_exports.push_str(&format!("export {k}={}\n", shell_escape(v)));
+        } else {
+            env_prefix_args.push(shell_escape(&format!("{k}={v}")));
+        }
+    }
+    let env_prefix = if env_prefix_args.is_empty() {
+        String::new()
+    } else {
+        format!("env {} ", env_prefix_args.join(" "))
+    };
+
+    let mut cmds_block = String::from(": > /tmp/_sout\n: > /tmp/_serr\nEC=0\n");
+    for argv in commands {
+        let cmd_str = shell_join(argv);
+        cmds_block.push_str(&format!(
+            "if [ \"$EC\" -eq 0 ]; then\n  {env_prefix}{cmd_str} >>/tmp/_sout 2>>/tmp/_serr\n  EC=$?\nfi\n"
+        ));
+    }
+
     let outputs_block = if step.outputs.is_empty() {
         String::new()
     } else {
@@ -1098,8 +1146,8 @@ fn build_guest_script(
          {tar_b64}\n\
          {}\n\
          cd -- {workdir} || exit 1\n\
-         {cmd_str} >/tmp/_sout 2>/tmp/_serr\n\
-         EC=$?\n\
+         {env_exports}\
+         {cmds_block}\
          echo '{}'\n\
          cat /tmp/_sout\n\
          echo '{}'\n\
@@ -1292,12 +1340,14 @@ mod tests {
                 name: None,
                 stage: sumex_core::Stage::PrePr,
                 command: vec!["pwd".into()],
+                commands: vec![],
                 workdir: bad_wd.into(),
                 depends_on: vec![],
                 inputs: vec![],
                 interface_inputs: vec![],
                 outputs: vec![],
                 env_allowlist: vec![],
+                env: Default::default(),
                 cache_policy: sumex_core::CachePolicy::Disabled,
                 ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
                 flakiness: sumex_core::FlakinessConfig::default(),
@@ -1321,12 +1371,14 @@ mod tests {
             name: None,
             stage: sumex_core::Stage::PrePr,
             command: vec!["pwd".into()],
+            commands: vec![],
             workdir: "".into(),
             depends_on: vec![],
             inputs: vec![],
             interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec![],
+            env: Default::default(),
             cache_policy: sumex_core::CachePolicy::Disabled,
             ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
             flakiness: sumex_core::FlakinessConfig::default(),
@@ -1356,12 +1408,14 @@ mod tests {
             name: None,
             stage: sumex_core::Stage::PrePr,
             command: vec!["false".into()],
+            commands: vec![],
             workdir: ".".into(),
             depends_on: vec![],
             inputs: vec![],
             interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec![],
+            env: Default::default(),
             cache_policy: sumex_core::CachePolicy::Disabled,
             ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
             flakiness: sumex_core::FlakinessConfig::default(),
@@ -1785,12 +1839,14 @@ mod tests {
             name: None,
             stage: sumex_core::Stage::PrePr,
             command: vec!["cargo".into(), "build".into()],
+            commands: vec![],
             workdir: ".".into(),
             depends_on: vec![],
             inputs: vec![],
             interface_inputs: vec![],
             outputs: vec![],
             env_allowlist: vec![],
+            env: Default::default(),
             cache_policy: sumex_core::CachePolicy::default(),
             ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
             flakiness: sumex_core::FlakinessConfig::default(),
@@ -1904,5 +1960,66 @@ mod tests {
             extract_outputs_from_tar_b64(trav_b64.as_bytes(), host_ws.path(), &star_matcher)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn issue_73_firecracker_guest_script_supports_multi_command_and_sanitized_static_env() {
+        let markers = FramingMarkers::random();
+        let mut step = StepSpec {
+            id: "fc-multi".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec![],
+            commands: vec![
+                vec!["echo".into(), "one".into()],
+                vec!["echo".into(), "it's two".into()],
+            ],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        step.env.insert("SAFE_VAR".into(), "it's ok".into());
+        step.env.insert("custom-key".into(), "v1".into());
+        step.env.insert("LD_PRELOAD".into(), "/bad.so".into());
+        step.env.insert("LD_AUDIT".into(), "/bad2.so".into());
+        step.env
+            .insert("DYLD_INSERT_LIBRARIES".into(), "/bad.dylib".into());
+
+        let script = build_guest_script("", &step, &markers).unwrap();
+        assert!(script.contains("export SAFE_VAR='it'\\''s ok'"));
+        assert!(script.contains("env 'custom-key=v1' 'echo' 'one' >>/tmp/_sout 2>>/tmp/_serr"));
+        assert!(
+            script.contains("env 'custom-key=v1' 'echo' 'it'\\''s two' >>/tmp/_sout 2>>/tmp/_serr")
+        );
+        assert!(script.contains("if [ \"$EC\" -eq 0 ]; then"));
+        assert!(!script.contains("LD_PRELOAD"));
+        assert!(!script.contains("LD_AUDIT"));
+        assert!(!script.contains("DYLD_INSERT_LIBRARIES"));
+
+        // Reject empty commands in both build_guest_script and FirecrackerRunner::execute_step.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FirecrackerRunner::new(FirecrackerConfig {
+            snapshot_dir: dir.path().join("snaps"),
+            ..Default::default()
+        });
+        step.commands = vec![vec!["true".into()], vec![]];
+        assert!(matches!(
+            build_guest_script("", &step, &markers),
+            Err(RunnerError::EmptyCommand(_))
+        ));
+        assert!(matches!(
+            runner.execute_step(dir.path(), &step).await,
+            Err(RunnerError::EmptyCommand(_))
+        ));
     }
 }
