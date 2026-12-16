@@ -727,6 +727,7 @@ impl SumexEngine {
                     risk_level: policy_risk_level.clone(),
                     file_hashes: file_index.files().clone(),
                     symlinks: file_index.symlinks().clone(),
+                    upstream_inputs: upstream_inputs.clone(),
                 };
 
                 wave_join_set.spawn(async move {
@@ -3133,6 +3134,130 @@ export default definePipeline({
             )
             .await
             .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_context_forwards_upstream_inputs_from_dag() {
+        struct RecordingRunner {
+            seen: Mutex<HashMap<String, Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxRunner for RecordingRunner {
+            fn backend_name(&self) -> &'static str {
+                "recording"
+            }
+
+            async fn execute_step(
+                &self,
+                _workspace_root: &Path,
+                step: &sumex_core::StepSpec,
+            ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
+            {
+                Ok(sumex_runner::StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: format!("recording:{}", step.id),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                })
+            }
+
+            async fn execute_step_with_context(
+                &self,
+                workspace_root: &Path,
+                step: &sumex_core::StepSpec,
+                ctx: &StepDispatchContext,
+            ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
+            {
+                self.seen
+                    .lock()
+                    .await
+                    .insert(step.id.clone(), ctx.upstream_inputs.clone());
+                self.execute_step(workspace_root, step).await
+            }
+        }
+
+        let outer = tempfile::tempdir().unwrap();
+        let repo_dir = outer.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("crates/shared/src")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("crates/core/src")).unwrap();
+        std::fs::write(
+            repo_dir.join("crates/shared/src/lib.rs"),
+            "pub fn shared() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("crates/core/src/lib.rs"),
+            "pub fn core() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "upstream-dispatch",
+  steps: [
+    step("shared-check", {
+      inputs: ["crates/shared/**/*.rs"],
+      command: ["true"],
+    }),
+    step("core-test", {
+      depends_on: ["shared-check"],
+      inputs: ["crates/core/**/*.rs"],
+      command: ["true"],
+    }),
+  ],
+});"#,
+        )
+        .unwrap();
+
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
+        let recorder = Arc::new(RecordingRunner {
+            seen: Mutex::new(HashMap::new()),
+        });
+        let engine = SumexEngine::new(
+            cas,
+            recorder.clone(),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let sub = PatchSubmission {
+            repo_id: "org/upstream-dispatch".into(),
+            base_commit: String::new(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: AuditActor {
+                kind: "AGENT".into(),
+                identity: "test".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+        let res = engine.execute_patch_in_dir(sub, repo_dir).await.unwrap();
+        assert_eq!(res.state, "PASSED");
+
+        let seen = recorder.seen.lock().await;
+        assert_eq!(seen.get("shared-check").map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(
+            seen.get("core-test").map(Vec::as_slice),
+            Some(&["crates/shared/**/*.rs".to_string()][..])
         );
     }
 }

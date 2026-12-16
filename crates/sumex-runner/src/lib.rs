@@ -44,6 +44,7 @@ pub struct StepDispatchContext {
     pub risk_level: String,
     pub file_hashes: BTreeMap<String, String>,
     pub symlinks: BTreeMap<String, String>,
+    pub upstream_inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
