@@ -1,3 +1,4 @@
+use crate::metrics::MetricsRegistry;
 use anyhow::{Context, Result};
 use opentelemetry::metrics::Histogram;
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,7 @@ pub struct SumexEngine {
     pub audit_log: Mutex<AuditLog>,
     pub merge_queue: Mutex<SpeculativeMergeQueue>,
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
+    pub metrics: Arc<MetricsRegistry>,
     gc_max_age_secs: u64,
     session_attempts: Mutex<HashMap<String, u64>>,
     events: RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
@@ -176,6 +178,7 @@ impl SumexEngine {
             audit_log: Mutex::new(audit_log),
             merge_queue: Mutex::new(SpeculativeMergeQueue::new()),
             worker_registry: None,
+            metrics: Arc::new(MetricsRegistry::new()),
             gc_max_age_secs: 7 * 24 * 3600,
             session_attempts: Mutex::new(HashMap::new()),
             events: RwLock::new(HashMap::new()),
@@ -258,6 +261,11 @@ impl SumexEngine {
         let steps: Vec<RunStepResult> = serde_json::from_str(&stored.steps_json)?;
         let diagnostics: Vec<DistilledDiagnostics> =
             serde_json::from_str(&stored.diagnostics_json)?;
+        let eval_verdicts: Vec<EvalVerdict> = if stored.eval_verdicts_json.trim().is_empty() {
+            vec![]
+        } else {
+            serde_json::from_str(&stored.eval_verdicts_json)?
+        };
         Ok(Some(RunResult {
             run_id: stored.run_id,
             repo_id: stored.repo_id,
@@ -268,9 +276,22 @@ impl SumexEngine {
             policy,
             steps,
             diagnostics,
-            eval_verdicts: vec![],
+            eval_verdicts,
             provenance_cas_hash: stored.provenance_cas_hash,
         }))
+    }
+
+    pub async fn finops_summary(
+        &self,
+        repo_id: Option<&str>,
+        since_unix_ms: Option<i64>,
+    ) -> Result<sumex_core::FinOpsSummary> {
+        self.cas.finops_summary(repo_id, since_unix_ms).await
+    }
+
+    pub async fn render_prometheus_metrics(&self) -> Result<String> {
+        let finops = self.cas.finops_summary(None, None).await?;
+        Ok(self.metrics.render_prometheus(&finops))
     }
 
     pub async fn execute_patch(&self, sub: PatchSubmission) -> Result<RunResult> {
@@ -282,6 +303,16 @@ impl SumexEngine {
         sub: PatchSubmission,
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
+        self.execute_patch_with_events_and_id(sub, observer, None)
+            .await
+    }
+
+    pub(crate) async fn execute_patch_with_events_and_id(
+        &self,
+        sub: PatchSubmission,
+        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        explicit_run_id: Option<String>,
+    ) -> Result<RunResult> {
         let base_repo = self.resolve_repo_path(&sub.repo_id);
         self.execute_patch_inner(
             sub,
@@ -290,6 +321,7 @@ impl SumexEngine {
                 ..Default::default()
             },
             observer,
+            explicit_run_id,
         )
         .await
     }
@@ -316,6 +348,7 @@ impl SumexEngine {
                 ..Default::default()
             },
             observer,
+            None,
         )
         .await
     }
@@ -326,7 +359,7 @@ impl SumexEngine {
         options: TrustedExecutionOptions,
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
     ) -> Result<RunResult> {
-        self.execute_patch_inner(sub, options, observer).await
+        self.execute_patch_inner(sub, options, observer, None).await
     }
 
     async fn execute_patch_inner(
@@ -334,9 +367,10 @@ impl SumexEngine {
         sub: PatchSubmission,
         options: TrustedExecutionOptions,
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        explicit_run_id: Option<String>,
     ) -> Result<RunResult> {
         let _active_run = self.cas.enter_active_run();
-        let run_id = format!("run_{}", Ulid::generate());
+        let run_id = explicit_run_id.unwrap_or_else(|| format!("run_{}", Ulid::generate()));
         let (tx, _) = broadcast::channel(128);
         self.events.write().await.insert(run_id.clone(), tx.clone());
 
@@ -501,7 +535,8 @@ impl SumexEngine {
                 eval_verdicts: vec![],
                 provenance_cas_hash,
             };
-            self.persist_run(&result).await?;
+            self.record_and_persist_run(&result, &sub.actor, None)
+                .await?;
             emit_run_event(
                 tx,
                 observer.as_ref(),
@@ -924,7 +959,9 @@ impl SumexEngine {
                     eval_verdicts: vec![],
                     provenance_cas_hash,
                 };
-                let _ = self.persist_run(&failed_result).await;
+                let _ = self
+                    .record_and_persist_run(&failed_result, &sub.actor, Some(&dag))
+                    .await;
                 emit_run_event(
                     tx,
                     observer.as_ref(),
@@ -982,23 +1019,7 @@ impl SumexEngine {
         }
 
         let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
-        self.patch_to_feedback_hist
-            .record(patch_to_feedback_ms as f64, &[]);
-
         let final_state = if any_failed { "FAILED" } else { "PASSED" }.to_string();
-
-        // Track agent_convergence_loops per session_id
-        if let Some(ref sid) = sub.actor.session_id
-            && !sid.is_empty()
-        {
-            let mut map = self.session_attempts.lock().await;
-            let count = map.entry(sid.clone()).or_insert(0);
-            *count += 1;
-            if !any_failed {
-                self.convergence_loops_hist.record(*count as f64, &[]);
-                map.remove(sid);
-            }
-        }
 
         if *queued_in_mq {
             self.merge_queue
@@ -1034,7 +1055,8 @@ impl SumexEngine {
             provenance_cas_hash: provenance_cas_hash.clone(),
         };
 
-        self.persist_run(&result).await?;
+        self.record_and_persist_run(&result, &sub.actor, Some(&dag))
+            .await?;
 
         emit_run_event(
             tx,
@@ -1097,21 +1119,118 @@ impl SumexEngine {
         Ok(provenance_cas_hash)
     }
 
-    async fn persist_run(&self, result: &RunResult) -> Result<()> {
-        self.cas
-            .upsert_run(&StoredRun {
-                run_id: result.run_id.clone(),
-                repo_id: result.repo_id.clone(),
-                base_commit: result.base_commit.clone(),
-                virtual_tree_hash: result.virtual_tree_hash.clone(),
-                state: result.state.clone(),
-                patch_to_feedback_ms: result.patch_to_feedback_ms,
-                policy_json: serde_json::to_string(&result.policy)?,
-                steps_json: serde_json::to_string(&result.steps)?,
-                diagnostics_json: serde_json::to_string(&result.diagnostics)?,
-                provenance_cas_hash: result.provenance_cas_hash.clone(),
-            })
-            .await
+    async fn record_and_persist_run(
+        &self,
+        result: &RunResult,
+        actor: &AuditActor,
+        dag: Option<&sumex_core::DagSpec>,
+    ) -> Result<()> {
+        let mut cache_hits_exact = 0u64;
+        let mut cache_hits_ast = 0u64;
+        let mut cache_misses = 0u64;
+        let mut compute_vcpu_ms = 0u64;
+
+        for step in &result.steps {
+            match step.cache_hit.as_str() {
+                "EXACT_CAS" => {
+                    cache_hits_exact += 1;
+                }
+                "AST_EARLY_CUTOFF" => {
+                    cache_hits_ast += 1;
+                }
+                _ => {
+                    cache_misses += 1;
+                    let vcpus = dag
+                        .and_then(|d| d.step_by_id(&step.step_id))
+                        .map(|spec| u64::from(spec.resources.vcpus.max(1)))
+                        .unwrap_or(1);
+                    compute_vcpu_ms = compute_vcpu_ms
+                        .saturating_add(step.duration_ms.max(1).saturating_mul(vcpus));
+                }
+            }
+        }
+
+        let tokens_saved: u64 = result
+            .diagnostics
+            .iter()
+            .map(|d| d.compression.estimated_tokens_saved as u64)
+            .sum();
+
+        self.patch_to_feedback_hist
+            .record(result.patch_to_feedback_ms as f64, &[]);
+        self.metrics.record_run(
+            &result.state,
+            result.patch_to_feedback_ms,
+            tokens_saved,
+            compute_vcpu_ms,
+            cache_hits_exact,
+            cache_hits_ast,
+            cache_misses,
+        );
+        for diag in &result.diagnostics {
+            self.metrics
+                .record_compression_ratio(diag.compression.compression_ratio);
+        }
+
+        let session_id = actor
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let model_name = actor
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let mut stored = StoredRun {
+            run_id: result.run_id.clone(),
+            repo_id: result.repo_id.clone(),
+            base_commit: result.base_commit.clone(),
+            virtual_tree_hash: result.virtual_tree_hash.clone(),
+            state: result.state.clone(),
+            patch_to_feedback_ms: result.patch_to_feedback_ms,
+            policy_json: serde_json::to_string(&result.policy)?,
+            steps_json: serde_json::to_string(&result.steps)?,
+            diagnostics_json: serde_json::to_string(&result.diagnostics)?,
+            provenance_cas_hash: result.provenance_cas_hash.clone(),
+            actor_json: serde_json::to_string(actor)?,
+            actor_id: actor.identity.clone(),
+            actor_kind: actor.kind.clone(),
+            model_name,
+            session_id: session_id.clone(),
+            attempt_number: 0,
+            tokens_saved,
+            compute_vcpu_ms,
+            cache_hits_exact,
+            cache_hits_ast,
+            cache_misses,
+            eval_verdicts_json: serde_json::to_string(&result.eval_verdicts)?,
+        };
+
+        if let Some(ref sid) = session_id {
+            let mut map = self.session_attempts.lock().await;
+            let prior = match map.get(sid).copied() {
+                Some(v) => v,
+                None => self.cas.count_session_runs(sid).await?,
+            };
+            let attempt_number = prior + 1;
+            stored.attempt_number = attempt_number;
+            self.cas.upsert_run(&stored).await?;
+            if result.state == "PASSED" {
+                self.convergence_loops_hist
+                    .record(attempt_number as f64, &[]);
+                self.metrics.record_convergence_loops(attempt_number);
+                map.remove(sid);
+            } else {
+                map.insert(sid.clone(), attempt_number);
+            }
+            Ok(())
+        } else {
+            self.cas.upsert_run(&stored).await
+        }
     }
 
     fn resolve_repo_path(&self, repo_id: &str) -> Option<PathBuf> {
@@ -3259,5 +3378,232 @@ export default definePipeline({
         }
         cached_diag_steps.sort();
         assert_eq!(cached_diag_steps, vec!["sarif-auto", "sarif-explicit"]);
+    }
+
+    #[tokio::test]
+    async fn issue_65_persists_eval_verdicts_session_attempts_and_finops_across_restarts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let audit_path = dir.path().join("audit.jsonl");
+
+        // Local mock OpenAI eval server returning deterministic EvalVerdict
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eval_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let _ = sock.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": r#"{"passed":true,"score":0.95,"reasoning":"clean diff"}"#
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let eval_cfg = sumex_distill::EvalConfig {
+            base_url: format!("http://{eval_addr}/v1"),
+            model: "judge-model".into(),
+            api_key: None,
+        };
+
+        let pipeline = r#"import { definePipeline, step, evalStep } from "@sumex/sdk";
+export default definePipeline({
+  name: "finops-eval",
+  steps: [
+    step("check", {
+      command: ["sh", "-c", "grep -q READY flag.txt || (echo 'error[E0308]: missing READY' >&2; exit 1)"],
+      inputs: ["flag.txt"],
+      resources: { vcpus: 2 }
+    })
+  ],
+  evals: [
+    evalStep("quality", { rubric: "check diff", blocking: true })
+  ]
+});"#;
+
+        let agent_actor = AuditActor {
+            kind: "AGENT".into(),
+            identity: "dev-agent".into(),
+            model_name: Some("claude-sonnet".into()),
+            model_version: None,
+            session_id: Some("sess-restart-1".into()),
+            origin_ref: None,
+        };
+
+        let make_sub = |flag_content: &str, actor: AuditActor| PatchSubmission {
+            repo_id: "org/finops".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipeline.as_bytes().to_vec(),
+                    mode: None,
+                },
+                sumex_core::FileDelta {
+                    path: "flag.txt".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: flag_content.as_bytes().to_vec(),
+                    mode: None,
+                },
+            ],
+            actor,
+            target_steps: vec![],
+            stages: vec![],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+
+        // Engine instance 1: Attempt 1 FAILED (records diagnostics + tokens_saved + attempt 1)
+        {
+            let cas = CasStore::open(&cas_dir).await.unwrap();
+            let audit = AuditLog::open(&audit_path).unwrap();
+            let engine1 = SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                Some(EvalClient::new(eval_cfg.clone())),
+                SecretVault::new(),
+            );
+            let r1 = engine1
+                .execute_patch(make_sub("NOT_YET\n", agent_actor.clone()))
+                .await
+                .unwrap();
+            assert_eq!(r1.state, "FAILED");
+            assert!(!r1.diagnostics.is_empty());
+            let stored1 = engine1.cas.get_run(&r1.run_id).await.unwrap().unwrap();
+            assert_eq!(stored1.attempt_number, 1);
+            assert!(stored1.compute_vcpu_ms >= 2);
+            assert_eq!(stored1.cache_misses, 1);
+            assert_eq!(stored1.cache_hits_exact, 0);
+        }
+
+        // Engine instance 2 (simulated server restart on same CasStore):
+        // Attempt 2 PASSED -> convergence loop MUST resume at 2, and get_run MUST restore provenance & eval_verdicts!
+        let cas2 = CasStore::open(&cas_dir).await.unwrap();
+        let audit2 = AuditLog::open(&audit_path).unwrap();
+        let engine2 = SumexEngine::new(
+            cas2,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit2,
+            Some(EvalClient::new(eval_cfg)),
+            SecretVault::new(),
+        );
+        let r2 = engine2
+            .execute_patch(make_sub("READY\n", agent_actor.clone()))
+            .await
+            .unwrap();
+        assert_eq!(r2.state, "PASSED");
+        assert_eq!(r2.eval_verdicts.len(), 1);
+        assert!(r2.eval_verdicts[0].passed);
+
+        let hydrated = engine2.get_run(&r2.run_id).await.unwrap().unwrap();
+        assert_eq!(hydrated.provenance_cas_hash, r2.provenance_cas_hash);
+        assert!(!hydrated.provenance_cas_hash.is_empty());
+        assert_eq!(hydrated.eval_verdicts.len(), 1);
+        assert_eq!(hydrated.eval_verdicts[0].eval_id, "quality");
+        assert!((hydrated.eval_verdicts[0].score - 0.95).abs() < 1e-6);
+
+        let stored2 = engine2.cas.get_run(&r2.run_id).await.unwrap().unwrap();
+        assert_eq!(stored2.attempt_number, 2);
+
+        // Attempt 3: identical patch hits EXACT_CAS -> compute_vcpu_ms == 0, cache_hits_exact == 1
+        let r3 = engine2
+            .execute_patch(make_sub("READY\n", agent_actor))
+            .await
+            .unwrap();
+        assert_eq!(r3.steps[0].cache_hit, "EXACT_CAS");
+        let stored3 = engine2.cas.get_run(&r3.run_id).await.unwrap().unwrap();
+        assert_eq!(stored3.compute_vcpu_ms, 0);
+        assert_eq!(stored3.cache_hits_exact, 1);
+        assert_eq!(stored3.cache_misses, 0);
+
+        // Legacy row with empty eval_verdicts_json hydrates as vec![]
+        engine2
+            .cas
+            .upsert_run(&StoredRun {
+                run_id: "run_empty_evals".into(),
+                repo_id: "org/legacy".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:vt".into(),
+                state: "PASSED".into(),
+                patch_to_feedback_ms: 1,
+                policy_json: serde_json::to_string(&r2.policy).unwrap(),
+                steps_json: "[]".into(),
+                diagnostics_json: "[]".into(),
+                eval_verdicts_json: String::new(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let legacy_hydrated = engine2.get_run("run_empty_evals").await.unwrap().unwrap();
+        assert!(legacy_hydrated.eval_verdicts.is_empty());
+
+        // Blocked session run contributes to abandoned_sessions
+        let dyn_secret = format!("ghp_{}", "b".repeat(36));
+        let blocked_actor = AuditActor {
+            kind: "AGENT".into(),
+            identity: "blocked-agent".into(),
+            model_name: Some("gpt-5".into()),
+            model_version: None,
+            session_id: Some("sess-blocked-1".into()),
+            origin_ref: None,
+        };
+        let blocked = engine2
+            .execute_patch(PatchSubmission {
+                repo_id: "org/finops".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: format!("+{dyn_secret}\n"),
+                extra_files: vec![],
+                actor: blocked_actor,
+                target_steps: vec![],
+                stages: vec![],
+                speculative_queue: false,
+                preapplied_diff: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(blocked.state, "BLOCKED_BY_POLICY");
+
+        let finops = engine2
+            .finops_summary(Some("org/finops"), None)
+            .await
+            .unwrap();
+        assert_eq!(finops.total_runs, 4);
+        assert_eq!(finops.passed_runs, 2);
+        assert_eq!(finops.failed_runs, 1);
+        assert_eq!(finops.blocked_runs, 1);
+        assert_eq!(finops.total_sessions, 2);
+        assert_eq!(finops.converged_sessions, 1);
+        assert_eq!(finops.abandoned_sessions, 1);
+        assert!((finops.abandonment_rate - 0.5).abs() < 1e-9);
+        assert_eq!(finops.cache_hits_exact, 1);
+        assert_eq!(finops.cache_misses, 2);
+
+        let prom = engine2.render_prometheus_metrics().await.unwrap();
+        assert!(prom.contains("sumex_runs_total{state=\"PASSED\"} 3"));
+        assert!(prom.contains("sumex_finops_abandonment_rate"));
     }
 }

@@ -41,6 +41,8 @@ globset.workspace = true
 hex.workspace = true
 jsonwebtoken.workspace = true
 opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
 prost.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -62,6 +64,7 @@ ulid.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", features = ["metrics", "testing"] }
 tower.workspace = true
 
 [build-dependencies]
