@@ -936,11 +936,32 @@ fi
 if command -v kubeconform >/dev/null 2>&1; then
   TMP_KUBECONFORM="${TMP_DIR}/rendered.yaml"
   printf '%s\n---\n%s\n' "$FULL_YAML" "$MTLS_OPS_YAML" > "$TMP_KUBECONFORM"
-  if ! kubeconform -strict -ignore-missing-schemas -summary "$TMP_KUBECONFORM"; then
-    if [[ "${SUMEX_REQUIRE_KUBECONFORM:-0}" == "1" ]]; then
-      exit 1
+  SCHEMA_DIR="${KUBECONFORM_SCHEMA_DIR:-/usr/local/share/kubeconform-schemas}"
+  if [[ ! -d "${SCHEMA_DIR}/master-standalone-strict" && -d "${HOME:-}/.local/share/kubeconform-schemas/master-standalone-strict" ]]; then
+    SCHEMA_DIR="${HOME}/.local/share/kubeconform-schemas"
+  fi
+
+  if [[ -d "${SCHEMA_DIR}/master-standalone-strict" ]]; then
+    kubeconform -strict -ignore-missing-schemas -summary \
+      -schema-location "${SCHEMA_DIR}/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json" \
+      "$TMP_KUBECONFORM"
+  else
+    IS_OFFLINE=0
+    case "${CARGO_NET_OFFLINE:-}" in
+      [Tt][Rr][Uu][Ee]|1) IS_OFFLINE=1 ;;
+    esac
+    CFG_FILE="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
+    if [[ "$IS_OFFLINE" -eq 0 && -f "$CFG_FILE" ]] && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true' "$CFG_FILE"; then
+      IS_OFFLINE=1
     fi
-    echo "warning: kubeconform failed (skipping; set SUMEX_REQUIRE_KUBECONFORM=1 to require schema network checks)" >&2
+    if [[ "$IS_OFFLINE" -eq 1 && "${SUMEX_REQUIRE_KUBECONFORM:-0}" != "1" ]]; then
+      echo "note: offline environment without local KUBECONFORM_SCHEMA_DIR; skipping remote kubeconform lookup"
+    elif ! kubeconform -strict -ignore-missing-schemas -summary "$TMP_KUBECONFORM"; then
+      if [[ "${SUMEX_REQUIRE_KUBECONFORM:-0}" == "1" ]]; then
+        exit 1
+      fi
+      echo "warning: kubeconform failed (skipping; set SUMEX_REQUIRE_KUBECONFORM=1 to require schema network checks)" >&2
+    fi
   fi
 fi
 

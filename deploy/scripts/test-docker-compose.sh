@@ -8,19 +8,100 @@ COMPOSE_FILE="${ROOT_DIR}/deploy/docker-compose.yml"
 PROJECT_NAME="sumex-e2e-test"
 HTTP_PORT="${SUMEX_E2E_HTTP_PORT:-18088}"
 GRPC_PORT="${SUMEX_E2E_GRPC_PORT:-55051}"
+STATIC_ONLY=0
 TMP_DIR="$(mktemp -d)"
 TMP_REPO="${TMP_DIR}/repo"
 
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --static-only)
+      STATIC_ONLY=1
+      shift
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: test-docker-compose.sh [--static-only]
+
+Options:
+  --static-only  Validate docker-compose.yml, Dockerfiles, and image digests without Docker daemon
+  -h, --help     Show this help message
+EOF
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option '$1'" >&2
+      exit 1
+      ;;
+  esac
+done
+
 cleanup() {
-  SUMEX_HOST_REPO_ROOT="$TMP_REPO" \
-  SUMEX_HTTP_PORT="$HTTP_PORT" \
-  SUMEX_GRPC_PORT="$GRPC_PORT" \
-    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --profile distributed down -v --remove-orphans >/dev/null 2>&1 || true
+  if [[ "$STATIC_ONLY" -eq 0 ]] && command -v docker >/dev/null 2>&1; then
+    SUMEX_HOST_REPO_ROOT="$TMP_REPO" \
+    SUMEX_HTTP_PORT="$HTTP_PORT" \
+    SUMEX_GRPC_PORT="$GRPC_PORT" \
+      docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --profile distributed down -v --remove-orphans >/dev/null 2>&1 || true
+  fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
 cd "$ROOT_DIR"
+
+if [[ "$STATIC_ONLY" -eq 1 ]]; then
+  echo "[1/3] Validating Docker Compose manifest (static mode)..."
+  python3 - "$COMPOSE_FILE" <<'PY'
+import sys
+
+try:
+    import yaml
+except ImportError as exc:
+    raise SystemExit(f"PyYAML is required for Docker Compose config validation: {exc}")
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    cfg = yaml.safe_load(fh)
+
+services = cfg.get("services", {})
+server = services["sumex-server"]
+worker = services["sumex-worker"]
+
+for name, svc in (("sumex-server", server), ("sumex-worker", worker)):
+    assert svc.get("init") is True, f"{name} must set init: true"
+    sec_opts = svc.get("security_opt") or []
+    assert "no-new-privileges:true" in sec_opts, f"{name} missing no-new-privileges:true: {sec_opts}"
+
+ports = server.get("ports", [])
+assert len(ports) >= 2, f"expected >=2 published ports on sumex-server: {ports}"
+for p in ports:
+    p_str = str(p)
+    assert "127.0.0.1" in p_str, f"expected 127.0.0.1 localhost binding default, got: {p_str}"
+
+assert "distributed" in (worker.get("profiles") or []), "sumex-worker must belong to distributed profile"
+assert "sumex-worker-data" in cfg.get("volumes", {}), "missing top-level sumex-worker-data volume"
+worker_vols = worker.get("volumes", [])
+assert any("sumex-worker-data:/var/lib/sumex-worker" in str(v) for v in worker_vols), (
+    f"sumex-worker must mount sumex-worker-data:/var/lib/sumex-worker: {worker_vols}"
+)
+assert (worker.get("entrypoint") or [])[:2] == ["/usr/bin/tini", "--"], (
+    f"sumex-worker entrypoint must keep /usr/bin/tini as PID 1: {worker.get('entrypoint')}"
+)
+assert "SUMEX_AUTH_TOKEN" in (worker.get("environment") or {}), "sumex-worker must forward SUMEX_AUTH_TOKEN"
+hc_test = " ".join((worker.get("healthcheck") or {}).get("test", []))
+assert "127.0.0.1/50052" in hc_test, f"sumex-worker missing port 50052 healthcheck: {hc_test}"
+PY
+
+  echo "[2/3] Checking Dockerfile runtime non-root user, tini PID 1, and healthcheck..."
+  grep -qE '^USER 10001:10001$' "${ROOT_DIR}/deploy/docker/Dockerfile.server"
+  grep -qE '^ENTRYPOINT \["/usr/bin/tini", "--", "/usr/local/bin/sumex-server"\]$' "${ROOT_DIR}/deploy/docker/Dockerfile.server"
+  grep -qE '^HEALTHCHECK ' "${ROOT_DIR}/deploy/docker/Dockerfile.server"
+  grep -qE '^USER 10001:10001$' "${ROOT_DIR}/deploy/docker/Dockerfile.worker"
+  grep -qE '^ENTRYPOINT \["/usr/bin/tini", "--", "/usr/local/bin/sumex-worker"\]$' "${ROOT_DIR}/deploy/docker/Dockerfile.worker"
+
+  echo "[3/3] Checking pinned Dockerfile image digests..."
+  "${ROOT_DIR}/deploy/scripts/check-image-digests.sh"
+  echo "All static Docker & Compose checks passed."
+  exit 0
+fi
 
 echo "[1/6] Creating isolated temporary repository fixture..."
 mkdir -p "${TMP_REPO}/.sumex" "${TMP_REPO}/src"

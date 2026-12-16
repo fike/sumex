@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: kata sandbox warm pool and control-plane backup cronjob
+release:
+  name: sumex
+  namespace: sumex-system
+templates:
+  - templates/kata-sandbox.yaml
+  - templates/backup-cronjob.yaml
+tests:
+  - it: disables kataPool and backup CronJob by default
+    asserts:
+      - template: templates/kata-sandbox.yaml
+        hasDocuments:
+          count: 0
+      - template: templates/backup-cronjob.yaml
+        hasDocuments:
+          count: 0
+
+  - it: renders hardened SandboxTemplate and SandboxWarmPool with offlineCache advisory-db staging
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.offlineCache.enabled: true
+      kataPool.offlineCache.existingClaim: cargo-offline-pvc
+    asserts:
+      - documentIndex: 0
+        isKind:
+          of: SandboxTemplate
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.automountServiceAccountToken
+          value: false
+      - documentIndex: 0
+        contains:
+          path: spec.networkPolicy.egress[1].ports
+          content:
+            protocol: UDP
+            port: 53
+      - documentIndex: 0
+        contains:
+          path: spec.networkPolicy.egress[1].ports
+          content:
+            protocol: TCP
+            port: 53
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.initContainers[0].name
+          value: stage-offline-cache
+      - documentIndex: 0
+        matchRegex:
+          path: spec.podTemplate.spec.initContainers[0].command[2]
+          pattern: "advisory-db"
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - documentIndex: 1
+        isKind:
+          of: SandboxWarmPool
+
+  - it: rejects offlineCache.cargoHome outside /var/lib/sumex-worker
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.offlineCache.enabled: true
+      kataPool.offlineCache.existingClaim: cache-pvc
+      kataPool.offlineCache.cargoHome: /tmp/bad-cargo
+    asserts:
+      - failedTemplate:
+          errorMessage: "kataPool.offlineCache.cargoHome must reside under /var/lib/sumex-worker so registry/src stays writable on the ephemeral emptyDir"
+
+  - it: renders hardened backup CronJob when persistence and destinationClaim are set
+    templates:
+      - templates/backup-cronjob.yaml
+    set:
+      controlPlane.backup.enabled: true
+      controlPlane.backup.destinationClaim: sumex-backups
+    asserts:
+      - isKind:
+          of: CronJob
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: "sqlite3"
+
+  - it: rejects backup CronJob when persistence is disabled or destinationClaim is empty
+    templates:
+      - templates/backup-cronjob.yaml
+    set:
+      controlPlane.persistence.enabled: false
+      controlPlane.backup.enabled: true
+      controlPlane.backup.destinationClaim: sumex-backups
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.backup.enabled requires controlPlane.persistence.enabled=true"
+
+  - it: rejects backup CronJob when destinationClaim is empty
+    templates:
+      - templates/backup-cronjob.yaml
+    set:
+      controlPlane.backup.enabled: true
+      controlPlane.backup.destinationClaim: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.backup.destinationClaim is required when controlPlane.backup.enabled=true"
