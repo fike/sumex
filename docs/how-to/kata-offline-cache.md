@@ -15,7 +15,7 @@ When `kataPool.offlineCache.enabled=true`, `deploy/helm/sumex/templates/kata-san
 1. **Read-only shared cache mount:** Mounts either a portable PVC (`kataPool.offlineCache.existingClaim`) or an OCI Image Volume (`kataPool.offlineCache.imageVolume.image`) read-only at `/var/cache/sumex-offline` inside both the `initContainer` and `sumex-worker`.
 2. **Non-root credential-free `stage-offline-cache` `initContainer` (`runAsUser: 10001`):**
    - Creates writable `$CARGO_HOME/registry/src` and `$CARGO_HOME/git` on the Pod's ephemeral `l1-cas` `emptyDir` (`/var/lib/sumex-worker/.cargo`).
-   - Symlinks read-only `registry/index`, `registry/cache`, and (when present) `git/db` from the shared cache into `$CARGO_HOME`.
+   - Symlinks read-only `registry/index`, `registry/cache`, and (when present) `git/db` and `advisory-db` from the shared cache into `$CARGO_HOME`.
    - Writes `$CARGO_HOME/config.toml` with `[net]\noffline = true` (when `kataPool.offlineCache.cargoOffline=true`).
 3. **Matching `CARGO_HOME` in `sumex-worker`:** Sets `CARGO_HOME=/var/lib/sumex-worker/.cargo` on the `sumex-worker` container so `ToolchainCacheLayout` / step environment forwarding passes the exact staged path to every `cargo` step while keeping `registry/src` and `.package-cache` writable on `emptyDir`.
 
@@ -32,14 +32,16 @@ Use a `ReadWriteMany` (or `ReadOnlyMany` snapshot) PVC mounted via `kataPool.off
 ```bash
 ./deploy/scripts/hydrate-cargo-cache.sh \
   --repo-root /workspace/repo \
-  --cargo-home /mnt/cargo-cache
+  --cargo-home /mnt/cargo-cache \
+  --with-advisory-db
 ```
 
 Why `hydrate-cargo-cache.sh` matters for multi-workspace repositories:
 
 - **Primary + Secondary Cargo Workspaces:** Hydrates both root `Cargo.toml`/`Cargo.lock` and every secondary Cargo workspace discovered via `**/Cargo.lock` paired with a sibling `Cargo.toml` (for example, `fuzz/Cargo.toml` + `fuzz/Cargo.lock`), while pruning `target/`, `.git/`, `node_modules/`, `.sumex-data/`, `.site-dist/`, and `.cargo/`.
 - **Pipeline References & Overrides:** Also parses `--manifest-path` arguments from `.sumex/pipeline.ts` and accepts repeatable `--manifest-path <PATH>` CLI flags, invoking `cargo fetch --locked --manifest-path <PATH>` directly without shell interpolation.
-- **Inspection & Dry Run:** Supports `--list-manifests` and `--dry-run` (plus `--offline` for sealed verification).
+- **RustSec Advisory Database (`--with-advisory-db`, `--advisory-db-url`):** Opt-in shallow clone/update (`git clone --depth 1` / `git fetch --depth 1` + `git reset --hard FETCH_HEAD`) of `https://github.com/RustSec/advisory-db.git` (or an internal mirror via `--advisory-db-url <URL>`) into `<cargo-home>/advisory-db`, enabling offline `cargo audit` runs without internet egress.
+- **Inspection, Dry Run & Offline Verification:** Supports `--list-manifests` and `--dry-run`; `--offline` passes `--offline` to `cargo fetch` and, when `--with-advisory-db` is set, verifies that `<cargo-home>/advisory-db/.git` exists locally with zero network calls.
 
 Enable the PVC cache in Helm:
 
@@ -92,7 +94,27 @@ Setting `kataPool.offlineCache.cargoOffline: false` preserves custom `[source.cr
 
 ---
 
-## 3. Extending Pool B for Additional Toolchains
+## 3. Offline RustSec Vulnerability Auditing (`audit-rustsec.sh`)
+
+Air-gapped Pool B Kata Pods block outbound `:443` Git fetches, so running raw `cargo audit` fails when `Cargo.lock` misses `EXACT_CAS`. Use [`deploy/scripts/audit-rustsec.sh`](https://github.com/fike/sumex/blob/main/deploy/scripts/audit-rustsec.sh) to route offline and online environments safely:
+
+```bash
+# Auto-detects offline mode from CARGO_NET_OFFLINE or $CARGO_HOME/config.toml ([net] offline = true)
+./deploy/scripts/audit-rustsec.sh --deny warnings
+
+# Or force offline mode explicitly (strips --offline before forwarding remaining flags)
+./deploy/scripts/audit-rustsec.sh --offline --deny warnings
+```
+
+How `audit-rustsec.sh` works:
+
+- **Offline Detection:** Activates offline mode when `--offline` is passed on the CLI, `CARGO_NET_OFFLINE` is `true` or `1`, or `${CARGO_HOME:-$HOME/.cargo}/config.toml` sets `offline = true` under `[net]`.
+- **Fail-Closed Offline Execution:** Resolves the advisory database from `SUMEX_ADVISORY_DB_DIR` or `${CARGO_HOME:-$HOME/.cargo}/advisory-db` (symlinked from the read-only cache by `stage-offline-cache`). If the directory is missing or empty, it exits `1` with an actionable error referencing `./deploy/scripts/hydrate-cargo-cache.sh --with-advisory-db`; otherwise it executes `cargo audit --no-fetch --db "$ADVISORY_DB"` with all remaining flags preserved.
+- **Online Passthrough:** When offline mode is not active, executes `cargo audit` directly with the provided arguments.
+
+---
+
+## 4. Extending Pool B for Additional Toolchains
 
 For Go (`GOMODCACHE`), Maven, or npm offline caches in Pool B Pods, attach additional init staging or read-only volumes with `kataPool.extraInitContainers`, `kataPool.extraVolumes`, and `kataPool.extraVolumeMounts`:
 

@@ -96,6 +96,10 @@ spec:
                 rm -rf "${CARGO_HOME}/git/db"
                 ln -s "${CACHE_CARGO}/git/db" "${CARGO_HOME}/git/db"
               fi
+              if [ -d "${CACHE_CARGO}/advisory-db" ]; then
+                rm -rf "${CARGO_HOME}/advisory-db"
+                ln -s "${CACHE_CARGO}/advisory-db" "${CARGO_HOME}/advisory-db"
+              fi
               if [ "${SUMEX_CARGO_OFFLINE}" = "true" ]; then
                 if [ -f "${CACHE_CARGO}/config.toml" ] && ! grep -Eq '^[[:space:]]*\[net\]' "${CACHE_CARGO}/config.toml"; then
                   cat "${CACHE_CARGO}/config.toml" > "${CARGO_HOME}/config.toml"

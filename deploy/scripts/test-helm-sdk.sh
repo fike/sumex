@@ -382,6 +382,7 @@ assert not any("secretKeyRef" in str(e) for e in stage.get("env", [])), "stage-o
 stage_script = " ".join(stage.get("command", []))
 assert "registry/${sub}" in stage_script or "registry/" in stage_script
 assert "git/db" in stage_script
+assert "advisory-db" in stage_script
 assert "offline = true" in stage_script
 stage_env = {e["name"]: e["value"] for e in stage.get("env", [])}
 assert stage_env.get("CARGO_HOME") == "/var/lib/sumex-worker/.cargo"
@@ -430,10 +431,16 @@ assert stage_env["SUMEX_CARGO_OFFLINE"] == "false"
 # Execute the rendered stage-offline-cache sh script against simulated directories
 sim_cache = os.path.join(tmp_root, "sim-ro-cache")
 sim_cargo_home = os.path.join(tmp_root, "sim-empty-dir", ".cargo")
-for rel in ("registry/index", "registry/cache", "git/db"):
+for rel in ("registry/index", "registry/cache", "git/db", "advisory-db"):
     os.makedirs(os.path.join(sim_cache, rel), exist_ok=True)
 with open(os.path.join(sim_cache, "registry/cache/sample.crate"), "wb") as fh:
     fh.write(b"crate-bytes")
+with open(os.path.join(sim_cache, "advisory-db/README.md"), "w", encoding="utf-8") as fh:
+    fh.write("rustsec advisory-db fixture\n")
+# Ensure pre-existing advisory-db directory/contents in CARGO_HOME are cleanly replaced by symlink
+os.makedirs(os.path.join(sim_cargo_home, "advisory-db"), exist_ok=True)
+with open(os.path.join(sim_cargo_home, "advisory-db/stale"), "w", encoding="utf-8") as fh:
+    fh.write("stale\n")
 script = stage["command"][2]
 env = os.environ.copy()
 env["CARGO_HOME"] = sim_cargo_home
@@ -443,6 +450,8 @@ subprocess.run(["/bin/sh", "-ceu", script], env=env, check=True)
 assert os.path.islink(os.path.join(sim_cargo_home, "registry/index"))
 assert os.path.islink(os.path.join(sim_cargo_home, "registry/cache"))
 assert os.path.islink(os.path.join(sim_cargo_home, "git/db"))
+assert os.path.islink(os.path.join(sim_cargo_home, "advisory-db"))
+assert os.readlink(os.path.join(sim_cargo_home, "advisory-db")) == os.path.join(sim_cache, "advisory-db")
 assert os.path.isdir(os.path.join(sim_cargo_home, "registry/src")) and not os.path.islink(os.path.join(sim_cargo_home, "registry/src"))
 with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as fh:
     cfg_txt = fh.read()
@@ -619,6 +628,184 @@ grep -q "fuzz/Cargo.toml" <<< "$DRY_OUT"
 # Execute real offline hydration on zero-dep workspaces + secondary fuzz workspace
 "$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/real-cargo" --offline
 test -d "${TMP_DIR}/real-cargo"
+
+# Issue #155: RustSec advisory-db hydration (--with-advisory-db / --advisory-db-url) and offline audit-rustsec.sh
+for bad_url in "-bad" "--upload-pack=/bin/true" ""; do
+  if "$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/bad-url-cargo" --with-advisory-db --advisory-db-url "$bad_url" --dry-run >/dev/null 2>&1; then
+    echo "error: hydrate-cargo-cache.sh accepted unsafe --advisory-db-url '${bad_url}'" >&2
+    exit 1
+  fi
+done
+if "$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/bad-url-cargo" --with-advisory-db --advisory-db-url $'https://example.invalid/a\nb' --dry-run >/dev/null 2>&1; then
+  echo "error: hydrate-cargo-cache.sh accepted newline in --advisory-db-url" >&2
+  exit 1
+fi
+
+ADV_DRY_OUT="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/dry-adv-cargo" --with-advisory-db --advisory-db-url "https://example.invalid/advisory-db.git" --dry-run)"
+grep -q "git clone --depth 1 -- https://example.invalid/advisory-db.git" <<< "$ADV_DRY_OUT"
+test ! -e "${TMP_DIR}/dry-adv-cargo/advisory-db"
+
+if "$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/missing-adv-cargo" --with-advisory-db --offline >/dev/null 2>&1; then
+  echo "error: hydrate-cargo-cache.sh --with-advisory-db --offline should fail closed when advisory-db is missing" >&2
+  exit 1
+fi
+
+ADV_BARE_REPO="${TMP_DIR}/advisory-remote.git"
+ADV_WORK_REPO="${TMP_DIR}/advisory-work"
+git init -q --bare "$ADV_BARE_REPO"
+git -C "$ADV_BARE_REPO" symbolic-ref HEAD refs/heads/main
+git init -q "$ADV_WORK_REPO"
+git -C "$ADV_WORK_REPO" checkout -q -b main
+mkdir -p "${ADV_WORK_REPO}/crates/example"
+printf 'advisory-v1\n' > "${ADV_WORK_REPO}/crates/example/RUSTSEC-0000-0001.md"
+git -C "$ADV_WORK_REPO" add .
+git -C "$ADV_WORK_REPO" -c user.name="Sumex Test" -c user.email="test@example.com" -c commit.gpgsign=false commit -q -m "v1"
+git -C "$ADV_WORK_REPO" push -q "$ADV_BARE_REPO" main
+ADV_V1_SHA="$(git -C "$ADV_WORK_REPO" rev-parse HEAD)"
+
+ADV_CARGO_HOME="${TMP_DIR}/adv-cargo"
+"$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "$ADV_CARGO_HOME" --with-advisory-db --advisory-db-url "file://${ADV_BARE_REPO}"
+test -d "${ADV_CARGO_HOME}/advisory-db/.git"
+test "$(git -C "${ADV_CARGO_HOME}/advisory-db" rev-parse HEAD)" = "$ADV_V1_SHA"
+
+printf 'advisory-v2\n' > "${ADV_WORK_REPO}/crates/example/RUSTSEC-0000-0002.md"
+git -C "$ADV_WORK_REPO" add .
+git -C "$ADV_WORK_REPO" -c user.name="Sumex Test" -c user.email="test@example.com" -c commit.gpgsign=false commit -q -m "v2"
+git -C "$ADV_WORK_REPO" push -q "$ADV_BARE_REPO" main
+ADV_V2_SHA="$(git -C "$ADV_WORK_REPO" rev-parse HEAD)"
+
+ADV_UPDATE_DRY_OUT="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "$ADV_CARGO_HOME" --with-advisory-db --dry-run)"
+grep -q "fetch --depth 1 -- origin" <<< "$ADV_UPDATE_DRY_OUT"
+grep -q "reset --hard FETCH_HEAD" <<< "$ADV_UPDATE_DRY_OUT"
+test "$(git -C "${ADV_CARGO_HOME}/advisory-db" rev-parse HEAD)" = "$ADV_V1_SHA"
+
+"$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "$ADV_CARGO_HOME" --with-advisory-db --advisory-db-url "file://${ADV_BARE_REPO}"
+test "$(git -C "${ADV_CARGO_HOME}/advisory-db" rev-parse HEAD)" = "$ADV_V2_SHA"
+test -f "${ADV_CARGO_HOME}/advisory-db/crates/example/RUSTSEC-0000-0002.md"
+
+"$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "$ADV_CARGO_HOME" --with-advisory-db --offline --advisory-db-url "file:///nonexistent/advisory-db.git"
+
+AUDIT_SCRIPT="${ROOT_DIR}/deploy/scripts/audit-rustsec.sh"
+test -x "$AUDIT_SCRIPT"
+
+MOCK_BIN="${TMP_DIR}/mock-bin"
+MOCK_LOG="${TMP_DIR}/mock-cargo.args"
+ERR_LOG="${TMP_DIR}/audit-rustsec.err"
+mkdir -p "$MOCK_BIN"
+cat > "${MOCK_BIN}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" > "${MOCK_CARGO_LOG:?}"
+EOF
+chmod 0755 "${MOCK_BIN}/cargo"
+
+assert_mock_cargo_args() {
+  local expected
+  expected="$(printf '%s\n' "$@")"
+  local actual
+  actual="$(cat "$MOCK_LOG")"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "error: unexpected cargo audit args:" >&2
+    printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
+    exit 1
+  fi
+}
+
+run_mock_audit() {
+  local cargo_home="$1"
+  local offline_env="$2"
+  shift 2
+  rm -f "$MOCK_LOG"
+  PATH="${MOCK_BIN}:${PATH}" \
+    CARGO_HOME="$cargo_home" \
+    CARGO_NET_OFFLINE="$offline_env" \
+    SUMEX_ADVISORY_DB_DIR="" \
+    MOCK_CARGO_LOG="$MOCK_LOG" \
+    "$AUDIT_SCRIPT" "$@"
+}
+
+# 1. Online passthrough (no config.toml, no CARGO_NET_OFFLINE, no --offline)
+AUDIT_ONLINE_HOME="${TMP_DIR}/audit-online-home"
+mkdir -p "$AUDIT_ONLINE_HOME"
+run_mock_audit "$AUDIT_ONLINE_HOME" ""
+assert_mock_cargo_args "audit"
+run_mock_audit "$AUDIT_ONLINE_HOME" "" --deny warnings --json
+assert_mock_cargo_args "audit" "--deny" "warnings" "--json"
+
+# 2. Offline via CARGO_NET_OFFLINE (true, TRUE, 1)
+for offline_val in "true" "TRUE" "1"; do
+  run_mock_audit "$ADV_CARGO_HOME" "$offline_val" --deny warnings
+  assert_mock_cargo_args "audit" "--no-fetch" "--db" "${ADV_CARGO_HOME}/advisory-db" "--deny" "warnings"
+done
+
+# 3. Offline via CARGO_HOME/config.toml [net] offline = true
+AUDIT_TOML_HOME="${TMP_DIR}/audit-toml-home"
+mkdir -p "${AUDIT_TOML_HOME}/advisory-db/crates/demo"
+printf 'advisory\n' > "${AUDIT_TOML_HOME}/advisory-db/crates/demo/RUSTSEC-0000-0003.md"
+cat > "${AUDIT_TOML_HOME}/config.toml" <<'EOF'
+[build]
+jobs = 2
+
+[net] # air-gapped Pool B
+offline = true
+EOF
+run_mock_audit "$AUDIT_TOML_HOME" "" --quiet
+assert_mock_cargo_args "audit" "--no-fetch" "--db" "${AUDIT_TOML_HOME}/advisory-db" "--quiet"
+
+# 4. Negative TOML checks: offline = true only in another section, or overridden by [net] offline = false
+AUDIT_OTHER_TOML_HOME="${TMP_DIR}/audit-other-toml-home"
+mkdir -p "$AUDIT_OTHER_TOML_HOME"
+cat > "${AUDIT_OTHER_TOML_HOME}/config.toml" <<'EOF'
+[custom]
+offline = true
+EOF
+run_mock_audit "$AUDIT_OTHER_TOML_HOME" "" --json
+assert_mock_cargo_args "audit" "--json"
+
+AUDIT_NET_FALSE_HOME="${TMP_DIR}/audit-net-false-home"
+mkdir -p "$AUDIT_NET_FALSE_HOME"
+cat > "${AUDIT_NET_FALSE_HOME}/config.toml" <<'EOF'
+[custom]
+offline = true
+
+[net]
+offline = false
+EOF
+run_mock_audit "$AUDIT_NET_FALSE_HOME" "" --json
+assert_mock_cargo_args "audit" "--json"
+
+# 5. Explicit --offline flag is stripped while preserving all other arguments
+run_mock_audit "$ADV_CARGO_HOME" "" --offline --deny warnings --format json
+assert_mock_cargo_args "audit" "--no-fetch" "--db" "${ADV_CARGO_HOME}/advisory-db" "--deny" "warnings" "--format" "json"
+
+# 6. Symlinked advisory-db (matching stage-offline-cache in Kata Pods)
+AUDIT_SYMLINK_HOME="${TMP_DIR}/audit-symlink-home"
+mkdir -p "$AUDIT_SYMLINK_HOME"
+ln -s "${ADV_CARGO_HOME}/advisory-db" "${AUDIT_SYMLINK_HOME}/advisory-db"
+printf '[net]\noffline = true\n' > "${AUDIT_SYMLINK_HOME}/config.toml"
+run_mock_audit "$AUDIT_SYMLINK_HOME" "" --deny warnings
+assert_mock_cargo_args "audit" "--no-fetch" "--db" "${AUDIT_SYMLINK_HOME}/advisory-db" "--deny" "warnings"
+
+# 7. Fail-closed in offline mode when advisory-db is missing or empty (no files)
+AUDIT_MISSING_HOME="${TMP_DIR}/audit-missing-home"
+mkdir -p "$AUDIT_MISSING_HOME"
+rm -f "$MOCK_LOG"
+if PATH="${MOCK_BIN}:${PATH}" CARGO_HOME="$AUDIT_MISSING_HOME" CARGO_NET_OFFLINE="" SUMEX_ADVISORY_DB_DIR="" MOCK_CARGO_LOG="$MOCK_LOG" "$AUDIT_SCRIPT" --offline 2>"$ERR_LOG"; then
+  echo "error: audit-rustsec.sh should fail closed when advisory-db is missing in offline mode" >&2
+  exit 1
+fi
+test ! -e "$MOCK_LOG"
+grep -q "hydrate-cargo-cache.sh --with-advisory-db" "$ERR_LOG"
+
+AUDIT_EMPTY_HOME="${TMP_DIR}/audit-empty-home"
+mkdir -p "${AUDIT_EMPTY_HOME}/advisory-db/empty-subdir"
+rm -f "$MOCK_LOG"
+if PATH="${MOCK_BIN}:${PATH}" CARGO_HOME="$AUDIT_EMPTY_HOME" CARGO_NET_OFFLINE="true" SUMEX_ADVISORY_DB_DIR="" MOCK_CARGO_LOG="$MOCK_LOG" "$AUDIT_SCRIPT" 2>"$ERR_LOG"; then
+  echo "error: audit-rustsec.sh should fail closed when advisory-db has no files in offline mode" >&2
+  exit 1
+fi
+test ! -e "$MOCK_LOG"
+grep -q "hydrate-cargo-cache.sh --with-advisory-db" "$ERR_LOG"
 
 # Verify raw K8s manifests parity (#112)
 python3 - "${ROOT_DIR}/deploy/k8s/sumex-daemonset.yaml" "${ROOT_DIR}/deploy/k8s/sumex-multi-tier.yaml" <<'PY'

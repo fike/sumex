@@ -20,12 +20,16 @@ Options:
   --pipeline <PATH>       Pipeline file to scan for --manifest-path refs
                           (default: <repo-root>/.sumex/pipeline.ts if present)
   --list-manifests        Print discovered Cargo.toml paths and exit
-  --dry-run               Print cargo fetch commands without executing them
-  --offline               Pass --offline to cargo fetch
+  --dry-run               Print cargo fetch and git commands without executing them
+  --offline               Pass --offline to cargo fetch and require cached advisory-db
+  --with-advisory-db      Clone or update RustSec advisory-db into <cargo-home>/advisory-db
+  --advisory-db-url <URL> Git URL for RustSec advisory-db
+                          (default: https://github.com/RustSec/advisory-db.git)
   -h, --help              Show this help message
 EOF
 }
 
+DEFAULT_ADVISORY_DB_URL="https://github.com/RustSec/advisory-db.git"
 REPO_ROOT="."
 TARGET_CARGO_HOME="${CARGO_HOME:-}"
 PIPELINE_FILE=""
@@ -33,6 +37,8 @@ PIPELINE_EXPLICIT=0
 LIST_MANIFESTS=0
 DRY_RUN=0
 CARGO_OFFLINE=0
+WITH_ADVISORY_DB=0
+ADVISORY_DB_URL="$DEFAULT_ADVISORY_DB_URL"
 EXTRA_MANIFESTS=()
 
 while [[ $# -gt 0 ]]; do
@@ -70,6 +76,15 @@ while [[ $# -gt 0 ]]; do
       CARGO_OFFLINE=1
       shift
       ;;
+    --with-advisory-db)
+      WITH_ADVISORY_DB=1
+      shift
+      ;;
+    --advisory-db-url)
+      [[ $# -ge 2 ]] || { echo "error: --advisory-db-url requires a value" >&2; exit 2; }
+      ADVISORY_DB_URL="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -99,6 +114,12 @@ if [[ -z "$TARGET_CARGO_HOME" ]]; then
   TARGET_CARGO_HOME="${REPO_ROOT_ABS}/.cargo-offline"
 fi
 validate_no_newlines "$TARGET_CARGO_HOME"
+
+validate_no_newlines "$ADVISORY_DB_URL"
+if [[ -z "$ADVISORY_DB_URL" || "$ADVISORY_DB_URL" == -* ]]; then
+  echo "error: --advisory-db-url must be a non-empty URL/path not starting with '-': ${ADVISORY_DB_URL}" >&2
+  exit 2
+fi
 
 if [[ -z "$PIPELINE_FILE" ]]; then
   PIPELINE_FILE="${REPO_ROOT_ABS}/.sumex/pipeline.ts"
@@ -262,8 +283,20 @@ if [[ "$LIST_MANIFESTS" -eq 1 ]]; then
   exit 0
 fi
 
+ADVISORY_DB_DIR="${TARGET_CARGO_HOME}/advisory-db"
+
 if [[ "$DRY_RUN" -eq 0 ]]; then
   command -v cargo >/dev/null 2>&1 || { echo "error: cargo binary not found on PATH" >&2; exit 1; }
+  if [[ "$WITH_ADVISORY_DB" -eq 1 ]]; then
+    if [[ "$CARGO_OFFLINE" -eq 1 ]]; then
+      if [[ ! -d "${ADVISORY_DB_DIR}/.git" ]]; then
+        echo "error: offline mode requires an existing RustSec advisory-db git clone at ${ADVISORY_DB_DIR}; run without --offline first" >&2
+        exit 1
+      fi
+    else
+      command -v git >/dev/null 2>&1 || { echo "error: git binary not found on PATH" >&2; exit 1; }
+    fi
+  fi
   mkdir -p "$TARGET_CARGO_HOME"
 fi
 
@@ -284,6 +317,32 @@ for m in "${ORDERED_MANIFESTS[@]}"; do
     CARGO_HOME="$TARGET_CARGO_HOME" cargo "${cargo_args[@]}"
   fi
 done
+
+if [[ "$WITH_ADVISORY_DB" -eq 1 ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    if [[ -d "${ADVISORY_DB_DIR}/.git" ]]; then
+      printf 'git -C %q fetch --depth 1 -- origin\n' "$ADVISORY_DB_DIR"
+      printf 'git -C %q reset --hard FETCH_HEAD\n' "$ADVISORY_DB_DIR"
+    else
+      printf 'git clone --depth 1 -- %q %q\n' "$ADVISORY_DB_URL" "$ADVISORY_DB_DIR"
+    fi
+  elif [[ "$CARGO_OFFLINE" -eq 1 ]]; then
+    if [[ ! -d "${ADVISORY_DB_DIR}/.git" ]]; then
+      echo "error: offline mode requires an existing RustSec advisory-db git clone at ${ADVISORY_DB_DIR}; run without --offline first" >&2
+      exit 1
+    fi
+    echo "Verified existing RustSec advisory-db cache (${ADVISORY_DB_DIR}) in offline mode."
+  else
+    if [[ -d "${ADVISORY_DB_DIR}/.git" ]]; then
+      echo "Updating RustSec advisory-db (${ADVISORY_DB_DIR})..."
+      git -C "$ADVISORY_DB_DIR" fetch --depth 1 -- origin
+      git -C "$ADVISORY_DB_DIR" reset --hard FETCH_HEAD
+    else
+      echo "Cloning RustSec advisory-db (${ADVISORY_DB_URL} -> ${ADVISORY_DB_DIR})..."
+      git clone --depth 1 -- "$ADVISORY_DB_URL" "$ADVISORY_DB_DIR"
+    fi
+  fi
+fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
   chmod -R a+rX "$TARGET_CARGO_HOME"
