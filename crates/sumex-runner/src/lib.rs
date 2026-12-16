@@ -404,6 +404,11 @@ struct CargoTargetSlotGuard {
 
 impl Drop for CargoTargetSlotGuard {
     fn drop(&mut self) {
+        // Explicitly release flock before closing fd so concurrent multi-threaded
+        // Command::spawn() fork-before-exec cannot hold the shared open-file lock open.
+        if let Some(ref lock_file) = self._lock_file {
+            let _ = lock_file.unlock();
+        }
         let mut guard = self
             .active
             .lock()
@@ -464,14 +469,15 @@ impl CargoTargetSlotAllocator {
             drop(active);
 
             let slot_dir = scope_dir.join(format!("slot-{slot_id}"));
-            std::fs::create_dir_all(&slot_dir)?;
-            return Ok(CargoTargetSlotGuard {
+            let guard = CargoTargetSlotGuard {
                 slot_dir,
                 scope_dir: canon_scope,
                 slot_id,
                 active: self.active.clone(),
                 _lock_file: lock_file,
-            });
+            };
+            std::fs::create_dir_all(&guard.slot_dir)?;
+            return Ok(guard);
         }
     }
 }
@@ -735,6 +741,7 @@ const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
     "SUMEX_GITHUB_",
     "SUMEX_K8S_",
     "SUMEX_EVAL_",
+    "SUMEX_GRPC_",
     "DYLD_",
     "LD_",
 ];
@@ -1086,6 +1093,22 @@ pub(crate) async fn spawn_command_retrying_etxtbsy(
     retry_spawn_on_etxtbsy(|| cmd.spawn()).await
 }
 
+struct AbortOnDropHandle(Option<tokio::task::JoinHandle<Vec<u8>>>);
+
+impl AbortOnDropHandle {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<Vec<u8>>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDropHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 async fn run_single_command_with_timeout(
     workdir: &Path,
     step_id: &str,
@@ -1115,8 +1138,8 @@ async fn run_single_command_with_timeout(
     #[cfg(unix)]
     let mut pg_guard = ProcessGroupGuard::new(child.id());
 
-    let stdout_task = spawn_pipe_reader(child.stdout.take());
-    let stderr_task = spawn_pipe_reader(child.stderr.take());
+    let mut stdout_task = AbortOnDropHandle(spawn_pipe_reader(child.stdout.take()));
+    let mut stderr_task = AbortOnDropHandle(spawn_pipe_reader(child.stderr.take()));
 
     #[cfg(unix)]
     let status = {
@@ -1143,11 +1166,11 @@ async fn run_single_command_with_timeout(
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                if let Some(h) = stdout_task {
+                if let Some(h) = stdout_task.take() {
                     h.abort();
                     let _ = h.await;
                 }
-                if let Some(h) = stderr_task {
+                if let Some(h) = stderr_task.take() {
                     h.abort();
                     let _ = h.await;
                 }
@@ -1165,11 +1188,11 @@ async fn run_single_command_with_timeout(
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            if let Some(h) = stdout_task {
+            if let Some(h) = stdout_task.take() {
                 h.abort();
                 let _ = h.await;
             }
-            if let Some(h) = stderr_task {
+            if let Some(h) = stderr_task.take() {
                 h.abort();
                 let _ = h.await;
             }
@@ -1180,8 +1203,8 @@ async fn run_single_command_with_timeout(
         }
     };
 
-    let stdout = drain_output_task(stdout_task).await;
-    let stderr = drain_output_task(stderr_task).await;
+    let stdout = drain_output_task(stdout_task.take()).await;
+    let stderr = drain_output_task(stderr_task.take()).await;
     Ok((status.code().unwrap_or(-1), stdout, stderr))
 }
 
@@ -2265,5 +2288,71 @@ mod tests {
         .expect_err("persistent ExecutableFileBusy must fail after bounded retries");
         assert_eq!(persistent.kind(), std::io::ErrorKind::ExecutableFileBusy);
         assert_eq!(persistent_attempts, ETXTBSY_MAX_SPAWN_ATTEMPTS);
+    }
+
+    #[test]
+    fn issue_165_denies_sumex_grpc_env_vars_and_avoids_cargo_slot_leak_on_dir_error() {
+        // 1. SUMEX_GRPC_* variables must be blocked from allowlist and static env.
+        assert!(is_denied_allowlist_env_var("SUMEX_GRPC_TLS_KEY"));
+        assert!(is_denied_allowlist_env_var("sumex_grpc_ca_cert"));
+        assert!(is_denied_allowlist_env_var("SUMEX_GRPC_TLS_CERT"));
+        let mut step = mk_step(vec!["true"], 1000);
+        step.env_allowlist = vec!["SUMEX_GRPC_TLS_KEY".into()];
+        step.env
+            .insert("SUMEX_GRPC_TLS_KEY".into(), "/secret/key.pem".into());
+        let resolved = resolve_allowlisted_env(&step);
+        assert_eq!(resolved, vec![("SUMEX_GRPC_TLS_KEY".to_string(), None)]);
+        let built = build_step_env(&step, &BTreeMap::new(), |k| {
+            (k == "SUMEX_GRPC_TLS_KEY").then(|| "leaked".to_string())
+        });
+        assert!(!built.contains_key("SUMEX_GRPC_TLS_KEY"));
+
+        // 2. Failing create_dir_all for slot-0 must NOT leak slot-0 in active allocator set.
+        let dir = tempfile::tempdir().unwrap();
+        let scope = "repo-leak-test";
+        let scope_dir = dir.path().join(scope);
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        let blocker = scope_dir.join("slot-0");
+        std::fs::write(&blocker, b"not-a-dir").unwrap();
+
+        let alloc = CargoTargetSlotAllocator::default();
+        assert!(alloc.acquire(dir.path(), scope).is_err());
+        std::fs::remove_file(&blocker).unwrap();
+
+        let g = alloc.acquire(dir.path(), scope).unwrap();
+        assert_eq!(
+            g.slot_id, 0,
+            "slot-0 leaked in CargoTargetSlotAllocator after create_dir_all failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_165_abort_on_drop_handle_aborts_pipe_readers_on_cancellation() {
+        struct DropTracker(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped_c = dropped.clone();
+        let guard = AbortOnDropHandle(Some(tokio::spawn(async move {
+            let _tracker = DropTracker(dropped_c);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Vec::new()
+        })));
+        tokio::task::yield_now().await;
+        drop(guard);
+        for _ in 0..50 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "AbortOnDropHandle must abort spawned reader task when dropped"
+        );
     }
 }
