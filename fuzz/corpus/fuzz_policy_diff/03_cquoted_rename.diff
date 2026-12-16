@@ -1,0 +1,6 @@
+diff --git "a/dir/\303\251 path.rs" "b/dir/\303\251 path.rs"
+rename from "dir/\303\251 path.rs"
+rename to "dir/\303\251 path2.rs"
+@@ -0,0 +1,2 @@
+++++ b/spoofed
++pub fn f() -> usize { 42 }

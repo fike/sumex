@@ -1098,4 +1098,52 @@ jobs:
         assert!(ts.contains("STATIC_VAL='ok'"));
         assert!(!ts.contains("workdir:"));
     }
+
+    mod proptest_import_gha {
+        use super::import_github_actions;
+        use proptest::prelude::*;
+
+        fn proptest_cfg() -> ProptestConfig {
+            let cases = std::env::var("PROPTEST_CASES")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&c| c > 0)
+                .unwrap_or(64);
+            ProptestConfig {
+                cases,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        proptest! {
+            #![proptest_config(proptest_cfg())]
+
+            #[test]
+            fn import_gha_never_panics_and_emits_valid_pipeline(
+                arbitrary in ".*",
+                job_a in "[a-z][a-z0-9_]{1,10}",
+                job_b in "[a-z][a-z0-9_]{1,10}",
+                msg in "[a-zA-Z0-9_-]{1,16}",
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let arb_wf = dir.path().join("arb.yml");
+                let arb_out = dir.path().join("arb.ts");
+                std::fs::write(&arb_wf, arbitrary.as_bytes()).expect("write arb");
+                let _ = import_github_actions(&arb_wf, &arb_out);
+
+                prop_assume!(job_a != job_b);
+                let yaml = format!(
+                    "name: PropCI\njobs:\n  {job_a}:\n    steps:\n      - run: echo {msg}\n  {job_b}:\n    needs: {job_a}\n    steps:\n      - run: echo ok\n"
+                );
+                let wf = dir.path().join("valid.yml");
+                let out = dir.path().join("pipeline.ts");
+                std::fs::write(&wf, yaml).expect("write valid wf");
+                let count = import_github_actions(&wf, &out).expect("valid generated gha yaml");
+                prop_assert_eq!(count, 2);
+                let rendered = std::fs::read_to_string(&out).expect("read rendered ts");
+                prop_assert!(rendered.contains("definePipeline("));
+            }
+        }
+    }
 }

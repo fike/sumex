@@ -1,0 +1,1 @@
+ {"version":"2.1.0","runs":[{"tool":{"driver":{"name":"uirapia"}},"results":[{"ruleId":"SEC001","level":"error","message":{"text":"sample finding"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/main.rs"},"region":{"startLine":4}}}]}]}]}
