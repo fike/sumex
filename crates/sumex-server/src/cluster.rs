@@ -1708,6 +1708,7 @@ impl WorkerNodeServiceImpl {
             .prefix("step-")
             .tempdir_in(&workspaces_root)
             .map_err(|e| Status::internal(format!("create ephemeral step workspace: {e}")))?;
+        let read_only_lowerdir = self.inner_runner.backend_name() == "overlay_isolated";
         let mut created_dirs: HashSet<PathBuf> = HashSet::new();
         for item in &sanitized_entries {
             if let MaterializedEntry::File { rel, hex, mode } = item {
@@ -1723,8 +1724,8 @@ impl WorkerNodeServiceImpl {
                 {
                     std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
                 }
-                std::fs::copy(&src, &dst).map_err(|e| Status::internal(e.to_string()))?;
-                set_unix_mode(&dst, *mode)?;
+                materialize_blob_file(&src, &dst, *mode, read_only_lowerdir)
+                    .map_err(|e| Status::internal(format!("materialize {}: {e}", rel.display())))?;
             }
         }
         for item in &sanitized_entries {
@@ -1980,19 +1981,55 @@ fn read_unix_mode(_path: &Path) -> u32 {
     0o644
 }
 
+/// Materialization strategy used when staging an L1 CAS blob into a step workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializeStrategy {
+    HardLink,
+    Copy,
+}
+
+/// Safely materializes a CAS blob file from `src` to `dst`, hardlinking only when `src`
+/// already has exact `mode & 0o777` permissions and is read-only or destined for a read-only
+/// OverlayFS lowerdir; otherwise falls back to copying and applying the sanitized Unix mode.
+pub fn materialize_blob_file(
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+    read_only_lowerdir: bool,
+) -> std::io::Result<MaterializeStrategy> {
+    let sanitized_mode = mode & 0o777;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let src_meta = std::fs::symlink_metadata(src)?;
+        let src_mode = src_meta.permissions().mode() & 0o777;
+        let is_read_only = (sanitized_mode & 0o222) == 0;
+        if src_meta.file_type().is_file()
+            && src_mode == sanitized_mode
+            && (is_read_only || read_only_lowerdir)
+            && std::fs::hard_link(src, dst).is_ok()
+        {
+            return Ok(MaterializeStrategy::HardLink);
+        }
+    }
+    let _ = read_only_lowerdir;
+    std::fs::copy(src, dst)?;
+    set_unix_mode_io(dst, sanitized_mode)?;
+    Ok(MaterializeStrategy::Copy)
+}
+
 #[cfg(unix)]
-fn set_unix_mode(path: &Path, mode: u32) -> Result<(), Status> {
+fn set_unix_mode_io(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let sanitized_mode = mode & 0o777;
     if sanitized_mode != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(sanitized_mode))
-            .map_err(|e| Status::internal(format!("set permissions on {}: {e}", path.display())))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(sanitized_mode))?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_unix_mode(_path: &Path, _mode: u32) -> Result<(), Status> {
+fn set_unix_mode_io(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -2007,8 +2044,150 @@ fn create_relative_symlink(_target: &Path, _dst: &Path) -> Result<(), Status> {
     Ok(())
 }
 
+const REQUIRED_MANIFEST_GLOBS: &[&str] = &[
+    "**/Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "tsconfig*.json",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "requirements*.txt",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "pom.xml",
+    "build.gradle*",
+    "settings.gradle*",
+    ".sumex/**",
+];
+
+fn required_manifest_globset() -> &'static GlobSet {
+    static GLOBSET: std::sync::OnceLock<GlobSet> = std::sync::OnceLock::new();
+    GLOBSET.get_or_init(|| {
+        let mut builder = GlobSetBuilder::new();
+        for pat in REQUIRED_MANIFEST_GLOBS {
+            if let Ok(glob) = Glob::new(pat) {
+                builder.add(glob);
+            }
+        }
+        builder.build().unwrap_or_else(|_| GlobSet::empty())
+    })
+}
+
+fn normalize_workdir_prefix(raw: &str) -> Result<Option<PathBuf>, ()> {
+    if raw.contains('\0') {
+        return Err(());
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return Err(()),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(clean))
+    }
+}
+
+struct StepManifestFilter {
+    inputs: GlobSet,
+    required: &'static GlobSet,
+    workdir_prefix: Option<PathBuf>,
+}
+
+impl StepManifestFilter {
+    fn from_step(step: &StepSpec) -> Option<Self> {
+        if step.inputs.is_empty() {
+            return None;
+        }
+        let workdir_prefix = normalize_workdir_prefix(&step.workdir).ok()?;
+        let mut builder = GlobSetBuilder::new();
+        for raw in &step.inputs {
+            let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return None;
+            }
+            let glob = Glob::new(trimmed).ok()?;
+            builder.add(glob);
+        }
+        let inputs = builder.build().ok()?;
+        Some(Self {
+            inputs,
+            required: required_manifest_globset(),
+            workdir_prefix,
+        })
+    }
+
+    fn matches(&self, rel: &Path) -> bool {
+        if self.inputs.is_match(rel) || self.required.is_match(rel) {
+            return true;
+        }
+        if let Some(ref prefix) = self.workdir_prefix
+            && let Ok(stripped) = rel.strip_prefix(prefix)
+            && !stripped.as_os_str().is_empty()
+        {
+            return self.inputs.is_match(stripped) || self.required.is_match(stripped);
+        }
+        false
+    }
+}
+
+fn resolve_contained_symlink_target(
+    link_rel: &Path,
+    raw_target: &str,
+) -> Result<PathBuf, RunnerError> {
+    let target = sanitize_symlink_target(link_rel, raw_target)?;
+    let mut stack: Vec<std::ffi::OsString> = link_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(seg) => Some(seg.to_os_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for comp in target.components() {
+        match comp {
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(RunnerError::Remote(format!(
+                        "symlink target '{raw_target}' for '{}' escapes workspace root",
+                        link_rel.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(RunnerError::Remote(format!(
+                    "absolute symlink target '{raw_target}' not permitted for '{}'",
+                    link_rel.display()
+                )));
+            }
+        }
+    }
+    Ok(stack.into_iter().collect())
+}
+
 fn build_workspace_manifest(
     workspace_root: &Path,
+    step: &StepSpec,
     ctx: &StepDispatchContext,
 ) -> Result<(Vec<pb::WorkspaceFileEntry>, HashMap<String, PathBuf>), RunnerError> {
     let owned_index;
@@ -2020,10 +2199,77 @@ fn build_workspace_manifest(
             (&ctx.file_hashes, &ctx.symlinks)
         };
 
-    let mut entries = Vec::with_capacity(file_hashes.len() + symlinks.len());
-    let mut by_hash = HashMap::with_capacity(file_hashes.len());
+    let filter = StepManifestFilter::from_step(step);
+    let (included_files, included_symlinks) = if let Some(ref filter) = filter {
+        let mut norm_files = Vec::with_capacity(file_hashes.len());
+        for rel_path in file_hashes.keys() {
+            norm_files.push((rel_path, sanitize_rel_path(rel_path)?));
+        }
+        let mut norm_symlinks = Vec::with_capacity(symlinks.len());
+        for (rel_path, target) in symlinks {
+            norm_symlinks.push((rel_path, sanitize_rel_path(rel_path)?, target));
+        }
+
+        let mut keep_files: HashSet<PathBuf> = HashSet::new();
+        let mut keep_symlinks: HashSet<PathBuf> = HashSet::new();
+        let mut symlink_queue: VecDeque<(PathBuf, &str)> = VecDeque::new();
+
+        for (_, rel) in &norm_files {
+            if filter.matches(rel) {
+                keep_files.insert(rel.clone());
+            }
+        }
+        for (_, rel, target) in &norm_symlinks {
+            if filter.matches(rel) && keep_symlinks.insert(rel.clone()) {
+                symlink_queue.push_back((rel.clone(), target.as_str()));
+            }
+        }
+
+        while let Some((link_rel, raw_target)) = symlink_queue.pop_front() {
+            let resolved_target = resolve_contained_symlink_target(&link_rel, raw_target)?;
+            for (_, s_rel, s_target) in &norm_symlinks {
+                let is_ancestor_of_target =
+                    !s_rel.as_os_str().is_empty() && resolved_target.starts_with(s_rel);
+                let is_inside_target_dir = s_rel.starts_with(&resolved_target);
+                if (is_ancestor_of_target || is_inside_target_dir)
+                    && keep_symlinks.insert(s_rel.clone())
+                {
+                    symlink_queue.push_back((s_rel.clone(), s_target.as_str()));
+                }
+            }
+            for (_, f_rel) in &norm_files {
+                if f_rel.starts_with(&resolved_target) {
+                    keep_files.insert(f_rel.clone());
+                }
+            }
+        }
+
+        (Some(keep_files), Some(keep_symlinks))
+    } else {
+        (None, None)
+    };
+
+    let mut entries = Vec::with_capacity(
+        included_files
+            .as_ref()
+            .map_or(file_hashes.len(), HashSet::len)
+            + included_symlinks
+                .as_ref()
+                .map_or(symlinks.len(), HashSet::len),
+    );
+    let mut by_hash = HashMap::with_capacity(
+        included_files
+            .as_ref()
+            .map_or(file_hashes.len(), HashSet::len),
+    );
 
     for (rel_path, digest) in file_hashes {
+        if let Some(ref keep_files) = included_files {
+            let clean = sanitize_rel_path(rel_path)?;
+            if !keep_files.contains(&clean) {
+                continue;
+            }
+        }
         let abs = workspace_root.join(rel_path);
         let is_regular = std::fs::symlink_metadata(&abs)
             .map(|m| m.file_type().is_file())
@@ -2043,6 +2289,11 @@ fn build_workspace_manifest(
 
     for (rel_path, target) in symlinks {
         let rel = sanitize_rel_path(rel_path)?;
+        if let Some(ref keep_symlinks) = included_symlinks
+            && !keep_symlinks.contains(&rel)
+        {
+            continue;
+        }
         sanitize_symlink_target(&rel, target)?;
         entries.push(pb::WorkspaceFileEntry {
             path: rel_path.clone(),
@@ -2312,7 +2563,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let (files, by_hash) = build_workspace_manifest(workspace_root, ctx)?;
+        let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
 
@@ -2954,7 +3205,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let (files, by_hash) = build_workspace_manifest(workspace_root, ctx)?;
+        let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
 
@@ -7102,6 +7353,369 @@ mod tests {
         assert!(
             !runner.cached_channel_endpoints().await.contains(&w3_ep),
             "errored/draining peer channel must be evicted"
+        );
+    }
+
+    #[test]
+    fn issue_66_red_worker_manifest_filters_by_step_inputs_retains_manifests_workdir_and_symlinks()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Create workspace with scoped inputs, unrelated large blobs, required build manifests, workdir files, and symlinks
+        std::fs::create_dir_all(root.join("crates/api/src")).unwrap();
+        std::fs::create_dir_all(root.join("crates/other/src")).unwrap();
+        std::fs::create_dir_all(root.join("crates/other/assets")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::create_dir_all(root.join(".sumex")).unwrap();
+        std::fs::create_dir_all(root.join(".agents/skills/ci")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/api\", \"crates/other\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.lock"), "# lock\n").unwrap();
+        std::fs::write(root.join(".cargo/config.toml"), "[net]\noffline = true\n").unwrap();
+        std::fs::write(
+            root.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.98\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".sumex/pipeline.ts"), "export default {};\n").unwrap();
+        std::fs::write(root.join("package.json"), "{}\n").unwrap();
+        std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: 9\n").unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/app\n").unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        std::fs::write(
+            root.join("crates/api/Cargo.toml"),
+            "[package]\nname = \"api\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("crates/api/tsconfig.build.json"), "{}\n").unwrap();
+        std::fs::write(root.join("crates/api/src/lib.rs"), "pub fn api() {}\n").unwrap();
+        std::fs::write(
+            root.join("crates/other/Cargo.toml"),
+            "[package]\nname = \"other\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("crates/other/src/lib.rs"), "pub fn other() {}\n").unwrap();
+        std::fs::write(root.join("crates/other/assets/huge.bin"), vec![b'X'; 4096]).unwrap();
+        std::fs::write(root.join("docs/manual.txt"), "unrelated doc\n").unwrap();
+        std::fs::write(root.join("README.md"), "linked readme\n").unwrap();
+        std::fs::write(root.join(".agents/skills/ci/SKILL.md"), "skill\n").unwrap();
+        std::fs::write(
+            root.join(".agents/unrelated.txt"),
+            "unreferenced agent file\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+            std::os::unix::fs::symlink("../../README.md", root.join("crates/api/GUIDE.md"))
+                .unwrap();
+        }
+
+        let index = WorkspaceFileIndex::scan(root).unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: "org/repo".into(),
+            risk_level: "LOW".into(),
+            file_hashes: index.files().clone(),
+            symlinks: index.symlinks().clone(),
+        };
+
+        // 1. Empty `step.inputs` -> full manifest
+        let full_step = mk_test_step("full", vec!["true"]);
+        let (full_entries, full_by_hash) =
+            build_workspace_manifest(root, &full_step, &ctx).unwrap();
+        assert!(
+            full_entries
+                .iter()
+                .any(|e| e.path == "crates/other/assets/huge.bin")
+        );
+        assert!(full_entries.iter().any(|e| e.path == "docs/manual.txt"));
+        assert_eq!(
+            full_entries.len(),
+            index.files().len() + index.symlinks().len()
+        );
+        assert!(!full_by_hash.is_empty());
+
+        // 2. Scoped `step.inputs` with `workdir = "crates/api"` and symlink inputs
+        let mut scoped_step = mk_test_step("api-test", vec!["cargo", "test"]);
+        scoped_step.workdir = "crates/api".into();
+        scoped_step.inputs = vec![
+            "src/**/*.rs".into(),
+            "crates/api/GUIDE.md".into(),
+            ".claude/**".into(),
+        ];
+
+        let (scoped_entries, scoped_by_hash) =
+            build_workspace_manifest(root, &scoped_step, &ctx).unwrap();
+        let paths: HashSet<&str> = scoped_entries.iter().map(|e| e.path.as_str()).collect();
+
+        // Retained: workdir-relative match, repo-relative matches, required manifests, symlink targets
+        assert!(paths.contains("crates/api/src/lib.rs"));
+        assert!(paths.contains("Cargo.toml"));
+        assert!(paths.contains("Cargo.lock"));
+        assert!(paths.contains(".cargo/config.toml"));
+        assert!(paths.contains("rust-toolchain.toml"));
+        assert!(paths.contains(".sumex/pipeline.ts"));
+        assert!(paths.contains("package.json"));
+        assert!(paths.contains("pnpm-lock.yaml"));
+        assert!(paths.contains("go.mod"));
+        assert!(paths.contains("pyproject.toml"));
+        assert!(paths.contains("crates/api/Cargo.toml"));
+        assert!(paths.contains("crates/api/tsconfig.build.json"));
+        assert!(paths.contains("crates/other/Cargo.toml"));
+        #[cfg(unix)]
+        {
+            assert!(paths.contains(".claude/skills"));
+            assert!(paths.contains(".agents/skills/ci/SKILL.md"));
+            assert!(paths.contains("crates/api/GUIDE.md"));
+            assert!(paths.contains("README.md"));
+        }
+
+        // Filtered out: unrelated large blobs, other crate sources, docs, unreferenced `.agents`
+        assert!(
+            !paths.contains("crates/other/assets/huge.bin"),
+            "unrelated huge.bin must be filtered out: {paths:?}"
+        );
+        assert!(!paths.contains("crates/other/src/lib.rs"));
+        assert!(!paths.contains("docs/manual.txt"));
+        assert!(!paths.contains(".agents/unrelated.txt"));
+
+        // `by_hash` must NOT contain hash of filtered-out unique huge.bin
+        let huge_hex = index.files().get("crates/other/assets/huge.bin").unwrap();
+        assert!(!scoped_by_hash.contains_key(huge_hex));
+
+        // 3. Invalid glob in `step.inputs` safely falls back to full manifest
+        let mut bad_glob_step = mk_test_step("bad-glob", vec!["true"]);
+        bad_glob_step.inputs = vec!["[unclosed".into()];
+        let (fallback_entries, _) = build_workspace_manifest(root, &bad_glob_step, &ctx).unwrap();
+        assert_eq!(fallback_entries.len(), full_entries.len());
+
+        // 4. Escaping symlink included by `step.inputs` is still rejected, while unreferenced escaping symlink is skipped
+        #[cfg(unix)]
+        {
+            let mut bad_sym_ctx = ctx.clone();
+            bad_sym_ctx
+                .symlinks
+                .insert("crates/api/escape".into(), "../../../etc/passwd".into());
+            let mut esc_step = mk_test_step("esc", vec!["true"]);
+            esc_step.inputs = vec!["crates/api/**".into()];
+            assert!(build_workspace_manifest(root, &esc_step, &bad_sym_ctx).is_err());
+
+            let mut skip_ctx = ctx.clone();
+            skip_ctx
+                .symlinks
+                .insert("docs/unrelated_escape".into(), "../../../etc/passwd".into());
+            let (skipped_entries, _) =
+                build_workspace_manifest(root, &scoped_step, &skip_ctx).unwrap();
+            assert!(
+                !skipped_entries
+                    .iter()
+                    .any(|e| e.path == "docs/unrelated_escape")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_66_red_worker_hardlinks_readonly_or_overlay_blobs_and_copies_writable_or_mismatched()
+     {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(cas_dir.path()).unwrap());
+
+        let ro_bytes = b"readonly-script";
+        let ro_hex = sumex_core::cas::sha256_hex(ro_bytes);
+        l1.put_verified(&ro_hex, ro_bytes).unwrap();
+        let ro_cas_path = l1.object_path(&ro_hex).unwrap();
+        std::fs::set_permissions(&ro_cas_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let rx_bytes = b"#!/bin/sh\necho ro\n";
+        let rx_hex = sumex_core::cas::sha256_hex(rx_bytes);
+        l1.put_verified(&rx_hex, rx_bytes).unwrap();
+        let rx_cas_path = l1.object_path(&rx_hex).unwrap();
+        std::fs::set_permissions(&rx_cas_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let rw_bytes = b"writable-source";
+        let rw_hex = sumex_core::cas::sha256_hex(rw_bytes);
+        l1.put_verified(&rw_hex, rw_bytes).unwrap();
+        let rw_cas_path = l1.object_path(&rw_hex).unwrap();
+        std::fs::set_permissions(&rw_cas_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec_bytes = b"#!/bin/sh\necho exec\n";
+        let exec_hex = sumex_core::cas::sha256_hex(exec_bytes);
+        l1.put_verified(&exec_hex, exec_bytes).unwrap();
+        let exec_cas_path = l1.object_path(&exec_hex).unwrap();
+        std::fs::set_permissions(&exec_cas_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Matching read-only modes (0o444 / 0o555) hardlink even when read_only_lowerdir == false
+        let ro_dst = ws_dir.path().join("ro.txt");
+        assert_eq!(
+            materialize_blob_file(&ro_cas_path, &ro_dst, 0o444, false).unwrap(),
+            MaterializeStrategy::HardLink
+        );
+        let ro_src_meta = std::fs::metadata(&ro_cas_path).unwrap();
+        let ro_dst_meta = std::fs::metadata(&ro_dst).unwrap();
+        assert_eq!(ro_dst_meta.ino(), ro_src_meta.ino());
+        assert!(ro_src_meta.nlink() >= 2);
+        assert_eq!(ro_src_meta.permissions().mode() & 0o777, 0o444);
+
+        let rx_dst = ws_dir.path().join("rx.sh");
+        assert_eq!(
+            materialize_blob_file(&rx_cas_path, &rx_dst, 0o555, false).unwrap(),
+            MaterializeStrategy::HardLink
+        );
+        assert_eq!(
+            std::fs::metadata(&rx_dst).unwrap().ino(),
+            std::fs::metadata(&rx_cas_path).unwrap().ino()
+        );
+
+        // 2. Writable blob (0o644) under local_isolated (read_only_lowerdir == false) MUST copy
+        let rw_local_dst = ws_dir.path().join("rw_local.rs");
+        assert_eq!(
+            materialize_blob_file(&rw_cas_path, &rw_local_dst, 0o644, false).unwrap(),
+            MaterializeStrategy::Copy
+        );
+        let rw_src_meta = std::fs::metadata(&rw_cas_path).unwrap();
+        let rw_local_meta = std::fs::metadata(&rw_local_dst).unwrap();
+        assert_ne!(rw_local_meta.ino(), rw_src_meta.ino());
+        std::fs::write(&rw_local_dst, b"mutated-in-step").unwrap();
+        std::fs::set_permissions(&rw_local_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(std::fs::read(&rw_cas_path).unwrap(), rw_bytes);
+        assert_eq!(
+            std::fs::metadata(&rw_cas_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        // 3. Writable blob (0o644 & 0o755) with matching mode under overlay_isolated (read_only_lowerdir == true) MUST hardlink
+        let rw_ovl_dst = ws_dir.path().join("rw_ovl.rs");
+        assert_eq!(
+            materialize_blob_file(&rw_cas_path, &rw_ovl_dst, 0o644, true).unwrap(),
+            MaterializeStrategy::HardLink
+        );
+        assert_eq!(
+            std::fs::metadata(&rw_ovl_dst).unwrap().ino(),
+            std::fs::metadata(&rw_cas_path).unwrap().ino()
+        );
+        assert!(std::fs::metadata(&rw_cas_path).unwrap().nlink() >= 2);
+
+        let exec_ovl_dst = ws_dir.path().join("exec_ovl.sh");
+        assert_eq!(
+            materialize_blob_file(&exec_cas_path, &exec_ovl_dst, 0o755, true).unwrap(),
+            MaterializeStrategy::HardLink
+        );
+        assert_eq!(
+            std::fs::metadata(&exec_ovl_dst).unwrap().ino(),
+            std::fs::metadata(&exec_cas_path).unwrap().ino()
+        );
+
+        // 4. Mismatched mode (0o755 requested vs 0o644 CAS blob, even in overlay_isolated) MUST copy & chmod dst only
+        let mismatch_dst = ws_dir.path().join("mismatch.sh");
+        assert_eq!(
+            materialize_blob_file(&rw_cas_path, &mismatch_dst, 0o4755, true).unwrap(),
+            MaterializeStrategy::Copy
+        );
+        let mismatch_meta = std::fs::metadata(&mismatch_dst).unwrap();
+        assert_ne!(
+            mismatch_meta.ino(),
+            std::fs::metadata(&rw_cas_path).unwrap().ino()
+        );
+        assert_eq!(mismatch_meta.permissions().mode() & 0o7777, 0o755);
+        assert_eq!(
+            std::fs::metadata(&rw_cas_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        // 5. End-to-end wiring check through WorkerNodeServiceImpl::materialize_workspace
+        let local_svc = WorkerNodeServiceImpl::new(
+            "w-local".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1.clone(),
+            2,
+        );
+        let ovl_svc = WorkerNodeServiceImpl::new(
+            "w-ovl".into(),
+            Arc::new(sumex_runner::OverlayIsolatedRunner),
+            l1,
+            2,
+        );
+        let req = pb::ExecuteRemoteStepRequest {
+            run_id: "r".into(),
+            workspace_token: "t".into(),
+            control_plane_endpoint: String::new(),
+            files: vec![
+                pb::WorkspaceFileEntry {
+                    path: "ro.txt".into(),
+                    sha256: ro_hex.clone(),
+                    mode: 0o444,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "rw.rs".into(),
+                    sha256: rw_hex.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "promoted.sh".into(),
+                    sha256: rw_hex,
+                    mode: 0o755,
+                    symlink_target: String::new(),
+                },
+            ],
+            step_spec_json: "{}".into(),
+        };
+
+        let (local_ws, _, _) = local_svc.materialize_workspace(&req).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(local_ws.path().join("ro.txt"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&ro_cas_path).unwrap().ino()
+        );
+        assert_ne!(
+            std::fs::metadata(local_ws.path().join("rw.rs"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&rw_cas_path).unwrap().ino()
+        );
+
+        let (ovl_ws, _, _) = ovl_svc.materialize_workspace(&req).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(ovl_ws.path().join("rw.rs"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&rw_cas_path).unwrap().ino()
+        );
+        assert_ne!(
+            std::fs::metadata(ovl_ws.path().join("promoted.sh"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&rw_cas_path).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(ovl_ws.path().join("promoted.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
         );
     }
 }
