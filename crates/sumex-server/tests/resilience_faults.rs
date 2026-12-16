@@ -586,3 +586,80 @@ async fn remote_worker_rpc_stall_times_out_and_releases_slot() {
         "slot lease must be released after stalled RPC timeout"
     );
 }
+
+#[test]
+fn issue_165_red_fixed_histogram_snapshot_is_monotonic_and_preserves_sum_under_contention() {
+    use sumex_server::metrics::FixedHistogram;
+
+    static BOUNDS: &[f64] = &[1.0, 5.0, 10.0, 50.0, 100.0];
+    let hist = Arc::new(FixedHistogram::new(BOUNDS));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let threads = 8usize;
+    let iters = 2_000usize;
+    let mut handles = Vec::new();
+    for t in 0..threads {
+        let h = Arc::clone(&hist);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..iters {
+                let v = match (t + i) % 5 {
+                    0 => 0.5,
+                    1 => 3.0,
+                    2 => 7.5,
+                    3 => 25.0,
+                    _ => 75.0,
+                };
+                h.observe(v);
+            }
+        }));
+    }
+
+    let reader_h = Arc::clone(&hist);
+    let reader_done = Arc::clone(&done);
+    let reader = std::thread::spawn(move || {
+        let mut prev_total = 0u64;
+        while !reader_done.load(Ordering::Acquire) {
+            let (buckets, total, _sum) = reader_h.snapshot();
+            assert!(
+                total >= prev_total,
+                "total decreased: {total} < {prev_total}"
+            );
+            prev_total = total;
+            let mut prev_b = 0u64;
+            for (_, cnt) in &buckets {
+                assert!(*cnt >= prev_b, "buckets non-monotonic: {buckets:?}");
+                prev_b = *cnt;
+            }
+            assert!(
+                prev_b <= total,
+                "cumulative bucket {prev_b} exceeded total {total}!"
+            );
+        }
+    });
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    reader.join().unwrap();
+
+    let (buckets, total, sum) = hist.snapshot();
+    let expected_total = (threads * iters) as u64;
+    assert_eq!(total, expected_total);
+    assert_eq!(buckets.last().unwrap().1, expected_total);
+    let expected_sum: f64 = (0..threads)
+        .flat_map(|t| {
+            (0..iters).map(move |i| match (t + i) % 5 {
+                0 => 0.5,
+                1 => 3.0,
+                2 => 7.5,
+                3 => 25.0,
+                _ => 75.0,
+            })
+        })
+        .sum();
+    assert!(
+        (sum - expected_sum).abs() < 1e-6,
+        "concurrent observe() dropped sum updates: got {sum}, expected {expected_sum}"
+    );
+}

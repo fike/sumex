@@ -19,7 +19,7 @@ use sumex_policy::{
     PolicyFileOp, SecretVault, build_slsa_provenance,
 };
 use sumex_runner::{SandboxRunner, StepDispatchContext};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};
 use ulid::Ulid;
 
@@ -123,6 +123,74 @@ fn emit_run_event(
     let _ = tx.send(ev);
 }
 
+const MAX_SESSION_ATTEMPTS_CACHE: usize = 4096;
+const SESSION_ATTEMPTS_TTL_MS: u64 = 24 * 3600 * 1000;
+
+#[derive(Debug, Clone, Copy)]
+struct SessionAttemptEntry {
+    attempt_number: u64,
+    last_updated_ms: u64,
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct SessionAttemptsCache {
+    entries: HashMap<String, SessionAttemptEntry>,
+    seq: u64,
+}
+
+impl SessionAttemptsCache {
+    fn get_attempt(&self, session_id: &str, now_ms: u64, ttl_ms: u64) -> Option<u64> {
+        self.entries
+            .get(session_id)
+            .filter(|e| now_ms.saturating_sub(e.last_updated_ms) <= ttl_ms)
+            .map(|e| e.attempt_number)
+    }
+
+    fn remove_and_prune(&mut self, session_id: &str, now_ms: u64, ttl_ms: u64) {
+        self.entries.remove(session_id);
+        self.entries
+            .retain(|_, v| now_ms.saturating_sub(v.last_updated_ms) <= ttl_ms);
+    }
+
+    fn insert_bounded(
+        &mut self,
+        session_id: &str,
+        attempt_number: u64,
+        now_ms: u64,
+        max_entries: usize,
+        ttl_ms: u64,
+    ) {
+        self.entries
+            .retain(|_, v| now_ms.saturating_sub(v.last_updated_ms) <= ttl_ms);
+        if !self.entries.contains_key(session_id) && max_entries > 0 {
+            while self.entries.len() >= max_entries {
+                if let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| (v.last_updated_ms, v.seq))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        if max_entries > 0 {
+            self.seq = self.seq.wrapping_add(1);
+            self.entries.insert(
+                session_id.to_string(),
+                SessionAttemptEntry {
+                    attempt_number,
+                    last_updated_ms: now_ms,
+                    seq: self.seq,
+                },
+            );
+        }
+    }
+}
+
 pub struct SumexEngine {
     pub cas: CasStore,
     pub runner: Arc<dyn SandboxRunner>,
@@ -132,12 +200,12 @@ pub struct SumexEngine {
     pub auth_token: Option<String>,
     pub eval_client: Option<EvalClient>,
     pub audit_log: Mutex<AuditLog>,
-    pub merge_queue: Mutex<SpeculativeMergeQueue>,
+    pub merge_queue: std::sync::Mutex<SpeculativeMergeQueue>,
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
     pub metrics: Arc<MetricsRegistry>,
     gc_max_age_secs: u64,
-    session_attempts: Mutex<HashMap<String, u64>>,
-    events: RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
+    session_attempts: Mutex<SessionAttemptsCache>,
+    events: std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
     patch_to_feedback_hist: Histogram<f64>,
     compression_ratio_hist: Histogram<f64>,
     convergence_loops_hist: Histogram<f64>,
@@ -176,12 +244,12 @@ impl SumexEngine {
             auth_token,
             eval_client,
             audit_log: Mutex::new(audit_log),
-            merge_queue: Mutex::new(SpeculativeMergeQueue::new()),
+            merge_queue: std::sync::Mutex::new(SpeculativeMergeQueue::new()),
             worker_registry: None,
             metrics: Arc::new(MetricsRegistry::new()),
             gc_max_age_secs: 7 * 24 * 3600,
-            session_attempts: Mutex::new(HashMap::new()),
-            events: RwLock::new(HashMap::new()),
+            session_attempts: Mutex::new(SessionAttemptsCache::default()),
+            events: std::sync::RwLock::new(HashMap::new()),
             patch_to_feedback_hist,
             compression_ratio_hist,
             convergence_loops_hist,
@@ -242,13 +310,33 @@ impl SumexEngine {
         verify_bearer_token(self.auth_token.as_deref(), header_val)
     }
 
+    pub fn register_events(&self, run_id: &str) -> broadcast::Sender<pb::RunEvent> {
+        let mut guard = self
+            .events
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(run_id) {
+            return existing.clone();
+        }
+        let (tx, _) = broadcast::channel(128);
+        guard.insert(run_id.to_string(), tx.clone());
+        tx
+    }
+
+    pub fn unregister_events(&self, run_id: &str) {
+        self.events
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(run_id);
+    }
+
     pub async fn subscribe_events(
         &self,
         run_id: &str,
     ) -> Option<broadcast::Receiver<pb::RunEvent>> {
         self.events
             .read()
-            .await
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(run_id)
             .map(|tx| tx.subscribe())
     }
@@ -369,20 +457,44 @@ impl SumexEngine {
         observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
         explicit_run_id: Option<String>,
     ) -> Result<RunResult> {
+        struct RunExecutionGuard<'a> {
+            engine: &'a SumexEngine,
+            run_id: String,
+            queued_in_mq: bool,
+        }
+
+        impl Drop for RunExecutionGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.unregister_events(&self.run_id);
+                if self.queued_in_mq {
+                    self.engine
+                        .merge_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .report_outcome(&self.run_id, false);
+                    self.queued_in_mq = false;
+                }
+            }
+        }
+
         let _active_run = self.cas.enter_active_run();
         let run_id = explicit_run_id.unwrap_or_else(|| format!("run_{}", Ulid::generate()));
-        let (tx, _) = broadcast::channel(128);
-        self.events.write().await.insert(run_id.clone(), tx.clone());
+        let tx = self.register_events(&run_id);
+        let mut guard = RunExecutionGuard {
+            engine: self,
+            run_id: run_id.clone(),
+            queued_in_mq: false,
+        };
 
-        let mut queued_in_mq = false;
-        let res = self
-            .execute_patch_core(&run_id, &tx, &mut queued_in_mq, sub, options, observer)
-            .await;
-        self.events.write().await.remove(&run_id);
-        if res.is_err() && queued_in_mq {
-            self.merge_queue.lock().await.report_outcome(&run_id, false);
-        }
-        res
+        self.execute_patch_core(
+            &run_id,
+            &tx,
+            &mut guard.queued_in_mq,
+            sub,
+            options,
+            observer,
+        )
+        .await
     }
 
     async fn execute_patch_core(
@@ -409,7 +521,10 @@ impl SumexEngine {
         .context("failed to materialize virtual workspace")?;
 
         if sub.speculative_queue {
-            let mut mq = self.merge_queue.lock().await;
+            let mut mq = self
+                .merge_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if mq.enqueue(QueuedPatch {
                 patch_id: run_id.clone(),
                 repo_id: sub.repo_id.clone(),
@@ -518,7 +633,10 @@ impl SumexEngine {
                 .await?;
 
             if *queued_in_mq {
-                self.merge_queue.lock().await.report_outcome(&run_id, false);
+                self.merge_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .report_outcome(&run_id, false);
                 *queued_in_mq = false;
             }
 
@@ -556,15 +674,7 @@ impl SumexEngine {
                 "missing trusted .sumex/pipeline.ts on base commit for untrusted PR"
             ));
         } else {
-            let pipeline_path = ws.root.join(".sumex").join("pipeline.ts");
-            if pipeline_path.exists() {
-                std::fs::read_to_string(&pipeline_path)
-                    .context("failed to read .sumex/pipeline.ts")?
-            } else {
-                return Err(anyhow::anyhow!(
-                    "missing .sumex/pipeline.ts in workspace (run `sumex init` or include it in extra_files)"
-                ));
-            }
+            read_confined_pipeline_ts(&ws.root)?
         };
 
         let dag =
@@ -936,7 +1046,10 @@ impl SumexEngine {
                 while wave_join_set.join_next().await.is_some() {}
                 let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
                 if *queued_in_mq {
-                    self.merge_queue.lock().await.report_outcome(&run_id, false);
+                    self.merge_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .report_outcome(&run_id, false);
                     *queued_in_mq = false;
                 }
                 let provenance_cas_hash = self
@@ -1028,7 +1141,7 @@ impl SumexEngine {
         if *queued_in_mq {
             self.merge_queue
                 .lock()
-                .await
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .report_outcome(&run_id, !any_failed);
             *queued_in_mq = false;
         }
@@ -1215,21 +1328,32 @@ impl SumexEngine {
         };
 
         if let Some(ref sid) = session_id {
-            let mut map = self.session_attempts.lock().await;
-            let prior = match map.get(sid).copied() {
+            let now_ms = unix_now_ms();
+            let prior = {
+                let map = self.session_attempts.lock().await;
+                map.get_attempt(sid, now_ms, SESSION_ATTEMPTS_TTL_MS)
+            };
+            let prior = match prior {
                 Some(v) => v,
                 None => self.cas.count_session_runs(sid).await?,
             };
             let attempt_number = prior + 1;
             stored.attempt_number = attempt_number;
             self.cas.upsert_run(&stored).await?;
+            let mut map = self.session_attempts.lock().await;
             if result.state == "PASSED" {
                 self.convergence_loops_hist
                     .record(attempt_number as f64, &[]);
                 self.metrics.record_convergence_loops(attempt_number);
-                map.remove(sid);
+                map.remove_and_prune(sid, now_ms, SESSION_ATTEMPTS_TTL_MS);
             } else {
-                map.insert(sid.clone(), attempt_number);
+                map.insert_bounded(
+                    sid,
+                    attempt_number,
+                    now_ms,
+                    MAX_SESSION_ATTEMPTS_CACHE,
+                    SESSION_ATTEMPTS_TTL_MS,
+                );
             }
             Ok(())
         } else {
@@ -1310,10 +1434,48 @@ pub fn verify_bearer_token(expected: Option<&str>, header_val: Option<&str>) -> 
     let Some(expected) = expected else {
         return true;
     };
+    if expected.trim().is_empty() {
+        return false;
+    }
     let Some(token) = header_val.and_then(|v| v.strip_prefix("Bearer ")) else {
         return false;
     };
     constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+fn read_confined_pipeline_ts(ws_root: &Path) -> Result<String> {
+    let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(ws_root, cap_std::ambient_authority())
+        .context("open workspace root")?;
+    let sumex_meta = match ws_cap_dir.symlink_metadata(".sumex") {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(anyhow::anyhow!(
+                "missing .sumex/pipeline.ts in workspace (run `sumex init` or include it in extra_files)"
+            ));
+        }
+        Err(e) => return Err(e).context("inspect .sumex directory"),
+    };
+    if sumex_meta.file_type().is_symlink() || !sumex_meta.is_dir() {
+        anyhow::bail!("refusing symlinked or non-directory .sumex path");
+    }
+    let sumex_dir = ws_cap_dir
+        .open_dir(".sumex")
+        .context("open .sumex directory")?;
+    let pipe_meta = match sumex_dir.symlink_metadata("pipeline.ts") {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(anyhow::anyhow!(
+                "missing .sumex/pipeline.ts in workspace (run `sumex init` or include it in extra_files)"
+            ));
+        }
+        Err(e) => return Err(e).context("inspect .sumex/pipeline.ts"),
+    };
+    if pipe_meta.file_type().is_symlink() || !pipe_meta.is_file() {
+        anyhow::bail!("refusing symlinked or non-regular .sumex/pipeline.ts");
+    }
+    sumex_dir
+        .read_to_string("pipeline.ts")
+        .context("failed to read .sumex/pipeline.ts")
 }
 
 fn is_single_normal_component(seg: &str) -> bool {
@@ -1540,6 +1702,9 @@ mod tests {
             Some("secret-tok"),
             Some("Bearer secret-tok")
         ));
+        assert!(!verify_bearer_token(Some(""), None));
+        assert!(!verify_bearer_token(Some(""), Some("Bearer ")));
+        assert!(!verify_bearer_token(Some("   "), Some("Bearer    ")));
     }
 
     #[tokio::test]
@@ -2952,12 +3117,12 @@ export default definePipeline({
             .unwrap_err();
         assert!(abort_err.to_string().contains("timed out"));
         assert!(t_abort.elapsed() < std::time::Duration::from_secs(2));
-        assert!(engine.events.read().await.is_empty());
+        assert!(engine.events.read().unwrap().is_empty());
         assert!(
             engine
                 .merge_queue
                 .lock()
-                .await
+                .unwrap()
                 .plan_speculative_batches(4)
                 .is_empty()
         );
@@ -2995,12 +3160,12 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(blocked.state, "BLOCKED_BY_POLICY");
-        assert!(engine.events.read().await.is_empty());
+        assert!(engine.events.read().unwrap().is_empty());
         assert!(
             engine
                 .merge_queue
                 .lock()
-                .await
+                .unwrap()
                 .plan_speculative_batches(4)
                 .is_empty()
         );
@@ -3733,5 +3898,146 @@ export default definePipeline({
         let prom = engine2.render_prometheus_metrics().await.unwrap();
         assert!(prom.contains("sumex_runs_total{state=\"PASSED\"} 3"));
         assert!(prom.contains("sumex_finops_abandonment_rate"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_165_red_pipeline_ts_rejects_symlinks_and_cancel_cleans_up() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_pipeline = outside_dir.join("evil_pipeline.ts");
+        let ts_body = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "symlink-bypass",
+  steps: [step("ok", { command: ["true"] })]
+});"#;
+        std::fs::write(&outside_pipeline, ts_body).unwrap();
+
+        let repos_root = dir.path().join("repos");
+        let repo_sym_file = repos_root.join("org/sym-file");
+        std::fs::create_dir_all(repo_sym_file.join(".sumex")).unwrap();
+        symlink(&outside_pipeline, repo_sym_file.join(".sumex/pipeline.ts")).unwrap();
+
+        let repo_sym_dir = repos_root.join("org/sym-dir");
+        std::fs::create_dir_all(&repo_sym_dir).unwrap();
+        std::fs::write(outside_dir.join("pipeline.ts"), ts_body).unwrap();
+        symlink(&outside_dir, repo_sym_dir.join(".sumex")).unwrap();
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(repos_root),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+
+        for repo in ["org/sym-file", "org/sym-dir"] {
+            let err = engine
+                .execute_patch(PatchSubmission {
+                    repo_id: repo.into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![],
+                    actor: actor.clone(),
+                    target_steps: vec![],
+                    stages: vec![],
+                    speculative_queue: false,
+                    preapplied_diff: false,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection for {repo}, got: {err}"
+            );
+        }
+
+        // Mid-run cancellation via select! must evict run_id from events AND reject from merge_queue.
+        let slow_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "slow-cancel",
+  steps: [step("sleep", { cache_policy: "disabled", command: ["sleep", "5"] })]
+});"#;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        {
+            let fut = engine.execute_patch_with_events(
+                PatchSubmission {
+                    repo_id: "mem-cancel".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![sumex_core::FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: slow_pipeline.as_bytes().to_vec(),
+                        mode: None,
+                    }],
+                    actor,
+                    target_steps: vec![],
+                    stages: vec![],
+                    speculative_queue: true,
+                    preapplied_diff: false,
+                },
+                Some(obs_tx),
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("slow step finished unexpectedly"),
+                _ = async {
+                    while let Some(ev) = obs_rx.recv().await {
+                        if matches!(ev.payload, Some(pb::run_event::Payload::StepStarted(_))) {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        }
+        assert!(
+            engine.events.read().unwrap().is_empty(),
+            "cancelled run must evict run_id from events"
+        );
+        let (mq_active, _, mq_rejected) = engine.merge_queue.lock().unwrap().snapshot();
+        assert!(
+            mq_active.is_empty(),
+            "cancelled run must be ejected from active merge_queue: {mq_active:?}"
+        );
+        assert_eq!(mq_rejected.len(), 1);
+    }
+
+    #[test]
+    fn issue_165_session_attempts_cache_evicts_expired_and_caps_size() {
+        let mut cache = SessionAttemptsCache::default();
+        cache.insert_bounded("s1", 1, 1_000, 3, 500);
+        cache.insert_bounded("s2", 2, 1_100, 3, 500);
+        cache.insert_bounded("s3", 3, 1_200, 3, 500);
+        // Updating existing key within cap keeps all 3.
+        cache.insert_bounded("s1", 4, 1_250, 3, 500);
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.get_attempt("s1", 1_250, 500), Some(4));
+
+        // Adding s4 evicts oldest active entry (s2 at 1_100).
+        cache.insert_bounded("s4", 1, 1_300, 3, 500);
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.get_attempt("s2", 1_300, 500), None);
+        assert_eq!(cache.get_attempt("s1", 1_300, 500), Some(4));
+
+        // TTL expiry prunes entries older than ttl_ms (1_900 - 1_250 = 650 > 500).
+        cache.insert_bounded("s5", 1, 1_900, 3, 500);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key("s5"));
     }
 }

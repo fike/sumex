@@ -9,7 +9,7 @@ use sumex_core::cas::unix_now_ms;
 use sumex_core::{FileDelta, FileDeltaOp, StoredRun};
 use sumex_distill::DistilledDiagnostics;
 use sumex_policy::{AuditActor, PolicyDecision, PolicyEvaluation, RiskLevel};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -28,16 +28,32 @@ struct AsyncRunState {
     tx: broadcast::Sender<pb::RunEvent>,
 }
 
+struct AsyncRunGuard {
+    async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
+    engine: Arc<SumexEngine>,
+    run_id: String,
+}
+
+impl Drop for AsyncRunGuard {
+    fn drop(&mut self) {
+        self.async_runs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.run_id);
+        self.engine.unregister_events(&self.run_id);
+    }
+}
+
 pub struct ControlPlaneService {
     engine: Arc<SumexEngine>,
-    async_runs: Arc<RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
+    async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
 }
 
 impl ControlPlaneService {
     pub fn new(engine: Arc<SumexEngine>) -> Self {
         Self {
             engine,
-            async_runs: Arc::new(RwLock::new(HashMap::new())),
+            async_runs: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -376,17 +392,25 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             }));
             self.async_runs
                 .write()
-                .await
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(run_id.clone(), Arc::clone(&entry));
+            // Register live broadcast channel before returning QUEUED so immediate SSE
+            // subscribers never fall through to SQLite and emit a premature QUEUED completion.
+            let _ = self.engine.register_events(&run_id);
 
+            let async_guard = AsyncRunGuard {
+                async_runs: Arc::clone(&self.async_runs),
+                engine: Arc::clone(&self.engine),
+                run_id: run_id.clone(),
+            };
             let engine = Arc::clone(&self.engine);
-            let async_runs = Arc::clone(&self.async_runs);
             let run_id_bg = run_id.clone();
             let repo_id_bg = sub.repo_id.clone();
             let base_commit_bg = sub.base_commit.clone();
             let actor_bg = sub.actor.clone();
 
             tokio::spawn(async move {
+                let _async_guard = async_guard;
                 {
                     let mut guard = entry.lock().await;
                     guard.state = "RUNNING".to_string();
@@ -440,7 +464,8 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         let _ = guard.tx.send(ev);
                     }
                     Err(err) => {
-                        warn!(run_id = %run_id_bg, error = %err, "async submit_patch execution failed");
+                        let redacted_err = engine.secrets.redact_str(&err.to_string());
+                        warn!(run_id = %run_id_bg, error = %redacted_err, "async submit_patch execution failed");
                         let elapsed_ms = unix_now_ms().saturating_sub(accepted_at_unix_ms);
                         let fail_policy = default_queued_policy();
                         let needs_failed_row = match engine.cas.get_run(&run_id_bg).await {
@@ -492,7 +517,6 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         let _ = guard.tx.send(ev);
                     }
                 }
-                async_runs.write().await.remove(&run_id_bg);
             });
 
             return Ok(Response::new(pb::SubmitPatchResponse {
@@ -511,7 +535,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             .engine
             .execute_patch(sub)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| Status::internal(self.engine.secrets.redact_str(&e.to_string())))?;
 
         let distilled_diagnostics_json = result
             .diagnostics
@@ -543,7 +567,13 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         let run_id = req.run_id;
         let include_raw_logs = req.include_raw_logs;
 
-        if let Some(entry) = self.async_runs.read().await.get(&run_id).cloned() {
+        let entry = self
+            .async_runs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&run_id)
+            .cloned();
+        if let Some(entry) = entry {
             let (history, rx) = {
                 let guard = entry.lock().await;
                 (guard.history.clone(), guard.tx.subscribe())
@@ -604,7 +634,13 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         self.check_auth(&request)?;
         let req = request.into_inner();
 
-        if let Some(entry) = self.async_runs.read().await.get(&req.run_id).cloned() {
+        let entry = self
+            .async_runs
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&req.run_id)
+            .cloned();
+        if let Some(entry) = entry {
             let guard = entry.lock().await;
             let distilled_diagnostics_json = guard
                 .diagnostics
@@ -1293,5 +1329,117 @@ export default definePipeline({
         assert_eq!(stored.attempt_number, 1);
         assert!(stored.compute_vcpu_ms >= 2);
         assert_eq!(stored.cache_misses, 1);
+    }
+
+    #[tokio::test]
+    async fn issue_165_async_run_guard_cleans_up_async_runs_and_events_on_drop_and_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine.clone());
+
+        // 1. Task abort / panic dropping AsyncRunGuard removes both async_runs entry and events.
+        let aborted_run_id = "run-abort-cleanup".to_string();
+        let tx = engine.register_events(&aborted_run_id);
+        let state = Arc::new(Mutex::new(AsyncRunState {
+            state: "QUEUED".into(),
+            policy: None,
+            steps: Vec::new(),
+            diagnostics: Vec::new(),
+            patch_to_feedback_ms: 0,
+            history: Vec::new(),
+            tx,
+        }));
+        svc.async_runs
+            .write()
+            .unwrap()
+            .insert(aborted_run_id.clone(), state);
+        assert!(engine.subscribe_events(&aborted_run_id).await.is_some());
+        assert!(svc.async_runs.read().unwrap().contains_key(&aborted_run_id));
+
+        let guard = AsyncRunGuard {
+            async_runs: svc.async_runs.clone(),
+            engine: engine.clone(),
+            run_id: aborted_run_id.clone(),
+        };
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            futures::future::pending::<()>().await;
+        });
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            !svc.async_runs.read().unwrap().contains_key(&aborted_run_id),
+            "aborting task must drop AsyncRunGuard and evict async_runs"
+        );
+        assert!(
+            engine.subscribe_events(&aborted_run_id).await.is_none(),
+            "aborting task must drop AsyncRunGuard and unregister engine.events"
+        );
+
+        // 2. Normal async submit_patch cleans up async_runs and engine.events once complete.
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "grpc-guard-cleanup",
+  steps: [step("ok", { command: ["echo", "clean"] })]
+});"#;
+        let mut req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "org/grpc-cleanup".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![pb::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: pb::file_delta::Op::Upsert as i32,
+                content: pipeline.as_bytes().to_vec(),
+                mode: 0o100644,
+            }],
+            actor: None,
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: false,
+        });
+        req.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let resp = svc.submit_patch(req).await.unwrap().into_inner();
+        assert_eq!(resp.state, pb::RunState::Queued as i32);
+
+        let mut s_req = Request::new(pb::StreamRunEventsRequest {
+            run_id: resp.run_id.clone(),
+            include_raw_logs: false,
+        });
+        s_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let mut stream = svc.stream_run_events(s_req).await.unwrap().into_inner();
+        while futures::StreamExt::next(&mut stream).await.is_some() {}
+
+        // Poll briefly so the spawned task's post-send guard drop runs.
+        for _ in 0..50 {
+            if svc.async_runs.read().unwrap().is_empty()
+                && engine.subscribe_events(&resp.run_id).await.is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !svc.async_runs.read().unwrap().contains_key(&resp.run_id),
+            "async_runs entry should be cleaned up when async run finishes"
+        );
+        assert!(
+            engine.subscribe_events(&resp.run_id).await.is_none(),
+            "engine.events entry should be cleaned up when async run finishes"
+        );
     }
 }

@@ -673,12 +673,46 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn has_complete_marker(buf: &[u8], marker: &[u8]) -> bool {
-    let Some(pos) = find_bytes(buf, marker) else {
-        return false;
-    };
-    buf.get(pos + marker.len()..)
-        .is_some_and(|tail| tail.contains(&b'\n'))
+#[derive(Debug, Default)]
+struct MarkerScanState {
+    scan_offset: usize,
+    newline_scan_from: Option<usize>,
+}
+
+impl MarkerScanState {
+    fn advance_and_check(&mut self, buf: &[u8], marker: &[u8]) -> bool {
+        if let Some(nl_from) = self.newline_scan_from {
+            if buf.get(nl_from..).is_some_and(|tail| tail.contains(&b'\n')) {
+                return true;
+            }
+            self.newline_scan_from = Some(buf.len());
+            return false;
+        }
+        if marker.is_empty() {
+            if buf
+                .get(self.scan_offset..)
+                .is_some_and(|tail| tail.contains(&b'\n'))
+            {
+                return true;
+            }
+            self.scan_offset = buf.len();
+            return false;
+        }
+        let slice = buf.get(self.scan_offset..).unwrap_or_default();
+        if let Some(rel_pos) = find_bytes(slice, marker) {
+            let tail_start = self.scan_offset + rel_pos + marker.len();
+            if buf
+                .get(tail_start..)
+                .is_some_and(|tail| tail.contains(&b'\n'))
+            {
+                return true;
+            }
+            self.newline_scan_from = Some(buf.len());
+            return false;
+        }
+        self.scan_offset = buf.len().saturating_sub(marker.len().saturating_sub(1));
+        false
+    }
 }
 
 async fn read_vsock_handshake_banner(
@@ -791,9 +825,10 @@ async fn vsock_exec_bytes(
                 let mut write_done = false;
                 let mut write_err: Option<std::io::Error> = None;
                 let mut chunk = [0u8; 4096];
+                let mut marker_scan = MarkerScanState::default();
 
                 loop {
-                    if has_complete_marker(&raw_buf, end_marker) {
+                    if marker_scan.advance_and_check(&raw_buf, end_marker) {
                         return Ok(raw_buf);
                     }
                     if Instant::now() >= deadline {
@@ -813,7 +848,7 @@ async fn vsock_exec_bytes(
                         read_res = reader.read(&mut chunk) => {
                             match read_res {
                                 Ok(0) => {
-                                    if has_complete_marker(&raw_buf, end_marker) {
+                                    if marker_scan.advance_and_check(&raw_buf, end_marker) {
                                         return Ok(raw_buf);
                                     }
                                     if let Some(e) = write_err {
@@ -1009,7 +1044,7 @@ fn extract_outputs_from_tar_b64(
             )));
         }
         let norm_str = {
-            let raw_rel = entry.header().path_bytes();
+            let raw_rel = entry.path_bytes();
             let raw_rel_str = std::str::from_utf8(raw_rel.as_ref()).map_err(|_| {
                 RunnerError::Firecracker("non-UTF-8 path in guest output archive".into())
             })?;
@@ -2035,5 +2070,87 @@ mod tests {
             runner.execute_step(dir.path(), &step).await,
             Err(RunnerError::EmptyCommand(_))
         ));
+    }
+
+    #[test]
+    fn issue_165_extract_outputs_preserves_pax_gnu_long_paths_over_100_bytes() {
+        let deep_seg = "nested_component_dir/".repeat(5); // 105 bytes
+        let long_rel = format!("dist/{deep_seg}final_output_artifact.bin");
+        assert!(long_rel.len() > 120);
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_buf);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(7);
+            hdr.set_mode(0o644);
+            b.append_data(&mut hdr, &long_rel, &b"payload"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&tar_buf);
+        let matcher = sumex_core::patch::OutputMatcher::new(&["dist/**".into()]).unwrap();
+        let host_ws = tempfile::tempdir().unwrap();
+        extract_outputs_from_tar_b64(b64.as_bytes(), host_ws.path(), &matcher).unwrap();
+
+        let extracted_path = host_ws.path().join(&long_rel);
+        assert!(
+            extracted_path.exists(),
+            "expected full >100-byte tar path '{}' to be extracted without truncation",
+            long_rel
+        );
+        assert_eq!(std::fs::read(&extracted_path).unwrap(), b"payload");
+    }
+
+    #[tokio::test]
+    async fn issue_165_vsock_marker_scan_handles_split_chunks_and_large_streams() {
+        use tokio::net::UnixListener;
+
+        // 1. Unit-test incremental cursor across every split point of marker and trailing newline.
+        let marker = b"__END_MARKER__";
+        for split in 1..marker.len() {
+            let mut st = MarkerScanState::default();
+            let mut buf = vec![b'x'; 5000];
+            buf.extend_from_slice(&marker[..split]);
+            assert!(!st.advance_and_check(&buf, marker));
+            assert_eq!(st.scan_offset, buf.len() - (marker.len() - 1));
+            assert!(st.newline_scan_from.is_none());
+
+            buf.extend_from_slice(&marker[split..]);
+            assert!(!st.advance_and_check(&buf, marker));
+            assert_eq!(st.newline_scan_from, Some(buf.len()));
+
+            buf.extend_from_slice(b"123");
+            assert!(!st.advance_and_check(&buf, marker));
+            assert_eq!(st.newline_scan_from, Some(buf.len()));
+
+            buf.push(b'\n');
+            assert!(st.advance_and_check(&buf, marker));
+        }
+
+        // 2. End-to-end 4 MiB stream via vsock_exec_bytes with split marker and newline.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("large.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut hs = [0u8; 64];
+                let _ = s.read(&mut hs).await;
+                let _ = s.write_all(b"OK 5000\n").await;
+                let chunk = vec![b'z'; 64 * 1024];
+                for _ in 0..64 {
+                    let _ = s.write_all(&chunk).await;
+                }
+                let _ = s.write_all(b"__END_").await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let _ = s.write_all(b"MARKER__").await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let _ = s.write_all(b"\n").await;
+            }
+        });
+
+        let out = vsock_exec_bytes(&sock, 5000, "run\n", marker, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 64 * 64 * 1024 + marker.len() + 1);
     }
 }

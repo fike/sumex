@@ -44,6 +44,7 @@ enum HybridLocalBackend {
 #[derive(Parser, Debug)]
 #[command(
     name = "sumex-server",
+    version,
     about = "Sumex Agent-Native CI/CD Control Plane"
 )]
 struct Args {
@@ -494,12 +495,20 @@ fn build_secret_vault(args: &Args) -> Result<SecretVault> {
         ("SUMEX_GITHUB_TOKEN", args.github_token.as_deref()),
         ("SUMEX_AUTH_TOKEN", args.auth_token.as_deref()),
         ("SUMEX_EVAL_API_KEY", args.eval_api_key.as_deref()),
+        ("SUMEX_K8S_TOKEN", args.k8s_token.as_deref()),
     ] {
         if let Some(val) = opt_val.filter(|v| !v.trim().is_empty()) {
             secrets.insert(name, val);
         }
     }
     Ok(secrets)
+}
+
+fn validate_auth_token_arg(auth_token: Option<&str>) -> Result<()> {
+    if auth_token.is_some_and(|t| t.trim().is_empty()) {
+        anyhow::bail!("--auth-token / SUMEX_AUTH_TOKEN must not be empty or whitespace");
+    }
+    Ok(())
 }
 
 fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
@@ -604,6 +613,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    validate_auth_token_arg(args.auth_token.as_deref())?;
     let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
     let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
     let grpc_tls_enabled = grpc_server_tls.is_some();
@@ -1193,6 +1203,7 @@ mod tests {
         let gh_tok = format!("{}{}", "tok_gh_", "a".repeat(24));
         let auth_tok = format!("{}{}", "tok_auth_", "b".repeat(24));
         let eval_tok = format!("{}{}", "tok_eval_", "c".repeat(24));
+        let k8s_tok = format!("{}{}", "tok_k8s_", "d".repeat(24));
         let args = Args::try_parse_from([
             "sumex-server",
             "--github-token",
@@ -1201,17 +1212,33 @@ mod tests {
             &auth_tok,
             "--eval-api-key",
             &eval_tok,
+            "--k8s-token",
+            &k8s_tok,
         ])
         .unwrap();
 
         let vault = build_secret_vault(&args).unwrap();
-        let combined = format!("gh={gh_tok} auth={auth_tok} eval={eval_tok}");
+        let combined = format!("gh={gh_tok} auth={auth_tok} eval={eval_tok} k8s={k8s_tok}");
         let redacted = vault.redact_str(&combined);
         assert!(!redacted.contains(&gh_tok), "github_token was not redacted");
         assert!(!redacted.contains(&auth_tok), "auth_token was not redacted");
         assert!(
             !redacted.contains(&eval_tok),
             "eval_api_key was not redacted"
+        );
+        assert!(!redacted.contains(&k8s_tok), "k8s_token was not redacted");
+    }
+
+    #[test]
+    fn issue_165_validates_auth_token_and_exposes_cli_version() {
+        use clap::CommandFactory;
+        assert!(validate_auth_token_arg(None).is_ok());
+        assert!(validate_auth_token_arg(Some("valid-token")).is_ok());
+        assert!(validate_auth_token_arg(Some("")).is_err());
+        assert!(validate_auth_token_arg(Some("   ")).is_err());
+        assert_eq!(
+            Args::command().get_version(),
+            Some(env!("CARGO_PKG_VERSION"))
         );
     }
 

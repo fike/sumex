@@ -29,6 +29,7 @@ enum WorkerRunnerBackend {
 #[derive(Parser, Debug)]
 #[command(
     name = "sumex-worker",
+    version,
     about = "Sumex Distributed Remote Worker Node (Pool A / Pool B Kata / Firecracker)"
 )]
 struct Args {
@@ -433,6 +434,13 @@ async fn shutdown_signal() {
     }
 }
 
+fn validate_auth_token_arg(auth_token: Option<&str>) -> Result<()> {
+    if auth_token.is_some_and(|t| t.trim().is_empty()) {
+        anyhow::bail!("--auth-token / SUMEX_AUTH_TOKEN must not be empty or whitespace");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -442,6 +450,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    validate_auth_token_arg(args.auth_token.as_deref())?;
     let tls_opts = worker_grpc_tls_options(&args);
     let grpc_server_tls = tls_opts.build_server_tls_config()?;
     let grpc_client_tls = tls_opts.build_client_tls_config()?;
@@ -847,6 +856,19 @@ mod tests {
         let authed_args =
             Args::try_parse_from(["sumex-worker", "--auth-token", "worker-tok"]).unwrap();
         assert_eq!(authed_args.auth_token.as_deref(), Some("worker-tok"));
+    }
+
+    #[test]
+    fn issue_165_validates_worker_auth_token_and_exposes_cli_version() {
+        use clap::CommandFactory;
+        assert!(validate_auth_token_arg(None).is_ok());
+        assert!(validate_auth_token_arg(Some("worker-tok")).is_ok());
+        assert!(validate_auth_token_arg(Some("")).is_err());
+        assert!(validate_auth_token_arg(Some("   ")).is_err());
+        assert_eq!(
+            Args::command().get_version(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[tokio::test]

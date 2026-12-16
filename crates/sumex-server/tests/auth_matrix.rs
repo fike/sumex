@@ -619,3 +619,158 @@ async fn grpc_services_default_deny_auth_matrix() {
         tonic::Code::Unauthenticated
     );
 }
+
+#[tokio::test]
+async fn issue_165_red_empty_and_whitespace_auth_tokens_fail_closed_across_http_grpc_and_bins() {
+    for bad_token in ["", "   "] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cas = CasStore::open(dir.path().join("data"))
+            .await
+            .expect("open cas");
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).expect("open audit");
+        let registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+        let mut engine_val = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some(bad_token.to_string()),
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        engine_val.worker_registry = Some(registry.clone());
+        let engine = Arc::new(engine_val);
+
+        // HTTP protected routes must reject even when sent matching empty/whitespace Bearer header.
+        let app = build_http_router(engine.clone(), None, None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let http_addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        for hdr in [None, Some("Bearer "), Some("Bearer    ")] {
+            let mut req = client.get(format!("http://{http_addr}/queue"));
+            if let Some(h) = hdr {
+                req = req.header("authorization", h);
+            }
+            let resp = req.send().await.expect("send http");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "empty/whitespace server token {bad_token:?} must fail closed on HTTP"
+            );
+        }
+
+        // gRPC services must reject with Unauthenticated.
+        let l1_cas = Arc::new(L1CasStore::open(dir.path().join("l1")).expect("l1"));
+        let cp_svc = ControlPlaneService::new(engine);
+        let reg_svc =
+            WorkerRegistryGrpcService::new(registry).with_auth_token(Some(bad_token.to_string()));
+        let worker_svc =
+            WorkerNodeServiceImpl::new("w-empty".into(), Arc::new(LocalIsolatedRunner), l1_cas, 1)
+                .with_auth_token(Some(bad_token.to_string()));
+
+        let g_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind grpc");
+        let g_addr = g_listener.local_addr().expect("grpc addr");
+        tokio::spawn(async move {
+            let incoming = TcpListenerStream::new(g_listener);
+            let _ = Server::builder()
+                .add_service(pb::control_plane_server::ControlPlaneServer::new(cp_svc))
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg_svc),
+                )
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(worker_svc),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ep = format!("http://{g_addr}");
+        let mut cp_c = pb::control_plane_client::ControlPlaneClient::connect(ep.clone())
+            .await
+            .expect("connect cp");
+        let mut reg_c =
+            pb::worker_registry_service_client::WorkerRegistryServiceClient::connect(ep.clone())
+                .await
+                .expect("connect reg");
+        let mut w_c = pb::worker_node_service_client::WorkerNodeServiceClient::connect(ep)
+            .await
+            .expect("connect worker");
+
+        let matching_hdr = format!("Bearer {bad_token}");
+        let cp_err = cp_c
+            .get_run_status(attach_auth_mode(
+                Request::new(pb::GetRunStatusRequest {
+                    run_id: "r1".into(),
+                }),
+                Some(&matching_hdr),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(cp_err.code(), tonic::Code::Unauthenticated);
+
+        let reg_err = reg_c
+            .heartbeat(attach_auth_mode(
+                Request::new(pb::HeartbeatRequest {
+                    worker_id: "w1".into(),
+                    active_slots: 0,
+                    l1_cached_blobs: 0,
+                }),
+                Some(&matching_hdr),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(reg_err.code(), tonic::Code::Unauthenticated);
+
+        let w_err = w_c
+            .ping(attach_auth_mode(
+                Request::new(pb::WorkerPingRequest {}),
+                Some(&matching_hdr),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(w_err.code(), tonic::Code::Unauthenticated);
+    }
+
+    // Binary `--version` and empty/whitespace `--auth-token` / `SUMEX_AUTH_TOKEN` checks.
+    for bin_path in [
+        env!("CARGO_BIN_EXE_sumex-server"),
+        env!("CARGO_BIN_EXE_sumex-worker"),
+    ] {
+        let ver_out = std::process::Command::new(bin_path)
+            .arg("--version")
+            .output()
+            .expect("run --version");
+        assert!(
+            ver_out.status.success(),
+            "{bin_path} --version failed: {}",
+            String::from_utf8_lossy(&ver_out.stderr)
+        );
+        let ver_str = String::from_utf8_lossy(&ver_out.stdout);
+        assert!(
+            ver_str.contains(env!("CARGO_PKG_VERSION")),
+            "{bin_path} --version did not print pkg version: {ver_str}"
+        );
+
+        let empty_cli = std::process::Command::new(bin_path)
+            .args(["--auth-token", ""])
+            .output()
+            .expect("run empty --auth-token");
+        assert!(
+            !empty_cli.status.success(),
+            "{bin_path} --auth-token '' must fail at startup"
+        );
+
+        let ws_env = std::process::Command::new(bin_path)
+            .env("SUMEX_AUTH_TOKEN", "   ")
+            .output()
+            .expect("run whitespace SUMEX_AUTH_TOKEN");
+        assert!(
+            !ws_env.status.success(),
+            "{bin_path} SUMEX_AUTH_TOKEN='   ' must fail at startup"
+        );
+    }
+}

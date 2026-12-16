@@ -86,25 +86,27 @@ pub fn init_otel_metrics(otlp_endpoint: Option<&str>) -> Result<TelemetryGuard> 
     })
 }
 
-/// Lock-free fixed-bucket histogram supporting Prometheus cumulative bucket exposition.
+/// Thread-safe fixed-bucket histogram supporting consistent Prometheus cumulative bucket exposition.
 pub struct FixedHistogram {
     bounds: &'static [f64],
-    buckets: Vec<AtomicU64>,
-    count: AtomicU64,
-    sum_bits: AtomicU64,
+    state: Mutex<FixedHistogramState>,
+}
+
+struct FixedHistogramState {
+    buckets: Vec<u64>,
+    count: u64,
+    sum: f64,
 }
 
 impl FixedHistogram {
     pub fn new(bounds: &'static [f64]) -> Self {
-        let mut buckets = Vec::with_capacity(bounds.len());
-        for _ in bounds {
-            buckets.push(AtomicU64::new(0));
-        }
         Self {
             bounds,
-            buckets,
-            count: AtomicU64::new(0),
-            sum_bits: AtomicU64::new(0.0f64.to_bits()),
+            state: Mutex::new(FixedHistogramState {
+                buckets: vec![0; bounds.len()],
+                count: 0,
+                sum: 0.0,
+            }),
         }
     }
 
@@ -112,30 +114,32 @@ impl FixedHistogram {
         if !value.is_finite() || value < 0.0 {
             return;
         }
-        for (bound, bucket) in self.bounds.iter().zip(self.buckets.iter()) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (bound, bucket) in self.bounds.iter().zip(st.buckets.iter_mut()) {
             if value <= *bound {
-                bucket.fetch_add(1, Ordering::Relaxed);
+                *bucket = bucket.saturating_add(1);
                 break;
             }
         }
-        self.count.fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .sum_bits
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
-                Some((f64::from_bits(bits) + value).to_bits())
-            });
+        st.count = st.count.saturating_add(1);
+        st.sum += value;
     }
 
     pub fn snapshot(&self) -> (Vec<(f64, u64)>, u64, f64) {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cumulative = 0u64;
         let mut out = Vec::with_capacity(self.bounds.len());
-        for (bound, bucket) in self.bounds.iter().zip(self.buckets.iter()) {
-            cumulative += bucket.load(Ordering::Relaxed);
+        for (bound, bucket) in self.bounds.iter().zip(st.buckets.iter()) {
+            cumulative = cumulative.saturating_add(*bucket);
             out.push((*bound, cumulative));
         }
-        let total = self.count.load(Ordering::Relaxed);
-        let sum = f64::from_bits(self.sum_bits.load(Ordering::Relaxed));
-        (out, total, sum)
+        (out, st.count, st.sum)
     }
 }
 
