@@ -562,14 +562,14 @@ async fn spawn_firecracker_with_timeout(
     api_sock: &Path,
     wait_timeout: Duration,
 ) -> Result<Child, RunnerError> {
-    let mut child = Command::new(bin)
-        .arg("--api-sock")
+    let mut cmd = Command::new(bin);
+    cmd.arg("--api-sock")
         .arg(api_sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    let mut child = crate::spawn_command_retrying_etxtbsy(&mut cmd).await?;
 
     let deadline = Instant::now() + wait_timeout;
     while Instant::now() < deadline {
