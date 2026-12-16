@@ -1242,6 +1242,9 @@ impl GitHubPoller {
                     )
                     .await;
 
+                self.report_policy_check(repo, &pr.head.sha, &res, evidence_url.as_deref())
+                    .await;
+
                 // Fallback per-step Commit Statuses when native per-step Check Runs were not posted
                 self.post_missing_step_commit_statuses(
                     repo,
@@ -1470,6 +1473,9 @@ impl GitHubPoller {
                 "Branch CI/CD passed",
                 check_url.as_deref(),
             )
+            .await;
+
+        self.report_policy_check(repo, sha, &res, check_url.as_deref())
             .await;
 
         self.post_missing_step_commit_statuses(
@@ -2845,6 +2851,67 @@ impl GitHubPoller {
         .await
     }
 
+    async fn report_policy_check(
+        &self,
+        repo: &str,
+        sha: &str,
+        res: &crate::engine::RunResult,
+        target_url: Option<&str>,
+    ) {
+        if self.config.dry_run_status {
+            return;
+        }
+        let (conclusion, title, summary) = policy_check_run_verdict(res);
+        let durl = self
+            .details_url_for(Some(&res.run_id), None)
+            .or_else(|| target_url.map(String::from));
+        let violations_md = if res.policy.violations.is_empty() {
+            String::from("- None")
+        } else {
+            res.policy
+                .violations
+                .iter()
+                .map(|v| format!("- `{v}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = format!(
+            "### Sumex Policy Verdict\n\n- **Decision:** `{:?}`\n- **Risk Level:** `{:?}`\n- **Blast Radius:** `{:.2}`\n- **Violations:**\n{violations_md}\n",
+            res.policy.decision, res.policy.risk_level, res.policy.blast_radius_score
+        );
+        let output = serde_json::json!({
+            "title": truncate(&title, 255),
+            "summary": truncate(&summary, 60000),
+            "text": truncate(&text, 60000),
+        });
+        if self
+            .create_check_run_ext(CreateCheckRunParams {
+                repo,
+                check_name: "Sumex Policy",
+                sha,
+                status: "completed",
+                conclusion: Some(conclusion),
+                details_url: durl.as_deref(),
+                output,
+            })
+            .await
+            .is_some()
+        {
+            return;
+        }
+        let (gh_state, desc) = policy_commit_status_for_run(res);
+        let _ = self
+            .post_commit_status(
+                repo,
+                sha,
+                "Sumex Policy",
+                gh_state,
+                &truncate(&desc, 138),
+                durl.as_deref(),
+            )
+            .await;
+    }
+
     async fn complete_check_run(
         &self,
         repo: &str,
@@ -4188,19 +4255,27 @@ fn truncate_tail_utf8(s: &str, max_bytes: usize) -> &str {
     &s[idx..]
 }
 
+fn human_review_reason(res: &crate::engine::RunResult) -> String {
+    if res.policy.violations.is_empty() {
+        format!("{:?} risk", res.policy.risk_level)
+    } else {
+        res.policy.violations.join(", ")
+    }
+}
+
+fn short_slsa_digest(digest: &str) -> String {
+    digest.chars().take(19).collect()
+}
+
 fn check_run_verdict_for_run(res: &crate::engine::RunResult) -> (&'static str, String, String) {
     if res.state == "PASSED"
         && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
     {
-        let reason = if res.policy.violations.is_empty() {
-            format!("risk {:?}", res.policy.risk_level)
-        } else {
-            res.policy.violations.join(", ")
-        };
+        let reason = human_review_reason(res);
         return (
-            "action_required",
+            "success",
             format!(
-                "Sumex CI — Human Review Required ({} ms)",
+                "Sumex CI — PASSED (Human review required, {} ms)",
                 res.patch_to_feedback_ms
             ),
             format!(
@@ -4209,15 +4284,12 @@ fn check_run_verdict_for_run(res: &crate::engine::RunResult) -> (&'static str, S
             ),
         );
     }
-    let conclusion = if res.state == "PASSED"
-        && matches!(
-            res.policy.decision,
-            sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge
-        ) {
-        "success"
-    } else {
-        "failure"
-    };
+    let conclusion =
+        if res.state == "PASSED" && res.policy.decision != sumex_policy::PolicyDecision::Block {
+            "success"
+        } else {
+            "failure"
+        };
     (
         conclusion,
         format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
@@ -4230,18 +4302,14 @@ fn commit_status_for_run(
     passed_prefix: &str,
 ) -> (&'static str, String) {
     if res.state == "PASSED" {
+        let short_slsa = short_slsa_digest(&res.provenance_cas_hash);
         match res.policy.decision {
             sumex_policy::PolicyDecision::HumanReviewRequired => {
-                let reason = if res.policy.violations.is_empty() {
-                    format!("{:?} risk", res.policy.risk_level)
-                } else {
-                    res.policy.violations.join(", ")
-                };
-                let short_slsa = &res.provenance_cas_hash[..res.provenance_cas_hash.len().min(19)];
+                let reason = human_review_reason(res);
                 (
-                    "pending",
+                    "success",
                     format!(
-                        "Human review required: {reason} ({}ms) | SLSA {short_slsa}",
+                        "{passed_prefix} in {}ms (Human review required: {reason}) | SLSA {short_slsa}",
                         res.patch_to_feedback_ms
                     ),
                 )
@@ -4250,15 +4318,90 @@ fn commit_status_for_run(
             sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
                 "success",
                 format!(
-                    "{passed_prefix} in {}ms ({:?}) | SLSA {}",
-                    res.patch_to_feedback_ms,
-                    res.policy.decision,
-                    &res.provenance_cas_hash[..res.provenance_cas_hash.len().min(19)]
+                    "{passed_prefix} in {}ms ({:?}) | SLSA {short_slsa}",
+                    res.patch_to_feedback_ms, res.policy.decision
                 ),
             ),
         }
     } else {
         ("failure", build_overall_failure_desc(res))
+    }
+}
+
+fn blocked_policy_verdict(res: &crate::engine::RunResult) -> (&'static str, String, String) {
+    let reason = if res.policy.violations.is_empty() {
+        String::from("Blocked by policy")
+    } else {
+        format!("Blocked by policy ({})", res.policy.violations.join(", "))
+    };
+    (
+        "failure",
+        format!("Sumex Policy — BLOCKED ({:?} risk)", res.policy.risk_level),
+        format!(
+            "{reason} | Run `{}` | SLSA `{}`",
+            res.run_id, res.provenance_cas_hash
+        ),
+    )
+}
+
+fn policy_check_run_verdict(res: &crate::engine::RunResult) -> (&'static str, String, String) {
+    if res.state == "BLOCKED_BY_POLICY" {
+        return blocked_policy_verdict(res);
+    }
+    match res.policy.decision {
+        sumex_policy::PolicyDecision::Block => blocked_policy_verdict(res),
+        sumex_policy::PolicyDecision::HumanReviewRequired => {
+            let reason = human_review_reason(res);
+            (
+                "action_required",
+                format!(
+                    "Sumex Policy — Human Review Required ({:?} risk)",
+                    res.policy.risk_level
+                ),
+                format!(
+                    "Human review required ({reason}) | Run `{}` | SLSA `{}`",
+                    res.run_id, res.provenance_cas_hash
+                ),
+            )
+        }
+        sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
+            "success",
+            format!(
+                "Sumex Policy — {:?} ({:?} risk)",
+                res.policy.decision, res.policy.risk_level
+            ),
+            format!(
+                "Policy {:?} ({:?} risk) | Run `{}` | SLSA `{}`",
+                res.policy.decision, res.policy.risk_level, res.run_id, res.provenance_cas_hash
+            ),
+        ),
+    }
+}
+
+fn policy_commit_status_for_run(res: &crate::engine::RunResult) -> (&'static str, String) {
+    if res.state == "BLOCKED_BY_POLICY" {
+        return ("failure", build_overall_failure_desc(res));
+    }
+    let short_slsa = short_slsa_digest(&res.provenance_cas_hash);
+    match res.policy.decision {
+        sumex_policy::PolicyDecision::Block => ("failure", build_overall_failure_desc(res)),
+        sumex_policy::PolicyDecision::HumanReviewRequired => {
+            let reason = human_review_reason(res);
+            (
+                "pending",
+                format!(
+                    "Human review required: {reason} ({}ms) | SLSA {short_slsa}",
+                    res.patch_to_feedback_ms
+                ),
+            )
+        }
+        sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
+            "success",
+            format!(
+                "{:?} ({:?} risk, {}ms) | SLSA {short_slsa}",
+                res.policy.decision, res.policy.risk_level, res.patch_to_feedback_ms
+            ),
+        ),
     }
 }
 
@@ -4884,13 +5027,17 @@ export default definePipeline({
         assert_eq!(seen[0], format!("Bearer {expected_inst_tok}"));
 
         let runs = app_state.check_runs.lock().await;
-        assert_eq!(runs.len(), 1);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["name"], "Sumex CI (Checks API)");
         assert_eq!(runs[0]["conclusion"], "failure");
         let annotations = runs[0]["output"]["annotations"].as_array().unwrap();
         assert!(!annotations.is_empty());
         assert_eq!(annotations[0]["path"], "src/lib.rs");
         assert_eq!(annotations[0]["start_line"], 3);
         assert_eq!(annotations[0]["annotation_level"], "failure");
+        assert_eq!(runs[1]["name"], "Sumex Policy");
+        assert_eq!(runs[1]["status"], "completed");
+        assert_eq!(runs[1]["conclusion"], "success");
     }
 
     #[test]
@@ -5589,10 +5736,21 @@ export default definePipeline({
         assert_eq!(tel.evaluated_events[1].reference, "v0.1.0");
         assert_eq!(tel.evaluated_events[1].state, "PASSED");
 
-        // Both runs started as `in_progress` Check Runs and completed via `PATCH`
+        // Both lifecycle runs started as `in_progress` Check Runs and completed via `PATCH`,
+        // while `branch_push` also posted completed `Sumex Policy`.
         let created = cd_state.created_checks.lock().await;
-        assert_eq!(created.len(), 2);
-        assert!(created.iter().all(|c| c["status"] == "in_progress"));
+        assert_eq!(created.len(), 3);
+        let lifecycle_runs: Vec<_> = created
+            .iter()
+            .filter(|c| c["name"] != "Sumex Policy")
+            .collect();
+        assert_eq!(lifecycle_runs.len(), 2);
+        assert!(lifecycle_runs.iter().all(|c| c["status"] == "in_progress"));
+        assert!(created.iter().any(|c| {
+            c["name"] == "Sumex Policy"
+                && c["status"] == "completed"
+                && c["conclusion"] == "success"
+        }));
         let patched = cd_state.patched_checks.lock().await;
         assert_eq!(patched.len(), 2);
         assert!(
@@ -7258,14 +7416,31 @@ export default definePipeline({
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "secret leak"]);
         let block_sha = git_rev();
+
+        // PR 4: bot edits `.sumex/pipeline.ts`, step passes, Checks API unavailable -> PAT fallback
+        git(&["checkout", "-q", "-b", "pr-review-fallback", &base_sha]);
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            format!("{base_pipeline}\n// bot comment fallback\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "bot edits pipeline fallback"]);
+        let review_fallback_sha = git_rev();
         git(&["checkout", "-q", "main"]);
 
         let prs_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let check_creates: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
         let check_patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let check_runs_fail: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
         let statuses: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(vec![]));
 
         let prs_r = prs_payload.clone();
+        let creates_r = check_creates.clone();
         let patches_r = check_patches.clone();
+        let fail_creates_r = check_runs_fail.clone();
+        let fail_patches_r = check_runs_fail.clone();
         let statuses_r = statuses.clone();
         let app = Router::new()
             .route(
@@ -7302,21 +7477,43 @@ export default definePipeline({
             )
             .route(
                 "/repos/acme/review/check-runs",
-                post(|| async {
-                    (
-                        StatusCode::CREATED,
-                        Json(serde_json::json!({
-                            "id": 401,
-                            "html_url": "https://github.com/acme/review/runs/401"
-                        })),
-                    )
+                post(move |Json(v): Json<Value>| {
+                    let creates = creates_r.clone();
+                    let fail = fail_creates_r.clone();
+                    async move {
+                        if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({
+                                    "message": "Resource not accessible by integration"
+                                })),
+                            );
+                        }
+                        creates.lock().await.push(v);
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": 401,
+                                "html_url": "https://github.com/acme/review/runs/401"
+                            })),
+                        )
+                    }
                 }),
             )
             .route(
                 "/repos/acme/review/check-runs/{id}",
                 patch(move |Json(v): Json<Value>| {
                     let patches = patches_r.clone();
+                    let fail = fail_patches_r.clone();
                     async move {
+                        if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({
+                                    "message": "Resource not accessible by integration"
+                                })),
+                            );
+                        }
                         patches.lock().await.push(v);
                         (
                             StatusCode::OK,
@@ -7362,7 +7559,8 @@ export default definePipeline({
             engine,
         );
 
-        // 1. PASSED + HumanReviewRequired -> Check Run `action_required`, Commit Status `pending`
+        // 1. PASSED + HumanReviewRequired -> `Sumex CI` is `success` (noting human review),
+        //    while separate `Sumex Policy` Check Run is `action_required` (no `Sumex Policy` Commit Status).
         *prs_payload.lock().await = vec![serde_json::json!({
             "number": 1,
             "title": "Bot pipeline edit passing",
@@ -7375,7 +7573,7 @@ export default definePipeline({
         {
             let patches = check_patches.lock().await;
             assert_eq!(patches.len(), 1);
-            assert_eq!(patches[0]["conclusion"], "action_required");
+            assert_eq!(patches[0]["conclusion"], "success");
             let title = patches[0]["output"]["title"].as_str().unwrap();
             assert!(
                 title.to_ascii_lowercase().contains("human review"),
@@ -7387,6 +7585,25 @@ export default definePipeline({
                 "expected human review summary, got: {summary}"
             );
 
+            let creates = check_creates.lock().await;
+            let policy_check = creates
+                .iter()
+                .rev()
+                .find(|c| c["head_sha"] == review_pass_sha && c["name"] == "Sumex Policy")
+                .expect("expected Sumex Policy Check Run for PR #1");
+            assert_eq!(policy_check["status"], "completed");
+            assert_eq!(policy_check["conclusion"], "action_required");
+            let policy_title = policy_check["output"]["title"].as_str().unwrap();
+            assert!(
+                policy_title.to_ascii_lowercase().contains("human review"),
+                "expected human review title on Sumex Policy, got: {policy_title}"
+            );
+            let policy_summary = policy_check["output"]["summary"].as_str().unwrap();
+            assert!(
+                policy_summary.to_ascii_lowercase().contains("human review"),
+                "expected human review summary on Sumex Policy, got: {policy_summary}"
+            );
+
             let sts = statuses.lock().await;
             let final_status = sts
                 .iter()
@@ -7394,19 +7611,23 @@ export default definePipeline({
                 .find(|(sha, v)| sha == &review_pass_sha && v["context"] == "Sumex CI")
                 .map(|(_, v)| v.clone())
                 .unwrap();
-            assert_eq!(final_status["state"], "pending");
-            assert_ne!(final_status["state"], "success");
+            assert_eq!(final_status["state"], "success");
             assert!(
                 final_status["description"]
                     .as_str()
                     .unwrap()
-                    .starts_with("Human review required:"),
+                    .contains("Human review required"),
                 "got description: {:?}",
                 final_status["description"]
             );
+            assert!(
+                !sts.iter()
+                    .any(|(sha, v)| sha == &review_pass_sha && v["context"] == "Sumex Policy"),
+                "did not expect Sumex Policy Commit Status when Check Run succeeded"
+            );
         }
 
-        // 2. FAILED + HumanReviewRequired -> MUST remain `failure` (never relaxed)
+        // 2. FAILED + HumanReviewRequired -> `Sumex CI` MUST remain `failure`, `Sumex Policy` == `action_required`
         *prs_payload.lock().await = vec![serde_json::json!({
             "number": 2,
             "title": "Bot pipeline edit failing",
@@ -7418,6 +7639,14 @@ export default definePipeline({
         {
             let patches = check_patches.lock().await;
             assert_eq!(patches.last().unwrap()["conclusion"], "failure");
+            let creates = check_creates.lock().await;
+            let policy_check = creates
+                .iter()
+                .rev()
+                .find(|c| c["head_sha"] == review_fail_sha && c["name"] == "Sumex Policy")
+                .expect("expected Sumex Policy Check Run for PR #2");
+            assert_eq!(policy_check["status"], "completed");
+            assert_eq!(policy_check["conclusion"], "action_required");
             let sts = statuses.lock().await;
             let final_status = sts
                 .iter()
@@ -7428,7 +7657,7 @@ export default definePipeline({
             assert_eq!(final_status["state"], "failure");
         }
 
-        // 3. BLOCKED_BY_POLICY -> MUST remain `failure`
+        // 3. BLOCKED_BY_POLICY -> Both `Sumex CI` and `Sumex Policy` MUST be `failure`
         *prs_payload.lock().await = vec![serde_json::json!({
             "number": 3,
             "title": "Secret block PR",
@@ -7440,6 +7669,14 @@ export default definePipeline({
         {
             let patches = check_patches.lock().await;
             assert_eq!(patches.last().unwrap()["conclusion"], "failure");
+            let creates = check_creates.lock().await;
+            let policy_check = creates
+                .iter()
+                .rev()
+                .find(|c| c["head_sha"] == block_sha && c["name"] == "Sumex Policy")
+                .expect("expected Sumex Policy Check Run for PR #3");
+            assert_eq!(policy_check["status"], "completed");
+            assert_eq!(policy_check["conclusion"], "failure");
             let sts = statuses.lock().await;
             let final_status = sts
                 .iter()
@@ -7448,6 +7685,53 @@ export default definePipeline({
                 .map(|(_, v)| v.clone())
                 .unwrap();
             assert_eq!(final_status["state"], "failure");
+        }
+
+        // 4. PASSED + HumanReviewRequired with Checks API unavailable (403) -> PAT fallback:
+        //    `Sumex CI` == `success` and `Sumex Policy` Commit Status == `pending`
+        check_runs_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        *prs_payload.lock().await = vec![serde_json::json!({
+            "number": 4,
+            "title": "Bot pipeline edit passing (PAT fallback)",
+            "head": { "sha": review_fallback_sha, "ref": "pr-review-fallback" },
+            "base": { "sha": base_sha, "ref": "main" },
+            "user": { "login": "dependabot[bot]", "type": "Bot" }
+        })];
+        poller.poll_repo("acme/review").await.unwrap();
+        {
+            let sts = statuses.lock().await;
+            let ci_status = sts
+                .iter()
+                .rev()
+                .find(|(sha, v)| sha == &review_fallback_sha && v["context"] == "Sumex CI")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            assert_eq!(ci_status["state"], "success");
+            assert!(
+                ci_status["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Human review required"),
+                "got Sumex CI fallback description: {:?}",
+                ci_status["description"]
+            );
+
+            let policy_status = sts
+                .iter()
+                .rev()
+                .find(|(sha, v)| sha == &review_fallback_sha && v["context"] == "Sumex Policy")
+                .map(|(_, v)| v.clone())
+                .expect("expected fallback Sumex Policy Commit Status when Checks API fails");
+            assert_eq!(policy_status["state"], "pending");
+            assert_ne!(policy_status["state"], "success");
+            assert!(
+                policy_status["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Human review required:"),
+                "got Sumex Policy fallback description: {:?}",
+                policy_status["description"]
+            );
         }
     }
 

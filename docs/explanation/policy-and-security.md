@@ -34,6 +34,13 @@ Even when Stage 1 finds no explicit violation, `PolicyEngine` scores **Blast Rad
 - Routine `Low` / `Medium` patches qualify for `PolicyDecision::AutoMerge` and stay on fast execution backends (**local `OverlayIsolatedRunner` or warm Pool A Pods**).
 - Patches hitting `RiskLevel::High` (as well as `Stage::Release` steps or explicit `isolation: "ephemeral_vm"`) are routed automatically by `TieredClusterRunner` to **Pool B zero-trust single-use Kata microVMs** (`SandboxWarmPool`) and require `HumanReviewRequired`.
 
+### GitHub Check Separation (`Sumex CI` vs `Sumex Policy`)
+
+In GitHub PR and branch-push feedback (`crates/sumex-server/src/github.rs`), technical/hard-block checks and governance review verdicts are reported separately so requiring `Sumex CI` in branch protection never deadlocks human review:
+
+- **`Sumex CI` (`Sumex CI (Checks API)` / `Sumex CI/CD (Checks API)` Check Run + `Sumex CI` Commit Status):** Reports `success` whenever `state == "PASSED"` without a `PolicyDecision::Block` (noting `Human review required` in the title, summary, and status description when applicable), and `failure` on step failures, runner errors, or `PolicyDecision::Block`.
+- **`Sumex Policy` (completed Check Run, with Commit Status fallback):** Reports the governance verdict independently—`success` for `Allow` / `AutoMerge`, `action_required` (`pending` in Commit Status fallback when the Checks API is unavailable) for `HumanReviewRequired`, and `failure` for `Block`. Repositories enforcing mandatory governance gates can require `Sumex Policy` alongside `Sumex CI` in branch rulesets.
+
 ### `PolicyEngine` Scope & Parity Notes ([`#64`](https://github.com/fike/sumex/issues/64), [`#68`](https://github.com/fike/sumex/issues/68))
 
 - **GitHub PR Poll & MCP `extra_files` Parity ([`#64`](https://github.com/fike/sumex/issues/64) — Resolved):** Outbound GitHub PR polling (`crates/sumex-server/src/github.rs`) now computes `git diff <base_sha>...<head_sha>` and classifies bot/agent actors (`type=Bot`, `*[bot]`, or `--github-bot-actor`), while `PolicyEngine::evaluate_patch` scans `extra_files` contents and `base_commit` preimages alongside `unified_diff` so neither MCP `submit_patch` nor GitHub PRs can bypass secret blocking, `.sumex/` trust separation, Test Integrity Delta, Blast Radius scoring, or risk-tiered Pool B routing.
