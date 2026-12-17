@@ -3961,9 +3961,21 @@ export default definePipeline({
                 })
                 .await
                 .unwrap_err();
+            let full_err = format!("{err:#}");
+            assert!(
+                full_err.contains(".sumex/pipeline.ts")
+                    && (full_err.contains("unsafe path") || full_err.contains("symlink")),
+                "expected Layer-1/Layer-2 symlink rejection for {repo}, got: {full_err}"
+            );
+        }
+
+        // Layer-2 direct defense in depth: read_confined_pipeline_ts must also reject both symlink forms.
+        for sym_ws in [&repo_sym_file, &repo_sym_dir] {
+            let err = read_confined_pipeline_ts(sym_ws).unwrap_err();
             assert!(
                 err.to_string().contains("symlink"),
-                "expected symlink rejection for {repo}, got: {err}"
+                "expected direct symlink rejection for {}, got: {err}",
+                sym_ws.display()
             );
         }
 
