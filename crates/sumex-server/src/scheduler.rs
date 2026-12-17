@@ -602,13 +602,15 @@ fn discover_targets_blocking(
             if seen_paths.contains(&canon) {
                 continue;
             }
-            if let Some(ts) = git_show_head_pipeline(&path) {
+            if let Some(head_sha) = git_rev_parse_head_opt(&path)
+                && let Some(ts) = git_show_pipeline_at(&path, &head_sha)
+            {
                 seen_paths.insert(canon);
                 targets.push(ScheduledTarget {
                     key,
                     repo_id: path.to_string_lossy().to_string(),
                     repo_path: path.clone(),
-                    base_commit: git_rev_parse_head(&path),
+                    base_commit: head_sha,
                     pipeline_ts: ts,
                 });
             }
@@ -632,20 +634,27 @@ fn git_command(repo_dir: &Path) -> Command {
     cmd
 }
 
-fn git_rev_parse_head(repo_dir: &Path) -> String {
+fn git_rev_parse_head_opt(repo_dir: &Path) -> Option<String> {
     git_command(repo_dir)
-        .args(["rev-parse", "HEAD"])
+        .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "HEAD".to_string())
+        .filter(|s| !s.is_empty() && sumex_core::SafeGitRev::parse(s).is_ok())
 }
 
-fn git_show_head_pipeline(repo_dir: &Path) -> Option<String> {
+fn git_rev_parse_head(repo_dir: &Path) -> String {
+    git_rev_parse_head_opt(repo_dir).unwrap_or_else(|| "HEAD".to_string())
+}
+
+fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
+    if sumex_core::SafeGitRev::parse(rev).is_err() {
+        return None;
+    }
+    let spec = format!("{rev}:.sumex/pipeline.ts");
     let out = git_command(repo_dir)
-        .args(["show", "HEAD:.sumex/pipeline.ts"])
+        .args(["show", &spec, "--"])
         .output()
         .ok()?;
     if out.status.success() {
@@ -930,5 +939,97 @@ export default definePipeline({
         assert_eq!(scheduler.tick_at(ts_0430 + 3).await.unwrap(), 1);
         scheduler.wait_for_idle().await;
         assert_eq!(scheduler.telemetry.read().await.triggered_runs, 5);
+    }
+
+    #[tokio::test]
+    async fn issue_167_scheduler_tracks_updated_mirror_head_commit_and_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src_repo");
+        let mirrors_dir = dir.path().join("mirrors");
+        std::fs::create_dir_all(src.join(".sumex")).unwrap();
+        std::fs::write(
+            src.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mirror-v1",
+  schedule: { interval_secs: 60 },
+  steps: [step("ok", { cache_policy: "disabled", command: ["true"] })]
+});"#,
+        )
+        .unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let o = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&src, &["init", "-q", "-b", "main"]);
+        git(&src, &["config", "user.email", "s@example.com"]);
+        git(&src, &["config", "user.name", "Sched"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "v1"]);
+        let sha1 = git(&src, &["rev-parse", "HEAD"]);
+
+        std::fs::create_dir_all(&mirrors_dir).unwrap();
+        let mirror = mirrors_dir.join("acme__sched.git");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--no-checkout",
+                src.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        let targets_1 = discover_targets_blocking(None, Some(&mirrors_dir));
+        assert_eq!(targets_1.len(), 1);
+        assert_eq!(targets_1[0].base_commit, sha1);
+        assert!(targets_1[0].pipeline_ts.contains("mirror-v1"));
+
+        // Second commit updates `.sumex/pipeline.ts` and mirror advances `refs/heads/main` + `HEAD`.
+        std::fs::write(
+            src.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mirror-v2",
+  schedule: { interval_secs: 60 },
+  steps: [step("ok", { cache_policy: "disabled", command: ["true"] })]
+});"#,
+        )
+        .unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "v2"]);
+        let sha2 = git(&src, &["rev-parse", "HEAD"]);
+
+        git(
+            &mirror,
+            &[
+                "fetch",
+                "--quiet",
+                "--force",
+                src.to_str().unwrap(),
+                "+refs/heads/main:refs/sumex/branch-main",
+            ],
+        );
+        git(
+            &mirror,
+            &["update-ref", "--no-deref", "refs/heads/main", &sha2],
+        );
+        git(&mirror, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        let targets_2 = discover_targets_blocking(None, Some(&mirrors_dir));
+        assert_eq!(targets_2.len(), 1);
+        assert_eq!(targets_2[0].base_commit, sha2);
+        assert!(targets_2[0].pipeline_ts.contains("mirror-v2"));
     }
 }
