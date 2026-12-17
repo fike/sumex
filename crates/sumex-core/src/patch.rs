@@ -888,7 +888,12 @@ impl VirtualWorkspace {
         if !unified_diff.trim().is_empty() {
             let diff_paths = extract_touched_paths_from_diff(unified_diff);
             if apply_unified_diff {
-                if diff_paths.is_empty() || diff_paths.iter().any(|p| p.contains('\u{FFFD}')) {
+                if diff_paths.is_empty()
+                    || diff_paths.iter().any(|p| {
+                        p.contains('\u{FFFD}')
+                            || crate::boundary::WorkspaceRelPath::parse(p).is_err()
+                    })
+                {
                     diff_parse_incomplete = true;
                 }
                 index_refresh_paths.extend(diff_paths.iter().cloned());
@@ -896,6 +901,11 @@ impl VirtualWorkspace {
             touched_paths.extend(diff_paths);
 
             if apply_unified_diff {
+                if contains_git_binary_patch(unified_diff) {
+                    return Err(PatchError::GitApplyFailed(
+                        "GIT binary patches are not permitted; use extra_files instead".into(),
+                    ));
+                }
                 let mut patch_tmp = tempfile::NamedTempFile::new()?;
                 let mut patch_bytes = unified_diff.as_bytes().to_vec();
                 if !unified_diff.ends_with('\n') {
@@ -915,18 +925,38 @@ impl VirtualWorkspace {
             }
         }
 
+        validate_workspace_symlinks(&root)?;
+
         let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+        let mut base_extra_preimages: HashMap<String, Option<Vec<u8>>> = HashMap::new();
         for delta in extra_files {
             let rel = validate_rel_workspace_path(&delta.path)?;
             ensure_no_symlink_in_path(&root, &rel, matches!(delta.op, FileDeltaOp::Upsert))?;
-            if !extra_file_preimages.contains_key(&delta.path)
-                && let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
-                && meta.is_file()
-            {
-                extra_file_preimages.insert(delta.path.clone(), ws_cap_dir.read(&rel)?);
+            let norm_key = rel.to_string_lossy().to_string();
+            let orig_bytes = match base_extra_preimages.get(&norm_key) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let loaded = if let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
+                        && meta.is_file()
+                    {
+                        Some(ws_cap_dir.read(&rel)?)
+                    } else {
+                        None
+                    };
+                    base_extra_preimages.insert(norm_key.clone(), loaded.clone());
+                    loaded
+                }
+            };
+            if let Some(bytes) = orig_bytes {
+                extra_file_preimages
+                    .entry(norm_key.clone())
+                    .or_insert_with(|| bytes.clone());
+                extra_file_preimages
+                    .entry(delta.path.clone())
+                    .or_insert(bytes);
             }
-            touched_paths.push(delta.path.clone());
-            index_refresh_paths.push(delta.path.clone());
+            touched_paths.push(norm_key.clone());
+            index_refresh_paths.push(norm_key);
             match delta.op {
                 FileDeltaOp::Upsert => {
                     write_confined_file(&ws_cap_dir, &rel, &delta.content, delta.mode)?;
@@ -1023,37 +1053,86 @@ impl VirtualWorkspace {
     }
 }
 
-fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
-    let mut paths = Vec::new();
+fn visit_diff_header_lines(diff: &str, mut f: impl FnMut(&str, bool) -> std::ops::ControlFlow<()>) {
     let mut old_rem = 0usize;
-    let mut expect_plus_plus_plus = false;
-    let mut seen_any_hunk = false;
+    let mut new_rem = 0usize;
 
-    for raw_line in unified_diff.lines() {
+    for raw_line in diff.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if old_rem > 0 {
+        if old_rem > 0 || new_rem > 0 {
             if line.starts_with("diff --git ") {
                 old_rem = 0;
-            } else if let Some((o, _)) = parse_hunk_header(line) {
+                new_rem = 0;
+            } else if let Some((o, n)) = parse_hunk_header(line) {
                 old_rem = o;
-                continue;
-            } else {
-                if line.starts_with('-') || line.starts_with(' ') || line.is_empty() {
-                    old_rem = old_rem.saturating_sub(1);
+                new_rem = n;
+                if f(line, true).is_break() {
+                    break;
                 }
                 continue;
+            } else if line.starts_with('+') {
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            } else if line.starts_with('-') {
+                old_rem = old_rem.saturating_sub(1);
+                continue;
+            } else if line.starts_with(' ') || line.is_empty() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            } else if line.starts_with('\\') {
+                continue;
+            } else {
+                old_rem = 0;
+                new_rem = 0;
             }
         }
 
-        if let Some((o, _)) = parse_hunk_header(line) {
-            expect_plus_plus_plus = false;
-            seen_any_hunk = true;
+        if let Some((o, n)) = parse_hunk_header(line) {
             old_rem = o;
+            new_rem = n;
+            if f(line, true).is_break() {
+                break;
+            }
             continue;
+        }
+
+        if f(line, false).is_break() {
+            break;
+        }
+    }
+}
+
+/// Returns `true` if `diff` contains a `GIT binary patch` header outside `@@ ... @@` hunk bodies.
+pub fn contains_git_binary_patch(diff: &str) -> bool {
+    let mut found = false;
+    visit_diff_header_lines(diff, |line, _is_hunk| {
+        if line == "GIT binary patch" {
+            found = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    found
+}
+
+fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut expect_plus_plus_plus = false;
+    let mut pending_minus_path: Option<String> = None;
+    let mut seen_any_hunk = false;
+
+    visit_diff_header_lines(unified_diff, |line, is_hunk| {
+        if is_hunk {
+            expect_plus_plus_plus = false;
+            pending_minus_path = None;
+            seen_any_hunk = true;
+            return std::ops::ControlFlow::Continue(());
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
             expect_plus_plus_plus = false;
+            pending_minus_path = None;
             paths.extend(parse_diff_git_paths(rest));
         } else if let Some(rest) = line
             .strip_prefix("rename from ")
@@ -1062,6 +1141,7 @@ fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
             .or_else(|| line.strip_prefix("copy to "))
         {
             expect_plus_plus_plus = false;
+            pending_minus_path = None;
             let p = parse_diff_header_path(rest);
             if !p.is_empty() {
                 paths.push(p);
@@ -1069,19 +1149,21 @@ fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
         } else if let Some(rest) = line.strip_prefix("--- ") {
             expect_plus_plus_plus = true;
             let raw_path = parse_diff_header_path(rest);
-            if let Some(p) = strip_p1_prefix(&raw_path) {
-                paths.push(p.to_string());
-            }
+            pending_minus_path = strip_p1_prefix(&raw_path).map(str::to_string);
         } else if let Some(rest) = line.strip_prefix("+++ ")
             && (expect_plus_plus_plus || !seen_any_hunk)
         {
+            if expect_plus_plus_plus && let Some(old_p) = pending_minus_path.take() {
+                paths.push(old_p);
+            }
             expect_plus_plus_plus = false;
             let raw_path = parse_diff_header_path(rest);
             if let Some(p) = strip_p1_prefix(&raw_path) {
                 paths.push(p.to_string());
             }
         }
-    }
+        std::ops::ControlFlow::Continue(())
+    });
     paths
 }
 
@@ -1255,20 +1337,18 @@ impl OutputMatcher {
 pub fn build_output_globset(outputs: &[String]) -> Result<globset::GlobSet, PatchError> {
     let mut builder = globset::GlobSetBuilder::new();
     for raw in outputs {
-        if raw.is_empty()
-            || raw.contains('\0')
-            || Path::new(raw).components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(PatchError::UnsafePath(raw.clone()));
-        }
-        let normalized = raw.strip_prefix("./").unwrap_or(raw);
+        let validated = match crate::boundary::ValidatedGlob::parse(raw) {
+            Ok(glob) => glob,
+            Err(crate::boundary::BoundaryError::InvalidGlob { .. }) => {
+                builder.add(globset::Glob::new(raw)?);
+                continue;
+            }
+            Err(_) => return Err(PatchError::UnsafePath(raw.clone())),
+        };
+        let normalized = validated
+            .as_str()
+            .strip_prefix("./")
+            .unwrap_or(validated.as_str());
         builder.add(globset::Glob::new(normalized)?);
     }
     Ok(builder.build()?)
@@ -1331,6 +1411,11 @@ fn write_confined_file(
     {
         ws_dir.create_dir_all(parent)?;
     }
+    if let Ok(meta) = ws_dir.symlink_metadata(rel)
+        && meta.is_file()
+    {
+        ws_dir.remove_file(rel)?;
+    }
     let mut opts = cap_std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     let mut file = ws_dir.open_with(rel, &opts)?;
@@ -1390,6 +1475,92 @@ fn ensure_no_symlink_in_path(root: &Path, rel: &Path, check_leaf: bool) -> Resul
                 return Err(PatchError::UnsafePath(rel.to_string_lossy().to_string()));
             }
         }
+    }
+    Ok(())
+}
+
+const MAX_SYMLINK_HOPS: usize = 40;
+
+enum SymlinkPathStep {
+    Parent,
+    Normal(OsString),
+    Unsafe,
+}
+
+fn push_symlink_target_steps(target: &Path, pending: &mut VecDeque<SymlinkPathStep>) {
+    let mut steps = Vec::new();
+    for comp in target.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => steps.push(SymlinkPathStep::Parent),
+            std::path::Component::Normal(seg) => {
+                steps.push(SymlinkPathStep::Normal(seg.to_os_string()))
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                steps.push(SymlinkPathStep::Unsafe);
+            }
+        }
+    }
+    for step in steps.into_iter().rev() {
+        pending.push_front(step);
+    }
+}
+
+fn verify_symlink_contained(root: &Path, link_rel: &Path) -> Result<(), PatchError> {
+    let err = || PatchError::UnsafePath(link_rel.to_string_lossy().to_string());
+    let raw_target = std::fs::read_link(root.join(link_rel))?;
+    let mut cur_comps: Vec<OsString> = link_rel
+        .parent()
+        .into_iter()
+        .flat_map(|p| p.components())
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut pending = VecDeque::new();
+    push_symlink_target_steps(&raw_target, &mut pending);
+    let mut hops_rem = MAX_SYMLINK_HOPS;
+    while let Some(step) = pending.pop_front() {
+        match step {
+            SymlinkPathStep::Unsafe => return Err(err()),
+            SymlinkPathStep::Parent => {
+                if cur_comps.pop().is_none() {
+                    return Err(err());
+                }
+            }
+            SymlinkPathStep::Normal(seg) => {
+                cur_comps.push(seg);
+                let mut candidate = root.to_path_buf();
+                for c in &cur_comps {
+                    candidate.push(c);
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                    && meta.file_type().is_symlink()
+                {
+                    hops_rem = hops_rem.checked_sub(1).ok_or_else(err)?;
+                    let nested_target = std::fs::read_link(&candidate)?;
+                    cur_comps.pop();
+                    push_symlink_target_steps(&nested_target, &mut pending);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_workspace_symlinks(root: &Path) -> Result<(), PatchError> {
+    ensure_no_symlink_in_path(root, Path::new(".sumex/pipeline.ts"), true)?;
+    for entry_res in WalkDir::new(root).min_depth(1).follow_links(false) {
+        let entry = entry_res.map_err(std::io::Error::from)?;
+        if !entry.file_type().is_symlink() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        verify_symlink_contained(root, rel)?;
     }
     Ok(())
 }
@@ -4209,5 +4380,357 @@ mod tests {
                 "non-UTF-8 diff path must trigger full WorkspaceFileIndex::scan fallback"
             );
         }
+    }
+
+    #[test]
+    fn issue_164_blocks_binary_patches_symlinks_cas_clobber_and_fixes_diff_and_glob_edges() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside_dir = outer.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_secret = outside_dir.join("secret.txt");
+        std::fs::write(&outside_secret, "do-not-read-or-write").unwrap();
+
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "Tester"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "keep\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // 1. P0-1: `contains_git_binary_patch` + `VirtualWorkspace::materialize` rejection
+        let bin_diff = concat!(
+            "diff --git a/bin.dat b/bin.dat\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "GIT binary patch\n",
+            "literal 4\n",
+            "LcmZQzU|<5P002M$\n",
+            "\n",
+            "literal 0\n",
+            "HcmV?d00001\n",
+        );
+        assert!(contains_git_binary_patch(bin_diff));
+        assert!(contains_git_binary_patch(&bin_diff.replace('\n', "\r\n")));
+        assert!(contains_git_binary_patch(
+            "@@ -1,5 +1,5 @@\n-a\nGIT binary patch\n"
+        ));
+        assert!(!contains_git_binary_patch(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n pub fn a() -> i32 { 1 }\n+GIT binary patch\n"
+        ));
+        assert!(!contains_git_binary_patch(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1,1 @@\n+GIT binary patch\n"
+        ));
+        let err_bin = VirtualWorkspace::materialize(Some(&repo), "HEAD", bin_diff, &[]);
+        assert!(
+            matches!(
+                err_bin,
+                Err(PatchError::GitApplyFailed(ref msg))
+                    if msg.contains("GIT binary patches are not permitted; use extra_files instead")
+            ),
+            "expected GitApplyFailed for binary patch, got {:?}",
+            err_bin.err()
+        );
+        // Preapplied diff mode (`apply_unified_diff == false`) still materializes so PolicyEngine runs.
+        let ws_pre_bin =
+            VirtualWorkspace::materialize_with_options(Some(&repo), "HEAD", bin_diff, &[], false)
+                .unwrap();
+        assert!(ws_pre_bin.touched_paths.contains(&"bin.dat".to_string()));
+
+        // 2. P0-2: Reject escaping symlinks and any `.sumex/pipeline.ts` / `.sumex` symlinks
+        #[cfg(unix)]
+        {
+            let diff_rel_escape = concat!(
+                "diff --git a/src/esc b/src/esc\n",
+                "new file mode 120000\n",
+                "index 0000000..1111111\n",
+                "--- /dev/null\n",
+                "+++ b/src/esc\n",
+                "@@ -0,0 +1 @@\n",
+                "+../../outside/secret.txt\n",
+                "\\ No newline at end of file\n",
+            );
+            assert!(matches!(
+                VirtualWorkspace::materialize(Some(&repo), "HEAD", diff_rel_escape, &[]),
+                Err(PatchError::UnsafePath(_))
+            ));
+
+            let diff_chain_escape = concat!(
+                "diff --git a/src/up b/src/up\n",
+                "new file mode 120000\n",
+                "--- /dev/null\n",
+                "+++ b/src/up\n",
+                "@@ -0,0 +1 @@\n",
+                "+..\n",
+                "\\ No newline at end of file\n",
+                "diff --git a/src/chain_esc b/src/chain_esc\n",
+                "new file mode 120000\n",
+                "--- /dev/null\n",
+                "+++ b/src/chain_esc\n",
+                "@@ -0,0 +1 @@\n",
+                "+up/../outside/secret.txt\n",
+                "\\ No newline at end of file\n",
+            );
+            assert!(matches!(
+                VirtualWorkspace::materialize(Some(&repo), "HEAD", diff_chain_escape, &[]),
+                Err(PatchError::UnsafePath(_))
+            ));
+
+            let diff_loop = concat!(
+                "diff --git a/loop_a b/loop_a\n",
+                "new file mode 120000\n",
+                "--- /dev/null\n",
+                "+++ b/loop_a\n",
+                "@@ -0,0 +1 @@\n",
+                "+loop_b\n",
+                "\\ No newline at end of file\n",
+                "diff --git a/loop_b b/loop_b\n",
+                "new file mode 120000\n",
+                "--- /dev/null\n",
+                "+++ b/loop_b\n",
+                "@@ -0,0 +1 @@\n",
+                "+loop_a\n",
+                "\\ No newline at end of file\n",
+            );
+            assert!(matches!(
+                VirtualWorkspace::materialize(Some(&repo), "HEAD", diff_loop, &[]),
+                Err(PatchError::UnsafePath(_))
+            ));
+
+            let diff_intra_pipeline = concat!(
+                "diff --git a/.sumex/pipeline.ts b/.sumex/pipeline.ts\n",
+                "new file mode 120000\n",
+                "index 0000000..1111111\n",
+                "--- /dev/null\n",
+                "+++ b/.sumex/pipeline.ts\n",
+                "@@ -0,0 +1 @@\n",
+                "+../keep.txt\n",
+                "\\ No newline at end of file\n",
+            );
+            assert!(matches!(
+                VirtualWorkspace::materialize(Some(&repo), "HEAD", diff_intra_pipeline, &[]),
+                Err(PatchError::UnsafePath(_))
+            ));
+
+            let diff_intra_sumex_dir = concat!(
+                "diff --git a/.sumex b/.sumex\n",
+                "new file mode 120000\n",
+                "index 0000000..1111111\n",
+                "--- /dev/null\n",
+                "+++ b/.sumex\n",
+                "@@ -0,0 +1 @@\n",
+                "+src\n",
+                "\\ No newline at end of file\n",
+            );
+            assert!(matches!(
+                VirtualWorkspace::materialize(Some(&repo), "HEAD", diff_intra_sumex_dir, &[]),
+                Err(PatchError::UnsafePath(_))
+            ));
+
+            // Valid 2-hop intra-repo relative symlink (including `.`) must pass containment check.
+            let diff_valid_chain = concat!(
+                "diff --git a/src/hop1 b/src/hop1\n",
+                "new file mode 120000\n",
+                "--- /dev/null\n",
+                "+++ b/src/hop1\n",
+                "@@ -0,0 +1 @@\n",
+                "+./hop2\n",
+                "\\ No newline at end of file\n",
+                "diff --git a/src/hop2 b/src/hop2\n",
+                "new file mode 120000\n",
+                "--- /dev/null\n",
+                "+++ b/src/hop2\n",
+                "@@ -0,0 +1 @@\n",
+                "+../keep.txt\n",
+                "\\ No newline at end of file\n",
+            );
+            let ws_chain_ok =
+                VirtualWorkspace::materialize(Some(&repo), "HEAD", diff_valid_chain, &[]).unwrap();
+            assert!(ws_chain_ok.root.join("src/hop1").is_symlink());
+        }
+
+        // 3. P0-4: `write_confined_file` unlinks existing regular file before opening so hardlinked L1 CAS blobs are never mutated in-place
+        let cas_dir = outer.path().join("cas_blob");
+        std::fs::create_dir_all(&cas_dir).unwrap();
+        let cas_blob = cas_dir.join("deadbeef");
+        std::fs::write(&cas_blob, b"immutable-l1-cas").unwrap();
+        let ws_hl_dir = outer.path().join("ws_hl");
+        std::fs::create_dir_all(&ws_hl_dir).unwrap();
+        let tracked = ws_hl_dir.join("tracked.rs");
+        std::fs::hard_link(&cas_blob, &tracked).unwrap();
+        let ws_cap =
+            cap_std::fs::Dir::open_ambient_dir(&ws_hl_dir, cap_std::ambient_authority()).unwrap();
+        write_confined_file(&ws_cap, Path::new("tracked.rs"), b"new-output", None).unwrap();
+        assert_eq!(std::fs::read(&tracked).unwrap(), b"new-output");
+        assert_eq!(std::fs::read(&cas_blob).unwrap(), b"immutable-l1-cas");
+        std::fs::create_dir_all(ws_hl_dir.join("sub_dir")).unwrap();
+        assert!(write_confined_file(&ws_cap, Path::new("sub_dir"), b"x", None).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_secret, ws_hl_dir.join("sym_out")).unwrap();
+            assert!(write_confined_file(&ws_cap, Path::new("sym_out"), b"pwn", None).is_err());
+            assert_eq!(
+                std::fs::read_to_string(&outside_secret).unwrap(),
+                "do-not-read-or-write"
+            );
+        }
+
+        // 4. P2: `extract_touched_paths_from_diff`, `diff_parse_incomplete`, `build_output_globset`, and `extra_file_preimages`
+        let format_patch = concat!(
+            "From abcdef Mon Sep 17 00:00:00 2001\n",
+            "Subject: [PATCH] msg\n\n",
+            "--- a/unpaired_preamble.rs\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -0,0 +1,3 @@\n",
+            "+let a = 1;\n",
+            "--- a/inside_add_hunk.rs\n",
+            "+++ b/inside_add_hunk.rs\n",
+            "@@ -10,1 +10,0 @@\n",
+            "--- a/inside_del_only_hunk.rs\n",
+            "+++ b/after_del_only_hunk.rs\n",
+            "@@ -1,3 +1,2 @@\n",
+            "-a\n",
+            "\n",
+            "--- a/inside_after_blank.rs\n",
+            "+++ b/inside_after_blank.rs\n",
+            "--- a/after_add.rs\n",
+            "+++ b/after_add.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "-old\n",
+            "\\ No newline at end of file\n",
+            "+new\n",
+            "+++ b/inside_after_no_nl.rs\n",
+            "@@ -1 +1 @@\n",
+            "-x\n",
+            "+y\n",
+        );
+        let extracted = extract_touched_paths_from_diff(format_patch);
+        assert!(!extracted.contains(&"unpaired_preamble.rs".to_string()));
+        assert!(!extracted.contains(&"inside_add_hunk.rs".to_string()));
+        assert!(!extracted.contains(&"inside_del_only_hunk.rs".to_string()));
+        assert!(!extracted.contains(&"after_del_only_hunk.rs".to_string()));
+        assert!(!extracted.contains(&"inside_after_blank.rs".to_string()));
+        assert!(!extracted.contains(&"inside_after_no_nl.rs".to_string()));
+        assert!(extracted.contains(&"src/lib.rs".to_string()));
+        assert!(extracted.contains(&"after_add.rs".to_string()));
+
+        assert!(matches!(
+            build_output_globset(&["\\abs".into()]),
+            Err(PatchError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            build_output_globset(&["C:drive".into()]),
+            Err(PatchError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            build_output_globset(&["a\\..\\b".into()]),
+            Err(PatchError::UnsafePath(_))
+        ));
+
+        let ws_norm = VirtualWorkspace::materialize(
+            Some(&repo),
+            "HEAD",
+            "",
+            &[
+                FileDelta {
+                    path: "./src/lib.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"mid\n".to_vec(),
+                    mode: None,
+                },
+                FileDelta {
+                    path: "src/lib.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"final\n".to_vec(),
+                    mode: None,
+                },
+                FileDelta {
+                    path: "./src/new_only.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"v1\n".to_vec(),
+                    mode: None,
+                },
+                FileDelta {
+                    path: "src/new_only.rs".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: b"v2\n".to_vec(),
+                    mode: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            ws_norm.extra_file_preimages.get("src/lib.rs").unwrap(),
+            b"pub fn a() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            ws_norm.extra_file_preimages.get("./src/lib.rs").unwrap(),
+            b"pub fn a() -> i32 { 1 }\n"
+        );
+        assert!(!ws_norm.extra_file_preimages.contains_key("src/new_only.rs"));
+
+        // Invalid path in preamble triggers `diff_parse_incomplete = true` (full scan instead of `refresh_paths` error).
+        struct ScanFallbackSentinel;
+        impl WorkspaceProvider for ScanFallbackSentinel {
+            fn materialize_base(
+                &self,
+                base_repo: &Path,
+                _base_commit: &str,
+                dst: &Path,
+            ) -> Result<MaterializedBaseTree, PatchError> {
+                copy_tree(base_repo, dst)?;
+                let mut idx = WorkspaceFileIndex::scan(dst)?;
+                idx.files
+                    .insert("untouched.txt".into(), "sentinel-untouched".into());
+                Ok(MaterializedBaseTree {
+                    extracted_via_git: false,
+                    base_index: Some(idx),
+                })
+            }
+        }
+        let fb_base = tempfile::tempdir().unwrap();
+        std::fs::write(fb_base.path().join("untouched.txt"), "real\n").unwrap();
+        std::fs::write(fb_base.path().join("edit.txt"), "before\n").unwrap();
+        let preamble_unsafe_path_diff = concat!(
+            "From abcdef Mon Sep 17 00:00:00 2001\n",
+            "Subject: [PATCH] preamble\n\n",
+            "+++ b/../outside_note.rs\n",
+            "diff --git a/edit.txt b/edit.txt\n",
+            "--- a/edit.txt\n",
+            "+++ b/edit.txt\n",
+            "@@ -1 +1 @@\n",
+            "-before\n",
+            "+after\n",
+        );
+        let ws_scan_fb = VirtualWorkspace::materialize_with_provider(
+            Some(fb_base.path()),
+            "",
+            preamble_unsafe_path_diff,
+            &[],
+            true,
+            &ScanFallbackSentinel,
+        )
+        .unwrap();
+        assert_eq!(
+            ws_scan_fb
+                .initial_index
+                .files()
+                .get("untouched.txt")
+                .map(String::as_str),
+            Some(sha256_hex(b"real\n").as_str())
+        );
     }
 }

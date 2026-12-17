@@ -159,6 +159,18 @@ impl PolicyEngine {
             }
         }
 
+        // 1b. Reject or escalate opaque `GIT binary patch` diffs
+        if signals.has_binary_patch {
+            risk_level = RiskLevel::High;
+            if self.block_secrets {
+                push_violation(&mut violations, "BINARY_PATCH_BLOCKED");
+                decision = PolicyDecision::Block;
+            } else {
+                push_violation(&mut violations, "BINARY_PATCH_REQUIRES_REVIEW");
+                decision = PolicyDecision::HumanReviewRequired;
+            }
+        }
+
         // 2. Trust separation: `.sumex/` modifications by agents
         let touched_pipeline = signals
             .all_touched_paths
@@ -172,6 +184,12 @@ impl PolicyEngine {
             }
         }
 
+        let code_hunks: Vec<&DiffHunk> = signals
+            .hunks
+            .iter()
+            .filter(|h| !h.is_doc_or_non_code())
+            .collect();
+
         // 3. Test Integrity Delta (anti-Reward Hacking)
         if self.detect_reward_hacking {
             static ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -183,19 +201,13 @@ impl PolicyEngine {
                 compile_static_regex(r"(?:\b(?:debug_)?assert\w*!|#\s*\[\s*(?:tokio::)?test\b)")
             });
             static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(r"(?:#\s*!?\s*\[\s*allow\s*\(|#\s*\[\s*ignore\b)")
+                compile_static_regex(r"(?:#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*\[\s*ignore\b)")
             });
             static COMMENT_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
                 compile_static_regex(
                     r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)",
                 )
             });
-
-            let code_hunks: Vec<&DiffHunk> = signals
-                .hunks
-                .iter()
-                .filter(|h| !h.is_doc_or_non_code())
-                .collect();
 
             let assert_removed = signals.deleted_test_file
                 || code_hunks.iter().any(|h| {
@@ -253,8 +265,10 @@ impl PolicyEngine {
                     r"(?m)^\s*(#\[test\]|#\[tokio::test\]|func Test|def test_|it\(|test\()",
                 )
             });
-            let adds_inline_test =
-                !signals.added_text.is_empty() && INLINE_TEST_RE.is_match(&signals.added_text);
+            let adds_inline_test = code_hunks.iter().any(|h| {
+                INLINE_TEST_RE.find_iter(&h.added_code).count()
+                    > INLINE_TEST_RE.find_iter(&h.removed_code).count()
+            });
 
             if touches_prod_src && !touches_test_file && !adds_inline_test {
                 push_violation(&mut violations, "MISSING_TESTS_FOR_CODE_CHANGE");
@@ -361,7 +375,32 @@ struct PatchSignals {
     added_text: String,
     hunks: Vec<DiffHunk>,
     deleted_test_file: bool,
+    has_binary_patch: bool,
     has_patch_changes: bool,
+}
+
+struct UnifiedDiffOutput<'a> {
+    all_touched_paths: &'a mut std::collections::BTreeSet<String>,
+    deleted_map: &'a mut std::collections::BTreeMap<String, bool>,
+    added_lines: &'a mut Vec<String>,
+    hunks: &'a mut Vec<DiffHunk>,
+    deleted_test_file: &'a mut bool,
+    has_binary_patch: &'a mut bool,
+}
+
+fn record_test_rename(
+    rename_from: Option<&str>,
+    rename_to: Option<&str>,
+    deleted_test_file: &mut bool,
+    deleted_map: &mut std::collections::BTreeMap<String, bool>,
+) {
+    if let (Some(old_p), Some(new_p)) = (rename_from, rename_to)
+        && is_test_path(old_p)
+        && !is_test_path(new_p)
+    {
+        *deleted_test_file = true;
+        deleted_map.insert(old_p.to_string(), true);
+    }
 }
 
 fn collect_patch_signals(
@@ -387,14 +426,18 @@ fn collect_patch_signals(
     let mut added_lines: Vec<String> = Vec::new();
     let mut hunks: Vec<DiffHunk> = Vec::new();
     let mut deleted_test_file = false;
+    let mut has_binary_patch = false;
     parse_unified_diff(
         unified_diff,
         fallback_path.as_deref(),
-        &mut all_touched_paths,
-        &mut deleted_map,
-        &mut added_lines,
-        &mut hunks,
-        &mut deleted_test_file,
+        &mut UnifiedDiffOutput {
+            all_touched_paths: &mut all_touched_paths,
+            deleted_map: &mut deleted_map,
+            added_lines: &mut added_lines,
+            hunks: &mut hunks,
+            deleted_test_file: &mut deleted_test_file,
+            has_binary_patch: &mut has_binary_patch,
+        },
     );
 
     for delta in extra_files {
@@ -446,6 +489,7 @@ fn collect_patch_signals(
         added_text: added_lines.join("\n"),
         hunks,
         deleted_test_file,
+        has_binary_patch,
         has_patch_changes: !unified_diff.trim().is_empty() || !extra_files.is_empty(),
     }
 }
@@ -510,24 +554,38 @@ fn flush_pending_hunk(
 fn parse_unified_diff(
     unified_diff: &str,
     fallback_path: Option<&str>,
-    all_touched_paths: &mut std::collections::BTreeSet<String>,
-    deleted_map: &mut std::collections::BTreeMap<String, bool>,
-    added_lines: &mut Vec<String>,
-    hunks: &mut Vec<DiffHunk>,
-    deleted_test_file: &mut bool,
+    out: &mut UnifiedDiffOutput<'_>,
 ) {
+    let all_touched_paths = &mut *out.all_touched_paths;
+    let deleted_map = &mut *out.deleted_map;
+    let added_lines = &mut *out.added_lines;
+    let hunks = &mut *out.hunks;
+    let deleted_test_file = &mut *out.deleted_test_file;
+    let has_binary_patch = &mut *out.has_binary_patch;
+    let has_diff_git_headers = unified_diff.lines().any(|raw| {
+        raw.strip_suffix('\r')
+            .unwrap_or(raw)
+            .starts_with("diff --git ")
+    });
+    let mut seen_diff_git = false;
     let mut old_rem = 0usize;
     let mut new_rem = 0usize;
     let mut expect_plus_plus_plus = false;
     let mut seen_any_hunk = false;
     let mut seen_file_header = false;
+    let mut in_diff_git = false;
     let mut current_old_path: Option<String> = None;
     let mut current_new_path: Option<String> = None;
+    let mut current_rename_from: Option<String> = None;
+    let mut current_rename_to: Option<String> = None;
     let mut current_diff_paths: Vec<String> = Vec::new();
     let mut pending = PendingHunk::default();
 
     for raw_line in unified_diff.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if has_diff_git_headers && !seen_diff_git && !line.starts_with("diff --git ") {
+            continue;
+        }
         if old_rem > 0 || new_rem > 0 {
             if line.starts_with("diff --git ") {
                 flush_pending_hunk(
@@ -610,8 +668,12 @@ fn parse_unified_diff(
             );
             expect_plus_plus_plus = false;
             seen_file_header = true;
+            seen_diff_git = true;
+            in_diff_git = true;
             current_old_path = None;
             current_new_path = None;
+            current_rename_from = None;
+            current_rename_to = None;
             current_diff_paths.clear();
             for raw_p in parse_diff_git_paths(rest) {
                 let norm = normalize_policy_path(&raw_p);
@@ -640,11 +702,21 @@ fn parse_unified_diff(
         {
             expect_plus_plus_plus = false;
             seen_file_header = true;
+            let is_rename = line.starts_with("rename from ");
             let norm = normalize_policy_path(&parse_diff_header_path(rest));
             if !norm.is_empty() {
                 all_touched_paths.insert(norm.clone());
                 deleted_map.entry(norm.clone()).or_insert(false);
-                current_old_path = Some(norm);
+                current_old_path = Some(norm.clone());
+                if is_rename && in_diff_git {
+                    current_rename_from = Some(norm);
+                    record_test_rename(
+                        current_rename_from.as_deref(),
+                        current_rename_to.as_deref(),
+                        deleted_test_file,
+                        deleted_map,
+                    );
+                }
             }
         } else if let Some(rest) = line
             .strip_prefix("rename to ")
@@ -652,12 +724,25 @@ fn parse_unified_diff(
         {
             expect_plus_plus_plus = false;
             seen_file_header = true;
+            let is_rename = line.starts_with("rename to ");
             let norm = normalize_policy_path(&parse_diff_header_path(rest));
             if !norm.is_empty() {
                 all_touched_paths.insert(norm.clone());
                 deleted_map.entry(norm.clone()).or_insert(false);
-                current_new_path = Some(norm);
+                current_new_path = Some(norm.clone());
+                if is_rename && in_diff_git {
+                    current_rename_to = Some(norm);
+                    record_test_rename(
+                        current_rename_from.as_deref(),
+                        current_rename_to.as_deref(),
+                        deleted_test_file,
+                        deleted_map,
+                    );
+                }
             }
+        } else if line == "GIT binary patch" {
+            expect_plus_plus_plus = false;
+            *has_binary_patch = true;
         } else if let Some(rest) = line.strip_prefix("--- ") {
             flush_pending_hunk(
                 hunks,
@@ -1072,9 +1157,12 @@ fn scan_quoted_string(
     rest.len()
 }
 
-fn is_hash_comment(chars: &[char], i: usize, at_line_start: bool) -> bool {
+fn is_hash_comment(chars: &[char], i: usize, at_line_start: bool, is_rust: bool) -> bool {
     if is_rust_attr_start(chars, i) {
         return false;
+    }
+    if is_rust {
+        return i == 0 && chars.get(1) == Some(&'!');
     }
     let prev_is_hws = i
         .checked_sub(1)
@@ -1121,7 +1209,7 @@ fn mask_strings_and_comments(text: &str, is_rust: bool) -> MaskedText {
             at_line_start = false;
             continue;
         }
-        if ch == '#' && is_hash_comment(&chars, i, at_line_start) {
+        if ch == '#' && is_hash_comment(&chars, i, at_line_start, is_rust) {
             next_i = i + scan_line_comment(rest, &mut code, &mut comments);
             at_line_start = false;
             continue;
@@ -3196,5 +3284,222 @@ mod tests {
             "unexpected TEST_ASSERTIONS_REMOVED on Rust PolicyFileDelta .expect() removal: {:?}",
             eval_delta.violations
         );
+    }
+
+    #[test]
+    fn issue_164_blocks_binary_patches_and_closes_rename_preamble_inline_test_and_rust_hash_bypasses()
+     {
+        let engine = PolicyEngine::default();
+        let binary_diff = concat!(
+            "diff --git a/src/secret.rs b/src/secret.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "GIT binary patch\n",
+            "literal 4\n",
+            "LcmZQzU|<5P002M$\n",
+            "\n",
+            "literal 0\n",
+            "HcmV?d00001\n",
+        );
+        let eval_bin_block = engine.evaluate_patch(true, &[], binary_diff, &[]);
+        assert_eq!(eval_bin_block.decision, PolicyDecision::Block);
+        assert_eq!(eval_bin_block.risk_level, RiskLevel::High);
+        assert!(
+            eval_bin_block
+                .violations
+                .contains(&"BINARY_PATCH_BLOCKED".to_string())
+        );
+
+        let no_secret_engine = PolicyEngine {
+            block_secrets: false,
+            ..Default::default()
+        };
+        let eval_bin_review = no_secret_engine.evaluate_patch(true, &[], binary_diff, &[]);
+        assert_eq!(
+            eval_bin_review.decision,
+            PolicyDecision::HumanReviewRequired
+        );
+        assert_eq!(eval_bin_review.risk_level, RiskLevel::High);
+        assert!(
+            eval_bin_review
+                .violations
+                .contains(&"BINARY_PATCH_REQUIRES_REVIEW".to_string())
+        );
+
+        // Literal `GIT binary patch` text inside a normal hunk body must NOT trigger binary patch violation.
+        let literal_bin_text_diff = concat!(
+            "diff --git a/src/doc.rs b/src/doc.rs\n",
+            "--- a/src/doc.rs\n",
+            "+++ b/src/doc.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn f() {}\n",
+            "+const S: &str = \"GIT binary patch\";\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], literal_bin_text_diff, &[])
+                .violations
+                .is_empty()
+        );
+
+        // Pure test-file rename without hunks (`tests/foo.rs` -> `docs/bar.md`) must trigger TEST_ASSERTIONS_REMOVED
+        // and must NOT satisfy TDD gate for modified production code.
+        let tdd_engine = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
+        let pure_test_rename = concat!(
+            "diff --git a/tests/foo.rs b/docs/bar.md\n",
+            "similarity index 100%\n",
+            "rename from tests/foo.rs\n",
+            "rename to docs/bar.md\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn f() -> u32 { 1 }\n",
+            "+pub fn f() -> u32 { 2 }\n",
+        );
+        let eval_rename = tdd_engine.evaluate_patch(true, &[], pure_test_rename, &[]);
+        assert!(
+            eval_rename
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "expected TEST_ASSERTIONS_REMOVED for pure test->doc rename, got {:?}",
+            eval_rename.violations
+        );
+        assert!(
+            eval_rename
+                .violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()),
+            "renamed-away test file must not satisfy TDD gate, got {:?}",
+            eval_rename.violations
+        );
+        assert_eq!(eval_rename.risk_level, RiskLevel::High);
+
+        // Reversed `rename to` before `rename from` inside a `diff --git` block also triggers TEST_ASSERTIONS_REMOVED,
+        // while `rename from`/`rename to` outside `diff --git` does not trigger.
+        let rev_rename = concat!(
+            "diff --git a/tests/rev.rs b/docs/rev.md\n",
+            "rename to docs/rev.md\n",
+            "rename from tests/rev.rs\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], rev_rename, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+        assert!(
+            engine
+                .evaluate_patch(
+                    true,
+                    &[],
+                    "rename from tests/orphan.rs\nrename to docs/orphan.md\n",
+                    &[]
+                )
+                .violations
+                .is_empty()
+        );
+
+        // Test-to-test rename, cross-block partial renames, and copies must NOT falsely trigger.
+        let safe_renames = concat!(
+            "diff --git a/tests/a.rs b/tests/b.rs\n",
+            "rename from tests/a.rs\n",
+            "rename to tests/b.rs\n",
+            "diff --git a/tests/c.rs b/tests/c2.rs\n",
+            "rename from tests/c.rs\n",
+            "diff --git a/src/x.rs b/docs/x.md\n",
+            "rename to docs/x.md\n",
+            "diff --git a/tests/d.rs b/docs/d.md\n",
+            "copy from tests/d.rs\n",
+            "copy to docs/d.md\n",
+            "diff --git a/tests/c1.rs b/docs/c1.md\n",
+            "copy from tests/c1.rs\n",
+            "rename to docs/c1.md\n",
+            "diff --git a/tests/c2.rs b/docs/c2.md\n",
+            "rename from tests/c2.rs\n",
+            "copy to docs/c2.md\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], safe_renames, &[])
+                .violations
+                .is_empty()
+        );
+
+        // Format-patch preamble `+`, `-`, and `rename` lines before `diff --git` must be ignored.
+        let format_patch_preamble = concat!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n",
+            "Subject: [PATCH] spoof test\n",
+            "\n",
+            "+ #[test]\n",
+            "- assert!(fake);\n",
+            "rename from tests/fake.rs\n",
+            "rename to docs/fake.md\n",
+            "---\n",
+            " src/lib.rs | 1 +\n",
+            "\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn a() {}\n",
+            "+pub fn b() {}\n",
+        );
+        let eval_preamble = tdd_engine.evaluate_patch(true, &[], format_patch_preamble, &[]);
+        assert!(
+            !eval_preamble
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "preamble `-` / `rename` must not trigger TEST_ASSERTIONS_REMOVED: {:?}",
+            eval_preamble.violations
+        );
+        assert!(
+            eval_preamble
+                .violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()),
+            "preamble `+ #[test]` must not satisfy TDD gate: {:?}",
+            eval_preamble.violations
+        );
+
+        // Commented-out / stringified / doc / context `#[test]` must NOT satisfy TDD gate.
+        for spoof in [
+            "+pub fn f() {}\n+// #[test]\n",
+            "+pub fn f() {}\n+const S: &str = \"#[test]\";\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n+pub fn f() {}\n #[test]\n fn old() {}\n",
+        ] {
+            let ev = tdd_engine.evaluate_patch(true, &["src/lib.rs".into()], spoof, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()),
+                "spoofed inline test must trigger MISSING_TESTS_FOR_CODE_CHANGE for {spoof:?}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // Rust `#\n[allow(...)]` and `#[expect(...)]` / `#![expect(...)]` must be detected as suppressions.
+        for sup_diff in [
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,3 @@\n+#\n+[allow(dead_code)]\n pub fn f() {}\n",
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n+#[expect(dead_code)]\n pub fn f() {}\n",
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n+#![expect(clippy::all)]\n pub fn f() {}\n",
+        ] {
+            let ev = engine.evaluate_patch(true, &[], sup_diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected LINT_OR_TEST_SUPPRESSION_ADDED for {sup_diff:?}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // Direct `mask_strings_and_comments` checks for Rust shebang vs `#!` later in file vs `#![expect(...)]`.
+        let shebang = mask_strings_and_comments("#!/usr/bin/env rust\nfn f() {}", true);
+        assert_eq!(shebang.code, "                   \nfn f() {}");
+        assert_eq!(shebang.comments, "#!/usr/bin/env rust\n         ");
+        let mid_bang = mask_strings_and_comments("fn f() {}\n#!\n", true);
+        assert_eq!(mid_bang.code, "fn f() {}\n#!\n");
+        let crate_attr = mask_strings_and_comments("#![expect(dead_code)]\n", true);
+        assert_eq!(crate_attr.code, "#![expect(dead_code)]\n");
     }
 }

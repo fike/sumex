@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const GENESIS_HASH: &str =
@@ -43,6 +43,19 @@ fn parent_dir_to_create(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
+fn commit_append_bytes(
+    file: &mut File,
+    orig_len: u64,
+    write_step: impl FnOnce(&mut File) -> std::io::Result<()>,
+    sync_step: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(err) = write_step(file).and_then(|()| sync_step(file)) {
+        let _ = file.set_len(orig_len);
+        return Err(err);
+    }
+    Ok(())
+}
+
 impl AuditLog {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -55,8 +68,14 @@ impl AuditLog {
             file.lock_shared()?;
             let res = verify_chain_reader(BufReader::new(&file));
             let unlock_res = file.unlock();
-            res?;
+            let (valid, _, _) = res?;
             unlock_res?;
+            if !valid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "audit log failed hash-chain verification",
+                ));
+            }
         }
 
         Ok(Self { path })
@@ -93,6 +112,16 @@ impl AuditLog {
                 ));
             }
 
+            let orig_len = file.metadata()?.len();
+            let prefix = if orig_len > 0 {
+                file.seek(SeekFrom::Start(orig_len - 1))?;
+                let mut last = [0u8; 1];
+                file.read_exact(&mut last)?;
+                if last[0] == b'\n' { "" } else { "\n" }
+            } else {
+                ""
+            };
+
             let seq = (count as u64) + 1;
             let mut entry = AuditEntry {
                 seq,
@@ -112,8 +141,13 @@ impl AuditLog {
             entry.entry_hash = compute_entry_hash(&entry);
 
             let line = serde_json::to_string(&entry).map_err(std::io::Error::other)?;
-            writeln!(file, "{line}")?;
-            file.flush()?;
+            let buf = format!("{prefix}{line}\n");
+            commit_append_bytes(
+                &mut file,
+                orig_len,
+                |f| f.write_all(buf.as_bytes()),
+                |f| f.sync_data(),
+            )?;
             Ok(entry)
         })();
 
@@ -420,5 +454,137 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn issue_164_open_fails_closed_and_append_handles_missing_newline_and_rollback() {
+        let (_dir_guard, dir) = unique_test_dir();
+        let path = dir.join("audit.jsonl");
+
+        // 1. Opening a tampered valid-UTF-8 audit log must fail closed with InvalidData.
+        {
+            let mut log = AuditLog::open(&path).unwrap();
+            log.append(
+                100,
+                sample_actor(),
+                "r1".into(),
+                "repo".into(),
+                "HEAD".into(),
+                "sha256:1".into(),
+                "PASSED".into(),
+                "AUTO_MERGE".into(),
+                "LOW".into(),
+                "sha256:p1".into(),
+            )
+            .unwrap();
+        }
+        let orig_text = std::fs::read_to_string(&path).unwrap();
+        let tampered_path = dir.join("tampered.jsonl");
+        std::fs::write(&tampered_path, orig_text.replacen("r1", "rX", 1)).unwrap();
+        let open_tampered_err = AuditLog::open(&tampered_path).err().unwrap();
+        assert_eq!(open_tampered_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 2. Appending to a valid file missing its trailing `\n` inserts `\n` separator cleanly,
+        //    while appending to a `\n`-terminated file adds no blank lines.
+        let no_nl_path = dir.join("no_nl.jsonl");
+        std::fs::write(&no_nl_path, orig_text.trim_end_matches('\n')).unwrap();
+        let mut no_nl_log = AuditLog::open(&no_nl_path).unwrap();
+        no_nl_log
+            .append(
+                200,
+                sample_actor(),
+                "r2".into(),
+                "repo".into(),
+                "HEAD".into(),
+                "sha256:2".into(),
+                "PASSED".into(),
+                "AUTO_MERGE".into(),
+                "LOW".into(),
+                "sha256:p2".into(),
+            )
+            .unwrap();
+        assert_eq!(AuditLog::verify_chain_at(&no_nl_path).unwrap(), (true, 2));
+
+        let mut nl_log = AuditLog::open(&path).unwrap();
+        nl_log
+            .append(
+                200,
+                sample_actor(),
+                "r2".into(),
+                "repo".into(),
+                "HEAD".into(),
+                "sha256:2".into(),
+                "PASSED".into(),
+                "AUTO_MERGE".into(),
+                "LOW".into(),
+                "sha256:p2".into(),
+            )
+            .unwrap();
+        let nl_raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!nl_raw.contains("\n\n"));
+        assert_eq!(nl_raw.lines().count(), 2);
+
+        // 3. Appending to an empty pre-existing 0-byte file does not prepend `\n`.
+        let empty_path = dir.join("empty.jsonl");
+        std::fs::write(&empty_path, b"").unwrap();
+        let mut empty_log = AuditLog::open(&empty_path).unwrap();
+        empty_log
+            .append(
+                100,
+                sample_actor(),
+                "r_empty".into(),
+                "repo".into(),
+                "HEAD".into(),
+                "sha256:e".into(),
+                "PASSED".into(),
+                "AUTO_MERGE".into(),
+                "LOW".into(),
+                "sha256:pe".into(),
+            )
+            .unwrap();
+        let empty_raw = std::fs::read_to_string(&empty_path).unwrap();
+        assert!(!empty_raw.starts_with('\n'));
+        assert_eq!(empty_raw.lines().count(), 1);
+
+        // 4. Write or sync failure rolls back file length to `orig_len` so chain stays intact.
+        let orig_bytes = std::fs::read(&path).unwrap();
+        let orig_len = orig_bytes.len() as u64;
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let err_write = commit_append_bytes(
+                &mut f,
+                orig_len,
+                |file| {
+                    file.write_all(b"{\"partial\":true")?;
+                    Err(std::io::Error::other("simulated write failure"))
+                },
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err_write.kind(), std::io::ErrorKind::Other);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), orig_bytes);
+
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let err_sync = commit_append_bytes(
+                &mut f,
+                orig_len,
+                |file| file.write_all(b"{\"unflushed\":true}\n"),
+                |_| Err(std::io::Error::other("simulated sync_data failure")),
+            )
+            .unwrap_err();
+            assert_eq!(err_sync.kind(), std::io::ErrorKind::Other);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), orig_bytes);
+        assert_eq!(AuditLog::verify_chain_at(&path).unwrap(), (true, 2));
     }
 }
