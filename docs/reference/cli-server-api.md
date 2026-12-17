@@ -6,11 +6,11 @@ Reference specification for the `sumex` CLI, `deploy/scripts/install.sh` release
 
 ## 1. `sumex` CLI
 
-Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`), `--token <TOKEN>` (`SUMEX_AUTH_TOKEN`), `--grpc-ca-cert <PATH>` (`SUMEX_GRPC_CA_CERT`), `--grpc-tls-cert <PATH>` (`SUMEX_GRPC_TLS_CERT`), `--grpc-tls-key <PATH>` (`SUMEX_GRPC_TLS_KEY`), and `--grpc-tls-domain <NAME>` (`SUMEX_GRPC_TLS_DOMAIN`). When any TLS flag is supplied, plaintext `http://` `--server` URLs are rejected.
+Global flags: `--version` (`-V`), `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`), `--token <TOKEN>` (`SUMEX_AUTH_TOKEN`), `--grpc-ca-cert <PATH>` (`SUMEX_GRPC_CA_CERT`), `--grpc-tls-cert <PATH>` (`SUMEX_GRPC_TLS_CERT`), `--grpc-tls-key <PATH>` (`SUMEX_GRPC_TLS_KEY`), and `--grpc-tls-domain <NAME>` (`SUMEX_GRPC_TLS_DOMAIN`). When any TLS flag is supplied, plaintext `http://` `--server` URLs are rejected.
 
 | Command | Flags / Args | Defaults & Behavior |
 | :--- | :--- | :--- |
-| `sumex init` | `--agents`, `--force` | Creates a starter `.sumex/pipeline.ts` in the current directory. With `--agents`, also installs the 5-skill Sumex Agent Pack, `sumex-ci-architect` subagent, and Streamable HTTP MCP configs (`.agents/`, `.claude/`, `.cursor/`, `.vscode/mcp.json`, `.mcp.json`, `.github/agents/`), preserving existing entries unless `--force` is set |
+| `sumex init` | `--agents`, `--force` | Resolves the Git repository root (`resolve_git_repo_root`, fallback cwd) and creates a starter `.sumex/pipeline.ts` (rejecting symlink escapes). With `--agents`, also installs the 5-skill Sumex Agent Pack, `sumex-ci-architect` subagent, and Streamable HTTP MCP configs (`.agents/`, `.claude/`, `.cursor/`, `.vscode/mcp.json`, `.mcp.json`, `.github/agents/`), preserving existing entries unless `--force` is set |
 | `sumex run` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--tui` | Submits uncommitted `git diff HEAD` plus non-ignored untracked files (`extra_files`, respecting `.gitignore`, `1 MiB`/file & `2 MiB` total caps) over gRPC (`ControlPlane/SubmitPatch`). `--repo-id` defaults to the repository root; `--stage` defaults to `pre_pr` and accepts comma-separated stages or `all` / `*` |
 | `sumex watch` | `--repo-id <REPO_ID>`, `--step <STEP>` *(repeatable)*, `--stage <STAGE>`, `--interval-ms <MS>` | Polls uncommitted `git diff HEAD` and non-ignored untracked files using a SHA-256 digest of `base_commit` + `unified_diff` + `extra_files` and re-runs affected DAG waves automatically (`--stage` defaults to `pre_pr`; `--interval-ms` defaults to `1000` with a `200 ms` floor) |
 | `sumex status <RUN_ID>` | `<RUN_ID>` | Prints run state, latency, step results, and distilled failure diagnostics via `ControlPlane/GetRunStatus` |
@@ -18,7 +18,7 @@ Global flags: `--server <URL>` (`SUMEX_SERVER`, default `http://127.0.0.1:50051`
 
 ### 1.1 Release Installer & Packaging (`deploy/scripts/install.sh` & `package-release.sh`)
 
-Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries. Maintainers produce release tarballs and consolidated `SHA256SUMS` manifests via `./deploy/scripts/package-release.sh v0.1.0 && gh release create v0.1.0 dist/sumex-v0.1.0-* dist/SHA256SUMS --generate-notes`.
+Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries. Maintainers produce release tarballs and consolidated `SHA256SUMS` manifests via `./deploy/scripts/package-release.sh v0.2.0 && gh release create v0.2.0 dist/sumex-v0.2.0-* dist/SHA256SUMS --generate-notes`.
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -72,7 +72,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--cluster-pool` | `SUMEX_CLUSTER_POOL` | `warm` | Remote Pool A worker pool name used when `--runner cluster` or `hybrid` |
 | `--cluster-no-worker-timeout-secs` | `SUMEX_CLUSTER_NO_WORKER_TIMEOUT_SECS` | `600` | Maximum continuous seconds to wait when `0` healthy Pool A workers exist (must be `>= 1`) |
 | `--cluster-queue-timeout-secs` | `SUMEX_CLUSTER_QUEUE_TIMEOUT_SECS` | `1800` | Maximum cumulative seconds a step may wait in the Pool A FIFO queue across retries (must be `>= 1`) |
-| `--control-plane-advertise-url` | `SUMEX_CONTROL_PLANE_ADVERTISE_URL` | `http://<grpc_ip_or_127.0.0.1>:<grpc_port>` | Control Plane gRPC URL advertised to remote workers for `FetchBlobs` |
+| `--control-plane-advertise-url` | `SUMEX_CONTROL_PLANE_ADVERTISE_URL` | `http://...` (or `https://...` when gRPC TLS is configured) | Control Plane gRPC URL advertised to remote workers for `FetchBlobs` |
 | `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods (must be paired with `--k8s-warm-pool`) |
 | `--k8s-namespace` | `SUMEX_K8S_NAMESPACE` | `default` | Kubernetes namespace hosting `SandboxWarmPool` / `SandboxClaim` resources |
 | `--k8s-warm-pool` | `SUMEX_K8S_WARM_POOL` | `None` | `SandboxWarmPool` name for ephemeral Kata microVM execution (`Pool B` / `--runner k8s-sandbox`; must be paired with `--k8s-api-url`) |
@@ -97,7 +97,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--github-dry-run` | `SUMEX_GITHUB_DRY_RUN` | `false` | Log GitHub Commit Status updates without posting to GitHub |
 | `--github-per-step-checks` | `SUMEX_GITHUB_PER_STEP_CHECKS` | `true` | Publish granular `Sumex CI / <step>` Check Runs with console logs (`true` \| `false`) |
 | `--github-details-base-url` | `SUMEX_GITHUB_DETAILS_BASE_URL` | `None` | Optional external base URL attached as `details_url` on GitHub Check Runs |
-| `--github-bot-actor` | `SUMEX_GITHUB_BOT_ACTORS` | `[]` | Repeatable or comma-separated GitHub logins or glob patterns treated as `AGENT` actors alongside `[bot]` and `type=Bot` |
+| `--github-bot-actor` *(alias `--github-agent-actor`)* | `SUMEX_GITHUB_BOT_ACTORS` | `[]` | Repeatable or comma-separated GitHub logins or glob patterns treated as `AGENT` actors alongside `[bot]` and `type=Bot` |
 | `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible base URL (e.g. local vLLM/Ollama) for `evals` gates |
 | `--eval-model` | `SUMEX_EVAL_MODEL` | `default-judge` | Judge model identifier sent to `--eval-endpoint` |
 | `--eval-api-key` | `SUMEX_EVAL_API_KEY` | `None` | Optional Bearer API key for `--eval-endpoint` |
@@ -106,7 +106,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--require-tests-on-src-change` | `SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE` | `false` | Require accompanying test updates or inline tests when production files under `src/` change |
+| `--require-tests-on-src-change` *(alias `--policy-require-tests-on-src-change`)* | `SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE` | `false` | Require accompanying test updates or inline tests when production files under `src/` change |
 | `--policy-block-pipeline-edits-by-agent` | `SUMEX_POLICY_BLOCK_PIPELINE_EDITS_BY_AGENT` | `true` | Enforce `.sumex/` trust separation when patches are authored by `AGENT` actors (`true` \| `false`) |
 | `--policy-detect-reward-hacking` | `SUMEX_POLICY_DETECT_REWARD_HACKING` | `true` | Detect removed test assertions and added lint/test suppressions (`true` \| `false`) |
 | `--policy-block-secrets` | `SUMEX_POLICY_BLOCK_SECRETS` | `true` | Hard-block patches adding credential/secret patterns (`true` \| `false`) |
@@ -120,7 +120,7 @@ Distributed worker node (`crates/sumex-server/src/bin/sumex_worker.rs`) used as 
 | :--- | :--- | :--- | :--- |
 | `--worker-id` | `SUMEX_WORKER_ID` | `$HOSTNAME` or `worker-<ulid>` | Unique worker identifier |
 | `--listen-addr` | `SUMEX_WORKER_LISTEN_ADDR` | `0.0.0.0:50052` | Address bound by `WorkerNodeService` gRPC server |
-| `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http://$POD_IP:<port>` or `http://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` |
+| `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http(s)://$POD_IP:<port>` or `http(s)://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` (`https://` when gRPC TLS is configured) |
 | `--control-plane-url` | `SUMEX_CONTROL_PLANE_URL` | `None` | Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode) |
 | `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token sent to Control Plane (`WorkerRegistryService`) and required on incoming `WorkerNodeService` RPCs |
 | `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on `WorkerNodeService` and peer clients |
@@ -133,7 +133,7 @@ Distributed worker node (`crates/sumex-server/src/bin/sumex_worker.rs`) used as 
 | `--capacity-memory-mb` | `SUMEX_WORKER_CAPACITY_MEMORY_MB` | Cgroup/host RAM (or `max_slots * 2048`) | Advertised memory capacity in MiB for weighted scheduling |
 | `--data-dir` | `SUMEX_WORKER_DATA_DIR` | `.sumex-worker` | Directory for isolated worker L1 CAS blob cache (`L1CasStore`) |
 | `--toolchains-dir` | `SUMEX_WORKER_TOOLCHAINS_DIR` | `<data_dir>/toolchains` | Persistent toolchain cache root directory (`ToolchainCacheLayout`) |
-| `--no-toolchain-cache` | `SUMEX_WORKER_NO_TOOLCHAIN_CACHE` | `false` | Disable automatic `GOCACHE` / `GOMODCACHE` / `MAVEN_OPTS` / `npm_config_cache` injection |
+| `--no-toolchain-cache` | `SUMEX_WORKER_NO_TOOLCHAIN_CACHE` | `false` | Disable automatic `ToolchainCacheLayout` env injection (`GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`) |
 | `--share-cargo-target` | `SUMEX_WORKER_SHARE_CARGO_TARGET` | `false` | Opt-in sharing of `CARGO_TARGET_DIR` across steps executed on this worker |
 | `--heartbeat-secs` | `SUMEX_WORKER_HEARTBEAT_SECS` | `5` | Control Plane heartbeat interval in seconds |
 | `--drain-timeout-secs` | `SUMEX_WORKER_DRAIN_TIMEOUT_SECS` | `30` | Maximum seconds to wait for in-flight steps on `SIGTERM` drain |
@@ -153,7 +153,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | Endpoint | Method | Bearer Auth | Purpose |
 | :--- | :---: | :---: | :--- |
 | `/healthz` | `GET` | No | Liveness probe and service version JSON |
-| `/mcp` | `POST` | Yes | JSON-RPC MCP tool dispatch (`initialize`, `tools/list`, `tools/call`) |
+| `/mcp` | `POST` | Yes | JSON-RPC 2.0 Streamable HTTP dispatch (`protocolVersion: "2025-03-26"`, single or batched requests, `initialize`, `notifications/initialized` -> `202 Accepted`, `ping`, `tools/list`, `tools/call`) |
 | `/mcp` | `GET` | Yes | SSE endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
 | `/audit/verify` | `GET` | Yes | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
 | `/queue` | `GET` | Yes | `SpeculativeMergeQueue` state snapshot (`active`, `merged`, `rejected`; parallel stacked execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
@@ -164,23 +164,22 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/finops` | `GET` | Yes | Persistent Agentic FinOps JSON summary (`?repo_id=<REPO_ID>&since_ms=<UNIX_MS>`): convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups |
 | `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, and `provenance_cas_hash` JSON |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
-| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS GC pass using a 7-day (`604800 s`) retention cutoff |
+| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS GC pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`) |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
 
-Tools are advertised via `tools/list` (`mcp_tool_definitions`) and executed via `tools/call` (`dispatch_tool` in `crates/sumex-server/src/mcp.rs:325-530`):
+Tools are advertised via `tools/list` (`mcp_tool_definitions`) and executed via `tools/call` (`dispatch_tool` in `crates/sumex-server/src/mcp.rs`):
 
 - **`submit_patch`**:
-  - **Advertised `tools/list` `inputSchema` (`mcp.rs:476-504`):** Declares `required: ["repo_id", "base_commit", "unified_diff"]` and properties `repo_id` (`string`), `base_commit` (`string`), `unified_diff` (`string`), `extra_files` (array of `{ path: string, op: "upsert" | "delete", content_utf8?: string }`), `target_steps` (`string[]`), and `stage` (`string`; defaults to `"pre_pr"`, accepts `"post_merge"`, `"post_pr"`, `"release"`, `"scheduled"`, `"eval"`, comma-separated stages, or `"all"` / `"*"`).
-  - **Actual handler behavior (`mcp.rs:327-431`):** Only `repo_id` is strictly enforced (`missing required field: repo_id` if omitted); `base_commit` defaults to `"HEAD"` and `unified_diff` defaults to `""` when omitted; `extra_files[].op` treats any value other than `"delete"` as upsert with `content_utf8` defaulting to `""`. The handler also parses optional **`actor`** (`{ agent_id?: string (default "mcp-agent"), model?: string, session_id?: string, origin_ref?: string }`, always recording `kind: "AGENT"`) and **`speculative_queue`** (`boolean`, default `false`), even though `actor` and `speculative_queue` are not currently listed in `tools/list` `inputSchema`.
-  - **Response (`mcp.rs:419-430`):** Returns `run_id`, `state`, `virtual_tree_hash`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `eval_verdicts`, `diagnostics_available` (`boolean`), and `inline_diagnostics`.
+  - **Advertised `tools/list` `inputSchema`:** Declares `required: ["repo_id", "base_commit", "unified_diff"]` and properties `repo_id` (`string`), `base_commit` (`string`), `unified_diff` (`string`), `extra_files` (array of `{ path: string, op: "upsert" | "delete", content_utf8?: string, mode?: integer }`), `actor` (`{ agent_id?: string, model?: string, session_id?: string, origin_ref?: string }`), `speculative_queue` (`boolean`, default `false`), `target_steps` (`string[]`), and `stage` (`string`; defaults to `"pre_pr"`, accepts `"post_merge"`, `"post_pr"`, `"release"`, `"scheduled"`, `"eval"`, comma-separated stages, or `"all"` / `"*"`).
+  - **Handler validation:** Only `repo_id` is strictly required at runtime (`base_commit` defaults to `"HEAD"`, `unified_diff` defaults to `""`, `extra_files[].op` strictly enforces `"upsert"` or `"delete"`, `extra_files[].mode` preserves Unix executable permissions, and `actor` always records `kind: "AGENT"`). Rejects `GIT binary patch` and symlink escapes.
+  - **Response:** Returns `run_id`, `state`, `virtual_tree_hash`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `eval_verdicts`, `diagnostics_available` (`boolean`), and `inline_diagnostics`.
 - **`get_run_status`**:
-  - **Input (`mcp.rs:506-515`):** `required: ["run_id"]` (`string`).
-  - **Response (`mcp.rs:432-449`):** Returns `run_id`, `state`, `patch_to_feedback_ms`, `policy`, `steps`, and `diagnostics_available`.
+  - **Input:** `required: ["run_id"]` (`string`).
+  - **Response:** Returns `run_id`, `state`, `patch_to_feedback_ms`, `policy`, `steps`, and `diagnostics_available`.
 - **`get_distilled_diagnostics`**:
-  - **Advertised `tools/list` `inputSchema` (`mcp.rs:517-528`):** `required: ["run_id"]` and properties `run_id` (`string`), `step_id` (`string`), and `max_diagnostics` (`integer`, default `10`).
-  - **Actual handler behavior (`mcp.rs:451-468`):** Requires `run_id` and filters stored step diagnostics by optional `step_id`. In `v0.1.0`, `dispatch_tool` does **not** read or apply the `max_diagnostics` argument (`SumexEngine` caps diagnostics per step to `10` at distillation time in `crates/sumex-server/src/engine.rs:561`; honoring MCP `max_diagnostics` and `max_tokens` is tracked in [`#68`](https://github.com/fike/sumex/issues/68)).
-  - **Response (`mcp.rs:467`):** Returns `{ run_id, diagnostics }`.
+  - **Input:** `required: ["run_id"]` (`string`), optional `step_id` (`string`), and optional `max_diagnostics` (`integer >= 0`, default `10`).
+  - **Behavior:** Filters stored diagnostics by optional `step_id`, enforces `max_diagnostics` across returned steps, increments `truncated_count` for dropped entries, and returns `{ run_id, diagnostics }`.
 - **`get_finops`**:
   - **Input (`mcp.rs`):** Optional `repo_id` (`string`) and `since_ms` (`integer >= 0`).
   - **Response:** Returns persistent `FinOpsSummary` JSON (`total_runs`, `passed_runs`, `failed_runs`, `blocked_runs`, `total_sessions`, `converged_sessions`, `abandoned_sessions`, `abandonment_rate`, `avg_convergence_loops`, `total_tokens_saved`, `total_compute_vcpu_ms`, `avg_patch_to_feedback_ms`, `cache_hits_exact`, `cache_hits_ast`, `cache_misses`, `by_repo`, `by_agent`).
@@ -198,12 +197,13 @@ Tools are advertised via `tools/list` (`mcp_tool_definitions`) and executed via 
 Sumex enforces deterministic governance before DAG dispatch and records tamper-evident artifacts after execution:
 
 - **Pre-Execution (`PolicyEngine::evaluate_patch`):**
-  - **Stage 1 — Secret Leak Hard Block:** Blocks diffs and upserted `extra_files` adding cloud access keys, GitHub personal access tokens, private key PEM headers, or API tokens before any step executes (`PolicyDecision::Block`).
+  - **Stage 1 — Secret Leak Hard Block:** Blocks diffs and upserted `extra_files` adding cloud access keys, GitHub personal access tokens, private key PEM headers, or API tokens before any step executes (`PolicyDecision::Block`), and rejects `GIT binary patch` diffs.
   - **Stage 1 — Trust Separation:** Edits inside `.sumex/` submitted by an AI agent (`mcp`, `--github-bot-actor`, `[bot]`, or `type=Bot`) elevate risk to `High` and require `HumanReviewRequired`.
   - **Stage 1 — Test Integrity Delta & Opt-in TDD Gate:** Removing test assertions (via `unified_diff`, overwriting `extra_files` relative to `base_commit`, or deleting test files) or adding compiler/linter suppression or ignored-test directives escalates decisions to `HumanReviewRequired`. An optional `--require-tests-on-src-change` (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE`) TDD gate flags production code changes under `src/` without accompanying test updates.
-  - **Stage 2 — Blast Radius Scoring:** Scores normalized, deduplicated touched path count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`, configurable via `--policy-sensitive-path-prefix`) prior to execution, driving `RiskLevel::High` routing to single-use Pool B microVMs and `HumanReviewRequired`.
-- **Post-Execution Scrubbing & Attestation:**
+  - **Stage 2 — Blast Radius Scoring:** Scores normalized, deduplicated touched path count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`, configurable via `--policy-sensitive-path-prefix`) prior to execution, elevating `AutoMerge` to `Medium` / `HumanReviewRequired` at `blast_radius_score >= 0.5` while Stage 1 violations (`RiskLevel::High`) route to single-use Pool B microVMs.
+- **Post-Execution Scrubbing, Checks & Attestation:**
   - `SecretVault` scrubs registered secret values (`--secrets-file` and `SUMEX_SECRET_*`) plus credential patterns from stdout/stderr before persisting logs to CAS, distilling diagnostics, or posting GitHub Check Runs.
+  - GitHub integration decouples `Sumex CI` (execution outcome + hard-block status) from `Sumex Policy` (governance verdict: `success`, `action_required` for `HumanReviewRequired`, `failure` for `Block`).
   - Emits an unsigned, content-addressed **in-toto v1 / SLSA Provenance v1.0** (`https://slsa.dev/provenance/v1`) JSON statement into CAS (`#70` tracks optional DSSE / Cosign signing) and appends SHA-256 hash-chained entries to `audit.jsonl` (verifiable via `GET /audit/verify`).
 
 *(Note on Policy & Telemetry Scope: [`#64`](https://github.com/fike/sumex/issues/64) landed `PolicyEngine` scanning of `extra_files` contents and outbound GitHub PR `git diff <base_sha>...<head_sha>` + bot/agent actor detection; [`#65`](https://github.com/fike/sumex/issues/65) wired `opentelemetry_sdk::metrics::SdkMeterProvider` with optional OTLP HTTP/protobuf export (`--otlp-endpoint`), `/metrics`, `/finops`, and persistent SQLite FinOps/`eval_verdicts` storage. See [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).)*

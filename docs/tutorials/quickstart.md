@@ -59,7 +59,7 @@ sumex-server \
 
 ```bash
 curl -s http://127.0.0.1:8080/healthz
-# {"service":"sumex-server","status":"ok","version":"0.1.0"}
+# {"service":"sumex-server","status":"ok","version":"0.2.0"}
 ```
 
 ---

@@ -2,13 +2,13 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This guide defines the operational release gate for Sumex release candidates (starting with `v0.1.0-rc.1`), explains how Sumex cross-checks GitHub Actions OpenSSF Scorecard telemetry against local snapshots (`run-scorecard.sh --compare-api`), summarizes the thin macOS Darwin smoke workflow (`.github/workflows/macos-smoke.yml`), and tracks readiness for the **OpenSSF Best Practices Badge** (`bestpractices.dev`).
+This guide defines the operational release gate for Sumex releases (starting with `v0.2.0`), explains how Sumex cross-checks GitHub Actions OpenSSF Scorecard telemetry against local snapshots (`run-scorecard.sh --compare-api`), summarizes the tag/dispatch macOS Darwin smoke workflow (`.github/workflows/macos-smoke.yml`), and tracks readiness for the **OpenSSF Best Practices Badge** (`bestpractices.dev`).
 
 See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), the [CLI, Control Plane, Worker & Policy Reference](../reference/cli-server-api.md), the [Security Threat Model (STRIDE)](../security/threat-model.md), the [Security Assurance Case & Requirements](../security/assurance-case.md), and the [Glossary of Sumex Terms](../reference/glossary.md) for architectural context.
 
 ---
 
-## 1. Pre-Release Verification Gate (`v0.1.0-rc.1`)
+## 1. Pre-Release Verification Gate (`v0.2.0`)
 
 Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`), verify all workspace, security, packaging, and documentation gates from a clean `main` checkout:
 
@@ -24,8 +24,9 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
 
    ```bash
    cargo llvm-cov --workspace --summary-only --fail-under-lines 80
-   cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30
-   cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30
+   cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30
+   cargo mutants -p sumex-core --no-shuffle -j 4 --timeout 30
+   ./deploy/scripts/run-mutants-diff.sh
    ```
 
 3. **AppSec, Secrets & Supply-Chain License Hygiene:**
@@ -41,7 +42,7 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
 
    ```bash
    ./deploy/scripts/lint-scripts.sh
-   actionlint
+   ./deploy/scripts/lint-scripts.sh --actions
    ./deploy/scripts/test-site-build.sh
    ./deploy/scripts/test-sync-agents.sh
    ./deploy/scripts/test-helm-sdk.sh
@@ -49,19 +50,20 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
    ./deploy/scripts/test-docker-compose.sh --static-only
    ./deploy/scripts/test-scorecard-compare.sh
    ./deploy/scripts/test-mutants-diff.sh
+   ./deploy/scripts/test-cross-build.sh
    ./deploy/scripts/test-install.sh
    ```
 
 5. **Release Archive Packaging & Tag Verification:**
 
    ```bash
-   ./deploy/scripts/package-release.sh v0.1.0-rc.1
+   ./deploy/scripts/package-release.sh v0.2.0
    (cd dist && sha256sum -c SHA256SUMS)
    ```
 
    - Update `CHANGELOG.md` and ensure every commit in the release window is DCO-signed (`git commit -s`) and linked to an English GitHub Issue (`Closes #<id>` or `Refs #<id>`).
-   - Create a signed annotated tag (`git tag -s v0.1.0-rc.1 -m "Release v0.1.0-rc.1"`) and push it to trigger both the Sumex `release` stage (`package-release-verify`) and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
-   - Attach the Linux and macOS archives alongside consolidated `SHA256SUMS` to the GitHub Release (marking `rc.1` as a pre-release).
+   - Create a signed annotated tag (`git tag -s v0.2.0 -m "Release v0.2.0"`) and push it to trigger both the Sumex `release` stage (`package-release-verify`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
+   - Attach the Linux and macOS archives alongside consolidated `SHA256SUMS` to the GitHub Release.
 
 ---
 
@@ -91,7 +93,7 @@ With `--compare-api` (or `SCORECARD_COMPARE_API=1`), `run-scorecard.sh` fetches 
 
 1. **Publication Freshness (`<= 14` days):** Fails if the published API `date` is older than `--max-age-days` (`14` days by default) or if API JSON is missing/unreachable.
 2. **Local vs. API Parity:** Fails if any evaluated local check diverges from the published API score (`abs(local - api) >= 1`), except for the documented `License` `9/10` (local) vs. `10/10` (API) variance.
-3. **API-Only Governance Baseline:** Evaluates `Maintained` (hard floor `1/10`, target `>= 8/10`), `Branch-Protection` (target `>= 6/10`), `CI-Tests` (target `>= 5/10`), `CII-Best-Practices` (target `>= 5/10`), `Code-Review` (target `>= 5/10`), and `Signed-Releases` (target `>= 8/10`, tracked in [`#70`](https://github.com/fike/sumex/issues/70)). Checks below target emit `[WARN]` in scheduled runs and hard-fail when `--strict-api` (`SCORECARD_STRICT_API=1`) is passed during release readiness audits.
+3. **API-Only Governance Baseline:** Evaluates `Maintained` (hard floor `1/10` once the repo is `>= 90` days old, target `>= 8/10`; `< 90`-day repositories warn cleanly when `Maintained == 0`), `Packaging` (expected `10` vs `-1` drift warns cleanly until the first release workflow run publishes assets), `Branch-Protection` (target `>= 6/10`), `CI-Tests` (target `>= 5/10`), `CII-Best-Practices` (target `>= 5/10`), `Code-Review` (target `>= 5/10`), and `Signed-Releases` (target `>= 8/10`, tracked in [`#70`](https://github.com/fike/sumex/issues/70)). Checks below target emit `[WARN]` in scheduled runs and hard-fail when `--strict-api` (`SCORECARD_STRICT_API=1`) is passed during release readiness audits.
 
 ### Common Modes & Divergence Triage
 
@@ -99,16 +101,16 @@ With `--compare-api` (or `SCORECARD_COMPARE_API=1`), `run-scorecard.sh` fetches 
 # 1. Run local check + API comparison (default scheduled gate)
 ./deploy/scripts/run-scorecard.sh --compare-api
 
-# 2. Enforce strict API-only governance targets prior to tagging rc.1 / v0.1.0
+# 2. Enforce strict API-only governance targets prior to tagging v0.2.0
 ./deploy/scripts/run-scorecard.sh --compare-api --strict-api
 
 # 3. Run full GitHub API mode locally using GITHUB_AUTH_TOKEN
 GITHUB_AUTH_TOKEN="$(gh auth token)" ./deploy/scripts/run-scorecard.sh --repo=github.com/fike/sumex --compare-api
 
-# 5. Run PR-safe offline Scorecard gate (used by ossf-scorecard-pr on workflow/deploy PRs)
+# 4. Run PR-safe offline Scorecard gate (used by ossf-scorecard-pr on workflow/deploy PRs)
 ./deploy/scripts/run-scorecard.sh --local-only --offline
 
-# 6. Run deterministic offline regression tests (no Docker or network required)
+# 5. Run deterministic offline regression tests (no Docker or network required)
 ./deploy/scripts/test-scorecard-compare.sh
 ```
 
@@ -125,7 +127,7 @@ GITHUB_AUTH_TOKEN="$(gh auth token)" ./deploy/scripts/run-scorecard.sh --repo=gi
 
 Sumex executes Linux CI/CD inside self-hosted Linux containers and Kata microVMs, while [`.github/workflows/macos-smoke.yml`](https://github.com/fike/sumex/blob/main/.github/workflows/macos-smoke.yml) provides minimal Darwin verification on `macos-15`:
 
-- **Minimal Trigger Surface:** Runs only on `push` tags matching `v*`, manual `workflow_dispatch`, and `pull_request` events touching `crates/sumex-cli/**`, `deploy/scripts/install.sh`, `deploy/scripts/package-release.sh`, `deploy/scripts/test-install.sh`, or `.github/workflows/macos-smoke.yml`.
+- **Minimal Trigger Surface:** Runs only on `push` tags matching `v*` and manual `workflow_dispatch` (PR-time Linux CLI/package/target cross-compile verification runs in Sumex's `verify-cross-build` step via `./deploy/scripts/cross-build.sh` and `./deploy/scripts/test-cross-build.sh`).
 - **Zero Secrets & Least Privilege:** Enforces top-level `permissions: {}`, job-level `permissions: { contents: read }`, zero `secrets.*`, and only SHA-pinned `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1` (`persist-credentials: false`).
 - **Checks Executed on `macos-15`:**
   1. macOS `/bin/bash` (Bash 3.2) syntax validation (`/bin/bash -n deploy/scripts/install.sh`).
@@ -138,7 +140,7 @@ Sumex executes Linux CI/CD inside self-hosted Linux containers and Kata microVMs
 
 ## 4. OpenSSF Best Practices Badge Checklist (`bestpractices.dev`)
 
-Use this checklist before registering or updating `fike/sumex` at [bestpractices.dev](https://www.bestpractices.dev/) (`CII-Best-Practices`) and before promoting `v0.1.0-rc.1`:
+Use this checklist before registering or updating `fike/sumex` at [bestpractices.dev](https://www.bestpractices.dev/) (`CII-Best-Practices`) and before cutting `v0.2.0`:
 
 ### Basics, Licensing & Governance
 
@@ -162,5 +164,5 @@ Use this checklist before registering or updating `fike/sumex` at [bestpractices
 
 - [x] **Automated Test & Coverage Floor:** `cargo test --workspace --locked` and `>= 80%` line coverage (`cargo llvm-cov`).
 - [x] **Mutation & Anti-Reward-Hacking Gates:** `cargo mutants` (`0` surviving mutants on `sumex-policy` and `sumex-core`) plus `PolicyEngine` *Test Integrity Delta* and `.sumex/` trust separation.
-- [x] **Static Analysis & Supply-Chain Scanning:** `cargo clippy --workspace --all-targets -- -D warnings`, `uirapia scan .`, `cargo audit`, `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `./deploy/scripts/run-scorecard.sh --compare-api`.
+- [x] **Static Analysis & Supply-Chain Scanning:** `cargo clippy --workspace --all-targets -- -D warnings`, `uirapia scan .`, `./deploy/scripts/audit-rustsec.sh`, `./deploy/scripts/check-cargo-deny.sh`, `./deploy/scripts/verify-infra-policies.sh`, `./deploy/scripts/lint-scripts.sh --actions`, `./deploy/scripts/run-fuzz.sh --smoke`, `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `./deploy/scripts/run-scorecard.sh --compare-api`.
 - [ ] **Badge Enrollment (`bestpractices.dev`):** Submit/update `https://github.com/fike/sumex` on `bestpractices.dev`, publish the badge ID/status, and confirm `CII-Best-Practices >= 5/10` in `./deploy/scripts/run-scorecard.sh --compare-api --strict-api`.

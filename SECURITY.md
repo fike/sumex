@@ -8,7 +8,7 @@ Sumex executes untrusted build/test workloads, evaluates TypeScript pipelines, s
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` / `main` | Yes |
+| `0.2.x` / `main` | Yes |
 
 ## Coordinated Vulnerability Disclosure (CVD)
 
