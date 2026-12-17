@@ -5,13 +5,6 @@ on:
   push:
     tags:
       - 'v*'
-  pull_request:
-    paths:
-      - 'crates/sumex-cli/**'
-      - 'deploy/scripts/install.sh'
-      - 'deploy/scripts/package-release.sh'
-      - 'deploy/scripts/test-install.sh'
-      - '.github/workflows/macos-smoke.yml'
   workflow_dispatch:
 
 concurrency:
