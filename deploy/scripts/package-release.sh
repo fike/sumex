@@ -45,17 +45,28 @@ if [[ "$TARGET" == "$HOST_TARGET" ]]; then
   "${STAGE_DIR}/sumex-worker" --help >/dev/null
 fi
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    LC_ALL=C sha256sum "$@"
+  elif command -v shasum >/dev/null 2>&1; then
+    LC_ALL=C shasum -a 256 "$@"
+  else
+    echo "error: neither sha256sum nor shasum is installed" >&2
+    exit 1
+  fi
+}
+
 tar -C "$DIST_DIR" -czf "$TARBALL" "$STAGE_NAME"
 (
   cd "$DIST_DIR"
-  sha256sum "${STAGE_NAME}.tar.gz" > "$(basename "$SHA_FILE")"
+  sha256_file "${STAGE_NAME}.tar.gz" > "$(basename "$SHA_FILE")"
   shopt -s nullglob
   archives=("sumex-${TAG_VERSION}-"*.tar.gz)
   if [[ ${#archives[@]} -eq 0 ]]; then
     echo "error: no packaged archives found for ${TAG_VERSION}" >&2
     exit 1
   fi
-  LC_ALL=C sha256sum "${archives[@]}" | LC_ALL=C sort -k2 > "$(basename "$SUMS_FILE")"
+  sha256_file "${archives[@]}" | LC_ALL=C sort -k2 > "$(basename "$SUMS_FILE")"
 )
 rm -rf "$STAGE_DIR"
 

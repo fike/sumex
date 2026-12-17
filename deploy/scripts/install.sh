@@ -187,6 +187,15 @@ resolve_binaries() {
   printf '%s\n' "${bins[@]}" | awk '!seen[$0]++'
 }
 
+validate_identifier() {
+  local label="$1"
+  local value="$2"
+  if [[ -z "$value" || "$value" == *"/"* || "$value" == *".."* || "$value" =~ [[:space:]] || ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+    echo "error: invalid ${label} '${value}' (must not contain '/', '..', whitespace, or unsafe characters)" >&2
+    exit 1
+  fi
+}
+
 if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   echo "error: invalid --repo '$REPO' (expected owner/repo)" >&2
   exit 1
@@ -196,6 +205,7 @@ HOST_TARGET="$(detect_target)"
 if [[ -z "$TARGET" ]]; then
   TARGET="$HOST_TARGET"
 fi
+validate_identifier "--target" "$TARGET"
 
 if [[ -z "$INSTALL_DIR" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -219,6 +229,7 @@ if [[ ${#BINARIES[@]} -eq 0 ]]; then
   exit 1
 fi
 
+validate_identifier "--version" "$VERSION"
 if [[ -n "$BASE_URL" ]]; then
   validate_url "$BASE_URL"
   if [[ "$VERSION" == "latest" ]]; then
@@ -226,6 +237,7 @@ if [[ -n "$BASE_URL" ]]; then
     exit 1
   fi
   VERSION="v${VERSION#v}"
+  validate_identifier "--version" "$VERSION"
   EFFECTIVE_BASE_URL="${BASE_URL%/}"
 else
   if [[ "$VERSION" == "latest" ]]; then
@@ -234,13 +246,23 @@ else
       exit 1
     fi
     LATEST_JSON="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/${REPO}/releases/latest")"
-    VERSION="$(printf '%s\n' "$LATEST_JSON" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    VERSION="$(awk '
+      !found && match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"/) {
+        tag = substr($0, RSTART, RLENGTH)
+        sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag)
+        sub(/"$/, "", tag)
+        found = 1
+      }
+      END { if (found) print tag }
+    ' <<< "$LATEST_JSON")"
     if [[ -z "$VERSION" ]]; then
       echo "error: could not determine latest release tag from GitHub API for ${REPO}" >&2
       exit 1
     fi
+    validate_identifier "resolved release tag" "$VERSION"
   else
     VERSION="v${VERSION#v}"
+    validate_identifier "--version" "$VERSION"
   fi
   EFFECTIVE_BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi

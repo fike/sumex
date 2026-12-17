@@ -36,6 +36,8 @@ jobs:
         run: |
           /bin/bash --version
           /bin/bash -n deploy/scripts/install.sh
+          /bin/bash -n deploy/scripts/package-release.sh
+          /bin/bash -n deploy/scripts/test-install.sh
 
       - name: Verify Rust (>= 1.98) and build prerequisites via rustup
         run: |
@@ -86,7 +88,7 @@ jobs:
         run: GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli
 
       - name: Run release installer and packaging E2E checks
-        run: ./deploy/scripts/test-install.sh
+        run: /bin/bash ./deploy/scripts/test-install.sh
 
       - name: Run release binary smoke check
         run: |
