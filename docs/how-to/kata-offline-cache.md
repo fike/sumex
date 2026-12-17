@@ -6,6 +6,9 @@ Zero-trust **Pool B** Kata microVM Pods (`kataPool.enabled=true`) execute untrus
 
 See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), [Docker Compose, Multi-Tier Kubernetes & Helm](./distributed-kubernetes.md), and the [Glossary of Sumex Terms](../reference/glossary.md) for background on `Pool B` and `L1 CAS`.
 
+> [!NOTE]
+> **Prerequisites:** Assumes an active Kubernetes cluster with `kataPool.enabled=true` (`SandboxWarmPool` / `SandboxClaim` CRDs and `RuntimeClass: kata-clh-runtime-rs`), plus `./deploy/scripts/hydrate-cargo-cache.sh` run on a connected build host to populate a deterministic offline Cargo tree.
+
 ---
 
 ## 1. How `kataPool.offlineCache` Works Inside Kata Pods
@@ -56,9 +59,20 @@ helm upgrade --install sumex ./deploy/helm/sumex \
 
 ### Pattern 2 — Kubernetes OCI `ImageVolume` (`KEP-4639`)
 
-On Kubernetes clusters supporting OCI Image Volumes, bake the hydrated `CARGO_HOME` tree (created via `hydrate-cargo-cache.sh --cargo-home /cache/cargo`) into an immutable OCI artifact and let kubelet pull and cache it locally on every node—eliminating `RWX` storage dependencies completely:
+On Kubernetes `>= 1.31` clusters with the `ImageVolume` feature gate enabled (`--feature-gates=ImageVolume=true`, beta by default in Kubernetes `1.33+`), bake the hydrated `CARGO_HOME` tree (created via `./deploy/scripts/hydrate-cargo-cache.sh --cargo-home ./cargo-cache`) into an immutable OCI artifact so `kubelet` pulls and caches it per node—eliminating `RWX` storage dependencies completely.
+
+Package `./cargo-cache` as a minimal read-only OCI image (chart default mounts at `/var/cache/sumex-offline`):
+
+```dockerfile
+# Dockerfile.cargo-cache
+FROM scratch
+COPY ./cargo-cache /
+```
 
 ```bash
+docker build -f Dockerfile.cargo-cache -t ghcr.io/your-org/sumex-cargo-cache:v1.0.0 .
+docker push ghcr.io/your-org/sumex-cargo-cache:v1.0.0
+
 helm upgrade --install sumex ./deploy/helm/sumex \
   --namespace sumex-system \
   --set controlPlane.runner=cluster \

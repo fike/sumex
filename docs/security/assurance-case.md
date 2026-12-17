@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This document defines Sumex's **Security Assurance Case**, clarifying what operators, contributors, and AI Code Agents can and cannot expect from Sumex, mapping trust boundaries, and documenting how architectural isolation and policy controls mitigate common weakness classes. It complements the [Sumex Threat Model (STRIDE)](./threat-model.md).
+This document defines Sumex's **Security Assurance Case**, clarifying what operators, contributors, and AI Code Agents can and cannot expect from Sumex, mapping trust boundaries, and documenting how architectural isolation and policy controls mitigate common weakness classes. It complements the [Sumex Threat Model (STRIDE)](./threat-model.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md), [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md), and [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
 
 ## 1. Security Requirements & User Expectations
 
@@ -14,7 +14,8 @@ This document defines Sumex's **Security Assurance Case**, clarifying what opera
 5. **Zero-Inbound GitHub Integration:** GitHub App polling (`GitHubPoller`) initiates outbound HTTPS polling (`ETag` / `If-None-Match`) without requiring inbound webhook endpoints exposed to the public internet.
 
 ### What Users Cannot Expect (Scope Limits)
-- **Container vs. Hardware-VM Boundaries on Tier-0 / Pool A:** Local `OverlayIsolatedRunner` and warm Pool A workers trade fast shared-toolchain incremental builds (`CARGO_TARGET_DIR`, L1 CAS) for shared host/pod kernel namespaces; fully untrusted code requires `FirecrackerRunner` or Kata `Pool B` (`isolation: "ephemeral_vm"` / `RiskLevel::High`).
+- **Container vs. Hardware-VM Boundaries on Tier-0 / Pool A:** Local `overlay` isolation and warm Pool A workers trade fast shared-toolchain incremental builds (`CARGO_TARGET_DIR`, L1 CAS) for shared host/pod kernel namespaces; fully untrusted code requires host KVM `firecracker` microVMs or Kubernetes Kata `Pool B` (`isolation: "ephemeral_vm"` / `"HIGH"` risk routing).
+- **Pool B Silent Fallback to Pool A When Unconfigured:** In `--runner cluster` or `hybrid` modes, if `--k8s-warm-pool` / `--k8s-api-url` (`kataPool.enabled=true` in Helm) is omitted, `"HIGH"` risk diffs, `release` stages, and `isolation: "ephemeral_vm"` steps **silently fall back** to warm Pool A workers rather than failing closed. Deploy with `--k8s-warm-pool` + `--k8s-api-url` configured (or `--runner k8s-sandbox` to fail closed if Pool B is unavailable).
 - **Compromised Host Kernel or GitHub App Key Custody:** Sumex assumes the Control Plane host kernel, Kubernetes control plane, and operator-provisioned secret files (`~/.config/sumex/github-app.pem`, K8s Secrets) are protected by the host administrator.
 
 ## 2. Trust Boundaries & Data Flow

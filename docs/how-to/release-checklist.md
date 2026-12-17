@@ -4,6 +4,9 @@
 
 This guide defines the operational release gate for Sumex releases (starting with `v0.2.0`), explains how Sumex cross-checks GitHub Actions OpenSSF Scorecard telemetry against local snapshots (`run-scorecard.sh --compare-api`), summarizes the tag/dispatch macOS Darwin smoke workflow (`.github/workflows/macos-smoke.yml`), and tracks readiness for the **OpenSSF Best Practices Badge** (`bestpractices.dev`).
 
+> [!NOTE]
+> **Audience: Sumex Core Maintainers** — This checklist covers release signing, supply-chain gates, and artifact publication for Sumex itself. If you are deploying Sumex for your own repositories, start with the [Quickstart](../tutorials/quickstart.md) and [Self-Hosted GitHub App CI/CD & AI Agent MCP Setup](./github-dogfood-agents.md).
+
 See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), the [CLI, Control Plane, Worker & Policy Reference](../reference/cli-server-api.md), the [Security Threat Model (STRIDE)](../security/threat-model.md), the [Security Assurance Case & Requirements](../security/assurance-case.md), and the [Glossary of Sumex Terms](../reference/glossary.md) for architectural context.
 
 ---
