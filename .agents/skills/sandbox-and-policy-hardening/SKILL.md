@@ -16,7 +16,7 @@ Use this procedure when touching `crates/sumex-dsl`, `crates/sumex-policy`, `cra
    - Reject path traversal (`..`), absolute paths, and symlink escapes in `unified_diff` hunks, extra files, tar extraction, and `StepSpec` `workdir`/`inputs`/`outputs`.
    - Maintain single-pass `WorkspaceFileIndex` scanning so SHA-256 and `tree-sitter` AST digests are computed at most once per file per run.
 3. **`sumex-runner` (`local`, `overlay`, `firecracker`):**
-   - Execute steps via explicit `Command` argument vectors (never `sh -c`), clear inherited environment variables, inject only `env_allowlist` + vaulted secrets, and enforce step `timeout_ms`.
+   - Execute steps via explicit `Command` argument vectors (`command` or `commands`, never `sh -c`), clear inherited environment variables, allow only minimal runner defaults + `ToolchainCacheLayout` + `env_allowlist` + non-denied static `step.env` (blocking `SUMEX_SECRET_*`, secrets, and `LD_*`/`DYLD_*` dynamic-linker vars), enforce `cap-std` workspace confinement, and enforce step `timeout_ms`. Note: `SecretVault` stays strictly redaction-only on the Control Plane and never injects secrets into step environments.
 4. **`sumex-policy` (`PolicyEngine`, `SecretVault`, `AuditLog`, `SlsaStatement`):**
    - Preserve Stage 1 hard-blocks (`PolicyDecision::Block` on leaked credentials), `.sumex/` trust separation (`PIPELINE_MODIFIED_BY_AGENT` -> `HumanReviewRequired`), and *Test Integrity Delta* detection.
    - Redact every vaulted secret and Git token from logs, diagnostics, and GitHub comments/check-runs before persistence or transmission.
@@ -27,6 +27,6 @@ Use this procedure when touching `crates/sumex-dsl`, `crates/sumex-policy`, `cra
 2. Run unit and integration tests:
    `cargo test --workspace`
 3. Run mutation testing and inspect any surviving mutant until `0` survive:
-   `cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30`
-   `cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30`
+   `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
+   `cargo mutants -p sumex-core --no-shuffle -j 4 --timeout 30`
 4. Run `uirapia scan .` to confirm `0` SAST/secret findings.

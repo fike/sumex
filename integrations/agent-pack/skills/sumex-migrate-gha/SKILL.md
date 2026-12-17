@@ -20,7 +20,7 @@ sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
 
 ## 2. Refine the Imported `.sumex/pipeline.ts`
 
-1. **Eliminate Shell Wrappers:** If a multi-line `run:` block was imported as a shell invocation, split it into discrete `step(...)` nodes with explicit argument arrays (`command: ["prog", "arg1", "arg2"]`) linked via `depends_on`, or invoke a versioned repository script (`./deploy/scripts/...`).
+1. **Eliminate Shell Wrappers:** If a multi-line `run:` block was imported as a shell invocation, replace it with `commands: [["prog1", ...], ["prog2", ...]]` and declarative static `env: Record<string, string>` (avoiding `["sh", "-c", ...]`), split discrete phases across `step(...)` nodes linked via `depends_on`, or invoke a versioned repository script (`./deploy/scripts/...`).
 2. **Map Lifecycle Stages (`stage`):**
    - Pull request & default validation -> `"pre_pr"` (default)
    - Main branch deployment / Pages publish -> `"post_merge"` (set `cache_policy: "disabled"`)

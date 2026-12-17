@@ -14,8 +14,8 @@ Never dump thousands of lines of raw compiler output into context when `sumex-di
 
 1. Call MCP **`get_distilled_diagnostics`** with `{"run_id": "<run_id>", "step_id": "<failed_step>", "max_diagnostics": 10}` (or run `sumex status <run_id>`).
 2. Read each `DistilledDiagnostic` entry:
-   - `file`, `line`, `column`, `severity`, `code`, `message`, and surrounding `context_snippet` (extracted automatically for `cargo`/`rustc`, `tsc`, `pytest`/`ruff`/`mypy`, `go`, and `generic` outputs);
-   - Check `flakiness` telemetry (`retry_count`, `flaky_detected`) to distinguish transient test failures from deterministic regressions.
+   - `file`, `line`, `column`, `severity`, `code`, `message`, and `ast_context` (`{ enclosing_symbol, snippet }`, extracted automatically for `cargo`/`rustc`, `tsc`, `pytest`/`ruff`/`mypy`, `go`, `sarif`, and `generic` outputs);
+   - Check `flakiness` telemetry (`reexecutions`, `flaky_detected`) to distinguish transient test failures from deterministic regressions.
 3. Only inspect the `raw_log_cas_hash` blob via `/runs/<run_id>` if `truncated_count > 0` or a non-compiler runtime panic occurred outside structured output.
 
 ## 2. Remediate `PolicyEngine` Verdicts Safely
@@ -26,7 +26,7 @@ Inspect `policy.decision` and `policy.violations` on the run status:
    - Stage 1 hard-blocks diffs adding AWS keys, GitHub tokens, OpenAI-style API keys, or private key PEM blocks before any step executes.
    - Remove the secret immediately and load credentials from environment variables or `--secrets-file` (`SUMEX_SECRET_<NAME>`). For unit tests, construct synthetic dummy strings dynamically at runtime (e.g. `format!("{}_{}", "ghp", "a".repeat(36))`).
 2. **`HUMAN_REVIEW_REQUIRED` (`TEST_ASSERTIONS_REMOVED` / `LINT_OR_TEST_SUPPRESSION_ADDED`):**
-   - Triggered by *Test Integrity Delta* anti-reward-hacking rules. Never silence a failing check by deleting `assert*` / `expect` calls or adding `#[allow(...)]`, `#[ignore]`, `eslint-disable`, `@ts-ignore`, or `# noqa`—fix the underlying bug instead.
+   - Triggered by *Test Integrity Delta* anti-reward-hacking rules (reported independently on GitHub via the decoupled `Sumex Policy` Check Run so governance never deadlocks `Sumex CI`). Note that Rust `.expect()` on `.rs` files is ignored by `RUST_ASSERT_RE`; never silence a failing check by deleting assertions or adding `#[allow(...)]`, `#[expect(...)]`, `#[ignore]`, `eslint-disable`, `@ts-ignore`, or `# noqa`—fix the underlying bug instead.
 3. **`HUMAN_REVIEW_REQUIRED` (`PIPELINE_MODIFIED_BY_AGENT`):**
    - Expected whenever `.sumex/pipeline.ts` changes (trust separation). Keep the pipeline diff minimal and document the rationale clearly in the PR description.
 4. **`MISSING_TESTS_FOR_CODE_CHANGE` (when opt-in TDD gate is enabled):**

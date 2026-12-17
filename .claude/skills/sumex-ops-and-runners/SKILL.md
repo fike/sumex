@@ -23,13 +23,13 @@ Use this runbook when starting, configuring, or diagnosing a Sumex control plane
 
 Query the HTTP control plane (`--http-addr`, default `http://127.0.0.1:8080`):
 
-1. **Cluster & Worker Pools:** `GET /cluster/status` (online workers, available vCPUs/RAM, active leases, pool distribution).
-2. **Outbound GitHub Poller (`304` ETag):** `GET /github/status` (monitored repos, poll cadence, `304 Not Modified` quota-free hit rate, tracked PR/branch/tag heads). Remember: webhooks stay disabled on the GitHub App (`Checks: Read & write`, `Commit statuses: Read & write`, `Pull requests: Read & write`, `Contents: Read-only`).
-3. **Cron / Interval Scheduler:** `GET /scheduler/status` (next UTC cron trigger and last scheduled run IDs).
-4. **Tamper-Evident Audit Chain:** `GET /audit/verify` (verifies SHA-256 hash chain integrity across `audit.jsonl`).
-5. **Speculative Merge Queue (OCC):** `GET /queue` (active speculative batches and conflict bisect status).
+1. **Liveness & Prometheus Metrics:** `GET /healthz` (unauthenticated version JSON) and `GET /metrics` (Prometheus `0.0.4` metrics, plus optional OTLP export via `--otlp-endpoint`).
+2. **Runs, Live SSE & FinOps:** `GET /runs/{run_id}`, `GET /runs/{run_id}/events`, and `GET /finops` (`?repo_id=...&since_ms=...`, also exposed via MCP `get_finops`).
+3. **Cluster & Worker Pools:** `GET /cluster/status` (online workers, available vCPUs/RAM, active leases, pool distribution; tune `--cluster-no-worker-timeout-secs`, `--cluster-queue-timeout-secs`, and `--k8s-claim-timeout-secs`). For air-gapped Pool B Kata sandboxes, configure `kataPool.offlineCache` and verify advisories offline via `./deploy/scripts/audit-rustsec.sh`.
+4. **Outbound GitHub Poller (`304` ETag):** `GET /github/status` (monitored repos, poll cadence, `304 Not Modified` quota-free hit rate, tracked PR/branch/tag heads; publishes both `Sumex CI` and decoupled `Sumex Policy` Check Runs). Webhooks stay disabled on the GitHub App (`Checks: Read & write`, `Commit statuses: Read & write`, `Pull requests: Read & write`, `Contents: Read-only`).
+5. **Cron Scheduler, Audit Chain, Queue & GC:** `GET /scheduler/status`, `GET /audit/verify` (SHA-256 hash chain across `audit.jsonl`), `GET /queue` (`SpeculativeMergeQueue`), and `POST /admin/gc`.
 
-## 3. Authentication & Secret Redaction
+## 3. Authentication, gRPC TLS/mTLS & Secret Redaction
 
-1. When exposing `sumex-server` beyond loopback, set `--auth-token` (`SUMEX_AUTH_TOKEN`) on the server and pass `--token` (`SUMEX_AUTH_TOKEN` or `Authorization: Bearer <token>`) from `sumex` CLI and MCP clients (`POST /mcp`, `/runs/*`, `/admin/gc`, and gRPC `ControlPlane`).
-2. Supply step secrets exclusively via `--secrets-file` or `SUMEX_SECRET_<NAME>` environment variables so `SecretVault` automatically scrubs their values from stdout/stderr, distilled diagnostics, CAS logs, and GitHub Check Run annotations.
+1. When exposing `sumex-server` or `sumex-worker` beyond loopback, set `--auth-token` (`SUMEX_AUTH_TOKEN`) to enforce `Authorization: Bearer <token>` on all non-`/healthz` HTTP/SSE/MCP routes and all three gRPC services (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`), and configure `--grpc-tls-cert`, `--grpc-tls-key`, `--grpc-ca-cert`, and optional `--grpc-tls-domain` for TLS/mTLS.
+2. Register known secret values with Control Plane `SecretVault` via `--secrets-file` or `SUMEX_SECRET_<NAME>` environment variables so `SecretVault` scrubs their values from stdout/stderr, distilled diagnostics, CAS logs, and GitHub Check Run annotations (step runners keep `SecretVault` redaction-only and never inject `SUMEX_SECRET_*` into step environments).
