@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Builds a Firecracker ext4 rootfs image with Sumex AF_VSOCK guest init baked in.
 # Usage: ./deploy/scripts/build-rootfs.sh <profile: minimal|rust|node|go|java> <out.ext4> [size_mb]
 set -euo pipefail
@@ -21,13 +22,24 @@ dd if=/dev/zero of="$OUT" bs=1M count="$SIZE_MB" status=none
 mkfs.ext4 -q -F "$OUT"
 
 MNT=$(mktemp -d)
-trap 'sudo umount "$MNT" 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true' EXIT
+CID=""
+cleanup() {
+  if [[ -n "$CID" ]]; then
+    docker rm -f "$CID" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$MNT" ]]; then
+    sudo umount "$MNT" 2>/dev/null || true
+    rmdir "$MNT" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
 sudo mount -o loop "$OUT" "$MNT"
 
 CID=$(docker create "$BASE_IMG" sh -c "$PKG_CMD >/dev/null 2>&1")
 docker start -a "$CID"
 docker export "$CID" | sudo tar -xf - -C "$MNT"
 docker rm "$CID" >/dev/null
+CID=""
 
 sudo tee "$MNT/init" >/dev/null <<'EOF'
 #!/bin/sh

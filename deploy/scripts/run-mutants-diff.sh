@@ -163,7 +163,7 @@ if [[ ! -s "$EFFECTIVE_DIFF" ]]; then
   exit 0
 fi
 
-if ! grep -Eq '^\+\+\+ .+\.rs$' "$EFFECTIVE_DIFF"; then
+if ! awk '{ sub(/\r$/, "") } /^\+\+\+ .+\.rs(\t|$)/ { found = 1; exit } END { exit !found }' "$EFFECTIVE_DIFF"; then
   echo "[mutants-diff] No Rust source changes in diff; skipping cargo mutants --in-diff."
   exit 0
 fi
@@ -197,4 +197,4 @@ if [[ "$LIST_ONLY" -eq 1 ]]; then
   CMD+=(--list)
 fi
 
-exec "${CMD[@]}"
+"${CMD[@]}"
