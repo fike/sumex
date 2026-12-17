@@ -28,13 +28,23 @@ import sys
 out_dir = sys.argv[1]
 
 
-def make_doc(date_str: str, score: float, checks: dict[str, int]) -> dict:
+def make_doc(
+    date_str: str,
+    score: float,
+    checks: dict[str, int],
+    reasons: dict[str, str] | None = None,
+) -> dict:
+    reasons = reasons or {}
     return {
         "date": date_str,
         "repo": {"name": "github.com/fike/sumex", "commit": "0dfb709"},
         "score": score,
         "checks": [
-            {"name": name, "score": val, "reason": f"fixture {name}={val}"}
+            {
+                "name": name,
+                "score": val,
+                "reason": reasons.get(name, f"fixture {name}={val}"),
+            }
             for name, val in checks.items()
         ],
     }
@@ -64,6 +74,16 @@ base_api = {
 files = {
     "local_exact.json": make_doc("2026-12-15T14:35:00Z", 9.8, base_local),
     "local_license9.json": make_doc("2026-12-15T14:35:00Z", 9.6, {**base_local, "License": 9}),
+    "local_packaging10.json": make_doc(
+        "2026-12-15T14:35:00Z",
+        9.7,
+        {**base_local, "License": 9, "Packaging": 10},
+    ),
+    "local_packaging9.json": make_doc(
+        "2026-12-15T14:35:00Z",
+        9.5,
+        {**base_local, "License": 9, "Packaging": 9},
+    ),
     "local_offline7.json": make_doc(
         "2026-12-15T14:35:00Z",
         9.9,
@@ -90,6 +110,32 @@ files = {
         "2026-12-14T14:15:30Z",
         7.5,
         {**base_api, "Maintained": 0},
+    ),
+    "api_new_repo_lt90d.json": make_doc(
+        "2026-12-14T14:15:30Z",
+        7.8,
+        {**base_api, "Maintained": 0},
+        reasons={
+            "Maintained": "project was created within the last 90 days. Please review its contents carefully",
+        },
+    ),
+    "api_packaging_prepublish.json": make_doc(
+        "2026-12-14T14:15:30Z",
+        8.6,
+        {**base_api, "Packaging": -1},
+        reasons={"Packaging": "packaging workflow not detected"},
+    ),
+    "api_packaging_other_reason.json": make_doc(
+        "2026-12-14T14:15:30Z",
+        8.6,
+        {**base_api, "Packaging": -1},
+        reasons={"Packaging": "internal error analyzing workflow"},
+    ),
+    "api_packaging_zero.json": make_doc(
+        "2026-12-14T14:15:30Z",
+        8.6,
+        {**base_api, "Packaging": 0},
+        reasons={"Packaging": "packaging workflow not detected"},
     ),
     "api_missing_date.json": {
         "repo": {"name": "github.com/fike/sumex"},
@@ -120,7 +166,7 @@ assert_fails() {
 
 write_fixtures
 
-echo "[1/9] Testing matching local + API Scorecard JSONs (CLI flag and env toggle)..."
+echo "[1/11] Testing matching local + API Scorecard JSONs (CLI flag and env toggle)..."
 out1="$("$RUNNER" \
   --compare-api \
   --local-json "${TMP_DIR}/local_exact.json" \
@@ -134,7 +180,7 @@ SCORECARD_COMPARE_API=1 "$RUNNER" \
   --api-json "${TMP_DIR}/api_fresh.json" \
   --now-iso "2026-12-15T14:35:00Z" >/dev/null
 
-echo "[2/9] Testing allowed License 9/10 (local) vs 10/10 (API) variance..."
+echo "[2/11] Testing allowed License 9/10 (local) vs 10/10 (API) variance..."
 out2="$("$RUNNER" \
   --compare-api \
   --local-json "${TMP_DIR}/local_license9.json" \
@@ -142,7 +188,7 @@ out2="$("$RUNNER" \
   --now-iso "2026-12-15T14:35:00Z")"
 grep -q "\[allowed\].*License" <<< "$out2"
 
-echo "[3/9] Testing unexpected check divergence and missing API check rejection..."
+echo "[3/11] Testing unexpected check divergence and missing API check rejection..."
 assert_fails "Pinned-Dependencies 10 vs 7 divergence" \
   "$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_exact.json" \
@@ -161,14 +207,14 @@ assert_fails "missing required check in API JSON" \
   --api-json "${TMP_DIR}/api_missing_check.json" \
   --now-iso "2026-12-15T14:35:00Z"
 
-echo "[4/9] Testing below-minimum Dangerous-Workflow and Token-Permissions rejection..."
+echo "[4/11] Testing below-minimum Dangerous-Workflow and Token-Permissions rejection..."
 assert_fails "Dangerous-Workflow 5 < 10" \
   "$RUNNER" --local-json "${TMP_DIR}/local_bad_dw.json"
 
 assert_fails "Token-Permissions 0 < 10" \
   "$RUNNER" --local-json "${TMP_DIR}/local_bad_tp.json"
 
-echo "[5/9] Testing 14-day freshness boundary and >14-day staleness failure..."
+echo "[5/11] Testing 14-day freshness boundary and >14-day staleness failure..."
 "$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_license9.json" \
   --api-json "${TMP_DIR}/api_boundary_14d.json" \
@@ -180,7 +226,7 @@ assert_fails "stale API publication (> 14 days)" \
   --api-json "${TMP_DIR}/api_stale_15d.json" \
   --now-iso "2026-12-15T14:35:00Z"
 
-echo "[6/9] Testing API-only governance baseline warning vs strict/hard failures..."
+echo "[6/11] Testing API-only governance baseline warning vs strict/hard failures..."
 out6="$("$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_license9.json" \
   --api-json "${TMP_DIR}/api_warn_only.json" \
@@ -199,7 +245,46 @@ assert_fails "Maintained=0 violates hard floor even without --strict-api" \
   --api-json "${TMP_DIR}/api_unmaintained.json" \
   --now-iso "2026-12-15T14:35:00Z"
 
-echo "[7/9] Testing malformed inputs, missing date, and insecure API URL rejection..."
+echo "[7/11] Testing <90d Maintained=0 and pre-publish Packaging 10 vs -1 handling..."
+out_lt90="$("$RUNNER" --compare-api \
+  --local-json "${TMP_DIR}/local_license9.json" \
+  --api-json "${TMP_DIR}/api_new_repo_lt90d.json" \
+  --now-iso "2026-12-15T14:35:00Z")"
+grep -q "\[WARN\] Maintained" <<< "$out_lt90"
+grep -q "API Scorecard comparison passed" <<< "$out_lt90"
+
+assert_fails "--strict-api still rejects <90d Maintained=0 (< target 8/10)" \
+  "$RUNNER" --compare-api --strict-api \
+  --local-json "${TMP_DIR}/local_license9.json" \
+  --api-json "${TMP_DIR}/api_new_repo_lt90d.json" \
+  --now-iso "2026-12-15T14:35:00Z"
+
+out_pkg="$("$RUNNER" --compare-api \
+  --local-json "${TMP_DIR}/local_packaging10.json" \
+  --api-json "${TMP_DIR}/api_packaging_prepublish.json" \
+  --now-iso "2026-12-15T14:35:00Z")"
+grep -q "\[WARN\].*Packaging.*local=10/10.*api=-1/10" <<< "$out_pkg"
+grep -q "API Scorecard comparison passed" <<< "$out_pkg"
+
+assert_fails "Packaging 10 vs -1 with non-prepublish reason fails" \
+  "$RUNNER" --compare-api \
+  --local-json "${TMP_DIR}/local_packaging10.json" \
+  --api-json "${TMP_DIR}/api_packaging_other_reason.json" \
+  --now-iso "2026-12-15T14:35:00Z"
+
+assert_fails "Packaging 10 vs 0 fails even with pre-publish wording" \
+  "$RUNNER" --compare-api \
+  --local-json "${TMP_DIR}/local_packaging10.json" \
+  --api-json "${TMP_DIR}/api_packaging_zero.json" \
+  --now-iso "2026-12-15T14:35:00Z"
+
+assert_fails "Packaging 9 vs -1 fails (only local 10/10 vs api -1/10 allowed)" \
+  "$RUNNER" --compare-api \
+  --local-json "${TMP_DIR}/local_packaging9.json" \
+  --api-json "${TMP_DIR}/api_packaging_prepublish.json" \
+  --now-iso "2026-12-15T14:35:00Z"
+
+echo "[8/11] Testing malformed inputs, missing date, and insecure API URL rejection..."
 assert_fails "missing API date" \
   "$RUNNER" --compare-api \
   --local-json "${TMP_DIR}/local_exact.json" \
@@ -214,14 +299,14 @@ assert_fails "insecure http:// --api-url" \
 assert_fails "--repo-mode without GITHUB_AUTH_TOKEN" \
   env -u GITHUB_AUTH_TOKEN "$RUNNER" --repo-mode
 
-echo "[8/9] Testing --help output and shell syntax..."
+echo "[9/11] Testing --help output and shell syntax..."
 "$RUNNER" --help >/dev/null
 bash -n "$RUNNER"
 
-echo "[9/9] Testing native scorecard binary dispatch & offline mode without Docker..."
+echo "[10/11] Testing native scorecard binary dispatch & offline mode without Docker..."
 MOCK_BIN="${TMP_DIR}/mock-bin"
 mkdir -p "$MOCK_BIN"
-for tool in bash git tar xargs cp chmod mkdir mktemp rm cat grep env dirname; do
+for tool in awk bash git tar xargs cp chmod mkdir mktemp rm cat grep env dirname; do
   if tool_path="$(command -v "$tool" 2>/dev/null)" && [[ "$tool_path" == /* ]]; then
     ln -sf "$tool_path" "${MOCK_BIN}/${tool}"
   fi
@@ -265,5 +350,67 @@ EOF
 chmod +x "${MOCK_BIN}/scorecard"
 assert_fails "native offline rejects Dangerous-Workflow 5 < 10" \
   env PATH="$MOCK_BIN" "$RUNNER" --local-only --offline
+
+echo "[11/11] Testing section-aware [net] offline config detection and unstaged deletion snapshot..."
+SNAP_REPO="${TMP_DIR}/snap-repo"
+mkdir -p "${SNAP_REPO}/deploy/scripts"
+cp "$RUNNER" "${SNAP_REPO}/deploy/scripts/run-scorecard.sh"
+chmod +x "${SNAP_REPO}/deploy/scripts/run-scorecard.sh"
+printf 'keep\n' > "${SNAP_REPO}/keep.txt"
+printf 'delete me\n' > "${SNAP_REPO}/deleted.txt"
+(
+  cd "$SNAP_REPO"
+  GIT_CONFIG_GLOBAL=/dev/null git init -q -b main
+  GIT_CONFIG_GLOBAL=/dev/null git config user.email "ci@sumex.local"
+  GIT_CONFIG_GLOBAL=/dev/null git config user.name "Sumex CI"
+  GIT_CONFIG_GLOBAL=/dev/null git add .
+  GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "init"
+)
+rm -f "${SNAP_REPO}/deleted.txt"
+
+cat > "${MOCK_BIN}/scorecard" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case " \$* " in
+  *"--checks="*)
+    echo "unexpected --checks flag in online mode: \$*" >&2
+    exit 2
+    ;;
+esac
+cat "${TMP_DIR}/local_exact.json"
+EOF
+chmod +x "${MOCK_BIN}/scorecard"
+
+FAKE_CARGO_HOME="${TMP_DIR}/fake-cargo-home"
+mkdir -p "$FAKE_CARGO_HOME"
+cat > "${FAKE_CARGO_HOME}/config.toml" <<'EOF'
+# [net]
+# offline = true
+
+[custom]
+offline = true
+EOF
+PATH="$MOCK_BIN" CARGO_HOME="$FAKE_CARGO_HOME" CARGO_NET_OFFLINE="" \
+  "${SNAP_REPO}/deploy/scripts/run-scorecard.sh" --local-only >/dev/null
+
+cat > "${MOCK_BIN}/scorecard" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case " \$* " in
+  *"--checks=Binary-Artifacts,Dangerous-Workflow,Dependency-Update-Tool,License,Pinned-Dependencies,Security-Policy,Token-Permissions"*) ;;
+  *)
+    echo "expected offline --checks filter from [net] offline = true, got: \$*" >&2
+    exit 2
+    ;;
+esac
+cat "${TMP_DIR}/local_offline7.json"
+EOF
+chmod +x "${MOCK_BIN}/scorecard"
+cat > "${FAKE_CARGO_HOME}/config.toml" <<'EOF'
+[net]
+offline = true
+EOF
+PATH="$MOCK_BIN" CARGO_HOME="$FAKE_CARGO_HOME" CARGO_NET_OFFLINE="" \
+  "${SNAP_REPO}/deploy/scripts/run-scorecard.sh" --local-only >/dev/null
 
 echo "All OpenSSF Scorecard comparison and threshold checks passed."
