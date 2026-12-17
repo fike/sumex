@@ -135,7 +135,9 @@ mod tests {
     use super::*;
     use crate::cluster::{L1CasStore, WorkerNodeServiceImpl};
     use crate::engine::pb;
-    use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    };
     use std::sync::Arc;
     use std::time::Duration;
     use sumex_runner::LocalIsolatedRunner;
@@ -157,13 +159,12 @@ mod tests {
     fn issue_cert_signed_by(
         sans: Vec<String>,
         eku: ExtendedKeyUsagePurpose,
-        ca_cert: &rcgen::Certificate,
-        ca_key: &KeyPair,
+        ca_issuer: &Issuer<'_, KeyPair>,
     ) -> (String, String) {
         let mut params = CertificateParams::new(sans).unwrap();
         params.extended_key_usages = vec![eku];
         let key = KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, ca_cert, ca_key).unwrap();
+        let cert = params.signed_by(&key, ca_issuer).unwrap();
         (cert.pem(), key.serialize_pem())
     }
 
@@ -174,29 +175,28 @@ mod tests {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::new(ca_params, ca_key);
 
         let mut bad_ca_params = CertificateParams::default();
         bad_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let bad_ca_key = KeyPair::generate().unwrap();
         let bad_ca_cert = bad_ca_params.self_signed(&bad_ca_key).unwrap();
+        let bad_ca_issuer = Issuer::new(bad_ca_params, bad_ca_key);
 
         let (srv_pem, srv_key_pem) = issue_cert_signed_by(
             vec!["localhost".to_string(), "127.0.0.1".to_string()],
             ExtendedKeyUsagePurpose::ServerAuth,
-            &ca_cert,
-            &ca_key,
+            &ca_issuer,
         );
         let (cli_pem, cli_key_pem) = issue_cert_signed_by(
             vec!["sumex-worker.local".to_string()],
             ExtendedKeyUsagePurpose::ClientAuth,
-            &ca_cert,
-            &ca_key,
+            &ca_issuer,
         );
         let (bad_cli_pem, bad_cli_key_pem) = issue_cert_signed_by(
             vec!["rogue-client.local".to_string()],
             ExtendedKeyUsagePurpose::ClientAuth,
-            &bad_ca_cert,
-            &bad_ca_key,
+            &bad_ca_issuer,
         );
 
         let write = |name: &str, content: &str| {

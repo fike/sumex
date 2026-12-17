@@ -1241,7 +1241,9 @@ mod tests {
 
     #[tokio::test]
     async fn parses_tls_flags_and_completes_mtls_handshake_with_server() {
-        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
         use rustls::pki_types::CertificateDer;
         use std::io::Write;
         use std::sync::Arc;
@@ -1251,17 +1253,18 @@ mod tests {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::new(ca_params, ca_key);
 
         let mut srv_params =
             CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
         srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let srv_key = KeyPair::generate().unwrap();
-        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
 
         let mut cli_params = CertificateParams::new(vec!["sumex-cli".into()]).unwrap();
         cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cli_key = KeyPair::generate().unwrap();
-        let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
 
         let ca_path = dir.path().join("ca.crt");
         let cert_path = dir.path().join("cli.crt");
