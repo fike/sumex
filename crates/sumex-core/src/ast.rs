@@ -69,15 +69,11 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
             let mut local_names = HashSet::new();
             collect_rust_local_names(root, bytes, &mut local_names);
             let mut mod_path = Vec::new();
-            collect_rust_public(
-                root,
-                bytes,
-                true,
-                &mut mod_path,
-                &local_names,
-                &mut signatures,
-                &mut needs_exact,
-            );
+            let mut collector = RustCollector::new(bytes, &local_names);
+            collector.collect_module(root, true, &mut mod_path);
+            collector.resolve_referenced_private_items();
+            signatures = collector.out;
+            needs_exact = collector.needs_exact;
         }
         AstLanguage::TypeScript | AstLanguage::Tsx => {
             let scope = TsScope::default();
@@ -171,6 +167,11 @@ fn collect_rust_use_bound_names(node: Node<'_>, src: &[u8], out: &mut HashSet<St
         }
         "scoped_use_list" => {
             if let Some(list) = node.child_by_field_name("list") {
+                if use_list_has_self(list)
+                    && let Some(path) = node.child_by_field_name("path")
+                {
+                    collect_rust_use_bound_names(path, src, out);
+                }
                 collect_rust_use_bound_names(list, src, out);
             }
         }
@@ -218,239 +219,408 @@ fn use_clause_has_local_or_dynamic_ref(
     }
 }
 
-fn collect_rust_public(
-    node: Node<'_>,
-    src: &[u8],
-    in_public_scope: bool,
-    mod_path: &mut Vec<String>,
-    local_names: &HashSet<String>,
-    out: &mut Vec<String>,
-    needs_exact: &mut bool,
-) {
-    let mut pending_attrs = Vec::new();
+fn use_list_has_self(list: Node<'_>) -> bool {
+    let mut cursor = list.walk();
+    list.children(&mut cursor).any(|c| c.kind() == "self")
+}
+
+fn is_use_wildcard(node: Node<'_>) -> bool {
+    if node.kind() == "use_wildcard" {
+        return true;
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(is_use_wildcard)
+}
+
+fn collect_rust_refs(node: Node<'_>, src: &[u8], stop_byte: usize, out: &mut HashSet<String>) {
+    if node.start_byte() >= stop_byte || is_comment_kind(node.kind()) {
+        return;
+    }
+    if matches!(node.kind(), "identifier" | "type_identifier") {
+        out.insert(node_code(node, src));
+        return;
+    }
+    let skip_field = match node.kind() {
+        "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item"
+        | "union_item" | "const_item" | "static_item" | "mod_item" | "enum_variant"
+        | "associated_type" | "type_parameter" | "const_parameter" => Some("name"),
+        "parameter" | "let_declaration" => Some("pattern"),
+        "use_as_clause" => Some("alias"),
+        _ => None,
+    };
+    let skip_id = skip_field
+        .and_then(|f| node.child_by_field_name(f))
+        .map(|n| n.id());
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if is_comment_kind(child.kind()) {
+        if skip_id == Some(child.id()) {
             continue;
         }
-        if child.kind() == "attribute_item" {
-            pending_attrs.push(child);
-            continue;
-        }
-        if child.kind() == "inner_attribute_item" {
-            if in_public_scope {
-                out.push(qualify_rust(mod_path, &node_code(child, src)));
-            }
-            continue;
-        }
-        let attrs = std::mem::take(&mut pending_attrs);
-
-        match child.kind() {
-            "macro_definition" => {
-                if has_macro_export_attr(&attrs, src) {
-                    out.push(format_macro_export(&attrs, &node_code(child, src), src));
-                }
-            }
-            "macro_invocation" | "foreign_mod_item" | "expression_statement" => {
-                *needs_exact = true;
-            }
-            "extern_crate_declaration" => {
-                if in_public_scope && has_pub_visibility(child, src) {
-                    *needs_exact = true;
-                    out.push(qualify_rust(
-                        mod_path,
-                        &with_attrs(&attrs, &node_code(child, src), src),
-                    ));
-                }
-            }
-            "function_item" => {
-                let is_visible = (in_public_scope && has_pub_visibility(child, src))
-                    || has_export_symbol_attr(&attrs, src);
-                if is_visible {
-                    let sig = if is_const_fn(child, src) {
-                        *needs_exact = true;
-                        node_code(child, src)
-                    } else {
-                        signature_without_body(child, src, "block")
-                    };
-                    out.push(qualify_rust(mod_path, &with_attrs(&attrs, &sig, src)));
-                }
-                if let Some(body) = child.child_by_field_name("body")
-                    && contains_unsound_nested_item(body, src)
-                {
-                    *needs_exact = true;
-                }
-            }
-            "struct_item" | "enum_item" | "trait_item" | "type_item" | "union_item" => {
-                if in_public_scope && has_pub_visibility(child, src) {
-                    out.push(qualify_rust(
-                        mod_path,
-                        &with_attrs(&attrs, &node_code(child, src), src),
-                    ));
-                }
-            }
-            "const_item" | "static_item" => {
-                let is_visible = (in_public_scope && has_pub_visibility(child, src))
-                    || (child.kind() == "static_item" && has_export_symbol_attr(&attrs, src));
-                if is_visible {
-                    out.push(qualify_rust(
-                        mod_path,
-                        &with_attrs(&attrs, &node_code(child, src), src),
-                    ));
-                }
-                if let Some(val) = child.child_by_field_name("value")
-                    && contains_unsound_nested_item(val, src)
-                {
-                    *needs_exact = true;
-                }
-            }
-            "use_declaration" => {
-                if in_public_scope && has_pub_visibility(child, src) {
-                    if is_unsound_rust_pub_use(child, src, local_names) {
-                        *needs_exact = true;
-                    }
-                    out.push(qualify_rust(
-                        mod_path,
-                        &with_attrs(&attrs, &node_code(child, src), src),
-                    ));
-                }
-            }
-            "mod_item" => {
-                let is_pub = in_public_scope && has_pub_visibility(child, src);
-                if let Some(body) = child.child_by_field_name("body") {
-                    if is_pub {
-                        let header = signature_without_body(child, src, "declaration_list");
-                        out.push(qualify_rust(mod_path, &with_attrs(&attrs, &header, src)));
-                        let mod_name = child
-                            .child_by_field_name("name")
-                            .map(|n| node_code(n, src))
-                            .unwrap_or_default();
-                        mod_path.push(mod_name);
-                        collect_rust_public(
-                            body,
-                            src,
-                            true,
-                            mod_path,
-                            local_names,
-                            out,
-                            needs_exact,
-                        );
-                        mod_path.pop();
-                    } else {
-                        collect_rust_public(
-                            body,
-                            src,
-                            false,
-                            mod_path,
-                            local_names,
-                            out,
-                            needs_exact,
-                        );
-                    }
-                } else if is_pub {
-                    out.push(qualify_rust(
-                        mod_path,
-                        &with_attrs(&attrs, &node_code(child, src), src),
-                    ));
-                }
-            }
-            "impl_item" => {
-                let is_trait_impl = child.child_by_field_name("trait").is_some();
-                let header = with_attrs(
-                    &attrs,
-                    &signature_without_body(child, src, "declaration_list"),
-                    src,
-                );
-                if is_trait_impl {
-                    out.push(qualify_rust(mod_path, &header));
-                }
-                if let Some(body) = child.child_by_field_name("body") {
-                    collect_rust_impl_members(
-                        body,
-                        src,
-                        is_trait_impl,
-                        &header,
-                        mod_path,
-                        out,
-                        needs_exact,
-                    );
-                }
-            }
-            _ => {}
-        }
+        collect_rust_refs(child, src, stop_byte, out);
     }
 }
 
-fn collect_rust_impl_members(
-    body: Node<'_>,
-    src: &[u8],
-    is_trait_impl: bool,
-    header: &str,
-    mod_path: &[String],
-    out: &mut Vec<String>,
-    needs_exact: &mut bool,
-) {
-    let mut member_attrs = Vec::new();
-    let mut mcursor = body.walk();
-    for item in body.children(&mut mcursor) {
-        if is_comment_kind(item.kind()) {
-            continue;
+struct RustPrivateItem<'tree> {
+    sig: String,
+    bound_names: HashSet<String>,
+    is_wildcard_use: bool,
+    node: Node<'tree>,
+}
+
+struct RustCollector<'a, 'tree> {
+    src: &'a [u8],
+    local_names: &'a HashSet<String>,
+    out: Vec<String>,
+    public_refs: HashSet<String>,
+    private_items: Vec<RustPrivateItem<'tree>>,
+    needs_exact: bool,
+}
+
+impl<'a, 'tree> RustCollector<'a, 'tree> {
+    fn new(src: &'a [u8], local_names: &'a HashSet<String>) -> Self {
+        Self {
+            src,
+            local_names,
+            out: Vec::new(),
+            public_refs: HashSet::new(),
+            private_items: Vec::new(),
+            needs_exact: false,
         }
-        if item.kind() == "attribute_item" {
-            member_attrs.push(item);
-            continue;
-        }
-        if item.kind() == "inner_attribute_item" {
-            out.push(qualify_rust(
-                mod_path,
-                &format!("{header} :: {}", node_code(item, src)),
-            ));
-            continue;
-        }
-        let mattrs = std::mem::take(&mut member_attrs);
-        match item.kind() {
-            "macro_invocation" => {
-                *needs_exact = true;
+    }
+
+    fn record_private_named(&mut self, node: Node<'tree>, sig: String) {
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let name = node_code(name_node, self.src);
+            if name != "_" {
+                let mut bound_names = HashSet::new();
+                bound_names.insert(name);
+                self.private_items.push(RustPrivateItem {
+                    sig,
+                    bound_names,
+                    is_wildcard_use: false,
+                    node,
+                });
             }
-            "function_item" => {
-                let visible = is_trait_impl
-                    || has_pub_visibility(item, src)
-                    || has_export_symbol_attr(&mattrs, src);
-                if visible {
-                    let sig = if is_const_fn(item, src) {
-                        *needs_exact = true;
-                        node_code(item, src)
+        }
+    }
+
+    fn collect_module(
+        &mut self,
+        node: Node<'tree>,
+        in_public_scope: bool,
+        mod_path: &mut Vec<String>,
+    ) {
+        let mut pending_attrs = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if is_comment_kind(child.kind()) {
+                continue;
+            }
+            if child.kind() == "attribute_item" {
+                pending_attrs.push(child);
+                continue;
+            }
+            if child.kind() == "inner_attribute_item" {
+                if in_public_scope {
+                    self.out
+                        .push(qualify_rust(mod_path, &node_code(child, self.src)));
+                }
+                continue;
+            }
+            let attrs = std::mem::take(&mut pending_attrs);
+
+            match child.kind() {
+                "macro_definition" => {
+                    if has_macro_export_attr(&attrs, self.src) {
+                        self.out.push(format_macro_export(
+                            &attrs,
+                            &node_code(child, self.src),
+                            self.src,
+                        ));
+                    }
+                }
+                "macro_invocation" | "foreign_mod_item" | "expression_statement" => {
+                    self.needs_exact = true;
+                }
+                "extern_crate_declaration" => {
+                    if in_public_scope && has_pub_visibility(child, self.src) {
+                        self.needs_exact = true;
+                        self.out.push(qualify_rust(
+                            mod_path,
+                            &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                        ));
+                    }
+                }
+                "function_item" => {
+                    let is_visible = (in_public_scope && has_pub_visibility(child, self.src))
+                        || has_export_symbol_attr(&attrs, self.src);
+                    let const_fn = is_const_fn(child, self.src);
+                    if is_visible {
+                        let sig = if const_fn {
+                            self.needs_exact = true;
+                            collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
+                            node_code(child, self.src)
+                        } else {
+                            let stop = child
+                                .child_by_field_name("body")
+                                .map_or(usize::MAX, |b| b.start_byte());
+                            collect_rust_refs(child, self.src, stop, &mut self.public_refs);
+                            signature_without_body(child, self.src, "block")
+                        };
+                        self.out
+                            .push(qualify_rust(mod_path, &with_attrs(&attrs, &sig, self.src)));
+                    } else if const_fn {
+                        let sig = qualify_rust(
+                            mod_path,
+                            &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                        );
+                        self.record_private_named(child, sig);
+                    }
+                    if let Some(body) = child.child_by_field_name("body")
+                        && contains_unsound_nested_item(body, self.src)
+                    {
+                        self.needs_exact = true;
+                    }
+                }
+                "struct_item" | "enum_item" | "trait_item" | "union_item" => {
+                    if in_public_scope && has_pub_visibility(child, self.src) {
+                        collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
+                        self.out.push(qualify_rust(
+                            mod_path,
+                            &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                        ));
+                    }
+                }
+                "type_item" => {
+                    let sig = qualify_rust(
+                        mod_path,
+                        &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                    );
+                    if in_public_scope && has_pub_visibility(child, self.src) {
+                        collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
+                        self.out.push(sig);
                     } else {
-                        signature_without_body(item, src, "block")
-                    };
-                    out.push(qualify_rust(
-                        mod_path,
-                        &format!("{header} :: {}", with_attrs(&mattrs, &sig, src)),
-                    ));
+                        self.record_private_named(child, sig);
+                    }
                 }
-                if let Some(fbody) = item.child_by_field_name("body")
-                    && contains_unsound_nested_item(fbody, src)
-                {
-                    *needs_exact = true;
+                "const_item" | "static_item" => {
+                    let is_visible = (in_public_scope && has_pub_visibility(child, self.src))
+                        || (child.kind() == "static_item"
+                            && has_export_symbol_attr(&attrs, self.src));
+                    let sig = qualify_rust(
+                        mod_path,
+                        &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                    );
+                    if is_visible {
+                        collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
+                        self.out.push(sig);
+                    } else if child.kind() == "const_item" {
+                        self.record_private_named(child, sig);
+                    }
+                    if let Some(val) = child.child_by_field_name("value")
+                        && contains_unsound_nested_item(val, self.src)
+                    {
+                        self.needs_exact = true;
+                    }
+                }
+                "use_declaration" => {
+                    let sig = qualify_rust(
+                        mod_path,
+                        &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                    );
+                    if in_public_scope && has_pub_visibility(child, self.src) {
+                        if is_unsound_rust_pub_use(child, self.src, self.local_names) {
+                            self.needs_exact = true;
+                        }
+                        collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
+                        self.out.push(sig);
+                    } else if let Some(arg) = child.child_by_field_name("argument") {
+                        let mut bound_names = HashSet::new();
+                        collect_rust_use_bound_names(arg, self.src, &mut bound_names);
+                        let is_wildcard_use = is_use_wildcard(arg);
+                        self.private_items.push(RustPrivateItem {
+                            sig,
+                            bound_names,
+                            is_wildcard_use,
+                            node: child,
+                        });
+                    }
+                }
+                "mod_item" => {
+                    let is_pub = in_public_scope && has_pub_visibility(child, self.src);
+                    if let Some(body) = child.child_by_field_name("body") {
+                        let mod_name = child
+                            .child_by_field_name("name")
+                            .map(|n| node_code(n, self.src))
+                            .unwrap_or_default();
+                        if is_pub {
+                            let header =
+                                signature_without_body(child, self.src, "declaration_list");
+                            self.out.push(qualify_rust(
+                                mod_path,
+                                &with_attrs(&attrs, &header, self.src),
+                            ));
+                        }
+                        mod_path.push(mod_name);
+                        self.collect_module(body, is_pub, mod_path);
+                        mod_path.pop();
+                    } else if is_pub {
+                        self.out.push(qualify_rust(
+                            mod_path,
+                            &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                        ));
+                    }
+                }
+                "impl_item" => {
+                    let is_trait_impl = child.child_by_field_name("trait").is_some();
+                    let header = with_attrs(
+                        &attrs,
+                        &signature_without_body(child, self.src, "declaration_list"),
+                        self.src,
+                    );
+                    let body_opt = child.child_by_field_name("body");
+                    let header_stop = body_opt.map_or(usize::MAX, |b| b.start_byte());
+                    let emitted = body_opt.is_some_and(|body| {
+                        self.collect_impl_members(body, is_trait_impl, &header, mod_path)
+                    });
+                    if is_trait_impl {
+                        self.out.push(qualify_rust(mod_path, &header));
+                    }
+                    if is_trait_impl || emitted {
+                        collect_rust_refs(child, self.src, header_stop, &mut self.public_refs);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_impl_members(
+        &mut self,
+        body: Node<'tree>,
+        is_trait_impl: bool,
+        header: &str,
+        mod_path: &[String],
+    ) -> bool {
+        let mut emitted = false;
+        let mut member_attrs = Vec::new();
+        let mut mcursor = body.walk();
+        for item in body.children(&mut mcursor) {
+            if is_comment_kind(item.kind()) {
+                continue;
+            }
+            if item.kind() == "attribute_item" {
+                member_attrs.push(item);
+                continue;
+            }
+            if item.kind() == "inner_attribute_item" {
+                self.out.push(qualify_rust(
+                    mod_path,
+                    &format!("{header} :: {}", node_code(item, self.src)),
+                ));
+                emitted = true;
+                continue;
+            }
+            let mattrs = std::mem::take(&mut member_attrs);
+            match item.kind() {
+                "macro_invocation" => {
+                    self.needs_exact = true;
+                }
+                "function_item" => {
+                    let visible = is_trait_impl
+                        || has_pub_visibility(item, self.src)
+                        || has_export_symbol_attr(&mattrs, self.src);
+                    let const_fn = is_const_fn(item, self.src);
+                    if visible {
+                        let sig = if const_fn {
+                            self.needs_exact = true;
+                            collect_rust_refs(item, self.src, usize::MAX, &mut self.public_refs);
+                            node_code(item, self.src)
+                        } else {
+                            let stop = item
+                                .child_by_field_name("body")
+                                .map_or(usize::MAX, |b| b.start_byte());
+                            collect_rust_refs(item, self.src, stop, &mut self.public_refs);
+                            signature_without_body(item, self.src, "block")
+                        };
+                        self.out.push(qualify_rust(
+                            mod_path,
+                            &format!("{header} :: {}", with_attrs(&mattrs, &sig, self.src)),
+                        ));
+                        emitted = true;
+                    } else if const_fn {
+                        let sig = qualify_rust(
+                            mod_path,
+                            &format!(
+                                "{header} :: {}",
+                                with_attrs(&mattrs, &node_code(item, self.src), self.src)
+                            ),
+                        );
+                        self.record_private_named(item, sig);
+                    }
+                    if let Some(fbody) = item.child_by_field_name("body")
+                        && contains_unsound_nested_item(fbody, self.src)
+                    {
+                        self.needs_exact = true;
+                    }
+                }
+                "const_item" | "type_item" => {
+                    let visible = is_trait_impl || has_pub_visibility(item, self.src);
+                    let sig = qualify_rust(
+                        mod_path,
+                        &format!(
+                            "{header} :: {}",
+                            with_attrs(&mattrs, &node_code(item, self.src), self.src)
+                        ),
+                    );
+                    if visible {
+                        collect_rust_refs(item, self.src, usize::MAX, &mut self.public_refs);
+                        self.out.push(sig);
+                        emitted = true;
+                    } else {
+                        self.record_private_named(item, sig);
+                    }
+                    if item.kind() == "const_item"
+                        && let Some(val) = item.child_by_field_name("value")
+                        && contains_unsound_nested_item(val, self.src)
+                    {
+                        self.needs_exact = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        emitted
+    }
+
+    fn resolve_referenced_private_items(&mut self) {
+        let mut refs = std::mem::take(&mut self.public_refs);
+        let mut included = vec![false; self.private_items.len()];
+        for _ in 0..self.private_items.len() {
+            let mut changed = false;
+            for (idx, item) in self.private_items.iter().enumerate() {
+                if *included.get(idx).unwrap_or(&true) {
+                    continue;
+                }
+                let matches_name = item.bound_names.iter().any(|n| refs.contains(n));
+                let matches_wildcard =
+                    item.is_wildcard_use && refs.iter().any(|r| !self.local_names.contains(r));
+                if matches_name || matches_wildcard {
+                    if let Some(slot) = included.get_mut(idx) {
+                        *slot = true;
+                    }
+                    collect_rust_refs(item.node, self.src, usize::MAX, &mut refs);
+                    changed = true;
                 }
             }
-            "const_item" | "type_item" => {
-                let visible = is_trait_impl || has_pub_visibility(item, src);
-                if visible {
-                    let sig = node_code(item, src);
-                    out.push(qualify_rust(
-                        mod_path,
-                        &format!("{header} :: {}", with_attrs(&mattrs, &sig, src)),
-                    ));
-                }
-                if item.kind() == "const_item"
-                    && let Some(val) = item.child_by_field_name("value")
-                    && contains_unsound_nested_item(val, src)
-                {
-                    *needs_exact = true;
-                }
+            if !changed {
+                break;
             }
-            _ => {}
+        }
+        for (item, keep) in self.private_items.iter().zip(included) {
+            if keep {
+                self.out.push(item.sig.clone());
+            }
         }
     }
 }
@@ -532,23 +702,99 @@ fn format_macro_export(attrs: &[Node<'_>], macro_sig: &str, src: &[u8]) -> Strin
     other.join(" ")
 }
 
-fn attribute_path_and_has_value(attr_item: Node<'_>, src: &[u8]) -> Option<(String, bool)> {
-    let mut cursor = attr_item.walk();
-    for child in attr_item.children(&mut cursor) {
-        if child.kind() == "attribute" {
-            let has_value = child.child_by_field_name("value").is_some();
-            let path = child.named_child(0).map(|n| node_code(n, src))?;
-            return Some((path, has_value));
+#[derive(Clone, Copy)]
+enum AttrTarget {
+    MacroExport,
+    ExportSymbol,
+}
+
+fn path_matches_attr_target(path: &str, has_value: bool, target: AttrTarget) -> bool {
+    match target {
+        AttrTarget::MacroExport => {
+            !has_value && (path == "macro_export" || path.ends_with("::macro_export"))
+        }
+        AttrTarget::ExportSymbol => {
+            path == "no_mangle"
+                || path.ends_with("::no_mangle")
+                || path == "export_name"
+                || path.ends_with("::export_name")
         }
     }
-    None
+}
+
+fn token_tree_matches_attr(
+    tt: Node<'_>,
+    src: &[u8],
+    target: AttrTarget,
+    skip_first_arg: bool,
+) -> bool {
+    let mut children = Vec::new();
+    let mut cursor = tt.walk();
+    for c in tt.children(&mut cursor) {
+        if !is_comment_kind(c.kind()) && !matches!(c.kind(), "(" | ")") {
+            children.push(c);
+        }
+    }
+    children
+        .split(|n| n.kind() == ",")
+        .skip(usize::from(skip_first_arg))
+        .any(|tokens| token_slice_matches_attr(tokens, src, target))
+}
+
+fn token_slice_matches_attr(tokens: &[Node<'_>], src: &[u8], target: AttrTarget) -> bool {
+    let split_at = tokens
+        .iter()
+        .position(|n| n.kind() == "=" || n.kind() == "token_tree")
+        .unwrap_or(tokens.len());
+    let path: String = tokens
+        .get(..split_at)
+        .unwrap_or_default()
+        .iter()
+        .map(|n| node_code(*n, src))
+        .collect();
+    let rest = tokens.get(split_at..).unwrap_or_default();
+    if let [tt] = rest
+        && tt.kind() == "token_tree"
+    {
+        if path == "unsafe" {
+            return token_tree_matches_attr(*tt, src, target, false);
+        }
+        if path == "cfg_attr" {
+            return token_tree_matches_attr(*tt, src, target, true);
+        }
+    }
+    let has_value = rest.first().is_some_and(|n| n.kind() == "=");
+    path_matches_attr_target(&path, has_value, target)
+}
+
+fn attr_item_matches(attr_item: Node<'_>, src: &[u8], target: AttrTarget) -> bool {
+    let mut cursor = attr_item.walk();
+    let Some(attr) = attr_item
+        .children(&mut cursor)
+        .find(|c| c.kind() == "attribute")
+    else {
+        return false;
+    };
+    let Some(path) = attr.named_child(0).map(|n| node_code(n, src)) else {
+        return false;
+    };
+    let has_value = attr.child_by_field_name("value").is_some();
+    if path_matches_attr_target(&path, has_value, target) {
+        return true;
+    }
+    if !has_value && let Some(tt) = attr.child_by_field_name("arguments") {
+        if path == "unsafe" {
+            return token_tree_matches_attr(tt, src, target, false);
+        }
+        if path == "cfg_attr" {
+            return token_tree_matches_attr(tt, src, target, true);
+        }
+    }
+    false
 }
 
 fn is_macro_export_attr(attr_item: Node<'_>, src: &[u8]) -> bool {
-    matches!(
-        attribute_path_and_has_value(attr_item, src),
-        Some((ref path, false)) if path == "macro_export" || path.ends_with("::macro_export")
-    )
+    attr_item_matches(attr_item, src, AttrTarget::MacroExport)
 }
 
 fn has_macro_export_attr(attrs: &[Node<'_>], src: &[u8]) -> bool {
@@ -556,16 +802,9 @@ fn has_macro_export_attr(attrs: &[Node<'_>], src: &[u8]) -> bool {
 }
 
 fn has_export_symbol_attr(attrs: &[Node<'_>], src: &[u8]) -> bool {
-    attrs.iter().any(|a| {
-        matches!(
-            attribute_path_and_has_value(*a, src),
-            Some((ref path, _))
-                if path == "no_mangle"
-                    || path.ends_with("::no_mangle")
-                    || path == "export_name"
-                    || path.ends_with("::export_name")
-        )
-    })
+    attrs
+        .iter()
+        .any(|a| attr_item_matches(*a, src, AttrTarget::ExportSymbol))
 }
 
 #[derive(Default, Clone)]
@@ -612,6 +851,14 @@ impl TsScope {
                     {
                         next.all_names.insert(root_id.clone());
                         next.type_names.insert(root_id);
+                    }
+                }
+                "import_statement" => {
+                    let mut imported = HashSet::new();
+                    collect_ts_import_names(child, src, &mut imported);
+                    for name in imported {
+                        next.all_names.insert(name.clone());
+                        next.type_names.insert(name);
                     }
                 }
                 "import_alias" => {
@@ -676,6 +923,34 @@ fn collect_ts_pattern_names(node: Node<'_>, src: &[u8], out: &mut HashSet<String
     }
 }
 
+fn collect_ts_import_names(node: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    match node.kind() {
+        "import_specifier" => {
+            if let Some(target) = node
+                .child_by_field_name("alias")
+                .or_else(|| node.child_by_field_name("name"))
+                && target.kind() == "identifier"
+            {
+                out.insert(node_code(target, src));
+            }
+        }
+        "identifier" => {
+            out.insert(node_code(node, src));
+        }
+        "import_statement"
+        | "import_clause"
+        | "named_imports"
+        | "namespace_import"
+        | "import_require_clause" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_ts_import_names(child, src, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn has_ts_local_ref_before(node: Node<'_>, src: &[u8], scope: &TsScope, stop_byte: usize) -> bool {
     if scope.all_names.is_empty() || node.start_byte() >= stop_byte {
         return false;
@@ -687,6 +962,17 @@ fn has_ts_local_ref_before(node: Node<'_>, src: &[u8], scope: &TsScope, stop_byt
             .and_then(|m| leftmost_identifier(m, src))
             .is_some_and(|id| scope.all_names.contains(&id)),
         "extends_clause" | "type_query" => contains_any_identifier_in(node, src, &scope.all_names),
+        "required_parameter" | "optional_parameter" => {
+            if node.child_by_field_name("type").is_none()
+                && let Some(val) = node.child_by_field_name("value")
+                && contains_any_identifier_in(val, src, &scope.all_names)
+            {
+                return true;
+            }
+            let mut cursor = node.walk();
+            node.children(&mut cursor)
+                .any(|c| has_ts_local_ref_before(c, src, scope, stop_byte))
+        }
         _ => {
             let mut cursor = node.walk();
             node.children(&mut cursor)
@@ -907,14 +1193,16 @@ fn collect_ts_exported_decl(
             let mut dcursor = decl.walk();
             for item in decl.children(&mut dcursor) {
                 if item.kind() == "variable_declarator" {
-                    let has_type = item.child_by_field_name("type").is_some();
+                    let type_node = item.child_by_field_name("type");
                     if let Some(val) = item.child_by_field_name("value") {
                         let inner = unwrap_parens(val);
                         if matches!(
                             inner.kind(),
                             "arrow_function" | "function_expression" | "generator_function"
                         ) {
-                            if !has_type && inner.child_by_field_name("return_type").is_none() {
+                            if type_node.is_none()
+                                && inner.child_by_field_name("return_type").is_none()
+                            {
                                 *needs_exact = true;
                             }
                             let stop_byte = inner
@@ -923,14 +1211,14 @@ fn collect_ts_exported_decl(
                             if has_ts_local_ref_before(item, src, scope, stop_byte) {
                                 *needs_exact = true;
                             }
-                        } else if !has_type {
-                            *needs_exact = true;
-                        } else if let Some(type_node) = item.child_by_field_name("type")
-                            && has_ts_local_ref_before(type_node, src, scope, usize::MAX)
+                        } else if type_node
+                            .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
                         {
                             *needs_exact = true;
                         }
-                    } else if !has_type {
+                    } else if type_node
+                        .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
+                    {
                         *needs_exact = true;
                     }
                     let sig = extract_ts_declarator(item, src);
@@ -1266,6 +1554,9 @@ fn normalize_ws(s: &str) -> String {
 struct WsNormalizer {
     out: String,
     pending_space: bool,
+    interp_depths: Vec<usize>,
+    in_template_text: bool,
+    prev_ident: bool,
 }
 
 impl WsNormalizer {
@@ -1273,6 +1564,9 @@ impl WsNormalizer {
         Self {
             out: String::with_capacity(cap),
             pending_space: false,
+            interp_depths: Vec::new(),
+            in_template_text: false,
+            prev_ident: false,
         }
     }
 
@@ -1289,6 +1583,7 @@ impl WsNormalizer {
         if !self.out.is_empty() {
             self.pending_space = true;
         }
+        self.prev_ident = false;
     }
 
     fn push_verbatim(&mut self, text: &str) {
@@ -1307,22 +1602,55 @@ impl WsNormalizer {
         }
     }
 
-    fn push_code(&mut self, s: &str) {
-        self.push_segment(s, false);
-    }
-
-    fn push_segment<'a>(&mut self, mut rest: &'a str, stop_at_rbrace: bool) -> &'a str {
-        let mut brace_depth = 0usize;
-        let mut prev_ident = false;
-        while let Some(ch) = rest.chars().next() {
-            if stop_at_rbrace {
-                if ch == '{' {
-                    brace_depth += 1;
-                } else if ch == '}' {
-                    if brace_depth == 0 {
-                        return rest;
+    fn push_code(&mut self, mut rest: &str) {
+        while !rest.is_empty() {
+            if self.in_template_text {
+                let Some(pos) = rest.find(['\\', '`', '$']) else {
+                    self.push_verbatim(rest);
+                    break;
+                };
+                let (before, at_delim) = rest.split_at(pos);
+                self.push_verbatim(before);
+                if let Some(after_bs) = at_delim.strip_prefix('\\') {
+                    self.push_verbatim("\\");
+                    if let Some(ch) = after_bs.chars().next() {
+                        let (esc, next) = after_bs.split_at(ch.len_utf8());
+                        self.push_verbatim(esc);
+                        rest = next;
+                    } else {
+                        rest = after_bs;
                     }
-                    brace_depth -= 1;
+                } else if let Some(after_bt) = at_delim.strip_prefix('`') {
+                    self.push_verbatim("`");
+                    self.in_template_text = false;
+                    rest = after_bt;
+                } else if let Some(after_open) = at_delim.strip_prefix("${") {
+                    self.push_verbatim("${");
+                    self.in_template_text = false;
+                    self.interp_depths.push(0);
+                    rest = after_open;
+                } else {
+                    self.push_verbatim("$");
+                    rest = at_delim.strip_prefix('$').unwrap_or(at_delim);
+                }
+                continue;
+            }
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            let was_ident = std::mem::replace(&mut self.prev_ident, false);
+            if let Some(depth) = self.interp_depths.last_mut() {
+                if ch == '{' {
+                    *depth += 1;
+                } else if ch == '}' {
+                    if *depth == 0 {
+                        self.interp_depths.pop();
+                        self.push_verbatim("}");
+                        self.in_template_text = true;
+                        rest = rest.get(1..).unwrap_or_default();
+                        continue;
+                    }
+                    *depth -= 1;
                 }
             }
             if let Some(after_open) = rest.strip_prefix('"') {
@@ -1330,68 +1658,29 @@ impl WsNormalizer {
                 self.push_verbatim("\"");
                 self.push_verbatim(body);
                 rest = next;
-                prev_ident = false;
-            } else if !prev_ident
+            } else if !was_ident
                 && let Some((prefix, after_prefix)) = strip_raw_prefix(rest)
                 && let Some((body, next)) = split_raw_string_body(after_prefix)
             {
                 self.push_verbatim(prefix);
                 self.push_verbatim(body);
                 rest = next;
-                prev_ident = false;
             } else if let Some(after_open) = rest.strip_prefix('\'')
                 && let Some((body, next)) = split_char_literal(after_open)
             {
                 self.push_verbatim("'");
                 self.push_verbatim(body);
                 rest = next;
-                prev_ident = false;
             } else if let Some(after_open) = rest.strip_prefix('`') {
-                rest = self.push_template_literal(after_open);
-                prev_ident = false;
+                self.push_verbatim("`");
+                self.in_template_text = true;
+                rest = after_open;
             } else {
                 self.push_char(ch);
-                prev_ident = ch.is_ascii_alphanumeric() || ch == '_';
+                self.prev_ident = ch.is_ascii_alphanumeric() || ch == '_';
                 rest = rest.get(ch.len_utf8()..).unwrap_or_default();
             }
         }
-        rest
-    }
-
-    fn push_template_literal<'a>(&mut self, mut tail: &'a str) -> &'a str {
-        self.push_verbatim("`");
-        while let Some(pos) = tail.find(['\\', '`', '$']) {
-            let (before, at_delim) = tail.split_at(pos);
-            self.push_verbatim(before);
-            if let Some(after_bs) = at_delim.strip_prefix('\\') {
-                self.push_verbatim("\\");
-                if let Some(ch) = after_bs.chars().next() {
-                    let (esc, next) = after_bs.split_at(ch.len_utf8());
-                    self.push_verbatim(esc);
-                    tail = next;
-                } else {
-                    tail = after_bs;
-                }
-            } else if let Some(after_bt) = at_delim.strip_prefix('`') {
-                self.push_verbatim("`");
-                return after_bt;
-            } else if let Some(after_open) = at_delim.strip_prefix("${") {
-                self.push_verbatim("${");
-                let after_expr = self.push_segment(after_open, true);
-                if let Some(after_close) = after_expr.strip_prefix('}') {
-                    self.push_verbatim("}");
-                    tail = after_close;
-                } else {
-                    tail = after_expr;
-                }
-            } else {
-                let after_dollar = at_delim.strip_prefix('$').unwrap_or(at_delim);
-                self.push_verbatim("$");
-                tail = after_dollar;
-            }
-        }
-        self.push_verbatim(tail);
-        ""
     }
 
     fn finish(self) -> String {
@@ -3222,6 +3511,481 @@ mod tests {
         assert_ne!(
             public_api_hash(AstLanguage::TypeScript, ts_tpl_val_a),
             public_api_hash(AstLanguage::TypeScript, ts_tpl_val_c)
+        );
+    }
+
+    #[test]
+    fn issue_168_rust_tracks_referenced_private_use_type_const_const_fn_and_excludes_unused() {
+        let base = r#"
+            use crate::v1::UserId;
+            use crate::v1::UserRepo as RepoAlias;
+            use crate::prelude::*;
+            use crate::unused_mod::UnusedType;
+            use std::collections::HashMap;
+
+            type LocalId = UserId;
+            type UnusedAlias = u64;
+            type BodyOnlyAlias = String;
+
+            const SEED: usize = 4;
+            const UNUSED_CONST: usize = 99;
+            const _: () = { const HIDDEN: usize = 1; };
+
+            const fn calc_len(n: usize) -> usize { n + SEED }
+            const fn unused_cf() -> usize { 7 }
+
+            pub struct Packet<const N: usize = SEED> {
+                pub id: LocalId,
+                pub data: [u8; calc_len(2)],
+            }
+            pub fn fetch(repo: RepoAlias, extra: PreludeType, unused_cf: u32) -> u32 {
+                let _b: BodyOnlyAlias = String::new();
+                let _m: HashMap<u8, u8> = HashMap::new();
+                let _ = unused_cf;
+                1
+            }
+            fn private_fn() -> u32 { 10 }
+        "#;
+
+        let sigs = extract_public_signatures(AstLanguage::Rust, base).join("\n");
+        assert!(sigs.contains("use crate::v1::UserId;"));
+        assert!(sigs.contains("use crate::v1::UserRepo as RepoAlias;"));
+        assert!(sigs.contains("use crate::prelude::*;"));
+        assert!(sigs.contains("type LocalId = UserId;"));
+        assert!(sigs.contains("const SEED: usize = 4;"));
+        assert!(sigs.contains("const fn calc_len(n: usize) -> usize { n + SEED }"));
+        // Unreferenced private items (and body-only items) remain excluded!
+        assert!(!sigs.contains("UnusedType"));
+        assert!(!sigs.contains("HashMap"));
+        assert!(!sigs.contains("UnusedAlias"));
+        assert!(!sigs.contains("BodyOnlyAlias"));
+        assert!(!sigs.contains("UNUSED_CONST"));
+        assert!(!sigs.contains("HIDDEN"));
+        assert!(!sigs.contains("unused_cf()"));
+        assert!(!sigs.contains("private_fn"));
+
+        let h_base = public_api_hash(AstLanguage::Rust, base);
+        assert!(!h_base.starts_with("exact:"));
+
+        // Editing genuinely unreferenced items or non-const fn bodies preserves public_api_hash.
+        let unref_edited = base
+            .replace("UnusedType", "OtherUnused")
+            .replace("HashMap", "BTreeMap")
+            .replace("UnusedAlias = u64", "UnusedAlias = u128")
+            .replace("BodyOnlyAlias = String", "BodyOnlyAlias = Vec<u8>")
+            .replace("UNUSED_CONST: usize = 99", "UNUSED_CONST: usize = 100")
+            .replace("HIDDEN: usize = 1", "HIDDEN: usize = 2")
+            .replace(
+                "const fn unused_cf() -> usize { 7 }",
+                "const fn unused_cf() -> usize { 8 }",
+            )
+            .replace("10", "20")
+            .replace("1\n", "2\n");
+        assert_eq!(h_base, public_api_hash(AstLanguage::Rust, &unref_edited));
+
+        // Wildcard `use` with zero unresolved external type refs in public signatures stays excluded.
+        let wild_unused_v1 = r#"
+            use crate::unused_wild::*;
+            type Local = u32;
+            pub fn ok(x: Local) -> u32 { x }
+        "#;
+        let wild_unused_v2 = wild_unused_v1.replace("unused_wild", "unused_wild_v2");
+        assert!(
+            !extract_public_signatures(AstLanguage::Rust, wild_unused_v1)
+                .join("\n")
+                .contains("unused_wild")
+        );
+        assert_eq!(
+            public_api_hash(AstLanguage::Rust, wild_unused_v1),
+            public_api_hash(AstLanguage::Rust, &wild_unused_v2)
+        );
+
+        // Editing any referenced private use/type/const/const_fn MUST invalidate public_api_hash.
+        for variant in [
+            base.replace("crate::v1::UserId", "crate::v2::UserId"),
+            base.replace("UserRepo as RepoAlias", "UserRepoV2 as RepoAlias"),
+            base.replace("crate::prelude::*", "crate::prelude_v2::*"),
+            base.replace("type LocalId = UserId;", "type LocalId = u64;"),
+            base.replace("const SEED: usize = 4;", "const SEED: usize = 8;"),
+            base.replace("n + SEED", "n * SEED"),
+        ] {
+            assert_ne!(h_base, public_api_hash(AstLanguage::Rust, &variant));
+        }
+
+        // Cross-module and impl-header / impl-member private dependencies.
+        let mod_and_impl = r#"
+            type RootAlias = u32;
+            const ROOT_N: usize = 4;
+            type ImplTarget = InnerStruct;
+            struct InnerStruct;
+            pub mod sub {
+                use super::RootAlias;
+                pub fn api(x: RootAlias) -> [u8; super::ROOT_N] { [0; super::ROOT_N] }
+            }
+            impl ImplTarget {
+                const PRIV_M: usize = 2;
+                pub fn arr(&self) -> [u8; Self::PRIV_M] { [0; Self::PRIV_M] }
+            }
+        "#;
+        let h_mod = public_api_hash(AstLanguage::Rust, mod_and_impl);
+        assert!(!h_mod.starts_with("exact:"));
+        assert_ne!(
+            h_mod,
+            public_api_hash(
+                AstLanguage::Rust,
+                &mod_and_impl.replace("RootAlias = u32", "RootAlias = u64")
+            )
+        );
+        assert_ne!(
+            h_mod,
+            public_api_hash(
+                AstLanguage::Rust,
+                &mod_and_impl.replace("ROOT_N: usize = 4", "ROOT_N: usize = 8")
+            )
+        );
+        assert_ne!(
+            h_mod,
+            public_api_hash(
+                AstLanguage::Rust,
+                &mod_and_impl.replace("ImplTarget = InnerStruct", "ImplTarget = OtherStruct")
+            )
+        );
+        assert_ne!(
+            h_mod,
+            public_api_hash(
+                AstLanguage::Rust,
+                &mod_and_impl.replace("PRIV_M: usize = 2", "PRIV_M: usize = 5")
+            )
+        );
+
+        // Self-imports (`use a::{self}`, `use a::b::{self}`), alias/name isolation,
+        // empty inherent impl vs empty trait impl, and use_as_clause alias isolation.
+        let edge_cases = r#"
+            use single_mod::{self};
+            use crate::m_self::{self, Other};
+            use crate::deep::sub_self::{self};
+            use crate::unused_self::{self};
+            use crate::not_self_mod::{UnusedNotSelf};
+            use crate::ext::{UsedExt, HiddenExt as UNUSED_ALIAS_CONST};
+
+            mod m_inner {
+                const UNUSED_ALIAS_CONST: usize = 1;
+                type SameStruct = u16;
+                const fn same_fn() -> usize { 7 }
+            }
+            type not_self_mod = u32;
+            type UnusedImplAlias = PrivateItem;
+            type EmptyTraitTarget = PubItem;
+            struct PrivateItem;
+            pub struct PubItem;
+            pub struct SameStruct;
+            pub fn same_fn() {}
+            pub trait EmptyTrait {}
+            impl EmptyTrait for EmptyTraitTarget {}
+            impl UnusedImplAlias {
+                fn private_only(&self) {}
+            }
+            pub fn use_imports(
+                s: single_mod::Item,
+                a: m_self::Item,
+                b: sub_self::Item,
+                c: UsedExt,
+                d: not_self_mod,
+            ) {}
+        "#;
+        let edge_sigs = extract_public_signatures(AstLanguage::Rust, edge_cases).join("\n");
+        assert!(edge_sigs.contains("use single_mod::{self};"));
+        assert!(edge_sigs.contains("use crate::m_self::{self, Other};"));
+        assert!(edge_sigs.contains("use crate::deep::sub_self::{self};"));
+        assert!(edge_sigs.contains("type EmptyTraitTarget = PubItem;"));
+        assert!(!edge_sigs.contains("unused_self"));
+        assert!(!edge_sigs.contains("UnusedNotSelf"));
+        assert!(!edge_sigs.contains("SameStruct = u16"));
+        assert!(!edge_sigs.contains("same_fn() -> usize"));
+        assert!(!edge_sigs.contains("UnusedImplAlias"));
+        assert!(!edge_sigs.contains("const UNUSED_ALIAS_CONST"));
+    }
+
+    #[test]
+    fn issue_168_rust_cfg_attr_and_unsafe_export_attributes() {
+        let src = r#"
+            #[cfg_attr(unix, macro_export)]
+            macro_rules! cfg_mac {
+                () => { 1 };
+            }
+            #[cfg_attr(feature = "inner", macro_export(local_inner_macros))]
+            macro_rules! cfg_mac_inner {
+                () => { 2 };
+            }
+            #[cfg_attr(unix, no_mangle)]
+            extern "C" fn cfg_abi(x: i32) -> i32 { x }
+            #[cfg_attr(all(unix, not(miri)), export_name = "cfg_sym")]
+            fn cfg_named() {}
+            #[cfg_attr(unix, no_mangle)]
+            static CFG_STAT: u32 = 1;
+            #[cfg_attr(unix, unsafe(no_mangle))]
+            extern "C" fn cfg_unsafe_abi() {}
+            #[cfg_attr(unix, unsafe(export_name = "cfg_u_sym"))]
+            fn cfg_unsafe_named() {}
+
+            #[cfg_attr(no_mangle, inline)]
+            fn pred_only_priv() {}
+            #[cfg_attr(feature = "macro_export", inline)]
+            macro_rules! pred_str_priv { () => { 1 }; }
+            #[cfg_attr(unix, doc = "no_mangle")]
+            fn doc_str_priv() {}
+            #[cfg_attr(unix, macro_export = "bad")]
+            macro_rules! bad_val_priv { () => { 1 }; }
+            #[unsafe(inline)]
+            fn unsafe_other_priv() {}
+        "#;
+
+        let sigs = extract_public_signatures(AstLanguage::Rust, src).join("\n");
+        assert!(sigs.contains("macro_rules! cfg_mac"));
+        assert!(sigs.contains("macro_rules! cfg_mac_inner"));
+        assert!(sigs.contains("fn cfg_abi"));
+        assert!(sigs.contains("fn cfg_named"));
+        assert!(sigs.contains("static CFG_STAT"));
+        assert!(sigs.contains("fn cfg_unsafe_abi"));
+        assert!(sigs.contains("fn cfg_unsafe_named"));
+
+        assert!(!sigs.contains("pred_only_priv"));
+        assert!(!sigs.contains("pred_str_priv"));
+        assert!(!sigs.contains("doc_str_priv"));
+        assert!(!sigs.contains("bad_val_priv"));
+        assert!(!sigs.contains("unsafe_other_priv"));
+
+        let h = public_api_hash(AstLanguage::Rust, src);
+        assert!(!h.starts_with("exact:"));
+        for variant in [
+            src.replace("() => { 1 };", "() => { 9 };"),
+            src.replace("fn cfg_abi(x: i32)", "fn cfg_abi(x: i64)"),
+            src.replace("cfg_sym", "cfg_sym_v2"),
+            src.replace("CFG_STAT: u32 = 1", "CFG_STAT: u32 = 2"),
+            src.replace("fn cfg_unsafe_abi()", "fn cfg_unsafe_abi_v2()"),
+            src.replace("cfg_u_sym", "cfg_u_sym_v2"),
+        ] {
+            assert_ne!(h, public_api_hash(AstLanguage::Rust, &variant));
+        }
+
+        // Body-only edit on exported fn and private pred_only_priv preserves hash
+        let body_edited = src.replace("-> i32 { x }", "-> i32 { x + 1 }").replace(
+            "fn pred_only_priv() {}",
+            "fn pred_only_priv() { let _ = 1; }",
+        );
+        assert_eq!(h, public_api_hash(AstLanguage::Rust, &body_edited));
+
+        // Direct #[unsafe(no_mangle)] / #[unsafe(export_name = ...)] must also be exported
+        let direct_unsafe = r#"
+            #[unsafe(no_mangle)]
+            extern "C" fn u_abi() -> i32 { 1 }
+            #[unsafe(export_name = "u_sym")]
+            fn u_named() {}
+            #[unsafe(no_mangle)]
+            static U_STAT: u32 = 1;
+        "#;
+        let direct_sigs = extract_public_signatures(AstLanguage::Rust, direct_unsafe).join("\n");
+        assert!(direct_sigs.contains("fn u_abi"));
+        assert!(direct_sigs.contains("fn u_named"));
+        assert!(direct_sigs.contains("static U_STAT"));
+        let hu = public_api_hash(AstLanguage::Rust, direct_unsafe);
+        assert!(!hu.starts_with("exact:"));
+        assert_ne!(
+            hu,
+            public_api_hash(AstLanguage::Rust, &direct_unsafe.replace("u_sym", "u_sym2"))
+        );
+        assert_ne!(
+            hu,
+            public_api_hash(
+                AstLanguage::Rust,
+                &direct_unsafe.replace("u_abi()", "u_abi2()")
+            )
+        );
+        assert_ne!(
+            hu,
+            public_api_hash(
+                AstLanguage::Rust,
+                &direct_unsafe.replace("U_STAT: u32 = 1", "U_STAT: u32 = 2")
+            )
+        );
+    }
+
+    #[test]
+    fn issue_168_ts_imports_uninit_typed_decls_default_params_and_template_normalizer() {
+        // 1. import_statement bindings tracked when referenced by exported items
+        let imp_param_v1 = r#"
+            import { Foo } from "./a";
+            export function useFoo(x: Foo): void {}
+        "#;
+        let imp_param_v2 = imp_param_v1.replace("./a", "./b");
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, imp_param_v1),
+            public_api_hash(AstLanguage::TypeScript, &imp_param_v2)
+        );
+
+        let imp_reexport_v1 = r#"
+            import { Foo as LocalFoo } from "./a";
+            export { LocalFoo as PublicFoo };
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, imp_reexport_v1),
+            public_api_hash(
+                AstLanguage::TypeScript,
+                &imp_reexport_v1.replace("./a", "./b")
+            )
+        );
+
+        let imp_default_v1 = r#"
+            import Api from "./a";
+            export default Api;
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, imp_default_v1),
+            public_api_hash(
+                AstLanguage::TypeScript,
+                &imp_default_v1.replace("./a", "./b")
+            )
+        );
+
+        let imp_ns_v1 = r#"
+            import * as Ns from "./a";
+            export function f(x: Ns.Item): void {}
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, imp_ns_v1),
+            public_api_hash(AstLanguage::TypeScript, &imp_ns_v1.replace("./a", "./b"))
+        );
+
+        let imp_req_v1 = r#"
+            import Req = require("./a");
+            export function f(x: Req): void {}
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, imp_req_v1),
+            public_api_hash(AstLanguage::TypeScript, &imp_req_v1.replace("./a", "./b"))
+        );
+
+        // Unreferenced import used only in body remains AST-cuttable
+        let imp_unused_v1 = r#"
+            import { Unused } from "./a";
+            export function ok(x: number): number { return Unused(x); }
+        "#;
+        let imp_unused_v2 = r#"
+            import { Unused } from "./b";
+            export function ok(x: number): number { return Unused(x + 1); }
+        "#;
+        assert!(!public_api_hash(AstLanguage::TypeScript, imp_unused_v1).starts_with("exact:"));
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, imp_unused_v1),
+            public_api_hash(AstLanguage::TypeScript, imp_unused_v2)
+        );
+
+        // 2. Uninitialized typed exported declarations (`export let cur: Id;`, `export var x: Foo;`)
+        let uninit_let_v1 = r#"
+            type Id = string;
+            export let cur: Id;
+        "#;
+        let uninit_let_v2 = r#"
+            type Id = number;
+            export let cur: Id;
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, uninit_let_v1),
+            public_api_hash(AstLanguage::TypeScript, uninit_let_v2)
+        );
+
+        let uninit_var_v1 = r#"
+            import { Foo } from "./a";
+            export var x: Foo;
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, uninit_var_v1),
+            public_api_hash(
+                AstLanguage::TypeScript,
+                &uninit_var_v1.replace("./a", "./b")
+            )
+        );
+
+        // 3. Inferred default parameter values in exported functions / arrows / methods
+        let def_fn_v1 = r#"
+            const DEF = 42;
+            export function f(x = DEF): void {}
+        "#;
+        let def_fn_v2 = r#"
+            const DEF = "str";
+            export function f(x = DEF): void {}
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, def_fn_v1),
+            public_api_hash(AstLanguage::TypeScript, def_fn_v2)
+        );
+
+        let def_imp_v1 = r#"
+            import { DEF } from "./a";
+            export const g = (x = DEF): void => {};
+            export class C { m(x = DEF): void {} }
+        "#;
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, def_imp_v1),
+            public_api_hash(AstLanguage::TypeScript, &def_imp_v1.replace("./a", "./b"))
+        );
+
+        // Literal default parameter remains AST-cuttable on body edits
+        let lit_def_v1 = r#"export function f(x = 1): number { return x; }"#;
+        let lit_def_v2 = r#"export function f(x = 1): number { return x + 2; }"#;
+        assert!(!public_api_hash(AstLanguage::TypeScript, lit_def_v1).starts_with("exact:"));
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, lit_def_v1),
+            public_api_hash(AstLanguage::TypeScript, lit_def_v2)
+        );
+
+        // 4. WsNormalizer template-literal lexer state preservation across string/comment spans
+        let tpl_tail_a = "export const MSG: string = `hi  ${ /* c1 */ \"a  b\" }  bye`;";
+        let tpl_tail_b = "export const MSG: string = `hi  ${ /* c1 */ \"a  b\" } bye`;";
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, tpl_tail_a),
+            public_api_hash(AstLanguage::TypeScript, tpl_tail_b)
+        );
+
+        let tpl_after_a = "export function f(a = `x ${ /* c1 */ \"y\" } z`,   b:  number): void {}";
+        let tpl_after_b = "export function f(a = `x ${ /* c2 */ \"y\" } z`, b: number): void {}";
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, tpl_after_a),
+            public_api_hash(AstLanguage::TypeScript, tpl_after_b)
+        );
+
+        let tpl_type_a = "export type Route = `GET  /${string}  end`;";
+        let tpl_type_b = "export type Route = `GET  /${string} end`;";
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, tpl_type_a),
+            public_api_hash(AstLanguage::TypeScript, tpl_type_b)
+        );
+
+        let tpl_nested_a =
+            "export const NEST: string = `it's \"ok\"  ${ `in  ${ /* c1 */ 'x  y' }  mid` }  out`;";
+        let tpl_nested_c =
+            "export const NEST: string = `it's \"ok\"  ${ `in  ${ /* c2 */ 'x  y' }  mid` }  out`;";
+        let tpl_nested_b =
+            "export const NEST: string = `it's \"ok\"  ${ `in  ${ /* c1 */ 'x  y' }  mid` } out`;";
+        assert_eq!(
+            public_api_hash(AstLanguage::TypeScript, tpl_nested_a),
+            public_api_hash(AstLanguage::TypeScript, tpl_nested_c)
+        );
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, tpl_nested_a),
+            public_api_hash(AstLanguage::TypeScript, tpl_nested_b)
+        );
+
+        // Comment between identifier and raw string prefix resets prev_ident
+        assert_eq!(
+            public_api_hash(AstLanguage::Rust, "pub const S: &str = r\"a  b\";"),
+            public_api_hash(AstLanguage::Rust, "pub const S: &str = /* c */r\"a  b\";")
+        );
+        let mac_raw_a = "macro_rules! m { () => { ident/*c*/r\"a  b\" }; }\n#[macro_export]\nmacro_rules! pub_m { () => { ident/*c*/r\"a  b\" }; }";
+        let mac_raw_b = "macro_rules! m { () => { ident/*c*/r\"a  b\" }; }\n#[macro_export]\nmacro_rules! pub_m { () => { ident/*c*/r\"a b\" }; }";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, mac_raw_a),
+            public_api_hash(AstLanguage::Rust, mac_raw_b)
         );
     }
 }
