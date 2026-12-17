@@ -137,12 +137,21 @@ pub struct AstEarlyCutoffConfig {
     pub languages: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlakinessConfig {
     #[serde(default)]
     pub retry_on_fail: bool,
     #[serde(default = "default_max_retries")]
     pub max_retries: u8,
+}
+
+impl Default for FlakinessConfig {
+    fn default() -> Self {
+        Self {
+            retry_on_fail: false,
+            max_retries: default_max_retries(),
+        }
+    }
 }
 
 fn default_max_retries() -> u8 {
@@ -1542,5 +1551,16 @@ mod tests {
                 "expected InvalidEnv containing {expected_reason} for ({bad_k:?}, {bad_v:?}), got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn issue_168_flakiness_config_default_matches_serde_default() {
+        let def = FlakinessConfig::default();
+        assert!(!def.retry_on_fail);
+        assert_eq!(def.max_retries, 2);
+
+        let from_empty_json: FlakinessConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty_json.retry_on_fail, def.retry_on_fail);
+        assert_eq!(from_empty_json.max_retries, def.max_retries);
     }
 }

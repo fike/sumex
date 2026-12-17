@@ -603,13 +603,13 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
     use std::sync::LazyLock;
 
     static RUN_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^===\s+(?:RUN|CONT)\s+([A-Za-z0-9_./-]+)"));
+        LazyLock::new(|| compile_static_regex(r"^===\s+(?:RUN|CONT)\s+(\S+)"));
     static PAUSE_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^===\s+PAUSE\s+([A-Za-z0-9_./-]+)"));
+        LazyLock::new(|| compile_static_regex(r"^===\s+PAUSE\s+(\S+)"));
     static PASS_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^---\s+(?:PASS|SKIP):\s+([A-Za-z0-9_./-]+)"));
+        LazyLock::new(|| compile_static_regex(r"^---\s+(?:PASS|SKIP):\s+(\S+)"));
     static FAIL_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^---\s+FAIL:\s+([A-Za-z0-9_./-]+)"));
+        LazyLock::new(|| compile_static_regex(r"^---\s+FAIL:\s+(\S+)"));
     static GO_LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
         compile_static_regex(r"^[ \t]*(?:\./)?([^\s:]+\.go):(\d+)(?::(\d+))?:\s*(.+)$")
     });
@@ -1085,14 +1085,10 @@ fn extract_sarif_message(
                         .or_else(|| entry.get("markdown").and_then(|v| v.as_str()))
                 });
             if let Some(template) = tmpl {
-                let mut rendered = template.to_string();
-                if let Some(args) = msg.get("arguments").and_then(|v| v.as_array()) {
-                    for (i, arg) in args.iter().enumerate() {
-                        if let Some(arg_s) = arg.as_str() {
-                            rendered = rendered.replace(&format!("{{{i}}}"), arg_s);
-                        }
-                    }
-                }
+                let rendered = match msg.get("arguments").and_then(|v| v.as_array()) {
+                    Some(args) => render_sarif_message(template, args),
+                    None => template.to_string(),
+                };
                 let trimmed = rendered.trim();
                 if !trimmed.is_empty() {
                     return trimmed.to_string();
@@ -1113,6 +1109,28 @@ fn extract_sarif_message(
         .filter(|s| !s.is_empty())
         .unwrap_or("SARIF finding")
         .to_string()
+}
+
+fn render_sarif_message(template: &str, args: &[serde_json::Value]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after_open)) = rest.split_once('{') {
+        out.push_str(before);
+        if let Some((inside, after_close)) = after_open.split_once('}')
+            && !inside.is_empty()
+            && inside.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(idx) = inside.parse::<usize>()
+            && let Some(arg_s) = args.get(idx).and_then(|v| v.as_str())
+        {
+            out.push_str(arg_s);
+            rest = after_close;
+        } else {
+            out.push('{');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 struct SarifLocation {
@@ -2821,5 +2839,89 @@ pkg/other.go:7:3: syntax error\n";
         assert!(ext_hint.contains("EPSS: 0.12"));
         assert!(!ext_hint.contains("KEV"));
         assert!(ext_hint.contains("Docs: https://example.test/rules/EXT-101"));
+    }
+
+    #[test]
+    fn issue_168_go_subtests_and_sarif_single_pass_substitution() {
+        // 1. Go subtest names containing `=`, `+`, `:`, `[0]`, etc.
+        let go_log = concat!(
+            "=== RUN   TestParse/x=1\n",
+            "    parse_test.go:10: t.Log passing subtest\n",
+            "--- PASS: TestParse/x=1 (0.00s)\n",
+            "=== RUN   TestParse/a+b:case[0]\n",
+            "=== PAUSE TestParse/a+b:case[0]\n",
+            "=== CONT  TestParse/a+b:case[0]\n",
+            "    parse_test.go:25: expected 42, got 0\n",
+            "--- FAIL: TestParse/a+b:case[0] (0.01s)\n",
+        );
+        let go_rep = distill_output(
+            "run_go_subtest",
+            "go",
+            &DistillerKind::Go,
+            go_log.as_bytes(),
+            b"",
+            "sha256:gosub",
+            None,
+            10,
+        );
+        assert_eq!(go_rep.diagnostics.len(), 1, "got: {:?}", go_rep.diagnostics);
+        assert_eq!(
+            go_rep.diagnostics[0].symbol_signature.as_deref(),
+            Some("TestParse/a+b:case[0]")
+        );
+
+        let go_eq_fail = concat!(
+            "=== RUN   TestParse/x=1\n",
+            "    parse_test.go:12: mismatch\n",
+            "--- FAIL: TestParse/x=1 (0.00s)\n",
+        );
+        let go_eq_rep = distill_output(
+            "run_go_eq",
+            "go",
+            &DistillerKind::Go,
+            go_eq_fail.as_bytes(),
+            b"",
+            "sha256:goeq",
+            None,
+            10,
+        );
+        assert_eq!(go_eq_rep.diagnostics.len(), 1);
+        assert_eq!(
+            go_eq_rep.diagnostics[0].symbol_signature.as_deref(),
+            Some("TestParse/x=1")
+        );
+
+        // 2. SARIF messageStrings single-pass placeholder substitution (no double-substitution).
+        let sarif = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "scanner",
+                        "rules": [{
+                            "id": "SARIF-SP",
+                            "messageStrings": {
+                                "msg": { "text": "Pattern {0} matched {1} with {9} and {foo}" }
+                            }
+                        }]
+                    }
+                },
+                "results": [{
+                    "ruleId": "SARIF-SP",
+                    "level": "warning",
+                    "message": {
+                        "id": "msg",
+                        "arguments": ["literal {1}", "second_arg"]
+                    }
+                }]
+            }]
+        })
+        .to_string();
+        let sarif_diags = parse_sarif_json(&sarif);
+        assert_eq!(sarif_diags.len(), 1);
+        assert_eq!(
+            sarif_diags[0].message,
+            "Pattern literal {1} matched second_arg with {9} and {foo}"
+        );
     }
 }
