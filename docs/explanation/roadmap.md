@@ -4,31 +4,29 @@
 
 This page mirrors Sumex's canonical root [`ROADMAP.md`](https://github.com/fike/sumex/blob/main/ROADMAP.md) inside the Diátaxis documentation portal, outlining short-, medium-, and long-term milestones, explicit architectural non-goals, and upgrade policies. All upcoming features and soundness fixes are tracked in English [GitHub Issues](https://github.com/fike/sumex/issues) and [Milestones](https://github.com/fike/sumex/milestones).
 
-For current `v0.1.0` boundaries and architectural background, see [Speculative Execution, AST Early Cutoff & Isolation Tiers](./speculative-engine.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md), [RFC-001](../RFC-001.md), and [RFC-002](../RFC-002-DISTRIBUTED-K8S.md).
+For current `v0.2.0` boundaries and architectural background, see [Speculative Execution, AST Early Cutoff & Isolation Tiers](./speculative-engine.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md), [RFC-001](../RFC-001.md), and [RFC-002](../RFC-002-DISTRIBUTED-K8S.md).
 
 ---
 
-## 1. Release Baseline (`v0.1.0` — `2026-12-11`)
+## 1. Release History (`v0.1.0` & `v0.2.0`)
 
-- **Core Speculative Engine & Caching:** `VirtualWorkspace` materialization, L2 SQLite WAL + SHA-256 CAS, `AST_EARLY_CUTOFF` prototype (`rust`, `typescript`), and `SpeculativeMergeQueue` state tracking (`GET /queue`).
-- **Hermetic TypeScript DSL:** In-memory `oxc` transpilation + deterministic `rquickjs` evaluation (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout) and `@sumex/sdk`.
-- **Multi-Tier Execution:** `LocalIsolatedRunner`, `OverlayIsolatedRunner`, `FirecrackerRunner` (`AF_VSOCK`), distributed Pool A `sumex-worker` (`L1CasStore` + `ConsistentHashRing`), and Pool B Kata `SandboxWarmPool`.
-- **Diagnostics, Governance & Integrations:** Phase 1 `sumex-distill` + `evalStep`, two-stage `PolicyEngine` + `SecretVault` + unsigned SLSA v1.0 JSON + `audit.jsonl`, `sumex` CLI/TUI, Streamable HTTP MCP (`/mcp`), outbound GitHub App ETag `304` poller, Helm chart, and Docker Compose stack. See [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).
+- **`v0.2.0` (`2026-12-17`):** Sound upstream-interface `AST_EARLY_CUTOFF` + Rust/TSX extraction (`#63`), PR diff & `extra_files` policy parity + decoupled `Sumex Policy` Check Run + binary-patch/symlink containment (`#64`, `#161`, `#164`), `opentelemetry_sdk` + `/metrics` + persistent SQLite `/finops` & MCP `get_finops` (`#65`, `#149`), worker `step.inputs` filtering + reflink/hardlink materialization + gRPC TLS/mTLS + Pool B offline caches (`#66`, `#123`, `#158`), shell-free `commands`/`env` (`#73`), `sarif` distiller (`#145`), honored MCP `max_diagnostics` (`#165`), 5 fuzz targets (`#162`), OPA/Trivy/RustSec/Cargo-Deny (`#121`), and CLI cross-build verification (`#179`).
+- **`v0.1.0` (`2026-12-11`):** Speculative `VirtualWorkspace` materialization, L2 SQLite WAL + SHA-256 CAS, `AST_EARLY_CUTOFF` prototype, `SpeculativeMergeQueue` state tracking (`GET /queue`), in-memory `oxc` + `rquickjs` pipeline DSL (`@sumex/sdk`), `LocalIsolatedRunner`, `OverlayIsolatedRunner`, `FirecrackerRunner` (`AF_VSOCK`), distributed Pool A `sumex-worker` (`L1CasStore` + `ConsistentHashRing`), Pool B Kata `SandboxWarmPool`, Phase 1 `sumex-distill` + `evalStep`, two-stage `PolicyEngine` + `SecretVault` + unsigned SLSA v1.0 JSON + `audit.jsonl`, `sumex` CLI/TUI, Streamable HTTP MCP (`/mcp`), outbound GitHub App ETag `304` poller, Helm chart, and Docker Compose stack. See [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).
 
 ---
 
-## 2. Short-Term / P0 (`#63`–`#66`, `#73` — Soundness, Security Parity, Observability, Delta Performance & Shell-Free Ergonomics)
+## 2. Delivered in `v0.2.0` (`#63`–`#66`, `#73` — Soundness, Security Parity, Observability, Delta Performance & Shell-Free Ergonomics)
 
-1. **Sound `AST_EARLY_CUTOFF` & Rust/TSX Extraction Fixes ([`#63`](https://github.com/fike/sumex/issues/63)):**
-   Separate a step's own inputs (exact byte hashing on compile/unit-test steps) from upstream `depends_on` public interfaces so broken internal bodies never hit a `0 ms` green cache; parse `.tsx` with `LANGUAGE_TSX`; fix TypeScript class public methods, arrow-function initializers, and `export default` / re-exports; and include Rust `impl Trait for Type`, `pub use`, `pub static`, `pub union`, and exported macros.
-2. **Close `PolicyEngine` Bypass & Fix `sumex watch` Change Detection ([`#64`](https://github.com/fike/sumex/issues/64)):**
-   Compute actual base-vs-head PR diffs and bot/agent actor detection in `github.rs` PR polling; scan `extra_files` contents alongside `unified_diff` in `PolicyEngine::evaluate_patch` and expose `--require-tests-on-src-change`; replace `sumex watch` diff-length detection with SHA-256 hashing and include `.gitignore`-aware untracked files in `sumex run` / `sumex watch`.
-3. **OpenTelemetry SDK Exporters & Persistent Agentic FinOps ([`#65`](https://github.com/fike/sumex/issues/65)):**
-   Wire `opentelemetry_sdk`, `--otlp-endpoint`, and Prometheus `/metrics` so `sumex.patch_to_feedback_ms`, `sumex.distillation_compression_ratio`, and `sumex.agent_convergence_loops` export live metrics instead of dropping into a no-op meter; extend SQLite `runs` to persist actor/session metadata, `provenance_cas_hash`, `eval_verdicts`, `tokens_saved`, and `compute_vcpu_ms`; and expose `GET /finops`.
-4. **Worker Manifest `step.inputs` Filtering & Hardlink/Reflink Materialization ([`#66`](https://github.com/fike/sumex/issues/66)):**
-   Filter remote worker manifests by `step.inputs` (plus required lockfiles/manifests and step `workdir`) before `ExecuteRemoteStep`; materialize immutable `L1CasStore` blobs on workers via reflink/hardlink (with `fs::copy` cross-device fallback); and cache immutable `base_commit` trees and `WorkspaceFileIndex` entries on the Control Plane (`WorkspaceProvider` groundwork).
-5. **Shell-Free `@sumex/sdk` Multi-Command & Static `env`, Bun/Python/Playwright `ToolchainCacheLayout`, and `evals.rs` Fixes ([`#73`](https://github.com/fike/sumex/issues/73), coordinated with [`fike/uirapia#58`](https://github.com/fike/uirapia/issues/58)):**
-   Extend `@sumex/sdk` (`StepInput` / `StepSpec`), `sumex-core`, and `sumex-runner` with ordered shell-free multi-command execution (`commands: string[][]` or equivalent multi-argv step execution) and declarative static `env: Record<string, string>` (alongside `env_allowlist`) without shell interpolation—unblocking `UIRAPIA-SUMEX-001` in `fike/uirapia#58` so pipelines can remove `["sh", "-c", ...]` wrappers; add Bun (`BUN_INSTALL_CACHE_DIR`), Python (`UV_CACHE_DIR` / `PIP_CACHE_DIR`), and Playwright (`PLAYWRIGHT_BROWSERS_PATH`) directories to `ToolchainCacheLayout` without host-specific hardcoded paths; and fix `crates/sumex-distill/src/evals.rs` (`EvalClient`) to truncate `unified_diff` on UTF-8 char boundaries (`floor_char_boundary` / safe char slicing instead of raw byte slicing at `8000`) and honor `spec.model_profile` (falling back to the server `--eval-model` default).
+1. **Sound `AST_EARLY_CUTOFF` & Rust/TSX Extraction (`#63` — Delivered):**
+   Separated a step's own inputs (always exact-byte hashed) from upstream `depends_on` / `interface_inputs` public signatures, switched `.tsx` parsing to `LANGUAGE_TSX`, and expanded TypeScript and Rust public-interface extraction.
+2. **Policy Parity, Check Separation & Path Containment (`#64`, `#153`, `#161`, `#164` — Delivered):**
+   Enabled real PR diffs and configurable `--github-bot-actor` detection, full `extra_files` + preimage scanning in `PolicyEngine::evaluate_patch`, decoupled `Sumex Policy` Check Run feedback, `--require-tests-on-src-change`, `cap-std` workspace confinement, `GIT binary patch` and symlink blocking, and SHA-256 + `.gitignore`-aware untracked tracking in `sumex run` / `sumex watch`.
+3. **OpenTelemetry SDK Exporters & Persistent Agentic FinOps (`#65`, `#149` — Delivered):**
+   Wired `opentelemetry_sdk`, `--otlp-endpoint`, Prometheus `/metrics`, persistent SQLite `runs` (`provenance_cas_hash`, `eval_verdicts`, sessions, tokens, compute vCPU-ms), `GET /finops`, and MCP `get_finops`.
+4. **Worker Manifest Filtering, Hardlink/Reflink Materialization & mTLS/Offline Caches (`#66`, `#123`, `#158` — Delivered):**
+   Filtered remote worker manifests by `step.inputs` + lockfiles + `workdir`, materialized `L1CasStore` blobs via reflink/hardlink, added `WorkspaceProvider`, gRPC TLS/mTLS + worker Bearer auth, and Pool B offline dependency caches.
+5. **Shell-Free `commands` & `env`, SARIF Distiller, Fuzzing & Cross-Build Gates (`#73`, `#121`, `#145`, `#162`, `#165`, `#168`, `#179` — Delivered):**
+   Added shell-free `commands: string[][]` and static `step.env`, Bun/`uv`/pip/Playwright `ToolchainCacheLayout` dirs, `sarif` distiller, honored MCP `max_diagnostics`, optional `evalStep.depends_on`, UTF-8-safe + SSRF-hardened `EvalClient`, 5 `cargo-fuzz` targets, OPA/Trivy/RustSec/Cargo-Deny CI gates, and Linux CLI cross-build verification (`cross-build.sh`).
 
 ---
 
@@ -36,8 +34,8 @@ For current `v0.1.0` boundaries and architectural background, see [Speculative E
 
 1. **`SpeculativeMergeQueue` Batch Composition & Out-of-Order Promotion ([`#67`](https://github.com/fike/sumex/issues/67)):**
    Wire `SpeculativeMergeQueue::plan_speculative_batches` to execute concurrent stacked virtual trees (`[P1]`, `[P1+P2]`, `[P1..Pk]`) via `VirtualWorkspace::materialize_stack`; track `PassedWaitingHead` for out-of-order promotions, re-speculate downstream patches on mid-queue ejection, and provide an opt-in Git/GitHub merge executor for approved `AutoMerge` items.
-2. **Polyglot `.scm` `tree-sitter` Query Engine, AST Test Integrity Delta & Universal Distillers ([`#68`](https://github.com/fike/sumex/issues/68)):**
-   Replace static Rust/TS AST visitors with declarative `tree_sitter::Query` (`.scm`) language packs (`public_api.scm`, `test_integrity.scm`, `enclosing_symbol.scm`) and on-demand CAS-cached WASM grammars covering Rust, TypeScript/TSX, Python, Go, and Java; compute AST net assertion/suppression deltas in `PolicyEngine` with configurable polyglot `sensitive_path_prefixes`; and refactor `sumex-distill` to a `DiagnosticParser` registry adding native `cargo test` panics, Jest/Vitest, JUnit XML/Maven/Gradle, SARIF 2.1.0, real `tree-sitter` `AstContext`, honored MCP `max_diagnostics`, and an explicit `max_tokens` budget.
+2. **Polyglot `.scm` `tree-sitter` Query Engine, AST Test Integrity Delta & Remaining Distillers ([`#68`](https://github.com/fike/sumex/issues/68)):**
+   Replace static Rust/TS AST visitors with declarative `tree_sitter::Query` (`.scm`) language packs (`public_api.scm`, `test_integrity.scm`, `enclosing_symbol.scm`) and on-demand CAS-cached WASM grammars covering Rust, TypeScript/TSX, Python, Go, and Java; compute AST net assertion/suppression deltas in `PolicyEngine`; and extend `DiagnosticParser` with native `cargo test` panics, Jest/Vitest, JUnit XML/Maven/Gradle, real `tree-sitter` `AstContext`, and an explicit `max_tokens` budget *(SARIF 2.1.0, honored `max_diagnostics`, and `--policy-sensitive-path-prefix` shipped in `v0.2.0`)*.
 3. **Linux Kernel Isolation for Local/Overlay Runners & Declarative Step `services` ([`#69`](https://github.com/fike/sumex/issues/69)):**
    Enforce Linux user/PID/mount/optional net namespaces, Landlock FS confinement, `seccomp-bpf` baseline filtering, and `cgroups v2` `vcpus`/`memory_mb` caps inside `OverlayIsolatedRunner` (with graceful documented degradation on restricted kernels); add declarative `services: [...]` to `@sumex/sdk` and `StepSpec` for ephemeral `molock` HTTP/SSE fault-injection sidecars and `< 50 ms` CoW ephemeral PostgreSQL/Redis databases (local reflink/Btrfs/ZFS clones or external Neon/Kubernetes `VolumeSnapshot` hooks).
 4. **Asynchronous Human Review Synthesis ([`#70`](https://github.com/fike/sumex/issues/70)):**
@@ -65,6 +63,6 @@ For current `v0.1.0` boundaries and architectural background, see [Speculative E
 
 ## 6. Version Maintenance & Upgrade Policy
 
-- **Supported Releases:** The latest minor release series (`0.1.x` / `main`) receives active bugfixes, security patches, and documentation updates (`SECURITY.md`).
+- **Supported Releases:** The latest minor release series (`0.2.x` / `main`) receives active bugfixes, security patches, and documentation updates (`SECURITY.md`).
 - **In-Place Upgrade:** Re-run `install.sh --version <vX.Y.Z>` or `cargo binstall sumex-cli sumex-server` to upgrade cleanly.
 - **Additive Schema Evolution:** `.sumex/pipeline.ts` (`schema_version: "1.0"`), distilled diagnostics (`schema_version: "1.0"`), and MCP/HTTP response structures favor backward-compatible additive evolution; breaking changes are documented in [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).

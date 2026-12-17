@@ -1,6 +1,6 @@
 ---
 name: verify-and-release-gates
-description: "Runs Sumex pre-PR verification gates (fmt, clippy, unit/E2E tests, cargo-mutants, coverage, site build, multi-agent sync, uirapia SAST, cargo-audit, and OpenSSF Scorecard) and release packaging checks."
+description: "Runs Sumex pre-PR verification gates (fmt, clippy, unit/E2E tests, cargo-mutants, coverage, site build, multi-agent sync, uirapia SAST, RustSec/cargo-deny, fuzz, infra policies, cross-build, and OpenSSF Scorecard) and release packaging checks."
 license: Apache-2.0
 ---
 
@@ -26,20 +26,26 @@ Run the gates relevant to your touched paths (or the full matrix before opening 
    `cargo test --workspace --lib`
    `cargo test --workspace --tests`
 3. **Mutation Testing (`0` surviving mutants required when touching `sumex-policy` or `sumex-core`):**
-   `cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30`
-   `cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30`
+   `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
+   `cargo mutants -p sumex-core --no-shuffle --shard 0/3 -j 4 --timeout 30` *(all 3 shards `0/3`, `1/3`, `2/3`)*
+   `./deploy/scripts/run-mutants-diff.sh && ./deploy/scripts/test-mutants-diff.sh`
 4. **Line Coverage (`>= 80%` workspace floor):**
    `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
 5. **Multi-Agent Harness Sync (`0` drift):**
    `./deploy/scripts/test-sync-agents.sh`
 6. **Static Website, `mdBook` & Idempotent `gh-pages` Dry-Run:**
    `./deploy/scripts/test-site-build.sh`
-7. **SAST, Secrets, Dependency Advisories & OpenSSF Scorecard:**
+7. **SAST, Secrets, RustSec/Cargo-Deny, Fuzz & Shell/Workflow Lints:**
    `uirapia scan .`
-   `cargo audit`
-   `./deploy/scripts/run-scorecard.sh`
+   `./deploy/scripts/audit-rustsec.sh && ./deploy/scripts/check-cargo-deny.sh`
+   `./deploy/scripts/run-fuzz.sh --smoke`
+   `./deploy/scripts/lint-scripts.sh && ./deploy/scripts/lint-scripts.sh --actions`
+8. **Infra Policies, Cross-Build & OpenSSF Scorecard:**
+   `./deploy/scripts/verify-infra-policies.sh && ./deploy/scripts/test-docker-compose.sh --static-only`
+   `./deploy/scripts/test-cross-build.sh && ./deploy/scripts/test-scorecard-compare.sh`
+   `./deploy/scripts/run-scorecard.sh --local-only --offline` *(scheduled / release audit: `--compare-api`)*
 
 ## 3. Release Packaging Verification (When Touching `deploy/` or Release Artifacts)
 
-1. Run `./deploy/scripts/package-release.sh v0.1.0-verify` and `./deploy/scripts/test-install.sh`.
-2. When `deploy/docker` or `deploy/helm` or `sdks/typescript` are modified, also run `./deploy/scripts/test-helm-sdk.sh` (and `./deploy/scripts/test-docker-compose.sh` if Docker is available).
+1. Run `./deploy/scripts/package-release.sh v0.2.0-verify` and `./deploy/scripts/test-install.sh`.
+2. When `deploy/docker` or `deploy/helm` or `sdks/typescript` are modified, also run `./deploy/scripts/test-helm-sdk.sh`.

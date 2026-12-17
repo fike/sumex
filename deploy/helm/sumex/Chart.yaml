@@ -2,8 +2,8 @@ apiVersion: v2
 name: sumex
 description: Agent-native speculative CI/CD control plane, warm L1 CAS workers, and zero-trust Kata sandbox pools
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.2.0
+appVersion: "0.2.0"
 kubeVersion: ">=1.26.0-0"
 home: https://fike.github.io/sumex/
 sources:

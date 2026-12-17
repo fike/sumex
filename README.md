@@ -90,10 +90,10 @@ Install optional TypeScript editor autocomplete with `npm install -D @sumex/sdk`
 | Quadrant | Guides |
 | :--- | :--- |
 | **Tutorial** | [Quickstart: Install, Control Plane & Speculative TUI](./docs/tutorials/quickstart.md) |
-| **How-To Guides** | [Dogfood GitHub App CI/CD & AI Agent MCP Setup](./docs/how-to/github-dogfood-agents.md) · [Docker Compose, Multi-Tier Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md) · [Distributable Agent Pack (`sumex init --agents`)](./integrations/agent-pack/README.md) |
+| **How-To Guides** | [Dogfood GitHub App CI/CD & AI Agent MCP Setup](./docs/how-to/github-dogfood-agents.md) · [Docker Compose, Multi-Tier Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md) · [Pool B Offline Caches & Hydration](./docs/how-to/kata-offline-cache.md) · [Release Gate & OpenSSF Checklist](./docs/how-to/release-checklist.md) · [Distributable Agent Pack (`sumex init --agents`)](./integrations/agent-pack/README.md) |
 | **Reference** | [TypeScript Pipeline DSL & `@sumex/sdk`](./docs/reference/pipeline-sdk.md) · [CLI, Control Plane, Worker & Policy Reference](./docs/reference/cli-server-api.md) · [Glossary of Sumex Terms](./docs/reference/glossary.md) ([`CHANGELOG.md`](./CHANGELOG.md)) |
 | **Explanation & RFCs** | [From GitHub Actions to Sumex](./docs/explanation/from-ci-to-sumex.md) · [Speculative Engine, AST Cutoff & Crate Topology](./docs/explanation/speculative-engine.md) · [Policy, Trust Separation & SLSA](./docs/explanation/policy-and-security.md) · [Roadmap (`ROADMAP.md`)](./ROADMAP.md) ([Docs](./docs/explanation/roadmap.md)) · [CharlesCD Benchmark](./docs/BENCHMARK-CHARLESCD.md) · [RFC-001](./docs/RFC-001.md) · [RFC-002](./docs/RFC-002-DISTRIBUTED-K8S.md) |
-| **Security & Governance** | [Security Policy](./SECURITY.md) · [Contributing & Quality Gates](./CONTRIBUTING.md) · [Governance](./GOVERNANCE.md) · [Code of Conduct](./CODE_OF_CONDUCT.md) · [Agent Harness (`AGENTS.md`)](./AGENTS.md) |
+| **Security & Governance** | [Threat Model (STRIDE)](./docs/security/threat-model.md) · [Security Assurance Case](./docs/security/assurance-case.md) · [Security Policy](./SECURITY.md) · [Contributing & Quality Gates](./CONTRIBUTING.md) · [Governance](./GOVERNANCE.md) · [Code of Conduct](./CODE_OF_CONDUCT.md) · [Agent Harness (`AGENTS.md`)](./AGENTS.md) |
 
 Full index: [`docs/README.md`](./docs/README.md).
 

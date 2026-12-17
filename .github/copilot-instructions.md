@@ -13,29 +13,33 @@ Sumex is an agent-native, speculative CI/CD control plane and execution engine w
 - **Unit & binary E2E test suites:**
   `cargo test --workspace --lib && cargo test --workspace --tests`
 - **Mutation testing gates (`0` surviving mutants required):**
-  `cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30`
-  `cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30`
+  `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
+  `cargo mutants -p sumex-core --no-shuffle --shard 0/3 -j 4 --timeout 30` *(shards `0/3`, `1/3`, `2/3` in CI)*
+  `./deploy/scripts/run-mutants-diff.sh`
 - **Line coverage gate (`>= 80%` required):**
   `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
 - **Static site, Diátaxis `mdBook` & idempotent `gh-pages` verification:**
   `./deploy/scripts/test-site-build.sh`
 - **Multi-agent adapter sync & drift verification:**
   `./deploy/scripts/sync-agents.sh` (verify clean state with `./deploy/scripts/test-sync-agents.sh`)
-- **AppSec, secret & supply-chain gates:**
-  `uirapia scan . && cargo audit && ./deploy/scripts/run-scorecard.sh`
+- **AppSec, secret, infra, lint, cross-build & supply-chain gates:**
+  `uirapia scan . && ./deploy/scripts/audit-rustsec.sh && ./deploy/scripts/check-cargo-deny.sh`
+  `./deploy/scripts/run-fuzz.sh --smoke && ./deploy/scripts/verify-infra-policies.sh`
+  `./deploy/scripts/lint-scripts.sh && ./deploy/scripts/lint-scripts.sh --actions`
+  `./deploy/scripts/test-cross-build.sh && ./deploy/scripts/run-scorecard.sh --local-only --offline` *(scheduled: `--compare-api`)*
 
 ## 2. Workspace Architecture & Boundaries
 
 - `crates/sumex-core`: Content-Addressed Storage (`CasStore`, `L1CasStore`), single-pass `WorkspaceFileIndex`, `tree-sitter` AST hashing (`AST_EARLY_CUTOFF` for Rust and TypeScript), multi-stage DAG planner (`pre_pr`, `post_merge`/`post_pr`, `release`, `scheduled`, `eval`), `VirtualWorkspace` materialization, and OCC `SpeculativeMergeQueue`.
 - `crates/sumex-dsl`: In-memory TypeScript-to-JavaScript transpilation via `oxc` (`0.162.0`) and deterministic sandboxed evaluation in `rquickjs` (`16 MiB` heap, `512 KiB` stack, `200 ms` wall-clock cap, `Math.random() -> 0`, `Date.now() -> 0`).
 - `crates/sumex-runner`: Step execution isolation backends (`LocalIsolatedRunner`, rootless `fuse-overlayfs` `OverlayIsolatedRunner`, and KVM `AF_VSOCK` `FirecrackerRunner`).
-- `crates/sumex-distill`: Polyglot compiler/test failure distillers (`cargo`/JSON `rustc`, TypeScript `tsc`, Python `pytest`/`ruff`/`mypy`, Go `go build`/`go test`, plus `auto`/`generic` modes) and OpenAI-compatible `EvalClient` (`evalStep`).
+- `crates/sumex-distill`: Polyglot compiler/test failure distillers (`cargo`/JSON `rustc`, TypeScript `tsc`, Python `pytest`/`ruff`/`mypy`, Go `go build`/`go test`, `sarif`, plus `auto`/`generic` modes) and OpenAI-compatible `EvalClient` (`evalStep`).
 - `crates/sumex-policy`: Two-stage `PolicyEngine` (secret hard-blocking, `.sumex/` trust separation, *Test Integrity Delta* anti-reward-hacking, opt-in TDD gate, Blast Radius scoring), `SecretVault` log/output redaction, append-only SHA-256 hash-chained `AuditLog`, and SLSA v1.0 provenance statements.
 - `crates/sumex-server`: Control plane (`sumex-server`) and distributed worker (`sumex-worker`) exposing gRPC (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`), REST/SSE, Streamable HTTP MCP (`/mcp`), UTC cron scheduler, outbound GitHub ETag `304` poller, and `--runner` topologies (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`, `k8s-sandbox`).
 - `crates/sumex-cli`: Developer CLI & `ratatui` TUI (`sumex init [--agents] [--force]`, `sumex run`, `sumex watch`, `sumex status`, `sumex import-gha`).
 - `integrations/agent-pack/`: Distributable Apache-2.0 CI/CD skills (`sumex-precommit-verify`, `sumex-pipeline-author`, `sumex-migrate-gha`, `sumex-triage-diagnostics`, `sumex-ops-and-runners`) and `sumex-ci-architect` subagent embedded into `sumex init --agents`.
 - `proto/sumex/v1/`: Canonical Protobuf contracts (`control_plane.proto` and `worker_plane.proto`) shared by `sumex-server` and `sumex-cli`.
-- `sdks/typescript/`: `@sumex/sdk` TypeScript definitions (`definePipeline`, `step`, `evalStep`) matching `sumex-dsl`.
+- `sdks/typescript/`: `@sumex/sdk` TypeScript definitions (`definePipeline`, `step`, `parallel`, `evalStep`) matching `sumex-dsl`.
 - `docs/` & `site/`: Diátaxis documentation hub (`docs/SUMMARY.md`) and zero-dependency static website (`site/`) published to `gh-pages` via `.sumex/pipeline.ts`.
 
 ## 3. Non-Negotiable Engineering, Security & Governance Rules

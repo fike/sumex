@@ -29,7 +29,7 @@ This document defines Sumex's **Security Assurance Case**, clarifying what opera
 | Sumex Control Plane (CAS + DAG + Audit Chain)    |
 +--------------------------------------------------+
    |                            |                       |
-   | B2: Outbound HTTPS/JWT     | B3: gRPC + CAS        | B4: K8s SandboxClaim
+   | B2: Outbound HTTPS/JWT     | B3: gRPC TLS/mTLS + CAS| B4: K8s SandboxClaim + mTLS
    v                            v                       v
 +---------------+    +--------------------+    +-----------------------------+
 | GitHub API &  |    | Pool A Warm Worker |    | Pool B Ephemeral Kata VM    |
@@ -39,9 +39,9 @@ This document defines Sumex's **Security Assurance Case**, clarifying what opera
 
 | Boundary | Untrusted Crossing | Enforced Controls |
 | :--- | :--- | :--- |
-| **B1 — Control Plane Ingress (CLI / MCP / GitHub Poller)** | Patch diffs, file deltas, `.sumex/pipeline.ts`, bot/human PR authors | `PolicyEngine` secret scanning, agent `.sumex/` trust separation, `Test Integrity Delta`, bounded `rquickjs` sandbox, and `VirtualWorkspace` path canonicalization. |
-| **B2 — GitHub Outbound API & Secrets** | Untrusted repository names, logs/diagnostics sent to Check Runs | Short-lived RS256 JWT + scoped installation tokens; `SecretVault` cross-stream redaction on every Check Run and comment; zero inbound HTTP webhooks required. |
-| **B3 — Control Plane to Pool A Warm Workers** | Workspace manifests, CAS blob requests, step output artifacts | SHA-256 verification on both `FetchBlobs` (`L1CasStore::put_verified`) and step output write-back; strict relative-path sanitization (`sanitize_rel_path`). |
+| **B1 — Control Plane Ingress (CLI / MCP / GitHub Poller)** | Patch diffs, file deltas, `.sumex/pipeline.ts`, bot/human PR authors | Bearer auth (`--auth-token`), optional gRPC TLS/mTLS, `PolicyEngine` secret & `GIT binary patch` blocking, agent `.sumex/` trust separation, `Test Integrity Delta`, bounded `rquickjs` sandbox, and `VirtualWorkspace` / `cap-std` path canonicalization. |
+| **B2 — GitHub Outbound API, Evals & Secrets** | Untrusted repository names, eval LLM responses, logs/diagnostics sent to Check Runs | Short-lived RS256 JWT + scoped installation tokens; `EvalClient` SSRF redirect/response caps; `SecretVault` cross-stream redaction on every Check Run and comment; zero inbound HTTP webhooks required. |
+| **B3 — Control Plane to Pool A Warm Workers** | Workspace manifests, CAS blob requests, step output artifacts | gRPC TLS/mTLS (`--grpc-tls-*`) + Bearer `--auth-token` on all worker RPCs; SHA-256 verification on both `FetchBlobs` (`L1CasStore::put_verified`) and step output write-back; strict relative-path sanitization (`sanitize_rel_path`) + `cap-std` workspace confinement. |
 | **B4 — Control Plane to Pool B Ephemeral Kata Sandboxes** | Untrusted execution code, build scripts, test payloads | Single-use `SandboxClaim` destroyed immediately after step completion; KVM/Cloud Hypervisor hardware VM (`kata-clh-runtime-rs` / `kata-clh`); `NetworkPolicy` allowing only Control Plane gRPC & `kube-dns`; `automountServiceAccountToken: false`; zero SSH/GitHub secrets mounted. |
 
 ## 3. Application of Secure Design Principles
@@ -58,8 +58,8 @@ This document defines Sumex's **Security Assurance Case**, clarifying what opera
 
 | Weakness Class (`CWE`) | Architectural & Code Mitigation | Verification Evidence |
 | :--- | :--- | :--- |
-| **Arbitrary Code Execution (`CWE-94`)** | `.sumex/pipeline.ts` executes in host-isolated `rquickjs` (`16 MiB` / `200 ms`); step commands pass argument arrays without shell wrapper interpolation. | `sumex-dsl` unit tests and mutation/policy suites. |
-| **Path Traversal (`CWE-22`, `CWE-59`)** | `VirtualWorkspace::materialize` and `sanitize_rel_path` validate relative components and block `..`, prefixes, and symlink escapes. | `sumex-core` and `sumex-server` unit & integration tests. |
-| **Exposure of Sensitive Information (`CWE-200`, `CWE-532`)** | Pre-execution regex/pattern blocking + `SecretVault` log scrubbing; Pool B excludes all repository push keys and GitHub App credentials. | `sumex-policy` mutation gate (`cargo mutants`, 0 surviving mutants). |
-| **Improper Privilege Management (`CWE-269`)** | Non-root `10001:10001` containers, `capabilities: drop ["ALL"]`, `allowPrivilegeEscalation: false`, and strict separation between Pool A/B scopes. | Pod security contexts in `deploy/` + `uirapia scan .` IaC rules. |
+| **Arbitrary Code Execution (`CWE-94`)** | `.sumex/pipeline.ts` executes in host-isolated `rquickjs` (`16 MiB` / `200 ms`); step `command`/`commands` pass argument arrays without shell wrapper interpolation; `step.env` / `env_allowlist` block secret and `LD_*`/`DYLD_*` dynamic-linker variables. | `sumex-dsl` unit/fuzz tests (`fuzz_dsl`) and mutation/policy suites. |
+| **Path Traversal (`CWE-22`, `CWE-59`)** | `VirtualWorkspace::materialize`, `sanitize_rel_path`, `sumex init`, `extract_snippet`, and `cap-std` runner confinement validate relative components and block `..`, prefixes, and symlink escapes. | `sumex-core`, `sumex-runner`, and `sumex-server` unit, fuzz (`fuzz_patch_apply`), & integration tests. |
+| **Exposure of Sensitive Information (`CWE-200`, `CWE-532`)** | Pre-execution regex/pattern blocking + `GIT binary patch` rejection + `SecretVault` log scrubbing; Pool B excludes all repository push keys and GitHub App credentials. | `sumex-policy` mutation gate (`cargo mutants`, 0 surviving mutants). |
+| **Improper Privilege Management (`CWE-269`)** | Non-root `10001:10001` containers, `capabilities: drop ["ALL"]`, `allowPrivilegeEscalation: false`, and strict separation between Pool A/B scopes. | Pod security contexts in `deploy/` + `uirapia scan .` + OPA/Rego Conftest, Hadolint, and Trivy IaC gates (`verify-infra-policies.sh`). |
 | **Missing Integrity Verification (`CWE-345`)** | SHA-256 CAS verification (`put_verified`), tamper-evident hash chain in `audit.jsonl` (`/audit/verify`), and SLSA Provenance v1.0 metadata. | `/audit/verify` tests and `sumex-core` / `sumex-server` E2E tests. |

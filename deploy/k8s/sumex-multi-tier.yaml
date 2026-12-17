@@ -91,7 +91,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sumex-server
-          image: ghcr.io/fike/sumex-server:v0.1.0
+          image: ghcr.io/fike/sumex-server:v0.2.0
           # Swap `--runner=cluster` for `--runner=hybrid` to run Tier-0 local steps first
           # and automatically spill concurrent bursts over to Pool A / Pool B Kata.
           args:
@@ -188,7 +188,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sumex-worker
-          image: ghcr.io/fike/sumex-worker:v0.1.0
+          image: ghcr.io/fike/sumex-worker:v0.2.0
           args:
             - "--listen-addr=0.0.0.0:50052"
             - "--control-plane-url=http://sumex-control-plane.sumex-system.svc.cluster.local:50051"
@@ -308,7 +308,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sumex-worker
-          image: ghcr.io/fike/sumex-worker:v0.1.0
+          image: ghcr.io/fike/sumex-worker:v0.2.0
           args:
             - "--listen-addr=0.0.0.0:50052"
             - "--data-dir=/var/lib/sumex-worker"

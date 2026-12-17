@@ -2206,7 +2206,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sumex-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "sumex-distill"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "regex",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "sumex-dsl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxc_allocator",
  "oxc_codegen",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "sumex-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "regex",

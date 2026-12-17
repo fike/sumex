@@ -53,19 +53,23 @@ Sumex maintains a bisectable, reviewable Git history using small pull requests c
 Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
 - **Sumex Speculative Plane ([`.sumex/pipeline.ts`](./.sumex/pipeline.ts)):** Executes every PR and scheduled/release gate via `sumex run`, `sumex watch`, MCP `submit_patch`, and the `sumex-server` GitHub App poller:
   - `fmt`: `cargo fmt --all -- --check`
-  - `check`: `cargo check --workspace --message-format=json` (with AST Early Cutoff)
+  - `check`: `cargo check --workspace --message-format=json`
   - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
   - `test-unit`: `cargo test --workspace --lib`
   - `test-e2e`: `cargo test --workspace --tests`
-  - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
-  - `test-mutation-core`: `cargo mutants -p sumex-core --no-shuffle -j 8 --timeout 30` (0 surviving mutants)
+  - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30` (0 surviving mutants, `AST_EARLY_CUTOFF` via scoped `interface_inputs`)
+  - `test-mutation-core-{0,1,2}`: `cargo mutants -p sumex-core --no-shuffle --shard {0,1,2}/3 -j 4 --timeout 30` (0 surviving mutants, `AST_EARLY_CUTOFF` via scoped `interface_inputs`)
+  - `test-mutation-diff`: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
   - `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
   - `sast-uirapia`: `uirapia scan .` (`0` findings `>= high`, zero hardcoded secrets/keys)
   - `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
   - `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
-  - `audit-rustsec`: `cargo audit` (alongside `cargo deny check` via [`deny.toml`](./deny.toml))
-  - `ossf-scorecard` *(scheduled)*: `./deploy/scripts/run-scorecard.sh`
-- **Thin GitHub-Hosted OIDC Attestation Plane ([`.github/workflows/`](./.github/workflows/)):** Runs SHA-pinned OpenSSF Scorecard (`scorecard.yml`) and CodeQL (`codeql.yml`) workflows for GitHub Security tab & Scorecard OIDC integration without duplicating Rust build/test minutes.
+  - `verify-install` / `verify-cross-build`: `./deploy/scripts/test-install.sh` and `./deploy/scripts/test-cross-build.sh` (`cross-build.sh`)
+  - `verify-scorecard-compare` / `verify-helm-sdk` / `verify-infra-policies` / `verify-docker-compose-static` / `lint-shell` / `lint-actions`: release-gate verification scripts (`run-scorecard.sh`, Helm/SDK, Conftest/Trivy/Hadolint, Compose static checks, ShellCheck & actionlint)
+  - `audit-rustsec` / `deny-rust`: `./deploy/scripts/audit-rustsec.sh` and `./deploy/scripts/check-cargo-deny.sh` ([`deny.toml`](./deny.toml))
+  - `fuzz-smoke` / `fuzz-scheduled`: `./deploy/scripts/run-fuzz.sh --smoke` (`pre_pr`) and `--scheduled`
+  - `ossf-scorecard-pr` *(workflow/deploy PRs)* & `ossf-scorecard` *(scheduled)*: `./deploy/scripts/run-scorecard.sh --local-only --offline` and `--compare-api`
+- **Thin GitHub-Hosted OIDC / Release Workflows ([`.github/workflows/`](./.github/workflows/)):** Runs SHA-pinned OpenSSF Scorecard (`scorecard.yml`), CodeQL (`codeql.yml`), container/Chart signing (`release-containers.yml`), and tag/dispatch macOS smoke tests (`macos-smoke.yml`) without duplicating Linux Rust PR suites.
 
 ## 7. AI Agent Harness (`AGENTS.md` & `.agents/`)
 
@@ -75,5 +79,5 @@ Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
 
 - **Secret Leak Hard Block:** Diffs containing credential patterns (AWS keys, GitHub PATs, PEM headers, API tokens) are blocked pre-execution (`BLOCKED_BY_POLICY`). Construct dummy test tokens dynamically (e.g. via `format!`) rather than embedding literals.
 - **Test Integrity Delta:** Removing assertions (`assert*`, `expect`) or adding lint/test suppressions (`#[allow(...)]`, `#[ignore]`) escalates the PR to `HUMAN_REVIEW_REQUIRED`.
-- **Opt-in TDD Gate (`require_tests_on_src_change`):** When enabled on `PolicyEngine` (library-configurable; disabled by default in `sumex-server` `v0.1.0`), production code changes under `src/` without accompanying tests are flagged with `MISSING_TESTS_FOR_CODE_CHANGE`, complemented in CI by `>= 80%` line coverage and mutation testing.
+- **Opt-in TDD Gate (`--require-tests-on-src-change`):** Configurable via `sumex-server --require-tests-on-src-change` (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE`, disabled by default), flagging production code changes under `src/` without accompanying tests with `MISSING_TESTS_FOR_CODE_CHANGE`, complemented in CI by `>= 80%` line coverage and mutation testing.
 - **Trust Separation:** Edits to `.sumex/pipeline.ts` by AI agents always require human review.

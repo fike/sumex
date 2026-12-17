@@ -4,7 +4,7 @@
 # Usage: ./deploy/scripts/package-release.sh [version] [target]
 set -euo pipefail
 
-RAW_VERSION="${1:-v0.1.0}"
+RAW_VERSION="${1:-v0.2.0}"
 TAG_VERSION="v${RAW_VERSION#v}"
 HOST_TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
 TARGET="${2:-$HOST_TARGET}"

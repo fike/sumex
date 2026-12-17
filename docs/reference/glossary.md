@@ -13,7 +13,7 @@ Control Plane SQLite WAL table mapping `(step_id, workdir, command, input_digest
 Semantic cache optimization computed in `sumex-core` via `tree-sitter` for Rust (`.rs`) and TypeScript (`.ts` / `.tsx`). Enabled on downstream steps (`depends_on`) with `ast_early_cutoff: { enabled: true }` (and optional `interface_inputs`). Self-step `inputs` always hash exact file bytes; when upstream dependencies pass and only upstream comments, formatting, or private implementation bodies change while sorted upstream public `pub` / `export` signatures match a prior passing run, Sumex skips re-running the downstream step in `0 ms`.
 
 ### Blast Radius
-Pre-execution risk heuristic scored by `PolicyEngine` from the number of touched files and whether diffs touch sensitive paths (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`). High scores escalate patches to `RiskLevel::High`, `HumanReviewRequired`, and single-use Pool B microVM isolation.
+Pre-execution risk heuristic scored by `PolicyEngine` from the number of touched files and whether diffs touch sensitive paths (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`). Scores `>= 0.5` elevate `AutoMerge` patches to `RiskLevel::Medium` and `HumanReviewRequired`, while Stage 1 violations (`RiskLevel::High`) route to single-use Pool B microVM isolation.
 
 ### Control Plane (`sumex-server`)
 Persistent Rust daemon listening on gRPC (`:50051`) and HTTP/MCP (`:8080`). Holds L2 CAS blobs, the SQLite WAL Action Cache, repository mirrors, `PolicyEngine`, the cron scheduler, the outbound GitHub ETag poller, and distributed worker scheduling.
@@ -22,7 +22,7 @@ Persistent Rust daemon listening on gRPC (`:50051`) and HTTP/MCP (`:8080`). Hold
 A parallel batch of pipeline steps grouped topologically by `depends_on` dependencies. Steps in wave $k$ run concurrently; downstream wave $k+1$ starts only if wave $k$ passes.
 
 ### Diagnostic Distillation (`sumex-distill`)
-Log-compression pipeline that parses compiler/test output (`cargo`, `tsc`, `pytest`, `go`, generic fallback) into structured JSON diagnostics with file/line context snippets—shrinking payloads returned over MCP or TUI by `>80%–98%` while leaving full scrubbed raw logs intact in CAS.
+Log-compression pipeline that parses compiler/test output (`cargo`, `tsc`, `pytest`, `go`, `sarif`, generic fallback) into structured JSON diagnostics with file/line context snippets—shrinking payloads returned over MCP or TUI by `>80%–98%` while leaving full scrubbed raw logs intact in CAS.
 
 ### `evalStep` (LLM-as-a-Judge)
 Optional pipeline verification gate (`evals: [evalStep(...)]`) evaluated after all DAG waves finish by calling an OpenAI-compatible `--eval-endpoint` with the patch diff, step summaries, and a natural-language rubric.
@@ -39,7 +39,7 @@ Sumex's two-level content-addressed blob storage:
 - **L1 CAS (`L1CasStore`):** Isolated local blob cache on each remote `sumex-worker` (typically Pod `emptyDir` or NVMe). Workers fetch only missing SHA-256 blobs over gRPC `FetchBlobs` (`99.97%` L1 hit rate on warm incremental runs).
 
 ### MCP (`submit_patch`)
-Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`) exposing `submit_patch`, `get_run_status`, and `get_distilled_diagnostics` so AI coding agents can validate diffs speculatively without shell access or Git branch commits.
+Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`) exposing `submit_patch`, `get_run_status`, `get_distilled_diagnostics`, and `get_finops` so AI coding agents can validate diffs and inspect convergence telemetry speculatively without shell access or Git branch commits.
 
 ### Model C (Queue-Driven Horizontal Autoscaling)
 `RFC-002` autoscaling pattern powered by `GET /cluster/status`, which exposes live `queued_steps`, `total_workers`, `total_slots`, and `in_flight_slots` for Kubernetes HPA or KEDA `ScaledObject` scaling of Pool A workers.
@@ -48,7 +48,7 @@ Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`) e
 GitHub integration inside `sumex-server` that polls PRs, default-branch pushes, and `v*` release tags strictly outbound using `If-None-Match` ETags (`304 Not Modified` uses zero GitHub API rate-limit quota) and GitHub App RS256 JWTs—eliminating public inbound webhook endpoints.
 
 ### `OverlayIsolatedRunner` (`--runner overlay`)
-Default rootless local fast-path runner using `fuse-overlayfs` Copy-on-Write mounts (`~8.4–9.4 ms` overhead) with automatic filtered-copy fallback when FUSE is unavailable.
+Rootless fast-path runner using `fuse-overlayfs` Copy-on-Write mounts (`~8.4–9.4 ms` overhead) with automatic filtered-copy fallback when FUSE is unavailable (`--runner overlay`, and the default local fast-path backend under `--hybrid-local-backend`; `sumex-server --runner` itself defaults to `local`).
 
 ### Pool A (Warm Long-Lived Workers)
 Persistent `sumex-worker` nodes/Pods registered via gRPC `WorkerRegistryService` (`--runner cluster` or `hybrid`). Uses a 64-virtual-node `ConsistentHashRing` per `repo_id` combined with least-loaded spillover and per-worker `fetch_lock` singleflight blob coalescing.
@@ -75,7 +75,7 @@ Pipeline lifecycle selector (`"pre_pr"` default, `"post_merge"` / `"post_pr"` al
 Pre-execution `PolicyEngine` anti-reward-hacking check that escalates diffs removing test assertions/attributes or adding compiler/linter suppression or test-skip annotations to `HumanReviewRequired`.
 
 ### `ToolchainCacheLayout`
-Worker-side persistent compiler cache injection (`GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS` `-Dmaven.repo.local=...`, `npm_config_cache`, and opt-in `CARGO_TARGET_DIR`) preventing cold container dependency re-downloads while isolating each step's workspace.
+Worker-side persistent compiler cache injection (`GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS` `-Dmaven.repo.local=...`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`, and opt-in `CARGO_TARGET_DIR`) preventing cold container dependency re-downloads while isolating each step's workspace.
 
 ### Trust Separation
 `PolicyEngine` rule analogous to `CODEOWNERS` protection on CI configs: any AI agent patch touching `.sumex/` automatically elevates risk to `High` and sets `HumanReviewRequired`.

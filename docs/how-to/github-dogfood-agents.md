@@ -38,10 +38,10 @@ Most self-hosted CI runners (Jenkins, Tekton, self-hosted webhook listeners) for
 
 Once polling starts, Sumex maps repository events directly to pipeline stages in `.sumex/pipeline.ts`:
 
-| GitHub Event | Stages Executed | Check Run Behavior |
+| GitHub Event | Stages Executed | Check Run & Governance Behavior |
 | :--- | :--- | :--- |
-| **Open Pull Request** | `pre_pr` | Live per-step Check Runs (`queued` -> `in_progress` -> `completed` / `skipped` / `cancelled`) |
-| **Default Branch Push** | `pre_pr` + `post_merge` | Executes CI validation and post-merge deployment steps |
+| **Open Pull Request** | `pre_pr` | Live per-step Check Runs (`queued` -> `in_progress` -> `completed` / `skipped` / `cancelled`) + `Sumex CI` status + decoupled `Sumex Policy` Check Run (`success`, `action_required`, or `failure`) |
+| **Default Branch Push** | `pre_pr` + `post_merge` | Executes CI validation and post-merge deployment steps + `Sumex Policy` Check Run |
 | **Release Tag (`v*`)** | `release` | Runs hermetic release packaging and attestation steps |
 | **Pipeline `schedule`** | `scheduled` | Triggered periodically by the background cron/interval scheduler |
 
@@ -80,9 +80,10 @@ Source definitions live in [integrations/agent-pack/](https://github.com/fike/su
 
 If `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, pass `Authorization: Bearer <SUMEX_AUTH_TOKEN>` in client headers. Exposed MCP tools:
 
-- **`submit_patch`**: Materializes a virtual workspace over `base_commit` from a `unified_diff` and optional `extra_files`, evaluates `PolicyEngine` rules, runs the DAG, and returns distilled diagnostics + SLSA v1.0 provenance hash.
+- **`submit_patch`**: Materializes a virtual workspace over `base_commit` from a `unified_diff` and optional `extra_files` (with optional POSIX `mode`), evaluates `PolicyEngine` rules, runs the DAG, and returns distilled diagnostics + SLSA v1.0 provenance hash.
 - **`get_run_status`**: Queries step execution state, cache hits, latency, and policy verdict for a `run_id`.
-- **`get_distilled_diagnostics`**: Retrieves compact structured JSON diagnostics and line snippets for failed steps (`>80%–98%` fewer tokens than raw logs, while full secret-scrubbed logs remain stored in CAS).
+- **`get_distilled_diagnostics`**: Retrieves compact structured JSON diagnostics and line snippets for failed steps (`>80%–98%` fewer tokens than raw logs, bounded by `max_diagnostics`, while full secret-scrubbed logs remain stored in CAS).
+- **`get_finops`**: Queries persistent SQLite FinOps convergence metrics, abandonment rate, tokens saved, compute vCPU-ms, and per-repo / per-agent rollups.
 
 ## 4. Migrate From GitHub Actions Workflows
 

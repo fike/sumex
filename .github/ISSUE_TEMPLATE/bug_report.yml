@@ -15,7 +15,7 @@ body:
     attributes:
       label: Sumex Version & Environment
       description: Output of `sumex --version`, OS, kernel version, and runner mode (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`).
-      placeholder: "sumex 0.1.0 (Linux x86_64, runner=hybrid)"
+      placeholder: "sumex 0.2.0 (Linux x86_64, runner=hybrid)"
     validations:
       required: true
   - type: dropdown

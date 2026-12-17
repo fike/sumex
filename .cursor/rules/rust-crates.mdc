@@ -17,9 +17,9 @@ These rules apply whenever reading, adding, or modifying code under `crates/` or
 
 ## 2. Sandbox, Isolation & Subprocess Safety
 
-- **Explicit `Command` Vectors Only:** Never pass user- or pipeline-supplied strings through `sh -c`. Always invoke executables directly via `tokio::process::Command` or `std::process::Command` with explicit `.args(...)`, scrubbed environments (`env_clear()` + `env_allowlist`), and bounded timeouts.
+- **Explicit `Command` Vectors Only:** Never pass user- or pipeline-supplied strings through `sh -c`. Always invoke executables directly via `tokio::process::Command` or `std::process::Command` with explicit `.args(...)` (`command` or `commands`), scrubbed environments (`env_clear()`, non-denied static `step.env` blocking secret/`LD_*`/`DYLD_*` vars, and `env_allowlist`), and bounded timeouts.
 - **Hermetic `sumex-dsl`:** `oxc` transpilation and `rquickjs` evaluation must remain 100% deterministic and side-effect-free (no ambient clock, RNG, env vars, I/O, or dynamic `import()` outside `@sumex/sdk`). Keep `@sumex/sdk` (`sdks/typescript/`) and `sumex-dsl` runtime bindings strictly aligned.
-- **Workspace Path Validation:** Any path originating from a `unified_diff`, tar stream, CAS entry, or `StepSpec` (`workdir`, `inputs`, `outputs`) must be normalized and verified to remain strictly inside the ephemeral `VirtualWorkspace` root.
+- **Workspace Path Validation:** Any path originating from a `unified_diff` (including rejecting `GIT binary patch`), tar stream, CAS entry, or `StepSpec` (`workdir`, `inputs`, `outputs`) must be normalized and confined via `cap-std` inside the ephemeral `VirtualWorkspace` / sandbox root.
 - **Secret Redaction Guarantee:** Route step `stdout`/`stderr`, distilled diagnostics, and Git mirror error messages through `SecretVault::redact` and URL token scrubbers before persisting to SQLite, CAS, SSE streams, MCP responses, or GitHub Check Runs.
 
 ## 3. Mechanical Sympathy & Protocol Compatibility
@@ -27,4 +27,4 @@ These rules apply whenever reading, adding, or modifying code under `crates/` or
 - **Single-Pass Workspace Indexing:** Compute file SHA-256 digests and `tree-sitter` AST hashes once per run in `WorkspaceFileIndex` and share across DAG steps—never re-walk or re-parse the workspace per step.
 - **Atomic Persistence:** Write state files (`github_poller_state.json`, CAS blobs, hash-chained `audit.jsonl`) atomically (temp file + rename or append-verified hash link) so crashes never corrupt server state.
 - **Protobuf & API Compatibility:** Keep `proto/sumex/v1/{control_plane,worker_plane}.proto` field numbers backward-compatible; update `sumex-server`, `sumex-cli`, and `docs/reference/cli-server-api.md` in lockstep when adding RPCs, CLI flags, or MCP tool fields.
-- **License & Supply Chain:** Only permissive dependencies compatible with `Apache-2.0` (`deny.toml`) and `rustls-tls` (no OpenSSL system coupling) are allowed; run `cargo audit` whenever `Cargo.toml` or `Cargo.lock` changes.
+- **Lint, License & Supply Chain:** Keep workspace Clippy deny lints clean (`unwrap_used`, `indexing_slicing`, `string_slice`, `dbg_macro`, `todo`), use only permissive dependencies compatible with `Apache-2.0` (`deny.toml`) and `rustls-tls` (no OpenSSL system coupling), and run `./deploy/scripts/audit-rustsec.sh && ./deploy/scripts/check-cargo-deny.sh` whenever `Cargo.toml` or `*Cargo.lock` changes.

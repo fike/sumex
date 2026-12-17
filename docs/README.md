@@ -14,7 +14,7 @@
 - **[Dogfood GitHub App CI/CD & AI Agent MCP Setup](./how-to/github-dogfood-agents.md)** — Run self-hosted GitHub CI behind a firewall with zero inbound webhooks via outbound ETag polling, wire MCP clients (`/mcp`), and migrate YAML workflows with `sumex import-gha`.
 - **[Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md)** — Scale across Docker Compose `--profile distributed` or deploy Helm with Tier 0 local spillover, warm Pool A `L1CasStore` workers, zero-trust Pool B Kata microVMs, and KEDA autoscaling.
 - **[Pool B Offline Dependency Caches & Cargo Workspace Hydration](./how-to/kata-offline-cache.md)** — Configure portable `RWX`/`ROX` PVCs, OCI `ImageVolume`s, or internal mirror proxies for air-gapped Pool B Kata sandboxes, plus secondary Cargo workspace hydration (`hydrate-cargo-cache.sh`).
-- **[Pre-Release Verification Gate, Scorecard & OpenSSF Checklist](./how-to/release-checklist.md)** — Follow the `v0.1.0-rc.1` release verification gate, troubleshoot parallel OpenSSF Scorecard API divergence (`run-scorecard.sh --compare-api`), inspect the thin macOS smoke workflow, and verify OpenSSF Best Practices (`bestpractices.dev`) criteria.
+- **[Pre-Release Verification Gate, Scorecard & OpenSSF Checklist](./how-to/release-checklist.md)** — Follow the `v0.2.0` release verification gate, troubleshoot parallel OpenSSF Scorecard API divergence (`run-scorecard.sh --compare-api`), inspect the tag/dispatch macOS smoke workflow, and verify OpenSSF Best Practices (`bestpractices.dev`) criteria.
 
 ## Reference
 
@@ -30,3 +30,8 @@
 - **[Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](./BENCHMARK-CHARLESCD.md)** — Empirical A/B measurements across 7 parallel jobs (`Go`, `Node/TS`, `Java`, `Kotlin`, and SAST) comparing GitHub Actions against local, hybrid, and Kubernetes Sumex topologies.
 - **[RFC-001: Agent-Native Speculative CI/CD Engine](./RFC-001.md)** — Foundational single-host hypotheses, protocols, and initial microVM prototype measurements.
 - **[RFC-002: Distributed Workers & Multi-Tier Kubernetes](./RFC-002-DISTRIBUTED-K8S.md)** — Shared-nothing gRPC blob sync, Consistent Hashing with singleflight coalescing, Pool A/B routing, and multi-PR concurrency telemetry.
+
+## Security & Governance
+
+- **[Sumex Threat Model (STRIDE)](./security/threat-model.md)** — Spoofing, tampering, repudiation, information disclosure, denial-of-service, and sandbox-escape vectors mapped to enforced architectural mitigations.
+- **[Security Assurance Case & Requirements](./security/assurance-case.md)** — Explicit security guarantees, Tier-0/Pool A vs. Firecracker/Pool B scope boundaries, trust boundaries (`B1–B4`), and `CWE` mitigation evidence.

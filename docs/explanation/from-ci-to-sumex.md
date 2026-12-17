@@ -31,7 +31,7 @@ Sumex combines three complementary layers:
 ### Shift 3 — Pipeline Config & Output: Hermetic TypeScript + Distilled JSON vs. YAML + Raw Logs
 
 - **Pipeline as Code without Node.js:** `.sumex/pipeline.ts` gives editors full TypeScript autocomplete via optional `@sumex/sdk`, while `sumex import-gha` translates existing `.github/workflows/*.yml` `run:` jobs. At runtime, `sumex-server` transpiles TypeScript via `oxc` and evaluates it in an embedded `rquickjs` sandbox (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout, zero host filesystem/network APIs)—delivering Starlark-class determinism without installing Node.js, Bun, or Deno.
-- **Keep full logs, return compact diagnostics:** Full secret-scrubbed stdout/stderr is always persisted in CAS and posted to GitHub Check Runs. In parallel, `sumex-distill` extracts structured error JSON + source snippets (`cargo`, `tsc`, `pytest`, `go`, generic), reducing tokens sent to TUI humans and MCP agents by **>80%–98%**.
+- **Keep full logs, return compact diagnostics:** Full secret-scrubbed stdout/stderr is always persisted in CAS and posted to GitHub Check Runs. In parallel, `sumex-distill` extracts structured error JSON + source snippets (`cargo`, `tsc`, `pytest`, `go`, `sarif`, generic), reducing tokens sent to TUI humans and MCP agents by **>80%–98%**.
 
 ---
 
@@ -52,7 +52,7 @@ You do not need an all-or-nothing migration on day one:
 | `.github/workflows/*.yml` | `.sumex/pipeline.ts` | Type-checked TypeScript DAG evaluated in a deterministic embedded `rquickjs` sandbox; `sumex import-gha` converts YAML `run:` steps, `needs:`, `working-directory`, and `cron` |
 | `git commit && git push` webhook | `sumex run` / `sumex watch` / MCP `submit_patch` / ETag poller | Same pipeline executes on uncommitted diffs, agent patches, or GitHub PR/push/tag events behind a firewall |
 | `actions/checkout` into a clean VM | `VirtualWorkspace` (`WorkspaceFileIndex`) | Server extracts `git archive <base_commit>` into an isolated `TempDir`, applies `unified_diff`, excludes `.git`/`target`/`node_modules`, and indexes regular files by SHA-256 |
-| `actions/cache` (directory tarballs) | `EXACT_CAS` + `AST_EARLY_CUTOFF` + `ToolchainCacheLayout` | Skip unchanged/private-edit steps in `0 ms`; pair with persistent Go/Cargo/Maven/npm caches on warm Pool A workers |
+| `actions/cache` (directory tarballs) | `EXACT_CAS` + `AST_EARLY_CUTOFF` + `ToolchainCacheLayout` | Skip unchanged/private-edit steps in `0 ms`; pair with persistent Go/Cargo/Maven/npm/Bun/`uv`/pip/Playwright caches on warm Pool A workers |
 | `jobs.<id>.needs` | `depends_on: [...]` & `parallel([...])` | Topological DAG waves execute concurrently and short-circuit downstream waves when an upstream wave fails |
 | `on: [pull_request, push, release, schedule]` | `stage`: `"pre_pr"`, `"post_merge"`, `"release"`, `"scheduled"`, `"eval"` | Single pipeline file selects steps per lifecycle stage (open PRs run `pre_pr`; default-branch pushes run `pre_pr` + `post_merge`; `v*` tags run `release`) |
 | Ephemeral runner VM / Tekton Pod | Risk-tiered `--runner` (`overlay`, `firecracker`, `hybrid`, `cluster` Pool A, `k8s-sandbox` Pool B) | Routine `pre_pr` loops run in `4.4–8.4 ms` via OverlayFS or warm Pool A Pods; `HIGH`-risk diffs and `release` builds isolate inside single-use Firecracker or Kata microVMs (`~53 ms`) |

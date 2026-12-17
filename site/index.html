@@ -27,7 +27,7 @@
       <a class="site-logo" href="./">
         <img src="./assets/favicon.svg" alt="" width="28" height="28">
         <span>Sumex</span>
-        <span class="logo-version">v0.1.0</span>
+        <span class="logo-version">v0.2.0</span>
       </a>
 
       <div class="header-controls">
@@ -286,8 +286,8 @@ sumex watch
                 <p>Autonomous agents call <code>submit_patch</code> over Streamable HTTP/SSE (<code>/mcp</code>) without polluting Git branches. <code>sumex-distill</code> compresses noisy build output by &gt;80&ndash;98% while <code>PolicyEngine</code> enforces trust separation and SLSA provenance.</p>
                 <ul class="panel-facts">
                   <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
-                  <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code></strong></li>
-                  <li><span>Built-in distillers</span><strong><code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>generic</code></strong></li>
+                  <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code></strong></li>
+                  <li><span>Built-in distillers</span><strong><code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code></strong></li>
                   <li><span>Attestation</span><strong>SLSA v1.0 + hash-chained <code>audit.jsonl</code></strong></li>
                   <li><span>Secret scrubbing</span><strong><code>SecretVault</code> before CAS storage</strong></li>
                 </ul>
@@ -326,7 +326,7 @@ sumex watch
                 <h3>100% dogfood GitHub Check Runs via outbound ETag polling</h3>
                 <p>No public webhook URL or <code>.github/workflows/*.yml</code> files needed. <code>sumex-server</code> signs short-lived GitHub App RS256 JWTs, polls with <code>If-None-Match</code> ETags (<code>304 Not Modified</code>), and publishes per-step Check Runs with redacted console logs.</p>
                 <ul class="panel-facts">
-                  <li><span>PR events</span><strong><code>pre_pr</code> step Check Runs + inline diff annotations</strong></li>
+                  <li><span>PR events</span><strong><code>pre_pr</code> step Check Runs, decoupled <code>Sumex Policy</code> verdict, and inline diff annotations</strong></li>
                   <li><span>Default-branch push</span><strong><code>pre_pr</code> + <code>post_merge</code> automation</strong></li>
                   <li><span>Release &amp; cron</span><strong><code>v*</code> tags (<code>release</code>) + <code>schedule</code></strong></li>
                   <li><span>Workflow import</span><strong><code>sumex import-gha --workflow ...</code></strong></li>
@@ -708,7 +708,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>sumex-distill</h3>
-            <p>Compact structured diagnostics (<code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, generic fallback) plus OpenAI-compatible <code>EvalClient</code> judges.</p>
+            <p>Compact structured diagnostics (<code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code> fallback) plus OpenAI-compatible <code>EvalClient</code> judges.</p>
           </article>
           <article class="crate-cell">
             <h3>sumex-policy</h3>
@@ -716,7 +716,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>sumex-server</h3>
-            <p>Axum HTTP/MCP server, Tonic gRPC server, <code>sumex-worker</code>, Pool A/B cluster scheduler, and outbound GitHub App ETag poller.</p>
+            <p>Axum HTTP/MCP/<code>/metrics</code>/<code>/finops</code> server, Tonic gRPC (with optional TLS/mTLS), <code>sumex-worker</code>, Pool A/B cluster scheduler, and outbound GitHub App ETag poller.</p>
           </article>
           <article class="crate-cell">
             <h3>sumex-cli</h3>
@@ -740,7 +740,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
         <div class="release-grid">
           <article class="calibration-plate" aria-label="Deployment options summary">
             <div class="plate-header">
-              <span class="plate-title">DISTRIBUTION · v0.1.0</span>
+              <span class="plate-title">DISTRIBUTION · v0.2.0</span>
               <span class="plate-status">APACHE-2.0</span>
             </div>
 
@@ -757,19 +757,19 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
               </li>
               <li class="channel-item">
                 <span class="channel-name">Production Kubernetes Helm Chart</span>
-                <span class="channel-meta">Single-node, hybrid spillover, Pool A HPA + KEDA, Pool B Kata, PVC &amp; NetworkPolicy</span>
+                <span class="channel-meta">Single-node, hybrid spillover, Pool A HPA + KEDA, Pool B Kata <code>offlineCache</code>, gRPC mTLS, <code>ServiceMonitor</code>, backup <code>CronJob</code> &amp; <code>NetworkPolicy</code></span>
                 <span class="channel-badge">HELM</span>
               </li>
               <li class="channel-item">
                 <span class="channel-name">Dogfooded CI/CD &amp; Security Gates</span>
-                <span class="channel-meta"><code>cargo mutants</code>, <code>cargo audit</code>, <code>uirapia scan .</code>, and OpenSSF Scorecard gate</span>
+                <span class="channel-meta"><code>cargo mutants</code>, <code>audit-rustsec.sh</code>, <code>cargo deny</code>, Conftest/Trivy/Hadolint, <code>uirapia scan .</code> &amp; OpenSSF Scorecard</span>
                 <span class="channel-badge">SCORECARD</span>
               </li>
             </ul>
 
             <div class="plate-footer">
               <a href="./docs/how-to/distributed-kubernetes.html">Kubernetes &amp; Helm Guide</a>
-              <a href="https://github.com/fike/sumex/blob/main/CHANGELOG.md">v0.1.0 Changelog</a>
+              <a href="https://github.com/fike/sumex/blob/main/CHANGELOG.md">v0.2.0 Changelog</a>
             </div>
           </article>
 
@@ -790,23 +790,28 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                   <td data-label="Stage"><code>pre_pr</code></td>
                 </tr>
                 <tr>
-                  <th scope="row">Mutation &amp; Coverage</th>
-                  <td data-label="Command / Path"><code>cargo mutants</code> (<code>sumex-core</code>, <code>sumex-policy</code>), <code>llvm-cov &gt;= 80%</code></td>
+                  <th scope="row">Mutation, Coverage &amp; Fuzz</th>
+                  <td data-label="Command / Path"><code>cargo mutants</code> (<code>sumex-core</code> sharded, <code>sumex-policy</code>, <code>run-mutants-diff.sh</code>), <code>llvm-cov &gt;= 80%</code>, <code>run-fuzz.sh --smoke</code></td>
                   <td data-label="Stage"><code>pre_pr</code></td>
                 </tr>
                 <tr>
-                  <th scope="row">SAST &amp; RustSec</th>
-                  <td data-label="Command / Path"><code>uirapia scan .</code> + <code>cargo audit</code></td>
+                  <th scope="row">SAST, RustSec &amp; Supply Chain</th>
+                  <td data-label="Command / Path"><code>uirapia scan .</code>, <code>./deploy/scripts/audit-rustsec.sh</code>, <code>./deploy/scripts/check-cargo-deny.sh</code></td>
                   <td data-label="Stage"><code>pre_pr</code></td>
                 </tr>
                 <tr>
-                  <th scope="row">Docs &amp; Site Bundle</th>
-                  <td data-label="Command / Path"><code>./deploy/scripts/test-site-build.sh</code></td>
+                  <th scope="row">Scripts, Infra &amp; Agent Pack</th>
+                  <td data-label="Command / Path"><code>lint-scripts.sh</code> (<code>--actions</code>), <code>verify-infra-policies.sh</code>, <code>test-helm-sdk.sh</code>, <code>test-docker-compose.sh --static-only</code>, <code>test-cross-build.sh</code>, <code>test-sync-agents.sh</code>, <code>test-install.sh</code></td>
                   <td data-label="Stage"><code>pre_pr</code></td>
                 </tr>
                 <tr>
-                  <th scope="row">OpenSSF Scorecard</th>
-                  <td data-label="Command / Path"><code>./deploy/scripts/run-scorecard.sh</code></td>
+                  <th scope="row">Docs, Site &amp; Local Scorecard</th>
+                  <td data-label="Command / Path"><code>./deploy/scripts/test-site-build.sh</code>, <code>run-scorecard.sh --local-only --offline</code></td>
+                  <td data-label="Stage"><code>pre_pr</code></td>
+                </tr>
+                <tr>
+                  <th scope="row">Scheduled Fuzz &amp; Scorecard API</th>
+                  <td data-label="Command / Path"><code>run-fuzz.sh --scheduled</code> + <code>run-scorecard.sh --compare-api</code></td>
                   <td data-label="Stage"><code>scheduled</code></td>
                 </tr>
                 <tr>
