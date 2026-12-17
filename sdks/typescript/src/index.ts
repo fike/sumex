@@ -70,7 +70,7 @@ export interface StepSpec extends StepInput {
 
 /** Configuration accepted by {@link evalStep}. */
 export interface EvalInput {
-  depends_on: string[];
+  depends_on?: string[];
   model_profile?: string;
   rubric: string;
   blocking?: boolean;

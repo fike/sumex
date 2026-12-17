@@ -184,7 +184,7 @@ export interface StepSpec extends StepInput {
 }
 
 export interface EvalInput {
-  depends_on: string[];
+  depends_on?: string[];
   model_profile?: string;
   rubric: string;
   blocking?: boolean;

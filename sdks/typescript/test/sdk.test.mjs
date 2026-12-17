@@ -94,6 +94,28 @@ test("generated TypeScript declaration files export all SDK symbols", () => {
     ]) {
       assert.ok(content.includes(sym), `${rel} missing symbol ${sym}`);
     }
+    assert.match(
+      content,
+      /export interface EvalInput \{\s*depends_on\?: string\[\];/,
+      `${rel} must declare EvalInput.depends_on as optional`,
+    );
+  }
+});
+
+test("evalStep() allows omitting depends_on across ESM and CJS", () => {
+  for (const sdk of [{ evalStep, definePipeline, step }, cjsSdk]) {
+    const ev = sdk.evalStep("standalone-judge", {
+      rubric: "Check diff safety",
+    });
+    assert.equal(ev.id, "standalone-judge");
+    assert.equal(ev.depends_on, undefined);
+    const pipeline = sdk.definePipeline({
+      name: "eval-no-deps",
+      steps: [sdk.step("check", { command: ["cargo", "check"] })],
+      evals: [ev],
+    });
+    assert.equal(pipeline.evals?.length, 1);
+    assert.equal(pipeline.evals?.[0].id, "standalone-judge");
   }
 });
 

@@ -42,7 +42,7 @@ export default definePipeline({
   ],
   evals: [
     evalStep("diff-safety", {
-      depends_on: ["test-unit"],
+      depends_on: ["app-test"],
       rubric: "Verify no unintended permission bypasses or secret leaks.",
       blocking: false,
     }),
