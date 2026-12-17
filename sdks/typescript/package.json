@@ -1,6 +1,6 @@
 {
   "name": "@sumex/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-runtime TypeScript types and pure helpers for Sumex pipelines (.sumex/pipeline.ts)",
   "license": "Apache-2.0",
   "type": "module",

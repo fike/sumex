@@ -77,7 +77,7 @@ struct Args {
     #[arg(long, env = "SUMEX_WORKER_TOOLCHAINS_DIR")]
     toolchains_dir: Option<PathBuf>,
 
-    /// Disable automatic GOCACHE/GOMODCACHE/MAVEN_OPTS/npm_config_cache injection
+    /// Disable automatic ToolchainCacheLayout env injection (Go, Maven, npm, Bun, uv, pip, Playwright)
     #[arg(long, env = "SUMEX_WORKER_NO_TOOLCHAIN_CACHE", default_value_t = false)]
     no_toolchain_cache: bool,
 
