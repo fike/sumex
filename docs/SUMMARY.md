@@ -11,10 +11,9 @@
 
 # How-To Guides
 
-- [Dogfood GitHub App CI/CD & AI Agent MCP Setup](how-to/github-dogfood-agents.md)
+- [Self-Hosted GitHub App CI/CD & AI Agent MCP Setup](how-to/github-dogfood-agents.md)
 - [Docker Compose, Multi-Tier Kubernetes & Helm](how-to/distributed-kubernetes.md)
 - [Pool B Offline Dependency Caches & Cargo Workspace Hydration](how-to/kata-offline-cache.md)
-- [Pre-Release Verification Gate, Scorecard & OpenSSF Checklist](how-to/release-checklist.md)
 
 # Reference
 
@@ -38,3 +37,4 @@
 
 - [Security Threat Model (STRIDE)](security/threat-model.md)
 - [Security Assurance Case & Requirements](security/assurance-case.md)
+- [Pre-Release Verification Gate, Scorecard & OpenSSF Checklist](how-to/release-checklist.md)

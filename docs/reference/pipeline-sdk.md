@@ -34,21 +34,58 @@ Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime help
 | `depends_on` | `string[]` | `[]` | Upstream step IDs forming DAG execution waves |
 | `inputs` | `string[]` | `["**/*"]` | Self-step input glob patterns (always hashed by exact SHA-256 file bytes) |
 | `interface_inputs` | `string[]` | `[]` | Optional upstream dependency interface globs eligible for `AST_EARLY_CUTOFF` (requires `depends_on`; when omitted and `ast_early_cutoff.enabled` is `true`, defaults to transitive `depends_on` step `inputs`) |
-| `outputs` | `string[]` | `[]` | Output glob patterns synced back from remote workers on live execution (`EXACT_CAS` and `AST_EARLY_CUTOFF` cache hits skip execution in `0 ms` and replay status, logs, and diagnostics without restoring build binaries) |
-| `env_allowlist` | `string[]` | `[]` | Additional host environment variable names permitted inside the isolated step environment |
-| `env` | `Record<string, string>` | `{}` | Static declarative environment variables merged into the isolated step environment and hashed into `EXACT_CAS` (secret and `LD_*` / `DYLD_*` dynamic-linker variables are blocked; runner-managed `CARGO_TARGET_DIR` slots cannot be overwritten) |
-| `cache_policy` | `"read_write" \| "read_only" \| "disabled"` | `"read_write"` | Content-addressed action cache behavior |
-| `ast_early_cutoff` | `{ enabled: boolean; languages?: ("rust" \| "typescript")[] }` | `{ enabled: false }` | Enables sound `tree-sitter` structural hashing over upstream dependency interfaces (`depends_on` / `interface_inputs`) once all transitive dependencies pass |
+| `outputs` | `string[]` | `[]` | Declared build artifacts or output globs archived into L2 CAS and restored into the virtual workspace on `EXACT_CAS` and `AST_EARLY_CUTOFF` cache hits (re-running live on cache miss if evicted by GC) |
+| `env_allowlist` | `string[]` | `[]` | Additional host environment variable names forwarded to the step and hashed on the Control Plane into `EXACT_CAS` keys (blocked for secrets and dynamic-linker vars; see denylist below) |
+| `env` | `Record<string, string>` | `{}` | Static declarative environment variables merged into the isolated step environment and hashed into `EXACT_CAS` (same secret and `LD_*` / `DYLD_*` denylist applies; runner-managed `CARGO_TARGET_DIR` slots cannot be overwritten) |
+| `cache_policy` | `"read_write" \| "read_only" \| "disabled"` | `"read_write"` | Content-addressed action cache behavior (use `"disabled"` for external deploys/publishing steps) |
+| `ast_early_cutoff` | `{ enabled: boolean; languages?: ("rust" \| "typescript")[] }` | `{ enabled: false }` | Enables `tree-sitter` structural hashing over upstream dependency interfaces (`depends_on` / `interface_inputs`) once all transitive dependencies pass |
 | `flakiness` | `{ retry_on_fail: boolean; max_retries?: number }` | `{ retry_on_fail: false, max_retries: 2 }` | Automatic bounded re-execution for flaky failures |
 | `resources` | `{ vcpus?: number; memory_mb?: number; timeout_ms?: number }` | `{ vcpus: 1, memory_mb: 512, timeout_ms: 60000 }` | Compute reservation hints and enforced per-step execution timeout (`timeout_ms`) |
-| `distiller` | `"auto" \| "cargo" \| "tsc" \| "pytest" \| "go" \| "sarif" \| "generic"` | `"auto"` | Output parser preset for structured JSON diagnostics *(Phase 1 line-prefix `AstContext`)* |
-| `isolation` | `"auto" \| "warm" \| "ephemeral_vm"` | `"auto"` | Execution tier selector across Pool A warm workers and Pool B microVMs (`cluster` / `hybrid` modes) |
+| `distiller` | `"auto" \| "cargo" \| "tsc" \| "pytest" \| "go" \| "sarif" \| "generic"` | `"auto"` | Output parser preset for structured JSON diagnostics *(line-prefix enclosing-symbol heuristic)* |
+| `isolation` | `"auto" \| "warm" \| "ephemeral_vm"` | `"auto"` | Execution tier selector across Pool A warm workers and Pool B Kata microVMs (`cluster` / `hybrid` modes; falls back to Pool A when Pool B is not configured) |
 
 > [!WARNING]
-> **Current `StepInput` Scope & Caveats ([`#68`](https://github.com/fike/sumex/issues/68), [`#69`](https://github.com/fike/sumex/issues/69)):**
-> - **`ast_early_cutoff` Boundary & Language Coverage ([`#63`](https://github.com/fike/sumex/issues/63), [`#68`](https://github.com/fike/sumex/issues/68)):** `AST_EARLY_CUTOFF` strictly separates self-step `inputs` (always exact-byte SHA-256 hashed so breaking a private body inside a step's own inputs never returns a `0 ms` green hit) from upstream dependency interfaces (`interface_inputs`, or transitive `depends_on` `inputs` outside `self_inputs`) once all transitive dependencies pass in the current run. Rust (`.rs`) and TypeScript/TSX (`.ts` via `LANGUAGE_TYPESCRIPT`, `.tsx` via `LANGUAGE_TSX`) are supported; non-Rust/TS languages fall back to exact byte hashing until polyglot `.scm` query packs land in [`#68`](https://github.com/fike/sumex/issues/68). Note that declaring `interface_inputs` without `depends_on` is rejected at DAG validation time.
-> - **`resources` & `isolation` Boundaries ([`#69`](https://github.com/fike/sumex/issues/69)):** `timeout_ms` is actively enforced across all runners (`LocalIsolatedRunner`, `OverlayIsolatedRunner`, `FirecrackerRunner`, and remote workers). In `v0.2.0`, `vcpus` and `memory_mb` govern cluster/hybrid scheduling reservations (`StepDemand`) and are **not** enforced via Linux `cgroups v2` on `--runner local` or `--runner overlay` (nor do `local` and `overlay` apply Linux namespaces, Landlock, or `seccomp-bpf`—only env sanitization, `cap-std` workspace containment, process-group cleanup, and workspace FS CoW). `FirecrackerRunner` uses `FirecrackerConfig` (`vcpu_count`, `mem_size_mib`) for its snapshot VM. Kernel confinement for `OverlayIsolatedRunner` and declarative step `services` are tracked in [`#69`](https://github.com/fike/sumex/issues/69).
-> - **`distiller` Parsers ([`#68`](https://github.com/fike/sumex/issues/68)):** `v0.2.0` parses `cargo` JSON / `rustc` text, `tsc`, `pytest`, `go`, `sarif` (SARIF 2.1.0), and generic `file:line` patterns (capped by `SumexEngine` and filtered/capped by MCP `max_diagnostics`, default `10`) with a Phase 1 line-prefix heuristic for `AstContext.enclosing_symbol`. Native `cargo test` panic blocks, Jest/Vitest, JUnit/Maven/Gradle, `tree-sitter` `AstContext`, and explicit `max_tokens` budgets are tracked in [`#68`](https://github.com/fike/sumex/issues/68).
+> **Current `StepInput` Scope & Caveats:**
+> - **`ast_early_cutoff` Boundary & Language Coverage:** `AST_EARLY_CUTOFF` strictly separates self-step `inputs` (always exact-byte SHA-256 hashed so breaking a private body inside a step's own inputs never returns a `0 ms` green hit) from upstream dependency interfaces (`interface_inputs`). Setting `ast_early_cutoff` on a root step with no `depends_on` is a no-op, while declaring `interface_inputs` without `depends_on` fails DAG validation. Only Rust (`.rs`) and TypeScript/TSX (`.ts`, `.tsx`) support structural hashing; other languages fall back to exact byte hashing ([Roadmap](../explanation/roadmap.md)).
+> - **`resources` & `isolation` Boundaries:** `timeout_ms` is actively enforced across all runners. In `v0.2.0`, `vcpus` and `memory_mb` govern cluster/hybrid scheduling reservations and are **not** enforced via Linux `cgroups v2` on `--runner local` or `--runner overlay` (nor do `local` and `overlay` apply Linux namespaces, Landlock, or `seccomp-bpf`—only env scrubbing, workspace containment, process-group cleanup, and FS CoW). Furthermore, under `--runner cluster` or `--runner hybrid` without `--k8s-api-url` + `--k8s-warm-pool`, `isolation: "ephemeral_vm"`, `stage: "release"`, and `HIGH`-risk diffs silently fall back to Pool A (or Tier 0) rather than failing closed. Kernel confinement for overlay and step sidecar `services` are tracked on the [Roadmap](../explanation/roadmap.md).
+> - **`distiller` Parsers:** `v0.2.0` parses `cargo` JSON / `rustc` text, `tsc`, `pytest`, `go`, `sarif` (SARIF 2.1.0), and generic `file:line` patterns (capped at `10` per step by default and bounded by MCP `max_diagnostics`) with a line-prefix enclosing-symbol heuristic; additional polyglot test parsers and explicit token budgets are tracked on the [Roadmap](../explanation/roadmap.md).
+
+## Complete Example: `inputs` vs. `interface_inputs` & `ast_early_cutoff`
+
+```ts
+import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "service-ci",
+  steps: [
+    step("core-test", {
+      command: ["cargo", "test", "-p", "my-core"],
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/my-core/**/*.rs"],
+      distiller: "cargo",
+    }),
+    step("app-test", {
+      depends_on: ["core-test"],
+      command: ["cargo", "test", "-p", "my-app"],
+      // 1. Own inputs ALWAYS hash exact SHA-256 bytes:
+      inputs: ["Cargo.toml", "Cargo.lock", "crates/my-app/**/*.rs"],
+      // 2. Upstream dependency interfaces eligible for AST_EARLY_CUTOFF:
+      //    (If omitted, Sumex inherits all transitive `depends_on` inputs!)
+      interface_inputs: ["crates/my-core/**/*.rs"],
+      ast_early_cutoff: { enabled: true, languages: ["rust"] },
+      outputs: ["target/release/app-report.json"],
+      distiller: "cargo",
+    }),
+  ],
+});
+```
+
+| Change in Workspace | `core-test` | `app-test` | Why |
+| :--- | :--- | :--- | :--- |
+| Edit comment or private function body in `crates/my-core/` | Runs live | **`AST_EARLY_CUTOFF` (`0 ms`)** | `core-test` passed and `my-core` `pub` signatures are unchanged |
+| Add/change a `pub fn` signature in `crates/my-core/` | Runs live | Runs live | Upstream `interface_inputs` AST signature changed |
+| Edit private body or comment in `crates/my-app/` | **`EXACT_CAS` (`0 ms`)** | Runs live | Files matching `app-test.inputs` always hash exact bytes |
+
+*(Note: when `depends_on` connects a broad upstream step such as `fmt` with `inputs: ["**/*.rs"]`, explicitly set `interface_inputs` on downstream steps; otherwise `EXACT_CAS` inherits all transitive upstream `inputs`.)*
 
 ## `EvalInput` Reference
 
@@ -57,7 +94,7 @@ Evaluation gates defined via `evalStep(id, config)` execute after all DAG waves 
 | Field | Type | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `depends_on` | `string[]` | `undefined` | Optional upstream step IDs evaluated before the gate; evals execute post-DAG |
-| `model_profile` | `string` | `"default-judge"` | Model identifier forwarded to the OpenAI-compatible eval endpoint (`EvalClient::run_eval`); when blank or `"default-judge"`, falls back to the server `--eval-model` setting |
+| `model_profile` | `string` | `"default-judge"` | Model identifier forwarded to the OpenAI-compatible eval endpoint; when blank or `"default-judge"`, falls back to the server `--eval-model` setting |
 | `rubric` | `string` | *Required* | Natural-language evaluation prompt judged over the patch diff and step summary |
 | `blocking` | `boolean` | `false` | When `true`, failed eval verdicts fail the overall run |
 
@@ -76,9 +113,11 @@ schedule: {
 }
 ```
 
-## Isolated Step Environment & `ToolchainCacheLayout`
+## Isolated Step Environment, Secret Denylist & `ToolchainCacheLayout`
 
-Each step executes inside an environment cleared via `env_clear()` (`PATH`, `HOME`, `USER`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`), merged with `ToolchainCacheLayout` persistent worker directories (unless overridden by pre-set environment variables or runner-managed isolation slots), non-denied static `step.env`, and `step.env_allowlist`. See [from-ci-to-sumex.md](../explanation/from-ci-to-sumex.md) and [glossary.md](./glossary.md) for conceptual background.
+Each step executes inside an environment cleared to minimal system defaults (`PATH`, `HOME`, `USER`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`), merged with persistent `ToolchainCacheLayout` directories (unless overridden by host/worker config), non-denied static `step.env`, and `step.env_allowlist` (evaluated on the Control Plane host and hashed into `EXACT_CAS` keys).
+
+- **Blocked Environment Variables (Both `env` and `env_allowlist`):** Control Plane credentials and dynamic-linker variables are **silently stripped**—`GITHUB_TOKEN`, `GH_TOKEN`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SUMEX_AUTH_TOKEN`, `SUMEX_SECRETS_FILE`, `SUMEX_SECRET_*`, `SUMEX_GITHUB_*`, `SUMEX_K8S_*`, `SUMEX_EVAL_*`, `SUMEX_GRPC_*`, `LD_*` (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`), and `DYLD_*`. Note that `SecretVault` (`--secrets-file`, `SUMEX_SECRET_*`) is **redaction-only** and never injects secrets into step processes. See [Runtime Credentials vs. `SecretVault` Redaction](../explanation/policy-and-security.md#3-post-execution-scrubbing-provenance--audit-ledger) for safe `post_merge` deployment credentials, [Core Concepts](../explanation/from-ci-to-sumex.md), [Speculative Engine](../explanation/speculative-engine.md), and the [Glossary](./glossary.md).
 
 | Environment Variable | Subdirectory under `--toolchains-dir` | Toolchain |
 | :--- | :--- | :--- |

@@ -1,6 +1,6 @@
 # Sumex
 
-**Sumex** is an open-source, **Agent-Native Speculative CI/CD Control Plane & Execution Engine** written in **Rust 2024** (`rust-version = "1.98"`) under **Apache-2.0**—built to validate uncommitted diffs in sub-second loops, verify AI coding agent patches over **MCP**, and publish native **GitHub Check Runs** with **zero inbound webhooks**.
+**Sumex** is an open-source, language-agnostic **Agent-Native Speculative CI/CD Control Plane & Execution Engine** (written in Rust under **Apache-2.0**, with zero Rust or Node.js runtime required for pre-built binaries)—built to validate uncommitted diffs in sub-second loops, verify AI coding agent patches over **MCP** (Model Context Protocol), and publish native **GitHub Check Runs** with **zero inbound webhooks**.
 
 - **Website:** [https://fike.github.io/sumex/](https://fike.github.io/sumex/) · **Docs Portal:** [https://fike.github.io/sumex/docs/](https://fike.github.io/sumex/docs/)
 - **Coming from GitHub Actions, GitLab CI, or Tekton?** Start with [From GitHub Actions to Sumex: Core Concepts](./docs/explanation/from-ci-to-sumex.md).
@@ -9,20 +9,24 @@
 
 ## Why Sumex
 
-- **One DAG Before Commit, Over MCP, and on GitHub (Zero Webhooks):** Run the exact same pipeline locally against uncommitted `git diff HEAD` (`sumex run` / `sumex watch`), from AI agents via Streamable HTTP MCP (`submit_patch` on `/mcp`), and on pull requests, merges, and `v*` tags via outbound conditional `If-None-Match` ETag `304` polling—zero open firewall ports.
-- **`0 ms` Action Cache & Structural AST Early Cutoff:** Materializes isolated `VirtualWorkspace` views without `git clone` tax, skips unchanged inputs in `0 ms` (`EXACT_CAS`), prunes downstream test waves via `tree-sitter` when Rust/TypeScript comments or private bodies change (`AST_EARLY_CUTOFF`), and syncs worker deltas in `4.4 ms` (`L1CasStore`, zero shared `RWX` NFS).
-- **Hermetic TypeScript Pipelines (Zero Node.js Runtime):** Author typed DAGs in `.sumex/pipeline.ts` (or migrate `.github/workflows/*.yml` with `sumex import-gha`) evaluated in memory inside an embedded `oxc` + `rquickjs` sandbox (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout).
-- **Agent Guardrails, Distilled Diagnostics & Risk-Tiered MicroVMs:** `PolicyEngine` blocks leaked secrets pre-run and flags `.sumex/` edits or deleted test assertions (*Test Integrity Delta*); `SecretVault` scrubs logs before CAS storage; `sumex-distill` shrinks compiler/test logs by **80%–98%** into structured JSON with SLSA v1.0 provenance; and high-risk or `release` runs route automatically to single-use Firecracker or Kata **Pool B** microVMs.
+- **One Pipeline Before Commit, via MCP, or on GitHub:** Run the same DAG on uncommitted diffs (`sumex run` / `sumex watch`), AI agent patches (`POST /mcp`), or GitHub PRs via outbound ETag `304` polling—zero open firewall ports.
+- **`0 ms` Action & AST Caching:** Skips unchanged steps via SHA-256 Content-Addressed Storage (`EXACT_CAS`), prunes unchanged Rust/TypeScript API boundaries (`AST_EARLY_CUTOFF`), and syncs worker deltas in `4.4 ms` (zero `RWX` NFS).
+- **Hermetic TypeScript Pipelines (No Node.js Runtime):** Author typed DAGs in `.sumex/pipeline.ts` (or migrate YAML with `sumex import-gha`) evaluated inside an embedded `oxc` + `rquickjs` sandbox (`16 MiB` heap, `200 ms` timeout).
+- **Guardrails, Distilled Errors & Tiered Sandboxes:** Pre-run policy rules block secret leaks and deleted tests; redacted logs and compact JSON errors (80%–98% smaller) pair with SLSA provenance and Firecracker or Kata microVMs for high-risk runs.
+
+New to Sumex terminology? Start with [From GitHub Actions to Sumex](./docs/explanation/from-ci-to-sumex.md) and the [Glossary](./docs/reference/glossary.md).
 
 ---
 
 ## Empirical Performance (CharlesCD Polyglot Benchmark)
 
+Controlled A/B measurements on **CharlesCD** (an open-source 7-service polyglot monorepo spanning Go, Node/TypeScript, Java, Kotlin, and SAST) distinguish **Wall-Clock E2E** (developer wait) from **Total Job Time** (cumulative runner compute):
+
 ![Sumex Deployment Topologies vs GitHub Actions](./docs/assets/benchmark-topologies-overview.svg)
 
 - **Warm + AST Developer/Agent Loop (`7` jobs):** **`0.85 s`** local / **`0.92 s`** 3-Pod Kubernetes Wall-Clock E2E vs **`98.0 s`** on GitHub Actions (**`106.5x–115.3x` faster**), cutting active Total Job Time **`474x`** (`0.54 s` vs `256.0 s`).
 - **Clean-CAS Cold Build (`7` jobs — Go, TypeScript, Java, Kotlin, SAST):** **`24.43 s`** local (`3.5x` faster than GHA's `85.0 s`), and **`46.38 s`** on a compact `8`-vCPU hybrid setup outperforming `~28` cloud vCPUs on GitHub-hosted runners.
-- **Isolation Overhead per Step:** **`4.4 ms`** K8s Pool A L1 CAS delta sync (`99.97%` hit rate), **`8.4 ms`** rootless `fuse-overlayfs` CoW, **`52.6 ms`** Firecracker KVM microVM, and **`53.6 ms`** Kata Pool B `SandboxWarmPool`. See the [full CharlesCD benchmark study](./docs/BENCHMARK-CHARLESCD.md).
+- **Isolation Overhead per Step:** **`4.4 ms`** Kubernetes Pool A (warm worker Pods) L1 delta sync (`99.97%` hit rate), **`8.4 ms`** rootless `fuse-overlayfs` CoW, **`52.6 ms`** Firecracker KVM microVM, and **`53.6 ms`** Kata Pool B (single-use microVM Pods). See the [full CharlesCD benchmark study](./docs/BENCHMARK-CHARLESCD.md).
 
 ---
 
@@ -39,16 +43,28 @@ bash install.sh --components all
 cargo binstall sumex-cli sumex-server
 ```
 
-For building from source (`Rust 1.98+` & `protobuf-compiler`), see the [Quickstart Tutorial](./docs/tutorials/quickstart.md); for Docker Compose, `systemd`, and Kubernetes Helm deployment, see [Docker Compose, Multi-Tier Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md).
+For building from source (requires **Rust 2024 / `1.98+`** and `protobuf-compiler`), see the [Quickstart Tutorial](./docs/tutorials/quickstart.md); for Docker Compose, `systemd`, and Kubernetes Helm deployment, see [Docker Compose, Multi-Tier Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md).
 
-### 2. Run Locally & Connect AI Agents (Two Terminals)
+### 2. How Sumex Runs Locally (Two Terminals)
+
+Sumex keeps a warm **`sumex-server`** daemon (holding CAS cache, policy guardrails, and sandboxes) fed by lightweight clients:
+
+```text
+  [sumex CLI / TUI]  or  [AI Agent /mcp]  or  [GitHub Poller]
+                              │
+                              ▼
+    sumex-server (DSL Sandbox -> Policy Gate -> CAS Cache -> Isolated Runner)
+```
+
+> [!TIP]
+> Add `.sumex-data/` to `.gitignore` before starting the server inside a repository, and note that `sumex init` generates a starter **Rust/Cargo** `.sumex/pipeline.ts` (edit `command`/`inputs` for TypeScript, Go, or Python, or import workflows with `sumex import-gha`).
 
 ```bash
-# Terminal 1 — Start persistent Control Plane (gRPC :50051, HTTP & Streamable MCP :8080/mcp)
+# Terminal 1 — Start persistent Control Plane (uses copy-on-write on Linux, copy fallback on macOS)
 sumex-server --repo-root . --runner overlay --data-dir .sumex-data
 
-# Terminal 2 — Bootstrap .sumex/pipeline.ts + 5 AI Agent skills & MCP configs, then validate diffs
-sumex init --agents        # Or migrate YAML: sumex import-gha --workflow .github/workflows/ci.yml
+# Terminal 2 — Generate starter .sumex/pipeline.ts (add --agents to also install MCP & AI skills)
+sumex init                 # Or migrate GitHub Actions: sumex import-gha --workflow .github/workflows/ci.yml
 sumex run --tui            # Speculative run on uncommitted `git diff HEAD`
 sumex watch                # Continuous <1 s re-runs on file save
 ```
@@ -64,13 +80,15 @@ export default definePipeline({
   name: "service-ci",
   steps: [
     step("core-test", {
+      // Argument array executes directly (no shell interpolation)
       command: ["cargo", "test", "-p", "my-core"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/my-core/**/*.rs"],
-      distiller: "cargo",
+      distiller: "cargo", // Compresses failures into structured JSON
     }),
     step("app-test", {
       depends_on: ["core-test"],
       command: ["cargo", "test", "-p", "my-app"],
+      // Own inputs always hash exact bytes; upstream interface_inputs use AST_EARLY_CUTOFF
       inputs: ["Cargo.toml", "Cargo.lock", "crates/my-app/**/*.rs"],
       interface_inputs: ["crates/my-core/**/*.rs"],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
@@ -90,10 +108,10 @@ Install optional TypeScript editor autocomplete with `npm install -D @sumex/sdk`
 | Quadrant | Guides |
 | :--- | :--- |
 | **Tutorial** | [Quickstart: Install, Control Plane & Speculative TUI](./docs/tutorials/quickstart.md) |
-| **How-To Guides** | [Dogfood GitHub App CI/CD & AI Agent MCP Setup](./docs/how-to/github-dogfood-agents.md) · [Docker Compose, Multi-Tier Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md) · [Pool B Offline Caches & Hydration](./docs/how-to/kata-offline-cache.md) · [Release Gate & OpenSSF Checklist](./docs/how-to/release-checklist.md) · [Distributable Agent Pack (`sumex init --agents`)](./integrations/agent-pack/README.md) |
-| **Reference** | [TypeScript Pipeline DSL & `@sumex/sdk`](./docs/reference/pipeline-sdk.md) · [CLI, Control Plane, Worker & Policy Reference](./docs/reference/cli-server-api.md) · [Glossary of Sumex Terms](./docs/reference/glossary.md) ([`CHANGELOG.md`](./CHANGELOG.md)) |
-| **Explanation & RFCs** | [From GitHub Actions to Sumex](./docs/explanation/from-ci-to-sumex.md) · [Speculative Engine, AST Cutoff & Crate Topology](./docs/explanation/speculative-engine.md) · [Policy, Trust Separation & SLSA](./docs/explanation/policy-and-security.md) · [Roadmap (`ROADMAP.md`)](./ROADMAP.md) ([Docs](./docs/explanation/roadmap.md)) · [CharlesCD Benchmark](./docs/BENCHMARK-CHARLESCD.md) · [RFC-001](./docs/RFC-001.md) · [RFC-002](./docs/RFC-002-DISTRIBUTED-K8S.md) |
-| **Security & Governance** | [Threat Model (STRIDE)](./docs/security/threat-model.md) · [Security Assurance Case](./docs/security/assurance-case.md) · [Security Policy](./SECURITY.md) · [Contributing & Quality Gates](./CONTRIBUTING.md) · [Governance](./GOVERNANCE.md) · [Code of Conduct](./CODE_OF_CONDUCT.md) · [Agent Harness (`AGENTS.md`)](./AGENTS.md) |
+| **How-To Guides** | [Self-Hosted GitHub App CI/CD & AI Agent MCP Setup](./docs/how-to/github-dogfood-agents.md) · [Docker Compose, Multi-Tier Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md) · [Pool B Offline Caches & Hydration](./docs/how-to/kata-offline-cache.md) · [Distributable Agent Pack (`sumex init --agents`)](./integrations/agent-pack/README.md) |
+| **Reference** | [TypeScript Pipeline DSL & `@sumex/sdk`](./docs/reference/pipeline-sdk.md) · [CLI, Control Plane, Worker & Policy Reference](./docs/reference/cli-server-api.md) · [Glossary of Sumex Terms](./docs/reference/glossary.md) · [Changelog](./CHANGELOG.md) |
+| **Explanation & RFCs** | [From GitHub Actions to Sumex](./docs/explanation/from-ci-to-sumex.md) · [Speculative Engine, AST Cutoff & Isolation Tiers](./docs/explanation/speculative-engine.md) · [Policy, Trust Separation & SLSA](./docs/explanation/policy-and-security.md) · [Project Roadmap](./docs/explanation/roadmap.md) · [CharlesCD Benchmark](./docs/BENCHMARK-CHARLESCD.md) · [RFC-001](./docs/RFC-001.md) · [RFC-002](./docs/RFC-002-DISTRIBUTED-K8S.md) |
+| **Security & Governance** | [Threat Model (STRIDE)](./docs/security/threat-model.md) · [Security Assurance Case](./docs/security/assurance-case.md) · [Release Gate & OpenSSF Checklist](./docs/how-to/release-checklist.md) · [Security Policy](./SECURITY.md) · [Contributing & Quality Gates](./CONTRIBUTING.md) · [Governance](./GOVERNANCE.md) · [Code of Conduct](./CODE_OF_CONDUCT.md) · [Agent Harness (`AGENTS.md`)](./AGENTS.md) |
 
 Full index: [`docs/README.md`](./docs/README.md).
 

@@ -4,6 +4,9 @@
 
 Scale Sumex beyond a single host using hardened container images, Docker Compose spillover profiles, or multi-tier Kubernetes worker pools.
 
+> [!NOTE]
+> **Prerequisites & Architecture Context:** Understand single-host concepts first via the [Quickstart](../tutorials/quickstart.md) and [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md). For pool/terminology definitions see the [Glossary of Sumex Terms](../reference/glossary.md), [Speculative Engine, AST Hashing & Isolation Runners](../explanation/speculative-engine.md), and the [Distributed Kubernetes Architecture RFC (`RFC-002`)](../RFC-002-DISTRIBUTED-K8S.md). Requires Helm 3.12+ (for JSON Schema values checks) and Kubernetes `>= 1.28` (`SandboxWarmPool` / `SandboxClaim` CRDs for Pool B; KEDA `v2+` optional for queue-depth autoscaling).
+
 ## 1. Docker Compose (Single-Node & Distributed Profile)
 
 Both [Dockerfile.server](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.server) and [Dockerfile.worker](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.worker) build multi-stage images running as non-root UID `10001`. Copy `deploy/.env.example` to customize optional overrides such as `SUMEX_AUTH_TOKEN`, `SUMEX_GITHUB_REPOS`, or `SUMEX_RUNNER`.
@@ -21,7 +24,7 @@ SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
   --profile distributed up -d --build --scale sumex-worker=2
 ```
 
-Workers register over gRPC (`WorkerRegistryService`) with the Control Plane and synchronize missing workspace blobs on demand from **L2 CAS** (`sumex-server`) into isolated per-worker **L1 CAS** (`L1CasStore` on local disk / `emptyDir`), eliminating `git clone` per step and shared `ReadWriteMany` NFS/EFS filesystems.
+Workers register over gRPC with the Control Plane and synchronize missing workspace blobs on demand from the Control Plane's **L2 CAS** into isolated per-worker **L1 CAS** (`emptyDir` / local NVMe), eliminating `git clone` per step and shared `ReadWriteMany` NFS/EFS filesystems.
 
 ## 2. Kubernetes Deployment via Helm
 
@@ -35,10 +38,79 @@ helm install sumex ./deploy/helm/sumex \
 
 ### Multi-Tier Worker Pools (`RFC-002`)
 
-- **Local Host Spillover ("Tier 0" via `--runner hybrid`):** Executes routine steps in local Control Plane slots (`--local-slots`, `--local-vcpus`, `--hybrid-local-backend`) and overflows excess waves automatically to Pool A workers.
-- **Pool A — Warm Long-Lived Workers (`--runner cluster` / `hybrid`):** Persistent `sumex-worker` Pods backed by isolated `emptyDir` / NVMe L1 CAS and persistent toolchain caches (`ToolchainCacheLayout`: Go build/mod caches, Cargo target, Maven repository, npm, Bun, `uv`, pip, and Playwright browser caches). A 64-virtual-node `ConsistentHashRing` routes repeat repository runs to warm affinity Pods, while singleflight `fetch_lock` coalescing avoids duplicate `FetchBlobs` transfers.
-- **Pool B — Zero-Trust Ephemeral MicroVMs (`--k8s-warm-pool` / `--runner k8s-sandbox`):** Claims pre-warmed `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox`) using `RuntimeClass: kata-clh-runtime-rs` and deletes each `SandboxClaim` immediately upon step completion. Automatically selected by `TieredClusterRunner` for `RiskLevel::High` diffs, `Stage::Release` builds, or explicit `isolation: "ephemeral_vm"` steps.
-- **Elastic Horizontal Autoscaling ("Model C" in `RFC-002`):** Exposes live `queued_steps`, `total_workers`, `total_slots`, and `in_flight_slots` at `GET /cluster/status` for Kubernetes HPA and KEDA `ScaledObject` triggers.
+- **Local Host Spillover ("Tier 0" via `--runner hybrid`):** Executes routine steps in local Control Plane slots (`--local-slots`, `--local-vcpus`, `--hybrid-local-backend`) and overflows excess waves automatically to Pool A workers. Set `--hybrid-queue-for-autoscaler` (`controlPlane.hybrid.queueForAutoscaler: true`) so requests queue for Pool A even when `0` workers are registered yet.
+- **Pool A — Warm Long-Lived Workers (`--runner cluster` / `hybrid`):** Persistent `sumex-worker` Pods backed by isolated `emptyDir` / NVMe L1 CAS and persistent toolchain caches (Go build/mod caches, Cargo target, Maven repository, npm, Bun, `uv`, pip, and Playwright browser caches). Consistent hashing (64 virtual nodes per worker) routes repeat repository runs to warm affinity Pods, while single-flight transfer coalescing avoids duplicate CAS blob fetches.
+- **Pool B — Zero-Trust Ephemeral MicroVMs (`--k8s-warm-pool` / `--runner k8s-sandbox`):** Claims pre-warmed `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox`) using `RuntimeClass: kata-clh-runtime-rs` and deletes each `SandboxClaim` immediately upon step completion. Automatically selected for `"HIGH"` risk diffs, `stage: "release"` builds, or explicit `isolation: "ephemeral_vm"` steps. **Important:** When `kataPool.enabled=false` (`--k8s-warm-pool` / `--k8s-api-url` omitted) in `cluster` or `hybrid` mode, those steps **silently fall back** to warm Pool A workers.
+- **Elastic Horizontal Autoscaling ("Model C" in `RFC-002`):** Exposes live `cluster.queued_steps`, `cluster.total_workers`, `cluster.total_slots`, and `cluster.in_flight_slots` at `GET /cluster/status` for native chart KEDA `ScaledObject` triggers (`workerPool.autoscaling.keda.enabled=true`) or Prometheus HPA adapters (`/metrics`).
+
+### Copy-Pasteable Production `values.yaml` (Hybrid + Pool A KEDA + Pool B Kata)
+
+```yaml
+controlPlane:
+  runner: hybrid
+  clusterQueueTimeoutSecs: 1800
+  hybrid:
+    localSlots: 4
+    localBackend: local
+    queueForAutoscaler: true
+  auth:
+    existingSecret: sumex-auth          # key: auth-token
+  github:
+    repos: ["your-org/your-repo"]
+    appId: "123456"
+    existingSecret: sumex-github-app    # key: github-app.pem
+  grpcTls:
+    enabled: true
+    certManager:
+      enabled: true
+      issuerRef:
+        name: sumex-internal-ca
+        kind: ClusterIssuer
+  persistence:
+    enabled: true
+    size: 50Gi
+  metrics:
+    serviceMonitor:
+      enabled: true
+
+workerPool:
+  enabled: true
+  replicas: 2
+  image:
+    tag: "v0.2.0-rust"
+  maxSlots: 4
+  drainTimeoutSecs: 30
+  terminationGracePeriodSeconds: 45
+  grpcTls:
+    enabled: true
+    certManager:
+      enabled: true
+      issuerRef:
+        name: sumex-internal-ca
+        kind: ClusterIssuer
+  autoscaling:
+    keda:
+      enabled: true
+      minReplicaCount: 1
+      maxReplicaCount: 16
+      pollingInterval: 5
+      cooldownPeriod: 60
+      targetQueuedSteps: "2"
+
+kataPool:
+  enabled: true
+  warmReplicas: 2
+  runtimeClassName: kata-clh-runtime-rs
+  grpcTls:
+    enabled: true
+    certManager:
+      enabled: true
+      issuerRef:
+        name: sumex-internal-ca
+        kind: ClusterIssuer
+```
+
+When `workerPool.autoscaling.keda.enabled=true`, the chart renders a `keda.sh/v1alpha1` `ScaledObject` targeting `http://<fullname>-control-plane.<ns>.svc.cluster.local:8080/cluster/status` at `valueLocation: "cluster.queued_steps"` (plus an automatic `TriggerAuthentication` Bearer token when `controlPlane.auth` is set).
 
 ### Hardening & Offline Cache Options in Chart Values
 
@@ -55,6 +127,16 @@ helm install sumex ./deploy/helm/sumex \
 
 For environments that prefer declarative raw manifests or host-level service units over Helm:
 
-- **`systemd` Control Plane Unit:** [deploy/systemd/sumex-server.service](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service) (hardened service template for Linux hosts running `overlay` or `firecracker` runners).
+- **Bare-Metal `systemd` Control Plane Unit:** [deploy/systemd/sumex-server.service](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service) (hardened service template for Linux hosts running `overlay` or `firecracker` runners).
+- **Firecracker Bare-Metal Prerequisites (`--runner firecracker`):** Requires host `/dev/kvm` read/write access for the service account, the `firecracker` binary (`/usr/local/bin/firecracker`, override `--fc-bin`), an uncompressed Linux kernel image (`/var/lib/sumex/fc/vmlinux`, `--fc-kernel`), a writable ext4 rootfs (`/var/lib/sumex/fc/rootfs.ext4`, `--fc-rootfs`), and optionally a warm snapshot directory (`/var/lib/sumex/fc-snaps`, `--fc-snapshot-dir`). Tune slot concurrency with `--fc-slots` (default `4`).
 - **Multi-Tier Kubernetes Reference Manifest:** [deploy/k8s/sumex-multi-tier.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-multi-tier.yaml) (`sumex-server` Control Plane, Pool A warm `sumex-worker` Deployment, and Pool B Kata `SandboxWarmPool`).
 - **Node-Level Runner DaemonSet:** [deploy/k8s/sumex-daemonset.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-daemonset.yaml) (schedules one rootless `sumex-server --runner=overlay` Pod per node with `/dev/fuse`, `/dev/kvm`, and an `fsGroup: 10001` `emptyDir` CAS volume—or optional pre-provisioned `hostPath` `Directory`).
+
+## 4. Troubleshooting
+
+| Symptom | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| **`helm install` fails schema/template validation** | Missing paired fields (e.g., `k8s-sandbox` without `kataPool.enabled=true`, `github.appId` without `github.existingSecret`, `grpcTls.enabled` without `existingSecret`/`certManager`, or `terminationGracePeriodSeconds < drainTimeoutSecs`) | Check the schema error message and ensure paired secrets/timeouts match the production example above |
+| **Queued steps time out waiting for workers** | Zero Pool A workers registered within `--cluster-no-worker-timeout-secs` (`600s`) or KEDA scale-from-zero ran with `queueForAutoscaler: false` | Set `controlPlane.hybrid.queueForAutoscaler: true`, inspect `GET /cluster/status`, and verify worker `--control-plane-url` (`https://` if gRPC TLS is enabled) |
+| **High-risk or `ephemeral_vm` steps run on Pool A instead of Kata** | `kataPool.enabled=false` (`--k8s-warm-pool` / `--k8s-api-url` unset) in `cluster`/`hybrid` mode | Set `controlPlane.runner: k8s-sandbox` (fails closed) or enable `kataPool.enabled=true` and verify `RuntimeClass: kata-clh-runtime-rs` on cluster nodes |
+| **PVC upgrade stuck in `Multi-Attach`** | Overriding `controlPlane.replicas > 1` or bypassing chart `Recreate` strategy on `ReadWriteOnce` storage | Keep `controlPlane.replicas: 1` with `controlPlane.persistence.enabled=true` |

@@ -1,8 +1,11 @@
-# Dogfood GitHub App CI/CD & AI Agent MCP Setup
+# Self-Hosted GitHub App CI/CD & AI Agent MCP Setup
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 This guide explains how to run Sumex as a 100% self-hosted GitHub CI/CD control plane without `.github/workflows` or inbound public webhooks, and how to connect AI coding agents via MCP.
+
+> [!NOTE]
+> **Prerequisites & Background:** First complete the [Quickstart: Speculative Local Run in 5 Minutes](../tutorials/quickstart.md) (or install `sumex-server` with `deploy/scripts/install.sh --components all`). For mental models and security background, see [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), the [Glossary of Sumex Terms](../reference/glossary.md), and [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).
 
 ## 1. Create a GitHub App (Zero Inbound Ports)
 
@@ -20,11 +23,12 @@ Most self-hosted CI runners (Jenkins, Tekton, self-hosted webhook listeners) for
    chmod 0600 ~/.config/sumex/github-app.pem
    ```
 
-3. Start `sumex-server` pointing at one or more repositories:
+3. Start `sumex-server` pointing at a local repository checkout (`--repo-root`) and persistent state directory (`--data-dir`, default `.sumex-data`):
 
    ```bash
    sumex-server \
-     --repo-root /path/to/workspaces \
+     --repo-root /path/to/local-repo \
+     --data-dir /var/lib/sumex-data \
      --runner overlay \
      --github-repo owner/repo \
      --github-app-id <GITHUB_APP_ID> \
@@ -32,7 +36,7 @@ Most self-hosted CI runners (Jenkins, Tekton, self-hosted webhook listeners) for
      --github-poll-secs 15
    ```
 
-   *(A `GITHUB_TOKEN` PAT fallback is also supported for commit statuses and PR evidence comments when GitHub App JWT credentials are not configured.)*
+   *(Bare Git mirrors fetched for `--github-repo` are stored automatically under `--data-dir`; `--repo-root` is used only for local CLI / MCP speculative `submit_patch` runs. A `GITHUB_TOKEN` PAT fallback is also supported for commit statuses and PR evidence comments when GitHub App JWT credentials are not configured.)*
 
 ## 2. Lifecycle Stages Triggered Automatically
 
@@ -47,6 +51,22 @@ Once polling starts, Sumex maps repository events directly to pipeline stages in
 
 Inspect poller telemetry and ETag `304` hit counts via `GET /github/status`. For example, Sumex dogfoods `post_merge` on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
 
+### GitHub Branch Rulesets & Human Review Workflow
+
+Require **both** decoupled Check Runs in your GitHub branch ruleset / branch protection settings:
+
+| GitHub Check Run Name | Meaning | Effect on Merge Gate |
+| :--- | :--- | :--- |
+| **`Sumex CI`** *(plus per-step `Sumex CI / <step>`)* | Build, test, and eval execution outcome (plus hard blocks on leaked credentials or binary patches) | `success` when all required steps pass; `failure` on step failure or secret/binary block |
+| **`Sumex Policy`** | Deterministic `PolicyEngine` governance verdict on the PR diff | `success` (`"AUTO_MERGE"`), `action_required` (`"HUMAN_REVIEW_REQUIRED"`), or `failure` (`"BLOCK"`) |
+
+**Unblocking `Sumex Policy` when `action_required` appears:**
+`Sumex Policy` reports `action_required` whenever an AI agent/bot edits `.sumex/`, a diff removes net test assertions or adds suppression/ignore attributes (*Test Integrity Delta*), production code changes under `src/` omit test updates (`--require-tests-on-src-change`), or `blast_radius_score >= 0.5`. To unblock safely:
+
+1. Inspect the PR diff (`Files changed`) and the `Sumex Policy` / PR evidence summary to see which rule escalated (`trust separation`, `Test Integrity Delta`, TDD gate, or high blast radius).
+2. If an AI agent modified `.sumex/pipeline.ts` or dropped tests unintentionally, ask the agent to restore test coverage or have a human maintainer push the reviewed commit (human-authored commits bypass bot trust-separation escalation).
+3. If the change is intentional (for example, legitimate pipeline maintenance or a broad human refactor with verified tests), approve per your repository ruleset policy after human inspection.
+
 ## 3. Connect AI Coding Agents via MCP & Sumex Agent Pack
 
 Instead of giving an autonomous coding agent raw host shell access to commit WIP branches, push to remotes, and poll `gh run view`, install the **Sumex Agent Pack** and Streamable HTTP MCP client configurations (`POST /mcp` and SSE `GET /mcp`) with a single command:
@@ -55,7 +75,10 @@ Instead of giving an autonomous coding agent raw host shell access to commit WIP
 sumex init --agents
 ```
 
-`sumex init --agents` is idempotent: it creates `.sumex/pipeline.ts` if missing, merges `"sumex"` (`http://127.0.0.1:8080/mcp`) into `.agents/mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` without clobbering other MCP servers, and installs **5 Apache-2.0 CI/CD skills** plus the **`sumex-ci-architect`** subagent across Antigravity (`.agents/`), Claude Code (`.claude/`), Cursor (`.cursor/`), and GitHub Copilot (`.github/agents/`). Pass `--force` (`sumex init --agents --force`) to refresh installed pack files after upgrading `sumex`:
+`sumex init --agents` is idempotent: it creates `.sumex/pipeline.ts` if missing, merges `"sumex"` (`http://127.0.0.1:8080/mcp`) into `.agents/mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` without clobbering other MCP servers, and installs **5 Apache-2.0 CI/CD skills** plus the **`sumex-ci-architect`** subagent across Antigravity (`.agents/`), Claude Code (`.claude/`), Cursor (`.cursor/`), and GitHub Copilot (`.github/agents/`).
+
+> [!WARNING]
+> Pass `--force` (`sumex init --agents --force`) to refresh installed pack files after upgrading `sumex`, **but note that `--force` also overwrites `.sumex/pipeline.ts`**. Always commit or back up a customized `.sumex/pipeline.ts` before running `--force`.
 
 | Installed Skill / Subagent | Purpose |
 | :--- | :--- |
@@ -92,3 +115,12 @@ Convert `run:` steps, `needs:` dependencies, `working-directory`, and `schedule.
 ```bash
 sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
 ```
+
+## 5. Troubleshooting
+
+| Symptom | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| **`Sumex Policy` stops with `action_required`** | Diff touched `.sumex/` from a bot/MCP actor, dropped test assertions, hit `blast_radius_score >= 0.5`, or skipped tests under `--require-tests-on-src-change` | Review the PR diff and `Sumex Policy` check output; restore assertions or review and push as a human maintainer |
+| **`Sumex Policy` fails with `BLOCK` immediately** | Staged diff or `extra_files` matched a credential pattern (API token, cloud key, PEM header) or contained a `GIT binary patch` | Remove the secret or binary hunk before resubmitting; use `SUMEX_SECRET_*` only for runtime output scrubbing, never inside patches |
+| **No GitHub Check Runs appear after opening a PR** | Poller interval hasn't fired, `--github-app-private-key` lacks permissions, or App lacks `Checks` / `Pull requests` write scope | Inspect `GET /github/status`, confirm GitHub App permissions and key file readability (`0600`), or adjust `--github-poll-secs` |
+| **MCP client receives `401 Unauthorized`** | `--auth-token` (`SUMEX_AUTH_TOKEN`) is enabled on `sumex-server`, but client omits `Authorization: Bearer ...` | Add the Bearer header to your MCP client configuration and verify connectivity with `GET /healthz` |

@@ -84,18 +84,18 @@
 
           <ul class="tolerance-strip" aria-label="Verified benchmark tolerances">
             <li class="tolerance-pill"><strong>0.85 s</strong> warm + AST (vs 98.0 s GHA)</li>
-            <li class="tolerance-pill"><strong>115.3x</strong> faster warm loop</li>
+            <li class="tolerance-pill"><strong>0 inbound ports</strong> outbound ETag GitHub polling</li>
             <li class="tolerance-pill"><strong>99.97%</strong> K8s worker blob reuse</li>
             <li class="tolerance-pill"><strong>&gt;80&ndash;98%</strong> log compression</li>
           </ul>
 
           <div class="install-console" aria-label="Quick installation commands">
             <div class="install-console-head">
-              <span>INSTALL · SHA-256 VERIFIED · CARGO-BINSTALL · HELM</span>
+              <span>INSTALL · SHA-256 VERIFIED · CARGO-BINSTALL</span>
               <span>APACHE-2.0</span>
             </div>
             <div class="install-row">
-              <pre><code id="cmd-install-sh">curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh &amp;&amp; bash install.sh</code></pre>
+              <pre><code id="cmd-install-sh">curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh &amp;&amp; bash install.sh --components all</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="cmd-install-sh" aria-label="Copy shell installer command">
                   <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -142,32 +142,35 @@
           </div>
 
           <div class="plate-schematic">
-            <svg viewBox="0 0 520 156" role="img" aria-label="Diagram showing unified diff or GitHub poller input passing through TypeScript DSL, PolicyEngine, CAS and AST Early Cutoff, and tiered Overlay, Firecracker, or Kata execution into Check Runs and MCP outputs">
-              <rect x="8" y="42" width="122" height="72" fill="none" stroke="currentColor" stroke-width="1.5"/>
-              <text x="69" y="72" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="currentColor">PATCH / POLL</text>
-              <text x="69" y="91" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">MCP · CLI · ETag</text>
+            <svg viewBox="0 0 520 156" role="img" aria-label="Sequential diagram showing unified diff or GitHub poller input flowing step-by-step through TypeScript DSL parsing, PolicyEngine guardrails, CAS and AST cache check, optional Overlay, Firecracker, or Kata runner execution on cache misses, and into Check Runs and MCP outputs">
+              <rect x="8" y="42" width="118" height="72" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              <text x="67" y="72" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="currentColor">PATCH / POLL</text>
+              <text x="67" y="91" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">MCP · CLI · ETag</text>
 
-              <path d="M130 78h34M164 24v108M164 24h26M164 60h26M164 96h26M164 132h26" stroke="currentColor" stroke-width="1.4" fill="none"/>
+              <path d="M126 78h22v-54h14" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
-              <rect x="190" y="10" width="146" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
-              <text x="263" y="28" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">oxc + rquickjs DSL</text>
+              <rect x="162" y="10" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="28" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor">1. DSL (oxc + rquickjs)</text>
+              <path d="M259 38v8" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
-              <rect x="190" y="46" width="146" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
-              <text x="263" y="64" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">Policy &amp; SecretVault</text>
+              <rect x="162" y="46" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="64" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor">2. Policy &amp; SecretVault</text>
+              <path d="M259 74v8" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
-              <rect x="190" y="82" width="146" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
-              <text x="263" y="100" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">CAS + AST Cutoff</text>
+              <rect x="162" y="82" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="100" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor">3. CAS + AST Cache (0 ms hit)</text>
+              <path d="M259 110v8" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
-              <rect x="190" y="118" width="146" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
-              <text x="263" y="136" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">Overlay / FC / Kata</text>
+              <rect x="162" y="118" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="136" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.5" fill="currentColor">4. Overlay / Firecracker / Kata</text>
 
-              <path d="M336 24h26M336 60h26M336 96h26M336 132h26M362 24v108M362 78h28" stroke="currentColor" stroke-width="1.4" fill="none"/>
+              <path d="M356 96h16V78h16M356 132h16V78" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
-              <rect x="390" y="28" width="122" height="100" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
-              <text x="451" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="var(--accent)">CHECK RUNS</text>
-              <text x="451" y="76" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">MCP · gRPC · TUI</text>
-              <text x="451" y="96" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">Distilled JSON</text>
-              <text x="451" y="114" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--signal)">SLSA v1.0 + Audit</text>
+              <rect x="388" y="28" width="124" height="100" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+              <text x="450" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="var(--accent)">CHECK RUNS</text>
+              <text x="450" y="76" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">MCP · gRPC · TUI</text>
+              <text x="450" y="96" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">Distilled JSON</text>
+              <text x="450" y="114" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--signal)">SLSA v1.0 + Audit</text>
             </svg>
           </div>
 
@@ -224,7 +227,7 @@
           </article>
           <article class="crate-cell">
             <h3>Risk-Tiered Isolation</h3>
-            <p>Execute routine <code>pre_pr</code> steps in <code>4.4&ndash;8.4 ms</code> on OverlayFS or warm <strong>Pool A</strong> Pods; route high-risk and <code>release</code> builds to Firecracker or Kata <strong>Pool B</strong> microVMs.</p>
+            <p>Execute routine <code>pre_pr</code> steps in <code>4.4&ndash;8.4 ms</code> on OverlayFS or warm <strong>Pool A</strong> workers (persistent cluster Pods); route high-risk and <code>release</code> builds to Firecracker or single-use Kata <strong>Pool B</strong> microVMs.</p>
           </article>
         </div>
 
@@ -265,16 +268,16 @@
                     <span class="tip" role="status"></span>
                   </span>
                 </div>
-                <pre><code id="code-speculative"><span class="code-comment"># Start control plane with rootless Copy-on-Write isolation</span>
+                <pre><code id="code-speculative"><span class="code-comment"># Terminal 1 — Start control plane daemon (Copy-on-Write or auto fallback)</span>
 sumex-server --repo-root . --runner overlay --data-dir .sumex-data
 
-<span class="code-comment"># Initialize .sumex/pipeline.ts (+ AI Agent skills & MCP config) and stream diffs</span>
-sumex init --agents
+<span class="code-comment"># Terminal 2 — Create starter .sumex/pipeline.ts and validate uncommitted diffs</span>
+sumex init
 sumex run --tui
-sumex watch
+<span class="code-comment"># Or re-run continuously on save: sumex watch</span>
 
-<span class="code-comment"># 5 unchanged skipped (EXACT_CAS), 1 private edit pruned (AST_EARLY_CUTOFF), 1 ran live</span>
-<span class="code-ok">PASSED · 0.85 s (EXACT_CAS: 5, AST_EARLY_CUTOFF: 1, LIVE: 1)</span></code></pre>
+<span class="code-comment"># Expected second-run output when inputs match cache:</span>
+<span class="code-ok"># Sumex Run run_01J... =&gt; Passed (12 ms) | check: CacheHitExactCas (0 ms)</span></code></pre>
               </div>
             </div>
           </div>
@@ -294,7 +297,7 @@ sumex watch
               </div>
               <div class="panel-code">
                 <div class="panel-code-head">
-                  <span>MCP CLIENT CONFIG · /mcp STREAMABLE HTTP</span>
+                  <span>MCP CLIENT CONFIG (<code>.mcp.json</code> / <code>.cursor/mcp.json</code>)</span>
                   <span class="copy">
                     <button type="button" class="copy-button" command="--copy" commandfor="code-mcp" aria-label="Copy MCP client configuration">
                       <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -323,10 +326,10 @@ sumex watch
           <div role="tabpanel" id="panel-github" aria-labelledby="tab-github" hidden="until-found">
             <div class="panel-inner">
               <div class="panel-copy">
-                <h3>100% dogfood GitHub Check Runs via outbound ETag polling</h3>
+                <h3>Self-hosted GitHub Check Runs via outbound ETag polling</h3>
                 <p>No public webhook URL or <code>.github/workflows/*.yml</code> files needed. <code>sumex-server</code> signs short-lived GitHub App RS256 JWTs, polls with <code>If-None-Match</code> ETags (<code>304 Not Modified</code>), and publishes per-step Check Runs with redacted console logs.</p>
                 <ul class="panel-facts">
-                  <li><span>PR events</span><strong><code>pre_pr</code> step Check Runs, decoupled <code>Sumex Policy</code> verdict, and inline diff annotations</strong></li>
+                  <li><span>PR events</span><strong><code>pre_pr</code> step Check Runs, dedicated <code>Sumex Policy</code> verdict, and inline diff annotations</strong></li>
                   <li><span>Default-branch push</span><strong><code>pre_pr</code> + <code>post_merge</code> automation</strong></li>
                   <li><span>Release &amp; cron</span><strong><code>v*</code> tags (<code>release</code>) + <code>schedule</code></strong></li>
                   <li><span>Workflow import</span><strong><code>sumex import-gha --workflow ...</code></strong></li>
@@ -365,7 +368,7 @@ sumex-server \
             <div class="panel-inner">
               <div class="panel-copy">
                 <h3>Scale across warm Pool A workers and Kata Pool B microVMs</h3>
-                <p>In hybrid or cluster modes, <code>TieredClusterRunner</code> keeps fast pre-PR steps on Pool A warm Pods (delta <code>FetchBlobs</code> into isolated <code>emptyDir</code> L1 CAS) and routes high-risk diffs or <code>release</code> builds into single-use Kata <code>SandboxWarmPool</code> microVMs.</p>
+                <p>In hybrid or cluster modes, Sumex keeps fast pre-PR steps on <strong>Pool A</strong> (persistent warm worker Pods syncing deltas into isolated <code>emptyDir</code> storage) and routes high-risk diffs or <code>release</code> builds into single-use Kata <strong>Pool B</strong> microVMs.</p>
                 <ul class="panel-facts">
                   <li><span>Container security</span><strong>Multi-stage non-root UID <code>10001</code></strong></li>
                   <li><span>Pool A affinity</span><strong>Consistent Hash ring + singleflight coalescing</strong></li>
@@ -390,11 +393,11 @@ sumex-server \
                     <span class="tip" role="status"></span>
                   </span>
                 </div>
-                <pre><code id="code-k8s"><span class="code-comment"># Distributed Docker Compose (hybrid spillover + 2 workers)</span>
+                <pre><code id="code-k8s"><span class="code-comment"># From a cloned sumex repo — Distributed Docker Compose (hybrid + 2 workers)</span>
 SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
   --profile distributed up -d --build --scale sumex-worker=2
 
-<span class="code-comment"># Production Kubernetes Helm chart (Pool A + Pool B Kata + KEDA)</span>
+<span class="code-comment"># Production Kubernetes Helm chart (local checkout or oci://ghcr.io/fike/charts/sumex)</span>
 helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code></pre>
               </div>
             </div>
@@ -415,7 +418,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
             <div class="plate-header">
               <span class="plate-title">5-COMMIT A/B PROGRESSION · GHA VS SUMEX</span>
               <div class="plate-header-actions">
-                <span class="plate-status">PEAK 100.3x (115.3x CLEAN)</span>
+                <span class="plate-status">PEAK 100.3x (115.3x SINGLE-PR CLEAN)</span>
                 <button type="button" class="chart-zoom-btn" data-zoom-target="chart-e2e-wallclock" aria-label="Zoom chart: 5-Commit A/B Progression">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
                     <circle cx="11" cy="11" r="7"/>
@@ -618,13 +621,13 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
         </div>
 
         <div class="crate-grid bench-decoder-grid" aria-label="Benchmark key architectural explanations">
-          <article class="crate-cell">
+              <article class="crate-cell">
             <h3>87%&ndash;96% Ephemeral VM Tax</h3>
-            <p>On warm Go services (<code>gate</code>, <code>compass</code>, <code>hermes</code>), GitHub Actions spends <code>20&ndash;22 s</code> booting VMs, checking out Git, and restoring caches for <code>1&ndash;3 s</code> of <code>go test</code>. Sumex skips unchanged services in <code>0 ms</code> via <code>EXACT_CAS</code>.</p>
+            <p>On warm Go microservices (<code>gate</code>, <code>compass</code>, <code>hermes</code> in CharlesCD), GitHub Actions spends <code>20&ndash;22 s</code> booting VMs, checking out Git, and restoring caches for <code>1&ndash;3 s</code> of <code>go test</code>. Sumex skips unchanged services in <code>0 ms</code> via <code>EXACT_CAS</code>.</p>
           </article>
           <article class="crate-cell">
             <h3>0 ms AST Cutoff vs 0.54 s Compute</h3>
-            <p>Internal or comment edits in TypeScript (<code>butler</code>) leave normalized public signatures unchanged via <code>tree-sitter</code>, pruning <code>52 s</code> of Node/Jest to <code>0 ms</code> and leaving only <code>0.54 s</code> of live SAST work (<code>474x</code> less than GHA&rsquo;s <code>256.0 s</code>).</p>
+            <p>Internal or comment edits in TypeScript (the CharlesCD <code>butler</code> service) leave normalized public signatures unchanged via <code>tree-sitter</code>, pruning <code>52 s</code> of Node/Jest to <code>0 ms</code> and leaving only <code>0.54 s</code> of live SAST work (<code>474x</code> less than GHA&rsquo;s <code>256.0 s</code>).</p>
           </article>
           <article class="crate-cell">
             <h3>4-vCPU Parity &amp; 4-PR Swarms</h3>
@@ -689,41 +692,41 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
     <section id="architecture" class="dossier-section" aria-labelledby="architecture-heading">
       <div class="container">
         <div class="section-header">
-          <h2 id="architecture-heading">Modular Rust 2024 workspace and TypeScript SDK</h2>
-          <p>Seven focused Rust crates plus <code>@sumex/sdk</code> separate pipeline parsing, policy governance, CAS state, output distillation, and sandbox dispatch across well-defined trust boundaries.</p>
+          <h2 id="architecture-heading">Modular subsystems across clean trust boundaries</h2>
+          <p>Seven focused Rust crates plus <code>@sumex/sdk</code> separate pipeline parsing, policy governance, cache storage, output distillation, and sandbox dispatch across verifiable trust boundaries.</p>
         </div>
 
         <div class="crate-grid">
           <article class="crate-cell">
-            <h3>sumex-core</h3>
-            <p>DAG wave planner, SQLite WAL + SHA-256 CAS + GC, <code>VirtualWorkspace</code>, <code>tree-sitter</code> Rust/TS AST Early Cutoff, and OCC <code>SpeculativeMergeQueue</code>.</p>
+            <h3>DAG, Cache &amp; Virtual Trees (<code>sumex-core</code>)</h3>
+            <p>Wave planner, SQLite WAL + SHA-256 content-addressed storage + GC, clean virtual workspaces, <code>tree-sitter</code> Rust/TS AST Early Cutoff, and speculative merge-queue state tracking.</p>
           </article>
           <article class="crate-cell">
-            <h3>sumex-dsl</h3>
+            <h3>Hermetic DSL Sandbox (<code>sumex-dsl</code>)</h3>
             <p>Zero-Node TypeScript pipeline evaluator pairing <code>oxc</code> transpilation with an isolated, deterministic <code>rquickjs</code> sandbox.</p>
           </article>
           <article class="crate-cell">
-            <h3>sumex-runner</h3>
-            <p>Pluggable isolation backends: <code>LocalIsolatedRunner</code>, <code>OverlayIsolatedRunner</code> (<code>fuse-overlayfs</code>), and concurrent <code>FirecrackerRunner</code> (<code>AF_VSOCK</code>).</p>
+            <h3>Execution Isolation Backends (<code>sumex-runner</code>)</h3>
+            <p>Pluggable isolation backends: scrubbed host processes (<code>local</code>), rootless <code>fuse-overlayfs</code> copy-on-write workspaces (<code>overlay</code>), and KVM microVMs (<code>firecracker</code> over <code>AF_VSOCK</code>).</p>
           </article>
           <article class="crate-cell">
-            <h3>sumex-distill</h3>
-            <p>Compact structured diagnostics (<code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code> fallback) plus OpenAI-compatible <code>EvalClient</code> judges.</p>
+            <h3>Diagnostic Distillation &amp; Evals (<code>sumex-distill</code>)</h3>
+            <p>Compact structured diagnostics (<code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code> fallback) plus OpenAI-compatible <code>evalStep</code> judges.</p>
           </article>
           <article class="crate-cell">
-            <h3>sumex-policy</h3>
-            <p>Secret hard-block, <code>.sumex/</code> trust separation, Test Integrity Delta, optional TDD gate, <code>SecretVault</code> redaction, hash-chained audit log, and SLSA v1.0 provenance.</p>
+            <h3>Policy, Secrets &amp; Provenance (<code>sumex-policy</code>)</h3>
+            <p>Secret hard-block, <code>.sumex/</code> trust separation, Test Integrity Delta, optional TDD gate, redaction-only <code>SecretVault</code>, hash-chained audit log, and SLSA v1.0 provenance.</p>
           </article>
           <article class="crate-cell">
-            <h3>sumex-server</h3>
-            <p>Axum HTTP/MCP/<code>/metrics</code>/<code>/finops</code> server, Tonic gRPC (with optional TLS/mTLS), <code>sumex-worker</code>, Pool A/B cluster scheduler, and outbound GitHub App ETag poller.</p>
+            <h3>Control Plane &amp; Workers (<code>sumex-server</code>)</h3>
+            <p>HTTP/MCP/<code>/metrics</code>/<code>/finops</code> server, gRPC (with optional TLS/mTLS), <code>sumex-worker</code> nodes, Pool A/B cluster scheduler, and outbound GitHub App ETag poller.</p>
           </article>
           <article class="crate-cell">
-            <h3>sumex-cli</h3>
-            <p>Developer CLI and Ratatui TUI (<code>init</code>, <code>run</code>, <code>watch</code>, <code>status</code>, <code>import-gha</code>) streaming uncommitted Git diffs.</p>
+            <h3>Developer CLI &amp; TUI (<code>sumex-cli</code>)</h3>
+            <p>Terminal CLI and Ratatui TUI (<code>init</code>, <code>run</code>, <code>watch</code>, <code>status</code>, <code>import-gha</code>) streaming uncommitted Git diffs.</p>
           </article>
           <article class="crate-cell">
-            <h3>@sumex/sdk</h3>
+            <h3>Typed Pipeline SDK (<code>@sumex/sdk</code>)</h3>
             <p>Dual ESM/CJS TypeScript types and helpers (<code>definePipeline</code>, <code>step</code>, <code>evalStep</code>, <code>parallel</code>) with embedded sandbox prelude parity.</p>
           </article>
         </div>
@@ -733,8 +736,8 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
     <section id="distribution" class="dossier-section" aria-labelledby="distribution-heading">
       <div class="container">
         <div class="section-header">
-          <h2 id="distribution-heading">Deployment targets and supply-chain verification</h2>
-          <p>Sumex dogfoods its own CI/CD, mutation testing, RustSec audits, SAST scans, and OpenSSF Scorecard checks while providing ready-to-run deployment artifacts across laptops, containers, and Kubernetes.</p>
+          <h2 id="distribution-heading">Deploy Sumex &amp; choose your isolation tier</h2>
+          <p>Start with pre-built binaries on a single workstation or scale to multi-tier Kubernetes clusters with warm Pool A workers and single-use Kata Pool B microVMs.</p>
         </div>
 
         <div class="release-grid">
@@ -761,9 +764,9 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="channel-badge">HELM</span>
               </li>
               <li class="channel-item">
-                <span class="channel-name">Dogfooded CI/CD &amp; Security Gates</span>
-                <span class="channel-meta"><code>cargo mutants</code>, <code>audit-rustsec.sh</code>, <code>cargo deny</code>, Conftest/Trivy/Hadolint, <code>uirapia scan .</code> &amp; OpenSSF Scorecard</span>
-                <span class="channel-badge">SCORECARD</span>
+                <span class="channel-name">Verified Supply Chain</span>
+                <span class="channel-meta">Mutation testing, RustSec/<code>cargo-deny</code>, Conftest/Trivy/Hadolint, SAST, and OpenSSF Scorecard</span>
+                <span class="channel-badge"><a href="./docs/security/assurance-case.html">ASSURANCE</a></span>
               </li>
             </ul>
 
@@ -775,54 +778,45 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
 
           <div tabindex="0" role="region" aria-labelledby="verify-table-caption" class="table-wrapper">
             <table class="data-table">
-              <caption id="verify-table-caption" class="table-caption">Self-hosted verification commands enforced in <code>.sumex/pipeline.ts</code></caption>
+              <caption id="verify-table-caption" class="table-caption">Choose your Sumex deployment topology by environment and isolation requirement</caption>
               <thead>
                 <tr>
-                  <th scope="col">Gate / Artifact</th>
-                  <th scope="col">Command / Path</th>
-                  <th scope="col">Stage</th>
+                  <th scope="col">Target Environment</th>
+                  <th scope="col">Server <code>--runner</code> Mode</th>
+                  <th scope="col">Isolation &amp; Best Fit</th>
+                  <th scope="col">Guide</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <th scope="row">Type, Lint &amp; Tests</th>
-                  <td data-label="Command / Path"><code>cargo fmt</code>, <code>cargo check</code>, <code>clippy -D warnings</code>, unit &amp; E2E</td>
-                  <td data-label="Stage"><code>pre_pr</code></td>
+                  <th scope="row">Developer Laptop (Linux / macOS)</th>
+                  <td data-label="Server --runner Mode"><code>overlay</code> (or <code>local</code>)</td>
+                  <td data-label="Isolation & Best Fit">Fast pre-commit loops (<code>git diff HEAD</code> + MCP) with scrubbed env and copy-on-write workspaces (copy fallback on macOS)</td>
+                  <td data-label="Guide"><a href="./docs/tutorials/quickstart.html">Quickstart</a></td>
                 </tr>
                 <tr>
-                  <th scope="row">Mutation, Coverage &amp; Fuzz</th>
-                  <td data-label="Command / Path"><code>cargo mutants</code> (<code>sumex-core</code> sharded, <code>sumex-policy</code>, <code>run-mutants-diff.sh</code>), <code>llvm-cov &gt;= 80%</code>, <code>run-fuzz.sh --smoke</code></td>
-                  <td data-label="Stage"><code>pre_pr</code></td>
+                  <th scope="row">Single Linux CI Host (Self-Hosted GitHub)</th>
+                  <td data-label="Server --runner Mode"><code>overlay</code> or <code>firecracker</code></td>
+                  <td data-label="Isolation & Best Fit">Outbound GitHub ETag <code>304</code> poller; choose <code>firecracker</code> (KVM) for hardware microVM isolation on untrusted PRs</td>
+                  <td data-label="Guide"><a href="./docs/how-to/github-dogfood-agents.html">GitHub App CI</a></td>
                 </tr>
                 <tr>
-                  <th scope="row">SAST, RustSec &amp; Supply Chain</th>
-                  <td data-label="Command / Path"><code>uirapia scan .</code>, <code>./deploy/scripts/audit-rustsec.sh</code>, <code>./deploy/scripts/check-cargo-deny.sh</code></td>
-                  <td data-label="Stage"><code>pre_pr</code></td>
+                  <th scope="row">Docker Compose Hybrid Burst</th>
+                  <td data-label="Server --runner Mode"><code>hybrid</code></td>
+                  <td data-label="Isolation & Best Fit">Fast Tier 0 local slots spilling concurrent DAG waves into Pool A <code>sumex-worker</code> containers</td>
+                  <td data-label="Guide"><a href="./docs/how-to/distributed-kubernetes.html">Compose &amp; Helm</a></td>
                 </tr>
                 <tr>
-                  <th scope="row">Scripts, Infra &amp; Agent Pack</th>
-                  <td data-label="Command / Path"><code>lint-scripts.sh</code> (<code>--actions</code>), <code>verify-infra-policies.sh</code>, <code>test-helm-sdk.sh</code>, <code>test-docker-compose.sh --static-only</code>, <code>test-cross-build.sh</code>, <code>test-sync-agents.sh</code>, <code>test-install.sh</code></td>
-                  <td data-label="Stage"><code>pre_pr</code></td>
+                  <th scope="row">Kubernetes Trusted Cluster (Pool A)</th>
+                  <td data-label="Server --runner Mode"><code>cluster</code> (HPA / KEDA)</td>
+                  <td data-label="Isolation & Best Fit">Consistent-hash warm worker Pods with isolated L1 blob caches and persistent Go/Rust/Node/Python caches</td>
+                  <td data-label="Guide"><a href="./docs/how-to/distributed-kubernetes.html">K8s Pool A</a></td>
                 </tr>
                 <tr>
-                  <th scope="row">Docs, Site &amp; Local Scorecard</th>
-                  <td data-label="Command / Path"><code>./deploy/scripts/test-site-build.sh</code>, <code>run-scorecard.sh --local-only --offline</code></td>
-                  <td data-label="Stage"><code>pre_pr</code></td>
-                </tr>
-                <tr>
-                  <th scope="row">Scheduled Fuzz &amp; Scorecard API</th>
-                  <td data-label="Command / Path"><code>run-fuzz.sh --scheduled</code> + <code>run-scorecard.sh --compare-api</code></td>
-                  <td data-label="Stage"><code>scheduled</code></td>
-                </tr>
-                <tr>
-                  <th scope="row">GitHub Pages Deploy</th>
-                  <td data-label="Command / Path"><code>./deploy/scripts/publish-gh-pages.sh</code></td>
-                  <td data-label="Stage"><code>post_merge</code></td>
-                </tr>
-                <tr>
-                  <th scope="row">Release Packaging</th>
-                  <td data-label="Command / Path"><code>./deploy/scripts/package-release.sh</code></td>
-                  <td data-label="Stage"><code>release</code></td>
+                  <th scope="row">Kubernetes Untrusted PRs (Pool A + Pool B Kata)</th>
+                  <td data-label="Server --runner Mode"><code>cluster</code> + <code>--k8s-warm-pool</code> (or <code>k8s-sandbox</code>)</td>
+                  <td data-label="Isolation & Best Fit">Routes <code>HIGH</code>-risk diffs, <code>release</code> stages, and <code>ephemeral_vm</code> steps to single-use Kata Cloud Hypervisor VMs</td>
+                  <td data-label="Guide"><a href="./docs/how-to/kata-offline-cache.html">Pool B &amp; Offline</a></td>
                 </tr>
               </tbody>
             </table>
@@ -835,12 +829,12 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
       <div class="container">
         <div class="close-band">
           <div>
-            <h2 id="close-heading">Read the Di&aacute;taxis documentation &amp; RFCs</h2>
-            <p>Follow the quickstart tutorial, configure outbound GitHub App polling and MCP clients, inspect SDK schemas, or dive into RFC-001 and RFC-002.</p>
+            <h2 id="close-heading">Explore the documentation &amp; guides</h2>
+            <p>Follow the hands-on quickstart tutorial, configure self-hosted GitHub App polling and AI coding agents over MCP, inspect SDK schemas, or review architectural benchmarks.</p>
           </div>
           <div class="hero-actions">
             <a class="btn-primary" href="./docs/">Open Documentation Hub</a>
-            <a class="btn-secondary" href="./docs/how-to/github-dogfood-agents.html">GitHub &amp; MCP Guide</a>
+            <a class="btn-secondary" href="./docs/how-to/github-dogfood-agents.html">GitHub App &amp; MCP Guide</a>
           </div>
         </div>
       </div>
