@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Runs `cargo deny check bans licenses sources` in online or offline mode.
-# RustSec advisories are verified separately by `deploy/scripts/audit-rustsec.sh`
-# so offline Kata sandboxes can verify licenses, bans, and sources without network.
+# RustSec advisories and `deny.toml`'s `[advisories] yanked = "deny"` policy are
+# enforced separately by `deploy/scripts/audit-rustsec.sh` (`cargo audit --deny yanked`
+# when online or when `${CARGO_HOME}/registry/index` is hydrated offline) so
+# offline Kata sandboxes can verify bans, licenses, and sources without network.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

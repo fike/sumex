@@ -575,7 +575,7 @@ HYDRATE_SCRIPT="${ROOT_DIR}/deploy/scripts/hydrate-cargo-cache.sh"
 test -x "$HYDRATE_SCRIPT"
 
 FIXTURE_REPO="${TMP_DIR}/cargo-repo"
-mkdir -p "${FIXTURE_REPO}/src" "${FIXTURE_REPO}/fuzz/src" "${FIXTURE_REPO}/sub/pkg/src" "${FIXTURE_REPO}/target/debug" "${FIXTURE_REPO}/unpaired" "${FIXTURE_REPO}/space dir/sub/src" "${FIXTURE_REPO}/.sumex"
+mkdir -p "${FIXTURE_REPO}/src" "${FIXTURE_REPO}/fuzz/src" "${FIXTURE_REPO}/sub/pkg/src" "${FIXTURE_REPO}/sub/single/src" "${FIXTURE_REPO}/target/debug" "${FIXTURE_REPO}/.sumex-data-123/tmp" "${FIXTURE_REPO}/.cargo-offline/cache" "${FIXTURE_REPO}/mutants.out.old" "${FIXTURE_REPO}/unpaired" "${FIXTURE_REPO}/space dir/sub/src" "${FIXTURE_REPO}/.sumex"
 
 cat > "${FIXTURE_REPO}/Cargo.toml" <<'EOF'
 [package]
@@ -645,13 +645,25 @@ name = "fixture-sub-pkg"
 version = "0.1.0"
 EOF
 
-# Must be ignored (inside target/ or unpaired without Cargo.lock or pipeline reference)
+cat > "${FIXTURE_REPO}/sub/single/Cargo.toml" <<'EOF'
+[package]
+name = "fixture-single-quote"
+version = "0.1.0"
+edition = "2021"
+EOF
+printf 'pub fn single_q() {}\n' > "${FIXTURE_REPO}/sub/single/src/lib.rs"
+
+# Must be ignored (inside target/, .sumex-data-*, .cargo-offline/, mutants.out*, or unpaired without Cargo.lock or pipeline reference)
 cat > "${FIXTURE_REPO}/target/debug/Cargo.toml" <<'EOF'
 [package]
 name = "ignored-target"
 version = "0.1.0"
 EOF
 printf 'version = 3\n' > "${FIXTURE_REPO}/target/debug/Cargo.lock"
+for pruned_dir in ".sumex-data-123/tmp" ".cargo-offline/cache" "mutants.out.old"; do
+  printf '[package]\nname = "ignored-pruned"\nversion = "0.1.0"\n' > "${FIXTURE_REPO}/${pruned_dir}/Cargo.toml"
+  printf 'version = 3\n' > "${FIXTURE_REPO}/${pruned_dir}/Cargo.lock"
+done
 cat > "${FIXTURE_REPO}/unpaired/Cargo.toml" <<'EOF'
 [package]
 name = "ignored-unpaired"
@@ -669,15 +681,28 @@ export default definePipeline({
 });
 EOF
 
+cat > "${TMP_DIR}/pipeline-single-quote.ts" <<'EOF'
+import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "hydrate-single-quote",
+  steps: [
+    step("sub-single", { command: ['cargo', 'check', '--manifest-path', 'sub/single/Cargo.toml'] }),
+  ],
+});
+EOF
+
 MANIFEST_LIST="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --list-manifests)"
 grep -qx "Cargo.toml" <<< "$MANIFEST_LIST"
 grep -qx "fuzz/Cargo.toml" <<< "$MANIFEST_LIST"
 grep -qx "sub/pkg/Cargo.toml" <<< "$MANIFEST_LIST"
 grep -qx "space dir/sub/Cargo.toml" <<< "$MANIFEST_LIST"
-if grep -qE "target/|unpaired/" <<< "$MANIFEST_LIST"; then
-  echo "error: hydrate-cargo-cache.sh included target/ or unpaired Cargo.toml: $MANIFEST_LIST" >&2
+if grep -qE "target/|unpaired/|sub/single/|\.sumex-data-|\.cargo-offline/|mutants\.out" <<< "$MANIFEST_LIST"; then
+  echo "error: hydrate-cargo-cache.sh included pruned or unpaired Cargo.toml: $MANIFEST_LIST" >&2
   exit 1
 fi
+
+SINGLE_QUOTE_LIST="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --pipeline "${TMP_DIR}/pipeline-single-quote.ts" --list-manifests)"
+grep -qx "sub/single/Cargo.toml" <<< "$SINGLE_QUOTE_LIST"
 
 DRY_OUT="$("$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "${TMP_DIR}/dry-cargo" --offline --dry-run)"
 grep -q "cargo fetch --locked --offline --manifest-path" <<< "$DRY_OUT"
@@ -743,6 +768,14 @@ test -f "${ADV_CARGO_HOME}/advisory-db/crates/example/RUSTSEC-0000-0002.md"
 
 "$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "$ADV_CARGO_HOME" --with-advisory-db --offline --advisory-db-url "file:///nonexistent/advisory-db.git"
 
+# Verify origin remote URL update when --advisory-db-url changes
+ADV_ALT_BARE_REPO="${TMP_DIR}/advisory-alt-remote.git"
+git clone -q --bare "$ADV_BARE_REPO" "$ADV_ALT_BARE_REPO"
+"$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "$ADV_CARGO_HOME" --with-advisory-db --advisory-db-url "file://${ADV_ALT_BARE_REPO}"
+test "$(git -C "${ADV_CARGO_HOME}/advisory-db" remote get-url origin)" = "file://${ADV_ALT_BARE_REPO}"
+"$HYDRATE_SCRIPT" --repo-root "$FIXTURE_REPO" --cargo-home "$ADV_CARGO_HOME" --with-advisory-db --advisory-db-url "file://${ADV_BARE_REPO}"
+test "$(git -C "${ADV_CARGO_HOME}/advisory-db" remote get-url origin)" = "file://${ADV_BARE_REPO}"
+
 AUDIT_SCRIPT="${ROOT_DIR}/deploy/scripts/audit-rustsec.sh"
 test -x "$AUDIT_SCRIPT"
 
@@ -782,18 +815,23 @@ run_mock_audit() {
     "$AUDIT_SCRIPT" "$@"
 }
 
-# 1. Online passthrough (no config.toml, no CARGO_NET_OFFLINE, no --offline)
+# 1. Online passthrough (automatically enforces --deny yanked unless --no-yanked is passed)
 AUDIT_ONLINE_HOME="${TMP_DIR}/audit-online-home"
 mkdir -p "$AUDIT_ONLINE_HOME"
 run_mock_audit "$AUDIT_ONLINE_HOME" ""
-assert_mock_cargo_args "audit"
+assert_mock_cargo_args "audit" "--deny" "yanked"
 run_mock_audit "$AUDIT_ONLINE_HOME" "" --deny warnings --json
-assert_mock_cargo_args "audit" "--deny" "warnings" "--json"
+assert_mock_cargo_args "audit" "--deny" "yanked" "--deny" "warnings" "--json"
+run_mock_audit "$AUDIT_ONLINE_HOME" "" --no-yanked --json
+assert_mock_cargo_args "audit" "--no-yanked" "--json"
+run_mock_audit "$AUDIT_ONLINE_HOME" "" --deny yanked --json
+assert_mock_cargo_args "audit" "--deny" "yanked" "--json"
 
-# 2. Offline via CARGO_NET_OFFLINE (true, TRUE, 1)
+# 2. Offline via CARGO_NET_OFFLINE (true, TRUE, 1) without registry/index skips --deny yanked with note
 for offline_val in "true" "TRUE" "1"; do
-  run_mock_audit "$ADV_CARGO_HOME" "$offline_val" --deny warnings
+  run_mock_audit "$ADV_CARGO_HOME" "$offline_val" --deny warnings 2>"$ERR_LOG"
   assert_mock_cargo_args "audit" "--no-fetch" "--db" "${ADV_CARGO_HOME}/advisory-db" "--deny" "warnings"
+  grep -q "skipping --deny yanked" "$ERR_LOG"
 done
 
 # 3. Offline via CARGO_HOME/config.toml [net] offline = true
@@ -807,7 +845,7 @@ jobs = 2
 [net] # air-gapped Pool B
 offline = true
 EOF
-run_mock_audit "$AUDIT_TOML_HOME" "" --quiet
+run_mock_audit "$AUDIT_TOML_HOME" "" --quiet 2>"$ERR_LOG"
 assert_mock_cargo_args "audit" "--no-fetch" "--db" "${AUDIT_TOML_HOME}/advisory-db" "--quiet"
 
 # 4. Negative TOML checks: offline = true only in another section, or overridden by [net] offline = false
@@ -818,7 +856,7 @@ cat > "${AUDIT_OTHER_TOML_HOME}/config.toml" <<'EOF'
 offline = true
 EOF
 run_mock_audit "$AUDIT_OTHER_TOML_HOME" "" --json
-assert_mock_cargo_args "audit" "--json"
+assert_mock_cargo_args "audit" "--deny" "yanked" "--json"
 
 AUDIT_NET_FALSE_HOME="${TMP_DIR}/audit-net-false-home"
 mkdir -p "$AUDIT_NET_FALSE_HOME"
@@ -830,10 +868,10 @@ offline = true
 offline = false
 EOF
 run_mock_audit "$AUDIT_NET_FALSE_HOME" "" --json
-assert_mock_cargo_args "audit" "--json"
+assert_mock_cargo_args "audit" "--deny" "yanked" "--json"
 
 # 5. Explicit --offline flag is stripped while preserving all other arguments
-run_mock_audit "$ADV_CARGO_HOME" "" --offline --deny warnings --format json
+run_mock_audit "$ADV_CARGO_HOME" "" --offline --deny warnings --format json 2>"$ERR_LOG"
 assert_mock_cargo_args "audit" "--no-fetch" "--db" "${ADV_CARGO_HOME}/advisory-db" "--deny" "warnings" "--format" "json"
 
 # 6. Symlinked advisory-db (matching stage-offline-cache in Kata Pods)
@@ -841,10 +879,27 @@ AUDIT_SYMLINK_HOME="${TMP_DIR}/audit-symlink-home"
 mkdir -p "$AUDIT_SYMLINK_HOME"
 ln -s "${ADV_CARGO_HOME}/advisory-db" "${AUDIT_SYMLINK_HOME}/advisory-db"
 printf '[net]\noffline = true\n' > "${AUDIT_SYMLINK_HOME}/config.toml"
-run_mock_audit "$AUDIT_SYMLINK_HOME" "" --deny warnings
+run_mock_audit "$AUDIT_SYMLINK_HOME" "" --deny warnings 2>"$ERR_LOG"
 assert_mock_cargo_args "audit" "--no-fetch" "--db" "${AUDIT_SYMLINK_HOME}/advisory-db" "--deny" "warnings"
 
-# 7. Fail-closed in offline mode when advisory-db is missing or empty (no files)
+# 7. Offline WITH populated registry/index (including symlinked index) enforces --deny yanked unless --no-yanked
+AUDIT_IDX_HOME="${TMP_DIR}/audit-idx-home"
+mkdir -p "${AUDIT_IDX_HOME}/advisory-db/crates/demo" "${AUDIT_IDX_HOME}/registry/index/index.crates.io-demo"
+printf 'advisory\n' > "${AUDIT_IDX_HOME}/advisory-db/crates/demo/RUSTSEC-0000-0004.md"
+printf '{}\n' > "${AUDIT_IDX_HOME}/registry/index/index.crates.io-demo/config.json"
+run_mock_audit "$AUDIT_IDX_HOME" "true" --json
+assert_mock_cargo_args "audit" "--no-fetch" "--db" "${AUDIT_IDX_HOME}/advisory-db" "--deny" "yanked" "--json"
+run_mock_audit "$AUDIT_IDX_HOME" "true" --no-yanked --json
+assert_mock_cargo_args "audit" "--no-fetch" "--db" "${AUDIT_IDX_HOME}/advisory-db" "--no-yanked" "--json"
+
+AUDIT_IDX_SYMLINK_HOME="${TMP_DIR}/audit-idx-symlink-home"
+mkdir -p "${AUDIT_IDX_SYMLINK_HOME}/registry"
+ln -s "${AUDIT_IDX_HOME}/advisory-db" "${AUDIT_IDX_SYMLINK_HOME}/advisory-db"
+ln -s "${AUDIT_IDX_HOME}/registry/index" "${AUDIT_IDX_SYMLINK_HOME}/registry/index"
+run_mock_audit "$AUDIT_IDX_SYMLINK_HOME" "true"
+assert_mock_cargo_args "audit" "--no-fetch" "--db" "${AUDIT_IDX_SYMLINK_HOME}/advisory-db" "--deny" "yanked"
+
+# 8. Fail-closed in offline mode when advisory-db is missing or empty (no files)
 AUDIT_MISSING_HOME="${TMP_DIR}/audit-missing-home"
 mkdir -p "$AUDIT_MISSING_HOME"
 rm -f "$MOCK_LOG"
@@ -1120,8 +1175,31 @@ if command -v kubeconform >/dev/null 2>&1; then
       [Tt][Rr][Uu][Ee]|1) IS_OFFLINE=1 ;;
     esac
     CFG_FILE="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
-    if [[ "$IS_OFFLINE" -eq 0 && -f "$CFG_FILE" ]] && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true' "$CFG_FILE"; then
-      IS_OFFLINE=1
+    if [[ "$IS_OFFLINE" -eq 0 && -f "$CFG_FILE" ]]; then
+      if awk '
+        BEGIN { in_net = 0; seen_section = 0; offline = 0 }
+        {
+          line = $0
+          sub(/\r$/, "", line)
+          sub(/^[[:space:]]+/, "", line)
+          if (line == "" || line ~ /^#/) next
+          if (line ~ /^\[/) {
+            seen_section = 1
+            in_net = (line ~ /^\[[[:space:]]*net[[:space:]]*\][[:space:]]*(#.*)?$/) ? 1 : 0
+            next
+          }
+          if (in_net) {
+            if (line ~ /^offline[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/) offline = 1
+            else if (line ~ /^offline[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/) offline = 0
+          } else if (!seen_section) {
+            if (line ~ /^net\.offline[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/) offline = 1
+            else if (line ~ /^net\.offline[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/) offline = 0
+          }
+        }
+        END { exit (offline ? 0 : 1) }
+      ' "$CFG_FILE"; then
+        IS_OFFLINE=1
+      fi
     fi
     if [[ "$IS_OFFLINE" -eq 1 && "${SUMEX_REQUIRE_KUBECONFORM:-0}" != "1" ]]; then
       echo "note: offline environment without local KUBECONFORM_SCHEMA_DIR; skipping remote kubeconform lookup"

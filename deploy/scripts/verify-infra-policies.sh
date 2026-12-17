@@ -78,8 +78,31 @@ else
     [Tt][Rr][Uu][Ee]|1) IS_OFFLINE=1 ;;
   esac
   CFG_TOML="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
-  if [[ "$IS_OFFLINE" -eq 0 && -f "$CFG_TOML" ]] && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true' "$CFG_TOML"; then
-    IS_OFFLINE=1
+  if [[ "$IS_OFFLINE" -eq 0 && -f "$CFG_TOML" ]]; then
+    if awk '
+      BEGIN { in_net = 0; seen_section = 0; offline = 0 }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        sub(/^[[:space:]]+/, "", line)
+        if (line == "" || line ~ /^#/) next
+        if (line ~ /^\[/) {
+          seen_section = 1
+          in_net = (line ~ /^\[[[:space:]]*net[[:space:]]*\][[:space:]]*(#.*)?$/) ? 1 : 0
+          next
+        }
+        if (in_net) {
+          if (line ~ /^offline[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/) offline = 1
+          else if (line ~ /^offline[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/) offline = 0
+        } else if (!seen_section) {
+          if (line ~ /^net\.offline[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/) offline = 1
+          else if (line ~ /^net\.offline[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/) offline = 0
+        }
+      }
+      END { exit (offline ? 0 : 1) }
+    ' "$CFG_TOML"; then
+      IS_OFFLINE=1
+    fi
   fi
   if [[ "$IS_OFFLINE" -eq 1 ]]; then
     echo "error: offline kubeconform requires local schemas at KUBECONFORM_SCHEMA_DIR (${SCHEMA_DIR}/master-standalone-strict)" >&2
