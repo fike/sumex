@@ -16,7 +16,7 @@ pub mod pb {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "sumex", about = "Sumex Agent-Native CI/CD CLI & TUI")]
+#[command(name = "sumex", version, about = "Sumex Agent-Native CI/CD CLI & TUI")]
 struct Cli {
     #[arg(long, env = "SUMEX_SERVER", default_value = "http://127.0.0.1:50051")]
     server: String,
@@ -226,11 +226,60 @@ fn init_pipeline_in_dir(base_dir: &std::path::Path) -> Result<bool> {
     init_pipeline_with_options(base_dir, false)
 }
 
-fn init_pipeline_with_options(base_dir: &std::path::Path, force: bool) -> Result<bool> {
-    let dir = base_dir.join(".sumex");
-    std::fs::create_dir_all(&dir)?;
+fn ensure_contained_pipeline_path(base_dir: &Path) -> Result<(PathBuf, bool)> {
+    let effective = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
+    std::fs::create_dir_all(effective)
+        .with_context(|| format!("failed creating base directory {}", effective.display()))?;
+    let canon_base = std::fs::canonicalize(effective)
+        .with_context(|| format!("failed canonicalizing {}", effective.display()))?;
+
+    let dir = effective.join(".sumex");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let canon_dir = std::fs::canonicalize(&dir)
+                    .with_context(|| format!("refusing broken symlink at {}", dir.display()))?;
+                if !canon_dir.starts_with(&canon_base) {
+                    anyhow::bail!(
+                        "refusing symlink escaping {}: {} -> {}",
+                        canon_base.display(),
+                        dir.display(),
+                        canon_dir.display()
+                    );
+                }
+            } else if !meta.is_dir() {
+                anyhow::bail!("{} exists and is not a directory", dir.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("failed creating directory {}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed inspecting {}", dir.display()));
+        }
+    }
+
     let path = dir.join("pipeline.ts");
-    if path.exists() && !force {
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlink at target path {}", path.display());
+            }
+            Ok((path, true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((path, false)),
+        Err(e) => Err(e).with_context(|| format!("failed inspecting {}", path.display())),
+    }
+}
+
+fn init_pipeline_with_options(base_dir: &std::path::Path, force: bool) -> Result<bool> {
+    let (path, exists) = ensure_contained_pipeline_path(base_dir)?;
+    if exists && !force {
         return Ok(false);
     }
     std::fs::write(
@@ -360,37 +409,47 @@ fn resolve_git_repo_root(cwd: &Path) -> PathBuf {
 }
 
 fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
-    let (base_commit, unified_diff) =
-        match git_output_in(repo_root, &["rev-parse", "--verify", "HEAD"]) {
-            Ok(head_sha) => (head_sha, git_diff_in(repo_root, &["HEAD"])?),
-            Err(head_err) => {
-                let in_tree = git_output_in(repo_root, &["rev-parse", "--is-inside-work-tree"])
-                    .map(|s| s.trim() == "true")
-                    .unwrap_or(false);
-                if !in_tree {
-                    return Err(head_err)
-                        .context("failed to resolve git HEAD (not inside a git working tree)");
-                }
-                if git_output_in(repo_root, &["symbolic-ref", "-q", "HEAD"]).is_err() {
-                    return Err(head_err).context("failed to verify git HEAD");
-                }
-                let mut diff = git_diff_in(repo_root, &["--cached"])?;
-                let unstaged = git_diff_in(repo_root, &[])?;
-                if !unstaged.is_empty() {
-                    if !diff.is_empty() && !diff.ends_with('\n') {
-                        diff.push('\n');
-                    }
-                    diff.push_str(&unstaged);
-                }
-                (String::new(), diff)
+    match git_output_in(repo_root, &["rev-parse", "--verify", "HEAD"]) {
+        Ok(head_sha) => {
+            let unified_diff = git_diff_in(repo_root, &["HEAD"])?;
+            let extra_files = collect_untracked_files(repo_root)?;
+            Ok(LocalWorkspacePatch {
+                base_commit: head_sha,
+                unified_diff,
+                extra_files,
+            })
+        }
+        Err(head_err) => {
+            let in_tree = git_output_in(repo_root, &["rev-parse", "--is-inside-work-tree"])
+                .map(|s| s.trim() == "true")
+                .unwrap_or(false);
+            if !in_tree {
+                return Err(head_err)
+                    .context("failed to resolve git HEAD (not inside a git working tree)");
             }
-        };
-    let extra_files = collect_untracked_files(repo_root)?;
-    Ok(LocalWorkspacePatch {
-        base_commit,
-        unified_diff,
-        extra_files,
-    })
+            if git_output_in(repo_root, &["symbolic-ref", "-q", "HEAD"]).is_err() {
+                return Err(head_err).context("failed to verify git HEAD");
+            }
+            // Ship staged + working-tree tracked/untracked files as `extra_files` with empty
+            // `unified_diff` so `VirtualWorkspace::materialize` (which copies the working tree on
+            // unborn HEAD) never fails `git apply` with "already exists in working directory".
+            let extra_files = collect_files_with_ls_args(
+                repo_root,
+                &[
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )?;
+            Ok(LocalWorkspacePatch {
+                base_commit: String::new(),
+                unified_diff: String::new(),
+                extra_files,
+            })
+        }
+    }
 }
 
 /// Runs a single watch polling cycle and updates `last_sig` only when submission succeeds.
@@ -504,8 +563,15 @@ fn is_safe_untracked_rel_path(rel: &str) -> bool {
 }
 
 fn collect_untracked_files(repo_root: &Path) -> Result<Vec<pb::FileDelta>> {
+    collect_files_with_ls_args(
+        repo_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+}
+
+fn collect_files_with_ls_args(repo_root: &Path, ls_args: &[&str]) -> Result<Vec<pb::FileDelta>> {
     let out = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .args(ls_args)
         .current_dir(repo_root)
         .output()
         .with_context(|| format!("failed running git ls-files in {}", repo_root.display()))?;
@@ -814,19 +880,47 @@ mod tests {
         std::fs::write(root.join("untracked.rs"), "pub fn u() {}\n").unwrap();
 
         let unborn = collect_workspace_patch(root).unwrap();
+        assert!(unborn.base_commit.is_empty());
         assert!(
-            unborn.unified_diff.contains("+++ b/staged.rs"),
-            "expected staged.rs in unborn diff, got: {}",
+            unborn.unified_diff.is_empty(),
+            "expected empty unified_diff on unborn HEAD, got: {}",
             unborn.unified_diff
         );
+        let unborn_staged = unborn
+            .extra_files
+            .iter()
+            .find(|f| f.path == "staged.rs")
+            .expect("expected staged.rs in extra_files");
+        assert_eq!(unborn_staged.op, pb::file_delta::Op::Upsert as i32);
+        assert_eq!(unborn_staged.content, b"pub fn s() -> u32 { 1 }\n");
+        let unborn_dirty = unborn
+            .extra_files
+            .iter()
+            .find(|f| f.path == "staged_dirty.rs")
+            .expect("expected staged_dirty.rs in extra_files");
+        assert_eq!(unborn_dirty.op, pb::file_delta::Op::Upsert as i32);
+        assert_eq!(unborn_dirty.content, b"pub fn d() -> u32 { 2 }\n");
         assert!(
-            unborn.unified_diff.contains("pub fn d() -> u32 { 2 }"),
-            "expected unstaged edit on staged file in unborn diff, got: {}",
-            unborn.unified_diff
+            unborn
+                .extra_files
+                .iter()
+                .any(|f| f.path == "untracked.rs" && f.op == pb::file_delta::Op::Upsert as i32),
+            "expected untracked.rs Upsert in extra_files"
         );
-        assert!(
-            unborn.extra_files.iter().any(|f| f.path == "untracked.rs"),
-            "expected untracked.rs in extra_files"
+
+        // Simulate `VirtualWorkspace::materialize` on unborn HEAD:
+        // copy working tree -> only run `git apply` when unified_diff is non-empty -> upsert extra_files.
+        let mat_dir = tempfile::tempdir().unwrap();
+        for name in ["staged.rs", "staged_dirty.rs", "untracked.rs"] {
+            std::fs::copy(root.join(name), mat_dir.path().join(name)).unwrap();
+        }
+        assert!(unborn.unified_diff.trim().is_empty());
+        for f in &unborn.extra_files {
+            std::fs::write(mat_dir.path().join(&f.path), &f.content).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(mat_dir.path().join("staged_dirty.rs")).unwrap(),
+            "pub fn d() -> u32 { 2 }\n"
         );
 
         // 2. Repo with commit and hostile git diff config (`diff.external`, `color.diff`, `mnemonicPrefix`) + binary
@@ -1298,5 +1392,62 @@ mod tests {
             );
         }
         assert!(!done_rx.recv().unwrap());
+    }
+
+    #[test]
+    fn issue_168_cli_exposes_version_and_init_enforces_symlink_containment() {
+        let ver_err = Cli::try_parse_from(["sumex", "--version"]).unwrap_err();
+        assert_eq!(ver_err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(
+            ver_err.to_string().contains(env!("CARGO_PKG_VERSION")),
+            "expected version in --version output, got: {ver_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+
+            // 1. Escaping `.sumex` directory symlink must be rejected.
+            let base_dir_esc = tempfile::tempdir().unwrap();
+            let outside_dir = outside.path().join("sumex_escape");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, base_dir_esc.path().join(".sumex")).unwrap();
+            assert!(init_pipeline_with_options(base_dir_esc.path(), false).is_err());
+            assert!(!outside_dir.join("pipeline.ts").exists());
+
+            // 2. Broken `.sumex` directory symlink must be rejected.
+            let base_dir_broken = tempfile::tempdir().unwrap();
+            let missing_dir = outside.path().join("missing_sumex_dir");
+            std::os::unix::fs::symlink(&missing_dir, base_dir_broken.path().join(".sumex"))
+                .unwrap();
+            assert!(init_pipeline_with_options(base_dir_broken.path(), false).is_err());
+            assert!(!missing_dir.exists());
+
+            // 3. Escaping `.sumex/pipeline.ts` symlink must be rejected with force=false and force=true.
+            let base_file_esc = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("secret.ts");
+            std::fs::write(&outside_file, "KEEP_ME").unwrap();
+            std::fs::create_dir_all(base_file_esc.path().join(".sumex")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_file,
+                base_file_esc.path().join(".sumex/pipeline.ts"),
+            )
+            .unwrap();
+            assert!(init_pipeline_with_options(base_file_esc.path(), false).is_err());
+            assert!(init_pipeline_with_options(base_file_esc.path(), true).is_err());
+            assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "KEEP_ME");
+
+            // 4. Broken `.sumex/pipeline.ts` symlink must NOT create outside file even with force=false.
+            let base_file_broken = tempfile::tempdir().unwrap();
+            let broken_outside = outside.path().join("created_via_broken.ts");
+            std::fs::create_dir_all(base_file_broken.path().join(".sumex")).unwrap();
+            std::os::unix::fs::symlink(
+                &broken_outside,
+                base_file_broken.path().join(".sumex/pipeline.ts"),
+            )
+            .unwrap();
+            assert!(init_pipeline_with_options(base_file_broken.path(), false).is_err());
+            assert!(!broken_outside.exists());
+        }
     }
 }

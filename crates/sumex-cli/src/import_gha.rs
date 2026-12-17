@@ -495,19 +495,21 @@ fn expand_strategy_matrix(job_val: &Value) -> (bool, Vec<BTreeMap<String, String
                 continue;
             }
             let mut matched_existing = false;
-            for row in &mut rows {
-                let matches_all_shared = inc_map
-                    .iter()
-                    .filter(|(k, _)| axis_keys.iter().any(|ak| ak.as_str() == k.as_str()))
-                    .all(|(k, v)| row.get(k) == Some(v));
-                let has_shared_axis = inc_map
-                    .keys()
-                    .any(|k| axis_keys.iter().any(|ak| ak.as_str() == k.as_str()));
-                if has_shared_axis && matches_all_shared {
-                    for (k, v) in &inc_map {
-                        row.insert(k.clone(), v.clone());
+            let has_shared_axis = inc_map
+                .keys()
+                .any(|k| axis_keys.iter().any(|ak| ak.as_str() == k.as_str()));
+            if !rows.is_empty() && (has_shared_axis || has_axes) {
+                for row in &mut rows {
+                    let matches_all_shared = inc_map
+                        .iter()
+                        .filter(|(k, _)| axis_keys.iter().any(|ak| ak.as_str() == k.as_str()))
+                        .all(|(k, v)| row.get(k) == Some(v));
+                    if matches_all_shared {
+                        for (k, v) in &inc_map {
+                            row.insert(k.clone(), v.clone());
+                        }
+                        matched_existing = true;
                     }
-                    matched_existing = true;
                 }
             }
             if !matched_existing && rows.len() < MAX_MATRIX_COMBINATIONS {
@@ -594,11 +596,9 @@ fn is_valid_env_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn extract_allowlisted_expr(val: &str) -> Option<(&'static str, String)> {
-    let trimmed = val.trim();
-    let inner = trimmed.strip_prefix("${{")?.strip_suffix("}}")?.trim();
+fn parse_allowlisted_expr_inner(expr: &str) -> Option<(&'static str, String)> {
     for (kind, prefix) in [("secrets", "secrets."), ("vars", "vars."), ("env", "env.")] {
-        if let Some(name) = inner.strip_prefix(prefix) {
+        if let Some(name) = expr.strip_prefix(prefix) {
             let ident = name.trim();
             if is_valid_env_ident(ident) {
                 return Some((kind, ident.to_string()));
@@ -608,24 +608,38 @@ fn extract_allowlisted_expr(val: &str) -> Option<(&'static str, String)> {
     None
 }
 
-fn collect_inline_secret_or_var_refs(script: &str, allowlist: &mut Vec<String>) {
+fn extract_allowlisted_expr(val: &str) -> Option<(&'static str, String)> {
+    let trimmed = val.trim();
+    let inner = trimmed.strip_prefix("${{")?.strip_suffix("}}")?.trim();
+    parse_allowlisted_expr_inner(inner)
+}
+
+fn rewrite_inline_gha_exprs(script: &str, allowlist: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(script.len());
     let mut rest = script;
-    while let Some((_, after)) = rest.split_once("${{") {
+    while let Some((before, after)) = rest.split_once("${{") {
+        out.push_str(before);
         if let Some((raw_expr, after_close)) = after.split_once("}}") {
             let expr = raw_expr.trim();
-            for prefix in ["secrets.", "vars."] {
-                if let Some(ident) = expr.strip_prefix(prefix).map(str::trim)
-                    && is_valid_env_ident(ident)
-                    && !allowlist.iter().any(|x| x == ident)
-                {
-                    allowlist.push(ident.to_string());
+            if let Some((kind, ident)) = parse_allowlisted_expr_inner(expr) {
+                if kind != "env" && !allowlist.iter().any(|x| x == &ident) {
+                    allowlist.push(ident.clone());
                 }
+                out.push_str(&format!("${{{ident}:-}}"));
+            } else {
+                out.push_str("${{");
+                out.push_str(raw_expr);
+                out.push_str("}}");
             }
             rest = after_close;
         } else {
+            out.push_str("${{");
+            rest = after;
             break;
         }
     }
+    out.push_str(rest);
+    out
 }
 
 fn shell_single_quote(val: &str) -> String {
@@ -644,6 +658,7 @@ fn build_shell_command(
     }
 
     let mut script_lines = Vec::new();
+    let mut deferred_env_lines = Vec::new();
     for (k, v) in env {
         if !is_valid_env_ident(k) {
             continue;
@@ -653,14 +668,19 @@ fn build_shell_command(
                 allowlist.push(ref_name.clone());
             }
             if k != &ref_name {
-                script_lines.push(format!("export {k}=\"${{{ref_name}:-}}\""));
+                let line = format!("export {k}=\"${{{ref_name}:-}}\"");
+                if kind == "env" {
+                    deferred_env_lines.push(line);
+                } else {
+                    script_lines.push(line);
+                }
             }
         } else {
             script_lines.push(format!("export {k}={}", shell_single_quote(v)));
         }
     }
-    collect_inline_secret_or_var_refs(run_cmd, &mut allowlist);
-    script_lines.push(run_cmd.to_string());
+    script_lines.extend(deferred_env_lines);
+    script_lines.push(rewrite_inline_gha_exprs(run_cmd, &mut allowlist));
     let final_script = script_lines.join("\n");
 
     let use_bash = shell
@@ -1097,6 +1117,90 @@ jobs:
         assert!(ts.contains("\"DEPLOY_TOKEN\""));
         assert!(ts.contains("STATIC_VAL='ok'"));
         assert!(!ts.contains("workdir:"));
+    }
+
+    #[test]
+    fn issue_168_rewrites_inline_gha_exprs_orders_env_and_merges_disjoint_matrix_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = dir.path().join("issue168.yml");
+        let out = dir.path().join("pipeline.ts");
+        std::fs::write(
+            &wf,
+            r#"
+name: Issue 168 GHA
+env:
+  API_URL: ${{ env.BASE_URL }}
+  BASE_URL: https://example.com
+  DERIVED_TOK: ${{ env.RAW_TOK }}
+  RAW_TOK: ${{ secrets.GH_TOK }}
+jobs:
+  inline_and_env:
+    steps:
+      - name: Inline Refs
+        run: |
+          echo "sec=${{ secrets.API_KEY }} var=${{ vars.DEPLOY_ENV }} ev=${{ env.API_URL }} sha=${{ github.sha }}"
+  matrix_disjoint:
+    strategy:
+      matrix:
+        os: [ubuntu, macos]
+        include:
+          - rust: stable
+    steps:
+      - run: echo "${{ matrix.os }}-${{ matrix.rust }}"
+  matrix_include_only:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64
+          - target: aarch64
+    steps:
+      - run: echo "${{ matrix.target }}"
+"#,
+        )
+        .unwrap();
+
+        let count = import_github_actions(&wf, &out).unwrap();
+        // 1 (inline_and_env) + 2 (matrix_disjoint: ubuntu+stable, macos+stable) + 2 (matrix_include_only) = 5
+        assert_eq!(count, 5);
+        let ts = std::fs::read_to_string(&out).unwrap();
+
+        // 1. Inline secrets/vars/env rewritten to ${FOO:-}; allowlist includes secrets+vars; github.sha preserved.
+        assert!(
+            !ts.contains("${{ secrets."),
+            "unrewritten secrets expr in:\n{ts}"
+        );
+        assert!(!ts.contains("${{ vars."), "unrewritten vars expr in:\n{ts}");
+        assert!(!ts.contains("${{ env."), "unrewritten env expr in:\n{ts}");
+        assert!(ts.contains("${API_KEY:-}"));
+        assert!(ts.contains("${DEPLOY_ENV:-}"));
+        assert!(ts.contains("${API_URL:-}"));
+        assert!(ts.contains("${{ github.sha }}"));
+        assert!(ts.contains("\"API_KEY\""));
+        assert!(ts.contains("\"DEPLOY_ENV\""));
+        assert!(ts.contains("\"GH_TOK\""));
+
+        // 2. Literal and secret env bindings emitted BEFORE `${{ env.* }}`-derived bindings.
+        let pos_base = ts.find("export BASE_URL='https://example.com'").unwrap();
+        let pos_api = ts.find("export API_URL=\\\"${BASE_URL:-}\\\"").unwrap();
+        assert!(
+            pos_base < pos_api,
+            "expected BASE_URL before API_URL in:\n{ts}"
+        );
+        let pos_raw = ts.find("export RAW_TOK=\\\"${GH_TOK:-}\\\"").unwrap();
+        let pos_derived = ts.find("export DERIVED_TOK=\\\"${RAW_TOK:-}\\\"").unwrap();
+        assert!(
+            pos_raw < pos_derived,
+            "expected RAW_TOK before DERIVED_TOK in:\n{ts}"
+        );
+
+        // 3. Disjoint matrix.include (`rust: stable`) merged into BOTH `ubuntu` and `macos` rows (no orphan row).
+        assert!(ts.contains("matrix-disjoint-step-1-ubuntu-stable"));
+        assert!(ts.contains("matrix-disjoint-step-1-macos-stable"));
+        assert!(!ts.contains("matrix-disjoint-step-1-stable\""));
+
+        // 4. Axis-less matrix.include still yields separate rows (`x86_64`, `aarch64`).
+        assert!(ts.contains("matrix-include-only-step-1-x86-64"));
+        assert!(ts.contains("matrix-include-only-step-1-aarch64"));
     }
 
     mod proptest_import_gha {
