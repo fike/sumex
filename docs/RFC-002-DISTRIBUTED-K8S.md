@@ -1,7 +1,7 @@
 # RFC-002: Remote Distributed Workers & Multi-Tier Kubernetes Execution (`Pool A + Pool B + Model C + Firecracker`)
 
-- **Status:** Implemented & Empirically Benchmarked
-- **Components:** `proto/sumex/v1/worker_plane.proto`, `crates/sumex-server/src/cluster.rs`, `crates/sumex-server/src/bin/sumex_worker.rs`, `deploy/k8s/sumex-multi-tier.yaml`
+- **Status:** Implemented & Empirically Benchmarked (`v0.2.0`)
+- **Audience & Further Reading:** Architecture design for distributed cluster execution and multi-tier scheduling. For deployment steps and `values.yaml` examples, see [Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md); for definitions (`Pool A`, `Pool B`, `Model C`, `L1 CAS`, `ConsistentHashRing`), see the [Glossary](./reference/glossary.md) and [CharlesCD Benchmark](./BENCHMARK-CHARLESCD.md).
 
 ---
 
@@ -65,7 +65,7 @@ SumexEngine (Control Plane + CAS L2 + PolicyEngine)
 | **K8s Pool A — Cold L1 Sync (10 blobs)** | K8s Pod + `emptyDir` L1 | **6.0 ms** | `0 ms` | `blobs_fetched = 10`, `l1_hits = 0` |
 | **K8s Pool A — 3-Step Parallel Fan-Out** | 3 Pods (`max_slots=1`, 250 ms work) | **260.0 ms** | `0 ms` | Spillover across 3 distinct Pods concurrently |
 | **K8s Pool A — Pod + `FirecrackerRunner`** | K8s Pod + `/dev/kvm` (`6.1.102`) | **49–63 ms** steady *(108.8 ms avg incl. lazy slot)* | `5.6 ms` (4–6 ms) | Hardware KVM microVM inside K8s Pod |
-| **K8s Pool B — `SandboxWarmPool` Kata** | K8s Pod + `kata-clh-runtime-rs` (`6.18.62`) | **53.6 ms** (49–59 ms) | **23.6 ms** claim (`22–25 ms`) | 5 unique single-use Kata Pods created & deleted (`14.3×` faster than `337.1 ms` via `kubectl`) |
+| **K8s Pool B — `SandboxWarmPool` Kata** | K8s Pod + `kata-clh-runtime-rs` (`6.18.62`) | **53.6 ms** Suite A avg *(up to `71.0 ms` under extended sweeps)* | **23.6 ms** warm claim (`22–25 ms`) | 5 unique single-use Kata Pods created & deleted (`14.3×` faster than `337.1 ms` via `kubectl`) |
 | **Model C — Burst 8 × 350 ms (`1` worker fixed)** | 1 Pod (`max_slots=1`) | **2,827 ms** | — | Serialized across 1 Pod |
 | **Model C — Elastic Burst (`1 -> 4` live scale)** | Auto-scale on `queued_steps > 0` | **1,474 ms** | Cold Pod boot included | `queued_steps = 7` observed; 4 Pods joined dynamically |
 | **Model C — Pre-Warmed (`4` workers)** | 4 Pods (`max_slots=1`) | **710 ms** | — | Full `4.0×` parallel speedup |
@@ -103,4 +103,4 @@ Workload: `compass`, `gate`, `hermes` (Go 1.24), `butler` (Node/TS + 65 Jest tes
 | **K8s `7` Workers (`28 vCPUs`, `max_slots=1`)** | **11.21 s** | **6.21 s** | 10.97 s | 1 | **1.52×** *(cold `GOCACHE` on newly joined pods)* |
 
 > [!NOTE]
-> Mounting `/etc/ld.so.cache` (`java -version` `11.0s → 0.26s`) and `/root/.m2/repository` (`villager` `65–75s → 7.05–9.34s`, `moove` `69–96s → 18.5–23.2s`) eliminated container cold-start artifacts, cutting 3-Pod K8s Cold Run from `69.81 s` down to **`32.18 s`**.
+> Inside the local single-node benchmark cluster fixture, mounting read-only `/etc/ld.so.cache` (`java -version` `11.0s → 0.26s`) and host Maven cache `/root/.m2/repository` into non-root UID `10001` worker containers (`villager` `65–75s → 7.05–9.34s`, `moove` `69–96s → 18.5–23.2s`) eliminated container cold-start artifacts, cutting 3-Pod K8s Cold Run from `69.81 s` down to **`32.18 s`**. In production, `ToolchainCacheLayout` stores persistent Maven/Cargo/Go/npm/Python caches under each worker's non-root `--toolchains-dir` volume.

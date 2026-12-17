@@ -2,11 +2,16 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This study evaluates **Sumex** against **GitHub Actions** across identical commits, unit tests, static security scans, and multi-tier Kubernetes worker topologies on the real-world open-source **CharlesCD** polyglot monorepo.
+This study evaluates **Sumex** against **GitHub Actions** across identical commits, unit tests, static security scans, and multi-tier Kubernetes worker topologies on the real-world open-source **[CharlesCD](https://github.com/ZupIT/charlescd)** polyglot monorepo (7 services across Go, Node/TypeScript, Java, and Kotlin).
+
+> [!NOTE]
+> **Baseline Snapshot & `v0.2.0` Soundness Note:** These benchmark sweeps were captured on the initial `v0.1.0` baseline, where the standalone TypeScript service (`butler`) triggered `AST_EARLY_CUTOFF` directly. Starting in `v0.2.0`, Sumex enforces a stricter soundness boundary ([Speculative Execution & AST Early Cutoff](./explanation/speculative-engine.md#3-tree-sitter-ast-early-cutoff)): a step's own `inputs` always hash exact bytes so internal breaks cannot hit cache, while downstream consumer steps (`depends_on`) prune in `0 ms` via upstream `interface_inputs` once upstream checks pass. Splitting `butler` into a library step (`butler-core`) and downstream test step (`butler-app`) achieves the same `0 ms` downstream skip under `v0.2.0`.
 
 ---
 
 ## 1. Methodology, Hardware & Metric Glossary
+
+*(Terminology reference: [Glossary of Sumex Terms](./reference/glossary.md). Benchmark telemetry spans **Suites A–D**: Suite A micro-isolations, Suite B clean-CAS topology comparisons, Suite C1/D3 single-PR 4-vCPU horizontal scaling, and Suite C2/D4 4-PR concurrency swarms.)*
 
 ### 1.1 Evaluated Environments
 
@@ -28,7 +33,7 @@ Two sequential pull requests (`5` commits total) and multi-topology clean-CAS sw
   - `butler` (Node 22 / TypeScript): `npm ci && npm run build` + `65/65` Jest tests (`ast_early_cutoff` enabled for TypeScript)
   - `villager` (Java 17 / Maven): `mvn -B -q test`
   - `moove` (Kotlin + Java 17 / Maven): `mvn -B -q test-compile` (`6` submodules)
-- **`PR #2` & Topology Suites (`7` parallel jobs):** Adds **`sast-uirapia`** (full-repository SAST, secrets, reachable SCA, and IaC scan with OpenVEX baseline across `3,373` upstream source files — `3,382` total regular workspace blobs in `Suites B–D` once `.sumex/` configuration files are included).
+- **`PR #2` & Topology Suites (`7` parallel jobs):** Adds **`sast-uirapia`** (the external Rust AppSec CLI `uirapia scan .` running SAST, secrets, reachable SCA, and IaC checks with OpenVEX baseline across `3,373` upstream source files — `3,382` total regular workspace blobs in `Suites B–D` once `.sumex/` configuration files are included).
 
 ### 1.3 How to Read the Metrics & Cache Tiers
 
@@ -144,7 +149,7 @@ Running four concurrent microservice PRs (`compass`, `gate`, `hermes`, `villager
 | **K8s Pool A — Warm L1 Delta Sync** | Pod + `emptyDir` | **4.4 ms** (4–5 ms) | `0 ms` | `blobs_fetched = 1`, `l1_hits = 9/10`, 100% hash affinity |
 | **Monolithic `OverlayIsolatedRunner`** | Host `fuse-overlayfs` | **8.4 ms** (8–9 ms) | `0 ms` | Zero-network local CoW workspace (`9.4 ms` Tier 0 hybrid) |
 | **Monolithic `FirecrackerRunner`** | Hardware KVM (`6.1.102`) | **52.6 ms** (46–58 ms) | `4.4 ms` | Snapshot memory restore + `AF_VSOCK` exec |
-| **K8s Pool B — Kata `SandboxWarmPool`** | Ephemeral VM (`6.18.62`) | **53.6–71.0 ms** | **23.6–37.0 ms** | Persistent Rust HTTP/TLS client (**`14.3×`** faster than `337.1 ms` `kubectl`) |
+| **K8s Pool B — Kata `SandboxWarmPool`** | Ephemeral VM (`6.18.62`) | **53.6–71.0 ms** | **23.6–37.0 ms** | Persistent HTTP/TLS client (**`14.3×`** faster than `337.1 ms` `kubectl`; warm Suite A avg `53.6 ms` / `49–59 ms`, up to `71.0 ms` under repeated bursts) |
 | **Model C — Live Burst (`8 × 350 ms`)** | `1 → 4` live auto-scale | **1,474 ms** (vs `2,827 ms`) | Live Pod join | `queued_steps = 7` scaled out (`710 ms` when 4 Pods pre-warmed) |
 
 *(See [RFC-002: Distributed Workers & Multi-Tier Kubernetes](./RFC-002-DISTRIBUTED-K8S.md) for the consistent-hash + least-loaded algorithm and gRPC wire flow.)*
@@ -153,7 +158,7 @@ Running four concurrent microservice PRs (`compass`, `gate`, `hermes`, `villager
 
 ## 6. Ecosystem Comparison & Threats to Validity
 
-| Dimension | GitHub Actions (Hosted) | GitHub ARC (Self-Hosted K8s) | Tekton / Woodpecker | Sumex (`v0.1.0`) |
+| Dimension | GitHub Actions (Hosted) | GitHub ARC (Self-Hosted K8s) | Tekton / Woodpecker | Sumex (`v0.2.0` / Benchmarked Baseline) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Operational Model** | Zero-ops cloud SaaS | Self-hosted K8s runner controller | Self-hosted K8s CRDs / container steps | Self-hosted Control Plane + optional Pool A/B K8s |
 | **Uncommitted Diff / MCP Loop** | Requires commit + push | Requires commit + push | Primarily webhook / commit driven | **Sub-second local TUI (`sumex watch`) & `/mcp`** |
@@ -163,11 +168,11 @@ Running four concurrent microservice PRs (`compass`, `gate`, `hermes`, `villager
 | **Risk-Tiered Sandbox Routing** | Dedicated cloud VM per job | Uniform runner Pod / Kata scale set | Container per task/step | **Dynamic per-step: Overlay / Pool A / Firecracker / Kata Pool B** |
 | **AI Agent Diagnostics** | Raw console text | Raw console text | Raw console text | **Structured JSON (`>80%–98%` token compression)** |
 
-### Threats to Validity & Honest `v0.1.0` Limitations
+### Threats to Validity & Scope Limitations
 
 1. **Single-Host Loopback vs. Cross-Node Network Latency:** All Kubernetes topologies (`Suites A–D`) ran on one physical 32-thread host with NVMe storage. On multi-node clusters across racks or availability zones, first-time Cold `FetchBlobs` transfers (`9,966` blobs) incur physical network latency (mitigated by `fetch_lock` singleflight coalescing), whereas Warm commits sync only modified blobs (`1` blob on CharlesCD).
 2. **Workstation IPC vs. Multi-Tenant Cloud VMs:** To prevent unthrottled single-core frequency and 32-thread differences from skewing comparisons, `Suites C & D` throttled Sumex nodes via `CPUQuota=400%`, proving **`1.8×`** faster Cold builds even with **`8` total vCPUs vs `~28` cloud vCPUs**.
-3. **AST Language Scope (`v0.1.0`):** `ast_early_cutoff` supports **Rust** and **TypeScript**. Untouched Go, Java, Kotlin, and Python steps rely on `EXACT_CAS` (`0 ms` when inputs do not change) and persistent `ToolchainCacheLayout` directories rather than semantic AST pruning.
+3. **AST Language Scope (`v0.2.0`):** `ast_early_cutoff` supports **Rust** and **TypeScript/TSX** across `depends_on` / `interface_inputs` boundaries. Untouched Go, Java, Kotlin, and Python steps rely on `EXACT_CAS` (`0 ms` when inputs do not change) and persistent `ToolchainCacheLayout` directories rather than semantic AST pruning.
 4. **Pipeline Portability & KVM Requirements:** Workflows execute `.sumex/pipeline.ts` inside `oxc + rquickjs` (imported from YAML via `sumex import-gha`) rather than running third-party JavaScript Marketplace Actions natively. Hardware microVMs (`FirecrackerRunner` / Kata `kata-clh-runtime-rs`) require Linux `/dev/kvm`; environments without KVM fall back cleanly to `OverlayIsolatedRunner` or non-root containers.
 
 ---
