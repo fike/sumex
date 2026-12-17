@@ -9,6 +9,8 @@ function initSiteNav() {
   const menu = document.getElementById("site-menu");
   if (!header || !inner || !menu) return;
 
+  const supportsPopover = Object.hasOwn(HTMLElement.prototype, "popover");
+
   let lastMeasuredWidth = 0;
 
   function syncLayout() {
@@ -18,10 +20,14 @@ function initSiteNav() {
       return;
     }
 
-    const wasOpen = !isCurrentlyWide && typeof menu.matches === "function" && menu.matches(":popover-open");
+    const wasOpen =
+      supportsPopover &&
+      !isCurrentlyWide &&
+      typeof menu.matches === "function" &&
+      menu.matches(":popover-open");
 
     header.classList.add("is-measuring", "is-wide");
-    const fits = inner.scrollWidth <= inner.clientWidth;
+    const fits = !supportsPopover || inner.scrollWidth <= inner.clientWidth;
     lastMeasuredWidth = currentWidth;
 
     if (fits) {
@@ -49,10 +55,6 @@ function initSiteNav() {
     observer.observe(menu);
   }
   syncLayout();
-
-  if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
-    import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
-  }
 }
 
 /* 2. Two-State Color Scheme Override (light / dark / system sync) */
