@@ -337,10 +337,13 @@ export default definePipeline({
     }),
     step("ossf-scorecard", {
       stage: "scheduled",
+      cache_policy: "disabled",
       command: ["./deploy/scripts/run-scorecard.sh", "--compare-api"],
       inputs: [
         "LICENSE",
         "SECURITY.md",
+        "Cargo.lock",
+        "sdks/typescript/package.json",
         ".github/dependabot.yml",
         ".github/workflows/**",
         "deploy/**/*",
@@ -362,6 +365,7 @@ export default definePipeline({
         "LICENSE",
         "deploy/**/*",
       ],
+      env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
   ],

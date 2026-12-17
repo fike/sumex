@@ -169,13 +169,13 @@ while IFS= read -r -d '' lockfile; do
   fi
 done < <(
   find "$REPO_ROOT_ABS" \
-    \( -name target -o -name .git -o -name node_modules -o -name .sumex-data -o -name .site-dist -o -name .cargo \) -prune \
+    \( -name target -o -name .git -o -name node_modules -o -name .sumex-data -o -name '.sumex-data-*' -o -name .site-dist -o -name .cargo -o -name .cargo-offline -o -name 'mutants.out*' \) -prune \
     -o -type f -name Cargo.lock -print0 | LC_ALL=C sort -z
 )
 
 # 2. Extract --manifest-path references from .sumex/pipeline.ts if present.
 if [[ -f "$PIPELINE_FILE" ]]; then
-  while IFS= read -r -d '' ref_path; do
+  while IFS= read -r ref_path; do
     validate_no_newlines "$ref_path"
     if [[ "$ref_path" == /* || "$ref_path" == *".."* ]]; then
       echo "error: pipeline --manifest-path must remain relative inside repo: ${ref_path}" >&2
@@ -186,16 +186,17 @@ if [[ -f "$PIPELINE_FILE" ]]; then
       exit 1
     fi
   done < <(
-    awk '
+    awk -v sq="'" '
       function emit_if_manifest(tok, prev_tok) {
         if (tok ~ /^--manifest-path=/) {
-          printf "%s\0", substr(tok, 17);
+          print substr(tok, 17);
         } else if (prev_tok == "--manifest-path" && tok != "") {
-          printf "%s\0", tok;
+          print tok;
         }
       }
       {
         line = $0;
+        sub(/\r$/, "", line);
         n = length(line);
         tok = "";
         prev = "";
@@ -213,7 +214,7 @@ if [[ -f "$PIPELINE_FILE" ]]; then
               tok = tok ch;
             }
           } else {
-            if (ch == "\"" || ch == "\x27") {
+            if (ch == "\"" || ch == sq) {
               quote = ch;
               in_tok = 1;
             } else if (ch ~ /[[:space:],\[\]\(\)\{\};]/) {
@@ -321,6 +322,16 @@ done
 if [[ "$WITH_ADVISORY_DB" -eq 1 ]]; then
   if [[ "$DRY_RUN" -eq 1 ]]; then
     if [[ -d "${ADVISORY_DB_DIR}/.git" ]]; then
+      if command -v git >/dev/null 2>&1; then
+        current_origin="$(git -C "$ADVISORY_DB_DIR" remote get-url origin 2>/dev/null || true)"
+        if [[ "$current_origin" != "$ADVISORY_DB_URL" ]]; then
+          if [[ -n "$current_origin" ]]; then
+            printf 'git -C %q remote set-url origin %q\n' "$ADVISORY_DB_DIR" "$ADVISORY_DB_URL"
+          else
+            printf 'git -C %q remote add origin %q\n' "$ADVISORY_DB_DIR" "$ADVISORY_DB_URL"
+          fi
+        fi
+      fi
       printf 'git -C %q fetch --depth 1 -- origin\n' "$ADVISORY_DB_DIR"
       printf 'git -C %q reset --hard FETCH_HEAD\n' "$ADVISORY_DB_DIR"
     else
@@ -334,6 +345,15 @@ if [[ "$WITH_ADVISORY_DB" -eq 1 ]]; then
     echo "Verified existing RustSec advisory-db cache (${ADVISORY_DB_DIR}) in offline mode."
   else
     if [[ -d "${ADVISORY_DB_DIR}/.git" ]]; then
+      current_origin="$(git -C "$ADVISORY_DB_DIR" remote get-url origin 2>/dev/null || true)"
+      if [[ "$current_origin" != "$ADVISORY_DB_URL" ]]; then
+        echo "Updating RustSec advisory-db origin URL (${ADVISORY_DB_URL})..."
+        if [[ -n "$current_origin" ]]; then
+          git -C "$ADVISORY_DB_DIR" remote set-url origin "$ADVISORY_DB_URL"
+        else
+          git -C "$ADVISORY_DB_DIR" remote add origin "$ADVISORY_DB_URL"
+        fi
+      fi
       echo "Updating RustSec advisory-db (${ADVISORY_DB_DIR})..."
       git -C "$ADVISORY_DB_DIR" fetch --depth 1 -- origin
       git -C "$ADVISORY_DB_DIR" reset --hard FETCH_HEAD

@@ -17,7 +17,7 @@ if [[ ! -x "$RUNNER" ]]; then
   exit 1
 fi
 
-echo "[1/4] Verifying --allow-no-git vs fail-closed behavior outside git worktrees..."
+echo "[1/6] Verifying --allow-no-git vs fail-closed behavior outside git worktrees..."
 NO_GIT_DIR="${TMP_DIR}/no-git"
 mkdir -p "$NO_GIT_DIR"
 if (cd "$NO_GIT_DIR" && "$RUNNER" >/dev/null 2>&1); then
@@ -27,7 +27,7 @@ fi
 out_nogit="$(cd "$NO_GIT_DIR" && "$RUNNER" --allow-no-git)"
 grep -q "skipping incremental mutation diff check" <<< "$out_nogit"
 
-echo "[2/4] Setting up temporary offline Rust library fixture with git history..."
+echo "[2/6] Setting up temporary offline Rust library fixture with git history..."
 REPO="${TMP_DIR}/sample-crate"
 mkdir -p "${REPO}/src"
 cat > "${REPO}/Cargo.toml" <<'EOF'
@@ -64,12 +64,12 @@ EOF
   GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "initial commit"
 )
 
-echo "[3/4] Verifying non-Rust diff skips cleanly..."
+echo "[3/6] Verifying non-Rust diff skips cleanly..."
 printf 'docs update\n' >> "${REPO}/README.md"
 out_docs="$(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --base main)"
 grep -q "No Rust source changes in diff" <<< "$out_docs"
 
-echo "[4/4] Verifying real Rust diff runs cargo mutants --in-diff (caught vs surviving mutant)..."
+echo "[4/6] Verifying real Rust diff runs cargo mutants --in-diff (caught vs surviving mutant)..."
 cat > "${REPO}/src/lib.rs" <<'EOF'
 pub fn stable_identity(x: i32) -> i32 {
     x
@@ -124,6 +124,51 @@ EOF
 
 if (cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --base main -j 2 --timeout 30 --package mutants-diff-fixture >/dev/null 2>&1); then
   echo "error: expected surviving mutant in weak_test to fail run-mutants-diff.sh" >&2
+  exit 1
+fi
+
+echo "[5/6] Verifying unified diff headers with trailing tab+timestamp..."
+TAB_DIFF="${TMP_DIR}/timestamped.diff"
+python3 - "$REPO" "$TAB_DIFF" <<'PY'
+import subprocess, sys
+
+repo, out_path = sys.argv[1:3]
+raw = subprocess.check_output(
+    ["git", "-C", repo, "diff", "--no-ext-diff", "--unified=3", "main"],
+    text=True,
+)
+lines = []
+for line in raw.splitlines(keepends=True):
+    if line.startswith("+++ b/"):
+        lines.append(line.rstrip("\n") + "\t2026-12-17 01:00:00.000000000 +0000\n")
+    else:
+        lines.append(line)
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.writelines(lines)
+PY
+
+ts_list_out="$(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --diff-file "$TAB_DIFF" --list-only --package mutants-diff-fixture)"
+grep -q "add_pair" <<< "$ts_list_out"
+
+NON_RS_TAB_DIFF="${TMP_DIR}/non-rust-timestamped.diff"
+printf '+++ b/src/lib.rs.bak\t2026-12-17 01:00:00.000000000 +0000\n@@ -1 +1 @@\n-old\n+new\n' > "$NON_RS_TAB_DIFF"
+non_rs_out="$(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --diff-file "$NON_RS_TAB_DIFF")"
+grep -q "No Rust source changes in diff" <<< "$non_rs_out"
+
+echo "[6/6] Verifying EXIT trap cleans up TMP_DIR on both pass and mutant failure..."
+ISOLATED_TMP="${TMP_DIR}/isolated-run-tmp"
+mkdir -p "$ISOLATED_TMP"
+(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null TMPDIR="$ISOLATED_TMP" "$RUNNER" --base main --list-only --package mutants-diff-fixture >/dev/null)
+if [[ -n "$(ls -A "$ISOLATED_TMP")" ]]; then
+  echo "error: run-mutants-diff.sh leaked temporary directory after success: $(ls -A "$ISOLATED_TMP")" >&2
+  exit 1
+fi
+if (cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null TMPDIR="$ISOLATED_TMP" "$RUNNER" --base main -j 2 --timeout 30 --package mutants-diff-fixture >/dev/null 2>&1); then
+  echo "error: expected surviving mutant failure during TMP_DIR leak check" >&2
+  exit 1
+fi
+if [[ -n "$(ls -A "$ISOLATED_TMP")" ]]; then
+  echo "error: run-mutants-diff.sh leaked temporary directory after failure: $(ls -A "$ISOLATED_TMP")" >&2
   exit 1
 fi
 

@@ -51,7 +51,7 @@ TARGETS=(
 
 run_smoke() {
   echo "[fuzz] Replaying checked-in seed corpora across all 5 fuzz targets..."
-  cargo test -p sumex-server --test fuzz_corpus_smoke
+  cargo test --locked -p sumex-server --test fuzz_corpus_smoke
 }
 
 if [[ "$MODE" == "smoke" ]]; then
@@ -74,7 +74,8 @@ fi
 
 if [[ "$HAS_CARGO_FUZZ" -eq 1 && "$HAS_NIGHTLY" -eq 1 ]]; then
   FUZZ_SECS="${SUMEX_FUZZ_SECONDS:-15}"
-  echo "[fuzz] Running cargo +nightly fuzz (${FUZZ_SECS}s per target)..."
+  echo "[fuzz] Verifying fuzz/Cargo.lock and running cargo +nightly fuzz (${FUZZ_SECS}s per target)..."
+  cargo +nightly check --locked --manifest-path fuzz/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
   for target in "${TARGETS[@]}"; do
     echo "  -> $target"
     cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECS"
@@ -84,9 +85,9 @@ else
   run_smoke
   PROPTEST_CASES="${SUMEX_PROPTEST_CASES:-512}"
   export PROPTEST_CASES
-  cargo test -p sumex-policy --test proptest_policy
-  cargo test -p sumex-core --test proptest_core
-  cargo test -p sumex-distill --test proptest_distill
-  cargo test -p sumex-server --test proptest_scheduler
-  cargo test -p sumex-cli --bin sumex proptest_import_gha
+  cargo test --locked -p sumex-policy --test proptest_policy
+  cargo test --locked -p sumex-core --test proptest_core
+  cargo test --locked -p sumex-distill --test proptest_distill
+  cargo test --locked -p sumex-server --test proptest_scheduler
+  cargo test --locked -p sumex-cli --bin sumex proptest_import_gha
 fi

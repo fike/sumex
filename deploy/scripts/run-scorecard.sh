@@ -188,8 +188,31 @@ if [[ -z "$LOCAL_JSON" && "$OFFLINE_MODE" != "1" ]]; then
       ;;
   esac
   CFG_TOML="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
-  if [[ "$OFFLINE_MODE" != "1" && -n "${CFG_TOML}" && -f "$CFG_TOML" ]] && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true' "$CFG_TOML"; then
-    OFFLINE_MODE=1
+  if [[ "$OFFLINE_MODE" != "1" && -n "${CFG_TOML}" && -f "$CFG_TOML" ]]; then
+    if awk '
+      BEGIN { in_net = 0; seen_section = 0; offline = 0 }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        sub(/^[[:space:]]+/, "", line)
+        if (line == "" || line ~ /^#/) next
+        if (line ~ /^\[/) {
+          seen_section = 1
+          in_net = (line ~ /^\[[[:space:]]*net[[:space:]]*\][[:space:]]*(#.*)?$/) ? 1 : 0
+          next
+        }
+        if (in_net) {
+          if (line ~ /^offline[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/) offline = 1
+          else if (line ~ /^offline[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/) offline = 0
+        } else if (!seen_section) {
+          if (line ~ /^net\.offline[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$/) offline = 1
+          else if (line ~ /^net\.offline[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/) offline = 0
+        }
+      }
+      END { exit (offline ? 0 : 1) }
+    ' "$CFG_TOML"; then
+      OFFLINE_MODE=1
+    fi
   fi
 fi
 
@@ -243,7 +266,36 @@ else
   else
     mkdir -p "$SNAP_DIR"
     if [[ -e "${ROOT_DIR}/.git" ]]; then
-      git ls-files -z --cached --others --exclude-standard | xargs -0 cp --parents -t "$SNAP_DIR"
+      python3 - "$ROOT_DIR" "$SNAP_DIR" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+
+root_dir, snap_dir = sys.argv[1:3]
+raw = subprocess.check_output(
+    ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    cwd=root_dir,
+)
+for entry in raw.split(b"\0"):
+    if not entry:
+        continue
+    rel = os.fsdecode(entry)
+    src = os.path.join(root_dir, rel)
+    # Skip unstaged deletions and directory/gitlink entries cleanly.
+    if not os.path.lexists(src):
+        continue
+    if os.path.isdir(src) and not os.path.islink(src):
+        continue
+    dst = os.path.join(snap_dir, rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.islink(src):
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst)
+PY
     else
       tar \
         --exclude='./target' \
@@ -378,6 +430,19 @@ def extract_scores(data: dict) -> dict[str, int]:
     return scores
 
 
+def extract_reasons(data: dict) -> dict[str, str]:
+    reasons: dict[str, str] = {}
+    for chk in data.get("checks", []):
+        if not isinstance(chk, dict):
+            continue
+        name = chk.get("name", "")
+        if not name:
+            continue
+        reason = chk.get("reason", "")
+        reasons[name] = reason if isinstance(reason, str) else ""
+    return reasons
+
+
 local_data = load_scorecard_json(local_path, "local")
 
 required_mins = {
@@ -443,6 +508,7 @@ else:
 
 age_days = (now_utc - api_date).total_seconds() / 86400.0
 api_scores = extract_scores(api_data)
+api_reasons = extract_reasons(api_data)
 
 print(
     f"\nPublished API Scorecard Aggregate: {api_data.get('score', '?')}/10 "
@@ -460,6 +526,7 @@ allowed_variances = {
 }
 
 divergence_failures: list[str] = []
+comparison_warnings: list[str] = []
 print("\nLocal vs Published API Check Comparison:")
 for name in sorted(set(local_scores) | set(required_mins)):
     l_score = local_scores.get(name, -1)
@@ -468,7 +535,22 @@ for name in sorted(set(local_scores) | set(required_mins)):
         continue
 
     a_score = api_scores.get(name)
+    a_reason = api_reasons.get(name, "")
     if a_score is None or a_score < 0:
+        if (
+            name == "Packaging"
+            and l_score == 10
+            and a_score == -1
+            and "packaging workflow not detected" in a_reason.lower()
+        ):
+            print(
+                f"  [WARN]     {name:<24} local={l_score:>2}/10  api={a_score:>2}/10 "
+                "(pre-first-publish API state: packaging workflow not detected)"
+            )
+            comparison_warnings.append(
+                f"{name} (local {l_score}/10 vs api {a_score}/10: packaging workflow not detected)"
+            )
+            continue
         a_label = "missing" if a_score is None else f"{a_score}/10"
         print(f"  [DIVERGED] {name:<24} local={l_score:>2}/10  api={a_label}")
         divergence_failures.append(f"{name} (local {l_score}/10 vs api {a_label})")
@@ -514,8 +596,28 @@ for name in sorted(api_only_policy):
         continue
 
     if score < hard_min:
-        print(f"  [FAIL] {name:<24} {score:>2}/10  (< hard floor {hard_min}/10) | {guidance}")
-        api_failures.append(f"{name} ({score}/10 < {hard_min}/10)")
+        if (
+            name == "Maintained"
+            and score == 0
+            and "created within the last 90 days" in api_reasons.get(name, "").lower()
+        ):
+            if strict_api:
+                print(
+                    f"  [FAIL] {name:<24} {score:>2}/10  (< strict target {target_min}/10; "
+                    f"project created within last 90 days) | {guidance}"
+                )
+                api_failures.append(
+                    f"{name} ({score}/10 < {target_min}/10; created within last 90 days)"
+                )
+            else:
+                print(
+                    f"  [WARN] {name:<24} {score:>2}/10  (project created within last 90 days; "
+                    f"< target {target_min}/10) | {guidance}"
+                )
+                api_warnings.append(f"{name} ({score}/10; created within last 90 days)")
+        else:
+            print(f"  [FAIL] {name:<24} {score:>2}/10  (< hard floor {hard_min}/10) | {guidance}")
+            api_failures.append(f"{name} ({score}/10 < {hard_min}/10)")
     elif score < target_min:
         if strict_api:
             print(f"  [FAIL] {name:<24} {score:>2}/10  (< strict target {target_min}/10) | {guidance}")
@@ -541,6 +643,8 @@ if staleness_failures or divergence_failures or api_failures:
         )
     sys.exit(1)
 
+if comparison_warnings:
+    print(f"\nNote: {len(comparison_warnings)} local vs API check(s) emitted pre-publish warning(s).")
 if api_warnings:
     print(f"\nNote: {len(api_warnings)} API-only check(s) below target baseline (run with --strict-api to enforce).")
 print(f"\nAPI Scorecard comparison passed (fresh within {max_age_days} days, zero unexpected divergences).")

@@ -6,6 +6,11 @@ all-features = true
 
 [advisories]
 version = 2
+# Split enforcement note: `deploy/scripts/check-cargo-deny.sh` defaults to
+# `bans licenses sources` so air-gapped sandboxes can run without cargo-deny's
+# advisory DB cache. Advisory scanning and `yanked = "deny"` are enforced by
+# `deploy/scripts/audit-rustsec.sh`, which automatically passes `--deny yanked`
+# online and in offline mode when `${CARGO_HOME}/registry/index` is populated.
 yanked = "deny"
 
 [licenses]

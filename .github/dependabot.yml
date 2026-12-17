@@ -14,6 +14,19 @@ updates:
       - "area:dependencies"
       - "kind:security"
 
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      fuzz-cargo-dependencies:
+        patterns:
+          - "*"
+    labels:
+      - "area:dependencies"
+      - "kind:security"
+
   - package-ecosystem: "npm"
     directory: "/sdks/typescript"
     schedule:

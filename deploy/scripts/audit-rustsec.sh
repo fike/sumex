@@ -16,15 +16,44 @@ fi
 ADVISORY_DB="${SUMEX_ADVISORY_DB_DIR:-${CARGO_HOME_DIR}/advisory-db}"
 
 OFFLINE_MODE=0
+NO_YANKED=0
+HAS_DENY_YANKED=0
 PASS_ARGS=()
 SEEN_DOUBLE_DASH=0
+PREV_IS_DENY=0
 
 for arg in "$@"; do
-  if [[ "$SEEN_DOUBLE_DASH" -eq 0 && "$arg" == "--" ]]; then
-    SEEN_DOUBLE_DASH=1
-    PASS_ARGS+=("$arg")
-  elif [[ "$SEEN_DOUBLE_DASH" -eq 0 && "$arg" == "--offline" ]]; then
-    OFFLINE_MODE=1
+  if [[ "$SEEN_DOUBLE_DASH" -eq 0 ]]; then
+    if [[ "$PREV_IS_DENY" -eq 1 ]]; then
+      [[ "$arg" == "yanked" ]] && HAS_DENY_YANKED=1
+      PREV_IS_DENY=0
+      PASS_ARGS+=("$arg")
+      continue
+    fi
+    case "$arg" in
+      --)
+        SEEN_DOUBLE_DASH=1
+        PASS_ARGS+=("$arg")
+        ;;
+      --offline)
+        OFFLINE_MODE=1
+        ;;
+      --no-yanked)
+        NO_YANKED=1
+        PASS_ARGS+=("$arg")
+        ;;
+      --deny|-D)
+        PREV_IS_DENY=1
+        PASS_ARGS+=("$arg")
+        ;;
+      --deny=yanked|-Dyanked)
+        HAS_DENY_YANKED=1
+        PASS_ARGS+=("$arg")
+        ;;
+      *)
+        PASS_ARGS+=("$arg")
+        ;;
+    esac
   else
     PASS_ARGS+=("$arg")
   fi
@@ -74,6 +103,24 @@ if [[ "$OFFLINE_MODE" -eq 0 && -f "$CONFIG_TOML" ]]; then
   fi
 fi
 
+YANKED_ARGS=()
+if [[ "$NO_YANKED" -eq 0 && "$HAS_DENY_YANKED" -eq 0 ]]; then
+  if [[ "$OFFLINE_MODE" -eq 1 ]]; then
+    REGISTRY_INDEX_DIR="${CARGO_HOME_DIR}/registry/index"
+    HAS_REGISTRY_INDEX=""
+    if [[ -d "$REGISTRY_INDEX_DIR" ]]; then
+      HAS_REGISTRY_INDEX="$(set +o pipefail; find "${REGISTRY_INDEX_DIR}/." -type f 2>/dev/null | head -n 1 || true)"
+    fi
+    if [[ -n "$HAS_REGISTRY_INDEX" ]]; then
+      YANKED_ARGS=(--deny yanked)
+    else
+      echo "note: offline CARGO_HOME lacks populated '${REGISTRY_INDEX_DIR}'; skipping --deny yanked (hydrate with ./deploy/scripts/hydrate-cargo-cache.sh)" >&2
+    fi
+  else
+    YANKED_ARGS=(--deny yanked)
+  fi
+fi
+
 if [[ "$OFFLINE_MODE" -eq 1 ]]; then
   HAS_ADVISORY_FILES=""
   if [[ -d "$ADVISORY_DB" ]]; then
@@ -84,8 +131,8 @@ if [[ "$OFFLINE_MODE" -eq 1 ]]; then
     exit 1
   fi
   command -v cargo >/dev/null 2>&1 || { echo "error: cargo binary not found on PATH" >&2; exit 1; }
-  exec cargo audit --no-fetch --db "$ADVISORY_DB" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
+  exec cargo audit --no-fetch --db "$ADVISORY_DB" ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
 fi
 
 command -v cargo >/dev/null 2>&1 || { echo "error: cargo binary not found on PATH" >&2; exit 1; }
-exec cargo audit ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
+exec cargo audit ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
