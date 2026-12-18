@@ -1549,6 +1549,36 @@ dialog::backdrop {
   }
 }
 
+/* Speculative CI/CD Overview Cards */
+.speculative-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(19.5rem, 1fr));
+  gap: 1.25rem;
+}
+
+.speculative-card {
+  grid-row: span 3;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  grid-template-rows: subgrid;
+  row-gap: 0;
+  min-inline-size: 0;
+}
+
+.speculative-body {
+  margin: 0;
+  padding: 1rem;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--ink-muted);
+  text-wrap: pretty;
+}
+
+.speculative-body strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
 /* Workspace Architecture & Benchmark Decoder Grids */
 .bench-decoder-grid,
 .mental-model-grid {

@@ -46,6 +46,7 @@
           </button>
 
           <ul id="site-menu" class="site-menu" popover="auto">
+            <li><a href="#speculative">Speculative CI/CD</a></li>
             <li><a href="#workflows">Workflows</a></li>
             <li><a href="#benchmarks">Benchmarks</a></li>
             <li><a href="#architecture">Architecture</a></li>
@@ -79,7 +80,7 @@
         <div class="hero-thesis">
           <h1 id="hero-heading">Speculative CI/CD built for sub-second feedback.</h1>
           <p class="hero-lead">
-            <strong>Sumex</strong> runs your CI/CD pipeline in sub-second loops <strong>before you commit</strong>&mdash;and on GitHub PRs with <strong>zero inbound webhooks</strong>. Author pipelines once in TypeScript (or import <code>.github/workflows/*.yml</code>), skip unaffected work in <code>0 ms</code> via <strong>content-addressed + AST caching</strong>, and return compact JSON diagnostics to terminals, <strong>MCP coding agents</strong>, and <strong>GitHub Check Runs</strong>.
+            Instead of reactive CI that waits for <code>git commit</code> and <code>push</code>, <strong>Sumex</strong> speculatively validates your uncommitted diffs inside an isolated virtual workspace <strong>before you commit</strong>&mdash;and runs GitHub PR checks with <strong>zero inbound webhooks</strong>. Author pipelines once in TypeScript (or import <code>.github/workflows/*.yml</code>), skip unaffected work in <code>0 ms</code> via <strong>content-addressed + AST caching</strong>, and return compact JSON diagnostics to terminals, <strong>MCP coding agents</strong>, and <strong>GitHub Check Runs</strong>.
           </p>
 
           <ul class="tolerance-strip" aria-label="Verified benchmark tolerances">
@@ -130,8 +131,9 @@
 
           <div class="hero-actions">
             <a id="hero-primary-cta" class="btn-primary" href="./docs/tutorials/quickstart.html">Read Quickstart</a>
-            <a class="btn-secondary" href="./docs/explanation/from-ci-to-sumex.html">Core CI/CD Concepts</a>
-            <a class="btn-secondary" href="./docs/">Documentation Hub</a>
+            <a class="btn-secondary" href="#speculative">Why Speculative?</a>
+            <a class="btn-secondary" href="./docs/explanation/from-ci-to-sumex.html">Core Concepts</a>
+            <a class="btn-secondary" href="./docs/">Docs Hub</a>
           </div>
         </div>
 
@@ -202,6 +204,59 @@
             <span>WARM ACTIVE COMPUTE: <strong>0.54 s (VS 256 s GHA)</strong></span>
           </div>
         </aside>
+      </div>
+    </section>
+
+    <section id="speculative" class="dossier-section" aria-labelledby="speculative-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="speculative-heading">What is Speculative CI/CD&mdash;and how does Sumex implement it?</h2>
+          <p>Traditional CI is reactive: checks start only after <code>git commit</code> and <code>push</code>, paying <code>10&ndash;22&nbsp;s</code> cloud VM boot times, noisy <code>"fixup"</code> commits, and serialized <code>O(N&nbsp;*&nbsp;T)</code> merge queues. Borrowing from CPU speculation and <strong>Optimistic Concurrency Control (OCC)</strong>, Sumex runs your pipeline against a disposable <strong>hypothetical state</strong> (&ldquo;what if this uncommitted diff or stacked PR batch were already merged?&rdquo;)&mdash;keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails.</p>
+        </div>
+
+        <div class="speculative-grid" aria-label="Sumex speculative execution loops and impact">
+          <article class="calibration-plate speculative-card">
+            <div class="plate-header">
+              <span class="plate-title">LOOP 1 · PRE-COMMIT &amp; MCP</span>
+              <span class="plate-status">v0.2.0 SHIPPED</span>
+            </div>
+            <p class="speculative-body">
+              <code>sumex run</code>, <code>sumex watch</code>, and MCP <code>submit_patch</code> send uncommitted <code>unified_diff</code> + <code>extra_files</code> into an isolated <code>VirtualWorkspace</code> (<code>git archive</code> + <code>git apply</code> + <code>cap-std</code>). Sumex runs <code>sumex-dsl</code>, <code>PolicyEngine</code>, <code>EXACT_CAS</code> / <code>AST_EARLY_CUTOFF</code>, and <code>SecretVault</code> with <strong>zero Git commits or working-tree mutations</strong>&mdash;returning compact JSON diagnostics and unsigned SLSA v1.0 provenance before you commit.
+            </p>
+            <div class="plate-footer">
+              <span>ZERO BRANCH POLLUTION</span>
+              <a href="./docs/explanation/why-these-technologies.html#1-why-speculative-cicd-and-how-sumex-implements-it">How Loop 1 Works</a>
+            </div>
+          </article>
+
+          <article class="calibration-plate speculative-card">
+            <div class="plate-header">
+              <span class="plate-title">LOOP 2 · OCC MERGE QUEUE</span>
+              <span class="plate-status">v0.2.0 + #67</span>
+            </div>
+            <p class="speculative-body">
+              Opt-in <code>speculative_queue: true</code> groups concurrent PRs on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. In <code>v0.2.0</code>, <code>sumex-core</code> runs the FIFO queue state machine, batch planning, and <code>passed_ready</code> cascades exposed on <code>GET /queue</code>; stacked <code>[P1+P2]</code> virtual-tree execution and opt-in auto-merge are tracked in <a href="https://github.com/fike/sumex/issues/67">#67</a>.
+            </p>
+            <div class="plate-footer">
+              <span>PHASED IMPLEMENTATION</span>
+              <a href="./docs/explanation/speculative-engine.html#4-two-speculative-modes-pre-commit-patching--speculativemergequeue-occ">Queue Boundary</a>
+            </div>
+          </article>
+
+          <article class="calibration-plate speculative-card">
+            <div class="plate-header">
+              <span class="plate-title">WHY IT MATTERS</span>
+              <span class="plate-status">HUMANS + AGENTS</span>
+            </div>
+            <p class="speculative-body">
+              Developers get <strong>&lt;1 s</strong> local polyglot feedback before pushing, while AI coding agents iterate safely in memory over <code>/mcp</code> with <strong>&gt;80&ndash;98%</strong> smaller JSON errors and zero WIP branches. Both loops run the exact same <code>.sumex/pipeline.ts</code> DAG used to publish decoupled <code>Sumex CI</code> and <code>Sumex Policy</code> GitHub Check Runs.
+            </p>
+            <div class="plate-footer">
+              <span>ONE PIPELINE DAG</span>
+              <a href="./docs/explanation/from-ci-to-sumex.html#5-two-meanings-of-speculative-in-sumex">Core Concepts</a>
+            </div>
+          </article>
+        </div>
       </div>
     </section>
 
