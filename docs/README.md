@@ -7,6 +7,17 @@
 > [!TIP]
 > **New to Sumex? Suggested Reading Order:** Start with [From GitHub Actions to Sumex (~5 min)](./explanation/from-ci-to-sumex.md) -> [Why Speculative CI/CD, DAGs, TypeScript, ASTs & MicroVMs (~7 min)](./explanation/why-these-technologies.md) -> [Quickstart Tutorial (~10 min)](./tutorials/quickstart.md), then dive into any chapter of the 5-part Architecture Spine or How-To Guides.
 
+## What Is Speculative CI/CD?
+
+Traditional CI is **reactive**: checks run only *after* `git commit` and `push`, forcing `10–22 s` cloud VM boots, noisy `"fixup"` commits, bloated logs, and serialized `O(N * T)` merge queues. Inspired by CPU speculative execution and **Optimistic Concurrency Control (OCC)**, Sumex executes your pipeline against a disposable **hypothetical state** (*"what if this uncommitted diff or stacked PR batch were already merged?"*)—keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails—across two loops:
+
+1. **Loop 1 — Pre-Commit & MCP Patch Speculation (Shipped in `v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` send uncommitted `unified_diff` + `extra_files` into an isolated `VirtualWorkspace` (`git archive` + `git apply` + `cap-std`), executing `.sumex/pipeline.ts`, `PolicyEngine`, `EXACT_CAS` / `AST_EARLY_CUTOFF`, and `SecretVault` with **zero Git commits or working-tree mutations**.
+2. **Loop 2 — OCC Merge Queue (`SpeculativeMergeQueue`, Phased `v0.2.0` + `#67`):** Opt-in `speculative_queue: true` plans non-conflicting cumulative PR batches (`[P1]`, `[P1+P2]`, ...) on `(repo_id, base_commit)` lanes toward `O(T + log N)`. In `v0.2.0`, `crates/sumex-core/src/merge_queue.rs` implements the lane state machine and `passed_ready` cascades exposed on `GET /queue`; stacked `[P1+P2]` virtual-tree execution and opt-in auto-merge are tracked in [`#67`](https://github.com/fike/sumex/issues/67).
+
+![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](./assets/diagram-speculative-cicd.svg)
+
+Read the full first-principles breakdown in [Why Speculative CI/CD and How Sumex Implements It](./explanation/why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it).
+
 ## Choose Your Path
 
 | I want to... | Start With |

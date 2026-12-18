@@ -1,9 +1,22 @@
 # Sumex
 
-**Sumex** is an open-source CI/CD engine written in Rust (**Apache-2.0**; pre-built binaries require neither Rust nor Node.js) that tests your uncommitted code in sub-second loops *before* you commit, validates AI coding agent patches over **MCP** (Model Context Protocol), and runs native **GitHub Check Runs** with **zero inbound webhooks**. Use it locally alongside GitHub Actions, as a safe verification sandbox for AI coding agents, or as a complete self-hosted CI/CD control plane.
+**Sumex** is an open-source **Speculative CI/CD** engine written in Rust (**Apache-2.0**; pre-built binaries require neither Rust nor Node.js) that tests your uncommitted code in sub-second loops *before* you commit, validates AI coding agent patches over **MCP** (Model Context Protocol), and runs native **GitHub Check Runs** with **zero inbound webhooks**. Use it locally alongside GitHub Actions, as a safe verification sandbox for AI coding agents, or as a complete self-hosted CI/CD control plane.
 
 - **Website:** [https://fike.github.io/sumex/](https://fike.github.io/sumex/) · **Docs Portal:** [https://fike.github.io/sumex/docs/](https://fike.github.io/sumex/docs/)
 - **Coming from GitHub Actions, GitLab CI, or Tekton?** Start with [From GitHub Actions to Sumex: Core Concepts](./docs/explanation/from-ci-to-sumex.md).
+
+---
+
+## What Is Speculative CI/CD?
+
+Traditional CI is **reactive**: checks run only *after* `git commit` and `push`, causing `10–22 s` cloud VM boot overhead, noisy `"fixup"` commits, huge raw logs, and serialized `O(N * T)` merge queues. Inspired by CPU speculation and **Optimistic Concurrency Control (OCC)**, Sumex executes your pipeline against a disposable **hypothetical state** (*"what if this uncommitted diff or stacked PR batch were already merged?"*)—keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails—across two loops:
+
+1. **Loop 1 — Pre-Commit & MCP Patch Speculation (Shipped in `v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` send uncommitted `unified_diff` + `extra_files` into an isolated `VirtualWorkspace` (`git archive` + `git apply` + `cap-std`), executing `.sumex/pipeline.ts`, `PolicyEngine`, `EXACT_CAS` / `AST_EARLY_CUTOFF`, and `SecretVault` with **zero Git commits or working-tree mutations**.
+2. **Loop 2 — OCC Merge Queue (`SpeculativeMergeQueue`, Phased `v0.2.0` + `#67`):** Opt-in `speculative_queue: true` plans non-conflicting cumulative PR batches (`[P1]`, `[P1+P2]`, ...) on `(repo_id, base_commit)` lanes toward `O(T + log N)`. In `v0.2.0`, `crates/sumex-core/src/merge_queue.rs` implements the lane state machine and `passed_ready` cascades exposed on `GET /queue`; stacked `[P1+P2]` virtual-tree execution and opt-in auto-merge are tracked in [`#67`](https://github.com/fike/sumex/issues/67).
+
+![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](./docs/assets/diagram-speculative-cicd.svg)
+
+Deep dive: [Why Speculative CI/CD and How Sumex Implements It](./docs/explanation/why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it).
 
 ---
 
