@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This 4-step hands-on tutorial takes you from installation to watching **Exact CAS (`0 ms`)** and **AST Early Cutoff (`0 ms`)** run locally against uncommitted edits.
+This 4-step hands-on tutorial takes you from installation to watching **Exact CAS (`0 ms`)** and **AST Early Cutoff (`0 ms`)** run locally against uncommitted edits. In plain English, **Exact CAS** skips re-running a step whenever its matching files and command are unchanged, and **AST Early Cutoff** skips downstream test suites when only comments or private code changed in an upstream dependency.
 
 > [!NOTE]
 > **Prerequisites:** Linux or macOS, `git`, `curl`, an existing Git repository with at least one commit (`HEAD`), and free localhost ports `:50051` (gRPC) and `:8080` (HTTP/MCP). Unlike single-shot CLI task runners, Sumex separates a persistent **Control Plane daemon (`sumex-server`)**—which holds your cache (`.sumex-data`) and sandboxes—from lightweight clients (`sumex` CLI/TUI, AI agents over `/mcp`, and GitHub PRs). For a conceptual overview, read [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md).
@@ -69,6 +69,8 @@ curl -s http://127.0.0.1:8080/healthz
 # {"service":"sumex-server","status":"ok","version":"0.2.0"}
 ```
 
+*(Press `Ctrl+C` in Terminal 1 whenever you want to stop `sumex-server`; `.sumex-data/` is local cache state you can delete safely anytime.)*
+
 ---
 
 ## Step 3 — Terminal 2: Initialize `.sumex/pipeline.ts` & Execute Cold
@@ -98,9 +100,11 @@ export default definePipeline({
 });
 ```
 
-- **Using TypeScript/Node, Go, Python, or migrating from GitHub Actions?** Swap `command` / `inputs` / `distiller` in `.sumex/pipeline.ts` (examples below), or run `sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts`:
+- **Using TypeScript/Node, Go, Python, any shell command, or migrating from GitHub Actions?** Swap `command` / `inputs` / `distiller` in `.sumex/pipeline.ts` (examples below), or run `sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts`:
 
   ```ts
+  // Any repo (5-second language-agnostic smoke test)
+  step("smoke", { command: ["echo", "hello from sumex"], inputs: ["README.md"] })
   // TypeScript / Node.js example
   step("test", { command: ["npm", "test"], inputs: ["package*.json", "src/**/*.ts"], distiller: "tsc" })
   // Go example
@@ -108,6 +112,9 @@ export default definePipeline({
   // Python example
   step("test", { command: ["pytest", "-q"], inputs: ["pyproject.toml", "**/*.py"], distiller: "pytest" })
   ```
+
+> [!IMPORTANT]
+> If this is **not** a Rust repository, update `.sumex/pipeline.ts` (for example with the language-agnostic `smoke` step above) **before** running `sumex run` so `cargo check` does not fail looking for `Cargo.toml`.
 
 Now run your pipeline speculatively (without committing or pushing anything):
 
@@ -125,7 +132,7 @@ Policy: risk=LOW decision=AUTO_MERGE violations=[]
 
 How to read that summary:
 - **`tree=8f2a9c...`**: Content-addressed digest of the materialized virtual workspace (`HEAD` + uncommitted diff + untracked files, excluding `.git`, `target`, `node_modules`, and `.sumex-data`).
-- **`Policy: risk=LOW decision=AUTO_MERGE`**: Pre-execution guardrail verdict (creating `.sumex/pipeline.ts` manually or with `sumex init` stays `LOW / AUTO_MERGE`, whereas touching `>= 2` sensitive paths raises Blast Radius to `MEDIUM / HUMAN_REVIEW_REQUIRED`).
+- **`Policy: risk=LOW decision=AUTO_MERGE`**: Pre-execution guardrail verdict meaning low risk with no human review escalation required—**Sumex `v0.2.0` never automatically runs `git merge` or merges PRs for you**. Creating `.sumex/pipeline.ts` manually or with `sumex init` stays `LOW / AUTO_MERGE`, whereas touching `>= 2` sensitive paths raises Blast Radius to `MEDIUM / HUMAN_REVIEW_REQUIRED`.
 - **`cache=CacheHitNone`**: Cold execution inside an isolated workspace (`OverlayIsolatedRunner`); `CLI` prints `CacheHitExactCas` / `CacheHitAstEarlyCutoff` for the two cache layers (`EXACT_CAS` and `AST_EARLY_CUTOFF` in docs/MCP JSON).
 
 ---
@@ -146,7 +153,24 @@ How to read that summary:
 
    Because `workdir`, `command`, and every SHA-256 matching `inputs` matched the previous run, Sumex skipped spawning the step completely (`0 ms`).
 
-2. **Observe `CacheHitAstEarlyCutoff` (`0 ms`):** Replace `.sumex/pipeline.ts` with a two-step producer -> consumer DAG (using TypeScript files or Rust crates in your repo; shown below in TypeScript so any project with a file under `src/core/` and `src/app/` can try it):
+2. **Observe `CacheHitAstEarlyCutoff` (`0 ms`):** Create two tiny TypeScript scratch files in your repo to act as a minimal upstream library (`src/core/math.ts`) and downstream consumer (`src/app/index.ts`). Notice the explicit `: number` return type—TypeScript requires explicit return types on exported functions for AST early cutoff to prove safety:
+
+   ```bash
+   mkdir -p src/core src/app
+   cat <<'EOF' > src/core/math.ts
+   export function add(a: number, b: number): number {
+     return a + b;
+   }
+   EOF
+   cat <<'EOF' > src/app/index.ts
+   import { add } from "../core/math";
+   export const total: number = add(2, 3);
+   EOF
+   ```
+
+   *(You do **not** need `git add` or `git commit`—`sumex run` automatically includes non-ignored untracked files via `extra_files`.)*
+
+   Now replace `.sumex/pipeline.ts` with a two-step `core-test -> app-test` DAG (using `["true"]` so this works even without Node/Jest installed; swap in your real test command if available):
 
    ```ts
    import { definePipeline, step } from "@sumex/sdk";
@@ -169,7 +193,18 @@ How to read that summary:
    });
    ```
 
-   Run `sumex run` once to warm the cache. Next, add a comment (`// internal note`) or edit a private function body inside a `src/core/*.ts` file without changing any `export` signature, then re-run `sumex run`:
+   Run `sumex run` once to warm the cache. Next, add an internal comment or change the private implementation inside `src/core/math.ts` without modifying its `export function add(a: number, b: number): number` signature, then re-run `sumex run`:
+
+   ```bash
+   cat <<'EOF' > src/core/math.ts
+   export function add(a: number, b: number): number {
+     // internal comment + local variable; public signature unchanged
+     const sum = a + b;
+     return sum;
+   }
+   EOF
+   sumex run
+   ```
 
    ```text
    Sumex Run run_01J... => Passed (18 ms) | tree=3c41e0...
@@ -180,10 +215,10 @@ How to read that summary:
 
    Upstream bytes changed (`core-test` re-ran to verify the private body edit), yet `sumex-core` confirmed via `tree-sitter` that the sorted upstream `export` surface matched the last passing run—skipping `app-test` in `0 ms`.
 
-3. **Continuous TDD Loop & Other Stages:**
+3. **Continuous TDD Loop & Terminal User Interface (TUI):**
 
    ```bash
-   sumex run --tui            # Interactive Ratatui view (press q, Esc, or Ctrl+C to quit)
+   sumex run --tui            # Interactive Terminal User Interface (press q, Esc, or Ctrl+C to quit)
    sumex watch                # Auto-rerun whenever uncommitted files change (Ctrl+C to stop)
    sumex run --stage post_merge  # Runs steps declaring stage: "post_merge"
    sumex status <RUN_ID>      # Re-inspect any run_01J... ID printed by `sumex run`

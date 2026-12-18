@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Sumex pipelines live in `.sumex/pipeline.ts` and are evaluated deterministically by `sumex-dsl` using an embedded `oxc` TypeScript-to-JavaScript transpiler and an isolated `rquickjs` QuickJS sandbox (`16 MiB` heap limit, `512 KiB` max stack, `200 ms` evaluation timeout, deterministic `Math.random() -> 0` and `Date.now() -> 0`, zero host filesystem or network APIs). No Node.js, Bun, or Deno runtime is required on the control plane or workers.
+Sumex pipelines live in `.sumex/pipeline.ts` and are evaluated deterministically by `sumex-dsl` using an embedded `oxc` TypeScript-to-JavaScript transpiler and an isolated `rquickjs` QuickJS sandbox (`16 MiB` heap limit, `512 KiB` max stack, `200 ms` evaluation timeout, deterministic `Math.random() -> 0` and `Date.now() -> 0`, zero host filesystem or network APIs). No Node.js, Bun, or Deno runtime is required on the control plane or workers. *(For conceptual background, see [Speculative Engine](../explanation/speculative-engine.md), [Caching & AST Early Cutoff](../explanation/caching-and-ast-cutoff.md), [Execution Tiers & MicroVMs](../explanation/isolation-and-execution-tiers.md), and [AI Agents, Distillation & FinOps](../explanation/agent-workflows-distillation-finops.md).)*
 
 ## SDK Helpers
 
@@ -10,8 +10,31 @@ Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime help
 
 - **`definePipeline(config)`**: Produces a `schema_version: "1.0"` `PipelineSpec` from `PipelineInput` (`name`, `steps`, optional `evals`, and optional `schedule`).
 - **`step(id, config)`**: Declares an individual DAG node with shell-free command vectors (`command` or `commands`), static `env`, inputs, dependencies, caching, AST early cutoff, and resource bounds.
-- **`parallel(steps)`**: Groups step definitions explicitly for parallel DAG wave execution.
+- **`parallel(steps)`**: Readability grouping helper returning `steps` unchanged (`return steps;`); spread it into `steps` (`...parallel([...])`) since actual DAG wave parallelism is computed strictly from `depends_on`.
 - **`evalStep(id, config)`**: Declares an LLM-as-a-Judge evaluation gate (`depends_on`, optional `model_profile`, `rubric`, `blocking`).
+
+## Minimal Starter Pipeline
+
+If this is your first `.sumex/pipeline.ts`, read this minimal example before diving into the full schema tables. Each `step` runs a direct **argv** command array (executable plus arguments with no shell parsing) whenever files matching its **glob patterns** (wildcard path filters such as `"src/**/*.ts"`) change:
+
+```ts
+import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "my-ci",
+  steps: [
+    step("lint", {
+      command: ["npm", "run", "lint"],
+      inputs: ["package.json", "src/**/*.ts"],
+    }),
+    step("test", {
+      depends_on: ["lint"], // Runs in wave 2 only if lint passes
+      command: ["npm", "test"],
+      inputs: ["package.json", "package-lock.json", "src/**/*.ts", "tests/**/*.ts"],
+    }),
+  ],
+});
+```
 
 ## `PipelineInput` Reference
 
@@ -27,13 +50,13 @@ Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime help
 | Field | Type / Values | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `name` | `string` | `undefined` | Human-readable display label for Check Runs |
-| `stage` | `"pre_pr" \| "post_merge" \| "post_pr" \| "release" \| "scheduled" \| "eval"` | `"pre_pr"` | Lifecycle filter selecting when the step runs (`post_pr` aliases `post_merge`) |
+| `stage` | `"pre_pr" \| "post_merge" \| "post_pr" \| "release" \| "scheduled" \| "eval"` | `"pre_pr"` | Lifecycle filter (`pre_pr` = local/PR checks, `post_merge` / alias `post_pr` = post-merge deploys, `release` = `v*` tags, `scheduled` = cron, `eval` = manual eval runs) |
 | `command` | `string[]` | `undefined` (*Either `command` or `commands` required*) | Single executable and argument array (executed directly without shell interpolation; mutually exclusive with `commands`) |
 | `commands` | `string[][]` | `undefined` (*Either `command` or `commands` required*) | Ordered multi-command argv arrays executed sequentially without shell interpolation, stopping on the first non-zero exit code under a shared `timeout_ms` budget |
 | `workdir` | `string` | `"."` | Relative working directory inside the materialized workspace |
 | `depends_on` | `string[]` | `[]` | Upstream step IDs forming DAG execution waves |
 | `inputs` | `string[]` | `["**/*"]` | Self-step input glob patterns (always hashed by exact SHA-256 file bytes) |
-| `interface_inputs` | `string[]` | `[]` | Optional upstream dependency interface globs eligible for `AST_EARLY_CUTOFF` (requires `depends_on`; when omitted and `ast_early_cutoff.enabled` is `true`, defaults to transitive `depends_on` step `inputs`) |
+| `interface_inputs` | `string[]` | `[]` | Optional upstream dependency interface globs eligible for `AST_EARLY_CUTOFF` (requires `depends_on`; when omitted, Sumex inherits all transitive `depends_on` step `inputs` and `interface_inputs` into `EXACT_CAS` and `AST_EARLY_CUTOFF` keys regardless of whether AST cutoff is enabled) |
 | `outputs` | `string[]` | `[]` | Declared build artifacts or output globs archived into L2 CAS and restored into the virtual workspace on `EXACT_CAS` and `AST_EARLY_CUTOFF` cache hits (re-running live on cache miss if evicted by GC) |
 | `env_allowlist` | `string[]` | `[]` | Additional host environment variable names forwarded to the step and hashed on the Control Plane into `EXACT_CAS` keys (blocked for secrets and dynamic-linker vars; see denylist below) |
 | `env` | `Record<string, string>` | `{}` | Static declarative environment variables merged into the isolated step environment and hashed into `EXACT_CAS` (same secret and `LD_*` / `DYLD_*` denylist applies; runner-managed `CARGO_TARGET_DIR` slots cannot be overwritten) |
@@ -46,9 +69,10 @@ Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime help
 
 > [!WARNING]
 > **Current `StepInput` Scope & Caveats:**
-> - **`ast_early_cutoff` Boundary & Language Coverage:** `AST_EARLY_CUTOFF` strictly separates self-step `inputs` (always exact-byte SHA-256 hashed so breaking a private body inside a step's own inputs never returns a `0 ms` green hit) from upstream dependency interfaces (`interface_inputs`). Setting `ast_early_cutoff` on a root step with no `depends_on` is a no-op, while declaring `interface_inputs` without `depends_on` fails DAG validation. Only Rust (`.rs`) and TypeScript/TSX (`.ts`, `.tsx`) support structural hashing; other languages fall back to exact byte hashing ([Roadmap](../explanation/roadmap.md)).
-> - **`resources` & `isolation` Boundaries:** `timeout_ms` is actively enforced across all runners. In `v0.2.0`, `vcpus` and `memory_mb` govern cluster/hybrid scheduling reservations and are **not** enforced via Linux `cgroups v2` on `--runner local` or `--runner overlay` (nor do `local` and `overlay` apply Linux namespaces, Landlock, or `seccomp-bpf`—only env scrubbing, workspace containment, process-group cleanup, and FS CoW). Furthermore, under `--runner cluster` or `--runner hybrid` without `--k8s-api-url` + `--k8s-warm-pool`, `isolation: "ephemeral_vm"`, `stage: "release"`, and `HIGH`-risk diffs silently fall back to Pool A (or Tier 0) rather than failing closed. Kernel confinement for overlay and step sidecar `services` are tracked on the [Roadmap](../explanation/roadmap.md).
-> - **`distiller` Parsers:** `v0.2.0` parses `cargo` JSON / `rustc` text, `tsc`, `pytest`, `go`, `sarif` (SARIF 2.1.0), and generic `file:line` patterns (capped at `10` per step by default and bounded by MCP `max_diagnostics`) with a line-prefix enclosing-symbol heuristic; additional polyglot test parsers and explicit token budgets are tracked on the [Roadmap](../explanation/roadmap.md).
+> - **`ast_early_cutoff` Boundary, Default `inputs` Trap & Language Coverage:** `AST_EARLY_CUTOFF` strictly separates self-step `inputs` (always exact-byte SHA-256 hashed so breaking a private body inside a step's own inputs never returns a `0 ms` green hit) from upstream dependency interfaces (`interface_inputs`). **Always narrow `inputs`** when setting `interface_inputs` + `ast_early_cutoff`: omitting `inputs` leaves the default `["**/*"]`, which matches every file as a self-step input and silently disables `AST_EARLY_CUTOFF`. Setting `ast_early_cutoff` on a root step with no `depends_on` is a no-op, while declaring `interface_inputs` without `depends_on` fails DAG validation. Only Rust (`.rs`) and TypeScript/TSX (`.ts`, `.tsx`) support structural hashing; other languages fall back to exact byte hashing ([Caching & AST Early Cutoff](../explanation/caching-and-ast-cutoff.md), [Roadmap](../explanation/roadmap.md)).
+> - **`resources` & `isolation` Boundaries:** `timeout_ms` is actively enforced across all runners. In `v0.2.0`, `vcpus` and `memory_mb` govern cluster/hybrid scheduling reservations and FinOps accounting (`compute_vcpu_ms`) and are **not** enforced via Linux `cgroups v2` on `--runner local` or `--runner overlay` (nor do `local` and `overlay` apply Linux namespaces, Landlock, or `seccomp-bpf`), while `FirecrackerRunner` uses fixed `1 vCPU` / `128 MiB` snapshot settings. Furthermore, under `--runner cluster` or `--runner hybrid` without `--k8s-api-url` + `--k8s-warm-pool`, `isolation: "ephemeral_vm"`, `stage: "release"`, and `HIGH`-risk diffs silently fall back to Pool A (or Tier 0) rather than failing closed ([Execution Tiers & MicroVMs](../explanation/isolation-and-execution-tiers.md)).
+> - **`distiller` Parsers:** `v0.2.0` parses `cargo` JSON / `rustc` text (`cargo test` panics fall back to 8-line tail), `tsc`, `pytest`, `go`, `sarif` (SARIF 2.1.0), and generic `file:line` patterns (capped at `10` per step by default and bounded by MCP `max_diagnostics`) with a line-prefix enclosing-symbol heuristic; additional polyglot test parsers and explicit token budgets are tracked on the [Roadmap](../explanation/roadmap.md).
+> - **`evalStep`, `schedule` & `import-gha` Caveats:** `evals` gates are silently skipped when `sumex-server` starts without `--eval-endpoint`. `schedule.cron` / `interval_secs` expressions are validated when the background scheduler ticks rather than during `sumex-dsl` evaluation (with `cron` taking precedence over `interval_secs`). When importing YAML via `sumex import-gha`, `run:` blocks emit `sh -ec` / `bash -eo pipefail -c` commands and `${{ secrets.* }}` references are placed in `env_allowlist`, where standard credential names are stripped by the runner's denylist below.
 
 ## Complete Example: `inputs` vs. `interface_inputs` & `ast_early_cutoff`
 

@@ -5,7 +5,7 @@
 This guide explains how to run Sumex as a 100% self-hosted GitHub CI/CD control plane without `.github/workflows` or inbound public webhooks, and how to connect AI coding agents via MCP.
 
 > [!NOTE]
-> **Prerequisites & Background:** First complete the [Quickstart: Speculative Local Run in 5 Minutes](../tutorials/quickstart.md) (or install `sumex-server` with `deploy/scripts/install.sh --components all`). For mental models and security background, see [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), the [Glossary of Sumex Terms](../reference/glossary.md), and [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).
+> **Prerequisites & Background:** First complete the [Quickstart: Install, Control Plane & Speculative TUI](../tutorials/quickstart.md) (or install `sumex-server` with `deploy/scripts/install.sh --components all`). For mental models and security background, see [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), the [Glossary of Sumex Terms](../reference/glossary.md), and [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md).
 
 ## 1. Create a GitHub App (Zero Inbound Ports)
 
@@ -36,7 +36,14 @@ Most self-hosted CI runners (Jenkins, Tekton, self-hosted webhook listeners) for
      --github-poll-secs 15
    ```
 
-   *(Bare Git mirrors fetched for `--github-repo` are stored automatically under `--data-dir`; `--repo-root` is used only for local CLI / MCP speculative `submit_patch` runs. A `GITHUB_TOKEN` PAT fallback is also supported for commit statuses and PR evidence comments when GitHub App JWT credentials are not configured.)*
+   *(Bare Git mirrors fetched for `--github-repo` are stored automatically under `--data-dir`; `--repo-root` is used only for local CLI / MCP speculative `submit_patch` runs. A `GITHUB_TOKEN` PAT (Personal Access Token) fallback is also supported for commit statuses and PR evidence comments when GitHub App JWT (JSON Web Token) credentials are not configured.)*
+
+4. **Verify outbound polling is active** (if `--auth-token` is set, add `-H "Authorization: Bearer $SUMEX_AUTH_TOKEN"`):
+
+   ```bash
+   curl -s http://127.0.0.1:8080/github/status
+   # Returns active auth_mode and conditional ETag 304 hit counters
+   ```
 
 ## 2. Lifecycle Stages Triggered Automatically
 
@@ -49,7 +56,7 @@ Once polling starts, Sumex maps repository events directly to pipeline stages in
 | **Release Tag (`v*`)** | `release` | Runs hermetic release packaging and attestation steps |
 | **Pipeline `schedule`** | `scheduled` | Triggered periodically by the background cron/interval scheduler |
 
-Inspect poller telemetry and ETag `304` hit counts via `GET /github/status`. For example, Sumex dogfoods `post_merge` on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
+Inspect poller telemetry and ETag `304` hit counts via `GET /github/status`. For example, Sumex runs `post_merge` in production on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
 
 ### GitHub Branch Rulesets & Human Review Workflow
 
@@ -75,7 +82,7 @@ Instead of giving an autonomous coding agent raw host shell access to commit WIP
 sumex init --agents
 ```
 
-`sumex init --agents` is idempotent: it creates `.sumex/pipeline.ts` if missing, merges `"sumex"` (`http://127.0.0.1:8080/mcp`) into `.agents/mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` without clobbering other MCP servers, and installs **5 Apache-2.0 CI/CD skills** plus the **`sumex-ci-architect`** subagent across Antigravity (`.agents/`), Claude Code (`.claude/`), Cursor (`.cursor/`), and GitHub Copilot (`.github/agents/`).
+`sumex init --agents` is idempotent (safe to re-run): it creates `.sumex/pipeline.ts` if missing, merges `"sumex"` (`http://127.0.0.1:8080/mcp`) into `.agents/mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` without clobbering other MCP servers, and installs **5 Apache-2.0 CI/CD skills** plus the **`sumex-ci-architect`** subagent across Antigravity (`.agents/`), Claude Code (`.claude/`), Cursor (`.cursor/`), and GitHub Copilot (`.github/agents/`).
 
 > [!WARNING]
 > Pass `--force` (`sumex init --agents --force`) to refresh installed pack files after upgrading `sumex`, **but note that `--force` also overwrites `.sumex/pipeline.ts`**. Always commit or back up a customized `.sumex/pipeline.ts` before running `--force`.
@@ -107,6 +114,10 @@ If `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, pass `Au
 - **`get_run_status`**: Queries step execution state, cache hits, latency, and policy verdict for a `run_id`.
 - **`get_distilled_diagnostics`**: Retrieves compact structured JSON diagnostics and line snippets for failed steps (`>80%–98%` fewer tokens than raw logs, bounded by `max_diagnostics`, while full secret-scrubbed logs remain stored in CAS).
 - **`get_finops`**: Queries persistent SQLite FinOps convergence metrics, abandonment rate, tokens saved, compute vCPU-ms, and per-repo / per-agent rollups.
+
+![AI Coding Agent MCP Feedback Loop and Diagnostic Distillation](../assets/diagram-agent-mcp-distill-finops.svg)
+
+**Verify your MCP client:** Confirm `http://127.0.0.1:8080/healthz` returns `status: "ok"`, then inspect your AI client's MCP tools list and verify `submit_patch`, `get_run_status`, `get_distilled_diagnostics`, and `get_finops` appear.
 
 ## 4. Migrate From GitHub Actions Workflows
 
