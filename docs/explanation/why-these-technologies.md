@@ -16,7 +16,7 @@ Traditional CI is **reactive**: checks start only *after* `git commit` and `git 
 - **No pre-commit guardrails:** Secrets, missing tests, or unsafe edits to `.sumex/pipeline.ts` are discovered late instead of before a commit is even recorded.
 - **Serialized merge bottlenecks (`O(N * T)`):** When concurrent PRs target `main`, traditional merge queues re-test one PR at a time after each merge lands.
 
-Inspired by CPU speculative execution and database **Optimistic Concurrency Control (OCC)**, Sumex shifts verification **left of `git commit` and ahead of serial merges** across two complementary loops:
+Inspired by CPU speculative execution and database **Optimistic Concurrency Control (OCC)**, Sumex executes your pipeline against a disposable **hypothetical state** (*"what if this uncommitted diff or stacked PR batch were already merged?"*)—keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails—shifting verification **left of `git commit` and ahead of serial merges** across two complementary loops:
 
 ![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](../assets/diagram-speculative-cicd.svg)
 
