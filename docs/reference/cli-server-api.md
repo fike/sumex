@@ -4,7 +4,17 @@
 
 Reference specification for the `sumex` CLI, `deploy/scripts/install.sh` release installer, `sumex-server` flags, `sumex-worker` flags, HTTP/MCP/gRPC endpoints, and `PolicyEngine` governance checks.
 
-For conceptual context and deployment playbooks, see [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), the [Glossary of Sumex Terms](./glossary.md), [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md), [Zero-Trust Kata Offline Cache Architecture](../how-to/kata-offline-cache.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md), and the [Release Readiness & Supply-Chain Verification Checklist](../how-to/release-checklist.md).
+For conceptual context and deployment playbooks, see [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), [Caching, AST Early Cutoff & Shared-Nothing Sync](../explanation/caching-and-ast-cutoff.md), [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md), [AI Coding Agents, MCP, Distillation & FinOps](../explanation/agent-workflows-distillation-finops.md), the [Glossary of Sumex Terms](./glossary.md), [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md), [Pool B Offline Dependency Caches](../how-to/kata-offline-cache.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md), and the [Pre-Release Verification Gate](../how-to/release-checklist.md).
+
+## Quick Cheat Sheet (Most Common Commands)
+
+```bash
+sumex-server --repo-root . --runner overlay --data-dir .sumex-data   # Start Control Plane daemon
+sumex init                                                            # Create starter .sumex/pipeline.ts
+sumex run                                                             # Speculative check on uncommitted edits
+sumex watch                                                           # Continuous re-runs on file save
+sumex import-gha --workflow .github/workflows/ci.yml                  # Migrate GitHub Actions workflow
+```
 
 ## 1. `sumex` CLI
 
@@ -67,6 +77,9 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--hybrid-local-backend` | `SUMEX_HYBRID_LOCAL_BACKEND` | `overlay` | Local fast-path backend used by `--runner hybrid` (`overlay` or `local`) |
 | `--hybrid-queue-for-autoscaler` | `SUMEX_HYBRID_QUEUE_FOR_AUTOSCALER` | `false` | When `true`, `--runner hybrid` queues steps for remote Pool A autoscaling even when `0` workers are online |
 
+> [!NOTE]
+> **`v0.2.0` Firecracker VM Limits:** `FirecrackerRunner` uses fixed `1 vCPU` / `128 MiB` RAM snapshot settings (ignoring `step.resources.vcpus` and `memory_mb`), mounts `--fc-rootfs` read-only (`is_read_only: true`) with workspaces unpacked into `/tmp` tmpfs via guest `/bin/sh` over `AF_VSOCK`, and does not forward `step.env_allowlist` or `ToolchainCacheLayout` into guest VMs. See [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md#2-single-host-execution-backends-local-overlay-firecracker).
+
 ### 2.3 Distributed Cluster & Kubernetes Pool B (`agent-sandbox`)
 
 | Flag | Env Variable | Default | Description |
@@ -116,7 +129,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 
 ## 3. `sumex-worker` CLI Flags & Environment Variables
 
-Distributed worker binary run either as long-lived **Pool A** workers (`--control-plane-url` set, registering with the Control Plane over gRPC) or passive **Pool B** Kata `SandboxWarmPool` containers (`--control-plane-url` omitted). See [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md) and [Zero-Trust Kata Offline Cache Architecture](../how-to/kata-offline-cache.md) for deployment topologies. In `deploy/docker-compose.yml`, `SUMEX_WORKER_RUNNER` maps into `SUMEX_RUNNER` inside the worker container.
+Distributed worker binary run either as long-lived **Pool A** workers (`--control-plane-url` set, registering with the Control Plane over gRPC) or passive **Pool B** Kata `SandboxWarmPool` containers (`--control-plane-url` omitted). See [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md) and [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md) for deployment topologies. In `deploy/docker-compose.yml`, `SUMEX_WORKER_RUNNER` maps into `SUMEX_RUNNER` inside the worker container.
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -156,17 +169,17 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | :--- | :---: | :---: | :--- |
 | `/healthz` | `GET` | No | Liveness probe and service version JSON |
 | `/mcp` | `POST` | Yes | JSON-RPC 2.0 Streamable HTTP dispatch (`protocolVersion: "2025-03-26"`, single or batched requests, `initialize`, `notifications/initialized` -> `202 Accepted`, `ping`, `tools/list`, `tools/call`) |
-| `/mcp` | `GET` | Yes | SSE endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
+| `/mcp` | `GET` | Yes | Server-Sent Events (SSE) endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
 | `/audit/verify` | `GET` | Yes | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
-| `/queue` | `GET` | Yes | Merge queue state snapshot (`active`, `merged`, `rejected`; `v0.2.0` evaluates `pre_pr` runs sequentially, with parallel stacked execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
+| `/queue` | `GET` | Yes | Merge queue state snapshot (`active`, `merged`, `rejected`; `merge_queue.rs` also tracks internal `passed_ready` cascades, while `v0.2.0` evaluates `pre_pr` patches individually against their own `base_commit`, with stacked `[P1+P2]` batch execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
 | `/github/status` | `GET` | Yes | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
 | `/scheduler/status` | `GET` | Yes | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
-| `/cluster/status` | `GET` | Yes | Distributed worker telemetry (`queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) |
-| `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/token/vCPU/latency/compression/convergence metrics and persistent SQLite FinOps gauges |
+| `/cluster/status` | `GET` | Yes | Distributed worker & Pool A queue telemetry (`queued_steps` used by KEDA `ScaledObject`, `total_workers`, `total_slots`, `in_flight_slots`) |
+| `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/token/vCPU/latency/compression/convergence metrics and persistent SQLite FinOps gauges *(does not expose `queued_steps`; use `/cluster/status` for KEDA)* |
 | `/finops` | `GET` | Yes | Persistent Agentic FinOps JSON summary (`?repo_id=<REPO_ID>&since_ms=<UNIX_MS>`): convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups |
 | `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, and `provenance_cas_hash` JSON |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
-| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS GC pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`) |
+| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`) |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
 

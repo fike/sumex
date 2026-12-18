@@ -4,14 +4,20 @@
 
 This study evaluates **Sumex** against **GitHub Actions** across identical commits, unit tests, static security scans, and multi-tier Kubernetes worker topologies on the real-world open-source **[CharlesCD](https://github.com/ZupIT/charlescd)** polyglot monorepo (7 services across Go, Node/TypeScript, Java, and Kotlin).
 
+> [!TIP]
+> **TL;DR for First-Time Readers:** Testing 7 real microservices (Go, Node/TS, Java, Kotlin + security scanning), Sumex delivered:
+> - **`0.85 s`** warm + AST loop locally (`0.92 s` on 3 K8s Pods) vs. **`98.0 s`** on GitHub Actions (**`106.5×–115.3×`** faster Wall-Clock E2E).
+> - **`24.43 s`** clean-CAS cold build vs. **`85.0 s`** on GitHub Actions (**`3.5×`** faster).
+> - **`4.4–53.6 ms`** per-step sandbox overhead across Pool A L1 sync, Overlay CoW, Firecracker KVM, and Kata Pool B microVMs.
+
 > [!NOTE]
-> **Baseline Snapshot & `v0.2.0` Soundness Note:** These benchmark sweeps were captured on the initial `v0.1.0` baseline, where the standalone TypeScript service (`butler`) triggered `AST_EARLY_CUTOFF` directly. Starting in `v0.2.0`, Sumex enforces a stricter soundness boundary ([Speculative Execution & AST Early Cutoff](./explanation/speculative-engine.md#3-tree-sitter-ast-early-cutoff)): a step's own `inputs` always hash exact bytes so internal breaks cannot hit cache, while downstream consumer steps (`depends_on`) prune in `0 ms` via upstream `interface_inputs` once upstream checks pass. Splitting `butler` into a library step (`butler-core`) and downstream test step (`butler-app`) achieves the same `0 ms` downstream skip under `v0.2.0`.
+> **Baseline Snapshot & `v0.2.0` Soundness Note:** These benchmark sweeps were captured on the initial `v0.1.0` baseline, where the standalone TypeScript service (`butler`) triggered `AST_EARLY_CUTOFF` directly. Starting in `v0.2.0`, Sumex enforces a stricter soundness boundary ([Caching & AST Early Cutoff](./explanation/caching-and-ast-cutoff.md#2-tree-sitter-ast-early-cutoff)): a step's own `inputs` always hash exact bytes so internal breaks cannot hit cache, while downstream consumer steps (`depends_on`) prune in `0 ms` via upstream `interface_inputs` once upstream checks pass. Splitting `butler` into a library step (`butler-core`) and downstream test step (`butler-app`) achieves the same `0 ms` downstream skip under `v0.2.0`.
 
 ---
 
 ## 1. Methodology, Hardware & Metric Glossary
 
-*(Terminology reference: [Glossary of Sumex Terms](./reference/glossary.md). Benchmark telemetry spans **Suites A–D**: Suite A micro-isolations, Suite B clean-CAS topology comparisons, Suite C1/D3 single-PR 4-vCPU horizontal scaling, and Suite C2/D4 4-PR concurrency swarms.)*
+*(Terminology reference: [Glossary of Sumex Terms](./reference/glossary.md) and [Execution Tiers, Worker Pools & MicroVM Isolation](./explanation/isolation-and-execution-tiers.md). Benchmark telemetry spans **Suites A–D**: Suite A micro-isolations, Suite B clean-CAS topology comparisons, Suite C1/D3 single-PR 4-vCPU horizontal scaling, and Suite C2/D4 4-PR concurrency swarms.)*
 
 ### 1.1 Evaluated Environments
 
@@ -33,7 +39,7 @@ Two sequential pull requests (`5` commits total) and multi-topology clean-CAS sw
   - `butler` (Node 22 / TypeScript): `npm ci && npm run build` + `65/65` Jest tests (`ast_early_cutoff` enabled for TypeScript)
   - `villager` (Java 17 / Maven): `mvn -B -q test`
   - `moove` (Kotlin + Java 17 / Maven): `mvn -B -q test-compile` (`6` submodules)
-- **`PR #2` & Topology Suites (`7` parallel jobs):** Adds **`sast-uirapia`** (the external Rust AppSec CLI `uirapia scan .` running SAST, secrets, reachable SCA, and IaC checks with OpenVEX baseline across `3,373` upstream source files — `3,382` total regular workspace blobs in `Suites B–D` once `.sumex/` configuration files are included).
+- **`PR #2` & Topology Suites (`7` parallel jobs):** Adds **`sast-uirapia`** (the external Rust AppSec CLI `uirapia scan .` running **SAST**—Static Application Security Testing, secrets, reachable **SCA**—Software Composition Analysis, and IaC checks with **OpenVEX** exploitability filters across `3,373` upstream source files — `3,382` total regular workspace blobs in `Suites B–D` once `.sumex/` configuration files are included).
 
 ### 1.3 How to Read the Metrics & Cache Tiers
 
@@ -128,7 +134,7 @@ To remove unthrottled workstation advantages and pinpoint when Kubernetes spillo
 | **K8s `4` Workers** | 16 | **51.12 s** | 93.86 s | `4 / 3` | **1.81×** | **1.46×** |
 | **K8s `7` Workers** | 28 | **49.69 s** | 109.31 s | `7 / 0` | **1.86×** | **1.50×** |
 
-**Amdahl's Law on `butler`:** Scaling `1 → 2` workers yields a nearly linear **`1.96×`** speedup (`92.65 s → 47.31 s`). Beyond 2 workers, single-PR Cold latency hits a **`~46–50 s` floor** because the single `butler` step (`npm ci + tsc + 65 Jest`) requires `44.1–49.9 s` alone on 4 vCPUs. Extra workers convert directly into multi-PR throughput below.
+**Amdahl's Law on `butler`:** (Amdahl's Law observes that parallel speedup on one PR is capped by its slowest single step.) Scaling `1 → 2` workers yields a nearly linear **`1.96×`** speedup (`92.65 s → 47.31 s`). Beyond 2 workers, single-PR Cold latency hits a **`~46–50 s` floor** because the single `butler` step (`npm ci + tsc + 65 Jest`) requires `44.1–49.9 s` alone on 4 vCPUs. Extra workers convert directly into multi-PR throughput below.
 
 ### 5.2 Simultaneous 4-PR Concurrency Swarm (`8` Concurrent Jobs — `C2` & `D4`)
 

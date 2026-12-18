@@ -4,16 +4,23 @@
 
 Zero-trust **Pool B** Kata microVM Pods (`kataPool.enabled=true`) execute untrusted PR diffs and release builds with `automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, and a `Managed` Kubernetes `NetworkPolicy` that blocks public internet `:443` egress. Unlike GitHub Actions `actions/cache` or `Swatinem/rust-cache`—which unpack mutable cache tarballs into disposable VMs that still have outbound internet access—Sumex keeps shared dependency artifacts read-only and stages per-Pod writable unpack directories on the ephemeral `emptyDir` (`/var/lib/sumex-worker`).
 
-See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), [Docker Compose, Multi-Tier Kubernetes & Helm](./distributed-kubernetes.md), and the [Glossary of Sumex Terms](../reference/glossary.md) for background on `Pool B` and `L1 CAS`.
+See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md), [Caching, AST Early Cutoff & Shared-Nothing Sync](../explanation/caching-and-ast-cutoff.md), [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md), [Docker Compose, Multi-Tier Kubernetes & Helm](./distributed-kubernetes.md), and the [Glossary of Sumex Terms](../reference/glossary.md) for background on `Pool B`, `Kata Containers`, and `L1 CAS`.
 
 > [!NOTE]
-> **Prerequisites:** Assumes an active Kubernetes cluster with `kataPool.enabled=true` (`SandboxWarmPool` / `SandboxClaim` CRDs and `RuntimeClass: kata-clh-runtime-rs`), plus `./deploy/scripts/hydrate-cargo-cache.sh` run on a connected build host to populate a deterministic offline Cargo tree.
+> **When You Need This Guide & Key Terms:**
+> - **Only required for air-gapped (zero outbound internet access) Pool B Kata microVMs:** Local (`overlay`/`local`), Docker Compose, and persistent **Pool A** workers do not need offline cache staging.
+> - **Kata Containers (`RuntimeClass: kata-clh-runtime-rs`):** Runs each Kubernetes Pod inside a lightweight Cloud Hypervisor hardware VM rather than sharing the node kernel.
+> - **Air-gapped `NetworkPolicy`:** Pool B Pods (`kataPool.enabled=true`, `SandboxWarmPool` / `SandboxClaim` CRDs) block outbound `:443` internet access, forcing Cargo and RustSec (the Rust security advisory database) steps to resolve crates and advisories from local mounts or internal mirrors.
+> - **OCI `ImageVolume` (`KEP-4639`):** Kubernetes `>= 1.31` (beta in `1.33+`) feature allowing Pods to mount an immutable OCI image read-only without configuring a `ReadWriteMany` (`RWX`) PVC.
+> - Assumes `./deploy/scripts/hydrate-cargo-cache.sh` can run on a connected build host to populate a deterministic offline Cargo tree.
 
 ---
 
 ## 1. How `kataPool.offlineCache` Works Inside Kata Pods
 
-When `kataPool.offlineCache.enabled=true`, `deploy/helm/sumex/templates/kata-sandbox.yaml` wires three coordinated pieces with zero `hostPath` coupling:
+![Air-Gapped Pool B Kata Offline Cache and Cargo Workspace Hydration](../assets/diagram-kata-offline-cache.svg)
+
+When `kataPool.offlineCache.enabled=true`, `deploy/helm/sumex/templates/kata-sandbox.yaml` wires three coordinated pieces with zero `hostPath` (node-specific host directory) coupling:
 
 1. **Read-only shared cache mount:** Mounts either a portable PVC (`kataPool.offlineCache.existingClaim`) or an OCI Image Volume (`kataPool.offlineCache.imageVolume.image`) read-only at `/var/cache/sumex-offline` inside both the `initContainer` and `sumex-worker`.
 2. **Non-root credential-free `stage-offline-cache` `initContainer` (`runAsUser: 10001`):**

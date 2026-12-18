@@ -23,7 +23,7 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
    cargo test --workspace --locked
    ```
 
-2. **Line Coverage (`>= 80%`) & Zero-Surviving-Mutant Gates:**
+2. **Line Coverage (`>= 80%`) & Zero-Surviving-Mutant Gates (`cargo-mutants` mutation testing):**
 
    ```bash
    cargo llvm-cov --workspace --summary-only --fail-under-lines 80
@@ -64,7 +64,7 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
    (cd dist && sha256sum -c SHA256SUMS)
    ```
 
-   - Update `CHANGELOG.md` and ensure every commit in the release window is DCO-signed (`git commit -s`) and linked to an English GitHub Issue (`Closes #<id>` or `Refs #<id>`).
+   - Update `CHANGELOG.md` and ensure every commit in the release window is DCO-signed (Developer Certificate of Origin `git commit -s`) and linked to an English GitHub Issue (`Closes #<id>` or `Refs #<id>`).
    - Create a signed annotated tag (`git tag -s v0.2.0 -m "Release v0.2.0"`) and push it to trigger both the Sumex `release` stage (`package-release-verify`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
    - Attach the Linux and macOS archives alongside consolidated `SHA256SUMS` to the GitHub Release.
 
@@ -119,7 +119,7 @@ GITHUB_AUTH_TOKEN="$(gh auth token)" ./deploy/scripts/run-scorecard.sh --repo=gi
 
 | Failure Symptom | Likely Cause | Operator Remediation |
 | :--- | :--- | :--- |
-| **`Scorecard API staleness violation (> 14d)`** or HTTP `404` | `.github/workflows/scorecard.yml` failed, was skipped, or `publish_results: true` could not upload | Inspect the latest `Scorecard supply-chain security` run on `main`, verify OIDC `id-token: write`, and manually trigger/re-run on `main`. |
+| **`Scorecard API staleness violation (> 14d)`** or HTTP `404` | `.github/workflows/scorecard.yml` failed, was skipped, or `publish_results: true` could not upload | Inspect the latest `Scorecard supply-chain security` run on `main`, verify OIDC (OpenID Connect keyless auth) `id-token: write`, and manually trigger/re-run on `main`. |
 | **`unexpected local vs API Scorecard divergence`** | Uncommitted/unpushed security fix or a newly merged workflow lowered `Dangerous-Workflow` / `Token-Permissions` / `Pinned-Dependencies` | Inspect the `[DIVERGED]` check name in `run-scorecard.sh` output, fix the workflow or dependency pin, and verify via `--repo=github.com/fike/sumex`. |
 | **`Dangerous-Workflow` or `Token-Permissions < 10`** | Workflow introduced `${{ ... }}` interpolation in `run:` or omitted `permissions: {}` / least-privilege job scopes | Move untrusted expressions into `env:` variables and enforce top-level `permissions: {}` with minimal job permissions. |
 | **`[WARN] CII-Best-Practices` / `Branch-Protection`** | Pre-release governance item pending completion (`bestpractices.dev` registration or ruleset enforcement) | Complete the checklist in Section 4 and re-verify with `--strict-api`. |
@@ -160,7 +160,7 @@ Use this checklist before registering or updating `fike/sumex` at [bestpractices
 
 ### Security, CVD & Threat Modeling
 
-- [x] **Coordinated Vulnerability Disclosure:** [`SECURITY.md`](https://github.com/fike/sumex/blob/main/SECURITY.md) defines private GitHub Security Advisory reporting, `48h` acknowledgement / `5 business days` triage / `14–30 days` remediation SLAs, and RFC 9116 [`security.txt`](https://fike.github.io/sumex/.well-known/security.txt).
+- [x] **Coordinated Vulnerability Disclosure (CVD):** [`SECURITY.md`](https://github.com/fike/sumex/blob/main/SECURITY.md) defines private GitHub Security Advisory reporting, `48h` acknowledgement / `5 business days` triage / `14–30 days` remediation SLAs, and RFC 9116 [`security.txt`](https://fike.github.io/sumex/.well-known/security.txt).
 - [x] **Threat Model & Assurance Case:** [Security Threat Model (STRIDE)](../security/threat-model.md), [Security Assurance Case & Requirements](../security/assurance-case.md), and STRIDE PR template invariants cover untrusted diffs, path containment, `rquickjs` sandbox caps, `SecretVault`, and Kata `Pool B` isolation.
 
 ### Quality, Automated Testing & Static Analysis

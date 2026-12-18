@@ -2,137 +2,215 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Quick reference for Sumex terminology and how each concept maps to conventional CI/CD tools. See [From GitHub Actions to Sumex](../explanation/from-ci-to-sumex.md) for the broader narrative.
+Plain-English definitions for Sumex's concepts, storage layers, Kubernetes/microVM isolation terms, and AI-agent guardrails—organized by subsystem and anchored to familiar CI/CD tools. See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md) and [Why Sumex Uses These Technologies](../explanation/why-these-technologies.md) for introductory context.
 
 ---
 
-## A–E
+## Concept Map (How the Pieces Fit Together)
 
-### Action Cache (`ActionCacheEntry`)
-Control Plane SQLite WAL table mapping `(repo_id, step_id, workdir, command, env, matching input/upstream digests)` to a cached execution result (`exit_code`, secret-scrubbed logs, distilled diagnostics, optional AST signature, and declared `step.outputs` blob digests). Unlike GitHub `actions/cache` directory tarballs, an Action Cache hit skips spawning the step completely (`0 ms`) and restores declared `step.outputs` files from L2 CAS.
+![Sumex Concept Map: Triggers, Policy Gate, Cache Check, Isolation Tiers, and Outputs](../assets/diagram-patch-lifecycle.svg)
 
-### Agentic FinOps (`GET /finops` / `get_finops`)
-Persistent SQLite and Prometheus telemetry tracking autonomous coding-agent convergence loops (`agent_convergence_loops`), session abandonment rate, `patch_to_feedback_ms`, compute `vCPU-ms`, cache hits (`EXACT_CAS` / `AST_EARLY_CUTOFF` / misses), and diagnostic tokens saved—queried via `GET /finops`, `GET /metrics`, or MCP `get_finops`.
+---
 
-### AST Early Cutoff (`AST_EARLY_CUTOFF`)
-Semantic cache optimization computed via `tree-sitter` for Rust (`.rs`) and TypeScript (`.ts` / `.tsx`). Enabled on downstream steps (`depends_on`) with `ast_early_cutoff: { enabled: true }` (and optional `interface_inputs`). Self-step `inputs` always hash exact file bytes; when upstream dependencies pass and only upstream comments, formatting, or private implementation bodies change while sorted upstream public `pub` / `export` signatures match a prior passing run, Sumex skips re-running the downstream step in `0 ms` (and restores any cached `step.outputs`).
-
-### Audit Ledger (`audit.jsonl` & `GET /audit/verify`)
-Append-only SHA-256 hash-chained ledger under `--data-dir/audit.jsonl` recording policy verdicts, run outcomes, actors, and merge-queue promotions (`prev_entry_sha256` -> `entry_sha256`). Verify end-to-end chain integrity at any time with `GET /audit/verify`.
-
-### Blast Radius
-Pre-execution risk heuristic scored before step dispatch from touched file count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`): `min(files / 20, 0.6) + min(sensitive_hits * 0.25, 0.4)`. Scores `>= 0.5` elevate `"AUTO_MERGE"` patches to `"MEDIUM"` risk and `"HUMAN_REVIEW_REQUIRED"`, while Stage 1 violations (`"HIGH"` risk) route to single-use Pool B microVMs when configured.
-
-### ConsistentHashRing & Singleflight Coalescing
-Cluster scheduling strategy for Pool A `sumex-worker` Pods: a 64-virtual-node consistent hash ring per `repo_id` routes repeat runs back to warm affinity workers (paired with least-loaded spillover across free Pods), while per-worker singleflight coalescing ensures concurrent steps on a cold Pod download shared missing CAS blobs only once (`1x` instead of `Nx`).
+## 1. Core Execution, Workspaces & Pipeline DSL
 
 ### Control Plane (`sumex-server`)
-Persistent Rust daemon listening on gRPC (`:50051`) and HTTP/MCP (`:8080`). Holds L2 CAS blobs, the SQLite WAL Action Cache, repository mirrors, `PolicyEngine`, the cron scheduler, the outbound GitHub ETag poller, and distributed worker scheduling.
+Persistent Rust daemon listening on gRPC (`:50051`) and HTTP/MCP (`:8080`). Holds L2 CAS blobs, the SQLite WAL Action Cache, bare repository mirrors, `PolicyEngine`, the cron scheduler, the outbound GitHub ETag poller, and distributed worker scheduling. Think of it as a stateful CI coordinator that stays warm between runs.
+
+### DAG (Directed Acyclic Graph)
+A dependency graph of pipeline steps (`nodes`) connected by `depends_on` requirements (`directed edges`) with no circular loops (`acyclic`). Modeling CI as a DAG lets Sumex run independent steps concurrently in topological waves, short-circuit downstream waves immediately on upstream failure, and slice execution cleanly by `--stage` or `--step` ([Why a DAG?](../explanation/why-these-technologies.md#2-why-a-dag-in-cicd--and-what-you-gain)).
 
 ### DAG Wave
-A parallel batch of pipeline steps grouped topologically by `depends_on` dependencies. Steps in wave $k$ run concurrently; downstream wave $k+1$ starts only if wave $k$ passes.
-
-### Diagnostic Distillation (`sumex-distill`)
-Log-compression pipeline that parses compiler/test output (`cargo`, `tsc`, `pytest`, `go`, `sarif`, generic fallback) into structured JSON diagnostics with file/line context snippets—shrinking payloads returned over MCP or TUI by `>80%–98%` while leaving full scrubbed raw logs intact in CAS.
-
-### `evalStep` (LLM-as-a-Judge)
-Optional pipeline verification gate (`evals: [evalStep(...)]`) evaluated after all DAG waves finish by calling an OpenAI-compatible `--eval-endpoint` with the patch diff, step summaries, and a natural-language rubric.
-
-### Exact CAS (`EXACT_CAS`)
-Control Plane L2 Action Cache hit where every file matching the step's `inputs` (and inherited upstream inputs if applicable), `workdir`, `command`, and allowlisted/static `env` has the exact same SHA-256 digest as a prior passing run, skipping execution in `0 ms` and restoring declared `step.outputs` files.
+A parallel batch of pipeline steps grouped topologically from `depends_on` dependencies (analogous to GitHub Actions `jobs.<id>.needs`). Steps in wave `k` execute concurrently; downstream wave `k+1` starts only when wave `k` passes.
 
 ### `extra_files` (`upsert` / `delete`)
-Array of structured file deltas accompanying `unified_diff` in `sumex run` / `sumex watch` and MCP `submit_patch`. Carries untracked, binary-exempt text files, deleted files, or executable file `mode` flags (e.g. `0o100755`) so brand-new local files are validated without `git add`.
+Array of structured file deltas accompanying `unified_diff` in `sumex run`, `sumex watch`, and MCP `submit_patch`. Carries untracked text files, deletions, or POSIX executable `mode` flags (e.g., `0o100755`) so brand-new local files are validated without running `git add`.
 
----
+### `gRPC`
+High-speed binary Remote Procedure Call protocol built over HTTP/2 and strongly typed Protobuf schemas (`proto/sumex/v1/*.proto`). Powers CLI-to-server submissions (`:50051`) and remote worker CAS transfers (`FetchBlobs`, `:50052`).
 
-## F–O
+### `OCC` (Optimistic Concurrency Control)
+Concurrency strategy that validates parallel batches optimistically assuming conflicts between changes are rare, pruning and retrying only when a real conflict or test failure occurs ([`SpeculativeMergeQueue`](#speculativemergequeue-occ)).
 
-### `FirecrackerRunner` (`--runner firecracker`)
-Hardware-virtualized Linux KVM microVM isolation backend restoring pre-warmed snapshot slots and executing commands over `AF_VSOCK` (`~52.6 ms` E2E, `4.4 ms` VM restore). Requires bare-metal or nested KVM (`/dev/kvm`), `vmlinux`, and `rootfs.ext4`.
-
-### Hybrid Spillover (`--runner hybrid` / "Tier 0")
-Execution mode combining fast local slots on `sumex-server` (**Tier 0**, controlled by `--local-slots`, `--local-vcpus`, and `--hybrid-local-backend`) with automatic overflow to remote Kubernetes/Docker **Pool A** `sumex-worker` nodes when local capacity is saturated.
-
-### `interface_inputs`
-Optional `StepInput` glob list scoping which upstream dependency files are eligible for `AST_EARLY_CUTOFF` (requires `depends_on`). When omitted on a downstream step, Sumex inherits all transitive `depends_on` step `inputs` into the downstream cache key; declaring `interface_inputs` isolates AST pruning cleanly to public API packages/crates.
-
-### `L1 CAS` (`L1CasStore`) vs. `L2 CAS`
-Sumex's two-level content-addressed blob storage:
-- **L2 CAS (`CasStore`):** Global store inside `sumex-server --data-dir` holding workspace file blobs, declared `step.outputs`, and raw/scrubbed logs by SHA-256 (pruned by periodic GC and `POST /admin/gc`).
-- **L1 CAS (`L1CasStore`):** Isolated local blob cache on each remote `sumex-worker` (typically Pod `emptyDir` or NVMe). Workers fetch only missing SHA-256 blobs over gRPC `FetchBlobs` (`99.97%` L1 hit rate on warm incremental runs).
-
-### `LocalIsolatedRunner` (`--runner local`)
-Default single-host runner executing steps directly inside an isolated materialized workspace with cleared host environment variables, process-group cleanup, and `timeout_ms` enforcement (no FUSE mount or KVM required; does not apply Linux namespaces or `cgroups v2` locally).
-
-### MCP (`submit_patch`, `get_run_status`, `get_distilled_diagnostics`, `get_finops`)
-Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`) letting AI coding agents validate diffs, poll run status, read compact failure diagnostics, and query convergence FinOps speculatively without shell access or Git branch commits.
-
-### Model C (Queue-Driven Horizontal Autoscaling)
-Autoscaling pattern in [RFC-002](../RFC-002-DISTRIBUTED-K8S.md) powered by `GET /cluster/status`, which exposes live `queued_steps`, `total_workers`, `total_slots`, and `in_flight_slots` for Kubernetes HPA or KEDA `ScaledObject` scaling of Pool A workers.
-
-### Opt-in TDD Gate (`--require-tests-on-src-change`)
-Optional policy check (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE=true`, disabled by default) flagging patches that modify production code under `src/` without adding or updating tests (`MISSING_TESTS_FOR_CODE_CHANGE`).
-
-### Outbound ETag Poller
-GitHub integration inside `sumex-server` that polls PRs, default-branch pushes, and `v*` release tags strictly outbound using `If-None-Match` ETags (`304 Not Modified` uses zero GitHub API rate-limit quota) and GitHub App RS256 JWTs—eliminating public inbound webhook endpoints.
-
-### `OverlayIsolatedRunner` (`--runner overlay`)
-Rootless fast-path runner using `fuse-overlayfs` Copy-on-Write mounts (`~8.4–9.4 ms` overhead) with automatic filtered-copy fallback when FUSE is unavailable (for example on macOS). Default Tier 0 backend under `--hybrid-local-backend`, while `sumex-server --runner` itself defaults to `local`.
-
----
-
-## P–W
-
-### `PolicyEngine`, `PolicyDecision` & `RiskLevel`
-Two-stage pre-execution guardrail evaluator grading patches across Stage 1 hard blocks/integrity rules (leaked secrets, `.sumex/` agent edits, *Test Integrity Delta*, opt-in TDD gate) and Stage 2 *Blast Radius*:
-- **`RiskLevel`:** `"LOW"`, `"MEDIUM"`, or `"HIGH"` (Stage 1 rules reach `"HIGH"`; Blast Radius alone caps at `"MEDIUM"`).
-- **`PolicyDecision`:** `"AUTO_MERGE"`, `"ALLOW"`, `"HUMAN_REVIEW_REQUIRED"`, or `"BLOCK"` (`BLOCKED_BY_POLICY` rejects before running any step).
-
-### Pool A (Warm Long-Lived Workers)
-Persistent `sumex-worker` nodes/Pods registered via gRPC (`--runner cluster` or `hybrid`). Uses a 64-virtual-node `ConsistentHashRing` per `repo_id` combined with least-loaded spillover and singleflight blob coalescing.
-
-### Pool B (Zero-Trust Ephemeral MicroVMs)
-Single-use `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox` with Kata Cloud Hypervisor runtime), claimed over HTTPS/TLS (`~23.6 ms` warm claim, `53.6–71.0 ms` E2E) for `HIGH`-risk diffs, `release` stages, `isolation: "ephemeral_vm"` steps, or `--runner k8s-sandbox`, then immediately deleted. *(Requires `--k8s-api-url` + `--k8s-warm-pool`; otherwise `cluster`/`hybrid` falls back to Pool A.)*
-
-### `SandboxWarmPool` & `SandboxClaim` (`kubernetes-sigs/agent-sandbox`)
-Kubernetes Custom Resources managing a pool of pre-booted, idle Kata microVM Pods (`SandboxWarmPool`) that `sumex-server` allocates atomically via a per-step `SandboxClaim` and deletes immediately after execution.
-
-### `SecretVault`
-**Redaction-only** Control Plane store reading `--secrets-file` JSON and `SUMEX_SECRET_<NAME>` env vars to scrub registered secrets and credential patterns (`[REDACTED_BY_SUMEX]`) before logs enter CAS, diagnostics, or GitHub Check Runs. `SecretVault` never injects variables into step processes.
-
-### SLSA v1.0 Provenance
-Unsigned content-addressed **in-toto v1 / SLSA Provenance v1.0** JSON statement stored in CAS (`provenance_cas_hash`) linking virtual workspace digests, `base_commit`, actor metadata, runner backend, and step log SHA-256 hashes.
+### `oxc` & `rquickjs`
+The two embedded Rust libraries powering `sumex-dsl`: **`oxc`** strips TypeScript types and rewrites imports in memory, and **`rquickjs`** embeds the lightweight QuickJS JavaScript engine inside `sumex-server` (`16 MiB` heap, `200 ms` timeout, zero host FS/network/env) so `.sumex/pipeline.ts` evaluates deterministically without Node.js, Bun, or Deno.
 
 ### Speculative Execution
-Used in Sumex for two complementary loops: (1) validating uncommitted human diffs or in-memory AI patches via `VirtualWorkspace` before creating commits/pushes, and (2) optimistic merge-queue validation (`SpeculativeMergeQueue`).
+Shifting verification left of `git commit` and ahead of serial PR merges via two loops ([Why Speculative CI/CD & Implementation](../explanation/why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it)):
+- **Loop 1 — Pre-commit / MCP patch speculation (`v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` materialize uncommitted `unified_diff` + `extra_files` inside `VirtualWorkspace`, run `PolicyEngine` + `.sumex/pipeline.ts`, and return distilled verdicts + unsigned `SLSA v1.0` JSON without mutating Git.
+- **Loop 2 — OCC merge-queue validation (`SpeculativeMergeQueue`):** Opt-in (`speculative_queue: true`) lane queue planning cumulative non-conflicting PR batches; `crates/sumex-core/src/merge_queue.rs` implements the `v0.2.0` state machine (`GET /queue`), while stacked `[P1+P2]` batch execution and Git auto-merge live in `#67`.
 
 ### `SpeculativeMergeQueue` (OCC)
-Opt-in (`speculative_queue: true`) Optimistic Concurrency Control merge queue state machine designed to inspect concurrent patches (`[P1]`, `[P1+P2]`, ...) in parallel virtual trees and flag touched-path conflicts (`GET /queue`). *(In `v0.2.0`, `sumex-server` tracks queue state and promotes queue-head passes while executing each submitted patch individually against its `base_commit`; stacked batch composition is on the [Roadmap](../explanation/roadmap.md).)*
+Opt-in (`speculative_queue: true`) Optimistic Concurrency Control merge-queue state machine (`crates/sumex-core/src/merge_queue.rs`) designed to plan stacked combinations (`[P1]`, `[P1+P2]`, ...) and detect path conflicts (`GET /queue`).
+- **`v0.2.0` boundary:** `merge_queue.rs` implements lane-scoped queueing, batch planning, and `passed_ready` out-of-order cascade promotion, while `SumexEngine` executes each submitted patch individually against its own `base_commit`, discards `plan_speculative_batches`, and does not compose `[P1+P2]` virtual trees or execute Git/GitHub merges yet (`#67` on the [Roadmap](../explanation/roadmap.md)).
 
 ### Stage
-Pipeline lifecycle selector (`"pre_pr"` default, `"post_merge"` / `"post_pr"` alias, `"release"`, `"scheduled"`, `"eval"`). Mirrors GitHub Actions triggers (`pull_request`, default-branch `push`, `v*` release tags, `schedule`) inside a single `.sumex/pipeline.ts`.
+Pipeline lifecycle selector (`"pre_pr"` default, `"post_merge"` / `"post_pr"` alias, `"release"`, `"scheduled"`, `"eval"`). Maps GitHub Actions triggers (`pull_request`, default-branch `push`, `v*` release tags, `schedule`) inside a single `.sumex/pipeline.ts`.
+
+### `sumex-dsl`
+In-memory TypeScript pipeline evaluator pairing `oxc` TypeScript-to-JavaScript transpilation with a deterministic, host-isolated `rquickjs` QuickJS sandbox (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout, `Math.random() -> 0`, `Date.now() -> 0`, zero filesystem/network/env APIs). Delivers Bazel Starlark-class determinism without Node.js, Bun, or Deno.
+
+### TUI (Terminal User Interface)
+Interactive terminal UI powered by `ratatui` and launched via `sumex run --tui` so developers can watch DAG waves, cache hits, and compact distilled errors live in the terminal.
+
+### `VirtualWorkspace` & `WorkspaceFileIndex`
+Ephemeral isolated working tree created per patch by extracting `git archive <base_commit>` via `CachedWorkspaceProvider` (falling back to filtered directory copy outside Git), applying `unified_diff` + `extra_files` under `cap-std` confinement (blocking `GIT binary patch` and symlink escapes), and indexing regular files by SHA-256 (`WorkspaceFileIndex`).
+- **`v0.2.0` scan behavior:** Performs an initial scan (pruning depth-1 `.git`, `target`, `node_modules`), updates deltas incrementally via `refresh_paths`, and re-scans after any DAG wave that executes a step live or restores cached `step.outputs`. See [Speculative Engine](../explanation/speculative-engine.md#2-virtual-workspaces-virtualworkspace--workspacefileindex).
+
+---
+
+## 2. Caching, AST Cutoff & Storage Tiers
+
+### Action Cache (`ActionCacheEntry`)
+Control Plane SQLite WAL table (`action_cache`) mapping `(repo_id, step_id, workdir, command, env, inputs/upstream digests)` to a prior passing result (`exit_code`, secret-scrubbed logs, distilled diagnostics, and declared `step.outputs` blob digests). Exact runs store a `sha256:...` row; AST-eligible runs store a second `ast_sha256:...` row. Unlike `actions/cache` tarballs, an Action Cache hit skips spawning the step completely (`0 ms`).
+
+### AST (Abstract Syntax Tree) & `tree-sitter`
+An **AST** is the structured tree representation a parser builds from source code—distinguishing public declarations (`pub fn`, `export interface`, parameter/return types) from comments, formatting, and private bodies. **`tree-sitter`** is a fast, multi-language incremental parser that builds ASTs in sub-milliseconds without running `rustc` or `tsc`, enabling `AST_EARLY_CUTOFF` ([What Is an AST?](../explanation/why-these-technologies.md#4-what-is-an-ast--and-why-use-ast-caching)).
+
+### AST Early Cutoff (`AST_EARLY_CUTOFF`)
+Semantic cache optimization computed via `tree-sitter` for Rust (`.rs`) and TypeScript/TSX (`.ts`, `.tsx`). Enabled on downstream steps (`depends_on`) via `ast_early_cutoff: { enabled: true }` and optional `interface_inputs`. Self-step `inputs` **always** hash exact file bytes; when all transitive upstream dependencies pass in the current run and only upstream comments, formatting, or private bodies changed while sorted upstream public `pub` / `export` signatures match a passing `ast_sha256:...` row, Sumex skips the downstream step in `0 ms`. Patterns whose public impact cannot be proven locally fall back automatically to exact byte hashing ([Caching & AST Early Cutoff](../explanation/caching-and-ast-cutoff.md#2-tree-sitter-ast-early-cutoff)).
+
+### CAS (Content-Addressed Storage)
+Storage architecture (the same core principle behind Git objects) where files, build outputs, and logs are stored and retrieved strictly by the SHA-256 hash of their byte contents (`CasStore` / `L1CasStore`). Provides automatic deduplication, integrity verification (`put_verified`), and immutable `0 ms` cache replay.
+
+### Exact CAS (`EXACT_CAS`)
+Control Plane L2 Action Cache hit where every file matching the step's `inputs` (plus inherited upstream `interface_inputs` or transitive `depends_on` `inputs`), `workdir`, `command`/`commands`, `outputs` globs, and static/allowlisted `env` matches a prior passing `sha256:...` key—skipping execution in `0 ms` and restoring declared `step.outputs` from L2 CAS.
+
+### `interface_inputs`
+Optional `StepInput` glob list scoping which upstream dependency files are eligible for `AST_EARLY_CUTOFF` (requires `depends_on`). When omitted on a downstream step, Sumex inherits all transitive `depends_on` step `inputs` and `interface_inputs` into the downstream cache key (even when `ast_early_cutoff` is disabled). Always pair `interface_inputs` with narrowed self-step `inputs` (otherwise default `["**/*"]` exact-hashes everything and disables AST cutoff).
+
+### `L1 CAS` (`L1CasStore`) vs. `L2 CAS`
+Sumex's two-level content-addressed blob storage, analogous to CPU L1/L2 caches:
+- **L2 CAS (`CasStore`):** Global store inside `sumex-server --data-dir` holding workspace file blobs, declared `step.outputs`, SLSA JSON statements, and raw/scrubbed logs by SHA-256 (pruned by periodic GC and `POST /admin/gc`).
+- **L1 CAS (`L1CasStore`):** Isolated Pod-local blob cache on each remote `sumex-worker` (`emptyDir` / NVMe). Workers fetch only missing SHA-256 blobs over gRPC `FetchBlobs` (`99.97%` L1 hit rate on warm incremental runs).
+
+### OCI `ImageVolume` (`KEP-4639`)
+Kubernetes `>= 1.31` volume source (`1.33+` beta) that mounts a container image or OCI artifact read-only directly into a Pod without creating an `RWX` PersistentVolumeClaim. Used by `kataPool.offlineCache.imageVolume` to distribute pre-hydrated Cargo dependency trees to node-local caches for air-gapped Pool B Kata microVMs ([Pool B Offline Caches](../how-to/kata-offline-cache.md)).
+
+### `ToolchainCacheLayout`
+Worker-side (and `--runner hybrid` Tier 0) persistent incremental compiler cache injection under `--toolchains-dir` (`GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS` `-Dmaven.repo.local=...`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`, and opt-in per-slot `CARGO_TARGET_DIR`). Eliminates cold dependency re-downloads while isolating each step's workspace. Not active on standalone `sumex-server --runner local`/`overlay` or inside Firecracker guests.
+
+### `SQLite WAL` (Write-Ahead Logging)
+Embedded single-file SQLite database mode allowing concurrent reads without locking readers out during writes (and zero external database process). Powers Sumex's Control Plane `action_cache`, persisted runs, and `/finops` metrics under `--data-dir`.
+
+---
+
+## 3. Execution Tiers, Workers & Kubernetes Isolation
+
+### `AF_VSOCK`
+Linux kernel virtio socket family allowing a host hypervisor (`FirecrackerRunner`) and guest VM to exchange byte streams directly without configuring virtual Ethernet NICs, IP routing, or TCP firewalls. Inside Sumex's Firecracker rootfs (`deploy/scripts/build-rootfs.sh`), guest `/init` listens on `VSOCK` port `5000` via `socat ... EXEC:'/bin/sh'`.
+
+### `ConsistentHashRing` & `fetch_lock` Coalescing
+Pool A cluster scheduling and transfer strategy: a 64-virtual-node SHA-256 consistent hash ring keyed by `repo_id` routes repeat runs back to warm affinity Pods (paired with least-loaded spillover `(oversized_penalty, load_milli, ring_rank)`), while a per-worker `fetch_lock` mutex serializes `L1CasStore` checks and `FetchBlobs` RPCs so overlapping cold workspace blobs download once (`1x` instead of `Nx`; disjoint fetches on the same worker wait behind the lock).
+
+### Copy-on-Write (`CoW`) & `fuse-overlayfs`
+Filesystem layering technique where reads come from a shared base workspace and writes go into a thin private scratch layer without duplicating unchanged files upfront. `fuse-overlayfs` lets unprivileged processes mount overlay layers in user space (`--runner overlay`, `~8.4 ms` overhead).
+
+### `FirecrackerRunner` (`--runner firecracker`)
+Hardware-virtualized Linux KVM microVM isolation backend restoring pre-warmed memory snapshot slots and executing commands over `AF_VSOCK` (`~52.6 ms` E2E, `~4.4 ms` VM restore). Requires `/dev/kvm`, `vmlinux`, and an ext4 `rootfs.ext4` (mounted read-only while workspaces run in `/tmp` tmpfs). In `v0.2.0`, uses fixed `1 vCPU` / `128 MiB` snapshot settings, sends base64-packed workspaces to guest `/bin/sh`, and does not forward `step.env_allowlist` or `ToolchainCacheLayout`.
+
+### Hybrid Spillover (`--runner hybrid` / "Tier 0")
+Execution mode combining fast local slots inside `sumex-server` (**Tier 0**, controlled by `--local-slots`, `--local-vcpus`, and `--hybrid-local-backend`, tracking slots and `vcpus` rather than `memory_mb`) with automatic overflow to remote Kubernetes/Docker **Pool A** `sumex-worker` nodes when local capacity is saturated.
+
+### Kata Containers & `kata-clh-runtime-rs`
+Open-source Kubernetes container runtime (`RuntimeClass`) that runs each Pod inside a lightweight **Cloud Hypervisor** hardware virtual machine instead of sharing the host Linux kernel—providing VM-level isolation inside standard Kubernetes Pod specs for **Pool B**.
+
+### KEDA (Kubernetes Event-Driven Autoscaling)
+Kubernetes autoscaling controller (`ScaledObject`) that scales worker Deployments off external queue metrics rather than reactive Pod CPU usage. Sumex's Helm chart uses KEDA to poll `GET /cluster/status` (`cluster.queued_steps`) for **Model C** burst scaling.
+
+### `LocalIsolatedRunner` (`--runner local`)
+Default single-host runner executing direct argv `command`/`commands` inside a confined workspace with empty-base env scrubbing, Unix process-group (`-pgid`) `SIGKILL` cleanup, and `timeout_ms` enforcement. Does **not** enforce Linux namespaces, Landlock, `seccomp-bpf`, or `cgroups v2` CPU/RAM limits in `v0.2.0`.
+
+### MicroVM (`Firecracker` & `Cloud Hypervisor`)
+A lightweight hardware-virtualized Linux KVM virtual machine running its own dedicated guest kernel without legacy PC emulation (no BIOS, PCI, or USB bloat). Delivers VM kernel isolation with `~4.4 ms` snapshot restore (`Firecracker`) or `~23.6 ms` pre-warmed Pod claim (`Kata` / `Cloud Hypervisor`) instead of `10–22 s` traditional VM boot ([What Is a MicroVM?](../explanation/why-these-technologies.md#5-why-risk-tiered-isolation-and-what-is-a-microvm)).
+
+### Model C (Queue-Driven Horizontal Autoscaling)
+Autoscaling pattern in [RFC-002](../RFC-002-DISTRIBUTED-K8S.md) using `GET /cluster/status` (`cluster.queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) to drive a KEDA `ScaledObject` so Pool A scales immediately on queued CI steps rather than waiting for reactive Pod CPU saturation.
+
+### `OverlayIsolatedRunner` (`--runner overlay`)
+Rootless fast-path runner combining `LocalIsolatedRunner`'s env/process isolation with `fuse-overlayfs` (or kernel overlay) Copy-on-Write workspace layering (`~8.4 ms` overhead) and automatic filtered-copy fallback on macOS or containers without FUSE. Like `local`, does not enforce Linux namespaces or `cgroups v2` in `v0.2.0`.
+
+### Pool A (Warm Long-Lived Workers)
+Plain-English role: **Persistent worker Pods/containers** registered via gRPC (`--runner cluster` or `hybrid`). Uses `ConsistentHashRing` repo affinity, L1 CAS delta sync, and `ToolchainCacheLayout` compiler caches for fast trusted or routine pre-PR builds.
+
+### Pool B (Zero-Trust Ephemeral MicroVMs)
+Plain-English role: **Single-use Kata microVM Pods** claimed per step over HTTP/TLS (`~23.6 ms` warm claim, `53.6–71.0 ms` E2E) via `kubernetes-sigs/agent-sandbox` for `HIGH`-risk diffs, `stage: "release"` builds, `isolation: "ephemeral_vm"` steps, or `--runner k8s-sandbox`, then immediately destroyed.
+- **Fallback warning:** Requires `--k8s-api-url` + `--k8s-warm-pool`; when omitted in `cluster`/`hybrid` mode, `HIGH`-risk, `release`, and `ephemeral_vm` steps silently fall back to Pool A (or Tier 0 local). Only `--runner k8s-sandbox` fails closed.
+
+### `SandboxTemplate`, `SandboxWarmPool` & `SandboxClaim` (`kubernetes-sigs/agent-sandbox`)
+Kubernetes Custom Resources (`extensions.agents.x-k8s.io/v1beta1`) that eliminate cold `4–7 s` Kata Pod boot times: `SandboxTemplate` defines the hardened Kata worker Pod + `Managed` `NetworkPolicy`; `SandboxWarmPool` keeps pre-booted idle microVM Pods ready; and `sumex-server` allocates one atomically per step via `SandboxClaim` and deletes it immediately after completion.
+
+---
+
+## 4. AI Agents, MCP, Distillation & FinOps
+
+### Agentic FinOps (`GET /finops` / `get_finops`)
+Persistent SQLite WAL and Prometheus telemetry tracking autonomous coding-agent convergence loops (`avg_convergence_loops`), `converged_sessions`, `abandoned_sessions`, `patch_to_feedback_ms`, cache hits (`EXACT_CAS` / `AST_EARLY_CUTOFF` / misses), `tokens_saved`, and `compute_vcpu_ms`.
+- **`v0.2.0` accounting notes:** `compute_vcpu_ms` multiplies `duration_ms` by declared DSL `resources.vcpus`; `tokens_saved` uses a 4-byte/token estimate; `abandoned_sessions` counts `session_id`s with no passing run yet (and GitHub PR/branch/cron runs also synthesize `session_id`s—see [AI Agents, Distillation & FinOps](../explanation/agent-workflows-distillation-finops.md#4-agentic-finops--telemetry-get-finops-metrics-otel)).
+
+### Diagnostic Distillation (`sumex-distill`)
+Log-compression pipeline stripping ANSI escapes and parsing compiler/test output (`cargo` JSON / `rustc`, `tsc`, `pytest`, `go`, OASIS `sarif`, `generic`, plus 8-line tail fallback) into compact JSON diagnostics (`>80%–98%` smaller than raw logs while leaving full scrubbed logs in L2 CAS). In `v0.2.0`, source snippets use a 4-line window and a 9-prefix line heuristic for `enclosing_symbol` (full `tree-sitter` context and `cargo test` panic parsing are tracked in `#68`).
+
+### `evalStep` (LLM-as-a-Judge)
+Optional post-DAG semantic evaluation gate (`evals: [evalStep(...)]`) calling an OpenAI-compatible `--eval-endpoint` (`/chat/completions`, `temperature: 0.0`) with the rubric, step summaries, and `unified_diff` (truncated at `8000` UTF-8 bytes; `extra_files` omitted in `v0.2.0`). Skipped when `--eval-endpoint` is not set.
+
+### MCP (`submit_patch`, `get_run_status`, `get_distilled_diagnostics`, `get_finops`)
+Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`, protocol `2025-03-26`) letting AI coding agents validate diffs, poll run status, read compact failure diagnostics, and query convergence FinOps speculatively without host shell access or Git branch commits.
 
 ### Sumex Agent Pack
 Distributable Apache-2.0 bundle of 5 CI/CD skills (`sumex-precommit-verify`, `sumex-pipeline-author`, `sumex-migrate-gha`, `sumex-triage-diagnostics`, `sumex-ops-and-runners`), the `sumex-ci-architect` subagent, and MCP client configs installed by `sumex init --agents`.
 
-### `Sumex CI` vs. `Sumex Policy`
-Decoupled GitHub Check Runs published per PR/push: `Sumex CI` reports execution outcomes and hard security blocks (`success` or `failure`), while `Sumex Policy` reports governance review requirements independently (`success`, `action_required`, or `failure`) so requiring `Sumex CI` never deadlocks human review.
+---
 
-### `sumex-dsl`
-In-memory TypeScript pipeline evaluator pairing `oxc` transpilation with a deterministic, host-isolated `rquickjs` sandbox (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout, zero filesystem/network/env APIs).
+## 5. Policy, Governance, Secrets & Supply Chain
+
+### Audit Ledger (`audit.jsonl` & `GET /audit/verify`)
+Append-only SHA-256 hash-chained ledger under `--data-dir/audit.jsonl` recording per-run policy verdicts, actor metadata, and run outcomes (`prev_hash` -> `entry_hash`, chained from `GENESIS_HASH` `sha256:0000...`). Verify end-to-end chain integrity at any time with `GET /audit/verify`.
+
+### Blast Radius
+Pre-execution risk heuristic scored before step dispatch from normalized touched file count and sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`): `min(files / 20, 0.6) + min(sensitive_hits * 0.25, 0.4)`. Scores `>= 0.5` elevate `"AUTO_MERGE"` patches to `"MEDIUM"` risk and `"HUMAN_REVIEW_REQUIRED"`, while Stage 1 violations (`"HIGH"` risk) trigger Pool B microVMs when configured.
+
+### `cap-std` (Capability-Based Filesystem Confinement)
+Rust filesystem library enforcing directory-handle confinement so operations cannot traverse outside a workspace root via `..`, Windows drive prefixes, or symlink escapes—used across `VirtualWorkspace`, `sumex-runner`, `sumex-worker`, and `sumex-distill`.
+
+### Opt-in TDD Gate (`--require-tests-on-src-change`)
+Optional policy check (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE=true`, disabled by default) flagging patches that modify production code under `src/` without adding or updating test files or inline tests (`MISSING_TESTS_FOR_CODE_CHANGE`).
+
+### `PolicyEngine`, `PolicyDecision` & `RiskLevel`
+Two-stage pre-execution guardrail evaluator grading patches across Stage 1 rules (leaked secrets, `GIT binary patch`, `.sumex/` agent trust separation, *Test Integrity Delta*, opt-in TDD gate) and Stage 2 *Blast Radius*:
+- **`RiskLevel`:** `"LOW"`, `"MEDIUM"`, or `"HIGH"` (Stage 1 rules reach `"HIGH"`; Blast Radius alone caps at `"MEDIUM"`).
+- **`PolicyDecision`:** `"AUTO_MERGE"` (eligibility verdict meaning low-risk/no human governance gate needed—Sumex `v0.2.0` does **not** automatically run `git merge`), `"HUMAN_REVIEW_REQUIRED"`, or `"BLOCK"` (`BLOCKED_BY_POLICY` rejects pre-dispatch). `"ALLOW"` is used only as a pre-evaluation queued placeholder.
+
+### Reward Hacking
+Failure mode in AI-assisted coding where an autonomous agent optimizes for a green CI check by deleting failing test assertions or adding suppression/ignore directives (`#[allow]`, `@ts-ignore`) rather than fixing the underlying defect. Blocked by `PolicyEngine`'s [`Test Integrity Delta`](#test-integrity-delta).
+
+### `SecretVault`
+**Redaction-only** Control Plane scrubber reading `--secrets-file` JSON and `SUMEX_SECRET_<NAME>` env vars (plus server auth/GitHub/eval/K8s tokens) to mask registered secret values and common token patterns (`[REDACTED_BY_SUMEX]`) before logs enter CAS, diagnostics, or GitHub Check Runs. Unlike HashiCorp Vault or GitHub Actions Secrets, `SecretVault` **never** injects variables into step processes.
+
+### `SARIF 2.1.0`
+OASIS Static Analysis Results Interchange Format—the standard JSON output produced by CodeQL, Semgrep, Trivy, and Uirapia. Parsed natively by `sumex-distill` (`distiller: "sarif"`) with rule templates, CWE/CVSS/EPSS/KEV metadata, and `codeFlows` stack traces.
+
+### SLSA v1.0 Provenance
+In `v0.2.0`, an **unsigned** content-addressed **in-toto v1 / SLSA Provenance v1.0** JSON statement stored in local L2 CAS (`provenance_cas_hash`) linking virtual workspace digests, `base_commit`, actor metadata, runner backend, and step log SHA-256 hashes. Cryptographic DSSE/Sigstore Cosign signing and provenance retrieval endpoints are tracked in [`#70`](https://github.com/fike/sumex/issues/70).
+
+### `Sumex CI` vs. `Sumex Policy`
+Decoupled GitHub Check Runs published per PR/push: `Sumex CI` reports execution outcomes and hard security blocks (`success` or `failure`), while `Sumex Policy` reports governance review requirements independently (`success`, `action_required`, or `failure`) so requiring `Sumex CI` in branch rulesets never deadlocks human review.
 
 ### `Test Integrity Delta`
-Pre-execution anti-reward-hacking check that escalates diffs removing test assertions/attributes or adding compiler/linter suppression or test-skip annotations to `"HUMAN_REVIEW_REQUIRED"` (masking strings/comments and exempting Rust `.expect()` calls).
-
-### `ToolchainCacheLayout`
-Worker-side persistent compiler cache injection (`GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS` `-Dmaven.repo.local=...`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`, and opt-in `CARGO_TARGET_DIR`) preventing cold container dependency re-downloads while isolating each step's workspace.
+Pre-execution anti-reward-hacking check (regex/lexer heuristic in `v0.2.0`, masking strings/comments and exempting Rust `.expect()`) that escalates diffs removing test assertions/attributes or deleting test files (`TEST_ASSERTIONS_REMOVED` -> `"HIGH"`) or adding compiler/linter suppression or test-skip annotations (`LINT_OR_TEST_SUPPRESSION_ADDED` -> at least `"MEDIUM"`) to `"HUMAN_REVIEW_REQUIRED"`.
 
 ### Trust Separation
-`PolicyEngine` rule analogous to `CODEOWNERS` protection on CI configs: any AI agent patch touching `.sumex/` automatically elevates risk to `"HIGH"` and sets `"HUMAN_REVIEW_REQUIRED"`.
+`PolicyEngine` rule analogous to `CODEOWNERS` protection on `.github/workflows/`: any AI agent or bot patch (`mcp`, `--github-bot-actor`, `[bot]`, `type=Bot`) touching `.sumex/` automatically elevates risk to `"HIGH"` and sets `"HUMAN_REVIEW_REQUIRED"` (`PIPELINE_MODIFIED_BY_AGENT`).
+
+---
+
+## 6. GitHub Integration & External Tools
+
+### Outbound ETag Poller
+GitHub integration inside `sumex-server` that polls PRs, default-branch pushes, and `v*` release tags strictly outbound using `If-None-Match` ETags (`304 Not Modified` responses do not count against GitHub API rate-limit quota) and GitHub App RS256 JWTs—eliminating public inbound webhook endpoints.
+
+### Two-Plane Hybrid CI/CD
+Sumex's operational pattern for combining fast self-hosted CI (`sumex-server` executing PRs, `post_merge` docs deploys, `release` verification, and `scheduled` scans via `.sumex/pipeline.ts`) with minimal GitHub-hosted OIDC workflows in `.github/workflows/` (such as CodeQL, OpenSSF Scorecard result publishing, multi-arch container signing, and `macos-15` smoke tests).
 
 ### Uirapia
-External open-source Rust application-security CLI (`uirapia scan .`) integrated into Sumex's own CI and benchmarks for sub-second SAST, secret scanning, reachable SCA, and container/Helm/IaC security checks.
-
-### `VirtualWorkspace` & `WorkspaceFileIndex`
-Ephemeral isolated working tree created per patch by extracting `git archive <base_commit>` into an OS temporary directory, applying `unified_diff` + `extra_files`, excluding `.git`/`target`/`node_modules`, and indexing regular files in a single pass by SHA-256 (`WorkspaceFileIndex`) for `EXACT_CAS` and `AST_EARLY_CUTOFF` keys.
+**Optional external** open-source Rust application-security CLI (`uirapia scan .`) used in Sumex's own CI gates and evaluated as the `sast-uirapia` job in the [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md) for sub-second SAST, secret scanning, reachable SCA, and container/Helm/IaC checks. Not bundled into or required by `sumex-server`.

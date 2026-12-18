@@ -30,7 +30,7 @@
   const titleEl = document.createElement("h1");
   titleEl.id = "sumex-zoom-title";
   titleEl.className = "sumex-zoom-title";
-  titleEl.textContent = "Benchmark Chart";
+  titleEl.textContent = "Diagram";
 
   const actions = document.createElement("div");
   actions.className = "sumex-zoom-actions";
@@ -92,7 +92,7 @@
   }
 
   function openImage(img, invoker) {
-    const label = (img.getAttribute("alt") || "Benchmark Chart").trim();
+    const label = (img.getAttribute("alt") || "Diagram").trim();
     titleEl.textContent = label;
     zoomImg.src = img.currentSrc || img.src;
     zoomImg.alt = label;
@@ -108,14 +108,14 @@
   for (const img of images) {
     if (img.closest("a, button, .sumex-chart-figure")) continue;
 
-    const label = (img.getAttribute("alt") || "Benchmark Chart").trim();
+    const label = (img.getAttribute("alt") || "Diagram").trim();
     const figure = document.createElement("figure");
     figure.className = "sumex-chart-figure";
 
     const trigger = document.createElement("button");
     trigger.type = "button";
     trigger.className = "sumex-chart-trigger";
-    trigger.setAttribute("aria-label", `Zoom chart: ${label}`);
+    trigger.setAttribute("aria-label", `Zoom figure: ${label}`);
 
     const caption = document.createElement("figcaption");
     caption.className = "sumex-chart-bar";

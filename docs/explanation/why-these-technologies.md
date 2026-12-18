@@ -1,0 +1,157 @@
+# Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, ASTs, Risk-Tiered Isolation & MicroVMs
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+Sumex adopts several tools and systems-engineering patterns that rarely appear together in conventional CI/CD platforms. Instead of inventing complexity for its own sake, each design choice solves a specific bottleneck in sub-second local feedback, autonomous AI-agent verification, and zero-trust pull-request isolation.
+
+This guide answers **why each technology is here**, **what it actually means in plain English**, and **what concrete gain you get** compared to traditional YAML pipelines and ephemeral cloud VMs.
+
+---
+
+## 1. Why Speculative CI/CD and How Sumex Implements It
+
+Traditional CI is **reactive**: checks start only *after* `git commit` and `git push`. That loop creates three concrete bottlenecks—especially when AI coding agents iterate autonomously:
+
+- **Noisy Git history & slow human/agent feedback:** Developers and coding agents either commit unverified edits ("fix typo", "retry lint") or wait minutes per push while full cloud VMs boot (`10–22 s` tax per job) and dump megabytes of raw logs back into the LLM context window.
+- **No pre-commit guardrails:** Secrets, missing tests, or unsafe edits to `.sumex/pipeline.ts` are discovered late instead of before a commit is even recorded.
+- **Serialized merge bottlenecks (`O(N * T)`):** When concurrent PRs target `main`, traditional merge queues re-test one PR at a time after each merge lands.
+
+Inspired by CPU speculative execution and database **Optimistic Concurrency Control (OCC)**, Sumex shifts verification **left of `git commit` and ahead of serial merges** across two complementary loops:
+
+![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](../assets/diagram-speculative-cicd.svg)
+
+### Loop 1: Pre-Commit & MCP Patch Speculation (Shipped in `v0.2.0`)
+
+1. **In-memory diff capture (zero Git mutation):** `sumex run` and `sumex watch` collect `git diff HEAD` plus `.gitignore`-aware untracked `extra_files` (enforcing `1 MiB` per file and `2 MiB` total payload caps, with SHA-256 change tracking in `watch`). AI agents send uncommitted `unified_diff` + `extra_files` directly via MCP `POST /mcp` (`submit_patch`). Nothing is committed, branched, or pushed.
+2. **Hermetic `VirtualWorkspace` materialization (`sumex-core`):** On `sumex-server`, `VirtualWorkspace` builds a clean, isolated copy of your repository at `<base_commit>` without modifying your working tree: `CachedWorkspaceProvider` (LRU capacity `4`) extracts `<base_commit>^{tree}` via `git archive --format=tar` + `tar -xf -` (with filtered directory copy fallback outside Git), applies `unified_diff` using `git apply --whitespace=nowarn`, and writes `extra_files` through confined `cap-std` directory handles (rejecting `GIT binary patch`, `..` traversal, and symlink escapes).
+3. **Policy gating, DAG execution & distilled verdict:** `sumex-dsl` evaluates `.sumex/pipeline.ts` inside `oxc` + `rquickjs`; `PolicyEngine` enforces secret blocking and workspace guardrails; `SumexEngine` skips cache-valid work in `0 ms` (`EXACT_CAS` / `AST_EARLY_CUTOFF`) or runs live steps in isolation tiers; `SecretVault` scrubs logs (`[REDACTED_BY_SUMEX]`); and `sumex-distill` emits token-compressed JSON plus unsigned `SLSA v1.0` JSON (`provenance_cas_hash`) and `audit.jsonl`.
+
+### Loop 2: Optimistic Concurrency Merge Queue (`SpeculativeMergeQueue`, Phased)
+
+When `speculative_queue: true` is enabled in `.sumex/pipeline.ts`, multiple PRs targeting the same `(repo_id, base_commit)` lane enter a speculative FIFO queue instead of waiting serially:
+
+- **Why OCC scales (`O(T + log N)`):** Using touched-path conflict detection (`has_path_conflict`), an OCC queue schedules cumulative batches (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently. If `P2` fails, clean neighbor batches (`P1`, or rebuilt `P1+P3`) do not throw away clean work, while out-of-order passes wait cleanly in `passed_ready` cascade order.
+
+| Capability | Status | Implemented vs. Remaining Boundary |
+| :--- | :--- | :--- |
+| **Loop 1: Pre-Commit / MCP Speculation** | **Shipped (`v0.2.0`)** | Full CLI (`run`/`watch`) & MCP `submit_patch`, `VirtualWorkspace`, DAG planning, `PolicyEngine`, `AST_EARLY_CUTOFF`, and distilled verdict |
+| **Loop 2a: OCC Queue State Machine** | **Shipped (`v0.2.0`)** | `crates/sumex-core/src/merge_queue.rs` implements `(repo_id, base_commit)` FIFO lanes, deduplication, `plan_speculative_batches`, `report_outcome` (`passed_ready` cascade & rejection resets), and `GET /queue` (`active`, `merged`, `rejected`) |
+| **Loop 2b: Stacked Batch Execution & Auto-Merge** | **Tracked in [`#67`](https://github.com/fike/sumex/issues/67) (`v0.3.0`)** | `SumexEngine` (`engine.rs`) currently evaluates each submitted patch individually against its own `base_commit`; composing stacked `[P1+P2]` virtual trees (`VirtualWorkspace::materialize_stack`), automatic downstream re-speculation on failure, and Git/GitHub merge execution for `AUTO_MERGE` land in `#67` |
+
+*(See [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md#4-two-speculative-modes-pre-commit-patching--speculativemergequeue-occ) for state-machine details.)*
+
+---
+
+## 2. Why a DAG in CI/CD — and What You Gain
+
+A **DAG (Directed Acyclic Graph)** models your CI pipeline as a graph of individual **steps (nodes)** connected by explicit **`depends_on` arrows (directed edges)** with **zero circular loops** (`DagSpec` rejects cycles statically before running anything).
+
+If you currently put `cargo fmt && cargo check && cargo clippy && cargo test` inside a single shell script—or wire coarse job matrices in YAML—switching to a fine-grained step DAG delivers four measurable gains:
+
+1. **Automatic Topological Wave Parallelism:** Steps with no unmet dependencies run concurrently in the same **DAG wave**. Your wait time becomes the **critical path** (the longest single chain) rather than the sum of every job running back to back.
+2. **Fail-Fast Short-Circuiting:** If Wave 1 (`check` or `fmt`) fails, Sumex stops before dispatching Wave 2 (`clippy`, `test-unit`) or Wave 3 (`test-e2e`), saving compute and giving developers or AI agents immediate root-cause diagnostics.
+3. **Granular `0 ms` Cache & Blast-Radius Boundaries:** When each step declares narrow `inputs` globs, editing `docs/` skips Rust compilation (`0 ms` `EXACT_CAS`), and editing a private function body inside a core library can skip downstream consumer suites (`0 ms` `AST_EARLY_CUTOFF`). A monolithic `ci.sh` script invalidates the *entire* pipeline on any one-line edit.
+4. **One Graph Sliced by Lifecycle or Target (`--stage`, `--step`):** The same `.sumex/pipeline.ts` DAG drives local `pre_pr` runs, `post_merge` site builds, `release` packaging, `scheduled` security audits, and targeted single-step loops (`sumex run --step clippy`) without maintaining separate pipeline files.
+
+![Why a DAG and What Is AST Caching: Parallel Waves and Syntax Tree Cutoff](../assets/diagram-why-dag-and-ast.svg)
+
+---
+
+## 3. Why Sandboxed TypeScript Instead of YAML?
+
+YAML was designed for static data serialization, not programmable CI logic. Once teams scale past three steps, YAML pipelines force engineers into "YAML programming":
+
+- **Silent typos and late failures:** Broken indentation, misspelled keys, or subtle string-interpolation bugs often surface only *after* `git commit && git push` when GitHub Actions rejects the workflow.
+- **No safe abstraction:** Sharing patterns across five microservices means copy-pasting blocks or relying on complex third-party Marketplace `uses:` actions.
+- **Shell injection via `${{ ... }}`:** Mixing YAML template expressions inside `run:` shell strings is one of the top sources of CI/CD supply-chain vulnerabilities (`Dangerous-Workflow`).
+
+At the same time, running an unrestricted `node pipeline.js` or `bash` script on a CI Control Plane is dangerous: an untrusted PR modifying `.sumex/pipeline.ts` could read host credentials, inspect files outside the workspace, or call external URLs during config parsing.
+
+**Sumex takes a third path—hermetic, sandboxed TypeScript (`oxc` + `rquickjs`):**
+
+| Dimension | Traditional YAML (`.github/workflows`) | Unconfined Node.js / Shell Config | Sumex Sandboxed TypeScript (`sumex-dsl`) |
+| :--- | :--- | :--- | :--- |
+| **Authoring & Refactoring** | No IDE type-checking; copy-paste heavy | Full IDE types, functions, loops | Full TypeScript autocomplete & helpers via optional `@sumex/sdk` |
+| **Runtime Dependencies** | GitHub YAML parser + Marketplace actions | Requires Node.js/Bun/Deno on every host | **Zero Node.js/Bun/Deno runtime** (`oxc` + embedded `rquickjs` in Rust) |
+| **Determinism** | Dynamic workflow expressions | Unbounded ambient clock, RNG, env, disk | **Starlark-class determinism** (`Math.random() -> 0`, `Date.now() -> 0`) |
+| **Untrusted PR Safety** | `${{ ... }}` shell injection risks | Full host FS/network/env access | **`16 MiB` heap, `512 KiB` stack, `200 ms` cap**, zero host FS/net/env, `@sumex/sdk` imports only |
+| **Step Execution** | Often wrapped in `sh -c` | Often spawns `child_process` shells | Explicit argument arrays (`command: string[]` / `commands: string[][]`, no `sh -c`) |
+
+*(See [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md#3-hermetic-typescript-pipelines-sumex-dsl-oxc--rquickjs) and [Pipeline DSL & `@sumex/sdk`](../reference/pipeline-sdk.md) for the complete schema.)*
+
+---
+
+## 4. What Is an AST — and Why Use AST Caching?
+
+An **AST (Abstract Syntax Tree)** is the structured tree representation a parser or compiler builds when reading source code. Instead of treating a `.rs` or `.ts` file as an opaque sequence of raw text bytes, an AST separates:
+
+- **External API structure:** `pub fn`, `export interface`, parameter types, return types, struct fields, and traits;
+- **Internal implementation details:** code comments, formatting, whitespace, and private function bodies `{ ... }`.
+
+**What is `tree-sitter`?** `tree-sitter` is an ultra-fast, multi-language incremental parser written in C/Rust (the same engine powering syntax highlighting and code navigation in GitHub, Zed, and Neovim). It builds an accurate syntax tree for Rust (`.rs`) and TypeScript/TSX (`.ts`, `.tsx`) files in sub-milliseconds *without invoking `rustc` or `tsc`*.
+
+### Why Byte Hashing Isn't Enough (`EXACT_CAS` vs. `AST_EARLY_CUTOFF`)
+
+Standard file caches (`EXACT_CAS`) compute a SHA-256 hash over **exact file bytes**. If you add one comment or refactor a private variable inside `core-lib`:
+
+1. Raw SHA-256 changes (`8f2a...` -> `3c41...`), so `core-test` **must re-run** to verify your internal logic still passes.
+2. Under byte-only caching, every downstream service (`app-test`, `api-test`) that `depends_on: ["core-test"]` *also* invalidates and re-runs its full test suite—even though no public function signature changed.
+
+With **`AST_EARLY_CUTOFF`**, once `core-test` passes, `sumex-core` parses `interface_inputs` (`core-lib`) with `tree-sitter`, strips comments and private bodies, sorts normalized public signatures, and hashes them (`ast_sha256:...`). When `app-test`'s own `inputs` match exact bytes and the upstream public signature matches a previous passing run, `app-test` skips in **`0 ms`**—cutting the CharlesCD TypeScript/Jest suite (`butler`) from `52.0 s` to `0.00 s`.
+
+And when static local inspection cannot prove safety (e.g., top-level Rust macros, `pub const fn`, or TypeScript exports missing explicit return types), `sumex-core` automatically falls back to exact whole-file SHA-256 hashing (`needs_exact`). See [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md#2-tree-sitter-ast-early-cutoff).
+
+---
+
+## 5. Why Risk-Tiered Isolation (and What Is a MicroVM)?
+
+Every CI platform wrestles with the **Isolation Trilemma**:
+
+1. **Speed (`< 10 ms` overhead):** Local processes and Copy-on-Write directories return feedback instantaneously.
+2. **Warm Incremental Caches:** Long-lived Pods preserve `L1 CAS` blobs, Go/Maven/npm caches, and `CARGO_TARGET_DIR`.
+3. **Zero-Trust Kernel Isolation:** Untrusted fork PRs or release builds must never share a Linux kernel with host secrets or other tenants.
+
+Running every keystroke inside a heavy cloud VM wastes `10–22 s` per job (`87%–96%` of total wall time on warm Go microservices in Sumex's benchmark), while running untrusted code on a shared host risks kernel escapes. **Risk-Tiered Isolation** resolves the trade-off dynamically per patch and step:
+
+- **Low-risk inner loops** (`pre_pr` with `LOW`/`MEDIUM` risk) run in **`4.4–8.4 ms`** via rootless `overlay` Copy-on-Write or warm **Pool A** container Pods.
+- **High-risk or sensitive work** (`HIGH` risk from `PolicyEngine`, `stage: "release"`, or `isolation: "ephemeral_vm"`) routes automatically to single-use hardware **MicroVMs** (**`Firecracker`** on bare-metal Linux or **Kata Containers Pool B** on Kubernetes).
+
+![Why Risk-Tiered Isolation: Processes, Containers, MicroVMs, and Cloud VMs](../assets/diagram-containers-vs-microvms.svg)
+
+### What Is a MicroVM (vs. Containers and Traditional VMs)?
+
+- **Container (`Docker` / standard Kubernetes Pod):** Isolates processes with Linux **namespaces** and **cgroups**, but **every container on a node shares the same Linux kernel**. One kernel exploit compromises the host.
+- **Traditional Cloud VM (`ubuntu-latest`):** Hardware-virtualized with its own Linux kernel, but emulates legacy PC hardware (BIOS, PCI/USB controllers, full guest OS services), taking `10–22 s` to boot and check out code.
+- **MicroVM (`Firecracker` / `Kata Cloud Hypervisor`):** Uses Linux **KVM** hardware virtualization and a **dedicated guest Linux kernel**—delivering real VM-grade kernel isolation—while stripping all legacy PC hardware down to minimal `virtio` devices. Combined with **memory snapshot restore** (`Firecracker`, `4.4 ms` VM restore / `52.6 ms` E2E) or pre-booted Pod pools (**Kata `SandboxWarmPool`**, `23.6 ms` claim / `53.6 ms` E2E), each untrusted step gets its own disposable VM and is destroyed right after completion.
+
+*(See [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md) for all six `--runner` backends and Pool B fallback boundaries.)*
+
+---
+
+## 6. Lesser-Known Building Blocks Used in Sumex (Plain-English Primer)
+
+If you encounter an unfamiliar Rust crate, Linux primitive, or Kubernetes CRD anywhere in the docs, use this quick reference:
+
+| Term / Tool | What It Is (Plain English) | Why Sumex Uses It |
+| :--- | :--- | :--- |
+| **Content-Addressed Storage (`CAS`)** | Storing files and outputs by the SHA-256 hash of their contents (the same core idea behind Git's object database) | Guarantees automatic deduplication, tamper verification (`put_verified`), and `0 ms` action replay across L2 (`sumex-server`) and L1 (`sumex-worker`) |
+| **`gRPC`** | High-speed binary Remote Procedure Call protocol over HTTP/2 using typed Protobuf schemas | Powers low-latency streaming between `sumex` CLI -> `sumex-server` (`:50051`) and remote worker blob transfers (`FetchBlobs`, `:50052`) |
+| **`OCC` (Optimistic Concurrency Control)** | Concurrency pattern that validates concurrent changes in parallel assuming conflicts are rare, rolling back only on real conflicts | Allows `SpeculativeMergeQueue` to batch compatible PRs instead of validating one PR at a time |
+| **`SQLite WAL`** | Embedded single-file database configured in Write-Ahead Logging mode for fast concurrent reads with zero external DB server | Stores `action_cache`, persisted runs, and `/finops` metrics inside `--data-dir` |
+| **Copy-on-Write (`OverlayFS` & `fuse-overlayfs`)** | Filesystem layering where reads come from a shared base tree and writes go to a thin private scratch layer without copying every file upfront | Isolates workspace edits in `~8.4 ms` (`--runner overlay`) without root privileges |
+| **`oxc` & `rquickjs`** | `oxc` is a high-speed Rust JavaScript/TypeScript parser/transpiler; `rquickjs` embeds the lightweight QuickJS engine into Rust | Evaluates `.sumex/pipeline.ts` safely in `16 MiB` / `200 ms` with zero Node.js installation |
+| **`AF_VSOCK`** | A Linux kernel socket family connecting a host hypervisor directly to a guest VM by `(CID, port)` without virtual NICs or TCP/IP | Lets `FirecrackerRunner` send steps and receive logs from a Firecracker microVM without configuring guest networking |
+| **Kata Containers & `agent-sandbox`** | Kata runs Kubernetes Pods inside Cloud Hypervisor microVMs; `kubernetes-sigs/agent-sandbox` adds `SandboxWarmPool` and `SandboxClaim` CRDs | Keeps idle Kata microVM Pods pre-booted so claiming a sterile VM takes `23.6 ms` instead of `4–7 s` |
+| **KEDA** | Kubernetes Event-Driven Autoscaling controller that scales Deployments from external metrics rather than CPU alone | Scales Pool A `sumex-worker` Pods from `0..N` directly off `GET /cluster/status` (`cluster.queued_steps`) |
+| **OCI `ImageVolume` (`KEP-4639`)** | Kubernetes `>= 1.31` (`1.33+` beta) feature mounting an immutable OCI container image read-only into a Pod | Distributes pre-hydrated Cargo dependencies to air-gapped Pool B Kata Pods without `ReadWriteMany` (`RWX`) storage |
+| **`cap-std`** | Rust standard-library replacement enforcing **capability-based** path access confined inside a specific directory handle | Prevents path traversal (`..`) and symlink escapes across `VirtualWorkspace`, workers, and diagnostic snippets |
+| **HTTP `ETag` / `304 Not Modified`** | Conditional HTTP polling header (`If-None-Match`) returning empty `304` when nothing changed | Lets `sumex-server` watch GitHub PRs and branches behind firewalls with zero inbound webhooks and zero idle rate-limit burn |
+| **`MCP` (Model Context Protocol)** | Open JSON-RPC protocol connecting AI coding tools (Claude Code, Cursor, Antigravity, Copilot) to structured external tools | Exposes `submit_patch`, `get_run_status`, `get_distilled_diagnostics`, and `get_finops` over `/mcp` without shell access |
+| **`SARIF 2.1.0`** | OASIS standard JSON format emitted by static security scanners (CodeQL, Semgrep, Trivy, Uirapia) | Parsed natively by `sumex-distill` (preserving CWE, reachability, EPSS, KEV, CVSS, and `codeFlows` stack traces) |
+| **`in-toto` / `SLSA v1.0`** | Supply-chain metadata format linking built artifacts to source commits, builders, and inputs | Recorded locally as unsigned JSON in L2 CAS (`provenance_cas_hash`) for auditability (`#70` tracks cryptographic signing) |
+| **`cargo-mutants` & `Uirapia`** | `cargo-mutants` injects deliberate bugs into Rust code to test if unit tests catch them; `Uirapia` is an external Rust AppSec scanner | Used in Sumex's own CI gates (`0` surviving mutants on `sumex-policy` / `sumex-core`) and the CharlesCD SAST benchmark (`Uirapia` is optional and external) |
+
+**Continue exploring:**
+- [From GitHub Actions to Sumex: Core Concepts](./from-ci-to-sumex.md) — Side-by-side mental-model map
+- [Quickstart: Install, Control Plane & Speculative TUI](../tutorials/quickstart.md) — Try `0 ms` CAS and AST hits locally in 10 minutes
+- [Glossary of Sumex Terms](../reference/glossary.md) — Complete thematic reference of all Sumex concepts

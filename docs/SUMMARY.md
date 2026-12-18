@@ -7,7 +7,16 @@
 # Start Here
 
 - [From GitHub Actions to Sumex: Core Concepts](explanation/from-ci-to-sumex.md)
+- [Why Speculative CI/CD, DAGs, TypeScript, ASTs & MicroVMs](explanation/why-these-technologies.md)
 - [Quickstart: Install, Control Plane & Speculative TUI](tutorials/quickstart.md)
+
+# Core Concepts & Architecture
+
+- [Speculative Engine, Virtual Workspaces & Hermetic DSL](explanation/speculative-engine.md)
+- [Caching, AST Early Cutoff & Shared-Nothing Sync](explanation/caching-and-ast-cutoff.md)
+- [Execution Tiers, Worker Pools & MicroVM Isolation](explanation/isolation-and-execution-tiers.md)
+- [AI Coding Agents, MCP, Diagnostic Distillation & FinOps](explanation/agent-workflows-distillation-finops.md)
+- [Guardrails, Trust Separation, SecretVault & SLSA Provenance](explanation/policy-and-security.md)
 
 # How-To Guides
 
@@ -21,19 +30,14 @@
 - [CLI, Control Plane, Worker & Policy Reference](reference/cli-server-api.md)
 - [Glossary of Sumex Terms](reference/glossary.md)
 
-# Explanation & Benchmarks
+# Benchmarks, Roadmap & RFCs
 
-- [Speculative Execution, AST Early Cutoff & Isolation Tiers](explanation/speculative-engine.md)
-- [Guardrails, Trust Separation, SecretVault & SLSA Provenance](explanation/policy-and-security.md)
-- [Project Roadmap & Maintenance Policy](explanation/roadmap.md)
 - [Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](BENCHMARK-CHARLESCD.md)
-
-# Architecture RFCs
-
+- [Project Roadmap & Maintenance Policy](explanation/roadmap.md)
 - [RFC-001: Agent-Native Speculative CI/CD Engine](RFC-001.md)
 - [RFC-002: Distributed Workers & Multi-Tier Kubernetes](RFC-002-DISTRIBUTED-K8S.md)
 
-# Security & Governance
+# Security & Maintainer Operations
 
 - [Security Threat Model (STRIDE)](security/threat-model.md)
 - [Security Assurance Case & Requirements](security/assurance-case.md)

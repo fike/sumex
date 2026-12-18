@@ -1,0 +1,92 @@
+# AI Coding Agents, MCP, Diagnostic Distillation & FinOps
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+Traditional CI/CD pipelines were built around human rhythms: edit code, commit, push a branch, wait 2–10 minutes, and read a 10,000-line raw ANSI (colored terminal) log. Autonomous coding agents (Claude Code, Cursor, Antigravity, Copilot, Codex) flip that profile completely:
+
+- An agent may iterate through 5–20 candidate patches per task.
+- Giving agents raw shell access or letting them push broken WIP commits pollutes Git history and wastes PR queues.
+- Returning tens of kilobytes of raw compiler warnings and test progress bars burns context tokens and degrades reasoning quality.
+
+Sumex treats AI coding agents as **first-class API clients**: patches are submitted in memory over **MCP**, failures are compressed by **`sumex-distill`**, optional LLM-as-a-Judge gates (`evalStep`) review intent after deterministic checks pass, and every iteration is tracked in **Agentic FinOps** telemetry.
+
+---
+
+## 1. Model Context Protocol (`/mcp`) & the Sumex Agent Pack
+
+**MCP (Model Context Protocol)** is the standard JSON-RPC protocol allowing AI coding clients to call external tools deterministically. `sumex-server` exposes a **Streamable HTTP/SSE (Server-Sent Events)** MCP server (`protocolVersion: "2025-03-26"`) at `POST /mcp` and `GET /mcp` (protected by `Authorization: Bearer <SUMEX_AUTH_TOKEN>` when `--auth-token` is set).
+
+Instead of instructing an agent to run arbitrary shell commands, the agent invokes four structured tools (full schemas in [CLI, Control Plane, Worker & Policy Reference](../reference/cli-server-api.md#42-exposed-mcp-tools-post-mcp)):
+
+1. **`submit_patch`:** Submits a candidate `unified_diff` plus untracked/deleted `extra_files` (`upsert` / `delete`, preserving POSIX executable `mode`) over `base_commit`. Sumex materializes a virtual workspace, enforces `PolicyEngine` (always tagging MCP calls with `actor.kind = "AGENT"` so `.sumex/` trust separation applies), runs the pipeline DAG, and returns structured step summaries, `provenance_cas_hash`, `eval_verdicts`, and inline diagnostics.
+2. **`get_run_status`:** Polls step states, cache hits (`EXACT_CAS`, `AST_EARLY_CUTOFF`), `patch_to_feedback_ms`, and policy decisions for a `run_id`.
+3. **`get_distilled_diagnostics`:** Fetches compact failure diagnostics filtered by optional `step_id` and bounded globally by `max_diagnostics` (default `10`, tracking dropped items via `truncated_count`).
+4. **`get_finops`:** Queries persistent SQLite agent convergence, abandonment, token-savings, and compute cost metrics (`?repo_id`, `?since_ms`).
+
+### Zero-Friction Client Setup (`sumex init --agents`)
+
+Running `sumex init --agents` installs the open-source **Sumex Agent Pack** alongside MCP configurations across Antigravity (`.agents/`), Claude Code (`.claude/`, `.mcp.json`), Cursor (`.cursor/`), VS Code (`.vscode/mcp.json`), and GitHub Copilot (`.github/agents/`). The pack includes 5 workflow skills (`sumex-precommit-verify`, `sumex-pipeline-author`, `sumex-migrate-gha`, `sumex-triage-diagnostics`, `sumex-ops-and-runners`) and the `sumex-ci-architect` subagent. See [Self-Hosted GitHub App CI/CD & AI Agent MCP Setup](../how-to/github-dogfood-agents.md#3-connect-ai-coding-agents-via-mcp--sumex-agent-pack).
+
+![AI Coding Agent Loop: MCP submit_patch, sumex-distill JSON, evalStep, and FinOps](../assets/diagram-agent-mcp-distill-finops.svg)
+
+---
+
+## 2. Diagnostic Distillation (`sumex-distill`)
+
+**Diagnostic distillation** separates *archival logs for humans* from *compact error payloads for agents and TUIs*:
+
+- Full secret-scrubbed stdout and stderr are always saved in L2 CAS and published to GitHub Check Runs (`Sumex CI / <step>`).
+- In parallel, `sumex-distill` strips ANSI CSI/OSC terminal color/cursor escape codes and parses build/test failures into compact JSON objects (`file`, `line`, `col`, `code`, `message`, `hint`, `ast_context`, `clean_stack_trace`), shrinking diagnostic payloads by **>80%–98%**.
+
+### Built-In Distillers (`v0.2.0` Behavior & Limits)
+
+Every step selects a preset via `distiller` (or `"auto"`, which probes structured formats from most specific to most generic):
+
+| Preset | What `v0.2.0` Actually Parses | Current Scope / Fallback Behavior |
+| :--- | :--- | :--- |
+| **`cargo`** | `cargo --message-format=json` compiler errors on **stdout** (extracting code, primary span, and first `help` hint), plus regex fallback for `rustc` text errors | Emits errors only (`warnings`/`notes` skipped in JSON mode); **`cargo test` panics** are not yet parsed natively and fall back to the 8-line tail (`#68`) |
+| **`tsc`** | Single-line classic `file(line,col): error TS####:` and `--pretty` `file:line:col - error TS####:` diagnostics | Indented multi-line TypeScript type mismatch details are omitted |
+| **`pytest`** | Pytest short tracebacks (`file.py:line: *Error` + up to 12 preceding `E   ` lines), `ruff`/`flake8`/`mypy` lints, and standard Python tracebacks | Standard tracebacks emit one entry per stack frame without populating `clean_stack_trace` |
+| **`go`** | Stateful `go test` output (`=== RUN`, `--- PASS/SKIP/FAIL` + buffered `file.go:line:` lines) and Go compiler errors | Non-failing test logs are discarded cleanly |
+| **`sarif`** | Embedded OASIS **SARIF 2.1.0** JSON (rules, `{0}` message templates, suppressions, URI traversal safety, CWE/reachability/EPSS/KEV/CVSS—standard security severity and exploitability—metadata, `logicalLocations`, and `codeFlows` up to 5 stack hops) | **Only** distiller that populates `clean_stack_trace`; valid 0-finding SARIF suppresses the tail fallback |
+| **`generic` / Tail** | Generic `file:line(:col)?: (error\|ERROR\|FAILED): msg`; if no parser matches, joins the last 8 non-empty lines (`" \| "`) | Guarantees agents always see concise failure context instead of silent empty errors |
+
+**Two important `v0.2.0` implementation notes:**
+- **Line-prefix enclosing symbol heuristic:** `extract_snippet` enforces workspace path containment (`canonicalize`), caps file reads at `2 MiB`, extracts a 4-line source window (`line - 2 ..= line + 1`), and identifies `ast_context.enclosing_symbol` by scanning backwards for 9 literal prefixes (`pub fn `, `fn `, `pub async fn `, `function `, `export function `, `def `, `async def `, `class `, `func `)—not full `tree-sitter` AST resolution yet (tracked in [`#68`](https://github.com/fike/sumex/issues/68)).
+- **Per-step cap & compression accounting:** `SumexEngine` caps stored diagnostics at `10` per failed step by default (further capped across steps by MCP `max_diagnostics`), and estimates `estimated_tokens_saved = raw_bytes.saturating_sub(distilled_bytes) / 4` (a 4-byte/token heuristic measured against pre-redaction report JSON).
+
+---
+
+## 3. LLM-as-a-Judge Pipeline Gates (`evalStep`)
+
+Traditional CI checks *syntax, types, and unit tests*—it cannot evaluate whether a patch adheres to an architectural guideline or avoids a subtle security anti-pattern described in prose. `evalStep(id, { depends_on, model_profile, rubric, blocking })` adds an optional **post-DAG semantic evaluation gate** after deterministic build/test steps finish.
+
+- **How it executes:** When `sumex-server` runs with `--eval-endpoint` (`SUMEX_EVAL_ENDPOINT`), `EvalClient` issues a `POST <endpoint>/chat/completions` request (`temperature: 0.0`, `10 s` connect / `60 s` request timeout, redirects disabled for SSRF—Server-Side Request Forgery—defense, `1 MiB` response cap, optional `--eval-api-key`) sending the rubric, `step_summary_json`, and `unified_diff`. If `model_profile` is blank or `"default-judge"`, it uses `--eval-model`.
+- **Blocking vs. advisory:** With `blocking: true`, a judge verdict of `passed: false` fails the overall run; otherwise the verdict is recorded under `eval_verdicts` on `GET /runs/{run_id}` and MCP `submit_patch`.
+- **Exact `v0.2.0` limits to keep in mind:**
+  1. **Silently skipped when unconfigured:** If `sumex-server` is started **without** `--eval-endpoint`, all `evals` gates (even `blocking: true`) are skipped.
+  2. **Diff truncation & `extra_files`:** `EvalClient` truncates `unified_diff` at `8000` UTF-8 bytes and does not yet forward untracked `extra_files` contents in the prompt.
+  3. **Targeted runs (`--step`):** Naming an eval ID directly in `target_steps` bypasses checking whether its `depends_on` steps passed in that run.
+
+---
+
+## 4. Agentic FinOps & Telemetry (`GET /finops`, `/metrics`, OTel)
+
+Just as cloud FinOps tracks infrastructure spend per workload, **Agentic FinOps** tracks the **cost, latency, cache leverage, and convergence efficiency** of automated patch loops across restarts in SQLite WAL (`runs` table) and Prometheus/OpenTelemetry:
+
+- **Convergence & abandonment:** Tracks how many iterations a `session_id` takes to reach its first passing run (`avg_convergence_loops`), `converged_sessions`, `abandoned_sessions`, and `abandonment_rate`.
+- **Feedback speed & cache leverage:** `avg_patch_to_feedback_ms`, `cache_hits_exact`, `cache_hits_ast`, and `cache_misses`.
+- **Compute & token savings:** `total_tokens_saved` and `total_compute_vcpu_ms`, aggregated globally and broken down by `by_repo` and `by_agent` (`(actor_id, model_name)`).
+
+### How `v0.2.0` Computes FinOps Metrics (Read Carefully)
+
+So operators interpret dashboards accurately without surprises:
+
+1. **`compute_vcpu_ms` is a DSL-hint estimate:** On each cache miss, Sumex accumulates `step.duration_ms.max(1) * step.resources.vcpus.max(1)`—using the declared `resources.vcpus` metadata in `.sumex/pipeline.ts` rather than OS hardware CPU counters.
+2. **`abandoned_sessions` means "not yet passed":** SQLite computes `abandoned_sessions = total_sessions - converged_sessions`. Any `session_id` whose runs have all failed or been blocked so far counts as abandoned at query time until a later run in that session passes.
+3. **Who populates `session_id`:** MCP clients pass `actor.session_id` explicitly; `sumex-server`'s GitHub poller and cron scheduler also synthesize `session_id` values (`gh-pr-<repo>#<n>`, `gh-branch-<repo>@<branch>`, `gh-tag-<repo>@<tag>`, `cron-<key>-<ts>`), while `sumex-cli` sends an empty `session_id`. Filter `/finops` or `get_finops` by `repo_id`, `since_ms`, or inspect `by_agent` when isolating autonomous agent sessions from GitHub PR/branch traffic.
+4. **OpenTelemetry & Prometheus exposition:** `GET /metrics` serves Prometheus `0.0.4` counters, histograms (`sumex.patch_to_feedback_ms`, `sumex.distillation_compression_ratio`, `sumex.agent_convergence_loops`), and persistent SQLite FinOps gauges (`max(in_memory, sqlite)`). Passing `--otlp-endpoint` additionally exports OpenTelemetry metrics periodically via OTLP (OpenTelemetry Protocol) HTTP/protobuf to `<endpoint>/v1/metrics`.
+
+**Continue the architecture spine:**
+- Previous: [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md)
+- Next: [Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md)

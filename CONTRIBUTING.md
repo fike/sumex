@@ -57,8 +57,8 @@ Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
   - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
   - `test-unit`: `cargo test --workspace --lib`
   - `test-e2e`: `cargo test --workspace --tests`
-  - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30` (0 surviving mutants, `AST_EARLY_CUTOFF` via scoped `interface_inputs`)
-  - `test-mutation-core-{0,1,2}`: `cargo mutants -p sumex-core --no-shuffle --shard {0,1,2}/3 -j 4 --timeout 30` (0 surviving mutants, `AST_EARLY_CUTOFF` via scoped `interface_inputs`)
+  - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30` (0 surviving mutants, scoped `EXACT_CAS` inheritance via `interface_inputs`)
+  - `test-mutation-core-{0,1,2}`: `cargo mutants -p sumex-core --no-shuffle --shard {0,1,2}/3 -j 4 --timeout 30` (0 surviving mutants, scoped `EXACT_CAS` inheritance via `interface_inputs`)
   - `test-mutation-diff`: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
   - `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
   - `sast-uirapia`: `uirapia scan .` (`0` findings `>= high`, zero hardcoded secrets/keys)

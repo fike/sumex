@@ -1,104 +1,81 @@
-# Speculative Execution, AST Early Cutoff & Isolation Tiers
+# Speculative Engine, Virtual Workspaces & Hermetic DSL
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Sumex replaces slow commit-push-boot cycles with stateful, content-addressed speculative execution designed for both human TDD workflows and autonomous AI agent loops. For an introduction mapping familiar GitHub Actions, GitLab CI, and Tekton concepts to Sumex, start with [From GitHub Actions to Sumex: Core Concepts](./from-ci-to-sumex.md).
-
-## Why Ephemeral VM CI Stalls Small Patches
-
-In controlled benchmarks on the polyglot CharlesCD monorepo, even warm `actions/cache` workflows on ephemeral cloud runners spent **87%–96%** of wall-clock latency on Go microservices waiting for VM provisioning, Git checkout, toolchain setup, and cache serialization rather than compiling or testing code.
-
-Instead of rebuilding clean environments from scratch on every patch iteration, Sumex persists a content-addressed execution graph and dispatches only the exact affected DAG waves.
+Sumex replaces slow commit-push-boot cycles with stateful, content-addressed speculative execution designed for both human TDD workflows and autonomous AI agent loops. This is Chapter 1 of the **Core Concepts & Architecture** spine—if you are coming from GitHub Actions, GitLab CI, or Tekton, start with [From GitHub Actions to Sumex: Core Concepts](./from-ci-to-sumex.md).
 
 ---
 
-## Core Engine Mechanics
+## 1. Why Ephemeral VM CI Stalls Small Patches
 
-### 1. Virtual Workspaces (`VirtualWorkspace`)
+In controlled benchmarks on the polyglot CharlesCD monorepo, even warm `actions/cache` workflows on ephemeral cloud runners spent **87%–96%** of wall-clock latency on Go microservices waiting for VM provisioning, Git checkout, toolchain setup, and cache serialization rather than compiling or testing code.
 
-For every submitted patch (`unified_diff` + `extra_files` over `base_commit`), Sumex extracts a clean snapshot via `git archive` into an isolated OS temporary directory, applies the diff (carrying over uncommitted `.sumex/pipeline.ts` updates when needed), and skips untracked build artifacts (`.git`, `target`, `node_modules`, `.sumex-data`). A single-pass index (`WorkspaceFileIndex`) computes SHA-256 digests of regular files in memory once per run without mutating the caller's working tree.
+Instead of rebuilding clean environments from scratch on every patch iteration, Sumex materializes a clean virtual snapshot over your base commit, evaluates `.sumex/pipeline.ts` deterministically inside a host-isolated JavaScript sandbox, and dispatches only affected DAG waves across content-addressed caches and tiered sandboxes.
 
-### 2. Four Storage & Cache Layers (`L2 CAS`, `L1 CAS`, `ToolchainCacheLayout`, `kataPool.offlineCache`)
+![VirtualWorkspace Materialization and Hermetic sumex-dsl Sandbox](../assets/diagram-virtual-workspace-dsl.svg)
 
-Sumex separates step-output replay (`0 ms` action caches) from warm compiler caches:
+---
 
-- **L2 Control Plane CAS & Action Cache (`--data-dir`):** Stores SHA-256 workspace blobs, scrubbed logs, declared `step.outputs` artifacts, and SQLite WAL action keys `(repo_id, step_id, workdir, command, env, matching digests)`. When an action cache key matches (`EXACT_CAS`), Sumex skips spawning the step (`0 ms`) and replays exit status, scrubbed logs, distilled diagnostics, and any declared `step.outputs` artifacts (falling back to live execution if an output blob was evicted by GC).
-- **L1 Worker Blob Cache (`L1CasStore`):** Used when an uncached step runs on a remote **Pool A** `sumex-worker` Pod. Rather than `git clone` or shared `ReadWriteMany` NFS/EFS volumes, each worker checks its isolated Pod `emptyDir`/NVMe store and fetches only missing SHA-256 delta blobs over gRPC (`FetchBlobs` with singleflight coalescing, achieving `4.4 ms` E2E and `99.97%` L1 hit rate on warm incremental runs).
-- **Compiler Caches (`ToolchainCacheLayout` & `kataPool.offlineCache`):** Undeclared incremental compiler directories (`GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`, and opt-in `--share-cargo-target`) live outside action caches on warm workers, while air-gapped Pool B Kata sandboxes mount read-only dependency caches via `kataPool.offlineCache`.
+## 2. Virtual Workspaces (`VirtualWorkspace` & `WorkspaceFileIndex`)
 
-| Storage Layer | Owner & Disk Location | Shared Across Runs? | Cleaned by `/admin/gc`? | Isolation Model |
-| :--- | :--- | :---: | :---: | :--- |
-| **L2 CAS & Action Cache** | `sumex-server` (`--data-dir`) | Yes (by SHA-256) | Yes (`--gc-max-age-secs`) | Immutable blobs + SQLite WAL |
-| **L1 CAS** | Remote `sumex-worker` (`--data-dir`) | Yes (per worker Pod) | No (worker Pod lifecycle) | SHA-256 verified on write + isolated workspace CoW/hardlink |
-| **`ToolchainCacheLayout`** | `sumex-worker` (`--toolchains-dir`) | Yes (Go/Maven/npm/Bun/`uv`/pip/Playwright default; Cargo opt-in) | No | Per-worker cache dirs; step working tree isolated |
-| **`kataPool.offlineCache`** | Kubernetes Pool B PVC / OCI `ImageVolume` | Read-only shared | No | Read-only mount into single-use microVMs |
+`VirtualWorkspace` solves a simple problem: how to run CI on your uncommitted diff inside a clean, isolated tree without touching a single file in your working directory. Every speculative submission—from `sumex run`, `sumex watch`, MCP `submit_patch`, or the GitHub PR poller—carries a `base_commit`, a `unified_diff`, and optional untracked/deleted `extra_files`.
 
-### 3. Tree-sitter AST Early Cutoff
+### Snapshot Materialization
 
-When `ast_early_cutoff` is enabled for `rust` or `typescript` on a downstream step (`depends_on`), Sumex enforces a strict soundness boundary between **self-step inputs** and **upstream dependency interfaces**:
+1. **Cached `git archive` extraction (`CachedWorkspaceProvider`):** Sumex maintains a process-global LRU (Least Recently Used) cache (default capacity `4`) keyed by `(canonical_repo, commit_oid)` (`commit_oid` is the Git commit SHA). On a miss, it resolves `<commit>^{tree}`, extracts `git archive --format=tar` via `tar -xf -` into a cached temporary tree, builds an initial `WorkspaceFileIndex`, and copies files into a fresh per-run `VirtualWorkspace` directory. On a cache hit, it clones both the cached tree and index directly.
+   - *Fallback outside Git:* If `base_commit` is empty, the repository is not a Git repository, or `git rev-parse <commit>^{commit}` fails, Sumex falls back to `copy_tree` of the working directory while pruning depth-1 `.git`, `target`, `node_modules`, and `.sumex-data`.
+2. **Diff & `extra_files` application under `cap-std`:** Sumex rejects `GIT binary patch` payloads, applies `unified_diff` with `git apply --whitespace=nowarn`, applies `extra_files` (`upsert` with POSIX mode masked to `0o777`, or `delete`) through `cap-std` confined handles while capturing preimages for `PolicyEngine`'s *Test Integrity Delta*, carries over uncommitted `.sumex/pipeline.ts` if absent from the archive/diff, and rejects absolute symlinks, `..` traversal, `.sumex/pipeline.ts` symlinks, or symlink chains exceeding 40 hops.
 
-- **Self-step `inputs` (always exact bytes):** Every file matching the executing step's own `inputs` globs is always hashed by exact SHA-256 bytes in both `EXACT_CAS` and `AST_EARLY_CUTOFF` keys (even if the same path also matches `interface_inputs` or an upstream step's `inputs`). Root steps with no `depends_on` or steps whose transitive dependencies did not pass in the current run never receive an `AST_EARLY_CUTOFF` key, so breaking an internal function body in a step's own inputs can never trigger a `0 ms` passing hit.
-- **Upstream `interface_inputs` (eligible for `AST_EARLY_CUTOFF`):** Files matched exclusively by `interface_inputs` (or by transitive `depends_on` steps' `inputs` when `interface_inputs` is omitted) are parsed with `tree-sitter` to extract and sort public API signatures:
-  - **Rust (`.rs`):** `pub fn`, `pub struct` / `enum` / `trait` / `type` / `const` / `static` / `union`, `pub use` re-exports, `pub mod` (recursing into inline modules), `#[macro_export] macro_rules!`, inherent `impl` `pub` methods/consts/types, and `impl Trait for Type` implementations (stripping function bodies and comments).
-  - **TypeScript & TSX (`.ts` & `.tsx` grammars):** `export` / `export default` functions, classes/abstract classes (retaining public/protected method and property signatures while stripping method/arrow bodies and skipping `private` / `#private` members), arrow-function and function-expression initializers, `export { ... } from ...` / `export * from ...` / `export * as ns from ...` re-exports, interfaces, type aliases, enums, and namespaces.
-- **Verification before skip:** If all transitive `depends_on` ancestors pass in earlier DAG waves, self-step `inputs` match exact bytes, and the sorted upstream AST signature key matches a previous passing run, Sumex serves `AST_EARLY_CUTOFF` in `0 ms` and restores any declared `step.outputs`. *(See the concrete 2-step example in [TypeScript Pipeline DSL & `@sumex/sdk`](../reference/pipeline-sdk.md#complete-example-inputs-vs-interface_inputs--ast_early_cutoff).)*
+### How `WorkspaceFileIndex` Hashing Actually Works (`v0.2.0`)
 
-| Layer | Cache Scope | Typical Latency | What Happens on Hit / Sync |
-| :--- | :--- | ---: | :--- |
-| **`EXACT_CAS`** | Control Plane L2 Action Cache | **0 ms** | Self inputs, upstream interface inputs, `workdir`, `command`, and `env` match SHA-256 digests; step skips and restores `outputs` |
-| **`AST_EARLY_CUTOFF`** | `tree-sitter` (`rust`, `typescript`) | **0 ms** | Self inputs match exact bytes, upstream dependencies passed, and sorted upstream `pub`/`export` signatures match a passing run; downstream step skips |
-| **Pool A `L1 CAS Delta Sync`** | Remote K8s Pod (`emptyDir` NVMe) | **4.4 ms** | On action cache miss, `sumex-worker` fetches only missing delta blobs via gRPC (`99.97%` L1 hit rate) |
+- **Initial scan + incremental delta refresh:** `WorkspaceFileIndex` computes regular-file SHA-256 digests and executable mode bits in memory, pruning depth-1 `.git`, `target`, and `node_modules` directories (note: nested `packages/*/node_modules` or `services/*/target` are not pruned at deeper levels). After applying `unified_diff` and `extra_files`, `refresh_paths` updates only changed paths unless diff header parsing was incomplete (in which case it performs a full rescan).
+- **Post-wave re-scan when outputs/steps run:** Whenever a DAG wave executes at least one step live or restores declared `step.outputs` artifacts from CAS, `SumexEngine` runs a fresh `WorkspaceFileIndex::scan` before evaluating downstream waves so downstream cache keys see newly materialized artifacts cleanly. *(When all waves hit cache without restoring outputs, no re-scan occurs.)*
+- **Memory note:** Regular files matched during indexing and declared `step.outputs` collection are read into memory via `std::fs::read` (lazy VFS/sparse materialization for `>100k`-file monorepos is tracked on the [Roadmap](./roadmap.md)).
 
-> [!NOTE]
-> **AST Language Scope:** Sound upstream-interface `AST_EARLY_CUTOFF` and full Rust/TypeScript/TSX extraction are active for `.rs`, `.ts`, and `.tsx`. Other languages (Python, Go, Java, Kotlin) fall back to exact SHA-256 byte hashing until polyglot `.scm` query packs ship (tracked on the [Roadmap](./roadmap.md)).
+---
 
-### 4. Two Speculative Modes: Pre-Commit Patching & `SpeculativeMergeQueue` (OCC)
+## 3. Hermetic TypeScript Pipelines (`sumex-dsl`: `oxc` + `rquickjs`)
 
-Sumex distinguishes pre-commit patch evaluation from merge-queue speculation:
+Sumex lets teams write typed, refactoring-friendly DAGs in `.sumex/pipeline.ts` **without installing Node.js, Bun, or Deno** on the Control Plane or workers.
 
-- **Pre-Commit Patch Speculation (default):** Validates local `sumex run` / `sumex watch` diffs or MCP `submit_patch` calls against a virtual workspace before creating any commit.
-- **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via `speculative_queue: true`):** Tracks concurrent queued patches (`enqueue`, conflict planning for `[P1]`, `[P1+P2]`, `[P1+P2+P3]`, and snapshot state exposed at `GET /queue`).
-  - **`v0.2.0` Runtime Boundary:** In `v0.2.0`, Sumex records queue state on `GET /queue` and promotes queue-head passes while executing each submitted patch individually against its own `base_commit` without composing stacked `[P1+P2]` virtual trees or executing Git/GitHub merges. Parallel stacked batch execution and out-of-order promotion are tracked on the [Roadmap](./roadmap.md).
+- **In-memory transpilation + QuickJS sandbox:** `sumex-dsl` parses and strips TypeScript types in memory using **`oxc`**, rewrites only `@sumex/sdk` imports to an aligned embedded SDK prelude (rejecting external imports, dynamic `import()`, `import.meta`, and re-exports), and evaluates the module inside **`rquickjs`**.
+- **Hard determinism & resource caps:** Evaluation is capped at a **`16 MiB` heap**, **`512 KiB` max stack**, and **`200 ms` wall-clock timeout**. Non-deterministic APIs are stubbed (`Math.random() -> 0`, `Date.now() -> 0`), and zero host filesystem, network, process, or environment APIs are exposed—delivering Starlark-class determinism in familiar TypeScript.
+- **DAG planning (`depends_on` & `parallel(...)`):** `DagSpec` groups steps into topological waves from `depends_on` dependencies. Steps in wave `k` execute concurrently; wave `k+1` runs only if wave `k` succeeds. *(Note: `parallel([...])` in `@sumex/sdk` is a readability grouping helper returning the array unchanged—remember to spread it with `...parallel([...])` inside `steps: [...]`.)*
+- **Shell-free `command` / `commands` vs. `sumex import-gha`:** Native Sumex steps execute `command: string[]` or sequential `commands: string[][]` directly via `execve` argument arrays without `sh -c`. When migrating existing YAML workflows with `sumex import-gha`, imported `run:` shell scripts are wrapped in `sh -ec` (or `bash -eo pipefail -c`) so multi-line scripts continue working immediately until you refactor them into direct argument vectors.
 
-### 5. Structured Diagnostic Distillation (`sumex-distill`)
-
-Full secret-scrubbed stdout and stderr are always saved in CAS and published to GitHub Check Runs. Additionally, `sumex-distill` parses compiler and test output (`cargo` JSON / `rustc` text, `tsc`, `pytest`, `go`, `sarif`, and generic `file:line` fallback, plus an 8-line non-empty tail fallback) into compact JSON diagnostics (capped at `10` per step by default and bounded by MCP `max_diagnostics`), reducing payload sizes returned over MCP and TUI by **>80%–98%**.
+Full DSL schema details live in [TypeScript Pipeline DSL & `@sumex/sdk`](../reference/pipeline-sdk.md).
 
 > [!NOTE]
-> **`v0.2.0` Context Heuristic:** Failure snippets attach a 4-line workspace-contained source window (`line - 2 ..= line + 1`) and populate `enclosing_symbol` via a **line-prefix heuristic** (`pub fn `, `fn `, `pub async fn `, `function `, `export function `, `def `, `async def `, `class `, `func `) rather than `tree-sitter` AST resolution. Native `cargo test` panic parsing, Jest/Vitest, JUnit/Maven/Gradle, `tree-sitter` symbol context, and explicit token budgets are tracked on the [Roadmap](./roadmap.md).
+> **Why Sandboxed TypeScript & Why a DAG?**
+> - **Why TypeScript instead of YAML:** YAML encourages copy-paste sprawl, lacks static IDE type-checking, and breeds shell-injection bugs via stringly-typed `${{ ... }}` interpolation. Running `sumex-dsl` inside `oxc` + `rquickjs` keeps TypeScript authoring ergonomics while guaranteeing Starlark-class determinism and hermetic security with **zero Node.js runtime**.
+> - **Why a DAG instead of a linear script:** Grouping steps into topological waves via `depends_on` reduces wait time from the *sum* of all jobs to the *critical path*, fails fast when upstream waves break, and lets `EXACT_CAS` / `AST_EARLY_CUTOFF` prune unaffected subgraphs in `0 ms`.
+>
+> See [Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, ASTs, Risk-Tiered Isolation & MicroVMs](./why-these-technologies.md) for concrete comparisons.
 
-### 6. Tiered Execution & Runner Selection (`--runner` Modes)
+---
 
-Sumex maps risk, blast radius, and pipeline stage to six explicit `--runner` modes on `sumex-server`:
+## 4. Two Speculative Modes: Pre-Commit Patching & `SpeculativeMergeQueue` (OCC)
 
-| Execution Mode / Tier | CLI / Flag Mapping | Typical Latency | Primary Use Case |
-| :--- | :--- | ---: | :--- |
-| **`LocalIsolatedRunner`** | `--runner local` | Minimal overhead | Sanitized env, process-group teardown, and `timeout_ms` inside materialized workspace (containerized Control Plane / fallback) |
-| **`OverlayIsolatedRunner`** | `--runner overlay` | **8.4–9.4 ms** E2E | Rootless `fuse-overlayfs` / kernel `overlay` Copy-on-Write workspace layer (filtered-copy fallback on macOS/no-FUSE) |
-| **`FirecrackerRunner`** | `--runner firecracker` | **52.6 ms** E2E (`4.4 ms` restore) | Hardware KVM microVM snapshot slot pool (`AF_VSOCK`) on bare-metal Linux |
-| **Hybrid Spillover ("Tier 0" + Pool A)** | `--runner hybrid` | Local fast path + Pool A spillover | Uses `--local-slots` / `--local-vcpus` on host first, spilling overflow waves to remote **Pool A** workers |
-| **Pool A — Warm Remote Workers** | `--runner cluster` (with `sumex-worker`) | **4.4 ms** L1 sync (`0 ms` boot) | Long-lived Pods with `ConsistentHashRing` repo affinity, least-loaded spillover, `ToolchainCacheLayout`, and HPA/KEDA (`Model C`) |
-| **Pool B — Kata MicroVMs (`SandboxWarmPool`)** | `--runner k8s-sandbox` (or `hybrid` / `cluster` with `--k8s-warm-pool`) | **53.6–71.0 ms** E2E (`23.6 ms` claim) | Single-use zero-trust ephemeral Cloud Hypervisor microVM Pods via `kubernetes-sigs/agent-sandbox` |
+*(New to speculative execution in CI/CD? See [Why Speculative CI/CD and How Sumex Implements It](./why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it).)*
 
-#### Choosing a `--runner` Topology
+Sumex uses "speculative" in two complementary loops:
 
-| Environment & Threat Model | Server `--runner` | Worker `--runner` | Pool B Kata? |
-| :--- | :--- | :--- | :--- |
-| macOS / Windows WSL developer laptop | `overlay` (auto copy fallback) or `local` | — | No |
-| Linux developer laptop / single trusted CI VM | `overlay` | — | No |
-| Single Linux VM running untrusted PRs | `firecracker` (`/dev/kvm`) | — | No (uses Firecracker VMs) |
-| Bursty local dev host + Kubernetes workers | `hybrid` | `overlay` or `local` | Optional (`--k8s-api-url` + `--k8s-warm-pool`) |
-| Kubernetes trusted cluster | `cluster` | `local` | Optional |
-| Kubernetes untrusted multi-tenant / PRs | `cluster` | `local` | **Yes (`--k8s-api-url` + `--k8s-warm-pool`)** |
-| Dedicated ephemeral Kata-only Kubernetes cluster | `k8s-sandbox` | Passive Pool B (`local`) | **Required** |
+![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](../assets/diagram-speculative-cicd.svg)
 
-> [!IMPORTANT]
-> **`Local`, `Overlay`, and Pool B Fallback Boundaries:** In `v0.2.0`, `--runner local` and `--runner overlay` enforce empty-base environment scrubbing (exposing only minimal defaults, `ToolchainCacheLayout` dirs, non-denied static `step.env`, and `step.env_allowlist`), process-group `SIGKILL` cleanup, per-step `timeout_ms`, workspace path containment, and (for `overlay`) workspace Copy-on-Write isolation. They run directly on the host/worker OS **without** Linux namespaces, Landlock, `seccomp-bpf`, or `cgroups v2` CPU/memory enforcement (`step.resources.vcpus` and `memory_mb` are not enforced locally). Untrusted workloads requiring kernel or hypervisor isolation must use `FirecrackerRunner` (`--runner firecracker`) or Kata **Pool B** (`--k8s-sandbox`, or `cluster`/`hybrid` with `--k8s-api-url` and `--k8s-warm-pool` verified in startup logs—when Pool B is **not** configured, `ephemeral_vm`, `release`, and `"HIGH"`-risk steps silently fall back to Pool A/Tier 0). See [Security Assurance Case](../security/assurance-case.md) and the [Glossary](../reference/glossary.md).
+1. **Pre-Commit Patch Speculation (active by default in `v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` evaluate *what would happen if a diff were merged* inside an isolated `VirtualWorkspace` without creating any Git commit, branch, or push.
+2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via `speculative_queue: true`):**
+   - *Design goal:* Traditional merge queues validate queued PRs serially (`O(N * T)`). An OCC merge queue inspects touched paths across concurrent PRs on the same `(repo_id, base_commit)` lane (`[P1]`, `[P1+P2]`, `[P1..Pk]`) and validates stacked virtual trees concurrently so compatible PRs finish in `O(T + log N)`.
+   - **`v0.2.0` Runtime Boundary:** In `crates/sumex-core/src/merge_queue.rs`, `SpeculativeMergeQueue` already implements the lane-scoped queue state machine—including deduplication, `plan_speculative_batches`, `passed_ready` out-of-order cascade tracking, and rejection resets—exposed via `GET /queue`. In `crates/sumex-server/src/engine.rs`, however, `SumexEngine` executes each submitted patch **individually against its own `base_commit`** (discarding the returned `SpeculativeBatch` plan without composing stacked `[P1+P2]` virtual trees, re-running downstream invalidated items, or executing Git/GitHub merges). Full stacked batch composition, automatic re-speculation on mid-queue failure, and an opt-in merge executor are tracked in [`#67`](https://github.com/fike/sumex/issues/67) on the [Roadmap](./roadmap.md).
 
-> [!NOTE]
-> Review full empirical telemetry in [Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](../BENCHMARK-CHARLESCD.md), cluster scheduling telemetry in [RFC-002: Distributed Workers & Multi-Tier Kubernetes](../RFC-002-DISTRIBUTED-K8S.md), and upcoming milestones on the [Roadmap](./roadmap.md).
+| Loop / Component | `v0.2.0` Implementation | Tracked Future Work (`#67` / `v0.3.0`) |
+| :--- | :--- | :--- |
+| **Loop 1: Pre-Commit & MCP** | **Shipped:** `sumex run` / `watch` + MCP `submit_patch` -> `VirtualWorkspace` -> DAG + `PolicyEngine` + `AST_EARLY_CUTOFF` + SLSA JSON | — |
+| **Loop 2: `SpeculativeMergeQueue` Core** | **Shipped:** `(repo_id, base_commit)` FIFO lanes, deduplication, `plan_speculative_batches`, `passed_ready` cascade, `GET /queue` | — |
+| **Loop 2: `SumexEngine` & Git Merge** | Runs each PR individually on its own `base_commit` and updates queue state | Stacked `[P1+P2]` tree composition, auto re-speculation on failure, opt-in Git/GitHub merge executor |
 
-## Control Plane Topology & Subsystems
+---
+
+## 5. Control Plane Architecture & Companion Chapters
 
 ```text
   Human / Agent (IDE, MCP Client, CLI/TUI, GitHub PR)
@@ -112,7 +89,7 @@ Sumex maps risk, blast radius, and pipeline stage to six explicit `--runner` mod
            │  sumex-server │  + remote sumex-worker (:50052, Pool A / Pool B Kata)
            ├───────────────┤
            │ sumex-policy  │  Secrets hard-block, `.sumex/` trust separation,
-           │               │  Test Integrity Delta, SecretVault (redaction), SLSA v1.0, Audit Chain
+           │               │  Test Integrity Delta, SecretVault (redaction), SLSA v1.0 JSON, Audit Chain
            │ sumex-dsl     │  `oxc` TS->JS + `rquickjs` sandbox (16 MiB, 512 KiB stack, 200ms)
            │ sumex-core    │  DAG planner, L2 CAS (SQLite WAL + SHA-256), `tree-sitter`
            │               │  AST Early Cutoff, VirtualWorkspace, OCC Merge Queue state
@@ -121,4 +98,16 @@ Sumex maps risk, blast radius, and pipeline stage to six explicit `--runner` mod
            └───────────────┘
 ```
 
+Read the remaining chapters of the **Core Concepts & Architecture** spine to understand each subsystem in detail:
+
+| Chapter | What It Explains |
+| :--- | :--- |
+| **[Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md)** | `EXACT_CAS`, `tree-sitter` `AST_EARLY_CUTOFF` soundness & fallbacks, `L1CasStore` + `fetch_lock`, and `ToolchainCacheLayout` |
+| **[Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md)** | Decoding `Tier 0`, `Pool A`, `Pool B`, `Model C`; `local`/`overlay`/`firecracker`/`cluster`/`hybrid`/`k8s-sandbox` & fallback boundaries |
+| **[AI Coding Agents, MCP, Distillation & FinOps](./agent-workflows-distillation-finops.md)** | `/mcp` tools, `sumex-distill` parsers & heuristics, `evalStep`, and persistent `/finops` / `/metrics` accounting |
+| **[Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md)** | Two-stage `PolicyEngine`, Blast Radius, redaction-only `SecretVault`, unsigned SLSA v1.0 JSON, and `audit.jsonl` |
+
 *(Contributor crate map and development rules live in [`crates/AGENTS.md`](https://github.com/fike/sumex/blob/main/crates/AGENTS.md).)*
+
+**Continue the architecture spine:**
+- Next: [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md)

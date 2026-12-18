@@ -1,0 +1,139 @@
+# Execution Tiers, Worker Pools & MicroVM Isolation
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+CI/CD teams face a built-in tension between **developer speed** and **zero-trust security**:
+
+- Waiting 15–30 seconds to provision a clean virtual machine on every local typo slows down TDD and autonomous AI coding loops.
+- Running untrusted third-party pull requests or production release builds directly on a shared host process risks lateral movement, leaked host tokens, or noisy-neighbor interference.
+
+Sumex lets a single `.sumex/pipeline.ts` span both ends of that spectrum—from **`4.4–8.4 ms`** Copy-on-Write or warm container execution on trusted inner loops to **`~53 ms`** single-use hardware-virtualized microVMs (`Firecracker` or Kubernetes `Kata Containers`) for `HIGH`-risk diffs and `release` builds.
+
+### Why Risk-Tiered Isolation (and What Is a MicroVM)?
+
+Instead of choosing between a **10–22 second cloud VM tax on every keystroke** or **running untrusted fork PRs on a shared host kernel**, **Risk-Tiered Isolation** routes each step according to trust and lifecycle stage: routine `pre_pr` steps stay on fast Copy-on-Write or warm container Pods (`Pool A`), while `HIGH`-risk diffs, `release` builds, and `isolation: "ephemeral_vm"` steps route into **MicroVMs**—lightweight KVM hardware virtual machines (`Firecracker` or `Kata Cloud Hypervisor`) that give every step a dedicated Linux kernel without full PC BIOS/PCI boot overhead. *(See [Why Risk-Tiered Isolation & What Is a MicroVM?](./why-these-technologies.md#5-why-risk-tiered-isolation-and-what-is-a-microvm).)*
+
+![Why Risk-Tiered Isolation: Processes, Containers, MicroVMs, and Cloud VMs](../assets/diagram-containers-vs-microvms.svg)
+
+If you are coming from GitHub Actions, GitLab CI, or Tekton, first read the naming decoder below so internal architectural terms (`Tier 0`, `Pool A`, `Pool B`, `Model C`) map immediately to concrete infrastructure.
+
+---
+
+## 1. Plain-English Naming Guide (Decoding `RFC-002` Terms)
+
+Sumex's architecture documents and Helm values use short labels from [RFC-002](../RFC-002-DISTRIBUTED-K8S.md) alongside Rust runner type names:
+
+| Documentation / RFC Term | Plain-English Meaning | `--runner` / Config Mapping |
+| :--- | :--- | :--- |
+| **`LocalIsolatedRunner`** | Direct child process with scrubbed env, process-group kill, and timeout | `sumex-server --runner local` |
+| **`OverlayIsolatedRunner`** | Same as `local`, plus `fuse-overlayfs` / kernel Copy-on-Write filesystem layering | `sumex-server --runner overlay` |
+| **`FirecrackerRunner`** | Hardware KVM microVM restored from snapshot over `AF_VSOCK` (Linux bare-metal/nested KVM) | `sumex-server --runner firecracker` (or on `sumex-worker`) |
+| **Tier 0 (Local Spillover)** | Fast execution slots directly inside `sumex-server` before overflowing to remote workers | `sumex-server --runner hybrid` (`--local-slots`, `--local-vcpus`) |
+| **Pool A (`RemoteWorkerPoolRunner`)** | Persistent, long-lived `sumex-worker` Pods with warm local L1 CAS and compiler caches | `sumex-server --runner cluster` (or spillover from `hybrid`) |
+| **Pool B (`K8sSandboxPoolRunner`)** | Single-use ephemeral Kubernetes Kata microVM Pods claimed from a pre-warmed pool | `--runner k8s-sandbox`, or `cluster`/`hybrid` + `--k8s-warm-pool` |
+| **Model C (Autoscaling)** | Horizontal autoscaling driven by live queued step count (`GET /cluster/status`) via KEDA | `workerPool.autoscaling.keda.enabled=true` in Helm |
+
+---
+
+## 2. Single-Host Execution Backends (`local`, `overlay`, `firecracker`)
+
+### `local` and `overlay` (Sub-10 ms Developer & Trusted-CI Isolation)
+
+Both `LocalIsolatedRunner` (`--runner local`) and `OverlayIsolatedRunner` (`--runner overlay`) are built for **sub-second local iteration and single-tenant trusted CI**:
+
+- **What they enforce:**
+  1. **Empty-base environment scrubbing (`env_clear()`):** Exposes only minimal OS defaults (`PATH`, `HOME`, `USER`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`), optional `ToolchainCacheLayout` dirs, non-denied static `step.env`, and explicit `step.env_allowlist` variables (stripping all `SecretVault`, `GITHUB_TOKEN`, `AWS_*`, `SUMEX_*`, `LD_*`, and `DYLD_*` variables).
+  2. **Workspace path containment:** Validates relative `workdir`, `inputs`, and `outputs` via `cap-std` / path canonicalization (resolving real paths so `../` or symlinks cannot escape).
+  3. **Process-group teardown & timeout:** Launches steps in their own Unix process group (`pgid`) with `stdin` closed, `16 MiB` per-stream output bounds, shared `resources.timeout_ms` enforcement across `command`/`commands`, and `-pgid` `SIGKILL` cleanup (so child or background processes never leak after a timeout).
+  4. **Copy-on-Write workspace layer (`overlay` only):** Uses rootless `fuse-overlayfs` (or kernel `mount -t overlay`) with an automatic filtered-copy fallback on macOS or containers lacking `/dev/fuse`. Declared `step.outputs` are copied back out on exit `0` before tearing down the overlay mount (`~8.4 ms` E2E overhead).
+- **Explicit `v0.2.0` isolation boundaries:**
+  - `local` and `overlay` execute directly on the host or container OS **without** Linux user/PID/mount/net namespaces (separate OS process/network views), Landlock (filesystem sandboxing), `seccomp-bpf` (syscall filtering), or `cgroups v2` (OS-enforced CPU/RAM limits; tracked for `v0.3.0` in [`#69`](https://github.com/fike/sumex/issues/69)).
+  - `step.resources.vcpus` and `memory_mb` are used for **cluster scheduling and FinOps accounting**, not OS-enforced limits on `local` or `overlay`.
+  - Standalone `sumex-server --runner local` / `overlay` does not inject `ToolchainCacheLayout` compiler cache directories (those are wired on `sumex-worker` and `--runner hybrid` Tier 0 local slots).
+  - Because `local` retries under `flakiness.retry_on_fail` reuse the same temporary workspace directory without resetting writes from attempt 1, prefer `--runner overlay` whenever flaky retries mutate local files.
+
+### `firecracker` (Bare-Metal Linux KVM MicroVMs)
+
+**Firecracker** is the open-source lightweight Virtual Machine Monitor (VMM) behind AWS Lambda/Fargate. Instead of booting a full Linux kernel on every step (`>140 ms` cold), `FirecrackerRunner` pre-creates memory snapshots (`PUT /snapshot/create`) and restores a fresh KVM microVM per step (`~4.4 ms` VM restore, **`~52.6 ms`** total E2E) communicating over **`AF_VSOCK`** (a Linux host-to-guest socket requiring no guest network card or TCP/IP stack).
+
+- **Prerequisites on Linux:** `/dev/kvm`, `firecracker` binary (`--fc-bin`), uncompressed Linux kernel (`--fc-kernel`, `/var/lib/sumex/fc/vmlinux`), ext4 guest root filesystem (`--fc-rootfs`, `/var/lib/sumex/fc/rootfs.ext4`, buildable via `./deploy/scripts/build-rootfs.sh`), and snapshot directory (`--fc-snapshot-dir`). Tune concurrent snapshot slots with `--fc-slots` (default `4`).
+- **How `v0.2.0` executes steps inside Firecracker:**
+  - Firecracker mounts `--fc-rootfs` **read-only** (`"is_read_only": true`); the guest `/init` built by `build-rootfs.sh` mounts `/tmp` as `tmpfs` and listens on `VSOCK` port `5000` using `socat ... EXEC:'/bin/sh'`.
+  - The host runner packs the workspace as a base64 `tar` stream (`base64`, `tar`, `find`, `tr` required inside the rootfs), extracts it inside `/tmp/ws`, exports static `step.env`, and invokes single-quote-escaped commands in guest `/bin/sh` (`outputs` exceeding the `32 MiB` vsock cap fail safely).
+  - **Current `v0.2.0` limits:** Guest VMs use fixed **`1 vCPU` / `128 MiB` RAM** snapshot defaults (ignoring `step.resources.vcpus` / `memory_mb`), `step.env_allowlist` and `ToolchainCacheLayout` are not forwarded into Firecracker guests, and the `enable_uffd_lazy_paging` config field always uses `"backend_type": "File"` snapshot loading.
+
+---
+
+## 3. Distributed & Hybrid Kubernetes Tiers (`hybrid`, `cluster`, `k8s-sandbox`)
+
+When a single workstation or CI host runs out of CPU cores—or when a team runs untrusted PRs in Kubernetes—Sumex scales horizontally across three complementary tiers:
+
+![Multi-Tier Execution Routing: Tier 0 Hybrid, Pool A, Pool B Kata, Model C, and Firecracker](../assets/diagram-execution-tiers-routing.svg)
+
+### Tier 0 + Pool A Spillover (`--runner hybrid`)
+
+`--runner hybrid` executes routine steps locally first (default `--hybrid-local-backend overlay`, bounded by `--local-slots` and `--local-vcpus`; `memory_mb` is not tracked locally by `LocalScheduler`). When local slots or vCPUs saturate, excess concurrent DAG steps spill automatically to remote **Pool A** workers.
+
+- Set `--hybrid-queue-for-autoscaler` (`controlPlane.hybrid.queueForAutoscaler: true` in Helm) if Pool A starts at `0` replicas under KEDA scale-from-zero so overflow steps queue in `WorkerRegistry` rather than queuing on local Tier 0 slots.
+
+### Pool A — Warm Persistent Workers (`--runner cluster`)
+
+Pool A runs long-lived `sumex-worker` Pods (or Docker Compose `--profile distributed` containers) registering over gRPC `WorkerRegistryService`.
+
+- **Repo affinity + balanced fan-out (`ConsistentHashRing`):** Routes repeat runs back to the worker that already cached that repo's files unless another worker is less busy—Sumex builds a 64-virtual-node SHA-256 consistent hash ring keyed by `repo_id` and scores active workers by `(oversized_penalty, load_milli, ring_rank)`, where `load_milli` reflects max slot, vCPU, and memory utilization (`oversized_penalty` prevents deadlocks when a step requests more vCPUs/RAM than any single worker advertises by falling back to an idle worker).
+- **Wait queue timeouts:** When all Pool A slots are full, steps wait in strict FIFO order bounded by `--cluster-no-worker-timeout-secs` (default `600 s` when `0` healthy workers exist) and `--cluster-queue-timeout-secs` (default `1800 s` cumulative across retries).
+- **Warm speed:** Because Pod `emptyDir` (ephemeral Pod scratch disk) **L1 CAS** and **`ToolchainCacheLayout`** caches stay warm between runs, Pool A executes uncached steps with **`4.4 ms`** L1 delta sync and `0 ms` Pod boot overhead.
+
+### Pool B — Zero-Trust Ephemeral Kata MicroVMs (`--runner k8s-sandbox` / `--k8s-warm-pool`)
+
+Pool B provides **per-step hardware-virtualized Kubernetes Pods** without changing your pipeline code. Understanding two upstream Kubernetes projects explains how it works:
+
+1. **Kata Containers (`RuntimeClass: kata-clh-runtime-rs`):** Instead of sharing the Linux host kernel like a standard Docker/containerd Pod, Kata runs each Pod inside a dedicated **Cloud Hypervisor** lightweight hardware VM (`guest kernel 6.18.62` in Sumex's benchmark cluster). Even if build code achieves root inside the container, it hits a VM boundary rather than the Kubernetes node kernel.
+2. **`kubernetes-sigs/agent-sandbox` (`extensions.agents.x-k8s.io/v1beta1`):** Booting a cold Kata Pod normally takes `4–7 seconds`. The `agent-sandbox` controller (via Kubernetes Custom Resource Definitions, CRDs) maintains a **`SandboxWarmPool`** of already-booted, idle Kata Pods created from a **`SandboxTemplate`** (running `sumex-worker` in passive mode without `--control-plane-url`, `automountServiceAccountToken: false`, `readOnlyRootFilesystem: true`, `capabilities: drop ["ALL"]`, and a strict `Managed` `NetworkPolicy` blocking internet `:443` and cloud metadata egress).
+   - Instead of spawning slow `kubectl` subprocesses (`337.1 ms`), `sumex-server` keeps a persistent HTTP/TLS client (`K8sSandboxPoolRunner`, auto-reloading ServiceAccount tokens on TTL/rotation/`401`), creates a `SandboxClaim` (`~23.6 ms` warm claim), runs `ExecuteRemoteStep` over gRPC (`~53.6 ms` E2E), collects declared `step.outputs`, and deletes the `SandboxClaim` immediately—destroying the microVM after one step.
+
+#### Automatic Multi-Tier Routing (`TieredClusterRunner`)
+
+| Step / Policy Signal | Selected Tier | Rationale |
+| :--- | :--- | :--- |
+| `isolation: "warm"` | **Pool A** (warm `sumex-worker`) | Explicit preference for warm L1 CAS and incremental compiler caches |
+| `isolation: "ephemeral_vm"` | **Pool B** (single-use Kata VM) | Explicit per-step zero-trust microVM isolation |
+| `isolation: "auto"` + `RiskLevel::High` | **Pool B** | Untrusted / high-risk diff (e.g., deleted tests, agent `.sumex/` edits, fork PRs) |
+| `isolation: "auto"` + `stage: "release"` | **Pool B** | Hermetic release packaging & provenance generation |
+| `isolation: "auto"` + `Low`/`Medium` non-release | **Pool A** (or Tier 0 in `hybrid`) | Sub-10 ms feedback for routine pre-PR iteration |
+
+> [!WARNING]
+> **Silent Fallback When Pool B Is Unconfigured:** Only `--runner k8s-sandbox` fails closed at startup if `--k8s-api-url` and `--k8s-warm-pool` are omitted. Under `--runner cluster` or `--runner hybrid` without Pool B configured, `HIGH`-risk diffs, `stage: "release"` steps, and `isolation: "ephemeral_vm"` steps **silently fall back** to **Pool A** (or **Tier 0 local slots** on the Control Plane host in `hybrid` mode when `0` Pool A workers exist and `--hybrid-queue-for-autoscaler` is `false`). Always verify Pool B startup logs in production multi-tenant clusters.
+
+---
+
+## 4. Model C — Queue-Driven Autoscaling (`GET /cluster/status` & KEDA)
+
+Standard Kubernetes CPU-based Horizontal Pod Autoscaling (`HPA`) reacts *after* Pods are already CPU-saturated—too slow for bursty CI queues where 8 steps arrive simultaneously.
+
+**Model C** exposes live queue depth directly from `WorkerRegistry` at `GET /cluster/status`:
+
+- `cluster.queued_steps`: Number of steps currently waiting in the FIFO queue for a Pool A slot
+- `cluster.total_workers`, `cluster.total_slots`, `cluster.in_flight_slots`: Live fleet utilization
+
+The bundled Helm chart wires a KEDA `ScaledObject` (`workerPool.autoscaling.keda.enabled=true`) directly to `http://<control-plane>:8080/cluster/status` using `valueLocation: "cluster.queued_steps"` (plus automatic Bearer auth via `TriggerAuthentication`), scaling Pool A from `minReplicaCount` (including `0`) up to `maxReplicaCount` on queue pressure. Note that `GET /metrics` exports run/cache/FinOps Prometheus telemetry rather than `queued_steps`, and the chart's fallback `workerPool.autoscaling.hpa` scales solely on Pod CPU utilization.
+
+---
+
+## 5. Choosing a `--runner` Topology
+
+| Environment & Threat Model | Server `--runner` | Worker `--runner` | Pool B Kata Required? |
+| :--- | :--- | :--- | :---: |
+| macOS / Windows WSL developer laptop | `overlay` *(auto copy fallback)* or `local` | — | No |
+| Linux developer laptop / single trusted CI VM | `overlay` | — | No |
+| Single bare-metal Linux VM running untrusted PRs | `firecracker` (`/dev/kvm`) | — | No *(uses Firecracker KVMs)* |
+| Bursty local dev host + Kubernetes workers | `hybrid` | `overlay` or `local` | Optional (`--k8s-api-url` + `--k8s-warm-pool`) |
+| Kubernetes trusted cluster | `cluster` | `local` | Optional |
+| Kubernetes untrusted multi-tenant / fork PRs | `cluster` | `local` | **Yes (`--k8s-api-url` + `--k8s-warm-pool`)** |
+| Dedicated ephemeral Kata-only Kubernetes cluster | `k8s-sandbox` | Passive Pool B (`local`) | **Required *(fails closed)*** |
+
+For step-by-step deployment instructions, Compose profiles, and production `values.yaml` examples, see [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md), [Pool B Offline Dependency Caches](../how-to/kata-offline-cache.md), and [RFC-002](../RFC-002-DISTRIBUTED-K8S.md).
+
+**Continue the architecture spine:**
+- Previous: [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md)
+- Next: [AI Coding Agents, MCP, Diagnostic Distillation & FinOps](./agent-workflows-distillation-finops.md)
