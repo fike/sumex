@@ -366,6 +366,7 @@ export default definePipeline({
     step("package-release-verify", {
       stage: "release",
       depends_on: ["test-unit", "sast-uirapia"],
+      cache_policy: "disabled",
       command: ["./deploy/scripts/package-release.sh", "v0.2.0-verify"],
       inputs: [
         "Cargo.toml",
