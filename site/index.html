@@ -170,7 +170,7 @@
               <text x="450" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="var(--accent)">CHECK RUNS</text>
               <text x="450" y="76" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">MCP · gRPC · TUI</text>
               <text x="450" y="96" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">Distilled JSON</text>
-              <text x="450" y="114" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--signal)">SLSA v1.0 + Audit</text>
+              <text x="450" y="114" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--signal)">SLSA v1.0 JSON + Audit</text>
             </svg>
           </div>
 
@@ -182,7 +182,7 @@
             </li>
             <li class="channel-item">
               <span class="channel-name">CAS + Tree-sitter Early Cutoff</span>
-              <span class="channel-meta">SQLite WAL + SHA-256 blobs, Rust/TS AST pruning &amp; OCC queue</span>
+              <span class="channel-meta">SQLite WAL + SHA-256 blobs, Rust/TS AST pruning &amp; OCC queue state tracking</span>
               <span class="channel-badge">EXACT + AST</span>
             </li>
             <li class="channel-item">
@@ -215,7 +215,7 @@
         <div class="crate-grid mental-model-grid" aria-label="How Sumex maps to traditional CI/CD">
           <article class="crate-cell">
             <h3>Diff-First &amp; Zero Webhooks</h3>
-            <p>Run the exact same DAG on uncommitted local diffs (<code>sumex watch</code>), agent patches (<code>/mcp</code>), or GitHub PRs via outbound ETag <code>304</code> polling.</p>
+            <p>Run the exact same step dependency graph (DAG) on uncommitted local diffs (<code>sumex watch</code>), agent patches (<code>/mcp</code>), or GitHub PRs via outbound ETag <code>304</code> polling.</p>
           </article>
           <article class="crate-cell">
             <h3>Hermetic TypeScript Config</h3>
@@ -291,7 +291,7 @@ sumex run --tui
                   <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
                   <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code></strong></li>
                   <li><span>Built-in distillers</span><strong><code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code></strong></li>
-                  <li><span>Attestation</span><strong>SLSA v1.0 + hash-chained <code>audit.jsonl</code></strong></li>
+                  <li><span>Attestation</span><strong>Unsigned SLSA v1.0 JSON + hash-chained <code>audit.jsonl</code></strong></li>
                   <li><span>Secret scrubbing</span><strong><code>SecretVault</code> before CAS storage</strong></li>
                 </ul>
               </div>
@@ -715,7 +715,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>Policy, Secrets &amp; Provenance (<code>sumex-policy</code>)</h3>
-            <p>Secret hard-block, <code>.sumex/</code> trust separation, Test Integrity Delta, optional TDD gate, redaction-only <code>SecretVault</code>, hash-chained audit log, and SLSA v1.0 provenance.</p>
+            <p>Secret hard-block, <code>.sumex/</code> trust separation, Test Integrity Delta, optional TDD gate, redaction-only <code>SecretVault</code>, hash-chained audit log, and unsigned SLSA v1.0 JSON provenance.</p>
           </article>
           <article class="crate-cell">
             <h3>Control Plane &amp; Workers (<code>sumex-server</code>)</h3>
@@ -791,31 +791,31 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <tr>
                   <th scope="row">Developer Laptop (Linux / macOS)</th>
                   <td data-label="Server --runner Mode"><code>overlay</code> (or <code>local</code>)</td>
-                  <td data-label="Isolation & Best Fit">Fast pre-commit loops (<code>git diff HEAD</code> + MCP) with scrubbed env and copy-on-write workspaces (copy fallback on macOS)</td>
+                  <td data-label="Isolation &amp; Best Fit">Fast pre-commit loops (<code>git diff HEAD</code> + MCP) with scrubbed env and copy-on-write workspaces (copy fallback on macOS)</td>
                   <td data-label="Guide"><a href="./docs/tutorials/quickstart.html">Quickstart</a></td>
                 </tr>
                 <tr>
                   <th scope="row">Single Linux CI Host (Self-Hosted GitHub)</th>
                   <td data-label="Server --runner Mode"><code>overlay</code> or <code>firecracker</code></td>
-                  <td data-label="Isolation & Best Fit">Outbound GitHub ETag <code>304</code> poller; choose <code>firecracker</code> (KVM) for hardware microVM isolation on untrusted PRs</td>
+                  <td data-label="Isolation &amp; Best Fit">Outbound GitHub ETag <code>304</code> poller; choose <code>firecracker</code> (KVM) for hardware microVM isolation on untrusted PRs</td>
                   <td data-label="Guide"><a href="./docs/how-to/github-dogfood-agents.html">GitHub App CI</a></td>
                 </tr>
                 <tr>
                   <th scope="row">Docker Compose Hybrid Burst</th>
                   <td data-label="Server --runner Mode"><code>hybrid</code></td>
-                  <td data-label="Isolation & Best Fit">Fast Tier 0 local slots spilling concurrent DAG waves into Pool A <code>sumex-worker</code> containers</td>
+                  <td data-label="Isolation &amp; Best Fit">Fast Tier 0 local slots spilling concurrent DAG waves into Pool A <code>sumex-worker</code> containers</td>
                   <td data-label="Guide"><a href="./docs/how-to/distributed-kubernetes.html">Compose &amp; Helm</a></td>
                 </tr>
                 <tr>
                   <th scope="row">Kubernetes Trusted Cluster (Pool A)</th>
                   <td data-label="Server --runner Mode"><code>cluster</code> (HPA / KEDA)</td>
-                  <td data-label="Isolation & Best Fit">Consistent-hash warm worker Pods with isolated L1 blob caches and persistent Go/Rust/Node/Python caches</td>
+                  <td data-label="Isolation &amp; Best Fit">Consistent-hash warm worker Pods with isolated L1 blob caches and persistent Go/Rust/Node/Python caches</td>
                   <td data-label="Guide"><a href="./docs/how-to/distributed-kubernetes.html">K8s Pool A</a></td>
                 </tr>
                 <tr>
                   <th scope="row">Kubernetes Untrusted PRs (Pool A + Pool B Kata)</th>
                   <td data-label="Server --runner Mode"><code>cluster</code> + <code>--k8s-warm-pool</code> (or <code>k8s-sandbox</code>)</td>
-                  <td data-label="Isolation & Best Fit">Routes <code>HIGH</code>-risk diffs, <code>release</code> stages, and <code>ephemeral_vm</code> steps to single-use Kata Cloud Hypervisor VMs</td>
+                  <td data-label="Isolation &amp; Best Fit">Routes <code>HIGH</code>-risk diffs, <code>release</code> stages, and <code>ephemeral_vm</code> steps to single-use Kata Cloud Hypervisor VMs</td>
                   <td data-label="Guide"><a href="./docs/how-to/kata-offline-cache.html">Pool B &amp; Offline</a></td>
                 </tr>
               </tbody>
@@ -863,6 +863,10 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
       <ul class="footer-links">
         <li><a href="./docs/">Docs</a></li>
         <li><a href="./docs/explanation/from-ci-to-sumex.html">Core Concepts</a></li>
+        <li><a href="./docs/explanation/why-these-technologies.html">Why Speculative CI/CD &amp; Tech Stack</a></li>
+        <li><a href="./docs/explanation/caching-and-ast-cutoff.html">Caching &amp; AST</a></li>
+        <li><a href="./docs/explanation/isolation-and-execution-tiers.html">Isolation Tiers</a></li>
+        <li><a href="./docs/explanation/agent-workflows-distillation-finops.html">Agents &amp; FinOps</a></li>
         <li><a href="./docs/tutorials/quickstart.html">Quickstart</a></li>
         <li><a href="./docs/reference/pipeline-sdk.html">Pipeline SDK</a></li>
         <li><a href="./docs/reference/cli-server-api.html">CLI &amp; API</a></li>

@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This document defines Sumex's **Security Assurance Case**, clarifying what operators, contributors, and AI Code Agents can and cannot expect from Sumex, mapping trust boundaries, and documenting how architectural isolation and policy controls mitigate common weakness classes. It complements the [Sumex Threat Model (STRIDE)](./threat-model.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md), [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md), and [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
+This document defines Sumex's **Security Assurance Case**—a plain-language contract clarifying what operators, contributors, and AI Code Agents can and explicitly *cannot* expect from Sumex, mapping trust boundaries (`B1–B4`), and documenting how architectural isolation and policy controls mitigate common software weakness classes (**CWE**, Common Weakness Enumeration IDs). It complements the [Sumex Threat Model (STRIDE)](./threat-model.md), [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](../explanation/policy-and-security.md), [Docker Compose, Multi-Tier Kubernetes & Helm](../how-to/distributed-kubernetes.md), and [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
 
 ## 1. Security Requirements & User Expectations
 
@@ -14,29 +14,13 @@ This document defines Sumex's **Security Assurance Case**, clarifying what opera
 5. **Zero-Inbound GitHub Integration:** GitHub App polling (`GitHubPoller`) initiates outbound HTTPS polling (`ETag` / `If-None-Match`) without requiring inbound webhook endpoints exposed to the public internet.
 
 ### What Users Cannot Expect (Scope Limits)
-- **Container vs. Hardware-VM Boundaries on Tier-0 / Pool A:** Local `overlay` isolation and warm Pool A workers trade fast shared-toolchain incremental builds (`CARGO_TARGET_DIR`, L1 CAS) for shared host/pod kernel namespaces; fully untrusted code requires host KVM `firecracker` microVMs or Kubernetes Kata `Pool B` (`isolation: "ephemeral_vm"` / `"HIGH"` risk routing).
+- **Container vs. Hardware-VM Boundaries on Tier-0 / Pool A:** Local `overlay` isolation and warm **Pool A** persistent worker Pods (and **Tier 0** local spillover slots) trade fast shared-toolchain incremental builds (`CARGO_TARGET_DIR`, L1 CAS) for shared host/pod kernel namespaces; fully untrusted code requires host KVM `firecracker` microVMs or Kubernetes Kata **Pool B** single-use microVMs (`isolation: "ephemeral_vm"` / `"HIGH"` risk routing). See [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md).
 - **Pool B Silent Fallback to Pool A When Unconfigured:** In `--runner cluster` or `hybrid` modes, if `--k8s-warm-pool` / `--k8s-api-url` (`kataPool.enabled=true` in Helm) is omitted, `"HIGH"` risk diffs, `release` stages, and `isolation: "ephemeral_vm"` steps **silently fall back** to warm Pool A workers rather than failing closed. Deploy with `--k8s-warm-pool` + `--k8s-api-url` configured (or `--runner k8s-sandbox` to fail closed if Pool B is unavailable).
 - **Compromised Host Kernel or GitHub App Key Custody:** Sumex assumes the Control Plane host kernel, Kubernetes control plane, and operator-provisioned secret files (`~/.config/sumex/github-app.pem`, K8s Secrets) are protected by the host administrator.
 
 ## 2. Trust Boundaries & Data Flow
 
-```text
-+--------------------------------------------------+
-| Untrusted Inputs (PR Diffs, MCP Patches, DSL)    |
-+--------------------------------------------------+
-        |  B1: PolicyEngine + VirtualWorkspace + rquickjs (16MiB/200ms)
-        v
-+--------------------------------------------------+
-| Sumex Control Plane (CAS + DAG + Audit Chain)    |
-+--------------------------------------------------+
-   |                            |                       |
-   | B2: Outbound HTTPS/JWT     | B3: gRPC TLS/mTLS + CAS| B4: K8s SandboxClaim + mTLS
-   v                            v                       v
-+---------------+    +--------------------+    +-----------------------------+
-| GitHub API &  |    | Pool A Warm Worker |    | Pool B Ephemeral Kata VM    |
-| Check Runs    |    | (Shared L1 Cache)  |    | (Non-root + NetworkPolicy)  |
-+---------------+    +--------------------+    +-----------------------------+
-```
+![Sumex Trust Boundaries B1–B4, PolicyEngine Guardrails, and Post-Run Provenance](../assets/diagram-policy-governance-provenance.svg)
 
 | Boundary | Untrusted Crossing | Enforced Controls |
 | :--- | :--- | :--- |
@@ -55,11 +39,11 @@ This document defines Sumex's **Security Assurance Case**, clarifying what opera
 | **Fail-Safe Defaults** | Suspected agent edits to `.sumex/` or deleted test assertions default to blocking/human review; secret matches abort execution pre-dispatch (`BLOCKED_BY_POLICY`). |
 | **Economy of Mechanism** | Content-addressed workspace snapshots and `.sumex/pipeline.ts` SDK reuse a small Rust core (`sumex-core`, `sumex-policy`, `sumex-runner`) audited in CI with mutation testing (`cargo-mutants`). |
 
-## 4. Mitigation of Common Weaknesses (`CWE`)
+## 4. Mitigation of Common Weaknesses (`CWE` — Common Weakness Enumeration)
 
 | Weakness Class (`CWE`) | Architectural & Code Mitigation | Verification Evidence |
 | :--- | :--- | :--- |
-| **Arbitrary Code Execution (`CWE-94`)** | `.sumex/pipeline.ts` executes in host-isolated `rquickjs` (`16 MiB` / `200 ms`); step `command`/`commands` pass argument arrays without shell wrapper interpolation; `step.env` / `env_allowlist` block secret and `LD_*`/`DYLD_*` dynamic-linker variables. | `sumex-dsl` unit/fuzz tests (`fuzz_dsl`) and mutation/policy suites. |
+| **Arbitrary Code Execution (`CWE-94`)** | `.sumex/pipeline.ts` executes in host-isolated `rquickjs` (`16 MiB` / `200 ms`); step `command`/`commands` pass argument arrays without shell wrapper interpolation on `local`/`overlay`/remote workers (`FirecrackerRunner` dispatches single-quote-escaped argv commands into guest `/bin/sh` over `AF_VSOCK` inside the KVM microVM); `step.env` / `env_allowlist` block secret and `LD_*`/`DYLD_*` dynamic-linker variables. | `sumex-dsl` unit/fuzz tests (`fuzz_dsl`) and mutation/policy suites. |
 | **Path Traversal (`CWE-22`, `CWE-59`)** | `VirtualWorkspace::materialize`, `sanitize_rel_path`, `sumex init`, `extract_snippet`, and `cap-std` runner confinement validate relative components and block `..`, prefixes, and symlink escapes. | `sumex-core`, `sumex-runner`, and `sumex-server` unit, fuzz (`fuzz_patch_apply`), & integration tests. |
 | **Exposure of Sensitive Information (`CWE-200`, `CWE-532`)** | Pre-execution regex/pattern blocking + `GIT binary patch` rejection + `SecretVault` log scrubbing; Pool B excludes all repository push keys and GitHub App credentials. | `sumex-policy` mutation gate (`cargo mutants`, 0 surviving mutants). |
 | **Improper Privilege Management (`CWE-269`)** | Non-root `10001:10001` containers, `capabilities: drop ["ALL"]`, `allowPrivilegeEscalation: false`, and strict separation between Pool A/B scopes. | Pod security contexts in `deploy/` + `uirapia scan .` + OPA/Rego Conftest, Hadolint, and Trivy IaC gates (`verify-infra-policies.sh`). |

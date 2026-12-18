@@ -1,7 +1,9 @@
 # RFC-002: Remote Distributed Workers & Multi-Tier Kubernetes Execution (`Pool A + Pool B + Model C + Firecracker`)
 
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 - **Status:** Implemented & Empirically Benchmarked (`v0.2.0`)
-- **Audience & Further Reading:** Architecture design for distributed cluster execution and multi-tier scheduling. For deployment steps and `values.yaml` examples, see [Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md); for definitions (`Pool A`, `Pool B`, `Model C`, `L1 CAS`, `ConsistentHashRing`), see the [Glossary](./reference/glossary.md) and [CharlesCD Benchmark](./BENCHMARK-CHARLESCD.md).
+- **Audience & Further Reading:** Architecture design for distributed cluster execution and multi-tier scheduling. For a plain-English introduction before reading protocol details, see [Execution Tiers, Worker Pools & MicroVM Isolation](./explanation/isolation-and-execution-tiers.md); for deployment steps and `values.yaml` examples, see [Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md); for term definitions (`Pool A`, `Pool B`, `Model C`, `L1 CAS`, `ConsistentHashRing`), see the [Glossary](./reference/glossary.md) and [CharlesCD Benchmark](./BENCHMARK-CHARLESCD.md).
 
 ---
 

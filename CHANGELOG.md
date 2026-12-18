@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Decoupled GitHub Governance Check:** Separated `Sumex Policy` Check Run (with Commit Status fallback) from technical `Sumex CI` execution checks so branch protection never deadlocks human review (`#161`).
 - **Remote Worker Materialization & Cluster Scheduling:** Added `StepManifestFilter` (`step.inputs`, lockfiles, `workdir`), hardlink/reflink `L1CasStore` materialization, `base_commit` index caching (`WorkspaceProvider`), FIFO queue waiting when Pool A slots are busy, and configurable queue/no-worker/claim timeouts (`#66`, `#133`, `#147`, `#152`, `#159`).
-- **Pipeline & Workflow Optimization:** Scoped mutation test `interface_inputs` (`AST_EARLY_CUTOFF`), 3-way sharded `sumex-core` mutation testing, added `run-mutants-diff.sh`, made `evalStep.depends_on` optional across SDK and server, and scoped `.github/workflows/macos-smoke.yml` to `v*` tags and `workflow_dispatch` (`#127`, `#168`/`#177`, `#180`).
+- **Pipeline & Workflow Optimization:** Scoped mutation test `interface_inputs` (scoped `EXACT_CAS` inheritance), 3-way sharded `sumex-core` mutation testing, added `run-mutants-diff.sh`, made `evalStep.depends_on` optional across SDK and server, and scoped `.github/workflows/macos-smoke.yml` to `v*` tags and `workflow_dispatch` (`#127`, `#168`/`#177`, `#180`).
 - **Release & Documentation Zero-Drift (`v0.2.0`):** Removed unpinned external CDN script loading in `site/scripts/main.js`, aligned landing page, Diátaxis docs, canonical `AGENTS.md`/`agent-pack` harness, Helm/K8s manifests, SDK, and workspace crates to `0.2.0` (`#170`).
 
 ### Fixed
