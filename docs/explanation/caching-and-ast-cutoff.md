@@ -1,0 +1,150 @@
+# Caching, AST Early Cutoff & Shared-Nothing Sync
+
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+Most developers coming from GitHub Actions, GitLab CI, or Jenkins think of "CI caching" as saving and unpacking dependency directories such as `~/.cargo` or `node_modules` between ephemeral VMs. In those systems, even on a 100% cache hit, a brand-new runner still has to boot, run `actions/checkout`, download and unpack cache archives, and re-execute the build or test suite (`87%–96%` pure overhead on warm Go microservices in Sumex's [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md)).
+
+Sumex separates **skipping unchanged or semantically equivalent pipeline steps (`0 ms`)** from **sharing dependency/compiler caches** across four distinct layers:
+
+1. **`EXACT_CAS` (Control Plane L2 Action Cache):** Skips running a step in `0 ms` when its inputs, command, and environment exactly match a prior passing run.
+2. **`AST_EARLY_CUTOFF` (Semantic Interface Pruning):** Skips downstream consumer steps in `0 ms` when upstream code changed only in comments, whitespace, or private bodies without altering public Rust/TypeScript API signatures.
+3. **`L1 CAS` (`L1CasStore` Delta Sync):** Eliminates `git clone` and shared `ReadWriteMany` (RWX) network filesystems on remote workers by fetching only missing SHA-256 file blobs over gRPC.
+4. **Compiler & Offline Caches (`ToolchainCacheLayout` & `kataPool.offlineCache`):** Reuses warm incremental compiler directories across runs on persistent workers, or mounts read-only dependency stores into air-gapped microVMs.
+
+For the foundational mental model comparing these layers to GitHub Actions, see [From GitHub Actions to Sumex: Core Concepts](./from-ci-to-sumex.md).
+
+![Sound Tree-sitter AST Early Cutoff and Shared-Nothing L2 to L1 CAS Delta Sync](../assets/diagram-cache-layers-ast-cutoff.svg)
+
+---
+
+## 1. `EXACT_CAS` — Control Plane L2 Action Cache (`0 ms` Step Skip)
+
+Like Bazel or Nx, Sumex treats a passing step whose inputs have not changed as pure deterministic output replay rather than work to re-execute.
+
+Inside `--data-dir`, `sumex-server` stores content-addressed file blobs (`CasStore`) alongside a SQLite Write-Ahead Log (WAL) `action_cache` table. Before dispatching any step with `cache_policy` set to `"read_write"` (default) or `"read_only"`, `SumexEngine` computes an **Exact Action Key** (`sha256:...`) combining:
+
+- `repo_id` and `step.id`
+- Relative `step.workdir`
+- Full `command` or `commands` argument vectors
+- Merged static `step.env` plus Control Plane host values resolved via `step.env_allowlist`
+- Declared `step.outputs` glob list
+- Exact SHA-256 file digests and Unix executable mode bits (`exec_mode`) for:
+  1. Every file in the virtual workspace matching the step's own **`inputs`** glob patterns (for example `src/**/*.rs`; `["**/*"]` by default)
+  2. Inherited upstream dependency inputs (every path matching `interface_inputs`, or the union of transitive `depends_on` steps' `inputs` and `interface_inputs` when `interface_inputs` is omitted)—even when `ast_early_cutoff` is disabled
+
+When a matching passing entry exists in SQLite:
+
+1. **Zero-process skip (`0 ms`):** Sumex never spawns a local process or remote worker.
+2. **Replay & artifact restoration:** Exit status, secret-scrubbed stdout/stderr logs, distilled JSON diagnostics, and any declared `step.outputs` blobs are restored from L2 CAS into the active `VirtualWorkspace` so downstream DAG waves see any artifacts they depend on.
+3. **GC (garbage collection) safety fallback:** If a declared `step.outputs` blob was removed by `/admin/gc` (or fails SHA-256 verification on restore), Sumex treats the entry as a cache miss and executes the step live rather than silently continuing with missing artifacts.
+4. **No poisoning on failure or flake:** Failed steps and steps that passed only after a `flakiness.retry_on_fail` retry are never written to `action_cache`.
+
+---
+
+## 2. Tree-sitter AST Early Cutoff
+
+**What is an AST, and why hash it?** An **AST (Abstract Syntax Tree)** is the structured syntax tree a parser builds from source code—separating external API declarations (`pub fn`, `export interface`, parameter/return types) from comments, formatting, and private implementation bodies (`{ ... }`). Standard SHA-256 byte caching (`EXACT_CAS`) treats every byte equally, so adding a comment in a core library forces downstream consumers to re-run their entire test suite. Using **`tree-sitter`** (an incremental sub-millisecond multi-language parser), Sumex hashes public interface signatures separately—turning downstream false cache misses into **`0 ms`** skips. *(See [What Is an AST — and Why Use AST Caching?](./why-these-technologies.md#4-what-is-an-ast--and-why-use-ast-caching).)*
+
+![Why a DAG and What Is AST Caching: Parallel Waves and Syntax Tree Cutoff](../assets/diagram-why-dag-and-ast.svg)
+
+Mainstream CI systems do not implement semantic AST caching because a naive implementation is easy to make unsound: if changing a private function body inside a crate skips running *that crate's own tests*, broken code passes CI. Sumex solves this in `v0.2.0` by enforcing a strict soundness boundary between a step's **own code** and **upstream dependency interfaces**.
+
+### How Soundness Works: `inputs` vs. `interface_inputs`
+
+When `ast_early_cutoff: { enabled: true }` is set on a downstream step (`depends_on` non-empty):
+
+1. **Self-step `inputs` are ALWAYS exact-byte hashed:** Every workspace file matching the executing step's own `inputs` globs is always hashed by raw SHA-256 bytes and executable mode bits—even if the same file path also matches `interface_inputs` or an upstream step's `inputs`. Editing a comment or private function body inside a step's own `inputs` **never** triggers `AST_EARLY_CUTOFF` for that step.
+2. **Upstream `interface_inputs` are AST-hashed:** Workspace files that match `interface_inputs` (or transitive `depends_on`—direct and indirect upstream dependencies, e.g., `A -> B -> C`—step `inputs` when `interface_inputs` is omitted) and do **not** match self-step `inputs` are parsed via `tree-sitter`, reduced to sorted public API signatures, and hashed into a separate **AST Action Key** (`ast_sha256:...`).
+3. **Separate SQLite row:** On a passing `"read_write"` non-flaky run, Sumex writes **two** rows to SQLite `action_cache`: the exact `sha256:...` row and the `ast_sha256:...` row.
+4. **Verified upstream prerequisite:** On subsequent runs, Sumex checks `EXACT_CAS` first. Only if `EXACT_CAS` misses, `step.ast_early_cutoff.enabled` is `true`, and **all transitive `depends_on` upstream steps passed in the current run** does Sumex query the `ast_sha256:...` key. If it hits, Sumex skips the downstream step in `0 ms` (`AST_EARLY_CUTOFF`) and restores its declared `step.outputs`.
+
+### Supported Languages & Extracted Public Constructs
+
+In `v0.2.0`, structural signature extraction is built into `sumex-core` for **Rust** (`.rs`) and **TypeScript / TSX** (`.ts`, `.tsx`):
+
+- **Rust (`tree-sitter-rust`):** `pub` (including `pub(crate)` / `pub(super)`) `fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `union`, `use` re-exports, `mod` (recursing into inline modules), `#[macro_export] macro_rules!`, inherent `impl` public methods/consts/types, `impl Trait for Type` blocks, plus transitive private `type`/`const`/`const fn`/`use` items referenced in public signatures (stripping function bodies and comments).
+- **TypeScript & TSX (`tree-sitter-typescript` / `LANGUAGE_TSX`):** `export` and `export default` declarations, functions, classes and abstract classes (retaining public/protected member signatures while stripping method bodies and ignoring `private` / `#private` members), exported arrow-function and function-expression initializers, `export { ... } from ...` / `export * from ...` / `export * as ns from ...` re-exports, interfaces, type aliases, enums, and namespaces. Setting `languages: ["typescript"]` enables both `.ts` and `.tsx`.
+
+### Soundness Fallbacks & Practical Gotchas
+
+Because false-green CI hits are unacceptable, `sumex-core` intentionally falls back to exact whole-file SHA-256 hashing whenever static local AST inspection cannot prove a file's external API boundary is unaffected:
+
+- **Automatic exact-file fallbacks (`needs_exact`):**
+  - **Rust:** Top-level macro invocations, `expression_statement`s, `foreign_mod_item`s, `pub extern crate`, `macro_invocation` inside `impl` blocks, `pub const fn` / trait `const fn` (whose body can affect compile-time evaluation), `pub use` referencing `self`/`super`/`*` or local/imported symbols, and nested `impl` or `#[macro_export]` inside bodies.
+  - **TypeScript / TSX:** Exported functions, methods, or arrow functions lacking explicit return type annotations, untyped exported variables or locally typed references, `export =`, local `export { ... }` re-exports without `from`, and non-identifier `export default` expressions.
+- **Default `inputs: ["**/*"]` trap:** If you enable `ast_early_cutoff` and `interface_inputs` on a downstream step without narrowing its own `inputs`, default `["**/*"]` matches every file in the repo as a self-step input, leaving zero upstream-only files and silently disabling `AST_EARLY_CUTOFF`.
+- **Targeted runs (`--step` / `target_steps`):** If you invoke `sumex run --step app-test` directly without its upstream `core-test` dependency, upstream dependencies did not pass in the current run, so `AST_EARLY_CUTOFF` is skipped for safety.
+- **Other languages (Go, Python, Java, Kotlin):** Fall back cleanly to exact byte hashing (`EXACT_CAS`) until declarative `.scm` query packs ship in `v0.3.0` (tracked in [`#68`](https://github.com/fike/sumex/issues/68)).
+- **Note on `exec_mode`:** Upstream files hashed via AST ignore Unix executable permission bit changes (unlike self-step exact keys) and are decoded as UTF-8.
+
+### Worked Example (`core-lib` -> `app-service`)
+
+See the full TypeScript configuration in [TypeScript Pipeline DSL & `@sumex/sdk`](../reference/pipeline-sdk.md#complete-example-inputs-vs-interface_inputs--ast_early_cutoff):
+
+| Workspace Edit | `core-test` | `app-test` | Why |
+| :--- | :--- | :--- | :--- |
+| Comment or private function body inside `crates/my-core/` | Runs live | **`AST_EARLY_CUTOFF` (`0 ms`)** | `core-test` ran & passed; `my-core` `pub` signatures unchanged |
+| Public `pub fn` signature change inside `crates/my-core/` | Runs live | Runs live | Upstream `interface_inputs` AST signature changed |
+| Comment or body edit inside `crates/my-app/` | **`EXACT_CAS` (`0 ms`)** | Runs live | Files matching `app-test.inputs` always hash exact bytes |
+
+---
+
+## 3. Shared-Nothing Worker Sync (`L1 CAS` / `L1CasStore` & `FetchBlobs`)
+
+When an uncached step is dispatched to a remote Kubernetes or Docker **Pool A** worker (`sumex-worker`), Sumex does not run `git clone` per Pod and does not mount a shared `ReadWriteMany` (RWX) NFS/EFS volume.
+
+Instead, Sumex mirrors how a CPU splits **L2 shared cache** from **per-core L1 cache**:
+
+- **L2 CAS (`CasStore` on `sumex-server`):** Holds all repository workspace blobs, step logs, and declared outputs inside `--data-dir`.
+- **L1 CAS (`L1CasStore` on each `sumex-worker`):** Lives on fast Pod-local storage (`emptyDir` or NVMe under `--data-dir`).
+
+### How Delta Materialization Works
+
+1. **Manifest filtering (`StepManifestFilter`):** Rather than sending the entire monorepo to every worker, the Control Plane filters the step's workspace manifest down to files matching `step.inputs`, `interface_inputs`, upstream `inputs`, standard lockfiles (`Cargo.toml`, `Cargo.lock`, `package.json`, `go.mod`, etc.), `workdir` files, and transitive symlinks, then registers a scoped `workspace_token`.
+2. **Local L1 check + `FetchBlobs` gRPC:** Upon receiving `ExecuteRemoteStep`, the worker checks which requested SHA-256 digests already exist in its `L1CasStore` and calls `WorkerRegistryService/FetchBlobs` over gRPC for only the missing digests (in `1 MiB` request / `32 MiB` response chunks). Every fetched blob is SHA-256 verified (`L1CasStore::put_verified`) before entering L1 storage.
+3. **Coalesced cold transfers (`fetch_lock`):** If multiple parallel steps on a cold worker need the same missing file at once, only one download happens—each worker protects its L1 lookup and `FetchBlobs` loop with a per-worker async mutex (`fetch_lock`), downloading overlapping workspace blobs **`1x` instead of `Nx`** (subsequent steps find the blobs already populated in `L1CasStore`; note that because `fetch_lock` is worker-wide, concurrent steps with disjoint missing blobs serialize behind that worker's fetch lock).
+4. **Fast workspace staging:** Blobs are materialized into the step's isolated run workspace via zero-copy hardlinks (for read-only files or the lowerdir of `overlay_isolated`) or file copy, preserving executable bits and relative Git symbolic links (`120000`). On warm incremental runs in the [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md), this achieved a **`99.97%` L1 hit rate** (`1` changed blob fetched out of `3,382`) and **`4.4 ms`** sync latency.
+
+---
+
+## 4. Incremental Compiler Caches (`ToolchainCacheLayout` & `kataPool.offlineCache`)
+
+`EXACT_CAS` and `AST_EARLY_CUTOFF` skip entire steps; when a step *must* compile after a real code change, **compiler/package caches** prevent re-downloading dependencies or recompiling unchanged crates/packages from scratch.
+
+### `ToolchainCacheLayout` (Warm Persistent Workers & Hybrid Tier 0)
+
+Under `--toolchains-dir` (default `<worker_data_dir>/toolchains`, disabled via `--no-toolchain-cache`), `ToolchainCacheLayout` creates persistent directories and injects standard ecosystem cache variables into each isolated step environment:
+
+| Environment Variable | Subdirectory | Ecosystem |
+| :--- | :--- | :--- |
+| `GOCACHE` / `GOMODCACHE` | `go-build`, `go-mod` | Go build and module caches |
+| `MAVEN_OPTS` | `m2-repository` | Maven repository + `-Daether.syncContext.named.factory=file-lock` |
+| `npm_config_cache` | `npm-cache` | npm package cache |
+| `BUN_INSTALL_CACHE_DIR` | `bun-cache` | Bun install cache |
+| `UV_CACHE_DIR` / `PIP_CACHE_DIR` | `uv-cache`, `pip-cache` | Python `uv` and `pip` caches |
+| `PLAYWRIGHT_BROWSERS_PATH` | `playwright-browsers` | Playwright browser binaries |
+| `CARGO_TARGET_DIR` | `cargo-target` | Rust target dir (**opt-in** via `--share-cargo-target`, isolated per repo/flock slot) |
+
+**Scope boundaries in `v0.2.0`:**
+- Active on `sumex-worker` with `--runner local` or `--runner overlay` (not forwarded into Firecracker guest VMs).
+- Active on `sumex-server` **Tier 0** local slots when running `--runner hybrid`, not on standalone `--runner local` or `--runner overlay`.
+- On remote `sumex-worker` processes (`WorkerNodeService::execute_remote_step`), `CargoTargetSlotAllocator` derives Cargo slot scope from `Cargo.toml`/`.sumex/pipeline.ts` hashes on the staged workspace.
+
+### `kataPool.offlineCache` (Air-Gapped Ephemeral MicroVMs)
+
+Single-use **Pool B** Kata microVMs destroy their ephemeral disk after one step and block outbound `:443` internet egress via Kubernetes `NetworkPolicy`. To keep builds fast and air-gapped without exposing writable shared caches across untrusted PRs, `kataPool.offlineCache` mounts a **read-only** PVC or OCI `ImageVolume` (`KEP-4639`) at `/var/cache/sumex-offline` and uses a non-root `initContainer` to symlink `registry/index`, `registry/cache`, `git/db`, and `advisory-db` into a writable Pod `emptyDir`. See [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
+
+---
+
+## Summary: Sumex's 4 Storage & Cache Layers
+
+| Storage Layer | Owner & Location | Shared Across Runs? | Cleaned by `/admin/gc`? | Isolation Model |
+| :--- | :--- | :---: | :---: | :--- |
+| **L2 CAS & Action Cache** | `sumex-server` (`--data-dir`) | Yes (by SHA-256) | Yes (`--gc-max-age-secs`) | Immutable blobs + SQLite WAL (`EXACT_CAS` + `AST_EARLY_CUTOFF` keys) |
+| **L1 CAS (`L1CasStore`)** | Remote `sumex-worker` (`--data-dir`) | Yes (per worker Pod) | No (worker Pod lifecycle) | SHA-256 verified on write + isolated step workspace hardlink/CoW |
+| **`ToolchainCacheLayout`** | `sumex-worker` (`--toolchains-dir`) & `hybrid` Tier 0 | Yes (Go/Maven/npm/Bun/`uv`/pip/Playwright default; Cargo opt-in) | No | Shared compiler caches; working directory stays isolated per step |
+| **`kataPool.offlineCache`** | Kubernetes Pool B PVC / OCI `ImageVolume` | Read-only shared | No | Read-only mount + writable unpack on ephemeral Pod `emptyDir` |
+
+**Continue the architecture spine:**
+- Previous: [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md)
+- Next: [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md)
