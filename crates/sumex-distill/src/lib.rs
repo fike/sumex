@@ -1,5 +1,5 @@
 pub mod evals;
-pub use evals::{EvalClient, EvalConfig, EvalVerdict};
+pub use evals::{EvalClient, EvalConfig, EvalVerdict, validate_eval_config};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,49 @@ pub struct DistilledDiagnostics {
     pub truncated_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
+}
+
+/// Maximum byte length of a distilled diagnostic `message`.
+pub const MAX_DIAG_MESSAGE_BYTES: usize = 2048;
+/// Maximum byte length of a distilled diagnostic `hint`.
+pub const MAX_DIAG_HINT_BYTES: usize = 2048;
+/// Maximum byte length of a distilled `AstContext.snippet`.
+pub const MAX_DIAG_SNIPPET_BYTES: usize = 2048;
+/// Maximum byte length of a distilled `symbol_signature` or `AstContext.enclosing_symbol`.
+pub const MAX_DIAG_SYMBOL_BYTES: usize = 512;
+/// Maximum byte length of each frame in `clean_stack_trace`.
+pub const MAX_DIAG_STACK_FRAME_BYTES: usize = 512;
+const MAX_SARIF_RENDERED_MESSAGE_BYTES: usize = MAX_DIAG_MESSAGE_BYTES;
+
+fn cap_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    if max_bytes <= 3 {
+        let end = input.floor_char_boundary(max_bytes);
+        return input.get(..end).unwrap_or("").to_string();
+    }
+    let end = input.floor_char_boundary(max_bytes - 3);
+    format!("{}...", input.get(..end).unwrap_or(""))
+}
+
+fn cap_diagnostic_fields(diag: &mut DistilledDiagnostic) {
+    diag.message = cap_utf8_bytes(&diag.message, MAX_DIAG_MESSAGE_BYTES);
+    if let Some(hint) = diag.hint.as_mut() {
+        *hint = cap_utf8_bytes(hint, MAX_DIAG_HINT_BYTES);
+    }
+    if let Some(sym) = diag.symbol_signature.as_mut() {
+        *sym = cap_utf8_bytes(sym, MAX_DIAG_SYMBOL_BYTES);
+    }
+    if let Some(ctx) = diag.ast_context.as_mut() {
+        ctx.snippet = cap_utf8_bytes(&ctx.snippet, MAX_DIAG_SNIPPET_BYTES);
+        if let Some(enc) = ctx.enclosing_symbol.as_mut() {
+            *enc = cap_utf8_bytes(enc, MAX_DIAG_SYMBOL_BYTES);
+        }
+    }
+    for frame in &mut diag.clean_stack_trace {
+        *frame = cap_utf8_bytes(frame, MAX_DIAG_STACK_FRAME_BYTES);
+    }
 }
 
 /// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics.
@@ -172,6 +215,9 @@ pub fn distill_output(
 
     let truncated_count = all_diags.len().saturating_sub(max_diagnostics);
     all_diags.truncate(max_diagnostics);
+    for diag in &mut all_diags {
+        cap_diagnostic_fields(diag);
+    }
 
     let mut report = DistilledDiagnostics {
         schema_version: "1.0".to_string(),
@@ -603,7 +649,7 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
     use std::sync::LazyLock;
 
     static RUN_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^===\s+(?:RUN|CONT)\s+(\S+)"));
+        LazyLock::new(|| compile_static_regex(r"^===\s+(?:RUN|CONT|NAME)\s+(\S+)"));
     static PAUSE_RE: LazyLock<Regex> =
         LazyLock::new(|| compile_static_regex(r"^===\s+PAUSE\s+(\S+)"));
     static PASS_RE: LazyLock<Regex> =
@@ -621,26 +667,39 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
 
     let mut diags: Vec<DistilledDiagnostic> = Vec::new();
     let mut current_test: Option<String> = None;
+    let mut active_tests: Vec<String> = Vec::new();
     let mut pending_by_test: HashMap<String, Vec<DistilledDiagnostic>> = HashMap::new();
     let mut failed_tests: HashSet<String> = HashSet::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rcap) = run_re.captures(trimmed) {
-            current_test = Some(rcap[1].to_string());
+            let name = rcap[1].to_string();
+            active_tests.retain(|t| t != &name);
+            active_tests.push(name.clone());
+            current_test = Some(name);
             continue;
         }
-        if pause_re.is_match(trimmed) {
-            current_test = None;
+        if let Some(pcap) = pause_re.captures(trimmed) {
+            let name = pcap[1].to_string();
+            active_tests.retain(|t| t != &name);
+            if current_test.as_deref() == Some(name.as_str()) {
+                current_test = active_tests.last().cloned();
+            }
             continue;
         }
         if let Some(pcap) = pass_re.captures(trimmed) {
-            pending_by_test.remove(&pcap[1]);
-            current_test = None;
+            let name = pcap[1].to_string();
+            pending_by_test.remove(&name);
+            active_tests.retain(|t| t != &name);
+            if current_test.as_deref() == Some(name.as_str()) {
+                current_test = active_tests.last().cloned();
+            }
             continue;
         }
         if let Some(fcap) = fail_re.captures(trimmed) {
             let name = fcap[1].to_string();
+            active_tests.retain(|t| t != &name);
             failed_tests.insert(name.clone());
             if let Some(buffered) = pending_by_test.remove(&name) {
                 for mut d in buffered {
@@ -658,6 +717,7 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
             || trimmed.starts_with("# ")
         {
             current_test = None;
+            active_tests.clear();
             continue;
         }
         if let Some(cap) = go_loc_re.captures(line) {
@@ -671,6 +731,7 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
 
             if is_compile_error {
                 current_test = None;
+                active_tests.clear();
                 let sym = ast_context
                     .as_ref()
                     .and_then(|c| c.enclosing_symbol.clone());
@@ -952,6 +1013,7 @@ fn parse_sarif_json_in_workspace(
     });
     for (idx, d) in diags.iter_mut().enumerate() {
         d.id = format!("diag_{}", idx + 1);
+        cap_diagnostic_fields(d);
     }
 
     Some(diags)
@@ -1111,26 +1173,57 @@ fn extract_sarif_message(
         .to_string()
 }
 
+fn push_capped_fragment(out: &mut String, s: &str, max_bytes: usize) -> bool {
+    if out.len() >= max_bytes {
+        return true;
+    }
+    let remaining = max_bytes - out.len();
+    if s.len() <= remaining {
+        out.push_str(s);
+        false
+    } else {
+        let end = s.floor_char_boundary(remaining);
+        out.push_str(s.get(..end).unwrap_or(""));
+        true
+    }
+}
+
 fn render_sarif_message(template: &str, args: &[serde_json::Value]) -> String {
-    let mut out = String::with_capacity(template.len());
+    let mut out = String::with_capacity(template.len().min(MAX_SARIF_RENDERED_MESSAGE_BYTES));
     let mut rest = template;
+    let mut truncated = false;
     while let Some((before, after_open)) = rest.split_once('{') {
-        out.push_str(before);
+        if push_capped_fragment(&mut out, before, MAX_SARIF_RENDERED_MESSAGE_BYTES) {
+            truncated = true;
+            break;
+        }
         if let Some((inside, after_close)) = after_open.split_once('}')
             && !inside.is_empty()
             && inside.bytes().all(|b| b.is_ascii_digit())
             && let Ok(idx) = inside.parse::<usize>()
             && let Some(arg_s) = args.get(idx).and_then(|v| v.as_str())
         {
-            out.push_str(arg_s);
+            if push_capped_fragment(&mut out, arg_s, MAX_SARIF_RENDERED_MESSAGE_BYTES) {
+                truncated = true;
+                break;
+            }
             rest = after_close;
         } else {
-            out.push('{');
+            if push_capped_fragment(&mut out, "{", MAX_SARIF_RENDERED_MESSAGE_BYTES) {
+                truncated = true;
+                break;
+            }
             rest = after_open;
         }
     }
-    out.push_str(rest);
-    out
+    if !truncated && push_capped_fragment(&mut out, rest, MAX_SARIF_RENDERED_MESSAGE_BYTES) {
+        truncated = true;
+    }
+    if truncated {
+        cap_utf8_bytes(&format!("{out}..."), MAX_SARIF_RENDERED_MESSAGE_BYTES)
+    } else {
+        out
+    }
 }
 
 struct SarifLocation {
@@ -1297,7 +1390,7 @@ fn normalize_sarif_uri(
         return None;
     }
 
-    let (after_scheme, had_file_scheme) = strip_file_scheme(trimmed);
+    let (after_scheme, _had_file_scheme) = strip_file_scheme(trimmed);
     let mut decoded = percent_decode_path(after_scheme)?;
     if decoded.is_empty() || decoded.contains('\0') {
         return None;
@@ -1330,11 +1423,7 @@ fn normalize_sarif_uri(
     }
 
     let candidate = if decoded.starts_with('/') {
-        if had_file_scheme {
-            decoded.trim_start_matches('/')
-        } else {
-            return None;
-        }
+        return None;
     } else {
         decoded.as_str()
     };
@@ -1787,14 +1876,90 @@ fn extract_snippet(
 }
 
 fn strip_ansi(input: &str) -> String {
-    use std::sync::LazyLock;
-    // Strip OSC sequences (e.g. OSC 8 hyperlinks terminated by BEL or ST),
-    // ECMA-48 CSI sequences (including private `?` and colon-delimited SGR),
-    // and common 2-byte character-set/Fe ESC sequences.
-    static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(r"(?s)\x1b\].*?(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
-    });
-    ANSI_RE.replace_all(input, "").to_string()
+    const MAX_CSI_SEQ_LEN: usize = 128;
+    const MAX_OSC_SEQ_LEN: usize = 512;
+
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{009B}' {
+            let mut lookahead = chars.clone();
+            let mut terminated = false;
+            for _ in 0..MAX_CSI_SEQ_LEN {
+                match lookahead.next() {
+                    Some('@'..='~') => {
+                        terminated = true;
+                        break;
+                    }
+                    Some(' '..='?') => {}
+                    _ => break,
+                }
+            }
+            if terminated {
+                chars = lookahead;
+            }
+            continue;
+        }
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                let mut lookahead = chars.clone();
+                let mut terminated = false;
+                for _ in 0..MAX_CSI_SEQ_LEN {
+                    match lookahead.next() {
+                        Some('@'..='~') => {
+                            terminated = true;
+                            break;
+                        }
+                        Some(' '..='?') => {}
+                        _ => break,
+                    }
+                }
+                if terminated {
+                    chars = lookahead;
+                }
+            }
+            Some(']' | 'P' | '_' | '^' | 'X') => {
+                chars.next();
+                let mut lookahead = chars.clone();
+                let mut terminated = false;
+                for _ in 0..MAX_OSC_SEQ_LEN {
+                    match lookahead.next() {
+                        Some('\x07') => {
+                            terminated = true;
+                            break;
+                        }
+                        Some('\x1b') => {
+                            if lookahead.next() == Some('\\') {
+                                terminated = true;
+                            }
+                            break;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                if terminated {
+                    chars = lookahead;
+                }
+            }
+            Some('(' | ')' | '*' | '+') => {
+                chars.next();
+                if matches!(chars.peek(), Some(' '..='~')) {
+                    chars.next();
+                }
+            }
+            Some('0'..='~') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2510,7 +2675,12 @@ pkg/other.go:7:3: syntax error\n";
                         "message": { "text": "Potential XSS sink" },
                         "locations": [{
                             "physicalLocation": {
-                                "artifactLocation": { "uri": "file://localhost/src/web.rs" },
+                                "artifactLocation": {
+                                    "uri": format!(
+                                        "file://localhost{}/src/web.rs",
+                                        dir.path().to_string_lossy().trim_end_matches('/')
+                                    )
+                                },
                                 "region": {
                                     "startLine": 12,
                                     "startColumn": 3,
@@ -2537,7 +2707,7 @@ pkg/other.go:7:3: syntax error\n";
                         "message": { "text": "Explicit none level" },
                         "locations": [{
                             "physicalLocation": {
-                                "artifactLocation": { "uri": "file:///src/none_level.rs" },
+                                "artifactLocation": { "uri": format!("{ws_uri_base}src/none_level.rs") },
                                 "region": { "startLine": 9 }
                             }
                         }]
@@ -2711,6 +2881,9 @@ pkg/other.go:7:3: syntax error\n";
             "src/%2e%2e/secret.rs",
             "file:///../secret.rs",
             "file:///tmp/ws/../../etc/passwd",
+            "file:///etc/passwd",
+            "file://localhost/etc/passwd",
+            "file:///src/outside.rs",
             "src/bad%00.rs",
             "/etc/passwd",
             "file:///C:/Windows/win.ini",
@@ -2921,5 +3094,167 @@ pkg/other.go:7:3: syntax error\n";
             sarif_diags[0].message,
             "Pattern literal {1} matched second_arg with {9} and {foo}"
         );
+    }
+
+    #[test]
+    fn issue_205_caps_fields_sarif_bomb_go_parallel_abs_file_uri_and_two_byte_esc() {
+        // 1. Multi-MiB diagnostic lines are capped across parsers & tail fallback (UTF-8 safe).
+        let huge = format!("{}🦀", "a".repeat(20_000));
+        let cases = [
+            (
+                DistillerKind::Cargo,
+                format!("error[E0308]: {huge}\n --> src/lib.rs:1:1\n"),
+            ),
+            (
+                DistillerKind::Tsc,
+                format!("src/a.ts(1,1): error TS2322: {huge}\n"),
+            ),
+            (
+                DistillerKind::Pytest,
+                format!("tests/t.py:1: AssertionError: {huge}\n"),
+            ),
+            (DistillerKind::Go, format!("    a_test.go:1: {huge}\n")),
+            (
+                DistillerKind::Generic,
+                format!("app.log:1: error: {huge}\n"),
+            ),
+            (DistillerKind::Generic, huge.clone()),
+        ];
+        for (kind, payload) in cases {
+            let rep = distill_output(
+                "run_cap",
+                "step",
+                &kind,
+                payload.as_bytes(),
+                b"",
+                "sha256:cap",
+                None,
+                10,
+            );
+            assert!(!rep.diagnostics.is_empty(), "kind={kind:?}");
+            for d in &rep.diagnostics {
+                assert!(d.message.len() <= MAX_DIAG_MESSAGE_BYTES);
+                assert!(d.message.ends_with("..."));
+            }
+        }
+
+        // 2. SARIF repeated-placeholder amplification bomb stays bounded.
+        let bomb_arg = "X".repeat(4096);
+        let bomb_tpl = "{0}".repeat(5000);
+        let rendered = render_sarif_message(&bomb_tpl, &[serde_json::json!(bomb_arg)]);
+        assert!(rendered.len() <= MAX_DIAG_MESSAGE_BYTES);
+        assert!(rendered.ends_with("..."));
+
+        let sarif_huge = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "scanner",
+                        "rules": [{
+                            "id": "BIG-1",
+                            "help": { "text": huge.clone() }
+                        }]
+                    }
+                },
+                "results": [{
+                    "ruleId": "BIG-1",
+                    "level": "warning",
+                    "message": { "text": huge.clone() },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": "src/a.rs" },
+                            "region": {
+                                "startLine": 1,
+                                "snippet": { "text": huge.clone() }
+                            }
+                        },
+                        "logicalLocations": [{ "fullyQualifiedName": huge }]
+                    }]
+                }]
+            }]
+        })
+        .to_string();
+        let sarif_diags = parse_sarif_json(&sarif_huge);
+        assert_eq!(sarif_diags.len(), 1);
+        assert!(sarif_diags[0].message.len() <= MAX_DIAG_MESSAGE_BYTES);
+        assert!(sarif_diags[0].hint.as_ref().unwrap().len() <= MAX_DIAG_HINT_BYTES);
+        assert!(
+            sarif_diags[0].ast_context.as_ref().unwrap().snippet.len() <= MAX_DIAG_SNIPPET_BYTES
+        );
+        assert!(sarif_diags[0].symbol_signature.as_ref().unwrap().len() <= MAX_DIAG_SYMBOL_BYTES);
+
+        // 3. Go t.Parallel() with === NAME, === CONT, === PAUSE attributes interleaved failures cleanly.
+        let go_par = concat!(
+            "=== RUN   TestOne\n",
+            "=== PAUSE TestOne\n",
+            "=== RUN   TestTwo\n",
+            "=== PAUSE TestTwo\n",
+            "=== CONT  TestOne\n",
+            "    one_test.go:10: one failed\n",
+            "=== CONT  TestTwo\n",
+            "    two_test.go:20: two passed noise\n",
+            "=== NAME  TestOne\n",
+            "    one_test.go:11: one detail\n",
+            "--- PASS: TestTwo (0.00s)\n",
+            "--- FAIL: TestOne (0.01s)\n",
+        );
+        let go_rep = distill_output(
+            "run_go_name",
+            "go",
+            &DistillerKind::Go,
+            go_par.as_bytes(),
+            b"",
+            "sha256:goname",
+            None,
+            10,
+        );
+        assert_eq!(go_rep.diagnostics.len(), 2, "got: {:?}", go_rep.diagnostics);
+        assert_eq!(go_rep.diagnostics[0].file.as_deref(), Some("one_test.go"));
+        assert_eq!(
+            go_rep.diagnostics[0].symbol_signature.as_deref(),
+            Some("TestOne")
+        );
+        assert_eq!(go_rep.diagnostics[1].file.as_deref(), Some("one_test.go"));
+        assert_eq!(
+            go_rep.diagnostics[1].symbol_signature.as_deref(),
+            Some("TestOne")
+        );
+        assert!(
+            go_rep
+                .diagnostics
+                .iter()
+                .all(|d| !d.message.contains("two passed"))
+        );
+
+        // 4. Absolute file:// URIs outside workspace return None; contained ones resolve.
+        let ws = tempfile::tempdir().unwrap();
+        let bases = HashMap::new();
+        assert_eq!(
+            normalize_sarif_uri("file:///etc/passwd", None, &bases, Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_sarif_uri("file://localhost/etc/passwd", None, &bases, Some(ws.path())),
+            None
+        );
+        let inside_uri = format!(
+            "file://{}/src/ok.rs",
+            ws.path().to_string_lossy().trim_end_matches('/')
+        );
+        assert_eq!(
+            normalize_sarif_uri(&inside_uri, None, &bases, Some(ws.path())),
+            Some("src/ok.rs".into())
+        );
+
+        // 5. strip_ansi removes 2-byte ESC, 3-byte charset, C1 CSI, OSC, and preserves unterminated tails.
+        assert_eq!(
+            strip_ansi("a\x1bMb\x1bcc\x1b7d\x1b8e\x1b=f\x1b>g\x1b(Bh\u{009B}31mi"),
+            "abcdefghi"
+        );
+        let bad_csi = format!("pre\x1b[{}KEEP", "3".repeat(200));
+        assert!(strip_ansi(&bad_csi).ends_with("KEEP"));
+        let bad_osc = format!("head\x1b]{}TAIL", "a".repeat(600));
+        assert!(strip_ansi(&bad_osc).ends_with("TAIL"));
     }
 }

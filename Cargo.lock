@@ -4524,6 +4524,7 @@ dependencies = [
  "sumex-diff",
  "tempfile",
  "tokio",
+ "ulid",
 ]
 
 [[package]]

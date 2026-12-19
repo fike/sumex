@@ -119,8 +119,9 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--github-per-step-checks` | `SUMEX_GITHUB_PER_STEP_CHECKS` | `true` | Publish granular `Sumex CI / <step>` Check Runs with console logs (`true` \| `false`) |
 | `--github-details-base-url` | `SUMEX_GITHUB_DETAILS_BASE_URL` | `None` | Optional external base URL attached as `details_url` on GitHub Check Runs |
 | `--github-bot-actor` *(alias `--github-agent-actor`)* | `SUMEX_GITHUB_BOT_ACTORS` | `[]` | Repeatable or comma-separated GitHub logins or glob patterns treated as `AGENT` actors alongside `[bot]` and `type=Bot` |
-| `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible base URL (e.g. local vLLM/Ollama) for `evals` gates |
+| `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible base URL (e.g. local vLLM/Ollama) for `evals` gates (no userinfo/`?`/`#`; requires `https://` for non-loopback hosts when `--eval-api-key` is set) |
 | `--eval-model` | `SUMEX_EVAL_MODEL` | `default-judge` | Judge model identifier sent to `--eval-endpoint` |
+| `--eval-allowed-model` | `SUMEX_EVAL_ALLOWED_MODELS` | `[]` | Repeatable or comma-separated allowlist of additional `evalStep` `model_profile` values permitted in pipelines |
 | `--eval-api-key` | `SUMEX_EVAL_API_KEY` | `None` | Optional Bearer API key for `--eval-endpoint` |
 
 ### 2.5 `PolicyEngine` Guardrail Flags
