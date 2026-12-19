@@ -964,7 +964,7 @@ fn mcp_tool_definitions() -> Value {
                     "target_steps": { "type": "array", "items": { "type": "string" } },
                     "stage": {
                         "type": "string",
-                        "description": "Stage filter: pre_pr (default), post_merge, release, scheduled, eval, or all"
+                        "description": "Stage filter: pre_pr (default), post_merge (alias: post_pr), release, scheduled, eval, comma-separated list, or all/*"
                     }
                 }
             }

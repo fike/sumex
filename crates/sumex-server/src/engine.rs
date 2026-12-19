@@ -99,7 +99,7 @@ pub fn parse_stage_filter(raw: Option<&str>) -> std::result::Result<Vec<Stage>, 
     for tok in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
         let st = Stage::parse_opt(tok).ok_or_else(|| {
             format!(
-                "unsupported stage '{tok}' (expected pre_pr, post_merge, release, scheduled, eval, or all)"
+                "unsupported stage '{tok}' (expected pre_pr, post_merge/post_pr, release, scheduled, eval, comma-separated list, or all/*)"
             )
         })?;
         if !parsed.contains(&st) {
