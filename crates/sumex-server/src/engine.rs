@@ -206,10 +206,13 @@ pub struct SumexEngine {
     gc_max_age_secs: u64,
     session_attempts: Mutex<SessionAttemptsCache>,
     events: std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
+    dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
     patch_to_feedback_hist: Histogram<f64>,
     compression_ratio_hist: Histogram<f64>,
     convergence_loops_hist: Histogram<f64>,
 }
+
+const MAX_CONCURRENT_DSL_EVALS: usize = 4;
 
 impl SumexEngine {
     pub fn new(
@@ -250,6 +253,7 @@ impl SumexEngine {
             gc_max_age_secs: 7 * 24 * 3600,
             session_attempts: Mutex::new(SessionAttemptsCache::default()),
             events: std::sync::RwLock::new(HashMap::new()),
+            dsl_eval_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DSL_EVALS)),
             patch_to_feedback_hist,
             compression_ratio_hist,
             convergence_loops_hist,
@@ -677,8 +681,17 @@ impl SumexEngine {
             read_confined_pipeline_ts(&ws.root)?
         };
 
-        let dag =
-            evaluate_pipeline_ts(&ts_source).context("failed to evaluate .sumex/pipeline.ts")?;
+        let dag = {
+            let _dsl_permit = self
+                .dsl_eval_semaphore
+                .acquire()
+                .await
+                .map_err(|_| anyhow::anyhow!("DSL evaluation semaphore closed"))?;
+            tokio::task::spawn_blocking(move || evaluate_pipeline_ts(&ts_source))
+                .await
+                .context("DSL evaluation task panicked")?
+                .context("failed to evaluate .sumex/pipeline.ts")?
+        };
         for target in &sub.target_steps {
             let known =
                 dag.step_by_id(target).is_some() || dag.evals.iter().any(|e| &e.id == target);
@@ -1473,9 +1486,29 @@ fn read_confined_pipeline_ts(ws_root: &Path) -> Result<String> {
     if pipe_meta.file_type().is_symlink() || !pipe_meta.is_file() {
         anyhow::bail!("refusing symlinked or non-regular .sumex/pipeline.ts");
     }
-    sumex_dir
-        .read_to_string("pipeline.ts")
-        .context("failed to read .sumex/pipeline.ts")
+    let max_bytes = sumex_dsl::MAX_PIPELINE_TS_BYTES;
+    if pipe_meta.len() > max_bytes as u64 {
+        anyhow::bail!(
+            ".sumex/pipeline.ts ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+            pipe_meta.len()
+        );
+    }
+    let mut file = sumex_dir
+        .open("pipeline.ts")
+        .context("open .sumex/pipeline.ts")?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, max_bytes as u64 + 1),
+        &mut buf,
+    )
+    .context("failed to read .sumex/pipeline.ts")?;
+    if buf.len() > max_bytes {
+        anyhow::bail!(
+            ".sumex/pipeline.ts ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+            buf.len()
+        );
+    }
+    String::from_utf8(buf).context(".sumex/pipeline.ts must be valid UTF-8")
 }
 
 fn is_single_normal_component(seg: &str) -> bool {
@@ -4051,5 +4084,19 @@ export default definePipeline({
         cache.insert_bounded("s5", 1, 1_900, 3, 500);
         assert_eq!(cache.entries.len(), 1);
         assert!(cache.entries.contains_key("s5"));
+    }
+
+    #[test]
+    fn issue_206_read_confined_pipeline_ts_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sumex_dir = dir.path().join(".sumex");
+        std::fs::create_dir_all(&sumex_dir).unwrap();
+        let oversized = "a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES + 1);
+        std::fs::write(sumex_dir.join("pipeline.ts"), oversized).unwrap();
+        let err = read_confined_pipeline_ts(dir.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "expected size limit rejection, got: {err}"
+        );
     }
 }
