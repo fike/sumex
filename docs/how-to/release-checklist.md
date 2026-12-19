@@ -133,9 +133,9 @@ Sumex executes Linux CI/CD inside self-hosted Linux containers and Kata microVMs
 - **Minimal Trigger Surface:** Runs only on `push` tags matching `v*` and manual `workflow_dispatch` (PR-time Linux CLI/package/target cross-compile verification runs in Sumex's `verify-cross-build` step via `./deploy/scripts/cross-build.sh` and `./deploy/scripts/test-cross-build.sh`).
 - **Zero Secrets & Least Privilege:** Enforces top-level `permissions: {}`, job-level `permissions: { contents: read }`, zero `secrets.*`, and only SHA-pinned `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1` (`persist-credentials: false`).
 - **Checks Executed on `macos-15`:**
-  1. macOS `/bin/bash` (Bash 3.2) syntax validation (`/bin/bash -n deploy/scripts/install.sh`).
+  1. macOS `/bin/bash` (Bash 3.2) syntax validation (`/bin/bash -n deploy/scripts/install.sh`, `deploy/scripts/package-release.sh`, and `deploy/scripts/test-install.sh`).
   2. Rust `>= 1.98` verification via `rustup` (plus `protoc` and checksum tooling readiness).
-  3. `cargo test --locked -p sumex-cli`.
+  3. `GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli`.
   4. Full `./deploy/scripts/test-install.sh` packaging + `file://` checksum verification suite.
   5. Release smoke build (`cargo build --release --locked -p sumex-cli --bin sumex` and `./target/release/sumex --help`).
 
@@ -167,5 +167,5 @@ Use this checklist before registering or updating `fike/sumex` at [bestpractices
 
 - [x] **Automated Test & Coverage Floor:** `cargo test --workspace --locked` and `>= 80%` line coverage (`cargo llvm-cov`).
 - [x] **Mutation & Anti-Reward-Hacking Gates:** `cargo mutants` (`0` surviving mutants on `sumex-policy` and `sumex-core`) plus `PolicyEngine` *Test Integrity Delta* and `.sumex/` trust separation.
-- [x] **Static Analysis & Supply-Chain Scanning:** `cargo clippy --workspace --all-targets -- -D warnings`, `uirapia scan .`, `./deploy/scripts/audit-rustsec.sh`, `./deploy/scripts/check-cargo-deny.sh`, `./deploy/scripts/verify-infra-policies.sh`, `./deploy/scripts/lint-scripts.sh --actions`, `./deploy/scripts/run-fuzz.sh --smoke`, `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `./deploy/scripts/run-scorecard.sh --compare-api`.
+- [x] **Static Analysis & Supply-Chain Scanning:** `cargo clippy --workspace --all-targets -- -D warnings`, `uirapia scan . --format sarif --git-history=auto --fail-on high`, `./deploy/scripts/audit-rustsec.sh`, `./deploy/scripts/check-cargo-deny.sh`, `./deploy/scripts/verify-infra-policies.sh`, `./deploy/scripts/lint-scripts.sh --actions`, `./deploy/scripts/run-fuzz.sh --smoke`, `.github/workflows/codeql.yml`, `.github/workflows/scorecard.yml`, and `./deploy/scripts/run-scorecard.sh --compare-api`.
 - [ ] **Badge Enrollment (`bestpractices.dev`):** Submit/update `https://github.com/fike/sumex` on `bestpractices.dev`, publish the badge ID/status, and confirm `CII-Best-Practices >= 5/10` in `./deploy/scripts/run-scorecard.sh --compare-api --strict-api`.

@@ -4,11 +4,37 @@
 # Usage: ./deploy/scripts/package-release.sh [version] [target]
 set -euo pipefail
 
-RAW_VERSION="${1:-v0.2.0}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+read_workspace_version() {
+  awk '
+    /^\[workspace\.package\][[:space:]]*$/ { in_ws = 1; next }
+    /^\[/ { in_ws = 0 }
+    in_ws && /^version[[:space:]]*=/ {
+      sub(/^version[[:space:]]*=[[:space:]]*"/, "", $0)
+      sub(/".*$/, "", $0)
+      print
+      exit
+    }
+  ' "${ROOT_DIR}/Cargo.toml"
+}
+
+WORKSPACE_VERSION="$(read_workspace_version)"
+if [ -z "$WORKSPACE_VERSION" ]; then
+  echo "error: failed to read [workspace.package].version from ${ROOT_DIR}/Cargo.toml" >&2
+  exit 1
+fi
+
+ARG_VERSION="${1:-}"
+if [ "$ARG_VERSION" = "--verify" ]; then
+  RAW_VERSION="v${WORKSPACE_VERSION}-verify"
+elif [ -z "$ARG_VERSION" ]; then
+  RAW_VERSION="v${WORKSPACE_VERSION}"
+else
+  RAW_VERSION="$ARG_VERSION"
+fi
 TAG_VERSION="v${RAW_VERSION#v}"
 HOST_TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
 TARGET="${2:-$HOST_TARGET}"
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 DIST_DIR="${ROOT_DIR}/dist"
 STAGE_NAME="sumex-${TAG_VERSION}-${TARGET}"

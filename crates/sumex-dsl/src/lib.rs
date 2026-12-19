@@ -30,9 +30,23 @@ pub enum DslError {
 
 const SDK_PRELUDE: &str = r#"
 // Deterministic sandbox overrides
-Math.random = () => 0.0;
+Object.defineProperty(Math, "random", {
+  value: () => 0.0,
+  writable: false,
+  configurable: false,
+});
 (function() {
   const OriginalDate = globalThis.Date;
+  OriginalDate.prototype.getTimezoneOffset = () => 0;
+  OriginalDate.prototype.toString = function() {
+    return this.toUTCString();
+  };
+  OriginalDate.prototype.toDateString = function() {
+    return this.toUTCString().slice(0, 16);
+  };
+  OriginalDate.prototype.toTimeString = function() {
+    return this.toUTCString().slice(17, 25) + " GMT+0000 (Coordinated Universal Time)";
+  };
   function DeterministicDate(...args) {
     if (!new.target) {
       return new OriginalDate(0).toUTCString();
@@ -54,7 +68,11 @@ Math.random = () => 0.0;
   DeterministicDate.now = () => 0;
   DeterministicDate.parse = OriginalDate.parse;
   DeterministicDate.UTC = OriginalDate.UTC;
-  globalThis.Date = DeterministicDate;
+  Object.defineProperty(globalThis, "Date", {
+    value: DeterministicDate,
+    writable: false,
+    configurable: false,
+  });
 })();
 Object.defineProperty(globalThis, "performance", {
   value: Object.freeze({
@@ -149,6 +167,11 @@ const __SUMEX_SDK__ = Object.freeze({
 });
 "#;
 
+/// Maximum allowed UTF-8 byte length for `.sumex/pipeline.ts` input.
+pub const MAX_PIPELINE_TS_BYTES: usize = 256 * 1024;
+const SANDBOX_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const SANDBOX_STACK_SIZE_BYTES: usize = 512 * 1024;
+
 /// Transpiles `.sumex/pipeline.ts` in memory via `oxc` (zero external Node/Bun/Deno)
 /// and evaluates it inside an isolated, deterministic `rquickjs` sandbox.
 pub fn evaluate_pipeline_ts(ts_source: &str) -> Result<DagSpec, DslError> {
@@ -163,6 +186,12 @@ pub fn evaluate_pipeline_ts(ts_source: &str) -> Result<DagSpec, DslError> {
 
 /// Transpiles TypeScript source to plain JavaScript using `oxc`.
 pub fn transpile_ts_to_js(ts_source: &str) -> Result<String, DslError> {
+    if ts_source.len() > MAX_PIPELINE_TS_BYTES {
+        return Err(DslError::SandboxError(format!(
+            "pipeline source ({} bytes) exceeds maximum allowed size ({MAX_PIPELINE_TS_BYTES} bytes)",
+            ts_source.len()
+        )));
+    }
     let allocator = Allocator::default();
     let source_type = SourceType::ts();
     let parser_ret = Parser::new(&allocator, ts_source, source_type).parse();
@@ -201,17 +230,11 @@ pub fn transpile_ts_to_js(ts_source: &str) -> Result<String, DslError> {
 }
 
 fn skip_ws_and_comments(js: &str, comment_spans: &[(usize, usize)], mut pos: usize) -> usize {
-    loop {
-        while let Some(ch) = js.get(pos..).and_then(|s| s.chars().next()) {
-            if ch.is_whitespace() {
-                pos += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
+    while let Some(rest) = js.get(pos..) {
+        pos = js.len().saturating_sub(rest.trim_start().len());
         if let Some(&(_, end)) = comment_spans
             .iter()
-            .find(|&&(start, end)| pos >= start && pos < end)
+            .find(|&&(start, end)| (start..end).contains(&pos))
         {
             pos = end;
             continue;
@@ -237,6 +260,77 @@ fn mask_comments(src: &str, base_offset: usize, comment_spans: &[(usize, usize)]
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+fn find_unescaped_open_quote(inner: &str, quote: char) -> Option<usize> {
+    for (idx, ch) in inner.char_indices().rev() {
+        if ch != quote {
+            continue;
+        }
+        let preceding_backslashes = inner
+            .get(..idx)
+            .unwrap_or_default()
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if preceding_backslashes % 2 == 0 {
+            return Some(idx + ch.len_utf8());
+        }
+    }
+    None
+}
+
+fn unescape_js_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                if chars.peek() == Some(&'{') {
+                    let _ = chars.next();
+                    let mut hex = String::new();
+                    for hc in chars.by_ref() {
+                        if hc == '}' {
+                            break;
+                        }
+                        hex.push(hc);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(decoded) = char::from_u32(code)
+                    {
+                        out.push(decoded);
+                    }
+                } else {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(hc) = chars.next() {
+                            hex.push(hc);
+                        }
+                    }
+                    if hex.len() == 4
+                        && let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(decoded) = char::from_u32(code)
+                    {
+                        out.push(decoded);
+                    }
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn resolve_named_import_key(
     js: &str,
     stmt_start: usize,
@@ -250,9 +344,6 @@ fn resolve_named_import_key(
         comment_spans,
     );
     let trimmed = clean.trim_end();
-    if trimmed.ends_with(',') || trimmed.ends_with('{') {
-        return local_name.to_string();
-    }
     let Some(before_as_raw) = trimmed.strip_suffix("as") else {
         return local_name.to_string();
     };
@@ -262,9 +353,10 @@ fn resolve_named_import_key(
         .next_back()
         .filter(|&c| c == '"' || c == '\'')
         && let Some(inner) = before_as.strip_suffix(quote)
-        && let Some((_, quoted_key)) = inner.rsplit_once(quote)
+        && let Some(open_end) = find_unescaped_open_quote(inner, quote)
+        && let Some(quoted_key) = inner.get(open_end..)
     {
-        return quoted_key.to_string();
+        return unescape_js_string(quoted_key);
     }
     let imported = before_as
         .rsplit_once(|ch: char| ch.is_whitespace() || ch == ',' || ch == '{')
@@ -298,13 +390,6 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
     if !module_record.import_metas.is_empty() {
         return Err(DslError::SandboxError(
             "import.meta is not permitted in pipeline".to_string(),
-        ));
-    }
-    if !module_record.star_export_entries.is_empty()
-        || !module_record.indirect_export_entries.is_empty()
-    {
-        return Err(DslError::SandboxError(
-            "re-exports are not permitted in pipeline".to_string(),
         ));
     }
     for specifier in module_record.requested_modules.keys() {
@@ -373,7 +458,7 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
             let Some(entry) = module_record
                 .local_export_entries
                 .iter()
-                .find(|e| e.statement_span == stmt_span && e.export_name.is_default())
+                .find(|e| e.export_name.is_default())
             else {
                 return Err(DslError::TransformError(
                     "unable to locate default export declaration".to_string(),
@@ -442,16 +527,20 @@ fn format_quickjs_exception(ctx: &rquickjs::Ctx<'_>) -> String {
     format!("{exc:?}")
 }
 
+fn is_timed_out(elapsed: Duration, timeout: Duration) -> bool {
+    elapsed >= timeout
+}
+
 fn eval_in_sandbox(script: &str, timeout: Duration) -> Result<String, DslError> {
     let runtime = Runtime::new().map_err(|e| DslError::SandboxError(e.to_string()))?;
-    runtime.set_memory_limit(16 * 1024 * 1024); // 16 MiB
-    runtime.set_max_stack_size(512 * 1024); // 512 KiB
+    runtime.set_memory_limit(SANDBOX_MEMORY_LIMIT_BYTES);
+    runtime.set_max_stack_size(SANDBOX_STACK_SIZE_BYTES);
 
     let start = Instant::now();
     let timed_out = Arc::new(AtomicBool::new(false));
     let timed_out_clone = timed_out.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        if start.elapsed() > timeout {
+        if is_timed_out(start.elapsed(), timeout) {
             timed_out_clone.store(true, Ordering::Relaxed);
             true
         } else {
@@ -515,9 +604,12 @@ mod tests {
 
     #[test]
     fn blocks_infinite_loop_via_timeout() {
+        // Bounded high iteration count (> 200 ms without interrupt, < 30 s if mutated)
+        // so normal runs verify timeout interruption and mutation runs finish as caught.
         let ts = r#"
-            while (true) {}
-            export default { name: "never", steps: [] };
+            let n = 0;
+            for (let i = 0; i < 20_000_000; i++) { n += i; }
+            export default { name: String(n), steps: [] };
         "#;
         let err = evaluate_pipeline_ts(ts).unwrap_err();
         assert!(err.to_string().contains("timed out") || err.to_string().contains("interrupted"));
@@ -982,5 +1074,203 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_206_enforces_source_size_memory_stack_timeout_and_utc_determinism() {
+        // Source byte cap
+        let prefix = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({ name: "cap", steps: [step("ok", { command: ["true"] })] });
+// "#;
+        let exact_ts = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_PIPELINE_TS_BYTES - prefix.len())
+        );
+        assert_eq!(exact_ts.len(), MAX_PIPELINE_TS_BYTES);
+        assert!(evaluate_pipeline_ts(&exact_ts).is_ok());
+
+        let too_big = format!("{exact_ts}x");
+        let err = evaluate_pipeline_ts(&too_big).unwrap_err();
+        assert!(matches!(err, DslError::SandboxError(ref m) if m.contains("exceeds maximum")));
+
+        // Frozen Math.random, locked Date, and UTC-pinned string methods
+        let det_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            try { (Math as any).random = () => 0.5; } catch (_) {}
+            try { (globalThis as any).Date = () => 123; } catch (_) {}
+            const d = new Date(0);
+            if (Math.random() !== 0 || Date.now() !== 0) {
+                throw new Error("Math.random or Date was mutable");
+            }
+            if (d.getTimezoneOffset() !== 0 || d.toString() !== d.toUTCString()) {
+                throw new Error(`non-UTC Date output: ${d.getTimezoneOffset()} / ${d.toString()}`);
+            }
+            export default definePipeline({
+                name: `${d.toDateString()}|${d.toTimeString()}`,
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(det_ts).expect("UTC/frozen globals should pass");
+        assert_eq!(
+            dag.name,
+            "Thu, 01 Jan 1970|00:00:00 GMT+0000 (Coordinated Universal Time)"
+        );
+
+        // Timeout boundary helper
+        assert!(!is_timed_out(
+            Duration::from_millis(199),
+            Duration::from_millis(200)
+        ));
+        assert!(is_timed_out(
+            Duration::from_millis(200),
+            Duration::from_millis(200)
+        ));
+        assert!(is_timed_out(
+            Duration::from_millis(201),
+            Duration::from_millis(200)
+        ));
+
+        // Memory limit pinned from both below (4 MiB OK) and above (20 MiB fails)
+        let ok_mem = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            const buf = "a".repeat(4 * 1024 * 1024);
+            export default definePipeline({
+                name: `mem-${buf.length}`,
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        assert_eq!(evaluate_pipeline_ts(ok_mem).unwrap().name, "mem-4194304");
+
+        let over_mem = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            const buf = "x".repeat(20 * 1024 * 1024);
+            export default definePipeline({
+                name: `mem-${buf.length}`,
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        let mem_err = evaluate_pipeline_ts(over_mem).unwrap_err();
+        assert!(
+            matches!(mem_err, DslError::SandboxError(_)),
+            "expected memory SandboxError, got: {mem_err:?}"
+        );
+
+        // Stack limit pinned from both below (depth 100 OK) and above (unbounded fails)
+        let ok_stack = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            function down(n: number): number { return n === 0 ? 0 : down(n - 1) + 1; }
+            export default definePipeline({
+                name: `stk-${down(100)}`,
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        assert_eq!(evaluate_pipeline_ts(ok_stack).unwrap().name, "stk-100");
+
+        let over_stack = r#"
+            function boom(): number { return boom() + 1; }
+            export default { name: String(boom()), steps: [] };
+        "#;
+        let stack_err = evaluate_pipeline_ts(over_stack).unwrap_err();
+        assert!(
+            matches!(stack_err, DslError::SandboxError(_)),
+            "expected stack SandboxError, got: {stack_err:?}"
+        );
+    }
+
+    #[test]
+    fn issue_206_covers_comments_masking_import_keys_reexports_and_default_semicolons() {
+        // Direct mask_comments boundary coverage with base_offset > 0
+        let masked = mask_comments(
+            "0123456789",
+            10,
+            &[(2, 8), (8, 12), (14, 16), (18, 25), (20, 22), (25, 30)],
+        );
+        assert_eq!(masked, "  23  67  ");
+
+        // Direct skip_ws_and_comments coverage
+        let s = "/*a*/   /*b*/x";
+        assert_eq!(skip_ws_and_comments(s, &[(0, 5), (8, 13)], 0), 13);
+        assert_eq!(skip_ws_and_comments(s, &[(0, 5), (8, 13)], 5), 13);
+        assert_eq!(skip_ws_and_comments(s, &[(0, 5), (8, 13)], 13), 13);
+
+        // Indirect & namespace re-exports rejected (`export { step } from ...`, `export * as ns from ...`)
+        for reexport in [
+            r#"export { step } from "@sumex/sdk";"#,
+            r#"export * as ns from "@sumex/sdk";"#,
+        ] {
+            assert!(
+                matches!(
+                    evaluate_pipeline_ts(reexport),
+                    Err(DslError::SandboxError(_))
+                ),
+                "expected re-export rejection for: {reexport}"
+            );
+        }
+
+        // Escaped quoted import keys (single/double quotes, \uXXXX, \u{...}) & compact separators
+        let escaped_imports = concat!(
+            "import { /*a*/ \"st\\u0065p\" /*b*/ as /*c*/ s, 'define\\u{50}ipeline' as dp } from \"@sumex/sdk\";\n",
+            "import {step as s2,evalStep as es2} from \"@sumex/sdk\";\n",
+            "export /* c1 */ /* c2 */ const cmd = [\"true\"];\n",
+            "/* lead */ export const label = \"ok\";\n",
+            "export default dp({ name: label, steps: [s(\"a\", { command: cmd }), s2(\"b\", { command: cmd })], evals: [es2(\"e\", { depends_on: [\"a\"], rubric: \"r\" })] })\n",
+        );
+        let wrapped_no_semi =
+            wrap_for_sandbox(escaped_imports).expect("wrap without trailing semi");
+        assert!(
+            wrapped_no_semi.contains("}) ;\n") || wrapped_no_semi.contains("});\n"),
+            "expected semicolon inserted after default export: {wrapped_no_semi}"
+        );
+        let json_out = eval_in_sandbox(&wrapped_no_semi, Duration::from_millis(200))
+            .expect("escaped import keys should execute");
+        let dag: DagSpec = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(dag.steps.len(), 2);
+        assert_eq!(dag.evals.len(), 1);
+
+        // Trailing semicolon must not be doubled
+        let with_semi = concat!(
+            "import { definePipeline, step } from \"@sumex/sdk\";\n",
+            "export default definePipeline({ name: \"semi\", steps: [step(\"a\", { command: [\"true\"] })] });\n",
+        );
+        let wrapped_semi = wrap_for_sandbox(with_semi).expect("wrap with trailing semi");
+        assert!(
+            !wrapped_semi.contains("});;"),
+            "must not double trailing semicolon: {wrapped_semi}"
+        );
+        // Multiple named imports verifying unescaped_js_string & single/double quote matching
+        assert_eq!(
+            unescape_js_string(r#"a\"b\'c\\d\ne\rf\t\u0065\u{50}\x"#),
+            "a\"b'c\\d\ne\rf\tePx"
+        );
+        let key_dq = r#"import { "st\"ep" as s } from "@sumex/sdk";"#;
+        let idx_dq = key_dq.find(" as s").unwrap() + " as ".len();
+        assert_eq!(
+            resolve_named_import_key(key_dq, 0, idx_dq, "s", &[]),
+            "st\"ep"
+        );
+        let key_sq = r#"import { 'st\'ep' as s } from "@sumex/sdk";"#;
+        let idx_sq = key_sq.find(" as s").unwrap() + " as ".len();
+        assert_eq!(
+            resolve_named_import_key(key_sq, 0, idx_sq, "s", &[]),
+            "st'ep"
+        );
+        let key_brace = r#"import {step as s} from "@sumex/sdk";"#;
+        let idx_b = key_brace.find(" as s").unwrap() + " as ".len();
+        assert_eq!(
+            resolve_named_import_key(key_brace, 0, idx_b, "s", &[]),
+            "step"
+        );
+        let key_comma = r#"import { definePipeline,step as s } from "@sumex/sdk";"#;
+        let idx_c = key_comma.find(" as s").unwrap() + " as ".len();
+        assert_eq!(
+            resolve_named_import_key(key_comma, 0, idx_c, "s", &[]),
+            "step"
+        );
+        let key_plain = r#"import { step } from "@sumex/sdk";"#;
+        let idx_p = key_plain.find("step").unwrap();
+        assert_eq!(
+            resolve_named_import_key(key_plain, 0, idx_p, "step", &[]),
+            "step"
+        );
     }
 }

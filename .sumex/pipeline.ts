@@ -26,7 +26,7 @@ export default definePipeline({
     }),
     step("test-unit", {
       depends_on: ["check"],
-      command: ["cargo", "test", "--workspace", "--lib"],
+      command: ["cargo", "test", "--workspace", "--lib", "--bins"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -40,9 +40,23 @@ export default definePipeline({
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
+    step("test-doc", {
+      depends_on: ["check"],
+      command: ["cargo", "test", "--workspace", "--doc"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/**/*.rs",
+        "proto/**/*.proto",
+        "integrations/**/*",
+      ],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
+    }),
     step("test-e2e", {
       depends_on: ["test-unit"],
-      command: ["cargo", "test", "--workspace", "--tests"],
+      command: ["cargo", "test", "--workspace", "--test", "*"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -54,6 +68,32 @@ export default definePipeline({
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
+    }),
+    step("test-mutation-dsl", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "mutants", "-p", "sumex-dsl", "--no-shuffle", "-j", "4", "--timeout", "30"],
+      inputs: [
+        ".sumex/pipeline.ts",
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+        "crates/sumex-dsl/Cargo.toml",
+        "crates/sumex-dsl/**/*.rs",
+        "sdks/typescript/src/**/*.ts",
+      ],
+      interface_inputs: [
+        ".sumex/pipeline.ts",
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+        "crates/sumex-dsl/Cargo.toml",
+        "crates/sumex-dsl/**/*.rs",
+        "sdks/typescript/src/**/*.ts",
+      ],
+      env_allowlist: ["CARGO_TARGET_DIR"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
     }),
     step("test-mutation", {
@@ -381,11 +421,26 @@ export default definePipeline({
       ],
       resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
     }),
+    step("verify-versions", {
+      commands: [
+        ["./deploy/scripts/verify-versions.sh"],
+        ["./deploy/scripts/test-verify-versions.sh"],
+      ],
+      inputs: [
+        "Cargo.toml",
+        "sdks/typescript/package.json",
+        "deploy/helm/sumex/Chart.yaml",
+        "CHANGELOG.md",
+        "deploy/scripts/verify-versions.sh",
+        "deploy/scripts/test-verify-versions.sh",
+      ],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 60000 },
+    }),
     step("package-release-verify", {
       stage: "release",
       depends_on: ["test-unit", "sast-uirapia"],
       cache_policy: "disabled",
-      command: ["./deploy/scripts/package-release.sh", "v0.2.0-verify"],
+      command: ["./deploy/scripts/package-release.sh", "--verify"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",

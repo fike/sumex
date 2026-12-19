@@ -200,8 +200,8 @@
           </ul>
 
           <div class="plate-footer">
-            <span>CHARLESCD 7-JOB COLD: <strong>24.43 s (3.5x VS GHA)</strong></span>
-            <span>WARM ACTIVE COMPUTE: <strong>0.54 s (VS 256 s GHA)</strong></span>
+            <span>SUITE B 7-JOB COLD: <strong>24.43 s (3.5x VS GHA)</strong></span>
+            <span>PR #2 WARM ACTIVE COMPUTE: <strong>0.54 s (VS 256 s GHA)</strong></span>
           </div>
         </aside>
       </div>
@@ -302,7 +302,7 @@
                 <ul class="panel-facts">
                   <li><span>Transport</span><strong>gRPC (<code>:50051</code>) + Ratatui TUI</strong></li>
                   <li><span>Local isolation</span><strong><code>fuse-overlayfs</code> CoW + copy fallback</strong></li>
-                  <li><span>Stage selection</span><strong><code>pre_pr</code>, <code>post_merge</code>, <code>release</code>, <code>scheduled</code>, <code>eval</code></strong></li>
+                  <li><span>Stage selection</span><strong><code>pre_pr</code>, <code>post_merge</code> (<code>post_pr</code>), <code>release</code>, <code>scheduled</code>, <code>eval</code>, comma-separated, or <code>all</code>/<code>*</code></strong></li>
                   <li><span>SDK tooling</span><strong><code>npm install -D @sumex/sdk</code></strong></li>
                 </ul>
               </div>
@@ -345,7 +345,7 @@ sumex run --tui
                 <ul class="panel-facts">
                   <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
                   <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code></strong></li>
-                  <li><span>Built-in distillers</span><strong><code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code></strong></li>
+                  <li><span>Built-in distillers</span><strong><code>auto</code>, <code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code></strong></li>
                   <li><span>Attestation</span><strong>Unsigned SLSA v1.0 JSON + hash-chained <code>audit.jsonl</code></strong></li>
                   <li><span>Secret scrubbing</span><strong><code>SecretVault</code> before CAS storage</strong></li>
                 </ul>
@@ -682,7 +682,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>0 ms AST Cutoff vs 0.54 s Compute</h3>
-            <p>Internal or comment edits in TypeScript (the CharlesCD <code>butler</code> service) leave normalized public signatures unchanged via <code>tree-sitter</code>, pruning <code>52 s</code> of Node/Jest to <code>0 ms</code> and leaving only <code>0.54 s</code> of live SAST work (<code>474x</code> less than GHA&rsquo;s <code>256.0 s</code>).</p>
+            <p>Internal or comment edits in TypeScript (the CharlesCD <code>butler</code> service; <code>v0.1.0</code> baseline before the <code>v0.2.0</code> lib/app split) leave normalized public signatures unchanged via <code>tree-sitter</code>, pruning <code>52 s</code> of Node/Jest to <code>0 ms</code> and leaving only <code>0.54 s</code> of live SAST work (<code>474x</code> less than GHA&rsquo;s <code>256.0 s</code>).</p>
           </article>
           <article class="crate-cell">
             <h3>4-vCPU Parity &amp; 4-PR Swarms</h3>
@@ -869,7 +869,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 </tr>
                 <tr>
                   <th scope="row">Kubernetes Untrusted PRs (Pool A + Pool B Kata)</th>
-                  <td data-label="Server --runner Mode"><code>cluster</code> + <code>--k8s-warm-pool</code> (or <code>k8s-sandbox</code>)</td>
+                  <td data-label="Server --runner Mode"><code>cluster</code> + <code>--k8s-api-url</code> + <code>--k8s-warm-pool</code> (or <code>k8s-sandbox</code>)</td>
                   <td data-label="Isolation &amp; Best Fit">Routes <code>HIGH</code>-risk diffs, <code>release</code> stages, and <code>ephemeral_vm</code> steps to single-use Kata Cloud Hypervisor VMs</td>
                   <td data-label="Guide"><a href="./docs/how-to/kata-offline-cache.html">Pool B &amp; Offline</a></td>
                 </tr>

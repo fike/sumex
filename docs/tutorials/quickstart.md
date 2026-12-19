@@ -5,7 +5,7 @@
 This 4-step hands-on tutorial takes you from installation to watching **Exact CAS (`0 ms`)** and **AST Early Cutoff (`0 ms`)** run locally against uncommitted edits. In plain English, **Exact CAS** skips re-running a step whenever its matching files and command are unchanged, and **AST Early Cutoff** skips downstream test suites when only comments or private code changed in an upstream dependency.
 
 > [!NOTE]
-> **Prerequisites:** Linux or macOS, `git`, `curl`, an existing Git repository with at least one commit (`HEAD`), and free localhost ports `:50051` (gRPC) and `:8080` (HTTP/MCP). Unlike single-shot CLI task runners, Sumex separates a persistent **Control Plane daemon (`sumex-server`)**—which holds your cache (`.sumex-data`) and sandboxes—from lightweight clients (`sumex` CLI/TUI, AI agents over `/mcp`, and GitHub PRs). For a conceptual overview, read [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md).
+> **Prerequisites:** Linux or macOS, `git`, `curl`, an existing Git repository (at least one commit `HEAD` is recommended; unborn-`HEAD` 0-commit repos are also supported via `extra_files`), and free localhost ports `:50051` (gRPC) and `:8080` (HTTP/MCP). Unlike single-shot CLI task runners, Sumex separates a persistent **Control Plane daemon (`sumex-server`)**—which holds your cache (`.sumex-data`) and sandboxes—from lightweight clients (`sumex` CLI/TUI, AI agents over `/mcp`, and GitHub PRs). For a conceptual overview, read [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sumex.md).
 
 ---
 
@@ -233,7 +233,7 @@ How to read that summary:
 | `sumex-server: command not found` | Ran `install.sh` without `--components all`, or `~/.local/bin` missing from `$PATH` | Run `bash install.sh --components all` and `export PATH="$HOME/.local/bin:$PATH"` |
 | `failed to connect to http://127.0.0.1:50051` | Terminal 1 `sumex-server` is not running (or ports `:50051`/`:8080` differ) | Start `sumex-server` in Terminal 1, or pass `--server http://<host>:<port>` |
 | `cargo: No such file` / `could not find Cargo.toml` | Running the default Rust starter in a non-Rust repository | Update `command`/`inputs` in `.sumex/pipeline.ts` or run `sumex import-gha` |
-| `Policy: risk=MEDIUM decision=HUMAN_REVIEW_REQUIRED` on first run | `.sumex/` edits paired with `>= 11` untracked files (e.g. from `sumex init --agents`) hit Blast Radius `>= 0.5` | Expected governance escalation; commit your setup files or stage only `.sumex/pipeline.ts` |
+| `Policy: risk=MEDIUM decision=HUMAN_REVIEW_REQUIRED` on first run | `.sumex/` edits paired with `>= 4` additional files (e.g. `sumex init --agents` writes 19 untracked files) hit Blast Radius `>= 0.5` | Expected governance escalation; commit your setup files or stage only `.sumex/pipeline.ts` |
 
 ---
 
