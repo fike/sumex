@@ -531,11 +531,13 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             }));
         }
 
-        let result = self
-            .engine
-            .execute_patch(sub)
-            .await
-            .map_err(|e| Status::internal(self.engine.secrets.redact_str(&e.to_string())))?;
+        let result = self.engine.execute_patch(sub).await.map_err(|e| {
+            if crate::engine::is_overloaded_error(&e) {
+                Status::resource_exhausted(e.to_string())
+            } else {
+                Status::internal(self.engine.secrets.redact_str(&e.to_string()))
+            }
+        })?;
 
         let distilled_diagnostics_json = result
             .diagnostics

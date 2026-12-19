@@ -53,6 +53,9 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--repo-root` | `SUMEX_REPO_ROOT` | `None` | Local checkout workspace root used by local/MCP speculative runs (remote `--github-repo` bare mirrors live under `--data-dir`, not `--repo-root`) |
 | `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Bearer token protecting all non-`/healthz` HTTP/SSE/MCP routes and all gRPC services (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`) |
 | `--allow-unauthenticated` | `SUMEX_ALLOW_UNAUTHENTICATED` | `false` | Explicitly allow unauthenticated non-loopback binds (development only; insecure) |
+| `--max-concurrent-runs` | `SUMEX_MAX_CONCURRENT_RUNS` | `16` | Maximum concurrent pipeline runs permitted before shedding load (`resource_exhausted` / JSON-RPC `-32029`) |
+| `--http-allowed-origin` | `SUMEX_HTTP_ALLOWED_ORIGINS` | `[]` | Repeatable or comma-separated `Origin` allowlist for `/mcp` and `/admin/gc` (loopback and same-origin allowed by default) |
+| `--http-allowed-host` | `SUMEX_HTTP_ALLOWED_HOSTS` | `[]` | Repeatable or comma-separated `Host` allowlist for `/mcp` and `/admin/gc` DNS-rebinding protection |
 | `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Optional JSON secret map scrubbed by `SecretVault` alongside any `SUMEX_SECRET_<NAME>` host environment variables |
 | `--otlp-endpoint` | `SUMEX_OTLP_ENDPOINT` | `None` | Optional OTLP HTTP base endpoint for exporting OpenTelemetry metrics to `<endpoint>/v1/metrics` |
 | `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on gRPC listeners and cluster peers |

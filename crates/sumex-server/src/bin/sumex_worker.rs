@@ -686,7 +686,7 @@ async fn main() -> Result<()> {
     let drain_timeout = Duration::from_secs(args.drain_timeout_secs);
     let cp_down = args.control_plane_url;
     let node_down = node_svc;
-    let mut builder = Server::builder();
+    let mut builder = sumex_server::cluster::apply_grpc_server_defaults(Server::builder());
     if let Some(tls) = grpc_server_tls {
         builder = builder
             .tls_config(tls)

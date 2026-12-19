@@ -67,6 +67,26 @@ struct Args {
     #[arg(long, env = "SUMEX_ALLOW_UNAUTHENTICATED", default_value_t = false)]
     allow_unauthenticated: bool,
 
+    /// Maximum concurrent pipeline runs permitted before shedding load
+    #[arg(long, env = "SUMEX_MAX_CONCURRENT_RUNS", default_value_t = 16)]
+    max_concurrent_runs: usize,
+
+    /// Additional allowed Origin headers/hosts for `/mcp` and `/admin/gc` (repeatable or comma-separated)
+    #[arg(
+        long = "http-allowed-origin",
+        env = "SUMEX_HTTP_ALLOWED_ORIGINS",
+        value_delimiter = ','
+    )]
+    http_allowed_origins: Vec<String>,
+
+    /// Additional allowed Host headers for `/mcp` and `/admin/gc` (repeatable or comma-separated)
+    #[arg(
+        long = "http-allowed-host",
+        env = "SUMEX_HTTP_ALLOWED_HOSTS",
+        value_delimiter = ','
+    )]
+    http_allowed_hosts: Vec<String>,
+
     /// Optional Control Plane JSON secrets file for automatic log redaction
     #[arg(long, env = "SUMEX_SECRETS_FILE")]
     secrets_file: Option<PathBuf>,
@@ -693,6 +713,7 @@ async fn main() -> Result<()> {
     let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
     let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
     let grpc_tls_enabled = grpc_server_tls.is_some();
+    let grpc_client_tls_enabled = grpc_client_tls.is_some();
     let grpc_mtls = grpc_server_tls.is_some() && args.grpc_ca_cert.is_some();
     validate_listener_auth_policy(
         args.grpc_addr,
@@ -832,7 +853,14 @@ async fn main() -> Result<()> {
     .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
     .with_gc_runs_max_age_secs(
         (args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs),
-    );
+    )
+    .with_max_concurrent_runs(args.max_concurrent_runs)
+    .with_http_security(sumex_server::engine::HttpSecurityConfig {
+        strict_loopback_host: args.http_addr.ip().is_loopback(),
+        allowed_hosts: args.http_allowed_hosts.clone(),
+        allowed_origins: args.http_allowed_origins.clone(),
+        ..sumex_server::engine::HttpSecurityConfig::default()
+    });
     if cluster_enabled {
         engine_builder = engine_builder.with_worker_registry(worker_registry.clone());
     }
@@ -883,16 +911,19 @@ async fn main() -> Result<()> {
         None
     };
 
-    let grpc_service =
-        pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()));
+    let grpc_service = pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(
+        engine.clone(),
+    ))
+    .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
+    .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES);
     let worker_registry_service = cluster_enabled.then(|| {
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
                 .with_auth_token(args.auth_token.clone())
-                .with_require_tls(grpc_tls_enabled || grpc_client_tls.is_some()),
+                .with_require_tls(grpc_tls_enabled || grpc_client_tls_enabled),
         )
-        .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024)
+        .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
     });
     let http_router = mcp::build_http_router(engine.clone(), github_poller, Some(scheduler));
 
@@ -921,7 +952,7 @@ async fn main() -> Result<()> {
     });
 
     let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
-    let mut grpc_builder = Server::builder();
+    let mut grpc_builder = sumex_server::cluster::apply_grpc_server_defaults(Server::builder());
     if let Some(tls) = grpc_server_tls {
         grpc_builder = grpc_builder
             .tls_config(tls)

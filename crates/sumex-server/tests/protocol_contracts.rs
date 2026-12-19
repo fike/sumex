@@ -226,6 +226,21 @@ async fn mcp_2025_03_26_conformance_contract() {
         ctype.contains("text/event-stream"),
         "expected text/event-stream, got {ctype}"
     );
+
+    // 10. JSON-RPC batch exceeding 32 items -> 400 Bad Request with code -32600
+    let batch_33: Vec<Value> = (1..=33)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+        .collect();
+    let batch_resp = client
+        .post(&mcp_url)
+        .bearer_auth(token)
+        .json(&batch_33)
+        .send()
+        .await
+        .expect("oversized batch");
+    assert_eq!(batch_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let batch_json: Value = batch_resp.json().await.expect("batch error json");
+    assert_eq!(batch_json["error"]["code"], -32600);
 }
 
 #[derive(Clone)]

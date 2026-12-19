@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use ulid::Ulid;
 use walkdir::WalkDir;
 
-const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FETCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SINGLE_FETCH_BLOB_BYTES: usize = MAX_GRPC_MESSAGE_BYTES - 1024 * 1024;
 const MAX_FETCH_REQUEST_BYTES: usize = 1024 * 1024;
@@ -166,6 +166,16 @@ pub fn validate_pod_ip(raw: &str) -> Result<std::net::IpAddr> {
     raw.trim()
         .parse::<std::net::IpAddr>()
         .with_context(|| format!("invalid Kubernetes pod IP '{raw}'"))
+}
+
+/// Applies hardened timeout, keepalive, and per-connection concurrency limits to Tonic gRPC servers.
+pub fn apply_grpc_server_defaults(builder: tonic::transport::Server) -> tonic::transport::Server {
+    builder
+        .timeout(Duration::from_secs(1800))
+        .http2_keepalive_interval(Some(Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .concurrency_limit_per_connection(64)
 }
 
 /// Configures a Tonic gRPC `Endpoint` with bounded connect/RPC timeouts and TCP/HTTP2 keepalive.

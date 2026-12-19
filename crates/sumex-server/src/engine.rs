@@ -191,6 +191,53 @@ impl SessionAttemptsCache {
     }
 }
 
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 16;
+
+/// Returned when `SumexEngine`'s active-run admission semaphore is saturated.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerOverloadedError;
+
+impl std::fmt::Display for ServerOverloadedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("server overloaded: too many concurrent runs")
+    }
+}
+
+impl std::error::Error for ServerOverloadedError {}
+
+/// Returns `true` if `err` represents run admission overload (`ServerOverloadedError`).
+pub fn is_overloaded_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ServerOverloadedError>().is_some()
+}
+
+/// Security and admission-control configuration for the HTTP/MCP/SSE router.
+#[derive(Debug, Clone)]
+pub struct HttpSecurityConfig {
+    pub strict_loopback_host: bool,
+    pub allowed_hosts: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub rate_limit_per_sec: u32,
+    pub rate_limit_burst: u32,
+    pub max_http_concurrency: usize,
+    pub max_sse_connections: usize,
+    pub sse_idle_timeout: Duration,
+}
+
+impl Default for HttpSecurityConfig {
+    fn default() -> Self {
+        Self {
+            strict_loopback_host: true,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            rate_limit_per_sec: 120,
+            rate_limit_burst: 240,
+            max_http_concurrency: 128,
+            max_sse_connections: 64,
+            sse_idle_timeout: Duration::from_secs(300),
+        }
+    }
+}
+
 pub struct SumexEngine {
     pub cas: CasStore,
     pub runner: Arc<dyn SandboxRunner>,
@@ -209,6 +256,8 @@ pub struct SumexEngine {
     session_attempts: Mutex<SessionAttemptsCache>,
     events: std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
     dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
+    active_run_semaphore: Arc<tokio::sync::Semaphore>,
+    http_security: HttpSecurityConfig,
     patch_to_feedback_hist: Histogram<f64>,
     compression_ratio_hist: Histogram<f64>,
     convergence_loops_hist: Histogram<f64>,
@@ -267,6 +316,10 @@ impl SumexEngine {
             session_attempts: Mutex::new(SessionAttemptsCache::default()),
             events: std::sync::RwLock::new(HashMap::new()),
             dsl_eval_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DSL_EVALS)),
+            active_run_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_CONCURRENT_RUNS,
+            )),
+            http_security: HttpSecurityConfig::default(),
             patch_to_feedback_hist,
             compression_ratio_hist,
             convergence_loops_hist,
@@ -276,6 +329,25 @@ impl SumexEngine {
     pub fn with_worker_registry(mut self, registry: Arc<crate::cluster::WorkerRegistry>) -> Self {
         self.worker_registry = Some(registry);
         self
+    }
+
+    pub fn with_max_concurrent_runs(mut self, max_runs: usize) -> Self {
+        self.active_run_semaphore = Arc::new(tokio::sync::Semaphore::new(max_runs.max(1)));
+        self
+    }
+
+    pub fn with_http_security(mut self, cfg: HttpSecurityConfig) -> Self {
+        self.http_security = cfg;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn try_acquire_run_permit_for_test(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.active_run_semaphore.clone().try_acquire_owned().ok()
+    }
+
+    pub fn http_security(&self) -> &HttpSecurityConfig {
+        &self.http_security
     }
 
     pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
@@ -529,6 +601,11 @@ impl SumexEngine {
             }
         }
 
+        let _run_permit = self
+            .active_run_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::Error::new(ServerOverloadedError))?;
         let _active_run = self.cas.enter_active_run();
         let run_id = explicit_run_id.unwrap_or_else(|| format!("run_{}", Ulid::generate()));
         let tx = self.register_events(&run_id);
