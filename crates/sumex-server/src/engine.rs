@@ -4047,6 +4047,12 @@ export default definePipeline({
             res.diagnostics.iter().all(|r| r.step_id != "sarif-auto"),
             "distiller: auto must not auto-detect SARIF on exit 0"
         );
+        assert!(
+            res.steps
+                .iter()
+                .any(|s| s.step_id == "sarif-auto" && s.state == "PASSED"),
+            "sarif-auto step must still execute and pass on exit 0"
+        );
 
         // Persisted run retains workdir and redacted diagnostics.
         let stored = engine.get_run(&res.run_id).await.unwrap().unwrap();
