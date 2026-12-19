@@ -4848,6 +4848,25 @@ mod tests {
     use sumex_runner::LocalIsolatedRunner;
     use tokio::sync::Mutex;
 
+    fn hermetic_git() -> Command {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_EDITOR", "false")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd
+    }
+
     #[derive(Clone)]
     struct MockGhState {
         head_sha: String,
@@ -4875,7 +4894,7 @@ export default definePipeline({
         std::fs::write(repo_dir.join("src/lib.rs"), "pub fn x() -> u32 { 1 }\n").unwrap();
 
         assert!(
-            Command::new("git")
+            hermetic_git()
                 .args(["init", "-q"])
                 .current_dir(&repo_dir)
                 .status()
@@ -4883,7 +4902,7 @@ export default definePipeline({
                 .success()
         );
         assert!(
-            Command::new("git")
+            hermetic_git()
                 .args(["config", "user.email", "ci@sumex.dev"])
                 .current_dir(&repo_dir)
                 .status()
@@ -4891,7 +4910,7 @@ export default definePipeline({
                 .success()
         );
         assert!(
-            Command::new("git")
+            hermetic_git()
                 .args(["config", "user.name", "Sumex"])
                 .current_dir(&repo_dir)
                 .status()
@@ -4899,7 +4918,7 @@ export default definePipeline({
                 .success()
         );
         assert!(
-            Command::new("git")
+            hermetic_git()
                 .args(["add", "."])
                 .current_dir(&repo_dir)
                 .status()
@@ -4907,7 +4926,7 @@ export default definePipeline({
                 .success()
         );
         assert!(
-            Command::new("git")
+            hermetic_git()
                 .args(["commit", "-q", "-m", "init"])
                 .current_dir(&repo_dir)
                 .status()
@@ -4915,7 +4934,7 @@ export default definePipeline({
                 .success()
         );
         let sha1 = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -5041,7 +5060,7 @@ export default definePipeline({
         // Commit 2 (failing) -> updates existing comment via PATCH and posts failure status
         std::fs::write(repo_dir.join("src/lib.rs"), "FAIL\n").unwrap();
         assert!(
-            Command::new("git")
+            hermetic_git()
                 .args(["add", "."])
                 .current_dir(&repo_dir)
                 .status()
@@ -5049,7 +5068,7 @@ export default definePipeline({
                 .success()
         );
         assert!(
-            Command::new("git")
+            hermetic_git()
                 .args(["commit", "-q", "-m", "break"])
                 .current_dir(&repo_dir)
                 .status()
@@ -5057,7 +5076,7 @@ export default definePipeline({
                 .success()
         );
         let sha2 = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -5153,7 +5172,7 @@ export default definePipeline({
             vec!["commit", "-q", "-m", "init"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -5162,7 +5181,7 @@ export default definePipeline({
             );
         }
         let head_sha = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -5531,7 +5550,7 @@ export default definePipeline({
             vec!["commit", "-q", "-m", "init"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -5861,7 +5880,7 @@ export default definePipeline({
             vec!["tag", "v0.0.1"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -5870,7 +5889,7 @@ export default definePipeline({
             );
         }
         let sha1 = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -6012,7 +6031,7 @@ export default definePipeline({
             vec!["tag", "latest"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -6021,7 +6040,7 @@ export default definePipeline({
             );
         }
         let sha2 = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -6149,7 +6168,7 @@ export default definePipeline({
             vec!["commit", "-q", "-m", "init"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -6158,7 +6177,7 @@ export default definePipeline({
             );
         }
         let head_sha = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -6454,7 +6473,7 @@ export default definePipeline({
         .unwrap();
 
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = hermetic_git()
                 .args(args)
                 .current_dir(&repo_dir)
                 .output()
@@ -6463,7 +6482,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -6763,7 +6782,7 @@ export default definePipeline({
         .unwrap();
 
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = hermetic_git()
                 .args(args)
                 .current_dir(&repo_dir)
                 .output()
@@ -6772,7 +6791,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -7054,7 +7073,7 @@ export default definePipeline({
         std::fs::write(repo_dir.join("base_marker.txt"), "trusted\n").unwrap();
 
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = hermetic_git()
                 .args(args)
                 .current_dir(&repo_dir)
                 .output()
@@ -7063,7 +7082,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -7409,11 +7428,7 @@ export default definePipeline({ name: "askpass", steps: [step("ok", { command: [
         )
         .unwrap();
         let git_in = |dir: &Path, args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .output()
-                .unwrap();
+            let out = hermetic_git().args(args).current_dir(dir).output().unwrap();
             assert!(out.status.success(), "git {args:?} failed: {:?}", out);
         };
         git_in(&work_repo, &["init", "-q", "-b", "main"]);
@@ -7422,7 +7437,7 @@ export default definePipeline({ name: "askpass", steps: [step("ok", { command: [
         git_in(&work_repo, &["add", "."]);
         git_in(&work_repo, &["commit", "-q", "-m", "base"]);
         let base_sha = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&work_repo)
                 .output()
@@ -7432,7 +7447,7 @@ export default definePipeline({ name: "askpass", steps: [step("ok", { command: [
         .trim()
         .to_string();
 
-        let clone_bare = Command::new("git")
+        let clone_bare = hermetic_git()
             .args([
                 "clone",
                 "--bare",
@@ -7484,7 +7499,7 @@ export default definePipeline({ name: "askpass", steps: [step("ok", { command: [
                             seen.store(true, std::sync::atomic::Ordering::SeqCst);
                             let service = q.get("service").cloned().unwrap_or_default();
                             assert_eq!(service, "git-upload-pack");
-                            let out = Command::new("git")
+                            let out = hermetic_git()
                                 .args([
                                     "upload-pack",
                                     "--stateless-rpc",
@@ -7529,7 +7544,7 @@ export default definePipeline({ name: "askpass", steps: [step("ok", { command: [
                             );
                         }
                         seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let mut child = Command::new("git")
+                        let mut child = hermetic_git()
                             .args(["upload-pack", "--stateless-rpc", bare.to_str().unwrap()])
                             .stdin(std::process::Stdio::piped())
                             .stdout(std::process::Stdio::piped())
@@ -7652,7 +7667,7 @@ export default definePipeline({
         .unwrap();
 
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = hermetic_git()
                 .args(args)
                 .current_dir(&repo_dir)
                 .output()
@@ -7661,7 +7676,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -8067,7 +8082,7 @@ export default definePipeline({{
             vec!["commit", "-q", "-m", "init"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -8076,7 +8091,7 @@ export default definePipeline({{
             );
         }
         let head_sha = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -8323,7 +8338,7 @@ export default definePipeline({
 
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(args)
                     .current_dir(&repo_dir)
                     .status()
@@ -8333,7 +8348,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -8593,7 +8608,7 @@ export default definePipeline({
 
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(args)
                     .current_dir(&repo_dir)
                     .status()
@@ -8603,7 +8618,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -8895,7 +8910,7 @@ export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true
             vec!["commit", "-q", "-m", "init"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -9484,7 +9499,7 @@ export default definePipeline({
         std::fs::write(repo_dir.join("src/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
 
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = hermetic_git()
                 .args(args)
                 .current_dir(&repo_dir)
                 .output()
@@ -9493,7 +9508,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -9711,7 +9726,7 @@ export default definePipeline({ name: "corrupt", steps: [step("ok", { command: [
         .unwrap();
 
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = hermetic_git()
                 .args(args)
                 .current_dir(&repo_dir)
                 .output()
@@ -9720,7 +9735,7 @@ export default definePipeline({ name: "corrupt", steps: [step("ok", { command: [
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -9856,7 +9871,7 @@ export default definePipeline({
         std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
 
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = hermetic_git()
                 .args(args)
                 .current_dir(&repo_dir)
                 .output()
@@ -9865,7 +9880,7 @@ export default definePipeline({
         };
         let git_rev = || {
             String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -10537,7 +10552,7 @@ export default definePipeline({
             vec!["commit", "-q", "-m", "init"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -10546,7 +10561,7 @@ export default definePipeline({
             );
         }
         let head_sha = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
@@ -10742,7 +10757,7 @@ export default definePipeline({{
             )
             .unwrap();
             let git = |args: &[&str]| {
-                let out = Command::new("git")
+                let out = hermetic_git()
                     .args(args)
                     .current_dir(&repo_dir)
                     .output()
@@ -10755,7 +10770,7 @@ export default definePipeline({{
             git(&["add", "."]);
             git(&["commit", "-q", "-m", "v1"]);
             let sha1 = String::from_utf8_lossy(
-                &Command::new("git")
+                &hermetic_git()
                     .args(["rev-parse", "HEAD"])
                     .current_dir(&repo_dir)
                     .output()
@@ -10772,11 +10787,7 @@ export default definePipeline({{
 
         // Create a PR commit on `acme/sched` so the mirror is cloned initially on a PR / sha1.
         let run_git_in = |cwd: &Path, args: &[&str]| -> String {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .output()
-                .unwrap();
+            let out = hermetic_git().args(args).current_dir(cwd).output().unwrap();
             assert!(
                 out.status.success(),
                 "git {args:?} in {} failed: {}",
@@ -11078,7 +11089,7 @@ export default definePipeline({
             vec!["commit", "-q", "-m", "init"],
         ] {
             assert!(
-                Command::new("git")
+                hermetic_git()
                     .args(&args)
                     .current_dir(&repo_dir)
                     .status()
@@ -11087,7 +11098,7 @@ export default definePipeline({
             );
         }
         let head_sha = String::from_utf8_lossy(
-            &Command::new("git")
+            &hermetic_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&repo_dir)
                 .output()
