@@ -629,14 +629,14 @@ mod tests {
     #[tokio::test]
     async fn issue_73_eval_client_honors_model_profile_and_truncates_multibyte_utf8_safely() {
         fn extract_diff_section(user_content: &str) -> &str {
-            let start_marker = "<<<SUMEX_EVAL_PATCH_DIFF_";
-            let start_pos = user_content.find(start_marker).unwrap();
-            let after_open = user_content[start_pos..].find(">>>\n").unwrap() + start_pos + 4;
-            let end_pos = user_content[after_open..]
-                .find("\n<<<END_SUMEX_EVAL_PATCH_DIFF_")
-                .unwrap()
-                + after_open;
-            &user_content[after_open..end_pos]
+            let (_, after_marker) = user_content
+                .split_once("<<<SUMEX_EVAL_PATCH_DIFF_")
+                .unwrap();
+            let (_, after_open) = after_marker.split_once(">>>\n").unwrap();
+            let (diff, _) = after_open
+                .split_once("\n<<<END_SUMEX_EVAL_PATCH_DIFF_")
+                .unwrap();
+            diff
         }
 
         // 1. Explicit allowlisted `model_profile` overrides `config.model` in both outgoing JSON and EvalVerdict.model.
