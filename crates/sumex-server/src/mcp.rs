@@ -8,19 +8,69 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::StreamExt;
 use futures::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use sumex_core::{FileDelta, FileDeltaOp};
+
+const MAX_JSONRPC_BATCH_SIZE: usize = 32;
+
+#[derive(Debug)]
+struct TokenBucketState {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+#[derive(Clone)]
+pub struct HttpRateLimiter {
+    rate_per_sec: f64,
+    burst: f64,
+    state: Arc<Mutex<TokenBucketState>>,
+}
+
+impl HttpRateLimiter {
+    fn new(rate_per_sec: u32, burst: u32) -> Self {
+        let cap = f64::from(burst.max(1));
+        Self {
+            rate_per_sec: f64::from(rate_per_sec.max(1)),
+            burst: cap,
+            state: Arc::new(Mutex::new(TokenBucketState {
+                tokens: cap,
+                last_refill: Instant::now(),
+            })),
+        }
+    }
+
+    fn allow(&self) -> bool {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(st.last_refill).as_secs_f64();
+        st.last_refill = now;
+        st.tokens = (st.tokens + elapsed * self.rate_per_sec).min(self.burst);
+        if st.tokens >= 1.0 {
+            st.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct HttpState {
     pub engine: Arc<SumexEngine>,
     pub github_poller: Option<Arc<GitHubPoller>>,
     pub scheduler: Option<Arc<PipelineScheduler>>,
+    rate_limiter: HttpRateLimiter,
+    http_concurrency: Arc<tokio::sync::Semaphore>,
+    sse_semaphore: Arc<tokio::sync::Semaphore>,
+    sse_idle_timeout: Duration,
 }
 
 pub fn build_http_router(
@@ -28,10 +78,15 @@ pub fn build_http_router(
     github_poller: Option<Arc<GitHubPoller>>,
     scheduler: Option<Arc<PipelineScheduler>>,
 ) -> Router {
+    let sec = engine.http_security().clone();
     let state = HttpState {
         engine,
         github_poller,
         scheduler,
+        rate_limiter: HttpRateLimiter::new(sec.rate_limit_per_sec, sec.rate_limit_burst),
+        http_concurrency: Arc::new(tokio::sync::Semaphore::new(sec.max_http_concurrency.max(1))),
+        sse_semaphore: Arc::new(tokio::sync::Semaphore::new(sec.max_sse_connections.max(1))),
+        sse_idle_timeout: sec.sse_idle_timeout,
     };
     let protected = Router::new()
         .route("/audit/verify", get(audit_verify))
@@ -64,11 +119,120 @@ async fn require_bearer_middleware(
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok());
-    if state.engine.verify_bearer(auth) {
-        Ok(next.run(request).await)
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
+    if !state.rate_limiter.allow() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let path = request.uri().path();
+    let is_sse = path.ends_with("/events")
+        || (path == "/mcp" && request.method() == axum::http::Method::GET);
+    let _http_permit = if is_sse {
+        None
+    } else {
+        Some(
+            state
+                .http_concurrency
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        )
+    };
+    Ok(next.run(request).await)
+}
+
+fn is_loopback_name(host: &str) -> bool {
+    let norm = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim())
+        .to_ascii_lowercase();
+    if norm == "localhost" {
+        return true;
+    }
+    norm.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn extract_host_name(raw_host: &str) -> Result<String, StatusCode> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '\\'))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let parsed =
+        reqwest::Url::parse(&format!("http://{trimmed}")).map_err(|_| StatusCode::FORBIDDEN)?;
+    parsed
+        .host_str()
+        .map(|h| {
+            h.strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h)
+                .to_ascii_lowercase()
+        })
+        .ok_or(StatusCode::FORBIDDEN)
+}
+
+fn validate_origin_and_host(
+    headers: &HeaderMap,
+    cfg: &crate::engine::HttpSecurityConfig,
+) -> Result<(), StatusCode> {
+    let request_host = if let Some(hv) = headers.get("host") {
+        let raw = hv.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        let hostname = extract_host_name(raw)?;
+        let allowed_host = cfg.allowed_hosts.iter().any(|h| {
+            h.trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h.trim())
+                .eq_ignore_ascii_case(&hostname)
+        });
+        if cfg.strict_loopback_host && !is_loopback_name(&hostname) && !allowed_host {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !cfg.strict_loopback_host && !cfg.allowed_hosts.is_empty() && !allowed_host {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Some(hostname)
+    } else {
+        None
+    };
+
+    if let Some(ov) = headers.get("origin") {
+        let raw_origin = ov.to_str().map_err(|_| StatusCode::FORBIDDEN)?.trim();
+        let parsed = reqwest::Url::parse(raw_origin).map_err(|_| StatusCode::FORBIDDEN)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let origin_host = parsed
+            .host_str()
+            .map(|h| {
+                h.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(h)
+                    .to_ascii_lowercase()
+            })
+            .ok_or(StatusCode::FORBIDDEN)?;
+        let norm_origin = raw_origin.trim_end_matches('/').to_ascii_lowercase();
+        let explicitly_allowed = cfg.allowed_origins.iter().any(|a| {
+            let trimmed = a.trim().trim_end_matches('/').to_ascii_lowercase();
+            trimmed == norm_origin || trimmed == origin_host
+        });
+        let same_origin = request_host
+            .as_deref()
+            .is_some_and(|rh| rh.eq_ignore_ascii_case(&origin_host));
+        let loopback_ok =
+            is_loopback_name(&origin_host) && request_host.as_deref().is_none_or(is_loopback_name);
+        if !explicitly_allowed && !same_origin && !loopback_ok {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(())
 }
 
 async fn healthz() -> Json<Value> {
@@ -90,7 +254,10 @@ async fn audit_verify(State(state): State<HttpState>) -> Result<Json<Value>, Sta
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match verified {
         Ok((valid, entries)) => Ok(Json(json!({ "valid": valid, "entries": entries }))),
-        Err(e) => Ok(Json(json!({ "valid": false, "error": e.to_string() }))),
+        Err(e) => Ok(Json(json!({
+            "valid": false,
+            "error": state.engine.redact_str(&e.to_string())
+        }))),
     }
 }
 
@@ -339,17 +506,24 @@ async fn stream_run_events_sse(
     State(state): State<HttpState>,
     Path(run_id): Path<String>,
 ) -> Result<Response, StatusCode> {
+    let sse_permit = state
+        .sse_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let idle_timeout = state.sse_idle_timeout;
     if let Some(rx) = state.engine.subscribe_events(&run_id).await {
         let engine = state.engine.clone();
         let sse_stream = stream::unfold(
-            (rx, engine, run_id, false),
-            |(mut rx, engine, run_id, done)| async move {
+            (rx, engine, run_id, false, sse_permit, idle_timeout),
+            |(mut rx, engine, run_id, done, permit, idle_timeout)| async move {
                 if done {
                     return None;
                 }
                 loop {
-                    match rx.recv().await {
-                        Ok(ev) => {
+                    match tokio::time::timeout(idle_timeout, rx.recv()).await {
+                        Err(_) => return None,
+                        Ok(Ok(ev)) => {
                             let terminal = matches!(
                                 ev.payload,
                                 Some(crate::engine::pb::run_event::Payload::RunCompleted(_))
@@ -358,27 +532,27 @@ async fn stream_run_events_sse(
                                 let event = Event::default().event(ev_name).data(data);
                                 return Some((
                                     Ok::<Event, Infallible>(event),
-                                    (rx, engine, run_id, terminal),
+                                    (rx, engine, run_id, terminal, permit, idle_timeout),
                                 ));
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                             if let Ok(Some(run)) = engine.get_run(&run_id).await
                                 && is_terminal_run_state(&run.state)
                             {
                                 return Some((
                                     Ok::<Event, Infallible>(run_completed_sse_event(&run)),
-                                    (rx, engine, run_id, true),
+                                    (rx, engine, run_id, true, permit, idle_timeout),
                                 ));
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                             if let Ok(Some(run)) = engine.get_run(&run_id).await
                                 && is_terminal_run_state(&run.state)
                             {
                                 return Some((
                                     Ok::<Event, Infallible>(run_completed_sse_event(&run)),
-                                    (rx, engine, run_id, true),
+                                    (rx, engine, run_id, true, permit, idle_timeout),
                                 ));
                             }
                             return None;
@@ -394,8 +568,10 @@ async fn stream_run_events_sse(
 
     match state.engine.get_run(&run_id).await {
         Ok(Some(run)) if is_terminal_run_state(&run.state) => {
-            let sse_stream =
-                stream::once(async move { Ok::<Event, Infallible>(run_completed_sse_event(&run)) });
+            let sse_stream = stream::once(async move {
+                let _permit = sse_permit;
+                Ok::<Event, Infallible>(run_completed_sse_event(&run))
+            });
             Ok(Sse::new(sse_stream)
                 .keep_alive(KeepAlive::default())
                 .into_response())
@@ -406,17 +582,24 @@ async fn stream_run_events_sse(
     }
 }
 
-async fn run_gc(State(state): State<HttpState>) -> (StatusCode, Json<Value>) {
+async fn run_gc(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if let Err(code) = validate_origin_and_host(&headers, state.engine.http_security()) {
+        return code.into_response();
+    }
     match state
         .engine
         .run_gc_cycle(state.engine.gc_max_age_secs())
         .await
     {
-        Ok(stats) => (StatusCode::OK, Json(json!({ "status": "ok", "gc": stats }))),
+        Ok(stats) => (StatusCode::OK, Json(json!({ "status": "ok", "gc": stats }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "status": "error", "error": e.to_string() })),
-        ),
+            Json(json!({
+                "status": "error",
+                "error": state.engine.redact_str(&e.to_string())
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -428,9 +611,27 @@ async fn handle_mcp_sse(
     if !state.engine.verify_bearer(auth) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let initial = stream::once(async { Ok(Event::default().event("endpoint").data("/mcp")) });
-    let open_stream = initial.chain(stream::pending());
-    Ok(Sse::new(open_stream).keep_alive(
+    validate_origin_and_host(&headers, state.engine.http_security())?;
+    let sse_permit = state
+        .sse_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let idle_timeout = state.sse_idle_timeout;
+    let sse_stream = stream::unfold(
+        (true, sse_permit, idle_timeout),
+        |(first, permit, timeout)| async move {
+            if first {
+                let ev = Event::default().event("endpoint").data("/mcp");
+                Some((Ok::<Event, Infallible>(ev), (false, permit, timeout)))
+            } else {
+                tokio::time::sleep(timeout).await;
+                drop(permit);
+                None
+            }
+        },
+    );
+    Ok(Sse::new(sse_stream).keep_alive(
         KeepAlive::new()
             .interval(std::time::Duration::from_secs(15))
             .text("keepalive"),
@@ -445,6 +646,9 @@ async fn handle_mcp_post(
     let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !state.engine.verify_bearer(auth) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Err(code) = validate_origin_and_host(&headers, state.engine.http_security()) {
+        return code.into_response();
     }
 
     let raw: Value = match payload {
@@ -471,6 +675,17 @@ async fn handle_mcp_post(
                         Value::Null,
                         -32600,
                         "invalid request: empty batch",
+                    )),
+                )
+                    .into_response();
+            }
+            if items.len() > MAX_JSONRPC_BATCH_SIZE {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(err_resp(
+                        Value::Null,
+                        -32600,
+                        "invalid request: batch size exceeds maximum of 32",
                     )),
                 )
                     .into_response();
@@ -593,6 +808,7 @@ async fn process_jsonrpc_item(engine: &SumexEngine, raw: Value) -> Option<Value>
                     }),
                 ),
                 Err(ToolDispatchError::InvalidParams(msg)) => err_resp(id, -32602, &msg),
+                Err(ToolDispatchError::Overloaded(msg)) => err_resp(id, -32029, &msg),
                 Err(ToolDispatchError::Execution(msg)) => ok_resp(
                     id,
                     json!({
@@ -629,6 +845,7 @@ fn err_resp(id: Value, code: i64, message: &str) -> Value {
 
 enum ToolDispatchError {
     InvalidParams(String),
+    Overloaded(String),
     Execution(String),
 }
 
@@ -804,7 +1021,11 @@ async fn dispatch_tool(
                 })
                 .await
                 .map_err(|e| {
-                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
+                    if crate::engine::is_overloaded_error(&e) {
+                        ToolDispatchError::Overloaded(e.to_string())
+                    } else {
+                        ToolDispatchError::Execution(engine.redact_str(&e.to_string()))
+                    }
                 })?;
 
             Ok(json!({
@@ -830,9 +1051,7 @@ async fn dispatch_tool(
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| {
-                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
-                })?
+                .map_err(|e| ToolDispatchError::Execution(engine.redact_str(&e.to_string())))?
                 .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
             Ok(json!({
                 "run_id": run.run_id,
@@ -865,9 +1084,7 @@ async fn dispatch_tool(
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| {
-                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
-                })?
+                .map_err(|e| ToolDispatchError::Execution(engine.redact_str(&e.to_string())))?
                 .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
             let mut diags = Vec::new();
             let mut remaining = max_diagnostics;
@@ -2544,5 +2761,288 @@ export default definePipeline({
         assert!(m_reopened_text.contains("sumex_runs_total{state=\"FAILED\"} 1"));
         assert!(m_reopened_text.contains("sumex_runs_total{state=\"BLOCKED_BY_POLICY\"} 1"));
         assert!(m_reopened_text.contains("sumex_finops_abandonment_rate 0.5"));
+    }
+
+    #[tokio::test]
+    async fn issue_200_http_origin_host_batch_rate_sse_and_overload_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let sec = crate::engine::HttpSecurityConfig {
+            strict_loopback_host: true,
+            allowed_hosts: vec!["ci.internal".into()],
+            allowed_origins: vec!["https://ui.internal".into()],
+            rate_limit_per_sec: 1,
+            rate_limit_burst: 20,
+            max_http_concurrency: 16,
+            max_sse_connections: 1,
+            sse_idle_timeout: Duration::from_millis(80),
+        };
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                Some("tok-lim".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_http_security(sec)
+            .with_max_concurrent_runs(1),
+        );
+        let app = build_http_router(engine.clone(), None, None);
+
+        // 1. Reject DNS-rebinding Host and cross-origin Origin on /mcp and /admin/gc.
+        let bad_host = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .header("host", "evil.example:8080")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::post("/admin/gc")
+                    .header("authorization", "Bearer tok-lim")
+                    .header("host", "127.0.0.1:8080")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        let ok_origin = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .header("host", "ci.internal:8080")
+                    .header("origin", "https://ui.internal")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_origin.status(), StatusCode::OK);
+
+        // 2. Reject JSON-RPC batch > 32, allow batch of 2.
+        let too_many: Vec<Value> = (0..33)
+            .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"ping"}))
+            .collect();
+        let batch_err = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&too_many).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_err.status(), StatusCode::BAD_REQUEST);
+        let batch_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(batch_err.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(batch_json["error"]["code"], -32600);
+
+        let ok_batch = json!([
+            {"jsonrpc":"2.0","id":1,"method":"ping"},
+            {"jsonrpc":"2.0","id":2,"method":"ping"}
+        ]);
+        let batch_ok = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&ok_batch).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_ok.status(), StatusCode::OK);
+
+        // 3. SSE cap returns 429 when saturated and releases slot once stream finishes.
+        let sse1 = app
+            .clone()
+            .oneshot(
+                Request::get("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse1.status(), StatusCode::OK);
+        let sse2 = app
+            .clone()
+            .oneshot(
+                Request::get("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse2.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Draining sse1 terminates cleanly after idle timeout (80ms) and frees the slot.
+        let _ = axum::body::to_bytes(sse1.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sse3 = app
+            .clone()
+            .oneshot(
+                Request::get("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse3.status(), StatusCode::OK);
+        drop(sse3);
+
+        // 4. Active-run semaphore rejects concurrent run beyond max_concurrent_runs with -32029.
+        let held_permit = engine.try_acquire_run_permit_for_test().unwrap();
+        let overloaded = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("authorization", "Bearer tok-lim")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 99,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "submit_patch",
+                                "arguments": {
+                                    "repo_id": "org/none",
+                                    "unified_diff": ""
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overloaded.status(), StatusCode::OK);
+        let ov_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(overloaded.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ov_json["error"]["code"], -32029);
+        drop(held_permit);
+
+        // 5. Rate limiter returns 429 once burst is exhausted.
+        let mut saw_429 = false;
+        for _ in 0..25 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get("/cluster/status")
+                        .header("authorization", "Bearer tok-lim")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_429, "expected rate limiter to return 429 after burst");
+    }
+
+    #[tokio::test]
+    async fn issue_200_run_gc_and_audit_verify_redact_vault_secrets_from_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaked_val = format!("vault_err_{}", "m".repeat(24));
+        let cas_dir = dir.path().join(format!("cas_{leaked_val}"));
+        let cas = CasStore::open(&cas_dir).await.unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit = AuditLog::open(&audit_path).unwrap();
+
+        let mut vault = SecretVault::new();
+        vault.insert("ERR_SECRET", &leaked_val);
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault,
+        ));
+
+        // Corrupt CAS path (echoes path containing `leaked_val`) and audit log line.
+        std::fs::remove_dir_all(&cas_dir).unwrap();
+        std::fs::write(&cas_dir, b"not a directory").unwrap();
+        std::fs::write(&audit_path, format!("invalid_json_{leaked_val}\n")).unwrap();
+
+        let app = build_http_router(engine, None, None);
+        let gc_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/gc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gc_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let gc_body = String::from_utf8(
+            axum::body::to_bytes(gc_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!gc_body.contains(&leaked_val));
+
+        let audit_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/audit/verify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        let audit_body = String::from_utf8(
+            axum::body::to_bytes(audit_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!audit_body.contains(&leaked_val));
+        assert!(audit_body.contains("\"valid\":false"));
     }
 }

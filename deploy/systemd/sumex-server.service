@@ -8,6 +8,8 @@ Type=simple
 User=sumex
 Group=kvm
 EnvironmentFile=-/etc/sumex/sumex.env
+# Non-loopback binds (0.0.0.0) fail closed without authentication:
+# define SUMEX_AUTH_TOKEN in /etc/sumex/sumex.env (or bind to 127.0.0.1).
 ExecStart=/usr/local/bin/sumex-server \
   --grpc-addr 0.0.0.0:50051 \
   --http-addr 0.0.0.0:8080 \

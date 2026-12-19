@@ -37,6 +37,9 @@ controlPlane:
     secretKey: auth-token
     # Only used if existingSecret is empty and a non-empty token is supplied at install time.
     token: ""
+    # Non-loopback 0.0.0.0 binds fail closed at runtime unless existingSecret/token is set
+    # (or mTLS for gRPC-only) or this insecure dev-only opt-in is explicitly enabled.
+    allowUnauthenticated: false
 
   github:
     repos: []

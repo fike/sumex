@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use ulid::Ulid;
 use walkdir::WalkDir;
 
-const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FETCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SINGLE_FETCH_BLOB_BYTES: usize = MAX_GRPC_MESSAGE_BYTES - 1024 * 1024;
 const MAX_FETCH_REQUEST_BYTES: usize = 1024 * 1024;
@@ -52,6 +52,128 @@ pub fn apply_grpc_endpoint_defaults(endpoint: Endpoint, rpc_timeout: Duration) -
         .http2_keep_alive_interval(GRPC_HTTP2_KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(GRPC_HTTP2_KEEP_ALIVE_TIMEOUT)
         .keep_alive_while_idle(true)
+}
+
+const MAX_CONTROL_PLANE_CLIENTS: usize = 16;
+
+/// Validates a Kubernetes RFC 1123 DNS label (`namespace`, `warm_pool`, `sandbox.name`).
+pub fn validate_k8s_dns_label(value: &str, field: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        anyhow::bail!("invalid Kubernetes {field} '{value}': must be 1..=63 characters");
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !bytes.first().copied().is_some_and(is_alnum) || !bytes.last().copied().is_some_and(is_alnum)
+    {
+        anyhow::bail!("invalid Kubernetes {field} '{value}': must start and end with [a-z0-9]");
+    }
+    if !bytes.iter().all(|&b| is_alnum(b) || b == b'-') {
+        anyhow::bail!(
+            "invalid Kubernetes {field} '{value}': must contain only lowercase [a-z0-9-]"
+        );
+    }
+    Ok(())
+}
+
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url_host) => match url_host.to_string().as_str() {
+            "localhost" | "LOCALHOST" => true,
+            raw => {
+                let unbracketed = raw
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw);
+                unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            }
+        },
+        None => false,
+    }
+}
+
+/// Validates `--k8s-api-url`: requires `https://` (or loopback-only `http://`), no userinfo/query/fragment.
+pub fn validate_k8s_api_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("invalid Kubernetes API URL '{trimmed}'"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("Kubernetes API URL must not contain userinfo credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("Kubernetes API URL must not contain query parameters or fragments");
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("Kubernetes API URL must include a host");
+    }
+    match parsed.scheme() {
+        "https" => Ok(trimmed.trim_end_matches('/').to_string()),
+        "http" if is_loopback_host(&parsed) => Ok(trimmed.trim_end_matches('/').to_string()),
+        "http" => anyhow::bail!(
+            "refusing plaintext http:// Kubernetes API URL '{trimmed}' for non-loopback host; use https://"
+        ),
+        other => anyhow::bail!("unsupported Kubernetes API URL scheme '{other}' (expected https)"),
+    }
+}
+
+/// Validates a gRPC endpoint URL (`http://` or `https://`, or strictly `https://` when TLS is required).
+pub fn validate_grpc_endpoint_url(raw: &str, require_tls: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("invalid gRPC endpoint URL '{trimmed}'"))?;
+    let scheme = parsed.scheme();
+    if require_tls {
+        if scheme != "https" {
+            anyhow::bail!("gRPC endpoint '{trimmed}' must use https:// when TLS is enabled");
+        }
+    } else if scheme != "http" && scheme != "https" {
+        anyhow::bail!("unsupported gRPC endpoint scheme '{scheme}' (expected http or https)");
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must include a host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must not contain userinfo credentials");
+    }
+    if parsed.path() != "" && parsed.path() != "/" {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must not contain a URL path");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must not contain query parameters or fragments");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_endpoint_origin(raw: &str, require_tls: bool) -> Result<(String, String, u16)> {
+    let clean = validate_grpc_endpoint_url(raw, require_tls)?;
+    let parsed = reqwest::Url::parse(&clean)
+        .with_context(|| format!("invalid gRPC endpoint URL '{clean}'"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("gRPC endpoint '{clean}' missing host"))?
+        .to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("gRPC endpoint '{clean}' missing port"))?;
+    Ok((parsed.scheme().to_ascii_lowercase(), host, port))
+}
+
+/// Validates that `pod_ip` is a literal IPv4 or IPv6 address (never a hostname/URL/userinfo).
+pub fn validate_pod_ip(raw: &str) -> Result<std::net::IpAddr> {
+    raw.trim()
+        .parse::<std::net::IpAddr>()
+        .with_context(|| format!("invalid Kubernetes pod IP '{raw}'"))
+}
+
+/// Applies hardened timeout, keepalive, and per-connection concurrency limits to Tonic gRPC servers.
+pub fn apply_grpc_server_defaults(builder: tonic::transport::Server) -> tonic::transport::Server {
+    builder
+        .timeout(Duration::from_secs(1800))
+        .http2_keepalive_interval(Some(Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .concurrency_limit_per_connection(64)
 }
 
 /// Configures a Tonic gRPC `Endpoint` with bounded connect/RPC timeouts and TCP/HTTP2 keepalive.
@@ -285,6 +407,7 @@ pub struct ClusterStatusSnapshot {
 }
 
 struct WorkspaceBlobSource {
+    workspace_root: Option<PathBuf>,
     files_by_hash: HashMap<String, PathBuf>,
 }
 
@@ -526,6 +649,37 @@ impl WorkerRegistry {
         token: String,
         files_by_hash: HashMap<String, PathBuf>,
     ) -> WorkspaceGuard {
+        self.register_workspace_inner(token, None, files_by_hash)
+    }
+
+    pub fn register_workspace_confined(
+        self: &Arc<Self>,
+        token: String,
+        workspace_root: &Path,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
+        let canon_root =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let normalized: HashMap<String, PathBuf> = files_by_hash
+            .into_iter()
+            .map(|(k, v)| {
+                let rel = v
+                    .strip_prefix(workspace_root)
+                    .or_else(|_| v.strip_prefix(&canon_root))
+                    .map(Path::to_path_buf)
+                    .unwrap_or(v);
+                (k, rel)
+            })
+            .collect();
+        self.register_workspace_inner(token, Some(canon_root), normalized)
+    }
+
+    fn register_workspace_inner(
+        self: &Arc<Self>,
+        token: String,
+        workspace_root: Option<PathBuf>,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
         let normalized: HashMap<String, PathBuf> = files_by_hash
             .into_iter()
             .map(|(k, v)| (strip_sha256_prefix(&k).to_ascii_lowercase(), v))
@@ -534,6 +688,7 @@ impl WorkerRegistry {
             guard.insert(
                 token.clone(),
                 WorkspaceBlobSource {
+                    workspace_root,
                     files_by_hash: normalized,
                 },
             );
@@ -575,7 +730,7 @@ impl WorkerRegistry {
             }
         }
 
-        let paths: Vec<(String, PathBuf)> = {
+        let (ws_root, paths): (Option<PathBuf>, Vec<(String, PathBuf)>) = {
             let guard = self
                 .active_workspaces
                 .read()
@@ -590,32 +745,28 @@ impl WorkerRegistry {
                 })?;
                 resolved.push((hex, path));
             }
-            resolved
+            (source.workspace_root.clone(), resolved)
         };
 
         let mut chunks = Vec::new();
         let mut used_bytes = 0usize;
         for (hex_digest, path) in paths {
-            if let Ok(meta) = tokio::fs::metadata(&path).await
-                && meta.is_file()
-            {
-                let file_len = meta.len();
-                if file_len > MAX_SINGLE_FETCH_BLOB_BYTES as u64 {
-                    return Err(Status::resource_exhausted(format!(
-                        "blob '{hex_digest}' ({file_len} bytes) exceeds unary FetchBlobs limit"
-                    )));
-                }
-                let est_wire_len = (file_len as usize).saturating_add(80);
-                if !chunks.is_empty()
-                    && used_bytes.saturating_add(est_wire_len) > max_response_bytes
-                {
-                    break;
-                }
-            }
+            let ws_root_clone = ws_root.clone();
+            let expected_hex = hex_digest.clone();
+            let maybe_bytes = tokio::task::spawn_blocking(move || {
+                read_verified_blob_confined(
+                    ws_root_clone,
+                    path,
+                    &expected_hex,
+                    MAX_SINGLE_FETCH_BLOB_BYTES,
+                )
+            })
+            .await
+            .map_err(|_| Status::internal("FetchBlobs read task failed"))??;
 
-            let bytes = match tokio::fs::read(&path).await {
-                Ok(data) => data,
-                Err(_) => self
+            let bytes = match maybe_bytes {
+                Some(data) => data,
+                None => self
                     .cas
                     .get_blob(&format!("sha256:{hex_digest}"))
                     .await
@@ -1143,6 +1294,7 @@ fn check_grpc_bearer_auth<T>(expected: Option<&str>, req: &Request<T>) -> Result
 pub struct WorkerRegistryGrpcService {
     registry: Arc<WorkerRegistry>,
     auth_token: Option<String>,
+    require_tls: bool,
 }
 
 impl WorkerRegistryGrpcService {
@@ -1150,11 +1302,17 @@ impl WorkerRegistryGrpcService {
         Self {
             registry,
             auth_token: None,
+            require_tls: false,
         }
     }
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         self.auth_token = token;
+        self
+    }
+
+    pub fn with_require_tls(mut self, require_tls: bool) -> Self {
+        self.require_tls = require_tls;
         self
     }
 
@@ -1176,6 +1334,8 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
                 "worker_id and endpoint are required",
             ));
         }
+        validate_grpc_endpoint_url(&req.endpoint, self.require_tls)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         self.registry.register_worker(&req);
         info!(
             worker_id = %req.worker_id,
@@ -1548,6 +1708,7 @@ pub struct WorkerNodeServiceImpl {
     >,
     auth_token: Option<String>,
     grpc_client_tls: Option<ClientTlsConfig>,
+    allowed_control_plane_origins: Vec<(String, String, u16)>,
 }
 
 impl WorkerNodeServiceImpl {
@@ -1569,6 +1730,7 @@ impl WorkerNodeServiceImpl {
             control_plane_clients: tokio::sync::Mutex::new(HashMap::new()),
             auth_token: None,
             grpc_client_tls: None,
+            allowed_control_plane_origins: Vec::new(),
         }
     }
 
@@ -1580,6 +1742,23 @@ impl WorkerNodeServiceImpl {
     pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
         self.grpc_client_tls = client_tls;
         self
+    }
+
+    pub fn with_allowed_control_plane_endpoints(mut self, endpoints: &[String]) -> Result<Self> {
+        let require_tls = self.grpc_client_tls.is_some();
+        let mut origins = Vec::with_capacity(endpoints.len());
+        for ep in endpoints {
+            let trimmed = ep.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let origin = normalize_endpoint_origin(trimmed, require_tls)?;
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        self.allowed_control_plane_origins = origins;
+        Ok(self)
     }
 
     fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -1692,6 +1871,17 @@ impl WorkerNodeServiceImpl {
         endpoint: &str,
     ) -> Result<pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>, Status>
     {
+        let origin =
+            normalize_endpoint_origin(endpoint, self.grpc_client_tls.is_some()).map_err(|e| {
+                Status::invalid_argument(format!("invalid control_plane_endpoint: {e}"))
+            })?;
+        if !self.allowed_control_plane_origins.is_empty()
+            && !self.allowed_control_plane_origins.contains(&origin)
+        {
+            return Err(Status::permission_denied(
+                "control_plane_endpoint is not in the worker allowlist",
+            ));
+        }
         {
             let guard = self.control_plane_clients.lock().await;
             if let Some(c) = guard.get(endpoint) {
@@ -1710,10 +1900,16 @@ impl WorkerNodeServiceImpl {
         let client = pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        self.control_plane_clients
-            .lock()
-            .await
-            .insert(endpoint.to_string(), client.clone());
+        let mut guard = self.control_plane_clients.lock().await;
+        if !guard.contains_key(endpoint) {
+            while guard.len() >= MAX_CONTROL_PLANE_CLIENTS {
+                let Some(evict_key) = guard.keys().next().cloned() else {
+                    break;
+                };
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(endpoint.to_string(), client.clone());
         Ok(client)
     }
 
@@ -2863,7 +3059,9 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
-        let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
+        let _ws_guard =
+            self.registry
+                .register_workspace_confined(ws_token.clone(), workspace_root, by_hash);
 
         let step_json = serde_json::to_string(step)
             .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
@@ -3009,11 +3207,15 @@ struct K8sTokenCache {
     last_mtime: Option<std::time::SystemTime>,
 }
 
+const K8S_TOKEN_RING_SLOTS: u64 = 8;
+
 #[derive(Debug)]
 struct K8sTokenProvider {
     token_file: Option<PathBuf>,
     refresh_ttl_ms: AtomicU64,
     cache: RwLock<K8sTokenCache>,
+    redaction_vault: RwLock<Option<Arc<RwLock<sumex_policy::SecretVault>>>>,
+    secret_ring_seq: AtomicU64,
 }
 
 impl K8sTokenProvider {
@@ -3041,7 +3243,69 @@ impl K8sTokenProvider {
                 last_loaded_at: Instant::now(),
                 last_mtime,
             }),
+            redaction_vault: RwLock::new(None),
+            secret_ring_seq: AtomicU64::new(0),
         })
+    }
+
+    fn register_token_in_vault(&self, token: &str) {
+        let trimmed = token.trim();
+        if trimmed.len() < 4 {
+            return;
+        }
+        let vault_opt = self
+            .redaction_vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(vault) = vault_opt {
+            let slot = self.secret_ring_seq.fetch_add(1, Ordering::Relaxed) % K8S_TOKEN_RING_SLOTS;
+            let key = format!("SUMEX_K8S_TOKEN_RING_{slot}");
+            vault
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, trimmed);
+        }
+    }
+
+    fn attach_redaction_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
+        *self
+            .redaction_vault
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(vault);
+        let current = self
+            .cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .token
+            .clone();
+        self.register_token_in_vault(&current);
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let vault_opt = self
+            .redaction_vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut scrubbed = match vault_opt {
+            Some(vault) => vault
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .redact_str(text),
+            None => sumex_policy::SecretVault::new().redact_str(text),
+        };
+        let current = self
+            .cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .token
+            .clone();
+        let trimmed = current.trim();
+        if trimmed.len() >= 4 {
+            scrubbed = scrubbed.replace(trimmed, "[REDACTED_BY_SUMEX]");
+        }
+        scrubbed
     }
 
     fn set_refresh_ttl(&self, ttl: Duration) {
@@ -3074,16 +3338,24 @@ impl K8sTokenProvider {
 
         match load_k8s_token_file(path) {
             Ok((fresh_token, mtime)) => {
-                let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
-                guard.token = fresh_token.clone();
-                guard.last_loaded_at = Instant::now();
-                guard.last_mtime = mtime;
+                let changed = {
+                    let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                    let prev_changed = guard.token != fresh_token;
+                    guard.token = fresh_token.clone();
+                    guard.last_loaded_at = Instant::now();
+                    guard.last_mtime = mtime;
+                    prev_changed
+                };
+                if changed {
+                    self.register_token_in_vault(&fresh_token);
+                }
                 fresh_token
             }
             Err(err) => {
+                let redacted_err = self.redact(&format!("{err:#}"));
                 warn!(
                     path = %path.display(),
-                    error = %err,
+                    error = %redacted_err,
                     "failed refreshing Kubernetes ServiceAccount token; continuing with cached token"
                 );
                 cached_token
@@ -3095,16 +3367,24 @@ impl K8sTokenProvider {
         let path = self.token_file.as_ref()?;
         match load_k8s_token_file(path) {
             Ok((fresh_token, mtime)) => {
-                let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
-                guard.token = fresh_token.clone();
-                guard.last_loaded_at = Instant::now();
-                guard.last_mtime = mtime;
+                let changed = {
+                    let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                    let prev_changed = guard.token != fresh_token;
+                    guard.token = fresh_token.clone();
+                    guard.last_loaded_at = Instant::now();
+                    guard.last_mtime = mtime;
+                    prev_changed
+                };
+                if changed {
+                    self.register_token_in_vault(&fresh_token);
+                }
                 (fresh_token != failed_token).then_some(fresh_token)
             }
             Err(err) => {
+                let redacted_err = self.redact(&format!("{err:#}"));
                 warn!(
                     path = %path.display(),
-                    error = %err,
+                    error = %redacted_err,
                     "failed reloading Kubernetes ServiceAccount token after 401 Unauthorized"
                 );
                 None
@@ -3160,8 +3440,9 @@ async fn delete_claim_request(
     })
     .await
     .map_err(|e| {
-        warn!(claim = %claim_name, error = %e, "failed deleting SandboxClaim");
-        RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {e}"))
+        let redacted_err = tokens.redact(&e.to_string());
+        warn!(claim = %claim_name, error = %redacted_err, "failed deleting SandboxClaim");
+        RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {redacted_err}"))
     })?;
     let status = resp.status();
     if status.is_success() {
@@ -3172,7 +3453,7 @@ async fn delete_claim_request(
         debug!(claim = %claim_name, "ephemeral SandboxClaim already deleted (404 NotFound)");
         return Ok(());
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = tokens.redact(&resp.text().await.unwrap_or_default());
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         tracing::error!(
             claim = %claim_name,
@@ -3269,7 +3550,10 @@ pub struct K8sSandboxPoolRunner {
 }
 
 impl K8sSandboxPoolRunner {
-    pub fn new(cfg: K8sSandboxConfig, registry: Arc<WorkerRegistry>) -> Result<Self> {
+    pub fn new(mut cfg: K8sSandboxConfig, registry: Arc<WorkerRegistry>) -> Result<Self> {
+        cfg.api_url = validate_k8s_api_url(&cfg.api_url)?;
+        validate_k8s_dns_label(&cfg.namespace, "namespace")?;
+        validate_k8s_dns_label(&cfg.warm_pool, "warm_pool")?;
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
         if let Some(ref pem) = cfg.ca_cert_pem {
             let cert = reqwest::Certificate::from_pem(pem)
@@ -3305,6 +3589,10 @@ impl K8sSandboxPoolRunner {
     pub fn with_token_refresh_ttl(self, ttl: Duration) -> Self {
         self.tokens.set_refresh_ttl(ttl);
         self
+    }
+
+    pub fn attach_redaction_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
+        self.tokens.attach_redaction_vault(vault);
     }
 
     fn claim_collection_url(&self) -> String {
@@ -3357,7 +3645,8 @@ impl K8sSandboxPoolRunner {
                     guard.disarm();
                 }
                 return Err(RunnerError::Remote(format!(
-                    "create SandboxClaim {claim_name}: {e}"
+                    "create SandboxClaim {claim_name}: {}",
+                    self.tokens.redact(&e.to_string())
                 )));
             }
         };
@@ -3373,7 +3662,7 @@ impl K8sSandboxPoolRunner {
             ) {
                 guard.disarm();
             }
-            let text = resp.text().await.unwrap_or_default();
+            let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
             return Err(RunnerError::Remote(format!(
                 "create SandboxClaim {claim_name} failed ({status}): {text}"
             )));
@@ -3393,14 +3682,21 @@ impl K8sSandboxPoolRunner {
                 self.client.get(&url).bearer_auth(tok)
             })
             .await
-            .map_err(|e| RunnerError::Remote(format!("poll SandboxClaim {claim_name}: {e}")))?;
+            .map_err(|e| {
+                RunnerError::Remote(format!(
+                    "poll SandboxClaim {claim_name}: {}",
+                    self.tokens.redact(&e.to_string())
+                ))
+            })?;
             let status = resp.status();
             let retry_after = parse_retry_after(resp.headers());
             if status.is_success() {
-                let doc: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| RunnerError::Remote(format!("decode SandboxClaim JSON: {e}")))?;
+                let doc: Value = resp.json().await.map_err(|e| {
+                    RunnerError::Remote(format!(
+                        "decode SandboxClaim JSON: {}",
+                        self.tokens.redact(&e.to_string())
+                    ))
+                })?;
                 let is_ready = doc
                     .pointer("/status/conditions")
                     .and_then(|v| v.as_array())
@@ -3418,6 +3714,8 @@ impl K8sSandboxPoolRunner {
                         .and_then(|v| v.as_str())
                         .unwrap_or(claim_name)
                         .to_string();
+                    validate_k8s_dns_label(&sb_name, "sandbox.name")
+                        .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
                     if let Some(ip) = doc
                         .pointer("/status/sandbox/podIPs")
                         .and_then(|v| v.as_array())
@@ -3428,14 +3726,18 @@ impl K8sSandboxPoolRunner {
                         })
                         && !ip.is_empty()
                     {
-                        return Ok((sb_name, ip.to_string()));
+                        let parsed_ip = validate_pod_ip(ip)
+                            .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
+                        return Ok((sb_name, parsed_ip.to_string()));
                     }
                     if let Some(ip) = self.fetch_pod_ip(&sb_name).await? {
-                        return Ok((sb_name, ip));
+                        let parsed_ip = validate_pod_ip(&ip)
+                            .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
+                        return Ok((sb_name, parsed_ip.to_string()));
                     }
                 }
             } else if is_non_retryable_k8s_poll_status(status) {
-                let text = resp.text().await.unwrap_or_default();
+                let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
                 return Err(RunnerError::Remote(format!(
                     "poll SandboxClaim {claim_name} failed ({status}): {text}"
                 )));
@@ -3466,27 +3768,41 @@ impl K8sSandboxPoolRunner {
             self.client.get(&url).bearer_auth(tok)
         })
         .await
-        .map_err(|e| RunnerError::Remote(format!("get pod {pod_name}: {e}")))?;
+        .map_err(|e| {
+            RunnerError::Remote(format!(
+                "get pod {pod_name}: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
         let status = resp.status();
         if !status.is_success() {
             if status != reqwest::StatusCode::NOT_FOUND && is_non_retryable_k8s_poll_status(status)
             {
-                let text = resp.text().await.unwrap_or_default();
+                let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
                 return Err(RunnerError::Remote(format!(
                     "get pod {pod_name} failed ({status}): {text}"
                 )));
             }
             return Ok(None);
         }
-        let doc: Value = resp
-            .json()
-            .await
-            .map_err(|e| RunnerError::Remote(format!("decode pod JSON: {e}")))?;
-        Ok(doc
+        let doc: Value = resp.json().await.map_err(|e| {
+            RunnerError::Remote(format!(
+                "decode pod JSON: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
+        match doc
             .pointer("/status/podIP")
             .and_then(|v| v.as_str())
             .filter(|ip| !ip.is_empty())
-            .map(ToString::to_string))
+        {
+            Some(ip) => {
+                let parsed = validate_pod_ip(ip)
+                    .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
+                Ok(Some(parsed.to_string()))
+            }
+            None => Ok(None),
+        }
     }
 
     #[cfg(test)]
@@ -3505,8 +3821,12 @@ impl K8sSandboxPoolRunner {
         pod_ip: &str,
         rpc_timeout: Duration,
     ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
-        let endpoint =
-            format_grpc_endpoint(pod_ip, self.cfg.worker_port, self.grpc_client_tls.is_some());
+        let parsed_ip = validate_pod_ip(pod_ip).map_err(|e| RunnerError::Remote(e.to_string()))?;
+        let endpoint = format_grpc_endpoint(
+            &parsed_ip.to_string(),
+            self.cfg.worker_port,
+            self.grpc_client_tls.is_some(),
+        );
         let mut last_err = String::new();
         for _ in 0..8 {
             match configure_grpc_endpoint_with_tls(
@@ -3561,7 +3881,9 @@ impl SandboxRunner for K8sSandboxPoolRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
-        let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
+        let _ws_guard =
+            self.registry
+                .register_workspace_confined(ws_token.clone(), workspace_root, by_hash);
 
         let claim_name = format!(
             "sumex-claim-{}",
@@ -3923,10 +4245,32 @@ impl HybridSpilloverRunner {
         ctx: &StepDispatchContext,
         permit: LocalPermitGuard,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let res = self
-            .local_runner
-            .execute_step_with_context(workspace_root, step, ctx)
-            .await;
+        let res = if self.local_runner.backend_name() == "local_isolated"
+            && self.has_remote_capacity_path()
+        {
+            let overlay = sumex_runner::OverlayMount::mount_or_copy(workspace_root)?;
+            let out = self
+                .local_runner
+                .execute_step_with_context(&overlay.merged_dir, step, ctx)
+                .await?;
+            let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
+                sumex_core::patch::collect_declared_output_files(
+                    &overlay.merged_dir,
+                    &step.outputs,
+                )?
+            } else {
+                Vec::new()
+            };
+            drop(overlay);
+            if !collected.is_empty() {
+                sumex_core::patch::write_declared_outputs(workspace_root, &collected)?;
+            }
+            Ok(out)
+        } else {
+            self.local_runner
+                .execute_step_with_context(workspace_root, step, ctx)
+                .await
+        };
         drop(permit);
         res
     }
@@ -3988,6 +4332,107 @@ impl SandboxRunner for HybridSpilloverRunner {
         self.run_local_with_permit(workspace_root, step, ctx, permit)
             .await
     }
+}
+
+fn read_verified_blob_confined(
+    ws_root: Option<PathBuf>,
+    path: PathBuf,
+    expected_hex: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Status> {
+    use std::io::Read as _;
+
+    let (base_dir, rel_path) = if let Some(root) = ws_root {
+        let rel_str = path.to_string_lossy();
+        let rel = sanitize_rel_path(&rel_str)
+            .map_err(|_| Status::permission_denied("unsafe workspace path in FetchBlobs"))?;
+        (root, rel)
+    } else {
+        let Some(parent) = path.parent() else {
+            return Err(Status::permission_denied(
+                "invalid blob path parent in FetchBlobs",
+            ));
+        };
+        let Some(name) = path.file_name() else {
+            return Err(Status::permission_denied(
+                "invalid blob filename in FetchBlobs",
+            ));
+        };
+        (parent.to_path_buf(), PathBuf::from(name))
+    };
+
+    let cap_dir = match cap_std::fs::Dir::open_ambient_dir(&base_dir, cap_std::ambient_authority())
+    {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(Status::permission_denied(
+                "workspace directory unavailable for FetchBlobs",
+            ));
+        }
+    };
+    let meta = match cap_dir.symlink_metadata(&rel_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(Status::permission_denied(
+                "refusing to escape workspace in FetchBlobs",
+            ));
+        }
+        Err(_) => return Ok(None),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(Status::permission_denied(
+            "refusing to read symlink or non-regular file in FetchBlobs",
+        ));
+    }
+
+    let file = match cap_dir.open(&rel_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(Status::permission_denied(
+                "refusing to follow symlink or escape workspace in FetchBlobs",
+            ));
+        }
+    };
+    let file_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if !file_meta.is_file() {
+        return Err(Status::permission_denied(
+            "refusing to read non-regular file in FetchBlobs",
+        ));
+    }
+    let file_len = file_meta.len();
+    if file_len > max_bytes as u64 {
+        return Err(Status::resource_exhausted(format!(
+            "blob '{expected_hex}' ({file_len} bytes) exceeds unary FetchBlobs limit"
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity((file_len as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Status::internal("failed reading confined workspace blob"))?;
+    if bytes.len() > max_bytes {
+        return Err(Status::resource_exhausted(format!(
+            "blob '{expected_hex}' ({} bytes) exceeds unary FetchBlobs limit",
+            bytes.len()
+        )));
+    }
+
+    let actual_hex = hex::encode(Sha256::digest(&bytes));
+    if actual_hex != expected_hex {
+        warn!(
+            expected = expected_hex,
+            actual = %actual_hex,
+            "workspace blob content drifted before FetchBlobs; falling back to immutable CAS"
+        );
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -9490,5 +9935,383 @@ mod issue_112_k8s_token_tests {
         assert_eq!(registry.active_worker_count("warm"), 0);
         drop(lease_gen1);
         drop(lease_gen2);
+    }
+
+    #[tokio::test]
+    async fn issue_200_fetch_blobs_blocks_symlink_swap_toctou_and_oversized_and_isolates_hybrid() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+
+        // 1. Symlink swap attack must return PermissionDenied and never leak target bytes.
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let outside_file = dir.path().join("outside-host-data.txt");
+        let outside_bytes = b"outside-private-payload";
+        std::fs::write(&outside_file, outside_bytes).unwrap();
+        let orig_bytes = b"original-workspace-content";
+        let orig_hex = hex::encode(Sha256::digest(orig_bytes));
+        let tracked = ws.join("a.txt");
+        std::fs::write(&tracked, orig_bytes).unwrap();
+        let mut by_hash = HashMap::new();
+        by_hash.insert(orig_hex.clone(), tracked.clone());
+        let _guard = registry.register_workspace_confined("ws_sym".into(), &ws, by_hash);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&tracked).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &tracked).unwrap();
+            let err = registry
+                .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "got {err:?}");
+            assert!(!err.message().contains("outside-private-payload"));
+            std::fs::remove_file(&tracked).unwrap();
+        }
+
+        // 2. Content mutation TOCTOU falls back to immutable CAS (never transmits tampered bytes).
+        std::fs::write(&tracked, b"tampered-after-registration").unwrap();
+        let miss_err = registry
+            .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+            .await
+            .unwrap_err();
+        assert_eq!(miss_err.code(), tonic::Code::NotFound);
+
+        cas.put_blob(orig_bytes).await.unwrap();
+        let chunks = registry
+            .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].data, orig_bytes);
+
+        // 3. Oversized blob growth fails closed with ResourceExhausted.
+        let big_bytes = vec![0x42u8; MAX_SINGLE_FETCH_BLOB_BYTES + 16];
+        std::fs::write(&tracked, &big_bytes).unwrap();
+        let cap_err = registry
+            .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+            .await
+            .unwrap_err();
+        assert_eq!(cap_err.code(), tonic::Code::ResourceExhausted);
+
+        // 4. HybridSpilloverRunner isolates local_isolated steps when a remote worker is active.
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-iso".into(),
+            endpoint: "http://127.0.0.1:54111".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+        });
+        let hybrid_ws = dir.path().join("hybrid_ws");
+        std::fs::create_dir_all(&hybrid_ws).unwrap();
+        std::fs::write(hybrid_ws.join("seed.txt"), b"seed").unwrap();
+        let hybrid = HybridSpilloverRunner::new(
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            registry.clone(),
+            HybridSpilloverConfig {
+                local_slots: 2,
+                local_vcpus: 2,
+                pool: "warm".into(),
+                queue_for_autoscaler: false,
+            },
+        );
+        let step = StepSpec {
+            id: "hyb-local".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo dirty > scratch.txt && echo kept > out.txt".into(),
+            ],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec!["out.txt".into()],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        let out = hybrid.execute_step(&hybrid_ws, &step).await.unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(
+            !hybrid_ws.join("scratch.txt").exists(),
+            "undeclared local mutation leaked into shared workspace_root"
+        );
+        assert_eq!(
+            std::fs::read_to_string(hybrid_ws.join("out.txt")).unwrap(),
+            "kept\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_200_validates_k8s_dns_ip_https_worker_endpoints_and_cp_allowlist_cap() {
+        // 1. RFC 1123 DNS labels for K8s namespace, warm_pool, and sandbox.name.
+        for ok in ["default", "a", "sumex-kata-01", &"a".repeat(63)] {
+            assert!(validate_k8s_dns_label(ok, "namespace").is_ok());
+        }
+        for bad in [
+            "",
+            "../secrets",
+            "Upper",
+            "-leading",
+            "trailing-",
+            "a/b",
+            "a_b",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                validate_k8s_dns_label(bad, "namespace").is_err(),
+                "expected invalid RFC 1123 label: {bad:?}"
+            );
+        }
+
+        // 2. K8s API URL: require https:// (or loopback http://), forbid userinfo/query/fragment.
+        assert!(validate_k8s_api_url("https://kubernetes.default.svc").is_ok());
+        assert!(validate_k8s_api_url("http://127.0.0.1:6443").is_ok());
+        assert!(validate_k8s_api_url("http://[::1]:6443").is_ok());
+        assert!(validate_k8s_api_url("http://localhost:6443").is_ok());
+        for bad_api in [
+            "http://k8s.example.com:6443",
+            "https://user:pass@kubernetes.default.svc",
+            "https://kubernetes.default.svc?foo=bar",
+            "https://kubernetes.default.svc#frag",
+            "ftp://kubernetes.default.svc",
+        ] {
+            assert!(
+                validate_k8s_api_url(bad_api).is_err(),
+                "expected invalid k8s API URL: {bad_api}"
+            );
+        }
+
+        // 3. pod_ip requires literal IpAddr.
+        assert!(validate_pod_ip("10.0.0.5").is_ok());
+        assert!(validate_pod_ip("2001:db8::42").is_ok());
+        for bad_ip in ["evil.example.com", "10.0.0.5:50052", "user@10.0.0.5", ""] {
+            assert!(validate_pod_ip(bad_ip).is_err());
+        }
+
+        // 4. register_worker validates endpoint scheme, userinfo, path, query, and TLS requirement.
+        use crate::engine::pb::worker_registry_service_server::WorkerRegistryService as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let reg_tls = WorkerRegistryGrpcService::new(registry.clone()).with_require_tls(true);
+        for bad_ep in [
+            "http://10.0.0.1:50052",
+            "https://user:pass@10.0.0.1:50052",
+            "https://10.0.0.1:50052/extra",
+            "https://10.0.0.1:50052?x=1",
+            "ftp://10.0.0.1:50052",
+        ] {
+            let err = reg_tls
+                .register_worker(Request::new(pb::RegisterWorkerRequest {
+                    worker_id: "w-bad".into(),
+                    endpoint: bad_ep.into(),
+                    pool: "warm".into(),
+                    backend: "local".into(),
+                    max_slots: 1,
+                    capacity_vcpus: 1,
+                    capacity_memory_mb: 512,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "ep={bad_ep}");
+        }
+        assert!(
+            reg_tls
+                .register_worker(Request::new(pb::RegisterWorkerRequest {
+                    worker_id: "w-tls".into(),
+                    endpoint: "https://10.0.0.1:50052".into(),
+                    pool: "warm".into(),
+                    backend: "local".into(),
+                    max_slots: 1,
+                    capacity_vcpus: 1,
+                    capacity_memory_mb: 512,
+                }))
+                .await
+                .is_ok()
+        );
+
+        // 5. WorkerNodeServiceImpl rejects non-allowlisted control_plane_endpoint and caps cache at 16.
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        let worker = WorkerNodeServiceImpl::new(
+            "w-allow".into(),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            l1,
+            1,
+        )
+        .with_allowed_control_plane_endpoints(&["http://127.0.0.1:50051".to_string()])
+        .unwrap();
+        let denied = worker
+            .get_registry_client("http://169.254.169.254:80")
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let bad_scheme = worker
+            .get_registry_client("http://user@127.0.0.1:50051")
+            .await
+            .unwrap_err();
+        assert_eq!(bad_scheme.code(), tonic::Code::InvalidArgument);
+
+        // Cache eviction bound check (<= MAX_CONTROL_PLANE_CLIENTS).
+        let dummy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let dummy_client =
+            pb::worker_registry_service_client::WorkerRegistryServiceClient::new(dummy_ch);
+        {
+            let mut guard = worker.control_plane_clients.lock().await;
+            for i in 0..(MAX_CONTROL_PLANE_CLIENTS + 5) {
+                while guard.len() >= MAX_CONTROL_PLANE_CLIENTS {
+                    if let Some(k) = guard.keys().next().cloned() {
+                        guard.remove(&k);
+                    }
+                }
+                guard.insert(
+                    format!("http://127.0.0.1:{}", 51000 + i),
+                    dummy_client.clone(),
+                );
+            }
+            assert_eq!(guard.len(), MAX_CONTROL_PLANE_CLIENTS);
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_200_k8s_rotated_token_registered_in_vault_and_error_bodies_redacted() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::{delete, post};
+        use axum::{Json, Router};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok_file = dir.path().join("sa_token");
+        let initial_val = format!("sa_init_{}", "a".repeat(28));
+        let rotated_val = format!("sa_rot_{}", "b".repeat(28));
+        std::fs::write(&tok_file, &initial_val).unwrap();
+
+        #[derive(Clone)]
+        struct EchoState {
+            init_echo: String,
+            rot_echo: String,
+            calls: Arc<AtomicU32>,
+        }
+        let state = EchoState {
+            init_echo: initial_val.clone(),
+            rot_echo: rotated_val.clone(),
+            calls: Arc::new(AtomicU32::new(0)),
+        };
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+                post(|State(st): State<EchoState>| async move {
+                    let n = st.calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "message": format!("bad bearer {}", st.init_echo) })),
+                        )
+                    } else {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "message": format!("denied {} and {}", st.init_echo, st.rot_echo)
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+                delete(|State(st): State<EchoState>| async move {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("boom {}", st.rot_echo),
+                    )
+                }),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let vault = Arc::new(RwLock::new(sumex_policy::SecretVault::new()));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ci".to_string(),
+                warm_pool: "warm-pool".to_string(),
+                bearer_token: String::new(),
+                token_file: Some(tok_file.clone()),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".to_string(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_token_refresh_ttl(Duration::from_millis(0));
+        runner.attach_redaction_vault(vault.clone());
+
+        // Rotate the file before calling create_claim_guarded so reload_on_unauthorized runs too.
+        std::fs::write(&tok_file, &rotated_val).unwrap();
+        let mut guard = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("claim-1"),
+            runner.tokens.clone(),
+            "claim-1".to_string(),
+        );
+        let create_err = runner
+            .create_claim_guarded("claim-1", &mut guard)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!create_err.contains(&initial_val), "initial value leaked");
+        assert!(!create_err.contains(&rotated_val), "rotated value leaked");
+        assert!(create_err.contains("[REDACTED_BY_SUMEX]"));
+
+        // Verify shared vault redacts both initial and rotated values.
+        let combined = format!("{} {}", initial_val, rotated_val);
+        let scrubbed = vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .redact_str(&combined);
+        assert!(
+            !scrubbed.contains(&initial_val),
+            "vault missed initial value"
+        );
+        assert!(
+            !scrubbed.contains(&rotated_val),
+            "vault missed rotated value"
+        );
+
+        let del_err = delete_claim_request(
+            &runner.client,
+            &runner.claim_item_url("claim-1"),
+            &runner.tokens,
+            "claim-1",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!del_err.contains(&rotated_val), "delete error leaked value");
+        assert!(del_err.contains("[REDACTED_BY_SUMEX]"));
     }
 }

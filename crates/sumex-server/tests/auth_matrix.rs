@@ -231,6 +231,39 @@ async fn http_sse_mcp_default_deny_auth_matrix() {
             "unexpected authenticated status for {method} {path}"
         );
     }
+
+    // DNS-rebinding Host and cross-origin Origin must be rejected (403) on /mcp and /admin/gc
+    // even when presenting a valid bearer token.
+    for (method, path) in [("POST", "/mcp"), ("GET", "/mcp"), ("POST", "/admin/gc")] {
+        for (hdr_name, hdr_val) in [("host", "evil.example"), ("origin", "https://evil.example")] {
+            let mut req = match method {
+                "GET" => client.get(format!("{base_url}{path}")),
+                "POST" => client.post(format!("{base_url}{path}")),
+                other => panic!("unexpected HTTP method {other}"),
+            }
+            .header("authorization", format!("Bearer {token}"))
+            .header(hdr_name, hdr_val);
+            if method == "POST" && path == "/mcp" {
+                req = req.json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "ping"
+                }));
+            }
+            if method == "GET" && path == "/mcp" {
+                req = req.header("accept", "text/event-stream");
+            }
+            let resp = req
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{method} {path} ({hdr_name}: {hdr_val}) failed: {e}"));
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "expected 403 for {method} {path} with {hdr_name}: {hdr_val}"
+            );
+        }
+    }
 }
 
 fn attach_auth_mode<T>(mut req: Request<T>, mode: Option<&str>) -> Request<T> {

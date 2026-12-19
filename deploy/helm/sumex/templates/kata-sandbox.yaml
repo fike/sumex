@@ -200,6 +200,9 @@ spec:
           imagePullPolicy: {{ .Values.workerPool.image.pullPolicy }}
           args:
             - "--listen-addr=0.0.0.0:{{ .Values.kataPool.workerPort | int64 }}"
+            {{- if .Values.controlPlane.auth.allowUnauthenticated }}
+            - "--allow-unauthenticated"
+            {{- end }}
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
@@ -216,6 +219,8 @@ spec:
           env:
             - name: TMPDIR
               value: /tmp
+            - name: SUMEX_ALLOWED_CONTROL_PLANE_URLS
+              value: {{ include "sumex.controlPlaneGrpcUrl" . | quote }}
             {{- if .Values.kataPool.offlineCache.enabled }}
             - name: CARGO_HOME
               value: {{ .Values.kataPool.offlineCache.cargoHome | quote }}

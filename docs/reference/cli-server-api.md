@@ -47,11 +47,15 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--grpc-addr` | `SUMEX_GRPC_ADDR` | `0.0.0.0:50051` | gRPC control plane listen address (`ControlPlane`, plus `WorkerRegistryService` when `--runner` is `cluster`, `hybrid`, or `k8s-sandbox`) |
-| `--http-addr` | `SUMEX_HTTP_ADDR` | `0.0.0.0:8080` | HTTP / MCP / telemetry listen address |
+| `--grpc-addr` | `SUMEX_GRPC_ADDR` | `127.0.0.1:50051` | gRPC control plane listen address (`ControlPlane`, plus `WorkerRegistryService` when `--runner` is `cluster`, `hybrid`, or `k8s-sandbox`); non-loopback binds fail closed without `--auth-token`, mTLS, or `--allow-unauthenticated` |
+| `--http-addr` | `SUMEX_HTTP_ADDR` | `127.0.0.1:8080` | HTTP / MCP / telemetry listen address; non-loopback binds fail closed without `--auth-token` or `--allow-unauthenticated` |
 | `--data-dir` | `SUMEX_DATA_DIR` | `.sumex-data` | Control Plane state directory holding CAS blobs, SQLite WAL, GitHub bare repository mirrors, and `audit.jsonl` |
 | `--repo-root` | `SUMEX_REPO_ROOT` | `None` | Local checkout workspace root used by local/MCP speculative runs (remote `--github-repo` bare mirrors live under `--data-dir`, not `--repo-root`) |
-| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token protecting all non-`/healthz` HTTP/SSE/MCP routes and all gRPC services (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`) |
+| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Bearer token protecting all non-`/healthz` HTTP/SSE/MCP routes and all gRPC services (`ControlPlane`, `WorkerRegistryService`, `WorkerNodeService`) |
+| `--allow-unauthenticated` | `SUMEX_ALLOW_UNAUTHENTICATED` | `false` | Explicitly allow unauthenticated non-loopback binds (development only; insecure) |
+| `--max-concurrent-runs` | `SUMEX_MAX_CONCURRENT_RUNS` | `16` | Maximum concurrent pipeline runs permitted before shedding load (`resource_exhausted` / JSON-RPC `-32029`) |
+| `--http-allowed-origin` | `SUMEX_HTTP_ALLOWED_ORIGINS` | `[]` | Repeatable or comma-separated `Origin` allowlist for `/mcp` and `/admin/gc` (loopback and same-origin allowed by default) |
+| `--http-allowed-host` | `SUMEX_HTTP_ALLOWED_HOSTS` | `[]` | Repeatable or comma-separated `Host` allowlist for `/mcp` and `/admin/gc` DNS-rebinding protection |
 | `--secrets-file` | `SUMEX_SECRETS_FILE` | `None` | Optional JSON secret map scrubbed by `SecretVault` alongside any `SUMEX_SECRET_<NAME>` host environment variables |
 | `--otlp-endpoint` | `SUMEX_OTLP_ENDPOINT` | `None` | Optional OTLP HTTP base endpoint for exporting OpenTelemetry metrics to `<endpoint>/v1/metrics` |
 | `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on gRPC listeners and cluster peers |
@@ -136,10 +140,12 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--worker-id` | `SUMEX_WORKER_ID` | `$HOSTNAME` or `worker-<ulid>` | Unique worker identifier |
-| `--listen-addr` | `SUMEX_WORKER_LISTEN_ADDR` | `0.0.0.0:50052` | Address bound by `WorkerNodeService` gRPC server |
+| `--listen-addr` | `SUMEX_WORKER_LISTEN_ADDR` | `127.0.0.1:50052` | Address bound by `WorkerNodeService` gRPC server; non-loopback binds fail closed without `--auth-token`, mTLS, or `--allow-unauthenticated` |
 | `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http(s)://$POD_IP:<port>` or `http(s)://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` (`https://` when gRPC TLS is configured) |
 | `--control-plane-url` | `SUMEX_CONTROL_PLANE_URL` | `None` | Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode) |
-| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Optional Bearer token sent to Control Plane (`WorkerRegistryService`) and required on incoming `WorkerNodeService` RPCs |
+| `--allowed-control-plane-url` | `SUMEX_ALLOWED_CONTROL_PLANE_URLS` | `[]` | Comma-separated allowlist of Control Plane gRPC URLs permitted for `FetchBlobs` (automatically includes `--control-plane-url`) |
+| `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Bearer token sent to Control Plane (`WorkerRegistryService`) and required on incoming `WorkerNodeService` RPCs |
+| `--allow-unauthenticated` | `SUMEX_ALLOW_UNAUTHENTICATED` | `false` | Explicitly allow unauthenticated non-loopback binds (development only; insecure) |
 | `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on `WorkerNodeService` and peer clients |
 | `--grpc-tls-key` | `SUMEX_GRPC_TLS_KEY` | `None` | PEM private key matching `--grpc-tls-cert` |
 | `--grpc-ca-cert` | `SUMEX_GRPC_CA_CERT` | `None` | PEM CA certificate verifying Control Plane identity and incoming mTLS clients |

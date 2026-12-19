@@ -191,11 +191,59 @@ impl SessionAttemptsCache {
     }
 }
 
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 16;
+
+/// Returned when `SumexEngine`'s active-run admission semaphore is saturated.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerOverloadedError;
+
+impl std::fmt::Display for ServerOverloadedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("server overloaded: too many concurrent runs")
+    }
+}
+
+impl std::error::Error for ServerOverloadedError {}
+
+/// Returns `true` if `err` represents run admission overload (`ServerOverloadedError`).
+pub fn is_overloaded_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ServerOverloadedError>().is_some()
+}
+
+/// Security and admission-control configuration for the HTTP/MCP/SSE router.
+#[derive(Debug, Clone)]
+pub struct HttpSecurityConfig {
+    pub strict_loopback_host: bool,
+    pub allowed_hosts: Vec<String>,
+    pub allowed_origins: Vec<String>,
+    pub rate_limit_per_sec: u32,
+    pub rate_limit_burst: u32,
+    pub max_http_concurrency: usize,
+    pub max_sse_connections: usize,
+    pub sse_idle_timeout: Duration,
+}
+
+impl Default for HttpSecurityConfig {
+    fn default() -> Self {
+        Self {
+            strict_loopback_host: true,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            rate_limit_per_sec: 120,
+            rate_limit_burst: 240,
+            max_http_concurrency: 128,
+            max_sse_connections: 64,
+            sse_idle_timeout: Duration::from_secs(300),
+        }
+    }
+}
+
 pub struct SumexEngine {
     pub cas: CasStore,
     pub runner: Arc<dyn SandboxRunner>,
     pub policy: PolicyEngine,
     pub secrets: Arc<SecretVault>,
+    runtime_secrets: Arc<std::sync::RwLock<SecretVault>>,
     pub repo_root: Option<PathBuf>,
     pub auth_token: Option<String>,
     pub eval_client: Option<EvalClient>,
@@ -209,6 +257,8 @@ pub struct SumexEngine {
     session_attempts: Mutex<SessionAttemptsCache>,
     events: std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
     dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
+    active_run_semaphore: Arc<tokio::sync::Semaphore>,
+    http_security: HttpSecurityConfig,
     patch_to_feedback_hist: Histogram<f64>,
     compression_ratio_hist: Histogram<f64>,
     convergence_loops_hist: Histogram<f64>,
@@ -249,11 +299,13 @@ impl SumexEngine {
             .with_description("Number of patch attempts per agent session until PASSED")
             .build();
 
+        let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
         Self {
             cas,
             runner,
             policy: PolicyEngine::default(),
             secrets: Arc::new(secrets),
+            runtime_secrets,
             repo_root,
             auth_token,
             eval_client,
@@ -267,6 +319,10 @@ impl SumexEngine {
             session_attempts: Mutex::new(SessionAttemptsCache::default()),
             events: std::sync::RwLock::new(HashMap::new()),
             dsl_eval_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DSL_EVALS)),
+            active_run_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_CONCURRENT_RUNS,
+            )),
+            http_security: HttpSecurityConfig::default(),
             patch_to_feedback_hist,
             compression_ratio_hist,
             convergence_loops_hist,
@@ -276,6 +332,47 @@ impl SumexEngine {
     pub fn with_worker_registry(mut self, registry: Arc<crate::cluster::WorkerRegistry>) -> Self {
         self.worker_registry = Some(registry);
         self
+    }
+
+    pub fn with_max_concurrent_runs(mut self, max_runs: usize) -> Self {
+        self.active_run_semaphore = Arc::new(tokio::sync::Semaphore::new(max_runs.max(1)));
+        self
+    }
+
+    pub fn with_http_security(mut self, cfg: HttpSecurityConfig) -> Self {
+        self.http_security = cfg;
+        self
+    }
+
+    pub fn with_runtime_secrets(
+        mut self,
+        runtime_secrets: Arc<std::sync::RwLock<SecretVault>>,
+    ) -> Self {
+        self.runtime_secrets = runtime_secrets;
+        self
+    }
+
+    pub fn runtime_secrets(&self) -> Arc<std::sync::RwLock<SecretVault>> {
+        Arc::clone(&self.runtime_secrets)
+    }
+
+    /// Scrubs text using both the dynamic `runtime_secrets` vault and the immutable startup `secrets` vault.
+    pub fn redact_str(&self, input: &str) -> String {
+        redact_str_dual(&self.secrets, &self.runtime_secrets, input)
+    }
+
+    /// Scrubs UTF-8/byte output using both the dynamic `runtime_secrets` vault and the immutable startup `secrets` vault.
+    pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
+        redact_bytes_dual(&self.secrets, &self.runtime_secrets, input)
+    }
+
+    #[cfg(test)]
+    pub fn try_acquire_run_permit_for_test(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.active_run_semaphore.clone().try_acquire_owned().ok()
+    }
+
+    pub fn http_security(&self) -> &HttpSecurityConfig {
+        &self.http_security
     }
 
     pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
@@ -529,6 +626,11 @@ impl SumexEngine {
             }
         }
 
+        let _run_permit = self
+            .active_run_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::Error::new(ServerOverloadedError))?;
         let _active_run = self.cas.enter_active_run();
         let run_id = explicit_run_id.unwrap_or_else(|| format!("run_{}", Ulid::generate()));
         let tx = self.register_events(&run_id);
@@ -900,6 +1002,7 @@ impl SumexEngine {
                 let runner = self.runner.clone();
                 let cas = self.cas.clone();
                 let secrets = self.secrets.clone();
+                let runtime_secrets = self.runtime_secrets.clone();
                 let ws_root = ws.root.clone();
                 let run_id_c = run_id.clone();
                 let tx_c = tx.clone();
@@ -954,8 +1057,8 @@ impl SumexEngine {
                     }
 
                     // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
-                    let clean_stdout = secrets.redact_bytes(&exec.stdout);
-                    let clean_stderr = secrets.redact_bytes(&exec.stderr);
+                    let clean_stdout = redact_bytes_dual(&secrets, &runtime_secrets, &exec.stdout);
+                    let clean_stderr = redact_bytes_dual(&secrets, &runtime_secrets, &exec.stderr);
 
                     let mut raw_combined =
                         Vec::with_capacity(clean_stdout.len() + clean_stderr.len() + 1);
@@ -995,7 +1098,9 @@ impl SumexEngine {
                         diag.flakiness.reexecutions = reexecutions;
                         diag.flakiness.flaky_detected = flaky_detected;
                         diag.flakiness.verified_deterministic = !flaky_detected;
-                        redact_diagnostics(&mut diag, &secrets);
+                        redact_diagnostics_with(&mut diag, |s| {
+                            redact_str_dual(&secrets, &runtime_secrets, s)
+                        });
 
                         if !passed || !diag.diagnostics.is_empty() {
                             let dj = serde_json::to_string(&diag)?;
@@ -1170,8 +1275,8 @@ impl SumexEngine {
             && let Some(eval_client) = &self.eval_client
         {
             let raw_summary_json = serde_json::to_string(&step_results).unwrap_or_default();
-            let redacted_summary_json = self.secrets.redact_str(&raw_summary_json);
-            let redacted_diff = self.secrets.redact_str(&sub.unified_diff);
+            let redacted_summary_json = self.redact_str(&raw_summary_json);
+            let redacted_diff = self.redact_str(&sub.unified_diff);
             for eval_spec in &dag.evals {
                 if !eval_should_run(eval_spec, &dag, &sub, &passed_steps) {
                     continue;
@@ -1181,14 +1286,14 @@ impl SumexEngine {
                     .await
                 {
                     Ok(mut verdict) => {
-                        verdict.reasoning = self.secrets.redact_str(&verdict.reasoning);
+                        verdict.reasoning = self.redact_str(&verdict.reasoning);
                         if eval_spec.blocking && !verdict.passed {
                             any_failed = true;
                         }
                         eval_verdicts.push(verdict);
                     }
                     Err(e) => {
-                        let redacted_err = self.secrets.redact_str(&format!("eval error: {e}"));
+                        let redacted_err = self.redact_str(&format!("eval error: {e}"));
                         warn!(eval_id = %eval_spec.id, error = %redacted_err, "LLM-as-a-Judge eval failed");
                         if eval_spec.blocking {
                             any_failed = true;
@@ -1594,25 +1699,54 @@ fn overwrite_trusted_pipeline_ts(ws_root: &Path, trusted_ts: &str) -> Result<()>
     std::fs::write(&pipeline_path, trusted_ts).context("failed to write trusted .sumex/pipeline.ts")
 }
 
-fn redact_diagnostics(diag: &mut DistilledDiagnostics, secrets: &SecretVault) {
+fn redact_str_dual(
+    secrets: &SecretVault,
+    runtime_secrets: &std::sync::RwLock<SecretVault>,
+    input: &str,
+) -> String {
+    let pass1 = runtime_secrets
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .redact_str(input);
+    secrets.redact_str(&pass1)
+}
+
+fn redact_bytes_dual(
+    secrets: &SecretVault,
+    runtime_secrets: &std::sync::RwLock<SecretVault>,
+    input: &[u8],
+) -> Vec<u8> {
+    let pass1 = runtime_secrets
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .redact_bytes(input);
+    secrets.redact_bytes(&pass1)
+}
+
+fn redact_diagnostics_with(diag: &mut DistilledDiagnostics, redact: impl Fn(&str) -> String) {
     for d in &mut diag.diagnostics {
-        d.message = secrets.redact_str(&d.message);
+        d.message = redact(&d.message);
         if let Some(ref hint) = d.hint {
-            d.hint = Some(secrets.redact_str(hint));
+            d.hint = Some(redact(hint));
         }
         if let Some(ref sig) = d.symbol_signature {
-            d.symbol_signature = Some(secrets.redact_str(sig));
+            d.symbol_signature = Some(redact(sig));
         }
         for line in &mut d.clean_stack_trace {
-            *line = secrets.redact_str(line);
+            *line = redact(line);
         }
         if let Some(ref mut ctx) = d.ast_context {
-            ctx.snippet = secrets.redact_str(&ctx.snippet);
+            ctx.snippet = redact(&ctx.snippet);
             if let Some(ref sym) = ctx.enclosing_symbol {
-                ctx.enclosing_symbol = Some(secrets.redact_str(sym));
+                ctx.enclosing_symbol = Some(redact(sym));
             }
         }
     }
+}
+
+#[cfg(test)]
+fn redact_diagnostics(diag: &mut DistilledDiagnostics, secrets: &SecretVault) {
+    redact_diagnostics_with(diag, |s| secrets.redact_str(s));
 }
 
 async fn restore_cached_outputs(
@@ -4270,5 +4404,36 @@ export default definePipeline({{
             r3.diagnostics[0].diagnostics[0].code.as_deref(),
             Some("SEC-1")
         );
+    }
+
+    #[test]
+    fn issue_200_engine_redact_str_picks_up_runtime_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cas = rt.block_on(CasStore::open(dir.path().join("cas"))).unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let dyn_val = format!("dyn_rt_{}", "k".repeat(24));
+        assert!(
+            engine
+                .redact_str(&format!("before {dyn_val}"))
+                .contains(&dyn_val)
+        );
+        engine
+            .runtime_secrets()
+            .write()
+            .unwrap()
+            .insert("DYN_RT", &dyn_val);
+        let after = engine.redact_str(&format!("after {dyn_val}"));
+        assert!(!after.contains(&dyn_val));
+        assert!(after.contains("[REDACTED_BY_SUMEX]"));
     }
 }

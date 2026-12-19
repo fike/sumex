@@ -451,7 +451,8 @@ impl GitHubPoller {
                 self.record_rate_limit(resp.status(), resp.headers()).await;
                 if !resp.status().is_success() {
                     let st = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body =
+                        self.sanitize_error(&resp.text().await.unwrap_or_default(), Some(&jwt));
                     anyhow::bail!(
                         "GitHub App installation lookup {inst_url} returned {st}: {body}"
                     );
@@ -476,7 +477,7 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let st = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), Some(&jwt));
             anyhow::bail!("GitHub App access_tokens {token_url} returned {st}: {body}");
         }
         let val: serde_json::Value = resp.json().await?;
@@ -746,7 +747,7 @@ impl GitHubPoller {
                 return Ok(PaginatedFetch::NotFound);
             }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+                let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), token);
                 anyhow::bail!("GitHub API {url} returned {status}: {body}");
             }
 
@@ -836,11 +837,12 @@ impl GitHubPoller {
                 }
                 Err(e) => {
                     all_succeeded = false;
+                    let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
                     warn!(
                         repo = %repo,
                         pr = pr.number,
                         sha = %pr.head.sha,
-                        error = %e,
+                        error = %redacted_err,
                         "failed processing PR"
                     );
                 }
@@ -937,7 +939,7 @@ impl GitHubPoller {
         }
         if !status.is_success() {
             self.etags.write().await.remove(&etag_key);
-            let body = resp.text().await.unwrap_or_default();
+            let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), token);
             anyhow::bail!("GitHub API {url} returned {status}: {body}");
         }
         let response_etag = resp
@@ -1365,8 +1367,7 @@ impl GitHubPoller {
         {
             Ok(p) => p,
             Err(e) => {
-                let full_err =
-                    sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token.as_deref());
+                let full_err = self.sanitize_error(&format!("{e:#}"), token.as_deref());
                 let _ = self
                     .complete_check_run(
                         repo,
@@ -1446,8 +1447,7 @@ impl GitHubPoller {
         let res = match run_res {
             Ok(r) => r,
             Err(e) => {
-                let full_err =
-                    sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token.as_deref());
+                let full_err = self.sanitize_error(&format!("{e:#}"), token.as_deref());
                 let _ = self
                     .complete_check_run(
                         repo,
@@ -1620,8 +1620,7 @@ impl GitHubPoller {
         let res = match run_res {
             Ok(r) => r,
             Err(e) => {
-                let full_err =
-                    sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token.as_deref());
+                let full_err = self.sanitize_error(&format!("{e:#}"), token.as_deref());
                 let _ = self
                     .complete_check_run(
                         repo,
@@ -1693,6 +1692,16 @@ impl GitHubPoller {
         Ok(())
     }
 
+    fn sanitize_error(&self, raw: &str, active_token: Option<&str>) -> String {
+        let pass1 = self.engine.redact_str(raw);
+        sanitize_error_text(&pass1, &self.engine.secrets, active_token)
+    }
+
+    fn sanitize_git_err(&self, stderr: &[u8], active_token: Option<&str>) -> String {
+        let text = String::from_utf8_lossy(stderr);
+        self.sanitize_error(text.trim(), active_token)
+    }
+
     async fn report_runner_error(
         &self,
         repo: &str,
@@ -1702,7 +1711,7 @@ impl GitHubPoller {
         err: &anyhow::Error,
         active_token: Option<&str>,
     ) {
-        let full_err = sanitize_error_text(&format!("{err:#}"), &self.engine.secrets, active_token);
+        let full_err = self.sanitize_error(&format!("{err:#}"), active_token);
         let md = build_runner_error_markdown(pr_number, sha, &full_err);
         let evidence_url = self
             .upsert_pr_evidence_comment(repo, pr_number, &md)
@@ -1753,12 +1762,7 @@ impl GitHubPoller {
         }
         run_git_command_with_timeout(cmd, self.git_network_timeout, label)
             .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "{}",
-                    sanitize_error_text(&format!("{e:#}"), &self.engine.secrets, token)
-                )
-            })
+            .map_err(|e| anyhow::anyhow!("{}", self.sanitize_error(&format!("{e:#}"), token)))
     }
 
     async fn sync_repo_mirror(
@@ -1856,7 +1860,7 @@ impl GitHubPoller {
                 )
                 .await?;
             if !out.status.success() {
-                let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets, token);
+                let err_msg = self.sanitize_git_err(&out.stderr, token);
                 anyhow::bail!("git clone failed for {repo}: {err_msg}");
             }
             std::fs::rename(&staging_repo, &mirror_dir).with_context(|| {
@@ -1961,7 +1965,7 @@ impl GitHubPoller {
         )
         .await?;
         if !verify.status.success() {
-            let err_msg = sanitize_git_stderr(&last_stderr, &self.engine.secrets, token);
+            let err_msg = self.sanitize_git_err(&last_stderr, token);
             anyhow::bail!("failed to fetch commit {head_sha} for {repo} {label}: {err_msg}");
         }
 
@@ -2123,7 +2127,7 @@ impl GitHubPoller {
         )
         .await?;
         if !verify.status.success() {
-            let err_msg = sanitize_git_stderr(&last_stderr, &self.engine.secrets, token);
+            let err_msg = self.sanitize_git_err(&last_stderr, token);
             anyhow::bail!("failed to fetch base commit {sha} for {repo}: {err_msg}");
         }
         Ok(())
@@ -2169,7 +2173,7 @@ impl GitHubPoller {
         if fallback.status.success() {
             return Ok(String::from_utf8_lossy(&fallback.stdout).into_owned());
         }
-        let err_msg = sanitize_git_stderr(&out.stderr, &self.engine.secrets, token);
+        let err_msg = self.sanitize_git_err(&out.stderr, token);
         anyhow::bail!(
             "git diff failed for PR #{} ({range}) in {repo}: {err_msg}",
             pr.number
@@ -2246,7 +2250,8 @@ impl GitHubPoller {
             .header("X-GitHub-Api-Version", "2022-11-28")
             .json(&body);
 
-        if let Some(tok) = self.resolve_auth_token(repo).await.ok().flatten() {
+        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        if let Some(tok) = &token {
             req = req.bearer_auth(tok);
         }
 
@@ -2254,7 +2259,8 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text =
+                self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
             warn!(repo = %repo, sha = %sha, %status, body = %text, "failed to post GitHub commit status");
         }
         Ok(())
@@ -2484,7 +2490,7 @@ impl GitHubPoller {
                     .and_then(|v| v.as_str())
                     .map(String::from));
             }
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
             if st != StatusCode::FORBIDDEN && st != StatusCode::NOT_FOUND {
                 warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, body = %txt, "failed to PATCH PR evidence comment");
                 return Ok(None);
@@ -2507,7 +2513,7 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let st = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
             warn!(repo = %repo, pr = pr_number, %st, body = %txt, "failed to upsert PR evidence comment");
             return Ok(None);
         }
@@ -2726,7 +2732,9 @@ impl GitHubPoller {
         let mut step_checks: HashMap<String, (u64, Option<String>)> = HashMap::new();
         for (idx, spec) in planned_steps.iter().enumerate() {
             let check_name = format!("{check_prefix} / {}", spec.id);
-            let cmd_preview = format_step_command_preview(spec, 240);
+            let cmd_preview = self
+                .engine
+                .redact_str(&format_step_command_preview(spec, 240));
             let output = serde_json::json!({
                 "title": truncate(&format!("Queued — {}", spec.id), 255),
                 "summary": format!("Waiting for upstream DAG waves...\n\n- **Command:** `{cmd_preview}`\n- **Stage:** `{}`", spec.stage.as_str()),
@@ -2777,7 +2785,9 @@ impl GitHubPoller {
                             let check_name = format!("{check_prefix} / {}", started.step_id);
                             let cmd_line = spec_by_id
                                 .get(&started.step_id)
-                                .map(|s| format_step_command_preview(s, 240))
+                                .map(|s| {
+                                    self.engine.redact_str(&format_step_command_preview(s, 240))
+                                })
                                 .unwrap_or_else(|| "-".to_string());
                             let output = serde_json::json!({
                                 "title": truncate(&format!("Running on {}...", started.runner_backend), 255),
@@ -2817,8 +2827,13 @@ impl GitHubPoller {
                         let clean_log = self.read_clean_cas_log(&summary.raw_log_cas_hash).await;
                         let diag_opt = step_diags.get(&sid);
                         let spec_opt = spec_by_id.get(&sid);
-                        let output =
-                            build_step_check_output(&summary, spec_opt, diag_opt, &clean_log);
+                        let output = build_step_check_output_with_redactor(
+                            &summary,
+                            spec_opt,
+                            diag_opt,
+                            &clean_log,
+                            &|s| self.engine.redact_str(s),
+                        );
                         let conclusion =
                             if summary.state == crate::engine::pb::RunState::Passed as i32 {
                                 "success"
@@ -3511,11 +3526,25 @@ fn format_step_command_preview(spec: &sumex_core::StepSpec, max_len: usize) -> S
     }
 }
 
+#[cfg(test)]
 fn build_step_check_output(
     summary: &crate::engine::pb::StepSummary,
     spec: Option<&sumex_core::StepSpec>,
     diag_opt: Option<&sumex_distill::DistilledDiagnostics>,
     clean_log: &str,
+) -> serde_json::Value {
+    let default_vault = sumex_policy::SecretVault::new();
+    build_step_check_output_with_redactor(summary, spec, diag_opt, clean_log, &|s| {
+        default_vault.redact_str(s)
+    })
+}
+
+fn build_step_check_output_with_redactor(
+    summary: &crate::engine::pb::StepSummary,
+    spec: Option<&sumex_core::StepSpec>,
+    diag_opt: Option<&sumex_distill::DistilledDiagnostics>,
+    clean_log: &str,
+    redact: &dyn Fn(&str) -> String,
 ) -> serde_json::Value {
     let passed = summary.state == crate::engine::pb::RunState::Passed as i32;
     let state_label = if passed { "PASSED" } else { "FAILED" };
@@ -3537,7 +3566,7 @@ fn build_step_check_output(
             format!("Passed in {} ms ({worker_label})", summary.duration_ms)
         }
     } else if let Some(msg) = diag_opt.and_then(format_first_diag_summary) {
-        truncate(&msg, 240)
+        truncate(&redact(&msg), 240)
     } else {
         format!(
             "Failed (exit {}) in {} ms ({worker_label})",
@@ -3547,10 +3576,10 @@ fn build_step_check_output(
 
     let step_label = spec
         .and_then(|s| s.name.as_deref())
-        .map(|n| format!("`{}` ({n})", summary.step_id))
+        .map(|n| format!("`{}` ({})", summary.step_id, redact(n)))
         .unwrap_or_else(|| format!("`{}`", summary.step_id));
     let cmd_line = spec
-        .map(|s| format_step_command_preview(s, 300))
+        .map(|s| redact(&format_step_command_preview(s, 300)))
         .unwrap_or_else(|| "-".to_string());
     let status_badge = if passed {
         format!("✅ `PASSED` (exit `{}`)", summary.exit_code)
@@ -3947,6 +3976,7 @@ fn sanitize_error_text(
     cleaned
 }
 
+#[cfg(test)]
 fn sanitize_git_stderr(
     raw: &[u8],
     secrets: &sumex_policy::SecretVault,
@@ -11595,5 +11625,46 @@ export default definePipeline({
             "partial mirror must not be promoted on clone timeout"
         );
         accept_task.abort();
+    }
+
+    #[test]
+    fn issue_200_build_step_check_output_redacts_command_preview_and_name() {
+        let custom_val = format!("custom_cmd_{}", "q".repeat(24));
+        let built_in_val = format!("{}_{}", "ghp", "r".repeat(36));
+        let spec: sumex_core::StepSpec = serde_json::from_value(serde_json::json!({
+            "id": "deploy",
+            "name": format!("Deploy {custom_val}"),
+            "command": [
+                "curl",
+                format!("--header={custom_val}"),
+                format!("--alt={built_in_val}")
+            ]
+        }))
+        .unwrap();
+        let summary = crate::engine::pb::StepSummary {
+            step_id: "deploy".into(),
+            state: crate::engine::pb::RunState::Passed as i32,
+            exit_code: 0,
+            duration_ms: 12,
+            ..Default::default()
+        };
+
+        // Default wrapper scrubs built-in token patterns.
+        let default_out = build_step_check_output(&summary, Some(&spec), None, "ok");
+        let default_summary = default_out["summary"].as_str().unwrap();
+        assert!(!default_summary.contains(&built_in_val));
+        assert!(default_summary.contains("[REDACTED_BY_SUMEX]"));
+
+        // Redactor wrapper scrubs custom vault secrets across summary and name.
+        let mut vault = SecretVault::new();
+        vault.insert("DEPLOY_HDR", &custom_val);
+        let redacted_out =
+            build_step_check_output_with_redactor(&summary, Some(&spec), None, "ok", &|s| {
+                vault.redact_str(s)
+            });
+        let redacted_summary = redacted_out["summary"].as_str().unwrap();
+        assert!(!redacted_summary.contains(&custom_val));
+        assert!(!redacted_summary.contains(&built_in_val));
+        assert!(redacted_summary.contains("[REDACTED_BY_SUMEX]"));
     }
 }

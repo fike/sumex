@@ -48,15 +48,122 @@ trap cleanup EXIT
 
 cd "$ROOT_DIR"
 
+resolve_yaml_python() {
+  local cand
+  for cand in "${PYTHON_BIN:-}" python3 /usr/bin/python3 /usr/local/bin/python3; do
+    [[ -n "$cand" ]] || continue
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import yaml" >/dev/null 2>&1; then
+      command -v "$cand"
+      return 0
+    fi
+  done
+  command -v python3
+}
+
+PYTHON_YAML="$(resolve_yaml_python)"
+
+cat > "${TMP_DIR}/sumex_yaml.py" <<'PY'
+import json
+import os
+import shutil
+import subprocess
+
+_FORCE_CLI = os.environ.get("SUMEX_YAML_FORCE_CLI") == "1"
+_PYYAML = None
+if not _FORCE_CLI:
+    try:
+        import yaml as _PYYAML
+    except ImportError:
+        _PYYAML = None
+
+
+def _read_text(stream_or_str):
+    if hasattr(stream_or_str, "read"):
+        return stream_or_str.read()
+    return stream_or_str
+
+
+def _parse_via_cli(text):
+    conftest = shutil.which("conftest")
+    if conftest:
+        proc = subprocess.run(
+            [conftest, "parse", "-", "--parser", "yaml"],
+            input=text,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+    yq = shutil.which("yq")
+    if yq:
+        proc = subprocess.run(
+            [yq, "eval-all", "-o=json", "."],
+            input=text,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        raw = proc.stdout.strip()
+        if not raw:
+            return []
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            dec = json.JSONDecoder()
+            docs = []
+            idx = 0
+            while idx < len(raw):
+                while idx < len(raw) and raw[idx].isspace():
+                    idx += 1
+                if idx >= len(raw):
+                    break
+                obj, idx = dec.raw_decode(raw, idx)
+                docs.append(obj)
+            return docs
+    raise SystemExit(
+        "PyYAML, conftest, or yq is required for YAML validation"
+    )
+
+
+def safe_load(stream_or_str):
+    if _PYYAML is not None:
+        return _PYYAML.safe_load(stream_or_str)
+    data = _parse_via_cli(_read_text(stream_or_str))
+    if isinstance(data, list):
+        non_empty = [d for d in data if d is not None]
+        if len(non_empty) == 1:
+            return non_empty[0]
+        if not non_empty:
+            return None
+        raise ValueError("expected single YAML document, got multiple")
+    return data
+
+
+def safe_load_all(stream_or_str):
+    if _PYYAML is not None:
+        return list(_PYYAML.safe_load_all(stream_or_str))
+    data = _parse_via_cli(_read_text(stream_or_str))
+    if data is None:
+        return []
+    if isinstance(data, list):
+        return data
+    return [data]
+
+
+def safe_dump(obj):
+    if _PYYAML is not None:
+        return _PYYAML.safe_dump(obj)
+    return json.dumps(obj)
+PY
+
 if [[ "$STATIC_ONLY" -eq 1 ]]; then
   echo "[1/3] Validating Docker Compose manifest (static mode)..."
-  python3 - "$COMPOSE_FILE" <<'PY'
+  SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$COMPOSE_FILE" <<'PY'
+import os
 import sys
 
-try:
-    import yaml
-except ImportError as exc:
-    raise SystemExit(f"PyYAML is required for Docker Compose config validation: {exc}")
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     cfg = yaml.safe_load(fh)
@@ -133,13 +240,12 @@ chmod -R a+rX "$TMP_REPO"
 
 echo "[2/6] Validating Docker Compose manifest..."
 compose_cfg="$(docker compose -f "$COMPOSE_FILE" --profile distributed config)"
-python3 - "$compose_cfg" <<'PY'
+SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$compose_cfg" <<'PY'
+import os
 import sys
 
-try:
-    import yaml
-except ImportError as exc:
-    raise SystemExit(f"PyYAML is required for Docker Compose config validation: {exc}")
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 cfg = yaml.safe_load(sys.argv[1])
 services = cfg.get("services", {})
@@ -184,8 +290,10 @@ if [[ "$server_uid" != "10001" || "$worker_uid" != "10001" ]]; then
 fi
 
 echo "[4/6] Starting distributed Compose cluster (1 server + 2 workers)..."
+E2E_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 SUMEX_HOST_REPO_ROOT="$TMP_REPO" \
 SUMEX_RUNNER="cluster" \
+SUMEX_AUTH_TOKEN="$E2E_AUTH_TOKEN" \
 SUMEX_HTTP_PORT="$HTTP_PORT" \
 SUMEX_GRPC_PORT="$GRPC_PORT" \
   docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --profile distributed up -d --scale sumex-worker=2
@@ -193,7 +301,7 @@ SUMEX_GRPC_PORT="$GRPC_PORT" \
 echo "[5/6] Waiting for control plane health and 2 registered workers..."
 health_body="$(curl --retry 15 --retry-delay 1 --retry-connrefused -fsS "http://127.0.0.1:${HTTP_PORT}/healthz")"
 grep -q '"status":"ok"' <<< "$health_body"
-audit_body="$(curl -fsS "http://127.0.0.1:${HTTP_PORT}/audit/verify")"
+audit_body="$(curl -fsS -H "Authorization: Bearer ${E2E_AUTH_TOKEN}" "http://127.0.0.1:${HTTP_PORT}/audit/verify")"
 grep -q '"valid":true' <<< "$audit_body"
 
 registered=0
@@ -221,7 +329,7 @@ run_output="$(
   SUMEX_HOST_REPO_ROOT="$TMP_REPO" \
   SUMEX_HTTP_PORT="$HTTP_PORT" \
   SUMEX_GRPC_PORT="$GRPC_PORT" \
-    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T -w /workspace sumex-server \
+    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T -e "SUMEX_AUTH_TOKEN=${E2E_AUTH_TOKEN}" -w /workspace sumex-server \
     sumex --server http://127.0.0.1:50051 run
 )"
 printf '%s\n' "$run_output"

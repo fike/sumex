@@ -48,10 +48,10 @@ enum HybridLocalBackend {
     about = "Sumex Agent-Native CI/CD Control Plane"
 )]
 struct Args {
-    #[arg(long, env = "SUMEX_GRPC_ADDR", default_value = "0.0.0.0:50051")]
+    #[arg(long, env = "SUMEX_GRPC_ADDR", default_value = "127.0.0.1:50051")]
     grpc_addr: SocketAddr,
 
-    #[arg(long, env = "SUMEX_HTTP_ADDR", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "SUMEX_HTTP_ADDR", default_value = "127.0.0.1:8080")]
     http_addr: SocketAddr,
 
     #[arg(long, env = "SUMEX_DATA_DIR", default_value = ".sumex-data")]
@@ -62,6 +62,30 @@ struct Args {
 
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     auth_token: Option<String>,
+
+    /// Explicitly allow unauthenticated non-loopback binds (development only; insecure)
+    #[arg(long, env = "SUMEX_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+    allow_unauthenticated: bool,
+
+    /// Maximum concurrent pipeline runs permitted before shedding load
+    #[arg(long, env = "SUMEX_MAX_CONCURRENT_RUNS", default_value_t = 16)]
+    max_concurrent_runs: usize,
+
+    /// Additional allowed Origin headers/hosts for `/mcp` and `/admin/gc` (repeatable or comma-separated)
+    #[arg(
+        long = "http-allowed-origin",
+        env = "SUMEX_HTTP_ALLOWED_ORIGINS",
+        value_delimiter = ','
+    )]
+    http_allowed_origins: Vec<String>,
+
+    /// Additional allowed Host headers for `/mcp` and `/admin/gc` (repeatable or comma-separated)
+    #[arg(
+        long = "http-allowed-host",
+        env = "SUMEX_HTTP_ALLOWED_HOSTS",
+        value_delimiter = ','
+    )]
+    http_allowed_hosts: Vec<String>,
 
     /// Optional Control Plane JSON secrets file for automatic log redaction
     #[arg(long, env = "SUMEX_SECRETS_FILE")]
@@ -419,6 +443,7 @@ fn build_optional_k8s_runner_with_tls(
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
     grpc_client_tls: Option<ClientTlsConfig>,
+    redaction_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
     let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
         (Some(api_url), Some(warm_pool)) => {
@@ -489,6 +514,9 @@ fn build_optional_k8s_runner_with_tls(
         registry.clone(),
     )?
     .with_grpc_tls(grpc_client_tls);
+    if let Some(vault) = redaction_vault {
+        k8s_runner.attach_redaction_vault(vault);
+    }
     Ok(Some(Arc::new(k8s_runner)))
 }
 
@@ -498,7 +526,7 @@ fn build_optional_k8s_runner(
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
-    build_optional_k8s_runner_with_tls(args, advertise_url, registry, None)
+    build_optional_k8s_runner_with_tls(args, advertise_url, registry, None, None)
 }
 
 fn build_secret_vault(args: &Args) -> Result<SecretVault> {
@@ -513,6 +541,14 @@ fn build_secret_vault(args: &Args) -> Result<SecretVault> {
             secrets.insert(name, val);
         }
     }
+    if let Some(path) = &args.k8s_token_file
+        && let Ok(raw) = std::fs::read_to_string(path)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            secrets.insert("SUMEX_K8S_TOKEN_FILE", trimmed);
+        }
+    }
     Ok(secrets)
 }
 
@@ -521,6 +557,59 @@ fn validate_auth_token_arg(auth_token: Option<&str>) -> Result<()> {
         anyhow::bail!("--auth-token / SUMEX_AUTH_TOKEN must not be empty or whitespace");
     }
     Ok(())
+}
+
+fn validate_listener_auth_policy(
+    grpc_addr: SocketAddr,
+    http_addr: SocketAddr,
+    auth_token: Option<&str>,
+    grpc_mtls: bool,
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    let has_token = auth_token.is_some_and(|t| !t.trim().is_empty());
+    if !grpc_addr.ip().is_loopback() && !has_token && !grpc_mtls && !allow_unauthenticated {
+        anyhow::bail!(
+            "refusing unauthenticated non-loopback gRPC bind {grpc_addr}: set --auth-token / SUMEX_AUTH_TOKEN, configure mTLS (--grpc-ca-cert), bind to 127.0.0.1/::1, or pass --allow-unauthenticated for development"
+        );
+    }
+    if !http_addr.ip().is_loopback() && !has_token && !allow_unauthenticated {
+        anyhow::bail!(
+            "refusing unauthenticated non-loopback HTTP/MCP bind {http_addr}: set --auth-token / SUMEX_AUTH_TOKEN, bind to 127.0.0.1/::1, or pass --allow-unauthenticated for development"
+        );
+    }
+    if allow_unauthenticated
+        && !has_token
+        && (!grpc_addr.ip().is_loopback() || !http_addr.ip().is_loopback())
+    {
+        tracing::warn!(
+            %grpc_addr,
+            %http_addr,
+            "starting sumex-server on non-loopback address without --auth-token (--allow-unauthenticated is set)"
+        );
+    }
+    Ok(())
+}
+
+fn detect_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
+    const SECRET_FLAGS: &[&str] = &[
+        "--auth-token",
+        "--github-token",
+        "--eval-api-key",
+        "--k8s-token",
+    ];
+    let mut found = Vec::new();
+    for arg in argv {
+        for flag in SECRET_FLAGS {
+            let matches_exact = arg == flag;
+            let matches_eq = arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='));
+            if (matches_exact || matches_eq) && !found.contains(flag) {
+                found.push(*flag);
+            }
+        }
+    }
+    found
 }
 
 fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
@@ -624,16 +713,33 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    let raw_argv: Vec<String> = std::env::args().collect();
+    for flag in detect_cli_secret_flags(&raw_argv) {
+        tracing::warn!(
+            flag,
+            "secret passed on CLI argv is visible in process listings (/proc/<pid>/cmdline); prefer environment variables or secret files"
+        );
+    }
     let args = Args::parse();
     validate_auth_token_arg(args.auth_token.as_deref())?;
     let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
     let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
     let grpc_tls_enabled = grpc_server_tls.is_some();
+    let grpc_client_tls_enabled = grpc_client_tls.is_some();
+    let grpc_mtls = grpc_server_tls.is_some() && args.grpc_ca_cert.is_some();
+    validate_listener_auth_policy(
+        args.grpc_addr,
+        args.http_addr,
+        args.auth_token.as_deref(),
+        grpc_mtls,
+        args.allow_unauthenticated,
+    )?;
     let app_auth = load_github_app_auth(&args)?;
     validate_cluster_timeout_args(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
     let secrets = build_secret_vault(&args)?;
+    let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
 
     let eval_client = args.eval_endpoint.as_ref().map(|base_url| {
         EvalClient::new(EvalConfig {
@@ -686,6 +792,7 @@ async fn main() -> Result<()> {
                 &advertise_url,
                 &worker_registry,
                 grpc_client_tls.clone(),
+                Some(runtime_secrets.clone()),
             )?;
             Arc::new(TieredClusterRunner::new(warm_pool, ephemeral_pool))
         }
@@ -722,6 +829,7 @@ async fn main() -> Result<()> {
                 &advertise_url,
                 &worker_registry,
                 grpc_client_tls.clone(),
+                Some(runtime_secrets.clone()),
             )?;
             Arc::new(HybridSpilloverRunner::new(
                 local_runner,
@@ -741,6 +849,7 @@ async fn main() -> Result<()> {
             &advertise_url,
             &worker_registry,
             grpc_client_tls,
+            Some(runtime_secrets.clone()),
         )?
         .context("--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox")?,
     };
@@ -755,12 +864,18 @@ async fn main() -> Result<()> {
         eval_client,
         secrets,
     )
+    .with_runtime_secrets(runtime_secrets)
     .with_policy(policy)
     .with_gc_max_age_secs(args.gc_max_age_secs)
     .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
-    .with_gc_runs_max_age_secs(
-        (args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs),
-    );
+    .with_gc_runs_max_age_secs((args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs))
+    .with_max_concurrent_runs(args.max_concurrent_runs)
+    .with_http_security(sumex_server::engine::HttpSecurityConfig {
+        strict_loopback_host: args.http_addr.ip().is_loopback(),
+        allowed_hosts: args.http_allowed_hosts.clone(),
+        allowed_origins: args.http_allowed_origins.clone(),
+        ..sumex_server::engine::HttpSecurityConfig::default()
+    });
     if cluster_enabled {
         engine_builder = engine_builder.with_worker_registry(worker_registry.clone());
     }
@@ -812,14 +927,17 @@ async fn main() -> Result<()> {
     };
 
     let grpc_service =
-        pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()));
+        pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()))
+            .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES);
     let worker_registry_service = cluster_enabled.then(|| {
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
-                .with_auth_token(args.auth_token.clone()),
+                .with_auth_token(args.auth_token.clone())
+                .with_require_tls(grpc_tls_enabled || grpc_client_tls_enabled),
         )
-        .max_decoding_message_size(64 * 1024 * 1024)
-        .max_encoding_message_size(64 * 1024 * 1024)
+        .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
     });
     let http_router = mcp::build_http_router(engine.clone(), github_poller, Some(scheduler));
 
@@ -848,7 +966,7 @@ async fn main() -> Result<()> {
     });
 
     let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
-    let mut grpc_builder = Server::builder();
+    let mut grpc_builder = sumex_server::cluster::apply_grpc_server_defaults(Server::builder());
     if let Some(tls) = grpc_server_tls {
         grpc_builder = grpc_builder
             .tls_config(tls)
@@ -1400,5 +1518,64 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.grpc_tls_domain.as_deref(), Some("worker.sumex.svc"));
+    }
+
+    #[test]
+    fn issue_200_defaults_loopback_enforces_non_loopback_auth_and_warns_secret_argv() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert_eq!(defaults.grpc_addr, "127.0.0.1:50051".parse().unwrap());
+        assert_eq!(defaults.http_addr, "127.0.0.1:8080".parse().unwrap());
+        assert!(!defaults.allow_unauthenticated);
+
+        let loop_grpc = "127.0.0.1:50051".parse().unwrap();
+        let loop_http = "127.0.0.1:8080".parse().unwrap();
+        let any_grpc = "0.0.0.0:50051".parse().unwrap();
+        let any_http = "0.0.0.0:8080".parse().unwrap();
+
+        assert!(validate_listener_auth_policy(loop_grpc, loop_http, None, false, false).is_ok());
+        assert!(validate_listener_auth_policy(any_grpc, loop_http, None, false, false).is_err());
+        assert!(validate_listener_auth_policy(loop_grpc, any_http, None, false, false).is_err());
+        assert!(
+            validate_listener_auth_policy(any_grpc, loop_http, Some("tok"), false, false).is_ok()
+        );
+        assert!(validate_listener_auth_policy(any_grpc, loop_http, None, true, false).is_ok());
+        assert!(validate_listener_auth_policy(any_grpc, any_http, None, true, false).is_err());
+        assert!(validate_listener_auth_policy(any_grpc, any_http, None, false, true).is_ok());
+
+        let argv = vec![
+            "sumex-server".to_string(),
+            "--auth-token".to_string(),
+            "val".to_string(),
+            "--k8s-token=val".to_string(),
+            "--k8s-token-file".to_string(),
+            "/var/run/token".to_string(),
+            "--github-token".to_string(),
+            "val".to_string(),
+            "--eval-api-key=val".to_string(),
+        ];
+        assert_eq!(
+            detect_cli_secret_flags(&argv),
+            vec![
+                "--auth-token",
+                "--k8s-token",
+                "--github-token",
+                "--eval-api-key"
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_200_build_secret_vault_registers_k8s_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sa_jwt");
+        let file_val = format!("sa_file_{}", "z".repeat(28));
+        std::fs::write(&path, format!("{file_val}\n")).unwrap();
+
+        let mut args = Args::parse_from(["sumex-server"]);
+        args.k8s_token_file = Some(path);
+        let vault = build_secret_vault(&args).unwrap();
+        let scrubbed = vault.redact_str(&format!("leak={file_val}"));
+        assert!(!scrubbed.contains(&file_val), "vault missed k8s_token_file");
+        assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
     }
 }

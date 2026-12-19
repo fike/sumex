@@ -60,6 +60,31 @@ pub fn normalize_otlp_metrics_endpoint(endpoint: &str) -> String {
     }
 }
 
+/// Validates an OTLP HTTP base endpoint URL and normalizes it to target `/v1/metrics`.
+pub fn validate_otlp_endpoint(endpoint: &str) -> Result<String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--otlp-endpoint must not be empty");
+    }
+    let url = reqwest::Url::parse(trimmed).context("invalid --otlp-endpoint URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "--otlp-endpoint scheme '{}' is not allowed; expected http or https",
+            url.scheme()
+        );
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("--otlp-endpoint must include a non-empty host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!("--otlp-endpoint must not contain embedded credentials");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        anyhow::bail!("--otlp-endpoint must not contain query parameters or fragments");
+    }
+    Ok(normalize_otlp_metrics_endpoint(trimmed))
+}
+
 /// Initializes the global OpenTelemetry `SdkMeterProvider`, optionally attaching an OTLP HTTP/protobuf periodic exporter.
 pub fn init_otel_metrics(otlp_endpoint: Option<&str>) -> Result<TelemetryGuard> {
     let resource = Resource::builder()
@@ -68,7 +93,7 @@ pub fn init_otel_metrics(otlp_endpoint: Option<&str>) -> Result<TelemetryGuard> 
 
     let mut builder = SdkMeterProvider::builder().with_resource(resource);
     if let Some(ep) = otlp_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
-        let metrics_url = normalize_otlp_metrics_endpoint(ep);
+        let metrics_url = validate_otlp_endpoint(ep)?;
         let exporter = opentelemetry_otlp::MetricExporter::builder()
             .with_http()
             .with_endpoint(metrics_url)
@@ -877,5 +902,41 @@ export default definePipeline({
             conv_sum >= 2.0,
             "expected convergence loops >= 2.0, got {conv_sum}"
         );
+    }
+
+    #[test]
+    fn issue_200_validate_otlp_endpoint_rejects_unsafe_urls() {
+        assert_eq!(
+            validate_otlp_endpoint("http://127.0.0.1:4318").unwrap(),
+            "http://127.0.0.1:4318/v1/metrics"
+        );
+        assert_eq!(
+            validate_otlp_endpoint("https://otel.example.com/v1/metrics").unwrap(),
+            "https://otel.example.com/v1/metrics"
+        );
+        for empty in ["", "   "] {
+            assert!(
+                validate_otlp_endpoint(empty).is_err(),
+                "expected empty OTLP endpoint rejected: {empty:?}"
+            );
+        }
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://collector:4318",
+            "javascript:alert(1)",
+            "https://user:pass@otel.example.com",
+            "https://otel.example.com?a=1",
+            "https://otel.example.com#frag",
+            "http://",
+        ] {
+            assert!(
+                validate_otlp_endpoint(bad).is_err(),
+                "expected invalid OTLP endpoint rejected: {bad}"
+            );
+            assert!(
+                init_otel_metrics(Some(bad)).is_err(),
+                "expected init_otel_metrics to reject: {bad}"
+            );
+        }
     }
 }
