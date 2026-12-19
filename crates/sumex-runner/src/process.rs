@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::env::build_step_env;
+use super::{MAX_STEP_OUTPUT_BYTES, RunnerError, StepExecutionOutput};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use sumex_core::StepSpec;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+#[cfg(unix)]
+pub(super) fn signal_process_group_with(pgid: u32, mut send_sigkill: impl FnMut(i32)) {
+    if let Ok(pid) = i32::try_from(pgid)
+        && pid > 1
+    {
+        send_sigkill(-pid);
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn kill_process_group(pgid: u32) {
+    signal_process_group_with(pgid, |target| {
+        // SAFETY: `signal_process_group_with` guarantees `target <= -2`, so `libc::kill`
+        // never targets PID 0 (own process group) or -1 (all user processes).
+        unsafe {
+            let _ = libc::kill(target as libc::pid_t, libc::SIGKILL);
+        }
+    });
+}
+
+#[cfg(unix)]
+pub(super) struct ProcessGroupGuard {
+    pub(super) pgid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    pub(super) fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+
+    pub(super) fn kill_now(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            kill_process_group(pgid);
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(super) fn poll_child_unreaped(pid: u32) -> std::io::Result<Option<bool>> {
+    loop {
+        // SAFETY: `libc::siginfo_t` is a plain C ABI struct where all-zeros is a valid
+        // initial representation before the kernel populates it via `waitid`.
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `&raw mut siginfo` points to a valid, properly aligned, writable
+        // `libc::siginfo_t` for the duration of the syscall; `WNOWAIT` leaves the child
+        // unreaped so the caller can signal its process group before PID/PGID recycling.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &raw mut siginfo,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok((siginfo.si_signo != 0).then_some(true));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+            return Ok(Some(false));
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(super) async fn wait_child_unreaped(
+    pid: u32,
+    sigchld: &mut tokio::signal::unix::Signal,
+) -> std::io::Result<bool> {
+    loop {
+        if let Some(done) = poll_child_unreaped(pid)? {
+            return Ok(done);
+        }
+        if sigchld.recv().await.is_none() {
+            return Ok(false);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn wait_child_and_cleanup_pg<F, Fut>(
+    child: &mut tokio::process::Child,
+    pg_guard: &mut ProcessGroupGuard,
+    wait_unreaped: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<bool>>,
+{
+    if let Some(pid) = child.id()
+        && wait_unreaped(pid).await?
+    {
+        // Kill orphaned process-group children BEFORE `child.wait()` reaps `pid`,
+        // preventing any race with OS PID/PGID recycling.
+        pg_guard.kill_now();
+        return child.wait().await;
+    }
+    let status = child.wait().await;
+    // Even when `waitid(WNOWAIT)` is unavailable (`ENOSYS`/`EINVAL`/non-Linux),
+    // kill any remaining process-group members rather than silently disarming.
+    pg_guard.kill_now();
+    status
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+pub(super) async fn wait_child_unreaped(
+    _pid: u32,
+    _sigchld: &mut tokio::signal::unix::Signal,
+) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+pub(super) fn truncate_buf_to_limit(buf: &mut Vec<u8>, max_bytes: usize) {
+    let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
+    let marker_bytes = marker.as_bytes();
+    if max_bytes >= marker_bytes.len() {
+        let mut keep = max_bytes - marker_bytes.len();
+        while keep > 0
+            && buf
+                .get(keep)
+                .is_some_and(|b| (b & 0b1100_0000) == 0b1000_0000)
+        {
+            keep -= 1;
+        }
+        buf.truncate(keep);
+        buf.extend_from_slice(marker_bytes);
+    } else {
+        buf.truncate(max_bytes);
+    }
+}
+
+pub(super) fn spawn_pipe_reader<R>(pipe: Option<R>) -> Option<tokio::task::JoinHandle<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    spawn_pipe_reader_with_limit(pipe, MAX_STEP_OUTPUT_BYTES)
+}
+
+pub(super) fn spawn_pipe_reader_with_limit<R>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> Option<tokio::task::JoinHandle<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    pipe.map(|mut reader| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut truncated = false;
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < max_bytes {
+                            let avail = max_bytes - buf.len();
+                            let take = avail.min(n);
+                            buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
+                            if take < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+            if truncated {
+                truncate_buf_to_limit(&mut buf, max_bytes);
+            }
+            buf
+        })
+    })
+}
+
+pub(super) async fn drain_output_task(task: Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    drain_output_task_with_timeout(task, Duration::from_secs(2)).await
+}
+
+pub(super) async fn drain_output_task_with_timeout(
+    task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    timeout: Duration,
+) -> Vec<u8> {
+    let Some(mut handle) = task else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(timeout, &mut handle).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            handle.abort();
+            let _ = handle.await;
+            Vec::new()
+        }
+    }
+}
+
+pub(super) fn append_capped_output(
+    acc: &mut Vec<u8>,
+    chunk: &[u8],
+    truncated: &mut bool,
+    max_bytes: usize,
+) {
+    if *truncated || chunk.is_empty() {
+        return;
+    }
+    if acc.len() + chunk.len() <= max_bytes {
+        acc.extend_from_slice(chunk);
+        return;
+    }
+    let avail = max_bytes.saturating_sub(acc.len());
+    acc.extend_from_slice(chunk.get(..avail).unwrap_or_default());
+    truncate_buf_to_limit(acc, max_bytes);
+    *truncated = true;
+}
+
+pub(super) const ETXTBSY_MAX_SPAWN_ATTEMPTS: usize = 8;
+
+pub(super) async fn retry_spawn_on_etxtbsy<T, F>(mut spawn_fn: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut backoff_ms = 1u64;
+    for attempt in 1..=ETXTBSY_MAX_SPAWN_ATTEMPTS {
+        match spawn_fn() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < ETXTBSY_MAX_SPAWN_ATTEMPTS =>
+            {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = backoff_ms.saturating_mul(2).min(64);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("ETXTBSY_MAX_SPAWN_ATTEMPTS is >= 1")
+}
+
+pub(crate) async fn spawn_command_retrying_etxtbsy(
+    cmd: &mut Command,
+) -> std::io::Result<tokio::process::Child> {
+    retry_spawn_on_etxtbsy(|| cmd.spawn()).await
+}
+
+pub(super) struct AbortOnDropHandle(pub(super) Option<tokio::task::JoinHandle<Vec<u8>>>);
+
+impl AbortOnDropHandle {
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<Vec<u8>>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDropHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+pub(super) async fn run_single_command_with_timeout(
+    workdir: &Path,
+    step_id: &str,
+    argv: &[String],
+    step_env: &BTreeMap<String, String>,
+    timeout: Duration,
+    step_timeout_ms: u64,
+    #[cfg(unix)] sigchld: &mut tokio::signal::unix::Signal,
+) -> Result<(i32, Vec<u8>, Vec<u8>), RunnerError> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| RunnerError::EmptyCommand(step_id.to_string()))?;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(step_env);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = spawn_command_retrying_etxtbsy(&mut cmd).await?;
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+    let mut stdout_task = AbortOnDropHandle(spawn_pipe_reader(child.stdout.take()));
+    let mut stderr_task = AbortOnDropHandle(spawn_pipe_reader(child.stderr.take()));
+
+    #[cfg(unix)]
+    let status = {
+        let wait_fut = wait_child_and_cleanup_pg(&mut child, &mut pg_guard, |pid| {
+            wait_child_unreaped(pid, sigchld)
+        });
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(wait_res) => wait_res?,
+            Err(_) => {
+                if child.id().is_some() {
+                    pg_guard.kill_now();
+                } else {
+                    pg_guard.disarm();
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(h) = stdout_task.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+                if let Some(h) = stderr_task.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+                return Err(RunnerError::TimedOut {
+                    step: step_id.to_string(),
+                    timeout_ms: step_timeout_ms,
+                });
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(wait_res) => wait_res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(h) = stdout_task.take() {
+                h.abort();
+                let _ = h.await;
+            }
+            if let Some(h) = stderr_task.take() {
+                h.abort();
+                let _ = h.await;
+            }
+            return Err(RunnerError::TimedOut {
+                step: step_id.to_string(),
+                timeout_ms: step_timeout_ms,
+            });
+        }
+    };
+
+    let stdout = drain_output_task(stdout_task.take()).await;
+    let stderr = drain_output_task(stderr_task.take()).await;
+    Ok((status.code().unwrap_or(-1), stdout, stderr))
+}
+
+pub(super) async fn execute_in_dir_with_env(
+    backend_name: &'static str,
+    workdir: &Path,
+    step: &StepSpec,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<StepExecutionOutput, RunnerError> {
+    let commands = step.effective_commands();
+    if commands.is_empty()
+        || commands
+            .iter()
+            .any(|argv| argv.first().is_none_or(|p| p.trim().is_empty()))
+    {
+        return Err(RunnerError::EmptyCommand(step.id.clone()));
+    }
+
+    let step_env = build_step_env(step, extra_env, |k| std::env::var(k).ok());
+    let clamped_timeout_ms = step.resources.timeout_ms.clamp(
+        sumex_core::dag::MIN_TIMEOUT_MS,
+        sumex_core::dag::MAX_TIMEOUT_MS,
+    );
+    let total_timeout = Duration::from_millis(clamped_timeout_ms);
+    let t0 = Instant::now();
+    let deadline = t0 + total_timeout;
+
+    #[cfg(unix)]
+    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+
+    let mut stdout_acc = Vec::new();
+    let mut stderr_acc = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    let mut last_exit_code = 0;
+
+    for argv in commands {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(RunnerError::TimedOut {
+                step: step.id.clone(),
+                timeout_ms: clamped_timeout_ms,
+            });
+        };
+        if remaining.is_zero() {
+            return Err(RunnerError::TimedOut {
+                step: step.id.clone(),
+                timeout_ms: clamped_timeout_ms,
+            });
+        }
+
+        let (code, cmd_stdout, cmd_stderr) = run_single_command_with_timeout(
+            workdir,
+            &step.id,
+            argv,
+            &step_env,
+            remaining,
+            clamped_timeout_ms,
+            #[cfg(unix)]
+            &mut sigchld,
+        )
+        .await?;
+
+        append_capped_output(
+            &mut stdout_acc,
+            &cmd_stdout,
+            &mut stdout_truncated,
+            MAX_STEP_OUTPUT_BYTES,
+        );
+        append_capped_output(
+            &mut stderr_acc,
+            &cmd_stderr,
+            &mut stderr_truncated,
+            MAX_STEP_OUTPUT_BYTES,
+        );
+        last_exit_code = code;
+        if code != 0 {
+            break;
+        }
+    }
+
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    Ok(StepExecutionOutput {
+        exit_code: last_exit_code,
+        stdout: stdout_acc,
+        stderr: stderr_acc,
+        duration_ms,
+        vm_boot_ms: 0,
+        runner_backend: backend_name.to_string(),
+        worker_id: None,
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
+    })
+}
