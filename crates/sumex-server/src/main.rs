@@ -238,6 +238,18 @@ struct Args {
     #[arg(long, env = "SUMEX_GC_MAX_AGE_SECS", default_value_t = 604_800)]
     gc_max_age_secs: u64,
 
+    /// Minimum age in seconds before unreferenced CAS blobs may be pruned by GC
+    #[arg(
+        long,
+        env = "SUMEX_GC_MIN_BLOB_AGE_SECS",
+        default_value_t = sumex_core::DEFAULT_GC_MIN_BLOB_AGE_SECS
+    )]
+    gc_min_blob_age_secs: u64,
+
+    /// Maximum age in seconds for terminal `runs` rows before GC pruning (0 disables)
+    #[arg(long, env = "SUMEX_GC_RUNS_MAX_AGE_SECS", default_value_t = 2_592_000)]
+    gc_runs_max_age_secs: u64,
+
     /// Pipeline cron/interval scheduler tick period in seconds (0 disables)
     #[arg(long, env = "SUMEX_SCHEDULER_TICK_SECS", default_value_t = 30)]
     scheduler_tick_secs: u64,
@@ -744,7 +756,11 @@ async fn main() -> Result<()> {
         secrets,
     )
     .with_policy(policy)
-    .with_gc_max_age_secs(args.gc_max_age_secs);
+    .with_gc_max_age_secs(args.gc_max_age_secs)
+    .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
+    .with_gc_runs_max_age_secs(
+        (args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs),
+    );
     if cluster_enabled {
         engine_builder = engine_builder.with_worker_registry(worker_registry.clone());
     }
@@ -1157,6 +1173,8 @@ mod tests {
                 .contains(&".sumex/".into())
         );
         assert!(defaults.github_bot_actors.is_empty());
+        assert_eq!(defaults.gc_min_blob_age_secs, 300);
+        assert_eq!(defaults.gc_runs_max_age_secs, 2_592_000);
 
         let custom = Args::try_parse_from([
             "sumex-server",
@@ -1171,8 +1189,14 @@ mod tests {
             "infra/,db/migrations/",
             "--github-bot-actor",
             "claude-bot,devin-*",
+            "--gc-min-blob-age-secs",
+            "60",
+            "--gc-runs-max-age-secs",
+            "0",
         ])
         .unwrap();
+        assert_eq!(custom.gc_min_blob_age_secs, 60);
+        assert_eq!(custom.gc_runs_max_age_secs, 0);
         let policy = build_policy_engine(&custom);
         assert!(policy.require_tests_on_src_change);
         assert!(!policy.block_pipeline_edits_by_agent);

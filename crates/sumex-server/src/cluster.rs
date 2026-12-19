@@ -1374,6 +1374,7 @@ pub struct L1CasStore {
     objects_dir: PathBuf,
     objects_cap_dir: cap_std::fs::Dir,
     blob_count: AtomicU64,
+    publish_lock: std::sync::Mutex<()>,
 }
 
 impl L1CasStore {
@@ -1396,6 +1397,7 @@ impl L1CasStore {
             objects_dir,
             objects_cap_dir,
             blob_count: AtomicU64::new(count),
+            publish_lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -1464,6 +1466,11 @@ impl L1CasStore {
                 use std::os::unix::fs::PermissionsExt;
                 let std_file = tmp_file.into_std();
                 std_file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+                std_file.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            {
+                tmp_file.sync_all()?;
             }
             Ok(())
         })();
@@ -1471,20 +1478,57 @@ impl L1CasStore {
             let _ = self.objects_cap_dir.remove_file(&tmp_rel);
             return Err(err.into());
         }
-        if self
+        let shard_dir = self.objects_dir.join(expected.shard_prefix());
+        match self
             .objects_cap_dir
-            .rename(&tmp_rel, &self.objects_cap_dir, &rel_path)
-            .is_err()
-            && !self.objects_cap_dir.exists(&rel_path)
+            .hard_link(&tmp_rel, &self.objects_cap_dir, &rel_path)
         {
-            let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-            return Err(RunnerError::Remote(format!(
-                "failed persisting L1 CAS blob {}",
-                expected.hex()
-            )));
+            Ok(()) => {
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                if let Ok(dir) = std::fs::File::open(&shard_dir) {
+                    let _ = dir.sync_all();
+                }
+                self.blob_count.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                let _publish_guard = self
+                    .publish_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let existed = self.objects_cap_dir.exists(&rel_path);
+                if self
+                    .objects_cap_dir
+                    .rename(&tmp_rel, &self.objects_cap_dir, &rel_path)
+                    .is_err()
+                    && !self.objects_cap_dir.exists(&rel_path)
+                {
+                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                    return Err(RunnerError::Remote(format!(
+                        "failed persisting L1 CAS blob {}",
+                        expected.hex()
+                    )));
+                }
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                if let Ok(dir) = std::fs::File::open(&shard_dir) {
+                    let _ = dir.sync_all();
+                }
+                if !existed {
+                    self.blob_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(err) => {
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                if !self.objects_cap_dir.exists(&rel_path) {
+                    return Err(RunnerError::Remote(format!(
+                        "failed persisting L1 CAS blob {}: {err}",
+                        expected.hex()
+                    )));
+                }
+            }
         }
-        let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-        self.blob_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -8959,6 +9003,34 @@ mod issue_112_k8s_token_tests {
             obj_mode, 0o444,
             "L1 CAS blob must be stored read-only 0o444"
         );
+
+        // Concurrent put_verified of identical blob must not double-count blob_count.
+        let conc_dir = tempfile::tempdir().unwrap();
+        let conc_l1 = Arc::new(L1CasStore::open(conc_dir.path()).unwrap());
+        let conc_data: &'static [u8] = b"l1-concurrent-put-verified-201";
+        let conc_hex = sumex_core::cas::sha256_hex(conc_data);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let l1_c = Arc::clone(&conc_l1);
+            let bar = Arc::clone(&barrier);
+            let hx = conc_hex.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                l1_c.put_verified(&hx, conc_data).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(conc_l1.blob_count(), 1);
+        assert_eq!(conc_l1.get(&conc_hex).unwrap(), conc_data);
+        let conc_mode = std::fs::metadata(conc_l1.object_path(&conc_hex).unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(conc_mode, 0o444);
 
         // 2. P0-3: execute_remote_step must NOT collect declared outputs when exit_code != 0.
         let worker_svc = Arc::new(WorkerNodeServiceImpl::new(

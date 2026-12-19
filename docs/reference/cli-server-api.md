@@ -60,6 +60,8 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN domain override when connecting to remote workers |
 | `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS & action cache garbage collection interval in seconds (`0` disables) |
 | `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before periodic GC prunes unreferenced artifacts (7 days) |
+| `--gc-min-blob-age-secs` | `SUMEX_GC_MIN_BLOB_AGE_SECS` | `300` | Minimum age grace window before GC may unlink unreferenced CAS blobs (5 minutes) |
+| `--gc-runs-max-age-secs` | `SUMEX_GC_RUNS_MAX_AGE_SECS` | `2592000` | Retention window before GC prunes terminal `runs` rows (30 days; `0` disables) |
 | `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Pipeline cron/interval scheduler tick period in seconds (`0` disables) |
 
 ### 2.2 Runners, Firecracker MicroVMs & Hybrid Spillover
@@ -179,7 +181,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/finops` | `GET` | Yes | Persistent Agentic FinOps JSON summary (`?repo_id=<REPO_ID>&since_ms=<UNIX_MS>`): convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups |
 | `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, and `provenance_cas_hash` JSON |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
-| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`) |
+| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`), `--gc-min-blob-age-secs` (`300 s`), and `--gc-runs-max-age-secs` (`2592000 s`) |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
 
