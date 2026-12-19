@@ -1337,7 +1337,7 @@ impl GitHubPoller {
             Ok(i) => i,
             Err(e) => {
                 self.etags.write().await.remove(&etag_key);
-                return Err(e.into());
+                return Err(e);
             }
         };
         let sha = info.commit.sha;
