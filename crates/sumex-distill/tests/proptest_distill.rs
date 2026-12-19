@@ -2,7 +2,9 @@
 
 use proptest::prelude::*;
 use sumex_core::DistillerKind;
-use sumex_distill::distill_output;
+use sumex_distill::{
+    MAX_DIAG_HINT_BYTES, MAX_DIAG_MESSAGE_BYTES, MAX_DIAG_SNIPPET_BYTES, distill_output,
+};
 
 fn proptest_cfg() -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
@@ -47,6 +49,15 @@ proptest! {
             max_diagnostics,
         );
         prop_assert!(distilled.diagnostics.len() <= max_diagnostics);
+        for d in &distilled.diagnostics {
+            prop_assert!(d.message.len() <= MAX_DIAG_MESSAGE_BYTES);
+            prop_assert!(d.hint.as_ref().is_none_or(|h| h.len() <= MAX_DIAG_HINT_BYTES));
+            prop_assert!(
+                d.ast_context
+                    .as_ref()
+                    .is_none_or(|c| c.snippet.len() <= MAX_DIAG_SNIPPET_BYTES)
+            );
+        }
         prop_assert_eq!(distilled.compression.raw_bytes, stdout.len() + stderr.len());
     }
 }
