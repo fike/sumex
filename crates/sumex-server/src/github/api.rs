@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::GitHubPoller;
+use super::actor::DEFAULT_BRANCH_CACHE_TTL_MS;
+use super::git_mirror::{is_safe_git_rev, validate_repo_slug};
+use anyhow::{Context, Result};
+use reqwest::StatusCode;
+use serde::Deserialize;
+use std::collections::HashSet;
+use sumex_core::cas::unix_now_ms;
+use tracing::warn;
+
+pub(super) const MAX_GITHUB_PAGES: usize = 50;
+pub(super) const MAX_RATE_LIMIT_BACKOFF_MS: u64 = 3_600_000;
+
+pub(super) const SUMEX_GITHUB_USER_AGENT: &str = concat!("sumex-ci/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhCommitSha {
+    pub(super) sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhBranchInfo {
+    pub(super) commit: GhCommitSha,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhTagInfo {
+    pub(super) name: String,
+    pub(super) commit: GhCommitSha,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct GhRepoRef {
+    #[serde(default)]
+    pub(super) full_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhPullRequest {
+    pub(super) number: u64,
+    pub(super) title: String,
+    pub(super) head: GhPrHead,
+    #[serde(default)]
+    pub(super) base: Option<GhPrBase>,
+    pub(super) user: Option<GhUser>,
+    #[serde(default)]
+    pub(super) author_association: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhPrHead {
+    pub(super) sha: String,
+    #[serde(rename = "ref")]
+    pub(super) git_ref: String,
+    #[serde(default)]
+    pub(super) repo: Option<GhRepoRef>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhPrBase {
+    pub(super) sha: String,
+    #[serde(default, rename = "ref")]
+    pub(super) git_ref: String,
+    #[serde(default)]
+    pub(super) repo: Option<GhRepoRef>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhUser {
+    pub(super) login: String,
+    #[serde(default, rename = "type")]
+    pub(super) user_type: Option<String>,
+}
+
+pub(super) enum PaginatedFetch<T> {
+    NotModified,
+    NotFound,
+    Items {
+        items: Vec<T>,
+        etag: Option<String>,
+        truncated: bool,
+        cycle_detected: bool,
+    },
+}
+
+/// Converts proleptic Gregorian `(year, month, day)` to days since Unix epoch 1970-01-01 (Howard Hinnant).
+pub(super) fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parses an RFC 7231 IMF-fixdate header (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`) into UTC unix seconds.
+pub(super) fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .split_once(',')
+        .map(|(_, r)| r.trim())
+        .unwrap_or(trimmed);
+    let mut parts = rest.split_whitespace();
+    let day: u8 = parts.next()?.parse().ok()?;
+    let month_str = parts.next()?;
+    let month: u8 = match month_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_part = parts.next()?;
+    let tz = parts.next()?;
+    if tz != "GMT" && tz != "UTC" {
+        return None;
+    }
+    let mut hms = time_part.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    Some(
+        (days as u64)
+            .saturating_mul(86_400)
+            .saturating_add(hour * 3600 + min * 60 + sec),
+    )
+}
+
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into unix milliseconds.
+pub(super) fn parse_rfc3339_utc_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (date_part, rest) = trimmed.split_once('T')?;
+    let time_part = rest.strip_suffix('Z')?;
+    let time_part = time_part.split('.').next()?;
+    let mut ymd = date_part.split('-');
+    let year: i64 = ymd.next()?.parse().ok()?;
+    let month: u8 = ymd.next()?.parse().ok()?;
+    let day: u8 = ymd.next()?.parse().ok()?;
+    if ymd.next().is_some() {
+        return None;
+    }
+    let mut hms = time_part.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .saturating_mul(86_400)
+        .saturating_add(hour * 3600 + min * 60 + sec);
+    Some(secs.saturating_mul(1000))
+}
+
+pub(super) fn is_secondary_rate_limit_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("secondary rate limit")
+        || lower.contains("abuse detection")
+        || lower.contains("api rate limit exceeded")
+}
+
+pub(super) fn is_rate_limit_response(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    if status == StatusCode::FORBIDDEN || status == StatusCode::SERVICE_UNAVAILABLE {
+        let remaining_zero = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.trim() == "0");
+        if remaining_zero || headers.contains_key(reqwest::header::RETRY_AFTER) {
+            return true;
+        }
+        return is_secondary_rate_limit_body(body);
+    }
+    false
+}
+
+pub(super) fn compute_rate_limit_until_ms_with_body(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: Option<&str>,
+    now_ms: u64,
+) -> Option<u64> {
+    if (status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::SERVICE_UNAVAILABLE)
+        && let Some(raw_retry) = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(secs) = raw_retry.trim().parse::<u64>() {
+            let backoff_ms = secs
+                .saturating_mul(1000)
+                .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
+            return Some(now_ms.saturating_add(backoff_ms));
+        }
+        if let Some(target_secs) = parse_http_date_unix_secs(raw_retry) {
+            let target_ms = target_secs.saturating_mul(1000);
+            if target_ms > now_ms {
+                let backoff_ms = target_ms
+                    .saturating_sub(now_ms)
+                    .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
+                return Some(now_ms.saturating_add(backoff_ms));
+            }
+            return Some(now_ms.saturating_add(1000));
+        }
+    }
+
+    let remaining_zero = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim() == "0");
+    if remaining_zero {
+        if let Some(reset_secs) = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            let target_ms = reset_secs.saturating_mul(1000).saturating_add(250);
+            if target_ms > now_ms {
+                return Some(target_ms.min(now_ms.saturating_add(MAX_RATE_LIMIT_BACKOFF_MS)));
+            }
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+            return Some(now_ms.saturating_add(60_000));
+        }
+    }
+
+    if (status == StatusCode::FORBIDDEN || status == StatusCode::SERVICE_UNAVAILABLE)
+        && body.is_some_and(is_secondary_rate_limit_body)
+    {
+        return Some(now_ms.saturating_add(60_000));
+    }
+
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Some(now_ms.saturating_add(60_000));
+    }
+    None
+}
+
+pub(super) fn parse_next_link(
+    headers: &reqwest::header::HeaderMap,
+    api_base: &str,
+) -> Option<String> {
+    let base_url = reqwest::Url::parse(api_base.trim_end_matches('/')).ok()?;
+    for hv in headers.get_all(reqwest::header::LINK) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        let mut rest = raw;
+        while let Some((_, after_lt)) = rest.split_once('<') {
+            let Some((raw_target_part, after_gt)) = after_lt.split_once('>') else {
+                break;
+            };
+            let raw_target = raw_target_part.trim();
+            let mut in_quotes: Option<char> = None;
+            let mut split_idx = after_gt.len();
+            for (i, ch) in after_gt.char_indices() {
+                match in_quotes {
+                    Some(q) if ch == q => in_quotes = None,
+                    Some(_) => {}
+                    None if ch == '"' || ch == '\'' => in_quotes = Some(ch),
+                    None if ch == ',' => {
+                        split_idx = i;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            let (params, remainder) = match after_gt.get(..split_idx) {
+                Some(p) => (
+                    p,
+                    after_gt
+                        .get(split_idx..)
+                        .and_then(|s| s.strip_prefix(','))
+                        .unwrap_or(""),
+                ),
+                None => (after_gt, ""),
+            };
+            rest = remainder;
+            let has_rel_next = params.split(';').any(|p| {
+                let Some((k, v)) = p.split_once('=') else {
+                    return false;
+                };
+                if !k.trim().eq_ignore_ascii_case("rel") {
+                    return false;
+                }
+                let val = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                val.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("next"))
+            });
+            if has_rel_next
+                && !raw_target.is_empty()
+                && let Some(safe) = resolve_same_origin_url(&base_url, raw_target)
+            {
+                return Some(safe);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn resolve_same_origin_url(base_url: &reqwest::Url, candidate: &str) -> Option<String> {
+    let parsed = base_url.join(candidate).ok()?;
+    if parsed.scheme() == base_url.scheme()
+        && parsed.host_str() == base_url.host_str()
+        && parsed.port_or_known_default() == base_url.port_or_known_default()
+    {
+        Some(parsed.to_string())
+    } else {
+        warn!(
+            target = %parsed,
+            expected_host = ?base_url.host_str(),
+            "ignoring cross-origin GitHub Link pagination URL"
+        );
+        None
+    }
+}
+
+impl GitHubPoller {
+    /// Returns remaining GitHub API rate-limit backoff duration in milliseconds (`0` when clear).
+    pub async fn rate_limit_remaining_ms(&self) -> u64 {
+        self.rate_limit_until_ms
+            .read()
+            .await
+            .saturating_sub(unix_now_ms())
+    }
+
+    pub(super) async fn record_rate_limit(
+        &self,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        self.record_rate_limit_with_body(status, headers, None)
+            .await;
+    }
+
+    pub(super) async fn record_rate_limit_with_body(
+        &self,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: Option<&str>,
+    ) {
+        let now_ms = unix_now_ms();
+        let Some(until_ms) = compute_rate_limit_until_ms_with_body(status, headers, body, now_ms)
+        else {
+            return;
+        };
+        let mut guard = self.rate_limit_until_ms.write().await;
+        if until_ms > *guard {
+            *guard = until_ms;
+            drop(guard);
+            self.telemetry.write().await.rate_limit_until_unix_ms = until_ms;
+            warn!(
+                backoff_ms = until_ms.saturating_sub(now_ms),
+                %status,
+                "GitHub API rate limit observed; activating backoff"
+            );
+        }
+    }
+
+    pub(super) async fn ensure_rate_limit_ok(&self) -> Result<()> {
+        let rem = self.rate_limit_remaining_ms().await;
+        if rem > 0 {
+            anyhow::bail!("GitHub API rate-limit backoff active ({rem} ms remaining)");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn fetch_paginated_json<T: serde::de::DeserializeOwned>(
+        &self,
+        initial_url: &str,
+        token: Option<&str>,
+        if_none_match: Option<&str>,
+        allow_404: bool,
+        count_poll_telemetry: bool,
+    ) -> Result<PaginatedFetch<T>> {
+        let mut items = Vec::new();
+        let mut page1_etag: Option<String> = None;
+        let mut visited = HashSet::new();
+        let mut next_url = Some(initial_url.to_string());
+        let mut page = 0usize;
+        let mut truncated = false;
+        let mut cycle_detected = false;
+
+        while let Some(url) = next_url.take() {
+            if !visited.insert(url.clone()) {
+                warn!(url = %url, "detected cycle in GitHub Link pagination; stopping");
+                truncated = true;
+                cycle_detected = true;
+                break;
+            }
+            if page >= MAX_GITHUB_PAGES {
+                warn!(
+                    url = %url,
+                    limit = MAX_GITHUB_PAGES,
+                    "reached GitHub Link pagination page limit; stopping"
+                );
+                truncated = true;
+                break;
+            }
+            self.ensure_rate_limit_ok().await?;
+
+            let mut req = self
+                .http_client()?
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            if page == 0
+                && let Some(etag) = if_none_match
+            {
+                req = req.header("If-None-Match", etag);
+            }
+
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("GitHub API GET {url} failed"))?;
+            if page == 0 && count_poll_telemetry {
+                let mut t = self.telemetry.write().await;
+                t.total_polls += 1;
+                t.last_poll_unix_ms = unix_now_ms();
+            }
+
+            let status = resp.status();
+            let headers = resp.headers().clone();
+
+            if page == 0 && status == StatusCode::NOT_MODIFIED {
+                self.record_rate_limit(status, &headers).await;
+                self.telemetry.write().await.not_modified_304_hits += 1;
+                return Ok(PaginatedFetch::NotModified);
+            }
+            if page == 0 && allow_404 && status == StatusCode::NOT_FOUND {
+                self.record_rate_limit(status, &headers).await;
+                return Ok(PaginatedFetch::NotFound);
+            }
+            if !status.is_success() {
+                let raw_body = crate::http_util::read_capped_text(
+                    resp,
+                    crate::http_util::MAX_ERROR_BODY_BYTES,
+                )
+                .await
+                .unwrap_or_default();
+                self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                    .await;
+                let body = self.sanitize_error(&raw_body, token);
+                anyhow::bail!("GitHub API {url} returned {status}: {body}");
+            }
+            self.record_rate_limit(status, &headers).await;
+
+            if page == 0 {
+                page1_etag = headers
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+            }
+            let following = parse_next_link(&headers, &self.config.api_base_url);
+            let page_items: Vec<T> =
+                crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                    .await?;
+            items.extend(page_items);
+            page += 1;
+            next_url = following;
+        }
+
+        Ok(PaginatedFetch::Items {
+            items,
+            etag: page1_etag,
+            truncated,
+            cycle_detected,
+        })
+    }
+
+    pub(super) async fn fetch_paginated_json_with_401_retry<T: serde::de::DeserializeOwned>(
+        &self,
+        repo: &str,
+        initial_url: &str,
+        token: Option<&str>,
+        if_none_match: Option<&str>,
+        allow_404: bool,
+        count_poll_telemetry: bool,
+    ) -> Result<PaginatedFetch<T>> {
+        let first = self
+            .fetch_paginated_json(
+                initial_url,
+                token,
+                if_none_match,
+                allow_404,
+                count_poll_telemetry,
+            )
+            .await;
+        match first {
+            Err(e) if self.config.app_auth.is_some() && e.to_string().contains("returned 401 ") => {
+                self.invalidate_auth_token(repo).await;
+                let refreshed = self.resolve_auth_token(repo).await?;
+                self.fetch_paginated_json(
+                    initial_url,
+                    refreshed.as_deref(),
+                    if_none_match,
+                    allow_404,
+                    false,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    pub(super) async fn resolve_default_branch(&self, repo: &str, token: Option<&str>) -> String {
+        if validate_repo_slug(repo).is_err() {
+            return "main".to_string();
+        }
+        let now_ms = unix_now_ms();
+        if let Some((b, cached_at)) = self.default_branches.read().await.get(repo)
+            && now_ms.saturating_sub(*cached_at) < DEFAULT_BRANCH_CACHE_TTL_MS
+        {
+            return b.clone();
+        }
+        if self.rate_limit_remaining_ms().await > 0 {
+            return "main".to_string();
+        }
+        let url = format!(
+            "{}/repos/{}",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo
+        );
+        let Ok(http) = self.http_client() else {
+            return "main".to_string();
+        };
+        let mut req = http
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let Ok(resp) = req.send().await else {
+            return "main".to_string();
+        };
+        let status = resp.status();
+        self.record_rate_limit(status, resp.headers()).await;
+        if status != StatusCode::OK {
+            return "main".to_string();
+        }
+        let Some(branch) = crate::http_util::read_capped_json::<serde_json::Value>(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| {
+            v.get("default_branch")
+                .and_then(|b| b.as_str())
+                .map(str::trim)
+                .filter(|b| !b.is_empty() && is_safe_git_rev(b))
+                .map(String::from)
+        }) else {
+            return "main".to_string();
+        };
+        self.default_branches
+            .write()
+            .await
+            .insert(repo.to_string(), (branch.clone(), unix_now_ms()));
+        branch
+    }
+}

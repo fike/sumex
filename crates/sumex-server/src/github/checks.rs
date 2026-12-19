@@ -1,0 +1,1482 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::GitHubPoller;
+use super::git_mirror::{
+    load_planned_steps_for_commit, load_planned_steps_from_ts, validate_repo_slug,
+};
+use super::sticky_comment::{STICKY_EVIDENCE_MARKER, StickyRunEntry, encode_sticky_head_tag};
+use crate::engine::{PatchSubmission, TrustedExecutionOptions};
+use anyhow::Result;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use tracing::{info, warn};
+
+/// Converts distilled diagnostics into GitHub Checks API `output.annotations` (capped at 50 items).
+pub fn build_check_run_annotations(
+    diagnostics: &[sumex_distill::DistilledDiagnostics],
+) -> Vec<serde_json::Value> {
+    let mut annotations = Vec::new();
+    for report in diagnostics {
+        for diag in &report.diagnostics {
+            if annotations.len() >= 50 {
+                return annotations;
+            }
+            let Some(file) = diag.file.as_deref() else {
+                continue;
+            };
+            let Some(path) = normalize_annotation_path(file, report.workdir.as_deref()) else {
+                continue;
+            };
+            let Some(line) = diag.line.filter(|&l| l > 0) else {
+                continue;
+            };
+            let end_line = diag.end_line.unwrap_or(line).max(line);
+            let annotation_level = match diag.severity.to_lowercase().as_str() {
+                "warning" => "warning",
+                "notice" | "info" | "note" | "none" => "notice",
+                _ => "failure",
+            };
+            let title = format!(
+                "{} — {}",
+                report.step_id,
+                diag.code.as_deref().unwrap_or("diagnostic")
+            );
+            let message = match &diag.hint {
+                Some(hint) if !hint.trim().is_empty() => {
+                    format!("{}\nHint: {}", diag.message, hint.trim())
+                }
+                _ => diag.message.clone(),
+            };
+            annotations.push(serde_json::json!({
+                "path": path,
+                "start_line": line,
+                "end_line": end_line,
+                "annotation_level": annotation_level,
+                "title": truncate(&title, 250),
+                "message": truncate(&message, 60000),
+            }));
+        }
+    }
+    annotations
+}
+
+use sumex_diff::has_windows_drive_prefix;
+
+pub(super) fn clean_safe_rel_segments(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains("://")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_windows_drive_prefix(trimmed)
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return None;
+        }
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+pub(super) fn normalize_annotation_path(raw: &str, workdir: Option<&str>) -> Option<String> {
+    let p = raw.trim();
+    if p.is_empty() || p.contains('\0') || p.contains("://") || p.starts_with('\\') {
+        return None;
+    }
+
+    let rel_candidate = if let Some(rest) = p.strip_prefix("/tmp/") {
+        let (subdir, rel) = rest.split_once('/')?;
+        if subdir.is_empty() || subdir == "." || subdir == ".." || rel.starts_with('/') {
+            return None;
+        }
+        rel
+    } else if p.starts_with('/') {
+        return None;
+    } else {
+        p
+    };
+
+    let mut clean_path = clean_safe_rel_segments(rel_candidate)?;
+    if let Some(wd_raw) = workdir {
+        let wd = wd_raw.trim();
+        if !wd.is_empty() && wd != "." {
+            let clean_wd = clean_safe_rel_segments(wd)?;
+            if clean_path != clean_wd && !clean_path.starts_with(&format!("{clean_wd}/")) {
+                clean_path = format!("{clean_wd}/{clean_path}");
+            }
+        }
+    }
+    Some(clean_path)
+}
+
+pub(super) struct CreateCheckRunParams<'a> {
+    pub(super) repo: &'a str,
+    pub(super) check_name: &'a str,
+    pub(super) sha: &'a str,
+    pub(super) status: &'a str,
+    pub(super) conclusion: Option<&'a str>,
+    pub(super) details_url: Option<&'a str>,
+    pub(super) output: serde_json::Value,
+}
+
+pub(super) struct CompleteCheckRunParams<'a> {
+    pub(super) repo: &'a str,
+    pub(super) check_name: &'a str,
+    pub(super) sha: &'a str,
+    pub(super) check_run_id: Option<u64>,
+    pub(super) conclusion: &'a str,
+    pub(super) details_url: Option<&'a str>,
+    pub(super) output: serde_json::Value,
+}
+
+pub(super) struct CheckRunPatch<'a> {
+    pub(super) check_id: u64,
+    pub(super) check_name: &'a str,
+    pub(super) status: &'a str,
+    pub(super) conclusion: Option<&'a str>,
+    pub(super) details_url: Option<&'a str>,
+    pub(super) output: serde_json::Value,
+}
+
+/// Strips ANSI CSI (`ESC[...` / C1 `0x9B`), OSC/DCS/APC/PM/SOS (`ESC]...` etc.), and 3-byte charset sequences,
+/// bounding unterminated escapes so trailing log content is never swallowed. Normalizes CRLF to LF.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let stripped = sumex_distill::strip_ansi(input);
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek().copied() != Some('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(super) fn format_console_log_section(raw_clean_log: &str, max_bytes: usize) -> String {
+    let line_count = raw_clean_log.lines().count().max(1);
+    let byte_len = raw_clean_log.len();
+    let display_text = if byte_len <= max_bytes {
+        raw_clean_log.to_string()
+    } else {
+        let head_budget = (max_bytes / 4).max(256);
+        let head_part = utf8_prefix(raw_clean_log, head_budget);
+        let tail_budget = max_bytes.saturating_sub(head_part.len() + 140);
+        let tail_part = truncate_tail_utf8(raw_clean_log, tail_budget);
+        format!(
+            "{head_part}\n\n... [truncated in the middle: total {byte_len} bytes / {line_count} lines — showing head and tail] ...\n\n{tail_part}"
+        )
+    };
+
+    let fence = "`".repeat((longest_backtick_run(&display_text) + 1).max(3));
+    format!(
+        "<details open>\n<summary><strong>📜 Console Output ({line_count} lines, {byte_len} bytes)</strong></summary>\n\n{fence}console\n{display_text}\n{fence}\n\n</details>\n"
+    )
+}
+
+pub(super) fn append_diagnostics_markdown(
+    md: &mut String,
+    report: &sumex_distill::DistilledDiagnostics,
+    indent: &str,
+) -> bool {
+    let mut showed = false;
+    for d in report.diagnostics.iter().take(10) {
+        showed = true;
+        md.push_str(&format!(
+            "{indent}- {}\n",
+            format_diagnostic_bullet(d, report.workdir.as_deref())
+        ));
+        if let Some(hint) = &d.hint
+            && !hint.trim().is_empty()
+        {
+            md.push_str(&format!("{indent}  - *Hint:* {}\n", hint.trim()));
+        }
+        if let Some(ctx) = &d.ast_context
+            && !ctx.snippet.trim().is_empty()
+        {
+            let snippet = truncate(ctx.snippet.trim(), 600);
+            md.push_str(&format!("\n{}\n", fenced_code_block("text", &snippet)));
+        }
+    }
+    showed
+}
+
+pub(super) fn step_cache_hit_label(kind: i32) -> &'static str {
+    match crate::engine::pb::CacheHitKind::try_from(kind) {
+        Ok(crate::engine::pb::CacheHitKind::CacheHitExactCas) => "EXACT_CAS",
+        Ok(crate::engine::pb::CacheHitKind::CacheHitAstEarlyCutoff) => "AST_EARLY_CUTOFF",
+        _ => "NONE",
+    }
+}
+
+pub(super) fn format_step_command_preview(spec: &sumex_core::StepSpec, max_len: usize) -> String {
+    let cmds: Vec<String> = spec
+        .effective_commands()
+        .into_iter()
+        .filter(|argv| !argv.is_empty())
+        .map(|argv| argv.join(" "))
+        .collect();
+    if cmds.is_empty() {
+        "-".to_string()
+    } else {
+        truncate(&cmds.join(" && "), max_len)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn build_step_check_output(
+    summary: &crate::engine::pb::StepSummary,
+    spec: Option<&sumex_core::StepSpec>,
+    diag_opt: Option<&sumex_distill::DistilledDiagnostics>,
+    clean_log: &str,
+) -> serde_json::Value {
+    let default_vault = sumex_policy::SecretVault::new();
+    build_step_check_output_with_redactor(summary, spec, diag_opt, clean_log, &|s| {
+        default_vault.redact_str(s)
+    })
+}
+
+pub(super) fn build_step_check_output_with_redactor(
+    summary: &crate::engine::pb::StepSummary,
+    spec: Option<&sumex_core::StepSpec>,
+    diag_opt: Option<&sumex_distill::DistilledDiagnostics>,
+    clean_log: &str,
+    redact: &dyn Fn(&str) -> String,
+) -> serde_json::Value {
+    let passed = summary.state == crate::engine::pb::RunState::Passed as i32;
+    let state_label = if passed { "PASSED" } else { "FAILED" };
+    let cache_label = step_cache_hit_label(summary.cache_hit);
+    let worker_label = if summary.worker_id.is_empty() {
+        if summary.runner_backend.is_empty() {
+            "local"
+        } else {
+            summary.runner_backend.as_str()
+        }
+    } else {
+        summary.worker_id.as_str()
+    };
+
+    let title = if passed {
+        if cache_label != "NONE" {
+            format!("Passed — {cache_label} ({} ms)", summary.duration_ms)
+        } else {
+            format!("Passed in {} ms ({worker_label})", summary.duration_ms)
+        }
+    } else if let Some(msg) = diag_opt.and_then(format_first_diag_summary) {
+        truncate(&redact(&msg), 240)
+    } else {
+        format!(
+            "Failed (exit {}) in {} ms ({worker_label})",
+            summary.exit_code, summary.duration_ms
+        )
+    };
+
+    let step_label = spec
+        .and_then(|s| s.name.as_deref())
+        .map(|n| format!("`{}` ({})", summary.step_id, redact(n)))
+        .unwrap_or_else(|| format!("`{}`", summary.step_id));
+    let cmd_line = spec
+        .map(|s| redact(&format_step_command_preview(s, 300)))
+        .unwrap_or_else(|| "-".to_string());
+    let status_badge = if passed {
+        format!("✅ `PASSED` (exit `{}`)", summary.exit_code)
+    } else {
+        format!("❌ `{state_label}` (exit `{}`)", summary.exit_code)
+    };
+    let duration_col = if summary.vm_boot_ms > 0 {
+        format!(
+            "`{} ms` (VM boot `{} ms`)",
+            summary.duration_ms, summary.vm_boot_ms
+        )
+    } else {
+        format!("`{} ms`", summary.duration_ms)
+    };
+    let cache_col = if summary.l1_cache_hits > 0 || summary.blobs_fetched > 0 {
+        format!(
+            "`{cache_label}` (L1 hits: `{}`, fetched: `{}`)",
+            summary.l1_cache_hits, summary.blobs_fetched
+        )
+    } else {
+        format!("`{cache_label}`")
+    };
+
+    let summary_md = format!(
+        "| Field | Value |\n\
+         | :--- | :--- |\n\
+         | **Step** | {step_label} |\n\
+         | **Command** | `{cmd_line}` |\n\
+         | **Status** | {status_badge} |\n\
+         | **Duration** | {duration_col} |\n\
+         | **Cache** | {cache_col} |\n\
+         | **Runner / Worker** | `{}` / `{worker_label}` |\n\
+         | **CAS Log SHA-256** | `{}` |\n",
+        summary.runner_backend, summary.raw_log_cas_hash
+    );
+
+    let mut text_md = String::new();
+    if let Some(report) = diag_opt
+        && !report.diagnostics.is_empty()
+    {
+        let heading = if passed {
+            "#### ⚠️ Distilled Findings\n\n"
+        } else {
+            "#### 🚨 Distilled Failure Cause\n\n"
+        };
+        text_md.push_str(heading);
+        append_diagnostics_markdown(&mut text_md, report, "");
+        text_md.push('\n');
+    }
+    text_md.push_str(&format_console_log_section(clean_log, 52_000));
+
+    let mut out = serde_json::json!({
+        "title": truncate(&title, 250),
+        "summary": truncate(&summary_md, 60000),
+        "text": truncate(&text_md, 60000),
+    });
+    if let Some(report) = diag_opt {
+        let anns = build_check_run_annotations(std::slice::from_ref(report));
+        if !anns.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("annotations".to_string(), serde_json::Value::Array(anns));
+        }
+    }
+    out
+}
+
+pub(super) fn longest_backtick_run(s: &str) -> usize {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in s.chars() {
+        if ch == '`' {
+            current += 1;
+            if current > longest {
+                longest = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    longest
+}
+
+pub(super) fn fenced_code_block(lang: &str, content: &str) -> String {
+    let fence = "`".repeat((longest_backtick_run(content) + 1).max(3));
+    format!("{fence}{lang}\n{content}\n{fence}")
+}
+
+pub(super) fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
+    let short_sha = utf8_prefix(sha, 12);
+    let summary_line = full_err
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Runner error");
+    let head_entry = StickyRunEntry {
+        commit_sha: short_sha.to_string(),
+        state: "RUNNER_ERROR".to_string(),
+        policy: "-".to_string(),
+        summary: truncate(summary_line, 140),
+        duration: "-".to_string(),
+        run_id: "-".to_string(),
+    };
+    let head_tag = encode_sticky_head_tag(&head_entry);
+    let bounded_err = truncate(full_err, 48_000);
+    let fenced_err = fenced_code_block("text", &bounded_err);
+    format!(
+        "{STICKY_EVIDENCE_MARKER}\n\
+         {head_tag}\n\
+         ### ❌ Sumex CI — PR #{pr_number} (`RUNNER_ERROR`)\n\n\
+         - **Commit:** `{short_sha}`\n\n\
+         #### 🚨 Root Cause\n\n\
+         {fenced_err}\n\n\
+         > Verify that the repository contains a valid `.sumex/pipeline.ts`, that the PR commit is reachable from the Git mirror, and that there are no TypeScript or DAG syntax errors.\n"
+    )
+}
+
+pub(super) fn format_first_diag_summary(
+    report: &sumex_distill::DistilledDiagnostics,
+) -> Option<String> {
+    let d = report.diagnostics.first()?;
+    let code = d.code.as_deref().unwrap_or("ERR");
+    let loc = match (&d.file, d.line) {
+        (Some(f), Some(l)) => format!(" ({f}:{l})"),
+        (Some(f), None) => format!(" ({f})"),
+        _ => String::new(),
+    };
+    Some(format!("{code}: {}{loc}", d.message))
+}
+
+pub(super) fn first_diag_summary(res: &crate::engine::RunResult, step_id: &str) -> Option<String> {
+    res.diagnostics
+        .iter()
+        .filter(|r| r.step_id == step_id)
+        .find_map(format_first_diag_summary)
+}
+
+pub(super) fn build_overall_failure_desc(res: &crate::engine::RunResult) -> String {
+    if res.state == "BLOCKED_BY_POLICY" && !res.policy.violations.is_empty() {
+        return format!(
+            "BLOCKED_BY_POLICY: {} ({}ms)",
+            res.policy.violations.join(", "),
+            res.patch_to_feedback_ms
+        );
+    }
+    if let Some(fs) = res.steps.iter().find(|s| s.state != "PASSED") {
+        if let Some(summary) = first_diag_summary(res, &fs.step_id) {
+            return format!(
+                "[{}] {summary} ({}ms)",
+                fs.step_id, res.patch_to_feedback_ms
+            );
+        }
+        return format!(
+            "[{}] {} (exit {}, {}ms)",
+            fs.step_id, fs.state, fs.exit_code, res.patch_to_feedback_ms
+        );
+    }
+    format!("{} ({}ms)", res.state, res.patch_to_feedback_ms)
+}
+
+pub(super) fn build_step_failure_desc(
+    res: &crate::engine::RunResult,
+    step: &crate::engine::RunStepResult,
+) -> String {
+    if let Some(summary) = first_diag_summary(res, &step.step_id) {
+        format!(
+            "FAILED (exit {}, {}ms) — {summary}",
+            step.exit_code, step.duration_ms
+        )
+    } else {
+        format!(
+            "{} (exit {}) in {}ms (cache: {})",
+            step.state, step.exit_code, step.duration_ms, step.cache_hit
+        )
+    }
+}
+
+pub(super) fn format_diagnostic_bullet(
+    d: &sumex_distill::DistilledDiagnostic,
+    workdir: Option<&str>,
+) -> String {
+    let mut prefix = String::new();
+    if let Some(raw_file) = &d.file
+        && let Some(file) = normalize_annotation_path(raw_file, workdir)
+    {
+        prefix.push('`');
+        prefix.push_str(&file);
+        if let Some(line) = d.line {
+            prefix.push_str(&format!(":{line}"));
+            if let Some(col) = d.column {
+                prefix.push_str(&format!(":{col}"));
+            }
+        }
+        prefix.push_str("` ");
+    }
+    let code = d
+        .code
+        .as_deref()
+        .map(|c| format!("[`{c}`] "))
+        .unwrap_or_default();
+    format!("{prefix}{code}{}", d.message)
+}
+
+pub(super) fn tail_non_empty_lines(raw: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines.get(start..).unwrap_or_default().join("\n")
+}
+
+pub(super) fn truncate_tail_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let idx = s.ceil_char_boundary(s.len().saturating_sub(max_bytes));
+    s.get(idx..).unwrap_or("")
+}
+
+pub(super) fn human_review_reason(res: &crate::engine::RunResult) -> String {
+    if res.policy.violations.is_empty() {
+        format!("{:?} risk", res.policy.risk_level)
+    } else {
+        res.policy.violations.join(", ")
+    }
+}
+
+pub(super) fn short_slsa_digest(digest: &str) -> String {
+    digest.chars().take(19).collect()
+}
+
+pub(super) fn check_run_verdict_for_run(
+    res: &crate::engine::RunResult,
+) -> (&'static str, String, String) {
+    if res.state == "PASSED"
+        && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
+    {
+        let reason = human_review_reason(res);
+        return (
+            "success",
+            format!(
+                "Sumex CI — PASSED (Human review required, {} ms)",
+                res.patch_to_feedback_ms
+            ),
+            format!(
+                "Human review required ({reason}) | Run `{}` | SLSA `{}`",
+                res.run_id, res.provenance_cas_hash
+            ),
+        );
+    }
+    let conclusion =
+        if res.state == "PASSED" && res.policy.decision != sumex_policy::PolicyDecision::Block {
+            "success"
+        } else {
+            "failure"
+        };
+    (
+        conclusion,
+        format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
+        format!("Run `{}` | SLSA `{}`", res.run_id, res.provenance_cas_hash),
+    )
+}
+
+pub(super) fn commit_status_for_run(
+    res: &crate::engine::RunResult,
+    passed_prefix: &str,
+) -> (&'static str, String) {
+    if res.state == "PASSED" {
+        let short_slsa = short_slsa_digest(&res.provenance_cas_hash);
+        match res.policy.decision {
+            sumex_policy::PolicyDecision::HumanReviewRequired => {
+                let reason = human_review_reason(res);
+                (
+                    "success",
+                    format!(
+                        "{passed_prefix} in {}ms (Human review required: {reason}) | SLSA {short_slsa}",
+                        res.patch_to_feedback_ms
+                    ),
+                )
+            }
+            sumex_policy::PolicyDecision::Block => ("failure", build_overall_failure_desc(res)),
+            sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
+                "success",
+                format!(
+                    "{passed_prefix} in {}ms ({:?}) | SLSA {short_slsa}",
+                    res.patch_to_feedback_ms, res.policy.decision
+                ),
+            ),
+        }
+    } else {
+        ("failure", build_overall_failure_desc(res))
+    }
+}
+
+pub(super) fn blocked_policy_verdict(
+    res: &crate::engine::RunResult,
+) -> (&'static str, String, String) {
+    let reason = if res.policy.violations.is_empty() {
+        String::from("Blocked by policy")
+    } else {
+        format!("Blocked by policy ({})", res.policy.violations.join(", "))
+    };
+    (
+        "failure",
+        format!("Sumex Policy — BLOCKED ({:?} risk)", res.policy.risk_level),
+        format!(
+            "{reason} | Run `{}` | SLSA `{}`",
+            res.run_id, res.provenance_cas_hash
+        ),
+    )
+}
+
+pub(super) fn policy_check_run_verdict(
+    res: &crate::engine::RunResult,
+) -> (&'static str, String, String) {
+    if res.state == "BLOCKED_BY_POLICY" {
+        return blocked_policy_verdict(res);
+    }
+    match res.policy.decision {
+        sumex_policy::PolicyDecision::Block => blocked_policy_verdict(res),
+        sumex_policy::PolicyDecision::HumanReviewRequired => {
+            let reason = human_review_reason(res);
+            (
+                "action_required",
+                format!(
+                    "Sumex Policy — Human Review Required ({:?} risk)",
+                    res.policy.risk_level
+                ),
+                format!(
+                    "Human review required ({reason}) | Run `{}` | SLSA `{}`",
+                    res.run_id, res.provenance_cas_hash
+                ),
+            )
+        }
+        sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
+            "success",
+            format!(
+                "Sumex Policy — {:?} ({:?} risk)",
+                res.policy.decision, res.policy.risk_level
+            ),
+            format!(
+                "Policy {:?} ({:?} risk) | Run `{}` | SLSA `{}`",
+                res.policy.decision, res.policy.risk_level, res.run_id, res.provenance_cas_hash
+            ),
+        ),
+    }
+}
+
+pub(super) fn policy_commit_status_for_run(
+    res: &crate::engine::RunResult,
+) -> (&'static str, String) {
+    if res.state == "BLOCKED_BY_POLICY" {
+        return ("failure", build_overall_failure_desc(res));
+    }
+    let short_slsa = short_slsa_digest(&res.provenance_cas_hash);
+    match res.policy.decision {
+        sumex_policy::PolicyDecision::Block => ("failure", build_overall_failure_desc(res)),
+        sumex_policy::PolicyDecision::HumanReviewRequired => {
+            let reason = human_review_reason(res);
+            (
+                "pending",
+                format!(
+                    "Human review required: {reason} ({}ms) | SLSA {short_slsa}",
+                    res.patch_to_feedback_ms
+                ),
+            )
+        }
+        sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
+            "success",
+            format!(
+                "{:?} ({:?} risk, {}ms) | SLSA {short_slsa}",
+                res.policy.decision, res.policy.risk_level, res.patch_to_feedback_ms
+            ),
+        ),
+    }
+}
+
+pub(super) fn clamp_check_run_output(mut output: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = output.as_object_mut() {
+        for (key, limit) in [("title", 255usize), ("summary", 65535), ("text", 65535)] {
+            if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(String::from)
+                && val.len() > limit
+            {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String(truncate(&val, limit)),
+                );
+            }
+        }
+    }
+    output
+}
+
+pub(super) fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let end = s.floor_char_boundary(max_bytes);
+    s.get(..end).unwrap_or("")
+}
+
+pub(super) fn truncate(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        return s.to_string();
+    }
+    if max_len <= 3 {
+        return s.chars().take(max_len).collect();
+    }
+    let limit = max_len.saturating_sub(3);
+    format!("{}...", utf8_prefix(s, limit))
+}
+
+impl GitHubPoller {
+    pub(super) async fn report_runner_error(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        sha: &str,
+        check_run_id: Option<u64>,
+        err: &anyhow::Error,
+        active_token: Option<&str>,
+    ) {
+        let full_err = self.sanitize_error(&format!("{err:#}"), active_token);
+        let md = build_runner_error_markdown(pr_number, sha, &full_err);
+        let evidence_url = self
+            .upsert_pr_evidence_comment(repo, pr_number, &md)
+            .await
+            .ok()
+            .flatten();
+
+        let _ = self
+            .complete_check_run(
+                repo,
+                "Sumex CI (Checks API)",
+                sha,
+                check_run_id,
+                "failure",
+                serde_json::json!({
+                    "title": truncate(&format!("Sumex CI — Runner Error (PR #{pr_number})"), 255),
+                    "summary": truncate(&full_err, 500),
+                    "text": truncate(&md, 60000),
+                }),
+            )
+            .await;
+
+        let _ = self
+            .post_commit_status(
+                repo,
+                sha,
+                "Sumex CI",
+                "error",
+                &truncate(&format!("Sumex runner error: {full_err}"), 138),
+                evidence_url.as_deref(),
+            )
+            .await;
+    }
+
+    pub(super) async fn post_run_commit_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        res: &crate::engine::RunResult,
+        passed_prefix: &str,
+        target_url: Option<&str>,
+    ) -> Result<()> {
+        let (gh_state, desc) = commit_status_for_run(res, passed_prefix);
+        self.post_commit_status(
+            repo,
+            sha,
+            context,
+            gh_state,
+            &truncate(&desc, 138),
+            target_url,
+        )
+        .await
+    }
+
+    pub(super) async fn post_commit_status(
+        &self,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+        target_url: Option<&str>,
+    ) -> Result<()> {
+        if self.config.dry_run_status {
+            info!(
+                repo = %repo,
+                sha = %sha,
+                context = %context,
+                state = %state,
+                description = %description,
+                target_url = ?target_url,
+                "[dry-run] would post GitHub Commit Status"
+            );
+            return Ok(());
+        }
+        validate_repo_slug(repo)?;
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(());
+        }
+
+        let url = format!(
+            "{}/repos/{}/statuses/{}",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            sha
+        );
+        let mut body = serde_json::json!({
+            "state": state,
+            "context": context,
+            "description": description,
+        });
+        if let Some(turl) = target_url
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert(
+                "target_url".to_string(),
+                serde_json::Value::String(turl.to_string()),
+            );
+        }
+
+        let mut req = self
+            .http_client()?
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(&body);
+
+        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        if let Some(tok) = &token {
+            req = req.bearer_auth(tok);
+        }
+
+        let resp = req.send().await?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token.as_deref(),
+            );
+            warn!(repo = %repo, sha = %sha, %status, body = %text, "failed to post GitHub commit status");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn read_clean_cas_log(&self, cas_hash: &str) -> String {
+        match self.engine.cas.get_blob(cas_hash).await {
+            Ok(bytes) => {
+                let raw = strip_ansi_codes(String::from_utf8_lossy(&bytes).trim());
+                if raw.trim().is_empty() {
+                    "(empty output — exit 0)".to_string()
+                } else {
+                    raw
+                }
+            }
+            Err(_) => "(log not found in CAS)".to_string(),
+        }
+    }
+
+    pub(super) async fn post_missing_step_commit_statuses(
+        &self,
+        repo: &str,
+        sha: &str,
+        res: &crate::engine::RunResult,
+        step_check_urls: &HashMap<String, String>,
+        fallback_url: Option<&str>,
+    ) {
+        for step in &res.steps {
+            if step_check_urls.contains_key(&step.step_id) {
+                continue;
+            }
+            let st_state = if step.state == "PASSED" {
+                "success"
+            } else {
+                "failure"
+            };
+            let st_desc = if step.state == "PASSED" {
+                format!(
+                    "{} in {}ms (cache: {})",
+                    step.state, step.duration_ms, step.cache_hit
+                )
+            } else {
+                build_step_failure_desc(res, step)
+            };
+            let _ = self
+                .post_commit_status(
+                    repo,
+                    sha,
+                    &format!("Sumex CI / {}", step.step_id),
+                    st_state,
+                    &truncate(&st_desc, 138),
+                    fallback_url,
+                )
+                .await;
+        }
+    }
+
+    pub(super) fn details_url_for(
+        &self,
+        run_id: Option<&str>,
+        step_id: Option<&str>,
+    ) -> Option<String> {
+        let base = self.details_base_url.as_ref()?;
+        let rid = run_id?.trim();
+        if rid.is_empty() {
+            return None;
+        }
+        match step_id {
+            Some(sid) => Some(format!("{base}/runs/{rid}#step-{sid}")),
+            None => Some(format!("{base}/runs/{rid}")),
+        }
+    }
+
+    pub(super) async fn create_check_run_ext(
+        &self,
+        params: CreateCheckRunParams<'_>,
+    ) -> Option<(u64, Option<String>)> {
+        if self.config.dry_run_status
+            || validate_repo_slug(params.repo).is_err()
+            || self.rate_limit_remaining_ms().await > 0
+        {
+            return None;
+        }
+        let url = format!(
+            "{}/repos/{}/check-runs",
+            self.config.api_base_url.trim_end_matches('/'),
+            params.repo
+        );
+        let mut body = serde_json::json!({
+            "name": params.check_name,
+            "head_sha": params.sha,
+            "status": params.status,
+            "output": clamp_check_run_output(params.output),
+        });
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(conc) = params.conclusion {
+                obj.insert(
+                    "conclusion".to_string(),
+                    serde_json::Value::String(conc.to_string()),
+                );
+            }
+            if let Some(durl) = params.details_url {
+                obj.insert(
+                    "details_url".to_string(),
+                    serde_json::Value::String(durl.to_string()),
+                );
+            }
+        }
+        let mut req = self
+            .http_client()
+            .ok()?
+            .post(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(&body);
+        if let Some(tok) = self.resolve_auth_token(params.repo).await.ok().flatten() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.ok()?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .ok()?;
+        let id = val.get("id").and_then(|v| v.as_u64())?;
+        let html_url = val
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        Some((id, html_url))
+    }
+
+    pub(super) async fn patch_check_run_ext(
+        &self,
+        repo: &str,
+        patch: CheckRunPatch<'_>,
+    ) -> Option<Option<String>> {
+        if self.config.dry_run_status
+            || validate_repo_slug(repo).is_err()
+            || self.rate_limit_remaining_ms().await > 0
+        {
+            return None;
+        }
+        let url = format!(
+            "{}/repos/{}/check-runs/{}",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            patch.check_id
+        );
+        let mut body = serde_json::json!({
+            "name": patch.check_name,
+            "status": patch.status,
+            "output": clamp_check_run_output(patch.output),
+        });
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(conc) = patch.conclusion {
+                obj.insert(
+                    "conclusion".to_string(),
+                    serde_json::Value::String(conc.to_string()),
+                );
+            }
+            if let Some(durl) = patch.details_url {
+                obj.insert(
+                    "details_url".to_string(),
+                    serde_json::Value::String(durl.to_string()),
+                );
+            }
+        }
+        let mut req = self
+            .http_client()
+            .ok()?
+            .patch(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(&body);
+        if let Some(tok) = self.resolve_auth_token(repo).await.ok().flatten() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.ok()?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let html_url = crate::http_util::read_capped_json::<serde_json::Value>(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("html_url").and_then(|u| u.as_str()).map(String::from));
+        Some(html_url)
+    }
+
+    pub(super) async fn execute_with_live_step_checks(
+        &self,
+        repo: &str,
+        sha: &str,
+        check_prefix: &str,
+        mirror_path: &Path,
+        sub: PatchSubmission,
+        options: TrustedExecutionOptions,
+    ) -> (Result<crate::engine::RunResult>, HashMap<String, String>) {
+        if !self.per_step_checks || self.config.dry_run_status {
+            return (
+                self.engine
+                    .execute_patch_with_options(sub, options, None)
+                    .await,
+                HashMap::new(),
+            );
+        }
+
+        let planned_steps = if let Some(ref trusted_ts) = options.trusted_pipeline_ts {
+            load_planned_steps_from_ts(trusted_ts, &sub.stages)
+        } else if options.force_high_risk_isolation {
+            // Untrusted PR without a base `.sumex/pipeline.ts`: never inspect head commit's pipeline.
+            Vec::new()
+        } else {
+            load_planned_steps_for_commit(mirror_path, sha, &sub.stages).await
+        };
+        let spec_by_id: HashMap<String, sumex_core::StepSpec> = planned_steps
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+
+        let mut step_checks: HashMap<String, (u64, Option<String>)> = HashMap::new();
+        for (idx, spec) in planned_steps.iter().enumerate() {
+            let check_name = format!("{check_prefix} / {}", spec.id);
+            let cmd_preview = self
+                .engine
+                .redact_str(&format_step_command_preview(spec, 240));
+            let output = serde_json::json!({
+                "title": truncate(&format!("Queued — {}", spec.id), 255),
+                "summary": format!("Waiting for upstream DAG waves...\n\n- **Command:** `{cmd_preview}`\n- **Stage:** `{}`", spec.stage.as_str()),
+            });
+            match self
+                .create_check_run_ext(CreateCheckRunParams {
+                    repo,
+                    check_name: &check_name,
+                    sha,
+                    status: "queued",
+                    conclusion: None,
+                    details_url: None,
+                    output,
+                })
+                .await
+            {
+                Some((id, url)) => {
+                    step_checks.insert(spec.id.clone(), (id, url));
+                }
+                None if idx == 0 => {
+                    // Token lacks Checks API write permission (or transient error); fall back cleanly.
+                    return (
+                        self.engine
+                            .execute_patch_with_options(sub, options, None)
+                            .await,
+                        HashMap::new(),
+                    );
+                }
+                None => {}
+            }
+        }
+
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<crate::engine::pb::RunEvent>(
+            crate::engine::RUN_EVENT_CHANNEL_CAPACITY,
+        );
+        let mut run_id: Option<String> = None;
+        let mut step_diags: HashMap<String, sumex_distill::DistilledDiagnostics> = HashMap::new();
+        let mut completed_steps: HashSet<String> = HashSet::new();
+        let mut step_urls: HashMap<String, String> = HashMap::new();
+
+        let consume_events = async {
+            while let Some(ev) = ev_rx.recv().await {
+                if !ev.run_id.is_empty() {
+                    run_id = Some(ev.run_id.clone());
+                }
+                match ev.payload {
+                    Some(crate::engine::pb::run_event::Payload::StepStarted(started)) => {
+                        if let Some((check_id, _)) = step_checks.get(&started.step_id) {
+                            let check_name = format!("{check_prefix} / {}", started.step_id);
+                            let cmd_line = spec_by_id
+                                .get(&started.step_id)
+                                .map(|s| {
+                                    self.engine.redact_str(&format_step_command_preview(s, 240))
+                                })
+                                .unwrap_or_else(|| "-".to_string());
+                            let output = serde_json::json!({
+                                "title": truncate(&format!("Running on {}...", started.runner_backend), 255),
+                                "summary": format!("Executing `{}` on `{}`...\n\n- **Command:** `{cmd_line}`", started.step_id, started.runner_backend),
+                            });
+                            let durl =
+                                self.details_url_for(run_id.as_deref(), Some(&started.step_id));
+                            let _ = self
+                                .patch_check_run_ext(
+                                    repo,
+                                    CheckRunPatch {
+                                        check_id: *check_id,
+                                        check_name: &check_name,
+                                        status: "in_progress",
+                                        conclusion: None,
+                                        details_url: durl.as_deref(),
+                                        output,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                    Some(crate::engine::pb::run_event::Payload::DiagnosticsReady(diag_ev)) => {
+                        if let Ok(parsed) = serde_json::from_str::<
+                            sumex_distill::DistilledDiagnostics,
+                        >(&diag_ev.distilled_json)
+                        {
+                            step_diags.insert(diag_ev.step_id, parsed);
+                        }
+                    }
+                    Some(crate::engine::pb::run_event::Payload::StepFinished(fin)) => {
+                        let Some(summary) = fin.summary else {
+                            continue;
+                        };
+                        let sid = summary.step_id.clone();
+                        let check_name = format!("{check_prefix} / {sid}");
+                        let clean_log = self.read_clean_cas_log(&summary.raw_log_cas_hash).await;
+                        let diag_opt = step_diags.get(&sid);
+                        let spec_opt = spec_by_id.get(&sid);
+                        let output = build_step_check_output_with_redactor(
+                            &summary,
+                            spec_opt,
+                            diag_opt,
+                            &clean_log,
+                            &|s| self.engine.redact_str(s),
+                        );
+                        let conclusion =
+                            if summary.state == crate::engine::pb::RunState::Passed as i32 {
+                                "success"
+                            } else {
+                                "failure"
+                            };
+                        let durl = self.details_url_for(run_id.as_deref(), Some(&sid));
+
+                        if let Some((check_id, prev_url)) = step_checks.get(&sid) {
+                            if let Some(maybe_url) = self
+                                .patch_check_run_ext(
+                                    repo,
+                                    CheckRunPatch {
+                                        check_id: *check_id,
+                                        check_name: &check_name,
+                                        status: "completed",
+                                        conclusion: Some(conclusion),
+                                        details_url: durl.as_deref(),
+                                        output,
+                                    },
+                                )
+                                .await
+                            {
+                                step_urls.insert(
+                                    sid.clone(),
+                                    maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
+                                );
+                            }
+                        } else if let Some((_, maybe_url)) = self
+                            .create_check_run_ext(CreateCheckRunParams {
+                                repo,
+                                check_name: &check_name,
+                                sha,
+                                status: "completed",
+                                conclusion: Some(conclusion),
+                                details_url: durl.as_deref(),
+                                output,
+                            })
+                            .await
+                        {
+                            // Fallback creation when pipeline changed dynamically on commit
+                            step_urls.insert(sid.clone(), maybe_url.unwrap_or_default());
+                        }
+                        completed_steps.insert(sid);
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let (run_res, ()) = tokio::join!(
+            self.engine
+                .execute_patch_with_options(sub, options, Some(ev_tx)),
+            consume_events
+        );
+
+        // Finalize any queued steps skipped due to upstream DAG failure, policy block, or runner error
+        let (unreached_conc, unreached_title, unreached_summary) = match &run_res {
+            Ok(r) if r.state == "BLOCKED_BY_POLICY" => (
+                "cancelled",
+                "Cancelled — Blocked by Policy",
+                "Step did not execute because the run was blocked by Sumex policy guardrails.",
+            ),
+            Ok(_) => (
+                "skipped",
+                "Skipped — Upstream DAG Failure",
+                "Step was skipped because an earlier dependency or wave failed.",
+            ),
+            Err(_) => (
+                "cancelled",
+                "Cancelled — Runner Error",
+                "Step was cancelled due to a pipeline runner error.",
+            ),
+        };
+        for (sid, (check_id, prev_url)) in &step_checks {
+            if completed_steps.contains(sid) {
+                continue;
+            }
+            let check_name = format!("{check_prefix} / {sid}");
+            let durl = self.details_url_for(run_id.as_deref(), Some(sid));
+            if let Some(maybe_url) = self
+                .patch_check_run_ext(
+                    repo,
+                    CheckRunPatch {
+                        check_id: *check_id,
+                        check_name: &check_name,
+                        status: "completed",
+                        conclusion: Some(unreached_conc),
+                        details_url: durl.as_deref(),
+                        output: serde_json::json!({
+                            "title": truncate(unreached_title, 255),
+                            "summary": unreached_summary,
+                        }),
+                    },
+                )
+                .await
+            {
+                step_urls.insert(
+                    sid.clone(),
+                    maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
+                );
+            }
+        }
+
+        (run_res, step_urls)
+    }
+
+    pub(super) async fn start_check_run(
+        &self,
+        repo: &str,
+        check_name: &str,
+        sha: &str,
+        title: &str,
+        summary: &str,
+    ) -> Option<u64> {
+        self.create_check_run_ext(CreateCheckRunParams {
+            repo,
+            check_name,
+            sha,
+            status: "in_progress",
+            conclusion: None,
+            details_url: None,
+            output: serde_json::json!({
+                "title": truncate(title, 255),
+                "summary": truncate(summary, 500),
+            }),
+        })
+        .await
+        .map(|(id, _)| {
+            info!(repo = %repo, sha = %sha, check_run_id = id, check_name, "started in-progress GitHub Check Run");
+            id
+        })
+    }
+
+    pub(super) async fn complete_res_check_run(
+        &self,
+        repo: &str,
+        check_name: &str,
+        sha: &str,
+        check_run_id: Option<u64>,
+        res: &crate::engine::RunResult,
+        evidence_md: &str,
+    ) -> Result<Option<String>> {
+        let (conclusion, title, summary) = check_run_verdict_for_run(res);
+        let annotations = build_check_run_annotations(&res.diagnostics);
+        let mut output = serde_json::json!({
+            "title": truncate(&title, 255),
+            "summary": truncate(&summary, 60000),
+            "text": truncate(evidence_md, 60000),
+        });
+        if !annotations.is_empty()
+            && let Some(obj) = output.as_object_mut()
+        {
+            obj.insert(
+                "annotations".to_string(),
+                serde_json::Value::Array(annotations),
+            );
+        }
+        let durl = self.details_url_for(Some(&res.run_id), None);
+        self.complete_check_run_inner(CompleteCheckRunParams {
+            repo,
+            check_name,
+            sha,
+            check_run_id,
+            conclusion,
+            details_url: durl.as_deref(),
+            output,
+        })
+        .await
+    }
+
+    pub(super) async fn report_policy_check(
+        &self,
+        repo: &str,
+        sha: &str,
+        res: &crate::engine::RunResult,
+        target_url: Option<&str>,
+    ) {
+        if self.config.dry_run_status {
+            return;
+        }
+        let (conclusion, title, summary) = policy_check_run_verdict(res);
+        let durl = self
+            .details_url_for(Some(&res.run_id), None)
+            .or_else(|| target_url.map(String::from));
+        let violations_md = if res.policy.violations.is_empty() {
+            String::from("- None")
+        } else {
+            res.policy
+                .violations
+                .iter()
+                .map(|v| format!("- `{v}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = format!(
+            "### Sumex Policy Verdict\n\n- **Decision:** `{:?}`\n- **Risk Level:** `{:?}`\n- **Blast Radius:** `{:.2}`\n- **Violations:**\n{violations_md}\n",
+            res.policy.decision, res.policy.risk_level, res.policy.blast_radius_score
+        );
+        let output = serde_json::json!({
+            "title": truncate(&title, 255),
+            "summary": truncate(&summary, 60000),
+            "text": truncate(&text, 60000),
+        });
+        if self
+            .create_check_run_ext(CreateCheckRunParams {
+                repo,
+                check_name: "Sumex Policy",
+                sha,
+                status: "completed",
+                conclusion: Some(conclusion),
+                details_url: durl.as_deref(),
+                output,
+            })
+            .await
+            .is_some()
+        {
+            return;
+        }
+        let (gh_state, desc) = policy_commit_status_for_run(res);
+        let _ = self
+            .post_commit_status(
+                repo,
+                sha,
+                "Sumex Policy",
+                gh_state,
+                &truncate(&desc, 138),
+                durl.as_deref(),
+            )
+            .await;
+    }
+
+    pub(super) async fn complete_check_run(
+        &self,
+        repo: &str,
+        check_name: &str,
+        sha: &str,
+        check_run_id: Option<u64>,
+        conclusion: &str,
+        output: serde_json::Value,
+    ) -> Result<Option<String>> {
+        self.complete_check_run_inner(CompleteCheckRunParams {
+            repo,
+            check_name,
+            sha,
+            check_run_id,
+            conclusion,
+            details_url: None,
+            output,
+        })
+        .await
+    }
+
+    pub(super) async fn complete_check_run_inner(
+        &self,
+        params: CompleteCheckRunParams<'_>,
+    ) -> Result<Option<String>> {
+        if self.config.dry_run_status {
+            return Ok(None);
+        }
+
+        if let Some(id) = params.check_run_id
+            && let Some(html_url_opt) = self
+                .patch_check_run_ext(
+                    params.repo,
+                    CheckRunPatch {
+                        check_id: id,
+                        check_name: params.check_name,
+                        status: "completed",
+                        conclusion: Some(params.conclusion),
+                        details_url: params.details_url,
+                        output: params.output.clone(),
+                    },
+                )
+                .await
+        {
+            info!(
+                repo = %params.repo,
+                sha = %params.sha,
+                check_run_id = id,
+                conclusion = params.conclusion,
+                "updated GitHub Check Run to completed"
+            );
+            return Ok(html_url_opt);
+        }
+
+        if let Some((_, html_url)) = self
+            .create_check_run_ext(CreateCheckRunParams {
+                repo: params.repo,
+                check_name: params.check_name,
+                sha: params.sha,
+                status: "completed",
+                conclusion: Some(params.conclusion),
+                details_url: params.details_url,
+                output: serde_json::json!({
+                    "title": params.output.get("title").cloned().unwrap_or_else(|| serde_json::json!(params.check_name)),
+                    "summary": params.output.get("summary").cloned().unwrap_or_else(|| serde_json::json!(params.conclusion)),
+                    "text": params.output.get("text").cloned().unwrap_or_else(|| serde_json::json!("")),
+                    "annotations": params.output.get("annotations").cloned().unwrap_or_else(|| serde_json::json!([])),
+                }),
+            })
+            .await
+        {
+            info!(
+                repo = %params.repo,
+                sha = %params.sha,
+                conclusion = params.conclusion,
+                "posted native GitHub Check Run"
+            );
+            return Ok(html_url);
+        }
+        Ok(None)
+    }
+}
