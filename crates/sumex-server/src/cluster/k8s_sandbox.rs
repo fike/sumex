@@ -1,0 +1,1034 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::endpoint::{
+    DEFAULT_EXECUTE_RPC_OVERHEAD, MAX_GRPC_MESSAGE_BYTES, compute_execute_rpc_timeout,
+    configure_grpc_endpoint_with_tls, format_grpc_endpoint, validate_k8s_api_url,
+    validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+};
+use super::manifest::{build_workspace_manifest, write_back_outputs};
+use super::registry::WorkerRegistry;
+use crate::engine::pb;
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use sumex_core::StepSpec;
+use sumex_core::cas::unix_now_ms;
+use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
+use tonic::transport::{Channel, ClientTlsConfig};
+use tracing::{debug, warn};
+use ulid::Ulid;
+
+/// Configuration for `K8sSandboxPoolRunner` (Pool B: `agent-sandbox` `SandboxWarmPool` + Kata/gVisor).
+#[derive(Debug, Clone)]
+pub struct K8sSandboxConfig {
+    pub api_url: String,
+    pub namespace: String,
+    pub warm_pool: String,
+    pub bearer_token: String,
+    pub token_file: Option<PathBuf>,
+    pub ca_cert_pem: Option<Vec<u8>>,
+    pub worker_port: u16,
+    pub control_plane_advertise_url: String,
+    pub claim_timeout: Duration,
+    pub worker_auth_token: Option<String>,
+}
+
+pub(super) const CLAIM_POLL_INITIAL_BACKOFF: Duration = Duration::from_millis(20);
+pub(super) const CLAIM_POLL_MAX_BACKOFF: Duration = Duration::from_millis(500);
+pub(super) const DEFAULT_K8S_TOKEN_REFRESH_TTL: Duration = Duration::from_secs(60);
+
+pub(super) fn read_file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+pub(super) fn load_k8s_token_file(path: &Path) -> Result<(String, Option<std::time::SystemTime>)> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read K8s token file {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!("K8s token file {} is empty", path.display());
+    }
+    let mtime = read_file_mtime(path);
+    Ok((trimmed, mtime))
+}
+
+#[derive(Debug)]
+pub(super) struct K8sTokenCache {
+    pub(super) token: String,
+    pub(super) last_loaded_at: Instant,
+    pub(super) last_mtime: Option<std::time::SystemTime>,
+}
+
+pub(super) const K8S_TOKEN_RING_SLOTS: u64 = 8;
+
+#[derive(Debug)]
+pub(super) struct K8sTokenProvider {
+    pub(super) token_file: Option<PathBuf>,
+    pub(super) refresh_ttl_ms: AtomicU64,
+    pub(super) cache: RwLock<K8sTokenCache>,
+    pub(super) redaction_vault: RwLock<Option<Arc<RwLock<sumex_policy::SecretVault>>>>,
+    pub(super) secret_ring_seq: AtomicU64,
+}
+
+impl K8sTokenProvider {
+    pub(super) fn new(
+        initial_token: String,
+        token_file: Option<PathBuf>,
+        refresh_ttl: Duration,
+    ) -> Result<Self> {
+        let mut token = initial_token.trim().to_string();
+        let mut last_mtime = None;
+        if let Some(ref path) = token_file {
+            last_mtime = read_file_mtime(path);
+            if token.is_empty() {
+                let (loaded, mtime) = load_k8s_token_file(path)?;
+                token = loaded;
+                last_mtime = mtime;
+            }
+        }
+        let ttl_ms = u64::try_from(refresh_ttl.as_millis()).unwrap_or(u64::MAX);
+        Ok(Self {
+            token_file,
+            refresh_ttl_ms: AtomicU64::new(ttl_ms),
+            cache: RwLock::new(K8sTokenCache {
+                token,
+                last_loaded_at: Instant::now(),
+                last_mtime,
+            }),
+            redaction_vault: RwLock::new(None),
+            secret_ring_seq: AtomicU64::new(0),
+        })
+    }
+
+    pub(super) fn register_token_in_vault(&self, token: &str) {
+        let trimmed = token.trim();
+        if trimmed.len() < 4 {
+            return;
+        }
+        let vault_opt = self
+            .redaction_vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(vault) = vault_opt {
+            let slot = self.secret_ring_seq.fetch_add(1, Ordering::Relaxed) % K8S_TOKEN_RING_SLOTS;
+            let key = format!("SUMEX_K8S_TOKEN_RING_{slot}");
+            vault
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, trimmed);
+        }
+    }
+
+    pub(super) fn attach_redaction_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
+        *self
+            .redaction_vault
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(vault);
+        let current = self
+            .cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .token
+            .clone();
+        self.register_token_in_vault(&current);
+    }
+
+    pub(super) fn redact(&self, text: &str) -> String {
+        let vault_opt = self
+            .redaction_vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut scrubbed = match vault_opt {
+            Some(vault) => vault
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .redact_str(text),
+            None => sumex_policy::SecretVault::new().redact_str(text),
+        };
+        let current = self
+            .cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .token
+            .clone();
+        let trimmed = current.trim();
+        if trimmed.len() >= 4 {
+            scrubbed = scrubbed.replace(trimmed, "[REDACTED_BY_SUMEX]");
+        }
+        scrubbed
+    }
+
+    pub(super) fn set_refresh_ttl(&self, ttl: Duration) {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        self.refresh_ttl_ms.store(ttl_ms, Ordering::Release);
+    }
+
+    pub(super) fn current_token(&self) -> String {
+        let Some(ref path) = self.token_file else {
+            return self
+                .cache
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .token
+                .clone();
+        };
+
+        let ttl = Duration::from_millis(self.refresh_ttl_ms.load(Ordering::Acquire));
+        let (cached_token, needs_refresh) = {
+            let guard = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            let disk_mtime = read_file_mtime(path);
+            let mtime_changed = disk_mtime.is_some() && disk_mtime != guard.last_mtime;
+            let ttl_elapsed = guard.last_loaded_at.elapsed() >= ttl;
+            (guard.token.clone(), mtime_changed || ttl_elapsed)
+        };
+
+        if !needs_refresh {
+            return cached_token;
+        }
+
+        match load_k8s_token_file(path) {
+            Ok((fresh_token, mtime)) => {
+                let changed = {
+                    let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                    let prev_changed = guard.token != fresh_token;
+                    guard.token = fresh_token.clone();
+                    guard.last_loaded_at = Instant::now();
+                    guard.last_mtime = mtime;
+                    prev_changed
+                };
+                if changed {
+                    self.register_token_in_vault(&fresh_token);
+                }
+                fresh_token
+            }
+            Err(err) => {
+                let redacted_err = self.redact(&format!("{err:#}"));
+                warn!(
+                    path = %path.display(),
+                    error = %redacted_err,
+                    "failed refreshing Kubernetes ServiceAccount token; continuing with cached token"
+                );
+                cached_token
+            }
+        }
+    }
+
+    pub(super) fn reload_on_unauthorized(&self, failed_token: &str) -> Option<String> {
+        let path = self.token_file.as_ref()?;
+        match load_k8s_token_file(path) {
+            Ok((fresh_token, mtime)) => {
+                let changed = {
+                    let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                    let prev_changed = guard.token != fresh_token;
+                    guard.token = fresh_token.clone();
+                    guard.last_loaded_at = Instant::now();
+                    guard.last_mtime = mtime;
+                    prev_changed
+                };
+                if changed {
+                    self.register_token_in_vault(&fresh_token);
+                }
+                (fresh_token != failed_token).then_some(fresh_token)
+            }
+            Err(err) => {
+                let redacted_err = self.redact(&format!("{err:#}"));
+                warn!(
+                    path = %path.display(),
+                    error = %redacted_err,
+                    "failed reloading Kubernetes ServiceAccount token after 401 Unauthorized"
+                );
+                None
+            }
+        }
+    }
+}
+
+pub(super) async fn send_k8s_auth_request<F>(
+    tokens: &K8sTokenProvider,
+    operation: &str,
+    mut build_request: F,
+) -> std::result::Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut(&str) -> reqwest::RequestBuilder,
+{
+    let token = tokens.current_token();
+    let resp = build_request(&token).send().await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(reloaded) = tokens.reload_on_unauthorized(&token)
+    {
+        debug!(
+            operation = %operation,
+            "retrying Kubernetes API request after ServiceAccount token reload"
+        );
+        return build_request(&reloaded).send().await;
+    }
+    Ok(resp)
+}
+
+pub(super) fn is_non_retryable_k8s_poll_status(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT
+        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+pub(super) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+pub(super) async fn delete_claim_request(
+    client: &reqwest::Client,
+    url: &str,
+    tokens: &K8sTokenProvider,
+    claim_name: &str,
+) -> Result<(), RunnerError> {
+    let resp = send_k8s_auth_request(tokens, claim_name, |tok| {
+        client.delete(url).bearer_auth(tok)
+    })
+    .await
+    .map_err(|e| {
+        let redacted_err = tokens.redact(&e.to_string());
+        warn!(claim = %claim_name, error = %redacted_err, "failed deleting SandboxClaim");
+        RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {redacted_err}"))
+    })?;
+    let status = resp.status();
+    if status.is_success() {
+        debug!(claim = %claim_name, %status, "deleted ephemeral SandboxClaim");
+        return Ok(());
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        debug!(claim = %claim_name, "ephemeral SandboxClaim already deleted (404 NotFound)");
+        return Ok(());
+    }
+    let body = tokens.redact(
+        &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default(),
+    );
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        tracing::error!(
+            claim = %claim_name,
+            %status,
+            body = %body,
+            "failed deleting SandboxClaim due to auth/RBAC error"
+        );
+    } else {
+        warn!(
+            claim = %claim_name,
+            %status,
+            body = %body,
+            "failed deleting SandboxClaim"
+        );
+    }
+    Err(RunnerError::Remote(format!(
+        "delete SandboxClaim {claim_name} failed ({status}): {body}"
+    )))
+}
+
+pub(super) const DEFAULT_K8S_CLAIM_TTL_SECS: u64 = 3600;
+pub(super) const K8S_MANAGED_BY_LABEL_KEY: &str = "app.kubernetes.io/managed-by";
+pub(super) const K8S_MANAGED_BY_LABEL_VAL: &str = "sumex-server";
+pub(super) const K8S_OWNER_LABEL_KEY: &str = "sumex.dev/control-plane";
+pub(super) const K8S_POOL_LABEL_KEY: &str = "sumex.dev/warm-pool";
+pub(super) const K8S_CREATED_AT_ANNOTATION_KEY: &str = "sumex.dev/created-at-unix-secs";
+pub(super) const K8S_TTL_SECS_ANNOTATION_KEY: &str = "sumex.dev/ttl-secs";
+
+pub(super) type ClaimCleanupTaskList = Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
+pub(super) struct SandboxClaimGuard {
+    pub(super) client: reqwest::Client,
+    pub(super) url: String,
+    pub(super) tokens: Arc<K8sTokenProvider>,
+    pub(super) claim_name: String,
+    pub(super) armed: bool,
+    pub(super) cleanup_tasks: Option<ClaimCleanupTaskList>,
+}
+
+impl SandboxClaimGuard {
+    pub(super) fn new(
+        client: reqwest::Client,
+        url: String,
+        tokens: Arc<K8sTokenProvider>,
+        claim_name: String,
+    ) -> Self {
+        Self {
+            client,
+            url,
+            tokens,
+            claim_name,
+            armed: true,
+            cleanup_tasks: None,
+        }
+    }
+
+    pub(super) fn with_cleanup_tasks(mut self, tasks: ClaimCleanupTaskList) -> Self {
+        self.cleanup_tasks = Some(tasks);
+        self
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(super) async fn cleanup(mut self) {
+        if !self.armed {
+            return;
+        }
+        // Keep armed=true while the awaited DELETE runs so if cleanup itself is cancelled
+        // mid-flight, Drop still spawns a best-effort detached DELETE task.
+        let _ = delete_claim_request(&self.client, &self.url, &self.tokens, &self.claim_name).await;
+        self.armed = false;
+    }
+}
+
+impl Drop for SandboxClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let tokens = self.tokens.clone();
+        let claim_name = self.claim_name.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let join = handle.spawn(async move {
+                    let _ = delete_claim_request(&client, &url, &tokens, &claim_name).await;
+                });
+                if let Some(tasks) = self.cleanup_tasks.clone() {
+                    if let Ok(mut list) = tasks.try_lock() {
+                        list.retain(|h| !h.is_finished());
+                        list.push(join);
+                    } else {
+                        handle.spawn(async move {
+                            let mut list = tasks.lock().await;
+                            list.retain(|h| !h.is_finished());
+                            list.push(join);
+                        });
+                    }
+                }
+            }
+            Err(_) => {
+                warn!(
+                    claim = %claim_name,
+                    "SandboxClaim dropped outside active Tokio runtime; skipping async cleanup"
+                );
+            }
+        }
+    }
+}
+
+/// Claims an ephemeral hardware-isolated Pod (`SandboxClaim`) per step and deletes it right after.
+pub struct K8sSandboxPoolRunner {
+    pub(super) client: reqwest::Client,
+    pub(super) cfg: K8sSandboxConfig,
+    pub(super) tokens: Arc<K8sTokenProvider>,
+    pub(super) registry: Arc<WorkerRegistry>,
+    pub(super) rpc_timeout_overhead: Duration,
+    pub(super) grpc_client_tls: Option<ClientTlsConfig>,
+    pub(super) owner_id: String,
+    pub(super) claim_ttl_secs: u64,
+    pub(super) cleanup_tasks: ClaimCleanupTaskList,
+}
+
+impl K8sSandboxPoolRunner {
+    pub fn new(mut cfg: K8sSandboxConfig, registry: Arc<WorkerRegistry>) -> Result<Self> {
+        cfg.api_url = validate_k8s_api_url(&cfg.api_url)?;
+        validate_k8s_dns_label(&cfg.namespace, "namespace")?;
+        validate_k8s_dns_label(&cfg.warm_pool, "warm_pool")?;
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(crate::http_util::DEFAULT_HTTP_CONNECT_TIMEOUT)
+            .timeout(crate::http_util::DEFAULT_HTTP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(ref pem) = cfg.ca_cert_pem {
+            let cert = reqwest::Certificate::from_pem(pem)
+                .context("invalid Kubernetes CA PEM certificate")?;
+            builder = builder.add_root_certificate(cert);
+        }
+        let client = builder.build().context("build Kubernetes HTTP client")?;
+        let tokens = Arc::new(K8sTokenProvider::new(
+            cfg.bearer_token.clone(),
+            cfg.token_file.clone(),
+            DEFAULT_K8S_TOKEN_REFRESH_TTL,
+        )?);
+        let owner_id = format!("cp-{}", Ulid::generate().to_string().to_ascii_lowercase());
+        Ok(Self {
+            client,
+            cfg,
+            tokens,
+            registry,
+            rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
+            grpc_client_tls: None,
+            owner_id,
+            claim_ttl_secs: DEFAULT_K8S_CLAIM_TTL_SECS,
+            cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        })
+    }
+
+    pub fn with_owner_id(mut self, owner_id: impl Into<String>) -> Result<Self> {
+        let val = owner_id.into();
+        validate_k8s_dns_label(&val, "owner_id")?;
+        self.owner_id = val;
+        Ok(self)
+    }
+
+    pub fn with_claim_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.claim_ttl_secs = ttl_secs.max(1);
+        self
+    }
+
+    /// Awaits all pending `Drop`-spawned `SandboxClaim` DELETE tasks up to `timeout`.
+    pub async fn drain_claim_cleanups(&self, timeout: Duration) -> usize {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut list = self.cleanup_tasks.lock().await;
+            std::mem::take(&mut *list)
+        };
+        let count = handles.len();
+        if count == 0 {
+            return 0;
+        }
+        let _ = tokio::time::timeout(timeout, async {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+        count
+    }
+
+    /// Lists managed `SandboxClaim`s for this warm pool and deletes any whose TTL has expired.
+    pub async fn reap_orphaned_claims(&self, now_unix_secs: u64) -> Result<usize, RunnerError> {
+        let url = format!(
+            "{}?labelSelector={}%3D{}%2C{}%3D{}",
+            self.claim_collection_url(),
+            K8S_MANAGED_BY_LABEL_KEY,
+            K8S_MANAGED_BY_LABEL_VAL,
+            K8S_POOL_LABEL_KEY,
+            self.cfg.warm_pool
+        );
+        let resp = send_k8s_auth_request(&self.tokens, "reap-list", |tok| {
+            self.client.get(&url).bearer_auth(tok)
+        })
+        .await
+        .map_err(|e| {
+            RunnerError::Remote(format!(
+                "list SandboxClaims for reap: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = self.tokens.redact(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+            );
+            return Err(RunnerError::Remote(format!(
+                "list SandboxClaims failed ({status}): {body}"
+            )));
+        }
+        let doc: Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    RunnerError::Remote(format!(
+                        "decode SandboxClaim list JSON: {}",
+                        self.tokens.redact(&e.to_string())
+                    ))
+                })?;
+        let Some(items) = doc.get("items").and_then(Value::as_array) else {
+            return Ok(0);
+        };
+        let mut reaped = 0usize;
+        for item in items {
+            let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_k8s_dns_label(name, "metadata.name").is_err() {
+                continue;
+            }
+            let created_secs = item
+                .pointer(&format!(
+                    "/metadata/annotations/{}",
+                    K8S_CREATED_AT_ANNOTATION_KEY.replace('/', "~1")
+                ))
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let ttl_secs = item
+                .pointer(&format!(
+                    "/metadata/annotations/{}",
+                    K8S_TTL_SECS_ANNOTATION_KEY.replace('/', "~1")
+                ))
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(self.claim_ttl_secs);
+            let Some(created) = created_secs else {
+                continue;
+            };
+            if created.saturating_add(ttl_secs) <= now_unix_secs
+                && delete_claim_request(
+                    &self.client,
+                    &self.claim_item_url(name),
+                    &self.tokens,
+                    name,
+                )
+                .await
+                .is_ok()
+            {
+                reaped = reaped.saturating_add(1);
+            }
+        }
+        Ok(reaped)
+    }
+
+    pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
+        self.grpc_client_tls = client_tls;
+        self
+    }
+
+    pub fn with_rpc_timeout_overhead(mut self, overhead: Duration) -> Self {
+        self.rpc_timeout_overhead = overhead;
+        self
+    }
+
+    pub fn with_token_refresh_ttl(self, ttl: Duration) -> Self {
+        self.tokens.set_refresh_ttl(ttl);
+        self
+    }
+
+    pub fn attach_redaction_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
+        self.tokens.attach_redaction_vault(vault);
+    }
+
+    pub(super) fn claim_collection_url(&self) -> String {
+        format!(
+            "{}/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/{}/sandboxclaims",
+            self.cfg.api_url.trim_end_matches('/'),
+            self.cfg.namespace
+        )
+    }
+
+    pub(super) fn claim_item_url(&self, name: &str) -> String {
+        format!("{}/{name}", self.claim_collection_url())
+    }
+
+    pub(super) fn pod_item_url(&self, pod_name: &str) -> String {
+        format!(
+            "{}/api/v1/namespaces/{}/pods/{pod_name}",
+            self.cfg.api_url.trim_end_matches('/'),
+            self.cfg.namespace
+        )
+    }
+
+    pub(super) async fn create_claim_guarded(
+        &self,
+        claim_name: &str,
+        guard: &mut SandboxClaimGuard,
+    ) -> Result<(), RunnerError> {
+        let now_secs = unix_now_ms() / 1000;
+        let body = json!({
+            "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+            "kind": "SandboxClaim",
+            "metadata": {
+                "name": claim_name,
+                "namespace": self.cfg.namespace,
+                "labels": {
+                    K8S_MANAGED_BY_LABEL_KEY: K8S_MANAGED_BY_LABEL_VAL,
+                    K8S_OWNER_LABEL_KEY: self.owner_id,
+                    K8S_POOL_LABEL_KEY: self.cfg.warm_pool,
+                },
+                "annotations": {
+                    K8S_CREATED_AT_ANNOTATION_KEY: now_secs.to_string(),
+                    K8S_TTL_SECS_ANNOTATION_KEY: self.claim_ttl_secs.to_string(),
+                },
+            },
+            "spec": {
+                "warmPoolRef": {
+                    "name": self.cfg.warm_pool,
+                }
+            }
+        });
+        let url = self.claim_collection_url();
+        let resp = match send_k8s_auth_request(&self.tokens, claim_name, |tok| {
+            self.client.post(&url).bearer_auth(tok).json(&body)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_connect() {
+                    guard.disarm();
+                }
+                return Err(RunnerError::Remote(format!(
+                    "create SandboxClaim {claim_name}: {}",
+                    self.tokens.redact(&e.to_string())
+                )));
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            if matches!(
+                status,
+                reqwest::StatusCode::BAD_REQUEST
+                    | reqwest::StatusCode::UNAUTHORIZED
+                    | reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::NOT_FOUND
+                    | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            ) {
+                guard.disarm();
+            }
+            let text = self.tokens.redact(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+            );
+            return Err(RunnerError::Remote(format!(
+                "create SandboxClaim {claim_name} failed ({status}): {text}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn wait_for_claim_pod_ip(
+        &self,
+        claim_name: &str,
+    ) -> Result<(String, String), RunnerError> {
+        let deadline = Instant::now() + self.cfg.claim_timeout;
+        let mut backoff = CLAIM_POLL_INITIAL_BACKOFF;
+        loop {
+            let url = self.claim_item_url(claim_name);
+            let resp = send_k8s_auth_request(&self.tokens, claim_name, |tok| {
+                self.client.get(&url).bearer_auth(tok)
+            })
+            .await
+            .map_err(|e| {
+                RunnerError::Remote(format!(
+                    "poll SandboxClaim {claim_name}: {}",
+                    self.tokens.redact(&e.to_string())
+                ))
+            })?;
+            let status = resp.status();
+            let retry_after = parse_retry_after(resp.headers());
+            if status.is_success() {
+                let doc: Value = crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await
+                .map_err(|e| {
+                    RunnerError::Remote(format!(
+                        "decode SandboxClaim JSON: {}",
+                        self.tokens.redact(&e.to_string())
+                    ))
+                })?;
+                let is_ready = doc
+                    .pointer("/status/conditions")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|c| {
+                            c.get("type").and_then(|v| v.as_str()) == Some("Ready")
+                                && c.get("status").and_then(|v| v.as_str()) == Some("True")
+                        })
+                    })
+                    .unwrap_or(false);
+
+                if is_ready {
+                    let sb_name = doc
+                        .pointer("/status/sandbox/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(claim_name)
+                        .to_string();
+                    validate_k8s_dns_label(&sb_name, "sandbox.name")
+                        .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
+                    if let Some(ip) = doc
+                        .pointer("/status/sandbox/podIPs")
+                        .and_then(|v| v.as_array())
+                        .and_then(|ips| ips.first())
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("ip").and_then(|ip| ip.as_str()))
+                        })
+                        && !ip.is_empty()
+                    {
+                        let parsed_ip = validate_pod_ip(ip)
+                            .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
+                        return Ok((sb_name, parsed_ip.to_string()));
+                    }
+                    if let Some(ip) = self.fetch_pod_ip(&sb_name).await? {
+                        let parsed_ip = validate_pod_ip(&ip)
+                            .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
+                        return Ok((sb_name, parsed_ip.to_string()));
+                    }
+                }
+            } else if is_non_retryable_k8s_poll_status(status) {
+                let text = self.tokens.redact(
+                    &crate::http_util::read_capped_text(
+                        resp,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                );
+                return Err(RunnerError::Remote(format!(
+                    "poll SandboxClaim {claim_name} failed ({status}): {text}"
+                )));
+            } else {
+                warn!(
+                    claim = %claim_name,
+                    %status,
+                    "transient error polling SandboxClaim; retrying with backoff"
+                );
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RunnerError::Remote(format!(
+                    "SandboxClaim {claim_name} did not become Ready with podIP within {}ms",
+                    self.cfg.claim_timeout.as_millis()
+                )));
+            }
+            let sleep_for = retry_after.unwrap_or(backoff).min(deadline - now);
+            tokio::time::sleep(sleep_for).await;
+            backoff = backoff.saturating_mul(2).min(CLAIM_POLL_MAX_BACKOFF);
+        }
+    }
+
+    pub(super) async fn fetch_pod_ip(&self, pod_name: &str) -> Result<Option<String>, RunnerError> {
+        let url = self.pod_item_url(pod_name);
+        let resp = send_k8s_auth_request(&self.tokens, pod_name, |tok| {
+            self.client.get(&url).bearer_auth(tok)
+        })
+        .await
+        .map_err(|e| {
+            RunnerError::Remote(format!(
+                "get pod {pod_name}: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            if status != reqwest::StatusCode::NOT_FOUND && is_non_retryable_k8s_poll_status(status)
+            {
+                let text = self.tokens.redact(
+                    &crate::http_util::read_capped_text(
+                        resp,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                );
+                return Err(RunnerError::Remote(format!(
+                    "get pod {pod_name} failed ({status}): {text}"
+                )));
+            }
+            return Ok(None);
+        }
+        let doc: Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    RunnerError::Remote(format!(
+                        "decode pod JSON: {}",
+                        self.tokens.redact(&e.to_string())
+                    ))
+                })?;
+        match doc
+            .pointer("/status/podIP")
+            .and_then(|v| v.as_str())
+            .filter(|ip| !ip.is_empty())
+        {
+            Some(ip) => {
+                let parsed = validate_pod_ip(ip)
+                    .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
+                Ok(Some(parsed.to_string()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn delete_claim_checked(&self, claim_name: &str) -> Result<(), RunnerError> {
+        delete_claim_request(
+            &self.client,
+            &self.claim_item_url(claim_name),
+            &self.tokens,
+            claim_name,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_ephemeral_worker(
+        &self,
+        pod_ip: &str,
+        rpc_timeout: Duration,
+    ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
+        let parsed_ip = validate_pod_ip(pod_ip).map_err(|e| RunnerError::Remote(e.to_string()))?;
+        let endpoint = format_grpc_endpoint(
+            &parsed_ip.to_string(),
+            self.cfg.worker_port,
+            self.grpc_client_tls.is_some(),
+        );
+        let deadline = Instant::now() + self.cfg.claim_timeout;
+        let mut backoff = Duration::from_millis(25);
+        let mut last_err;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let connect_timeout =
+                Duration::from_secs(3).min(remaining.max(Duration::from_millis(100)));
+            match configure_grpc_endpoint_with_tls(
+                &endpoint,
+                rpc_timeout,
+                self.grpc_client_tls.as_ref(),
+            )
+            .map_err(|e| RunnerError::Remote(format!("invalid endpoint {endpoint}: {e}")))?
+            .connect_timeout(connect_timeout)
+            .connect()
+            .await
+            {
+                Ok(ch) => {
+                    return Ok(
+                        pb::worker_node_service_client::WorkerNodeServiceClient::new(ch)
+                            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+                    );
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+                    tokio::time::sleep(sleep_for).await;
+                    backoff = backoff.saturating_mul(2).min(Duration::from_secs(1));
+                }
+            }
+        }
+        Err(RunnerError::Remote(format!(
+            "connect ephemeral Kata pod worker {endpoint}: {last_err}"
+        )))
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for K8sSandboxPoolRunner {
+    fn backend_name(&self) -> &'static str {
+        "k8s_agent_sandbox_kata"
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
+        let ws_token = format!("ws_{}", Ulid::generate());
+        let _ws_guard =
+            self.registry
+                .register_workspace_confined(ws_token.clone(), workspace_root, by_hash);
+
+        let claim_name = format!(
+            "sumex-claim-{}",
+            Ulid::generate().to_string().to_lowercase()
+        );
+        let t_boot = Instant::now();
+        let mut claim_guard = SandboxClaimGuard::new(
+            self.client.clone(),
+            self.claim_item_url(&claim_name),
+            self.tokens.clone(),
+            claim_name.clone(),
+        )
+        .with_cleanup_tasks(self.cleanup_tasks.clone());
+        if let Err(err) = self
+            .create_claim_guarded(&claim_name, &mut claim_guard)
+            .await
+        {
+            if !claim_guard.armed {
+                return Err(err);
+            }
+            claim_guard.cleanup().await;
+            return Err(err);
+        }
+
+        let exec_res = async {
+            let (sandbox_name, pod_ip) = self.wait_for_claim_pod_ip(&claim_name).await?;
+            let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
+
+            let step_json = serde_json::to_string(step)
+                .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
+
+            let execute_timeout =
+                compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
+            let mut client = self
+                .connect_ephemeral_worker(&pod_ip, execute_timeout)
+                .await?;
+            let mut rpc_req = with_bearer_auth(
+                pb::ExecuteRemoteStepRequest {
+                    run_id: ws_token.clone(),
+                    workspace_token: ws_token,
+                    control_plane_endpoint: self.cfg.control_plane_advertise_url.clone(),
+                    files,
+                    step_spec_json: step_json,
+                },
+                self.cfg.worker_auth_token.as_deref(),
+            )
+            .map_err(|e| RunnerError::Remote(e.to_string()))?;
+            rpc_req.set_timeout(execute_timeout);
+            let resp = client
+                .execute_remote_step(rpc_req)
+                .await
+                .map_err(|e| RunnerError::Remote(e.message().to_string()))?
+                .into_inner();
+
+            write_back_outputs(
+                workspace_root,
+                step,
+                resp.exit_code,
+                &resp.output_files,
+                &resp.output_blobs,
+            )?;
+
+            let worker_label = if resp.worker_id.is_empty() {
+                sandbox_name
+            } else {
+                resp.worker_id
+            };
+
+            Ok::<StepExecutionOutput, RunnerError>(StepExecutionOutput {
+                exit_code: resp.exit_code,
+                stdout: resp.stdout,
+                stderr: resp.stderr,
+                duration_ms: resp.duration_ms,
+                vm_boot_ms,
+                runner_backend: self.backend_name().to_string(),
+                worker_id: Some(worker_label),
+                l1_cache_hits: resp.l1_cache_hits,
+                blobs_fetched: resp.blobs_fetched,
+            })
+        }
+        .await;
+
+        claim_guard.cleanup().await;
+        exec_res
+    }
+}

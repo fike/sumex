@@ -56,7 +56,8 @@ pub struct SumexEngine {
     pub(in crate::engine) gc_min_blob_age_secs: u64,
     pub(in crate::engine) gc_runs_max_age_secs: Option<u64>,
     pub(in crate::engine) session_attempts: Mutex<SessionAttemptsCache>,
-    pub(in crate::engine) events: std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
+    pub(in crate::engine) events:
+        std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
     pub(in crate::engine) dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
     pub(in crate::engine) active_run_semaphore: Arc<tokio::sync::Semaphore>,
     pub(in crate::engine) http_security: HttpSecurityConfig,

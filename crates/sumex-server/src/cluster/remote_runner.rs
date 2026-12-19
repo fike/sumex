@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::endpoint::{
+    DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS, DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS,
+    DEFAULT_EXECUTE_RPC_OVERHEAD, MAX_EXECUTE_RPC_TIMEOUT, MAX_GRPC_MESSAGE_BYTES,
+    PING_RPC_TIMEOUT, compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls,
+    with_bearer_auth,
+};
+use super::manifest::{build_workspace_manifest, write_back_outputs};
+use super::registry::{StepResourceDemand, WorkerRegistry};
+use crate::engine::pb;
+use anyhow::Result;
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sumex_core::{Stage, StepSpec};
+use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
+use tonic::transport::{Channel, ClientTlsConfig};
+use tracing::warn;
+use ulid::Ulid;
+
+#[derive(Default)]
+pub(super) struct ChannelCache {
+    pub(super) map:
+        HashMap<String, pb::worker_node_service_client::WorkerNodeServiceClient<Channel>>,
+    pub(super) seen_topology_version: u64,
+}
+
+pub(super) fn format_queue_timeout_error(
+    pool: &str,
+    timeout: Duration,
+    active_workers: usize,
+    queued_steps: u64,
+) -> RunnerError {
+    RunnerError::Remote(format!(
+        "step queued in pool '{pool}' timed out after {}ms ({active_workers} active workers, {queued_steps} queued steps)",
+        timeout.as_millis()
+    ))
+}
+
+/// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
+pub struct RemoteWorkerPoolRunner {
+    pub registry: Arc<WorkerRegistry>,
+    pub pool: String,
+    pub control_plane_advertise_url: String,
+    pub wait_timeout: Duration,
+    pub queue_timeout: Duration,
+    pub max_dispatch_attempts: usize,
+    pub rpc_timeout_overhead: Duration,
+    pub auth_token: Option<String>,
+    pub(super) grpc_client_tls: Option<ClientTlsConfig>,
+    pub(super) channels: tokio::sync::Mutex<ChannelCache>,
+}
+
+pub(super) fn step_allows_automatic_retry(step: &StepSpec) -> bool {
+    step.stage == Stage::PrePr
+}
+
+pub(super) enum DispatchFailure {
+    RetryablePeer(RunnerError),
+    UnretryablePeer(RunnerError),
+    Fatal(RunnerError),
+}
+
+impl RemoteWorkerPoolRunner {
+    pub fn new(
+        registry: Arc<WorkerRegistry>,
+        pool: impl Into<String>,
+        control_plane_advertise_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            registry,
+            pool: pool.into(),
+            control_plane_advertise_url: control_plane_advertise_url.into(),
+            wait_timeout: Duration::from_secs(DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS),
+            queue_timeout: Duration::from_secs(DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS),
+            max_dispatch_attempts: 3,
+            rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
+            auth_token: None,
+            grpc_client_tls: None,
+            channels: tokio::sync::Mutex::new(ChannelCache::default()),
+        }
+    }
+
+    pub fn with_no_worker_timeout(mut self, timeout: Duration) -> Self {
+        self.wait_timeout = timeout;
+        self
+    }
+
+    pub fn with_queue_timeout(mut self, timeout: Duration) -> Self {
+        self.queue_timeout = timeout;
+        self
+    }
+
+    pub(super) fn total_queue_timeout_error(&self) -> RunnerError {
+        let active = self.registry.active_worker_count(&self.pool);
+        let queued = self.registry.snapshot().queued_steps;
+        format_queue_timeout_error(&self.pool, self.queue_timeout, active, queued)
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
+        self.grpc_client_tls = client_tls;
+        self
+    }
+
+    pub(super) async fn evict_channel(&self, endpoint: &str) {
+        self.channels.lock().await.map.remove(endpoint);
+    }
+
+    pub(super) async fn prune_stale_channels(&self) {
+        let ver = self.registry.topology_version();
+        let mut cache = self.channels.lock().await;
+        if cache.seen_topology_version != ver {
+            let active = self.registry.active_endpoints();
+            cache.map.retain(|ep, _| active.contains(ep));
+            cache.seen_topology_version = self.registry.topology_version();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn cached_channel_endpoints(&self) -> std::collections::HashSet<String> {
+        self.channels.lock().await.map.keys().cloned().collect()
+    }
+
+    pub(super) async fn connect_worker_client(
+        &self,
+        endpoint: &str,
+    ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
+        let channel = configure_grpc_endpoint_with_tls(
+            endpoint,
+            MAX_EXECUTE_RPC_TIMEOUT,
+            self.grpc_client_tls.as_ref(),
+        )
+        .map_err(|e| RunnerError::Remote(format!("invalid worker endpoint '{endpoint}': {e}")))?
+        .connect()
+        .await
+        .map_err(|e| RunnerError::Remote(format!("connect worker '{endpoint}': {e}")))?;
+        Ok(
+            pb::worker_node_service_client::WorkerNodeServiceClient::new(channel)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        )
+    }
+
+    pub(super) async fn dispatch_once_or_recover_stale(
+        &self,
+        endpoint: &str,
+        req: &pb::ExecuteRemoteStepRequest,
+        execute_timeout: Duration,
+        allow_post_dispatch_retry: bool,
+    ) -> Result<pb::ExecuteRemoteStepResponse, DispatchFailure> {
+        let mut client = match self.get_worker_client(endpoint).await {
+            Ok(c) => c,
+            Err(err) => {
+                self.evict_channel(endpoint).await;
+                return Err(DispatchFailure::RetryablePeer(err));
+            }
+        };
+
+        let mut first_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
+            .map_err(|e| DispatchFailure::Fatal(RunnerError::Remote(e.to_string())))?;
+        first_req.set_timeout(execute_timeout);
+        match client.execute_remote_step(first_req).await {
+            Ok(resp) => Ok(resp.into_inner()),
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                self.evict_channel(endpoint).await;
+                if status.message().contains("is draining") {
+                    return Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
+                        status.message().to_string(),
+                    )));
+                }
+                if !allow_post_dispatch_retry {
+                    return Err(DispatchFailure::UnretryablePeer(RunnerError::Remote(
+                        status.message().to_string(),
+                    )));
+                }
+                if let Ok(mut fresh) = self.connect_worker_client(endpoint).await
+                    && let Ok(mut ping_req) =
+                        with_bearer_auth(pb::WorkerPingRequest {}, self.auth_token.as_deref())
+                    && {
+                        ping_req.set_timeout(PING_RPC_TIMEOUT);
+                        true
+                    }
+                    && let Ok(ping) = fresh.ping(ping_req).await
+                    && ping.get_ref().ready
+                {
+                    let mut retry_req = with_bearer_auth(req.clone(), self.auth_token.as_deref())
+                        .map_err(|e| {
+                        DispatchFailure::Fatal(RunnerError::Remote(e.to_string()))
+                    })?;
+                    retry_req.set_timeout(execute_timeout);
+                    match fresh.execute_remote_step(retry_req).await {
+                        Ok(r) => {
+                            let ver = self.registry.topology_version();
+                            let mut cache = self.channels.lock().await;
+                            cache.map.insert(endpoint.to_string(), fresh);
+                            cache.seen_topology_version = ver;
+                            return Ok(r.into_inner());
+                        }
+                        Err(s) if s.code() == tonic::Code::Unavailable => {
+                            self.evict_channel(endpoint).await;
+                            return Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
+                                s.message().to_string(),
+                            )));
+                        }
+                        Err(s) => {
+                            self.evict_channel(endpoint).await;
+                            return Err(DispatchFailure::Fatal(RunnerError::Remote(
+                                s.message().to_string(),
+                            )));
+                        }
+                    }
+                }
+                Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
+                    status.message().to_string(),
+                )))
+            }
+            Err(status) => {
+                self.evict_channel(endpoint).await;
+                Err(DispatchFailure::Fatal(RunnerError::Remote(
+                    status.message().to_string(),
+                )))
+            }
+        }
+    }
+
+    pub(super) async fn get_worker_client(
+        &self,
+        endpoint: &str,
+    ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
+        self.prune_stale_channels().await;
+        {
+            let guard = self.channels.lock().await;
+            if let Some(c) = guard.map.get(endpoint) {
+                return Ok(c.clone());
+            }
+        }
+        let client = self.connect_worker_client(endpoint).await?;
+        let mut guard = self.channels.lock().await;
+        guard.map.insert(endpoint.to_string(), client.clone());
+        Ok(client)
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for RemoteWorkerPoolRunner {
+    fn backend_name(&self) -> &'static str {
+        "remote_worker_pool"
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
+        let ws_token = format!("ws_{}", Ulid::generate());
+        let _ws_guard =
+            self.registry
+                .register_workspace_confined(ws_token.clone(), workspace_root, by_hash);
+
+        let step_json = serde_json::to_string(step)
+            .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
+
+        let req = pb::ExecuteRemoteStepRequest {
+            run_id: ws_token.clone(),
+            workspace_token: ws_token,
+            control_plane_endpoint: self.control_plane_advertise_url.clone(),
+            files,
+            step_spec_json: step_json,
+        };
+
+        let allow_post_dispatch_retry = step_allows_automatic_retry(step);
+        let demand = StepResourceDemand::from_step(step);
+        let execute_timeout =
+            compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
+        let max_attempts = self.max_dispatch_attempts.max(1);
+        let mut resp = None;
+        let mut queue_elapsed = Duration::ZERO;
+        for attempt in 1..=max_attempts {
+            let is_last = attempt >= max_attempts;
+            let remaining_queue_wait = self.queue_timeout.saturating_sub(queue_elapsed);
+            if remaining_queue_wait.is_zero() {
+                return Err(self.total_queue_timeout_error());
+            }
+            let q_start = Instant::now();
+            let lease = match self
+                .registry
+                .acquire_worker_resources_queued_bounded(
+                    &self.pool,
+                    &ctx.repo_id,
+                    demand,
+                    self.wait_timeout,
+                    Some(remaining_queue_wait),
+                )
+                .await
+            {
+                Ok(lease) => {
+                    queue_elapsed = queue_elapsed.saturating_add(q_start.elapsed());
+                    lease
+                }
+                Err(err) => {
+                    if attempt > 1
+                        && queue_elapsed > Duration::ZERO
+                        && err.to_string().contains("step queued in pool")
+                    {
+                        return Err(self.total_queue_timeout_error());
+                    }
+                    return Err(err);
+                }
+            };
+            self.prune_stale_channels().await;
+            match self
+                .dispatch_once_or_recover_stale(
+                    &lease.endpoint,
+                    &req,
+                    execute_timeout,
+                    allow_post_dispatch_retry,
+                )
+                .await
+            {
+                Ok(ok) => {
+                    resp = Some(ok);
+                    break;
+                }
+                Err(DispatchFailure::Fatal(err)) => return Err(err),
+                Err(DispatchFailure::UnretryablePeer(err)) => {
+                    let failed_wid = lease.worker_id.clone();
+                    let failed_gen = lease.generation;
+                    let failed_ep = lease.endpoint.clone();
+                    self.evict_channel(&failed_ep).await;
+                    self.registry
+                        .deregister_worker_if_generation(&failed_wid, failed_gen);
+                    drop(lease);
+                    return Err(err);
+                }
+                Err(DispatchFailure::RetryablePeer(err)) => {
+                    let failed_wid = lease.worker_id.clone();
+                    let failed_gen = lease.generation;
+                    let failed_ep = lease.endpoint.clone();
+                    self.evict_channel(&failed_ep).await;
+                    self.registry
+                        .deregister_worker_if_generation(&failed_wid, failed_gen);
+                    drop(lease);
+                    if is_last {
+                        return Err(err);
+                    }
+                    warn!(
+                        attempt,
+                        worker_id = %failed_wid,
+                        pool = %self.pool,
+                        "worker unavailable or draining; retrying step on peer worker"
+                    );
+                }
+            }
+        }
+        let resp = resp.ok_or_else(|| RunnerError::Remote("worker dispatch exhausted".into()))?;
+
+        write_back_outputs(
+            workspace_root,
+            step,
+            resp.exit_code,
+            &resp.output_files,
+            &resp.output_blobs,
+        )?;
+
+        Ok(StepExecutionOutput {
+            exit_code: resp.exit_code,
+            stdout: resp.stdout,
+            stderr: resp.stderr,
+            duration_ms: resp.duration_ms,
+            vm_boot_ms: resp.vm_boot_ms,
+            runner_backend: resp.runner_backend,
+            worker_id: Some(resp.worker_id),
+            l1_cache_hits: resp.l1_cache_hits,
+            blobs_fetched: resp.blobs_fetched,
+        })
+    }
+}

@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use sumex_core::{Sha256Digest, WorkspaceRelPath};
+use sumex_runner::RunnerError;
+use tonic::Status;
+use tracing::warn;
+use ulid::Ulid;
+use walkdir::WalkDir;
+
+pub(super) const SYMLINK_UNIX_MODE: u32 = 0o120000;
+
+/// Validates and normalizes a workspace-relative path, rejecting traversal or absolute paths.
+pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf, RunnerError> {
+    WorkspaceRelPath::parse(raw)
+        .map(WorkspaceRelPath::into_path_buf)
+        .map_err(|e| RunnerError::Remote(e.to_string()))
+}
+
+/// Validates that a symlink's target is non-empty, relative, and lexically confined within `workspace_root`.
+pub fn sanitize_symlink_target(
+    link_rel_path: &Path,
+    raw_target: &str,
+) -> Result<PathBuf, RunnerError> {
+    if raw_target.is_empty() || raw_target.contains('\0') {
+        return Err(RunnerError::Remote(format!(
+            "invalid symlink target '{raw_target}' for '{}'",
+            link_rel_path.display()
+        )));
+    }
+    let mut depth: usize = link_rel_path
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    for comp in Path::new(raw_target).components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return Err(RunnerError::Remote(format!(
+                        "symlink target '{raw_target}' for '{}' escapes workspace root",
+                        link_rel_path.display()
+                    )));
+                };
+                depth = next;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(RunnerError::Remote(format!(
+                    "absolute symlink target '{raw_target}' not permitted for '{}'",
+                    link_rel_path.display()
+                )));
+            }
+        }
+    }
+    Ok(PathBuf::from(raw_target))
+}
+
+pub(super) const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Validates the manifest-level symlink graph across all relative symlinks before materialization,
+/// following chained symlink hops up to `MAX_SYMLINK_HOPS` (40) and rejecting cycles or any chain
+/// whose resolved depth drops below workspace root `0`.
+pub fn validate_workspace_symlink_graph(
+    symlinks: &HashMap<PathBuf, PathBuf>,
+) -> Result<(), RunnerError> {
+    for link_rel in symlinks.keys() {
+        let Some(initial_target) = symlinks.get(link_rel) else {
+            continue;
+        };
+        let mut cur: Vec<std::ffi::OsString> = link_rel
+            .parent()
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(seg) => Some(seg.to_os_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut pending: VecDeque<Component<'_>> = initial_target.components().collect();
+        let mut hops = 1usize;
+
+        while let Some(comp) = pending.pop_front() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur.pop().is_none() {
+                        return Err(RunnerError::Remote(format!(
+                            "chained symlink '{}' escapes workspace root",
+                            link_rel.display()
+                        )));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(RunnerError::Remote(format!(
+                        "symlink '{}' resolves to absolute path",
+                        link_rel.display()
+                    )));
+                }
+                Component::Normal(seg) => {
+                    cur.push(seg.to_os_string());
+                    let cur_path: PathBuf = cur.iter().collect();
+                    if let Some(next_target) = symlinks.get(&cur_path) {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(RunnerError::Remote(format!(
+                                "symlink loop or excessive chain depth (> {MAX_SYMLINK_HOPS}) resolving '{}'",
+                                link_rel.display()
+                            )));
+                        }
+                        cur.pop();
+                        for c in next_target.components().rev() {
+                            pending.push_front(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_no_symlink_ancestors(ws_root: &Path, rel: &Path) -> Result<(), RunnerError> {
+    let mut cur = ws_root.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(RunnerError::Remote(format!(
+                        "refusing to traverse symlink parent component '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn strip_sha256_prefix(digest: &str) -> &str {
+    digest.strip_prefix("sha256:").unwrap_or(digest)
+}
+
+/// Worker-local content-addressable store avoiding repeated transfers across incremental runs.
+pub struct L1CasStore {
+    pub(super) root_dir: PathBuf,
+    pub(super) objects_dir: PathBuf,
+    pub(super) objects_cap_dir: cap_std::fs::Dir,
+    pub(super) blob_count: AtomicU64,
+    publish_lock: std::sync::Mutex<()>,
+}
+
+impl L1CasStore {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root_dir = root.as_ref().to_path_buf();
+        let objects_dir = root_dir.join("l1-cas").join("objects");
+        std::fs::create_dir_all(&objects_dir)?;
+        let objects_cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(&objects_dir, cap_std::ambient_authority())
+                .with_context(|| format!("open L1 CAS objects dir {}", objects_dir.display()))?;
+        let count = WalkDir::new(&objects_dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                e.file_type().is_file() && !e.file_name().to_string_lossy().contains(".tmp.")
+            })
+            .count() as u64;
+        Ok(Self {
+            root_dir,
+            objects_dir,
+            objects_cap_dir,
+            blob_count: AtomicU64::new(count),
+            publish_lock: std::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn workspaces_dir(&self) -> PathBuf {
+        self.root_dir.join("workspaces")
+    }
+
+    pub fn blob_count(&self) -> u64 {
+        self.blob_count.load(Ordering::Relaxed)
+    }
+
+    /// Reaps orphaned `workspaces/step-*` directories and `l1-cas/objects/**.tmp.*` files older than `min_age`.
+    /// Never follows symlinks. Returns `(swept_workspaces, swept_tmp_files)`.
+    pub fn sweep_stale_artifacts(&self, min_age: Duration) -> (usize, usize) {
+        let mut swept_ws = 0usize;
+        let ws_dir = self.workspaces_dir();
+        if let Ok(entries) = std::fs::read_dir(&ws_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("step-") {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_dir() {
+                    continue;
+                }
+                let is_old = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age >= min_age);
+                if is_old && std::fs::remove_dir_all(&path).is_ok() {
+                    swept_ws = swept_ws.saturating_add(1);
+                }
+            }
+        }
+
+        let mut swept_tmp = 0usize;
+        if let Ok(shards) = std::fs::read_dir(&self.objects_dir) {
+            for shard in shards.flatten() {
+                let shard_path = shard.path();
+                let Ok(smeta) = std::fs::symlink_metadata(&shard_path) else {
+                    continue;
+                };
+                if !smeta.file_type().is_dir() {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(&shard_path) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    if !file.file_name().to_string_lossy().contains(".tmp.") {
+                        continue;
+                    }
+                    let fpath = file.path();
+                    let Ok(fmeta) = std::fs::symlink_metadata(&fpath) else {
+                        continue;
+                    };
+                    if !fmeta.file_type().is_file() {
+                        continue;
+                    }
+                    let is_old = fmeta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age >= min_age);
+                    if is_old && std::fs::remove_file(&fpath).is_ok() {
+                        swept_tmp = swept_tmp.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        (swept_ws, swept_tmp)
+    }
+
+    pub(super) fn normalize_digest(digest: &str) -> Result<Sha256Digest, RunnerError> {
+        Sha256Digest::parse(digest).map_err(|e| RunnerError::Remote(e.to_string()))
+    }
+
+    pub fn object_path(&self, digest: &str) -> Result<PathBuf, RunnerError> {
+        let parsed = Self::normalize_digest(digest)?;
+        Ok(self.objects_dir.join(parsed.relative_object_path()))
+    }
+
+    pub fn has(&self, digest: &str) -> Result<bool, RunnerError> {
+        let parsed = Self::normalize_digest(digest)?;
+        Ok(self.objects_cap_dir.exists(parsed.relative_object_path()))
+    }
+
+    pub fn get(&self, digest: &str) -> Result<Vec<u8>, RunnerError> {
+        let expected = Self::normalize_digest(digest)?;
+        let bytes = self.objects_cap_dir.read(expected.relative_object_path())?;
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if actual != expected.hex() {
+            return Err(RunnerError::Remote(format!(
+                "CAS digest mismatch: expected {}, got {actual}",
+                expected.hex()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    pub fn put_verified(&self, expected_digest: &str, data: &[u8]) -> Result<(), RunnerError> {
+        let expected = Self::normalize_digest(expected_digest)?;
+        let actual = hex::encode(Sha256::digest(data));
+        if actual != expected.hex() {
+            return Err(RunnerError::Remote(format!(
+                "CAS digest mismatch: expected {}, got {actual}",
+                expected.hex()
+            )));
+        }
+        let rel_path = expected.relative_object_path();
+        if self.objects_cap_dir.exists(&rel_path) {
+            return Ok(());
+        }
+        self.objects_cap_dir
+            .create_dir_all(expected.shard_prefix())?;
+        let tmp_rel = PathBuf::from(expected.shard_prefix()).join(format!(
+            "{}.tmp.{}",
+            expected.hex(),
+            Ulid::generate()
+        ));
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut tmp_file = self.objects_cap_dir.open_with(&tmp_rel, &opts)?;
+        let write_res = (|| -> std::io::Result<()> {
+            tmp_file.write_all(data)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let std_file = tmp_file.into_std();
+                std_file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+                std_file.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            {
+                tmp_file.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+            return Err(err.into());
+        }
+        let shard_dir = self.objects_dir.join(expected.shard_prefix());
+        match self
+            .objects_cap_dir
+            .hard_link(&tmp_rel, &self.objects_cap_dir, &rel_path)
+        {
+            Ok(()) => {
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                if let Ok(dir) = std::fs::File::open(&shard_dir) {
+                    let _ = dir.sync_all();
+                }
+                self.blob_count.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                let _publish_guard = self
+                    .publish_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let existed = self.objects_cap_dir.exists(&rel_path);
+                if self
+                    .objects_cap_dir
+                    .rename(&tmp_rel, &self.objects_cap_dir, &rel_path)
+                    .is_err()
+                    && !self.objects_cap_dir.exists(&rel_path)
+                {
+                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                    return Err(RunnerError::Remote(format!(
+                        "failed persisting L1 CAS blob {}",
+                        expected.hex()
+                    )));
+                }
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                if let Ok(dir) = std::fs::File::open(&shard_dir) {
+                    let _ = dir.sync_all();
+                }
+                if !existed {
+                    self.blob_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(err) => {
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                if !self.objects_cap_dir.exists(&rel_path) {
+                    return Err(RunnerError::Remote(format!(
+                        "failed persisting L1 CAS blob {}: {err}",
+                        expected.hex()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) fn read_verified_blob_confined(
+    ws_root: Option<PathBuf>,
+    path: PathBuf,
+    expected_hex: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Status> {
+    use std::io::Read as _;
+
+    let (base_dir, rel_path) = if let Some(root) = ws_root {
+        let rel_str = path.to_string_lossy();
+        let rel = sanitize_rel_path(&rel_str)
+            .map_err(|_| Status::permission_denied("unsafe workspace path in FetchBlobs"))?;
+        (root, rel)
+    } else {
+        let Some(parent) = path.parent() else {
+            return Err(Status::permission_denied(
+                "invalid blob path parent in FetchBlobs",
+            ));
+        };
+        let Some(name) = path.file_name() else {
+            return Err(Status::permission_denied(
+                "invalid blob filename in FetchBlobs",
+            ));
+        };
+        (parent.to_path_buf(), PathBuf::from(name))
+    };
+
+    let cap_dir = match cap_std::fs::Dir::open_ambient_dir(&base_dir, cap_std::ambient_authority())
+    {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(Status::permission_denied(
+                "workspace directory unavailable for FetchBlobs",
+            ));
+        }
+    };
+    let meta = match cap_dir.symlink_metadata(&rel_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(Status::permission_denied(
+                "refusing to escape workspace in FetchBlobs",
+            ));
+        }
+        Err(_) => return Ok(None),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(Status::permission_denied(
+            "refusing to read symlink or non-regular file in FetchBlobs",
+        ));
+    }
+
+    let file = match cap_dir.open(&rel_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(Status::permission_denied(
+                "refusing to follow symlink or escape workspace in FetchBlobs",
+            ));
+        }
+    };
+    let file_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if !file_meta.is_file() {
+        return Err(Status::permission_denied(
+            "refusing to read non-regular file in FetchBlobs",
+        ));
+    }
+    let file_len = file_meta.len();
+    if file_len > max_bytes as u64 {
+        return Err(Status::resource_exhausted(format!(
+            "blob '{expected_hex}' ({file_len} bytes) exceeds unary FetchBlobs limit"
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity((file_len as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Status::internal("failed reading confined workspace blob"))?;
+    if bytes.len() > max_bytes {
+        return Err(Status::resource_exhausted(format!(
+            "blob '{expected_hex}' ({} bytes) exceeds unary FetchBlobs limit",
+            bytes.len()
+        )));
+    }
+
+    let actual_hex = hex::encode(Sha256::digest(&bytes));
+    if actual_hex != expected_hex {
+        warn!(
+            expected = expected_hex,
+            actual = %actual_hex,
+            "workspace blob content drifted before FetchBlobs; falling back to immutable CAS"
+        );
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
