@@ -140,6 +140,14 @@ struct Args {
     #[arg(long, env = "SUMEX_EVAL_API_KEY")]
     eval_api_key: Option<String>,
 
+    /// Additional allowed `evalStep` `model_profile` identifiers (repeatable or comma-separated; defaults to `--eval-model` only)
+    #[arg(
+        long = "eval-allowed-model",
+        env = "SUMEX_EVAL_ALLOWED_MODELS",
+        value_delimiter = ','
+    )]
+    eval_allowed_models: Vec<String>,
+
     /// GitHub repositories to monitor via outbound ETag polling (repeatable, e.g. `fike/uirapia`)
     #[arg(
         long = "github-repo",
@@ -532,6 +540,23 @@ fn build_optional_k8s_runner(
     )
 }
 
+fn build_optional_eval_client(args: &Args) -> Result<Option<EvalClient>> {
+    let Some(base_url) = &args.eval_endpoint else {
+        return Ok(None);
+    };
+    let eval_cfg = EvalConfig {
+        base_url: base_url.clone(),
+        model: args.eval_model.clone(),
+        api_key: args.eval_api_key.clone(),
+        allowed_models: args.eval_allowed_models.clone(),
+    };
+    sumex_distill::validate_eval_config(&eval_cfg)?;
+    Ok(Some(EvalClient::try_with_timeout(
+        eval_cfg,
+        Duration::from_secs(60),
+    )?))
+}
+
 fn build_secret_vault(args: &Args) -> Result<SecretVault> {
     let mut secrets = SecretVault::load(args.secrets_file.as_deref())?;
     for (name, opt_val) in [
@@ -763,14 +788,7 @@ async fn main() -> Result<()> {
     let secrets = build_secret_vault(&args)?;
     let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
 
-    let eval_client = args.eval_endpoint.as_ref().map(|base_url| {
-        EvalClient::new(EvalConfig {
-            base_url: base_url.clone(),
-            model: args.eval_model.clone(),
-            api_key: args.eval_api_key.clone(),
-            allowed_models: vec![],
-        })
-    });
+    let eval_client = build_optional_eval_client(&args)?;
 
     let cluster_enabled = should_expose_worker_registry(&args.runner);
     let worker_registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
@@ -1675,5 +1693,36 @@ mod tests {
         let scrubbed = vault.redact_str(&format!("leak={file_val}"));
         assert!(!scrubbed.contains(&file_val), "vault missed k8s_token_file");
         assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
+    }
+
+    #[test]
+    fn issue_205_parses_eval_allowed_models_and_validates_eval_endpoint_at_startup() {
+        let args = Args::parse_from([
+            "sumex-server",
+            "--eval-endpoint",
+            "https://eval.example.com/v1",
+            "--eval-model",
+            "primary-judge",
+            "--eval-allowed-model",
+            "fast-judge,audit-judge",
+            "--eval-allowed-model",
+            "extra-judge",
+        ]);
+        assert_eq!(
+            args.eval_allowed_models,
+            vec!["fast-judge", "audit-judge", "extra-judge"]
+        );
+        assert!(build_optional_eval_client(&args).unwrap().is_some());
+
+        let mut bad_args = Args::parse_from([
+            "sumex-server",
+            "--eval-endpoint",
+            "http://eval.example.com/v1",
+        ]);
+        bad_args.eval_api_key = Some(format!("ek_{}", "s".repeat(16)));
+        assert!(build_optional_eval_client(&bad_args).is_err());
+
+        let empty_args = Args::parse_from(["sumex-server"]);
+        assert!(build_optional_eval_client(&empty_args).unwrap().is_none());
     }
 }

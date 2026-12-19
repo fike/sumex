@@ -1234,10 +1234,8 @@ impl SumexEngine {
                     let passed = exec.exit_code == 0;
                     let mut distilled_opt: Option<DistilledDiagnostics> = None;
                     let mut distilled_json: Option<String> = None;
-                    let should_distill = !passed
-                        || step.distiller == sumex_core::DistillerKind::Sarif
-                        || (step.distiller == sumex_core::DistillerKind::Auto
-                            && sumex_distill::is_sarif_payload(&clean_stdout, &clean_stderr));
+                    let should_distill =
+                        !passed || step.distiller == sumex_core::DistillerKind::Sarif;
 
                     if should_distill {
                         let diag_ws =
@@ -1432,42 +1430,66 @@ impl SumexEngine {
 
         // 3. Optional LLM-as-a-Judge Evals (OpenAI-compatible endpoint)
         let mut eval_verdicts = Vec::new();
-        if !any_failed
-            && !dag.evals.is_empty()
-            && let Some(eval_client) = &self.eval_client
-        {
-            let raw_summary_json = serde_json::to_string(&step_results).unwrap_or_default();
-            let redacted_summary_json = self.redact_str(&raw_summary_json);
-            let redacted_diff = self.redact_str(&sub.unified_diff);
-            for eval_spec in &dag.evals {
-                if !eval_should_run(eval_spec, &dag, &sub, &passed_steps) {
-                    continue;
+        if !any_failed && !dag.evals.is_empty() {
+            if let Some(eval_client) = &self.eval_client {
+                let raw_summary_json = serde_json::to_string(&step_results).unwrap_or_default();
+                let redacted_summary_json = self.redact_str(&raw_summary_json);
+                let redacted_diff = self.redact_str(&sub.unified_diff);
+                for eval_spec in &dag.evals {
+                    if !eval_should_run(eval_spec, &dag, &sub, &passed_steps) {
+                        continue;
+                    }
+                    let mut redacted_spec = eval_spec.clone();
+                    redacted_spec.rubric = self.redact_str(&eval_spec.rubric);
+                    match eval_client
+                        .run_eval(&redacted_spec, &redacted_diff, &redacted_summary_json)
+                        .await
+                    {
+                        Ok(mut verdict) => {
+                            verdict.reasoning = self.redact_str(&verdict.reasoning);
+                            if eval_spec.blocking && !verdict.passed {
+                                any_failed = true;
+                            }
+                            eval_verdicts.push(verdict);
+                        }
+                        Err(e) => {
+                            let redacted_err = self.redact_str(&format!("eval error: {e}"));
+                            warn!(eval_id = %eval_spec.id, error = %redacted_err, "LLM-as-a-Judge eval failed");
+                            if eval_spec.blocking {
+                                any_failed = true;
+                            }
+                            eval_verdicts.push(EvalVerdict {
+                                eval_id: eval_spec.id.clone(),
+                                model: eval_client.model().to_string(),
+                                passed: false,
+                                score: 0.0,
+                                reasoning: redacted_err,
+                            });
+                        }
+                    }
                 }
-                match eval_client
-                    .run_eval(eval_spec, &redacted_diff, &redacted_summary_json)
-                    .await
-                {
-                    Ok(mut verdict) => {
-                        verdict.reasoning = self.redact_str(&verdict.reasoning);
-                        if eval_spec.blocking && !verdict.passed {
-                            any_failed = true;
-                        }
-                        eval_verdicts.push(verdict);
+            } else {
+                for eval_spec in &dag.evals {
+                    if !eval_should_run(eval_spec, &dag, &sub, &passed_steps) {
+                        continue;
                     }
-                    Err(e) => {
-                        let redacted_err = self.redact_str(&format!("eval error: {e}"));
-                        warn!(eval_id = %eval_spec.id, error = %redacted_err, "LLM-as-a-Judge eval failed");
-                        if eval_spec.blocking {
-                            any_failed = true;
-                        }
-                        eval_verdicts.push(EvalVerdict {
-                            eval_id: eval_spec.id.clone(),
-                            model: eval_client.model().to_string(),
-                            passed: false,
-                            score: 0.0,
-                            reasoning: redacted_err,
-                        });
-                    }
+                    let reasoning = if eval_spec.blocking {
+                        any_failed = true;
+                        warn!(
+                            eval_id = %eval_spec.id,
+                            "blocking evalStep failed closed because --eval-endpoint is not configured"
+                        );
+                        "SKIPPED (unconfigured): blocking evalStep requires --eval-endpoint (SUMEX_EVAL_ENDPOINT)"
+                    } else {
+                        "SKIPPED (unconfigured): advisory evalStep skipped because --eval-endpoint (SUMEX_EVAL_ENDPOINT) is not configured"
+                    };
+                    eval_verdicts.push(EvalVerdict {
+                        eval_id: eval_spec.id.clone(),
+                        model: "unconfigured".to_string(),
+                        passed: false,
+                        score: 0.0,
+                        reasoning: reasoning.to_string(),
+                    });
                 }
             }
         }
@@ -1969,8 +1991,12 @@ fn eval_should_run(
     sub: &PatchSubmission,
     passed_steps: &std::collections::HashSet<String>,
 ) -> bool {
+    let deps_passed = eval_spec
+        .depends_on
+        .iter()
+        .all(|d| passed_steps.contains(d));
     if !sub.target_steps.is_empty() {
-        return sub.target_steps.iter().any(|t| t == &eval_spec.id);
+        return deps_passed && sub.target_steps.iter().any(|t| t == &eval_spec.id);
     }
     let stage_allowed = sub.stages.is_empty()
         || sub.stages.contains(&Stage::Eval)
@@ -1982,11 +2008,7 @@ fn eval_should_run(
                     .is_some_and(|s| sub.stages.contains(&s.stage))
             })
         };
-    stage_allowed
-        && eval_spec
-            .depends_on
-            .iter()
-            .all(|d| passed_steps.contains(d))
+    stage_allowed && deps_passed
 }
 
 pub fn run_result_to_completed_event(result: &RunResult) -> pb::RunEvent {
@@ -4000,8 +4022,8 @@ export default definePipeline({
         assert_eq!(res.steps.len(), 4);
         assert_eq!(
             res.diagnostics.len(),
-            2,
-            "expected diagnostics only for sarif-explicit and sarif-auto, got {:?}",
+            1,
+            "expected diagnostics only for explicit sarif-explicit on exit 0 (not distiller: auto), got {:?}",
             res.diagnostics
         );
 
@@ -4021,18 +4043,14 @@ export default definePipeline({
                 .is_some_and(|c| c.snippet.contains("eval(x)"))
         );
         assert_eq!(pkg_rep.diagnostics[1].severity, "notice");
-
-        let auto_rep = res
-            .diagnostics
-            .iter()
-            .find(|r| r.step_id == "sarif-auto")
-            .unwrap();
-        assert_eq!(auto_rep.workdir, None);
-        assert_eq!(auto_rep.diagnostics.len(), 1);
+        assert!(
+            res.diagnostics.iter().all(|r| r.step_id != "sarif-auto"),
+            "distiller: auto must not auto-detect SARIF on exit 0"
+        );
 
         // Persisted run retains workdir and redacted diagnostics.
         let stored = engine.get_run(&res.run_id).await.unwrap().unwrap();
-        assert_eq!(stored.diagnostics.len(), 2);
+        assert_eq!(stored.diagnostics.len(), 1);
         assert!(
             !serde_json::to_string(&stored.diagnostics)
                 .unwrap()
@@ -4046,8 +4064,7 @@ export default definePipeline({
                 diag_steps.push(d.step_id);
             }
         }
-        diag_steps.sort();
-        assert_eq!(diag_steps, vec!["sarif-auto", "sarif-explicit"]);
+        assert_eq!(diag_steps, vec!["sarif-explicit"]);
 
         // Second run hits EXACT_CAS and replays SARIF diagnostics + DiagnosticsReady events.
         let (ev_tx2, mut ev_rx2) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
@@ -4064,7 +4081,7 @@ export default definePipeline({
             .unwrap();
         assert_eq!(res2.state, "PASSED");
         assert!(res2.steps.iter().all(|s| s.cache_hit == "EXACT_CAS"));
-        assert_eq!(res2.diagnostics.len(), 2);
+        assert_eq!(res2.diagnostics.len(), 1);
         let pkg_rep2 = res2
             .diagnostics
             .iter()
@@ -4078,8 +4095,7 @@ export default definePipeline({
                 cached_diag_steps.push(d.step_id);
             }
         }
-        cached_diag_steps.sort();
-        assert_eq!(cached_diag_steps, vec!["sarif-auto", "sarif-explicit"]);
+        assert_eq!(cached_diag_steps, vec!["sarif-explicit"]);
     }
 
     #[tokio::test]
@@ -4750,5 +4766,264 @@ export default definePipeline({{
         );
         assert_eq!(orx.recv().await.unwrap().run_id, "r1");
         assert!(orx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn issue_205_unconfigured_evals_targeted_deps_rubric_redaction_and_auto_sarif_fail() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let audit2 = AuditLog::open(dir.path().join("audit2.jsonl")).unwrap();
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+
+        // 1. Unconfigured eval_client: blocking:true fails closed, blocking:false passes with SKIPPED verdict.
+        let engine_no_eval = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let make_eval_pipeline = |blocking: bool| {
+            format!(
+                r#"import {{ definePipeline, step, evalStep }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "unconfigured-eval",
+  steps: [step("ok", {{ command: ["true"], cache_policy: "disabled" }})],
+  evals: [evalStep("gate", {{ depends_on: ["ok"], rubric: "check", blocking: {blocking} }})]
+}});"#
+            )
+        };
+        let blocked_res = engine_no_eval
+            .execute_patch(PatchSubmission {
+                repo_id: "r-block".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: make_eval_pipeline(true).into_bytes(),
+                    mode: None,
+                }],
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(blocked_res.state, "FAILED");
+        assert_eq!(blocked_res.eval_verdicts.len(), 1);
+        assert!(!blocked_res.eval_verdicts[0].passed);
+        assert_eq!(blocked_res.eval_verdicts[0].model, "unconfigured");
+        assert!(
+            blocked_res.eval_verdicts[0]
+                .reasoning
+                .contains("SKIPPED (unconfigured)")
+        );
+
+        let advisory_res = engine_no_eval
+            .execute_patch(PatchSubmission {
+                repo_id: "r-adv".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: make_eval_pipeline(false).into_bytes(),
+                    mode: None,
+                }],
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(advisory_res.state, "PASSED");
+        assert_eq!(advisory_res.eval_verdicts.len(), 1);
+        assert!(!advisory_res.eval_verdicts[0].passed);
+        assert!(
+            advisory_res.eval_verdicts[0]
+                .reasoning
+                .contains("SKIPPED (unconfigured)")
+        );
+
+        // 2. Targeted eval ID enforces depends_on.
+        let dag = sumex_core::DagSpec {
+            schema_version: "1".into(),
+            name: "d".into(),
+            steps: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "post",
+                    "stage": "post_merge",
+                    "command": ["true"]
+                }))
+                .unwrap(),
+            ],
+            evals: vec![sumex_core::EvalSpec {
+                id: "post_judge".into(),
+                depends_on: vec!["post".into()],
+                model_profile: "default-judge".into(),
+                rubric: "r".into(),
+                blocking: true,
+            }],
+            schedule: None,
+        };
+        let sub_target = PatchSubmission {
+            repo_id: "r".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: actor.clone(),
+            target_steps: vec!["post_judge".into()],
+            stages: vec![],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+        let mut passed = std::collections::HashSet::new();
+        assert!(!eval_should_run(&dag.evals[0], &dag, &sub_target, &passed));
+        passed.insert("post".into());
+        assert!(eval_should_run(&dag.evals[0], &dag, &sub_target, &passed));
+
+        // 3. eval_spec.rubric secret is redacted before reaching EvalClient.
+        let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_c = captured.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eval_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *captured_c.lock().await = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "content": r#"{"passed":true,"score":0.9,"reasoning":"ok"}"# } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let rubric_secret = format!("rubric_tok_{}", "q".repeat(20));
+        let mut vault = SecretVault::new();
+        vault.insert("RUBRIC_SECRET", &rubric_secret);
+        let engine_eval = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit2,
+            Some(EvalClient::new(sumex_distill::EvalConfig {
+                base_url: format!("http://{eval_addr}/v1"),
+                model: "judge".into(),
+                api_key: None,
+                allowed_models: vec![],
+            })),
+            vault,
+        );
+        let rubric_pipe = format!(
+            r#"import {{ definePipeline, step, evalStep }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "rubric-redact",
+  steps: [step("ok", {{ command: ["true"], cache_policy: "disabled" }})],
+  evals: [evalStep("gate", {{ rubric: "check {rubric_secret}", blocking: true }})]
+}});"#
+        );
+        let red_res = engine_eval
+            .execute_patch(PatchSubmission {
+                repo_id: "r-redact".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: rubric_pipe.into_bytes(),
+                    mode: None,
+                }],
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(red_res.state, "PASSED");
+        let sent = captured.lock().await.clone();
+        assert!(!sent.contains(&rubric_secret));
+        assert!(sent.contains("[REDACTED_BY_SUMEX]"));
+
+        // 4. distiller: auto still detects SARIF when a step fails (exit != 0).
+        let fail_sarif = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": { "driver": { "name": "auto-fail" } },
+                "results": [{
+                    "ruleId": "AF-1",
+                    "level": "error",
+                    "message": { "text": "Failing finding" }
+                }]
+            }]
+        })
+        .to_string();
+        let fail_pipe = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "auto-sarif-fail",
+  steps: [step("sast", {
+    distiller: "auto",
+    cache_policy: "disabled",
+    command: ["sh", "-c", "cat fail.sarif; exit 1"]
+  })]
+});"#;
+        let fail_res = engine_no_eval
+            .execute_patch(PatchSubmission {
+                repo_id: "r-auto-fail".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![
+                    sumex_core::FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: fail_pipe.as_bytes().to_vec(),
+                        mode: None,
+                    },
+                    sumex_core::FileDelta {
+                        path: "fail.sarif".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: fail_sarif.into_bytes(),
+                        mode: None,
+                    },
+                ],
+                actor,
+                target_steps: vec![],
+                stages: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fail_res.state, "FAILED");
+        assert_eq!(fail_res.diagnostics.len(), 1);
+        assert_eq!(
+            fail_res.diagnostics[0].diagnostics[0].code.as_deref(),
+            Some("AF-1")
+        );
     }
 }

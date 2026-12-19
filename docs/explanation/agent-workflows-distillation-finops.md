@@ -61,12 +61,11 @@ Every step selects a preset via `distiller` (or `"auto"`, which probes structure
 
 Traditional CI checks *syntax, types, and unit tests*—it cannot evaluate whether a patch adheres to an architectural guideline or avoids a subtle security anti-pattern described in prose. `evalStep(id, { depends_on, model_profile, rubric, blocking })` adds an optional **post-DAG semantic evaluation gate** after deterministic build/test steps finish.
 
-- **How it executes:** When `sumex-server` runs with `--eval-endpoint` (`SUMEX_EVAL_ENDPOINT`), `EvalClient` issues a `POST <endpoint>/chat/completions` request (`temperature: 0.0`, `10 s` connect / `60 s` request timeout, redirects disabled for SSRF—Server-Side Request Forgery—defense, `1 MiB` response cap, optional `--eval-api-key`) sending the rubric, `step_summary_json`, and `unified_diff`. If `model_profile` is blank or `"default-judge"`, it uses `--eval-model`.
-- **Blocking vs. advisory:** With `blocking: true`, a judge verdict of `passed: false` fails the overall run; otherwise the verdict is recorded under `eval_verdicts` on `GET /runs/{run_id}` and MCP `submit_patch`.
-- **Exact `v0.2.0` limits to keep in mind:**
-  1. **Silently skipped when unconfigured:** If `sumex-server` is started **without** `--eval-endpoint`, all `evals` gates (even `blocking: true`) are skipped.
-  2. **Diff truncation & `extra_files`:** `EvalClient` truncates `unified_diff` at `8000` UTF-8 bytes and does not yet forward untracked `extra_files` contents in the prompt.
-  3. **Targeted runs (`--step`):** Naming an eval ID directly in `target_steps` bypasses checking whether its `depends_on` steps passed in that run.
+- **How it executes:** When `sumex-server` runs with `--eval-endpoint` (`SUMEX_EVAL_ENDPOINT`), `EvalClient` issues a `POST <endpoint>/chat/completions` request (`temperature: 0.0`, `10 s` connect / `60 s` request timeout, redirects disabled, userinfo/query/fragment rejected, `https://` required for non-loopback hosts when `--eval-api-key` is set, `1 MiB` response cap). Prompts isolate `spec.rubric`, `step_summary_json` (capped at `16 KiB`), and `unified_diff` (capped at `8000` UTF-8 bytes) inside per-call randomized delimiters with anti-injection instructions and explicit `[TRUNCATED: ...]` markers. Blank or `"default-judge"` `model_profile` values use `--eval-model`; any other profile must be explicitly listed via `--eval-allowed-model` (`SUMEX_EVAL_ALLOWED_MODELS`). Returned verdicts require finite `score` values in `[0.0, 1.0]` (failing closed on `passed: true` with `score < 0.5`) and cap `reasoning` at `4096` bytes.
+- **Blocking vs. advisory:** With `blocking: true`, a judge verdict of `passed: false` fails the overall run; otherwise the verdict is recorded under `eval_verdicts` on `GET /runs/{run_id}` and MCP `submit_patch`. When `--eval-endpoint` is unset, `blocking: true` evals **fail closed** with an explicit `SKIPPED (unconfigured)` verdict, while advisory (`blocking: false`) evals emit `SKIPPED (unconfigured)` without failing the run.
+- **Current scope limits to keep in mind:**
+  1. **Diff truncation & `extra_files`:** `EvalClient` truncates `unified_diff` at `8000` UTF-8 bytes (with an explicit `[TRUNCATED: ...]` warning telling the judge to evaluate conservatively) and does not yet forward untracked `extra_files` contents in the prompt.
+  2. **Targeted runs (`--step`):** Naming an eval ID directly in `target_steps` still enforces that every `depends_on` step passed in that run before the eval executes.
 
 ---
 

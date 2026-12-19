@@ -67,7 +67,7 @@
   <text x="332" y="363" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">POST --eval-endpoint/chat/comp...</text>
   <text x="332" y="377" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">temp: 0.0; SSRF/redirect guard</text>
   <text x="332" y="391" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">8000 B diff cap (no extra_files)</text>
-  <text x="332" y="405" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">Skipped if --eval-endpoint unset</text>
+  <text x="332" y="405" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">Fail-closed blocking if unset</text>
   <rect x="612" y="114" width="316" height="114" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
   <text x="624" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">sumex-distill (&gt;80%–98% Smaller)</text>
   <text x="624" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">cargo (rustc; panics-&gt;tail), tsc, pytest,</text>
