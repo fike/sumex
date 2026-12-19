@@ -204,6 +204,8 @@ pub struct SumexEngine {
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
     pub metrics: Arc<MetricsRegistry>,
     gc_max_age_secs: u64,
+    gc_min_blob_age_secs: u64,
+    gc_runs_max_age_secs: Option<u64>,
     session_attempts: Mutex<SessionAttemptsCache>,
     events: std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
     dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
@@ -213,6 +215,15 @@ pub struct SumexEngine {
 }
 
 const MAX_CONCURRENT_DSL_EVALS: usize = 4;
+const DEFAULT_GC_RUNS_MAX_AGE_SECS: u64 = 2_592_000;
+
+fn resolve_action_platform() -> String {
+    let base = sumex_core::default_action_platform();
+    match std::env::var("SUMEX_TOOLCHAIN_DIGEST") {
+        Ok(digest) if !digest.trim().is_empty() => format!("{base}:{}", digest.trim()),
+        _ => base,
+    }
+}
 
 impl SumexEngine {
     pub fn new(
@@ -251,6 +262,8 @@ impl SumexEngine {
             worker_registry: None,
             metrics: Arc::new(MetricsRegistry::new()),
             gc_max_age_secs: 7 * 24 * 3600,
+            gc_min_blob_age_secs: sumex_core::DEFAULT_GC_MIN_BLOB_AGE_SECS,
+            gc_runs_max_age_secs: Some(DEFAULT_GC_RUNS_MAX_AGE_SECS),
             session_attempts: Mutex::new(SessionAttemptsCache::default()),
             events: std::sync::RwLock::new(HashMap::new()),
             dsl_eval_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DSL_EVALS)),
@@ -279,11 +292,46 @@ impl SumexEngine {
         self.gc_max_age_secs
     }
 
+    pub fn with_gc_min_blob_age_secs(mut self, min_blob_age_secs: u64) -> Self {
+        self.gc_min_blob_age_secs = min_blob_age_secs;
+        self
+    }
+
+    pub fn gc_min_blob_age_secs(&self) -> u64 {
+        self.gc_min_blob_age_secs
+    }
+
+    pub fn with_gc_runs_max_age_secs(mut self, runs_max_age_secs: Option<u64>) -> Self {
+        self.gc_runs_max_age_secs = runs_max_age_secs;
+        self
+    }
+
+    pub fn gc_runs_max_age_secs(&self) -> Option<u64> {
+        self.gc_runs_max_age_secs
+    }
+
+    /// Returns the most recently cached non-converged attempt number for `session_id`, if fresh.
+    pub async fn cached_session_attempt(&self, session_id: &str) -> Option<u64> {
+        self.session_attempts.lock().await.get_attempt(
+            session_id,
+            unix_now_ms(),
+            SESSION_ATTEMPTS_TTL_MS,
+        )
+    }
+
     /// Runs one CAS & action cache garbage collection pass.
     pub async fn run_gc_cycle(&self, max_age_secs: u64) -> Result<sumex_core::GcStats> {
-        let stats = self.cas.gc(max_age_secs).await?;
+        let stats = self
+            .cas
+            .gc_with_options(sumex_core::GcOptions {
+                max_age_secs,
+                min_blob_age_secs: self.gc_min_blob_age_secs,
+                runs_max_age_secs: self.gc_runs_max_age_secs,
+            })
+            .await?;
         info!(
             removed_cache_entries = stats.removed_cache_entries,
+            removed_runs = stats.removed_runs,
             removed_blobs = stats.removed_blobs,
             freed_bytes = stats.freed_bytes,
             "completed periodic CAS garbage collection"
@@ -719,6 +767,7 @@ impl SumexEngine {
         let mut wave_had_execution = false;
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
+        let action_platform = resolve_action_platform();
 
         for wave in waves {
             if wave_had_execution {
@@ -734,17 +783,22 @@ impl SumexEngine {
                     continue;
                 };
                 let upstream_inputs = dag.upstream_interface_inputs(&step.id);
-                let resolved_env = sumex_runner::resolve_allowlisted_env(&step);
-                let cache_command = step.cache_command_tokens();
+                let (resolved_env, static_env) = sumex_runner::resolve_action_env(&step);
                 let key_inputs = sumex_core::ActionKeyInputs {
                     repo_id: &sub.repo_id,
                     step_id: &step.id,
-                    command: &cache_command,
+                    command: &step.command,
+                    commands: &step.commands,
                     workdir: &step.workdir,
                     self_inputs: &step.inputs,
                     upstream_inputs: &upstream_inputs,
                     outputs: &step.outputs,
                     env_vars: &resolved_env,
+                    static_env: &static_env,
+                    distiller: step.distiller.as_str(),
+                    isolation: step.isolation.as_str(),
+                    runner_backend: self.runner.backend_name(),
+                    platform: &action_platform,
                 };
                 let action_key = file_index.compute_scoped_action_key(&key_inputs)?;
                 let all_deps_passed = !step.depends_on.is_empty()
@@ -1345,17 +1399,8 @@ impl SumexEngine {
 
         if let Some(ref sid) = session_id {
             let now_ms = unix_now_ms();
-            let prior = {
-                let map = self.session_attempts.lock().await;
-                map.get_attempt(sid, now_ms, SESSION_ATTEMPTS_TTL_MS)
-            };
-            let prior = match prior {
-                Some(v) => v,
-                None => self.cas.count_session_runs(sid).await?,
-            };
-            let attempt_number = prior + 1;
+            let attempt_number = self.cas.upsert_run_with_attempt(&stored).await?;
             stored.attempt_number = attempt_number;
-            self.cas.upsert_run(&stored).await?;
             let mut map = self.session_attempts.lock().await;
             if result.state == "PASSED" {
                 self.convergence_loops_hist
@@ -1762,7 +1807,7 @@ mod tests {
 
         let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
         let engine = Arc::new(SumexEngine::new(
-            cas,
+            cas.clone(),
             Arc::new(LocalIsolatedRunner),
             None,
             None,
@@ -1774,11 +1819,31 @@ mod tests {
         engine.spawn_periodic_gc(0, 3600);
         engine.spawn_periodic_gc(3600, 3600);
 
-        let stats = engine.run_gc_cycle(3600).await.unwrap();
+        // Default 300s min_blob_age_secs grace preserves freshly created orphan blobs.
+        assert_eq!(engine.gc_min_blob_age_secs(), 300);
+        assert_eq!(engine.gc_runs_max_age_secs(), Some(2_592_000));
+        let graced = engine.run_gc_cycle(3600).await.unwrap();
+        assert_eq!(graced.removed_blobs, 0);
+        assert!(engine.cas.get_blob(&orphan_hash).await.is_ok());
+
+        // Explicitly disabling min_blob_age_secs prunes the unreferenced orphan while keeping live cache.
+        let audit_zero = AuditLog::open(dir.path().join("audit-zero.jsonl")).unwrap();
+        let engine_zero = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit_zero,
+            None,
+            SecretVault::new(),
+        )
+        .with_gc_min_blob_age_secs(0);
+        assert_eq!(engine_zero.gc_min_blob_age_secs(), 0);
+        let stats = engine_zero.run_gc_cycle(3600).await.unwrap();
         assert_eq!(stats.removed_cache_entries, 0);
         assert_eq!(stats.removed_blobs, 1);
-        assert!(engine.cas.get_blob(&live_hash).await.is_ok());
-        assert!(engine.cas.get_blob(&orphan_hash).await.is_err());
+        assert!(engine_zero.cas.get_blob(&live_hash).await.is_ok());
+        assert!(engine_zero.cas.get_blob(&orphan_hash).await.is_err());
     }
 
     #[tokio::test]
@@ -2356,17 +2421,24 @@ export default definePipeline({{
         let dag = evaluate_pipeline_ts(&pipeline).unwrap();
         let step = dag.step_by_id("gate").unwrap();
         let upstream_inputs = dag.upstream_interface_inputs(&step.id);
-        let resolved_env = sumex_runner::resolve_allowlisted_env(step);
+        let (resolved_env, static_env) = sumex_runner::resolve_action_env(step);
+        let action_platform = resolve_action_platform();
         let action_key = probe_index
             .compute_scoped_action_key(&sumex_core::ActionKeyInputs {
                 repo_id: "mem",
                 step_id: &step.id,
                 command: &step.command,
+                commands: &step.commands,
                 workdir: &step.workdir,
                 self_inputs: &step.inputs,
                 upstream_inputs: &upstream_inputs,
                 outputs: &step.outputs,
                 env_vars: &resolved_env,
+                static_env: &static_env,
+                distiller: step.distiller.as_str(),
+                isolation: step.isolation.as_str(),
+                runner_backend: engine.runner.backend_name(),
+                platform: &action_platform,
             })
             .unwrap();
 
@@ -3106,8 +3178,11 @@ export default definePipeline({
             Some(eval_client),
             SecretVault::new(),
         )
-        .with_gc_max_age_secs(1234);
+        .with_gc_max_age_secs(1234)
+        .with_gc_runs_max_age_secs(Some(7200));
         assert_eq!(engine.gc_max_age_secs(), 1234);
+        assert_eq!(engine.gc_runs_max_age_secs(), Some(7200));
+        assert_eq!(engine.cached_session_attempt("nonexistent").await, None);
 
         let actor = AuditActor {
             kind: "AGENT".into(),
@@ -4100,6 +4175,100 @@ export default definePipeline({
         assert!(
             err.to_string().contains("exceeds maximum allowed size"),
             "expected size limit rejection, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_201_switching_distiller_generic_to_sarif_misses_cache_and_preserves_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let sarif_payload = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"scan"}},"results":[{"ruleId":"SEC-1","level":"warning","message":{"text":"issue found"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/lib.rs"},"region":{"startLine":1}}}]}]}]}"#;
+        let make_pipeline = |distiller: &str| {
+            format!(
+                r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "sarif-cache-key",
+  steps: [
+    step("scan", {{
+      command: ["printf", "%s", '{}'],
+      distiller: "{distiller}",
+      inputs: ["src/**"],
+      cache_policy: "read_write"
+    }})
+  ]
+}});"#,
+                sarif_payload
+            )
+        };
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let make_sub = |distiller: &str| PatchSubmission {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![
+                sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: make_pipeline(distiller).into_bytes(),
+                    mode: None,
+                },
+                sumex_core::FileDelta {
+                    path: "src/lib.rs".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: b"pub fn ok() {}\n".to_vec(),
+                    mode: None,
+                },
+            ],
+            actor: actor.clone(),
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+
+        // Run 1 with distiller = "generic": passes and populates EXACT_CAS with no diagnostics.
+        let r1 = engine.execute_patch(make_sub("generic")).await.unwrap();
+        assert_eq!(r1.state, "PASSED");
+        assert_eq!(r1.steps[0].cache_hit, "NONE");
+        assert!(r1.diagnostics.is_empty());
+
+        // Run 2 with distiller = "sarif": MUST miss EXACT_CAS and emit SARIF finding!
+        let r2 = engine.execute_patch(make_sub("sarif")).await.unwrap();
+        assert_eq!(r2.state, "PASSED");
+        assert_eq!(r2.steps[0].cache_hit, "NONE");
+        assert_eq!(r2.diagnostics.len(), 1);
+        assert_eq!(r2.diagnostics[0].diagnostics.len(), 1);
+        assert_eq!(
+            r2.diagnostics[0].diagnostics[0].code.as_deref(),
+            Some("SEC-1")
+        );
+
+        // Run 3 with distiller = "sarif": hits EXACT_CAS and replays SARIF diagnostics.
+        let r3 = engine.execute_patch(make_sub("sarif")).await.unwrap();
+        assert_eq!(r3.state, "PASSED");
+        assert_eq!(r3.steps[0].cache_hit, "EXACT_CAS");
+        assert_eq!(r3.diagnostics.len(), 1);
+        assert_eq!(
+            r3.diagnostics[0].diagnostics[0].code.as_deref(),
+            Some("SEC-1")
         );
     }
 }

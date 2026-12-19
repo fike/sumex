@@ -8,8 +8,8 @@ pub mod patch;
 pub use ast::{AstLanguage, extract_public_signatures, public_api_hash};
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
 pub use cas::{
-    ActionCacheEntry, AgentFinOpsSummary, CasStore, FinOpsSummary, GcStats, RepoFinOpsSummary,
-    StoredRun,
+    ActionCacheEntry, AgentFinOpsSummary, CasStore, DEFAULT_GC_MIN_BLOB_AGE_SECS,
+    DEFAULT_MAX_BLOB_BYTES, FinOpsSummary, GcOptions, GcStats, RepoFinOpsSummary, StoredRun,
 };
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,
@@ -17,7 +17,8 @@ pub use dag::{
 };
 pub use merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue};
 pub use patch::{
-    ActionKeyInputs, BaseTreeCacheStats, CachedWorkspaceProvider, FileDelta, FileDeltaOp,
-    MaterializedBaseTree, PatchError, VirtualWorkspace, WorkspaceFileIndex, WorkspaceProvider,
-    global_workspace_provider,
+    ActionKeyInputs, BaseTreeCacheStats, CachedWorkspaceProvider, DEFAULT_MAX_OUTPUT_FILE_BYTES,
+    DEFAULT_MAX_TOTAL_OUTPUT_BYTES, FileDelta, FileDeltaOp, MaterializedBaseTree, PatchError,
+    VirtualWorkspace, WorkspaceFileIndex, WorkspaceProvider,
+    collect_declared_output_files_with_limits, default_action_platform, global_workspace_provider,
 };

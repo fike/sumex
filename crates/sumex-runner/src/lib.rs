@@ -763,11 +763,13 @@ pub(crate) fn is_denied_static_env_var(key: &str) -> bool {
     is_denied_allowlist_env_var(key) || key.chars().any(char::is_whitespace)
 }
 
-/// Resolves declared `step.env_allowlist` keys against the host environment for action-key hashing,
-/// plus deterministic sorted static `step.env` entries when present.
-/// Denied variables resolve to `None` (allowlist) or are skipped (static) so secrets never leak into cache keys.
-pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)> {
-    let mut resolved: Vec<(String, Option<String>)> = step
+/// Resolved `(env_allowlist, static_env)` pairs ready for collision-free action-key hashing.
+pub type ResolvedActionEnv = (Vec<(String, Option<String>)>, Vec<(String, String)>);
+
+/// Resolves declared `step.env_allowlist` keys against the host environment and returns
+/// `(allowlisted_env, static_env)` separately without key-prefix collisions.
+pub fn resolve_action_env(step: &StepSpec) -> ResolvedActionEnv {
+    let allowlisted: Vec<(String, Option<String>)> = step
         .env_allowlist
         .iter()
         .map(|key| {
@@ -777,10 +779,22 @@ pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)>
             (key.clone(), val)
         })
         .collect();
-    for (key, val) in &step.env {
-        if !is_denied_static_env_var(key) && !val.contains('\0') {
-            resolved.push((format!("static:{key}"), Some(val.clone())));
-        }
+    let static_env: Vec<(String, String)> = step
+        .env
+        .iter()
+        .filter(|(key, val)| !is_denied_static_env_var(key) && !val.contains('\0'))
+        .map(|(key, val)| (key.clone(), val.clone()))
+        .collect();
+    (allowlisted, static_env)
+}
+
+/// Resolves declared `step.env_allowlist` keys against the host environment for action-key hashing,
+/// plus deterministic sorted static `step.env` entries when present.
+/// Denied variables resolve to `None` (allowlist) or are skipped (static) so secrets never leak into cache keys.
+pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)> {
+    let (mut resolved, static_env) = resolve_action_env(step);
+    for (key, val) in static_env {
+        resolved.push((format!("static:{key}"), Some(val)));
     }
     resolved
 }
@@ -2221,6 +2235,16 @@ mod tests {
                     Some("/host/escape".to_string()),
                 ),
                 ("static:Z_VAR".to_string(), Some("2".to_string())),
+            ]
+        );
+        let (allow_only, static_only) = resolve_action_env(&static_step);
+        assert_eq!(allow_only, vec![("SUMEX_TEST_VAR".to_string(), None)]);
+        assert_eq!(
+            static_only,
+            vec![
+                ("A_VAR".to_string(), "1".to_string()),
+                ("CARGO_TARGET_DIR".to_string(), "/host/escape".to_string()),
+                ("Z_VAR".to_string(), "2".to_string()),
             ]
         );
 
