@@ -285,6 +285,7 @@ pub struct ClusterStatusSnapshot {
 }
 
 struct WorkspaceBlobSource {
+    workspace_root: Option<PathBuf>,
     files_by_hash: HashMap<String, PathBuf>,
 }
 
@@ -526,6 +527,37 @@ impl WorkerRegistry {
         token: String,
         files_by_hash: HashMap<String, PathBuf>,
     ) -> WorkspaceGuard {
+        self.register_workspace_inner(token, None, files_by_hash)
+    }
+
+    pub fn register_workspace_confined(
+        self: &Arc<Self>,
+        token: String,
+        workspace_root: &Path,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
+        let canon_root = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let normalized: HashMap<String, PathBuf> = files_by_hash
+            .into_iter()
+            .map(|(k, v)| {
+                let rel = v
+                    .strip_prefix(workspace_root)
+                    .or_else(|_| v.strip_prefix(&canon_root))
+                    .map(Path::to_path_buf)
+                    .unwrap_or(v);
+                (k, rel)
+            })
+            .collect();
+        self.register_workspace_inner(token, Some(canon_root), normalized)
+    }
+
+    fn register_workspace_inner(
+        self: &Arc<Self>,
+        token: String,
+        workspace_root: Option<PathBuf>,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
         let normalized: HashMap<String, PathBuf> = files_by_hash
             .into_iter()
             .map(|(k, v)| (strip_sha256_prefix(&k).to_ascii_lowercase(), v))
@@ -534,6 +566,7 @@ impl WorkerRegistry {
             guard.insert(
                 token.clone(),
                 WorkspaceBlobSource {
+                    workspace_root,
                     files_by_hash: normalized,
                 },
             );
@@ -575,7 +608,7 @@ impl WorkerRegistry {
             }
         }
 
-        let paths: Vec<(String, PathBuf)> = {
+        let (ws_root, paths): (Option<PathBuf>, Vec<(String, PathBuf)>) = {
             let guard = self
                 .active_workspaces
                 .read()
@@ -590,32 +623,28 @@ impl WorkerRegistry {
                 })?;
                 resolved.push((hex, path));
             }
-            resolved
+            (source.workspace_root.clone(), resolved)
         };
 
         let mut chunks = Vec::new();
         let mut used_bytes = 0usize;
         for (hex_digest, path) in paths {
-            if let Ok(meta) = tokio::fs::metadata(&path).await
-                && meta.is_file()
-            {
-                let file_len = meta.len();
-                if file_len > MAX_SINGLE_FETCH_BLOB_BYTES as u64 {
-                    return Err(Status::resource_exhausted(format!(
-                        "blob '{hex_digest}' ({file_len} bytes) exceeds unary FetchBlobs limit"
-                    )));
-                }
-                let est_wire_len = (file_len as usize).saturating_add(80);
-                if !chunks.is_empty()
-                    && used_bytes.saturating_add(est_wire_len) > max_response_bytes
-                {
-                    break;
-                }
-            }
+            let ws_root_clone = ws_root.clone();
+            let expected_hex = hex_digest.clone();
+            let maybe_bytes = tokio::task::spawn_blocking(move || {
+                read_verified_blob_confined(
+                    ws_root_clone,
+                    path,
+                    &expected_hex,
+                    MAX_SINGLE_FETCH_BLOB_BYTES,
+                )
+            })
+            .await
+            .map_err(|_| Status::internal("FetchBlobs read task failed"))??;
 
-            let bytes = match tokio::fs::read(&path).await {
-                Ok(data) => data,
-                Err(_) => self
+            let bytes = match maybe_bytes {
+                Some(data) => data,
+                None => self
                     .cas
                     .get_blob(&format!("sha256:{hex_digest}"))
                     .await
@@ -2863,7 +2892,9 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
-        let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
+        let _ws_guard =
+            self.registry
+                .register_workspace_confined(ws_token.clone(), workspace_root, by_hash);
 
         let step_json = serde_json::to_string(step)
             .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
@@ -3561,7 +3592,9 @@ impl SandboxRunner for K8sSandboxPoolRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
-        let _ws_guard = self.registry.register_workspace(ws_token.clone(), by_hash);
+        let _ws_guard =
+            self.registry
+                .register_workspace_confined(ws_token.clone(), workspace_root, by_hash);
 
         let claim_name = format!(
             "sumex-claim-{}",
@@ -3923,10 +3956,32 @@ impl HybridSpilloverRunner {
         ctx: &StepDispatchContext,
         permit: LocalPermitGuard,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let res = self
-            .local_runner
-            .execute_step_with_context(workspace_root, step, ctx)
-            .await;
+        let res = if self.local_runner.backend_name() == "local_isolated"
+            && self.has_remote_capacity_path()
+        {
+            let overlay = sumex_runner::OverlayMount::mount_or_copy(workspace_root)?;
+            let out = self
+                .local_runner
+                .execute_step_with_context(&overlay.merged_dir, step, ctx)
+                .await?;
+            let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
+                sumex_core::patch::collect_declared_output_files(
+                    &overlay.merged_dir,
+                    &step.outputs,
+                )?
+            } else {
+                Vec::new()
+            };
+            drop(overlay);
+            if !collected.is_empty() {
+                sumex_core::patch::write_declared_outputs(workspace_root, &collected)?;
+            }
+            Ok(out)
+        } else {
+            self.local_runner
+                .execute_step_with_context(workspace_root, step, ctx)
+                .await
+        };
         drop(permit);
         res
     }
@@ -3988,6 +4043,107 @@ impl SandboxRunner for HybridSpilloverRunner {
         self.run_local_with_permit(workspace_root, step, ctx, permit)
             .await
     }
+}
+
+fn read_verified_blob_confined(
+    ws_root: Option<PathBuf>,
+    path: PathBuf,
+    expected_hex: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, Status> {
+    use std::io::Read as _;
+
+    let (base_dir, rel_path) = if let Some(root) = ws_root {
+        let rel_str = path.to_string_lossy();
+        let rel = sanitize_rel_path(&rel_str)
+            .map_err(|_| Status::permission_denied("unsafe workspace path in FetchBlobs"))?;
+        (root, rel)
+    } else {
+        let Some(parent) = path.parent() else {
+            return Err(Status::permission_denied(
+                "invalid blob path parent in FetchBlobs",
+            ));
+        };
+        let Some(name) = path.file_name() else {
+            return Err(Status::permission_denied(
+                "invalid blob filename in FetchBlobs",
+            ));
+        };
+        (parent.to_path_buf(), PathBuf::from(name))
+    };
+
+    let cap_dir = match cap_std::fs::Dir::open_ambient_dir(&base_dir, cap_std::ambient_authority())
+    {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(Status::permission_denied(
+                "workspace directory unavailable for FetchBlobs",
+            ));
+        }
+    };
+    let meta = match cap_dir.symlink_metadata(&rel_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(Status::permission_denied(
+                "refusing to escape workspace in FetchBlobs",
+            ));
+        }
+        Err(_) => return Ok(None),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(Status::permission_denied(
+            "refusing to read symlink or non-regular file in FetchBlobs",
+        ));
+    }
+
+    let file = match cap_dir.open(&rel_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(Status::permission_denied(
+                "refusing to follow symlink or escape workspace in FetchBlobs",
+            ));
+        }
+    };
+    let file_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if !file_meta.is_file() {
+        return Err(Status::permission_denied(
+            "refusing to read non-regular file in FetchBlobs",
+        ));
+    }
+    let file_len = file_meta.len();
+    if file_len > max_bytes as u64 {
+        return Err(Status::resource_exhausted(format!(
+            "blob '{expected_hex}' ({file_len} bytes) exceeds unary FetchBlobs limit"
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity((file_len as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Status::internal("failed reading confined workspace blob"))?;
+    if bytes.len() > max_bytes {
+        return Err(Status::resource_exhausted(format!(
+            "blob '{expected_hex}' ({} bytes) exceeds unary FetchBlobs limit",
+            bytes.len()
+        )));
+    }
+
+    let actual_hex = hex::encode(Sha256::digest(&bytes));
+    if actual_hex != expected_hex {
+        warn!(
+            expected = expected_hex,
+            actual = %actual_hex,
+            "workspace blob content drifted before FetchBlobs; falling back to immutable CAS"
+        );
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -9490,5 +9646,124 @@ mod issue_112_k8s_token_tests {
         assert_eq!(registry.active_worker_count("warm"), 0);
         drop(lease_gen1);
         drop(lease_gen2);
+    }
+
+    #[tokio::test]
+    async fn issue_200_fetch_blobs_blocks_symlink_swap_toctou_and_oversized_and_isolates_hybrid() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+
+        // 1. Symlink swap attack must return PermissionDenied and never leak target bytes.
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let outside_file = dir.path().join("outside-host-data.txt");
+        let outside_bytes = b"outside-private-payload";
+        std::fs::write(&outside_file, outside_bytes).unwrap();
+        let orig_bytes = b"original-workspace-content";
+        let orig_hex = hex::encode(Sha256::digest(orig_bytes));
+        let tracked = ws.join("a.txt");
+        std::fs::write(&tracked, orig_bytes).unwrap();
+        let mut by_hash = HashMap::new();
+        by_hash.insert(orig_hex.clone(), tracked.clone());
+        let _guard = registry.register_workspace_confined("ws_sym".into(), &ws, by_hash);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&tracked).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &tracked).unwrap();
+            let err = registry
+                .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "got {err:?}");
+            assert!(!err.message().contains("outside-private-payload"));
+            std::fs::remove_file(&tracked).unwrap();
+        }
+
+        // 2. Content mutation TOCTOU falls back to immutable CAS (never transmits tampered bytes).
+        std::fs::write(&tracked, b"tampered-after-registration").unwrap();
+        let miss_err = registry
+            .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+            .await
+            .unwrap_err();
+        assert_eq!(miss_err.code(), tonic::Code::NotFound);
+
+        cas.put_blob(orig_bytes).await.unwrap();
+        let chunks = registry
+            .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].data, orig_bytes);
+
+        // 3. Oversized blob growth fails closed with ResourceExhausted.
+        let big_bytes = vec![0x42u8; MAX_SINGLE_FETCH_BLOB_BYTES + 16];
+        std::fs::write(&tracked, &big_bytes).unwrap();
+        let cap_err = registry
+            .fetch_blobs("ws_sym", std::slice::from_ref(&orig_hex))
+            .await
+            .unwrap_err();
+        assert_eq!(cap_err.code(), tonic::Code::ResourceExhausted);
+
+        // 4. HybridSpilloverRunner isolates local_isolated steps when a remote worker is active.
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-iso".into(),
+            endpoint: "http://127.0.0.1:54111".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+        });
+        let hybrid_ws = dir.path().join("hybrid_ws");
+        std::fs::create_dir_all(&hybrid_ws).unwrap();
+        std::fs::write(hybrid_ws.join("seed.txt"), b"seed").unwrap();
+        let hybrid = HybridSpilloverRunner::new(
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            registry.clone(),
+            HybridSpilloverConfig {
+                local_slots: 2,
+                local_vcpus: 2,
+                pool: "warm".into(),
+                queue_for_autoscaler: false,
+            },
+        );
+        let step = StepSpec {
+            id: "hyb-local".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo dirty > scratch.txt && echo kept > out.txt".into(),
+            ],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec!["out.txt".into()],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        let out = hybrid.execute_step(&hybrid_ws, &step).await.unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(
+            !hybrid_ws.join("scratch.txt").exists(),
+            "undeclared local mutation leaked into shared workspace_root"
+        );
+        assert_eq!(
+            std::fs::read_to_string(hybrid_ws.join("out.txt")).unwrap(),
+            "kept\n"
+        );
     }
 }
