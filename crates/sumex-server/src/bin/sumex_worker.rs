@@ -53,6 +53,14 @@ struct Args {
     #[arg(long, env = "SUMEX_CONTROL_PLANE_URL")]
     control_plane_url: Option<String>,
 
+    /// Comma-separated allowlist of Control Plane gRPC URLs permitted for FetchBlobs (passive Pool B workers)
+    #[arg(
+        long = "allowed-control-plane-url",
+        env = "SUMEX_ALLOWED_CONTROL_PLANE_URLS",
+        value_delimiter = ','
+    )]
+    allowed_control_plane_urls: Vec<String>,
+
     /// Execution pool name advertised to the Control Plane
     #[arg(long, env = "SUMEX_WORKER_POOL", default_value = "warm")]
     pool: String,
@@ -563,6 +571,10 @@ async fn main() -> Result<()> {
         }
     };
 
+    let mut allowed_cp_urls = args.allowed_control_plane_urls.clone();
+    if let Some(ref cp_url) = args.control_plane_url {
+        allowed_cp_urls.push(cp_url.clone());
+    }
     let backend_name = inner_runner.backend_name().to_string();
     let node_svc = Arc::new(
         WorkerNodeServiceImpl::new(
@@ -572,7 +584,8 @@ async fn main() -> Result<()> {
             args.max_slots,
         )
         .with_auth_token(args.auth_token.clone())
-        .with_grpc_tls(grpc_client_tls.clone()),
+        .with_grpc_tls(grpc_client_tls.clone())
+        .with_allowed_control_plane_endpoints(&allowed_cp_urls)?,
     );
 
     let grpc_svc =

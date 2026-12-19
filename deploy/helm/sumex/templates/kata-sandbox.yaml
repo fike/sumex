@@ -219,6 +219,8 @@ spec:
           env:
             - name: TMPDIR
               value: /tmp
+            - name: SUMEX_ALLOWED_CONTROL_PLANE_URLS
+              value: {{ include "sumex.controlPlaneGrpcUrl" . | quote }}
             {{- if .Values.kataPool.offlineCache.enabled }}
             - name: CARGO_HOME
               value: {{ .Values.kataPool.offlineCache.cargoHome | quote }}

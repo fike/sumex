@@ -888,7 +888,8 @@ async fn main() -> Result<()> {
     let worker_registry_service = cluster_enabled.then(|| {
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
-                .with_auth_token(args.auth_token.clone()),
+                .with_auth_token(args.auth_token.clone())
+                .with_require_tls(grpc_tls_enabled || grpc_client_tls.is_some()),
         )
         .max_decoding_message_size(64 * 1024 * 1024)
         .max_encoding_message_size(64 * 1024 * 1024)

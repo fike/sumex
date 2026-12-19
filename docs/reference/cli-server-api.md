@@ -140,6 +140,7 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 | `--listen-addr` | `SUMEX_WORKER_LISTEN_ADDR` | `127.0.0.1:50052` | Address bound by `WorkerNodeService` gRPC server; non-loopback binds fail closed without `--auth-token`, mTLS, or `--allow-unauthenticated` |
 | `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http(s)://$POD_IP:<port>` or `http(s)://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` (`https://` when gRPC TLS is configured) |
 | `--control-plane-url` | `SUMEX_CONTROL_PLANE_URL` | `None` | Control Plane gRPC URL for self-registration (omit for passive Pool B Kata mode) |
+| `--allowed-control-plane-url` | `SUMEX_ALLOWED_CONTROL_PLANE_URLS` | `[]` | Comma-separated allowlist of Control Plane gRPC URLs permitted for `FetchBlobs` (automatically includes `--control-plane-url`) |
 | `--auth-token` | `SUMEX_AUTH_TOKEN` | `None` | Bearer token sent to Control Plane (`WorkerRegistryService`) and required on incoming `WorkerNodeService` RPCs |
 | `--allow-unauthenticated` | `SUMEX_ALLOW_UNAUTHENTICATED` | `false` | Explicitly allow unauthenticated non-loopback binds (development only; insecure) |
 | `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on `WorkerNodeService` and peer clients |

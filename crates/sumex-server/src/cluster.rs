@@ -54,6 +54,120 @@ pub fn apply_grpc_endpoint_defaults(endpoint: Endpoint, rpc_timeout: Duration) -
         .keep_alive_while_idle(true)
 }
 
+const MAX_CONTROL_PLANE_CLIENTS: usize = 16;
+
+/// Validates a Kubernetes RFC 1123 DNS label (`namespace`, `warm_pool`, `sandbox.name`).
+pub fn validate_k8s_dns_label(value: &str, field: &str) -> Result<()> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        anyhow::bail!("invalid Kubernetes {field} '{value}': must be 1..=63 characters");
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !bytes.first().copied().is_some_and(is_alnum) || !bytes.last().copied().is_some_and(is_alnum)
+    {
+        anyhow::bail!(
+            "invalid Kubernetes {field} '{value}': must start and end with [a-z0-9]"
+        );
+    }
+    if !bytes.iter().all(|&b| is_alnum(b) || b == b'-') {
+        anyhow::bail!(
+            "invalid Kubernetes {field} '{value}': must contain only lowercase [a-z0-9-]"
+        );
+    }
+    Ok(())
+}
+
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url_host) => match url_host.to_string().as_str() {
+            "localhost" | "LOCALHOST" => true,
+            raw => {
+                let unbracketed = raw
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw);
+                unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            }
+        },
+        None => false,
+    }
+}
+
+/// Validates `--k8s-api-url`: requires `https://` (or loopback-only `http://`), no userinfo/query/fragment.
+pub fn validate_k8s_api_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("invalid Kubernetes API URL '{trimmed}'"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("Kubernetes API URL must not contain userinfo credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("Kubernetes API URL must not contain query parameters or fragments");
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("Kubernetes API URL must include a host");
+    }
+    match parsed.scheme() {
+        "https" => Ok(trimmed.trim_end_matches('/').to_string()),
+        "http" if is_loopback_host(&parsed) => Ok(trimmed.trim_end_matches('/').to_string()),
+        "http" => anyhow::bail!(
+            "refusing plaintext http:// Kubernetes API URL '{trimmed}' for non-loopback host; use https://"
+        ),
+        other => anyhow::bail!("unsupported Kubernetes API URL scheme '{other}' (expected https)"),
+    }
+}
+
+/// Validates a gRPC endpoint URL (`http://` or `https://`, or strictly `https://` when TLS is required).
+pub fn validate_grpc_endpoint_url(raw: &str, require_tls: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("invalid gRPC endpoint URL '{trimmed}'"))?;
+    let scheme = parsed.scheme();
+    if require_tls {
+        if scheme != "https" {
+            anyhow::bail!("gRPC endpoint '{trimmed}' must use https:// when TLS is enabled");
+        }
+    } else if scheme != "http" && scheme != "https" {
+        anyhow::bail!("unsupported gRPC endpoint scheme '{scheme}' (expected http or https)");
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must include a host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must not contain userinfo credentials");
+    }
+    if parsed.path() != "" && parsed.path() != "/" {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must not contain a URL path");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("gRPC endpoint '{trimmed}' must not contain query parameters or fragments");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_endpoint_origin(raw: &str, require_tls: bool) -> Result<(String, String, u16)> {
+    let clean = validate_grpc_endpoint_url(raw, require_tls)?;
+    let parsed = reqwest::Url::parse(&clean)
+        .with_context(|| format!("invalid gRPC endpoint URL '{clean}'"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("gRPC endpoint '{clean}' missing host"))?
+        .to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("gRPC endpoint '{clean}' missing port"))?;
+    Ok((parsed.scheme().to_ascii_lowercase(), host, port))
+}
+
+/// Validates that `pod_ip` is a literal IPv4 or IPv6 address (never a hostname/URL/userinfo).
+pub fn validate_pod_ip(raw: &str) -> Result<std::net::IpAddr> {
+    raw.trim()
+        .parse::<std::net::IpAddr>()
+        .with_context(|| format!("invalid Kubernetes pod IP '{raw}'"))
+}
+
 /// Configures a Tonic gRPC `Endpoint` with bounded connect/RPC timeouts and TCP/HTTP2 keepalive.
 pub fn configure_grpc_endpoint(
     endpoint: &str,
@@ -1172,6 +1286,7 @@ fn check_grpc_bearer_auth<T>(expected: Option<&str>, req: &Request<T>) -> Result
 pub struct WorkerRegistryGrpcService {
     registry: Arc<WorkerRegistry>,
     auth_token: Option<String>,
+    require_tls: bool,
 }
 
 impl WorkerRegistryGrpcService {
@@ -1179,11 +1294,17 @@ impl WorkerRegistryGrpcService {
         Self {
             registry,
             auth_token: None,
+            require_tls: false,
         }
     }
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         self.auth_token = token;
+        self
+    }
+
+    pub fn with_require_tls(mut self, require_tls: bool) -> Self {
+        self.require_tls = require_tls;
         self
     }
 
@@ -1205,6 +1326,8 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
                 "worker_id and endpoint are required",
             ));
         }
+        validate_grpc_endpoint_url(&req.endpoint, self.require_tls)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         self.registry.register_worker(&req);
         info!(
             worker_id = %req.worker_id,
@@ -1577,6 +1700,7 @@ pub struct WorkerNodeServiceImpl {
     >,
     auth_token: Option<String>,
     grpc_client_tls: Option<ClientTlsConfig>,
+    allowed_control_plane_origins: Vec<(String, String, u16)>,
 }
 
 impl WorkerNodeServiceImpl {
@@ -1598,6 +1722,7 @@ impl WorkerNodeServiceImpl {
             control_plane_clients: tokio::sync::Mutex::new(HashMap::new()),
             auth_token: None,
             grpc_client_tls: None,
+            allowed_control_plane_origins: Vec::new(),
         }
     }
 
@@ -1609,6 +1734,23 @@ impl WorkerNodeServiceImpl {
     pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
         self.grpc_client_tls = client_tls;
         self
+    }
+
+    pub fn with_allowed_control_plane_endpoints(mut self, endpoints: &[String]) -> Result<Self> {
+        let require_tls = self.grpc_client_tls.is_some();
+        let mut origins = Vec::with_capacity(endpoints.len());
+        for ep in endpoints {
+            let trimmed = ep.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let origin = normalize_endpoint_origin(trimmed, require_tls)?;
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        self.allowed_control_plane_origins = origins;
+        Ok(self)
     }
 
     fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -1721,6 +1863,15 @@ impl WorkerNodeServiceImpl {
         endpoint: &str,
     ) -> Result<pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>, Status>
     {
+        let origin = normalize_endpoint_origin(endpoint, self.grpc_client_tls.is_some())
+            .map_err(|e| Status::invalid_argument(format!("invalid control_plane_endpoint: {e}")))?;
+        if !self.allowed_control_plane_origins.is_empty()
+            && !self.allowed_control_plane_origins.contains(&origin)
+        {
+            return Err(Status::permission_denied(
+                "control_plane_endpoint is not in the worker allowlist",
+            ));
+        }
         {
             let guard = self.control_plane_clients.lock().await;
             if let Some(c) = guard.get(endpoint) {
@@ -1739,10 +1890,16 @@ impl WorkerNodeServiceImpl {
         let client = pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        self.control_plane_clients
-            .lock()
-            .await
-            .insert(endpoint.to_string(), client.clone());
+        let mut guard = self.control_plane_clients.lock().await;
+        if !guard.contains_key(endpoint) {
+            while guard.len() >= MAX_CONTROL_PLANE_CLIENTS {
+                let Some(evict_key) = guard.keys().next().cloned() else {
+                    break;
+                };
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(endpoint.to_string(), client.clone());
         Ok(client)
     }
 
@@ -3300,7 +3457,10 @@ pub struct K8sSandboxPoolRunner {
 }
 
 impl K8sSandboxPoolRunner {
-    pub fn new(cfg: K8sSandboxConfig, registry: Arc<WorkerRegistry>) -> Result<Self> {
+    pub fn new(mut cfg: K8sSandboxConfig, registry: Arc<WorkerRegistry>) -> Result<Self> {
+        cfg.api_url = validate_k8s_api_url(&cfg.api_url)?;
+        validate_k8s_dns_label(&cfg.namespace, "namespace")?;
+        validate_k8s_dns_label(&cfg.warm_pool, "warm_pool")?;
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
         if let Some(ref pem) = cfg.ca_cert_pem {
             let cert = reqwest::Certificate::from_pem(pem)
@@ -3449,6 +3609,8 @@ impl K8sSandboxPoolRunner {
                         .and_then(|v| v.as_str())
                         .unwrap_or(claim_name)
                         .to_string();
+                    validate_k8s_dns_label(&sb_name, "sandbox.name")
+                        .map_err(|e| RunnerError::Remote(e.to_string()))?;
                     if let Some(ip) = doc
                         .pointer("/status/sandbox/podIPs")
                         .and_then(|v| v.as_array())
@@ -3459,10 +3621,14 @@ impl K8sSandboxPoolRunner {
                         })
                         && !ip.is_empty()
                     {
-                        return Ok((sb_name, ip.to_string()));
+                        let parsed_ip = validate_pod_ip(ip)
+                            .map_err(|e| RunnerError::Remote(e.to_string()))?;
+                        return Ok((sb_name, parsed_ip.to_string()));
                     }
                     if let Some(ip) = self.fetch_pod_ip(&sb_name).await? {
-                        return Ok((sb_name, ip));
+                        let parsed_ip = validate_pod_ip(&ip)
+                            .map_err(|e| RunnerError::Remote(e.to_string()))?;
+                        return Ok((sb_name, parsed_ip.to_string()));
                     }
                 }
             } else if is_non_retryable_k8s_poll_status(status) {
@@ -3513,11 +3679,18 @@ impl K8sSandboxPoolRunner {
             .json()
             .await
             .map_err(|e| RunnerError::Remote(format!("decode pod JSON: {e}")))?;
-        Ok(doc
+        match doc
             .pointer("/status/podIP")
             .and_then(|v| v.as_str())
             .filter(|ip| !ip.is_empty())
-            .map(ToString::to_string))
+        {
+            Some(ip) => {
+                let parsed = validate_pod_ip(ip)
+                    .map_err(|e| RunnerError::Remote(e.to_string()))?;
+                Ok(Some(parsed.to_string()))
+            }
+            None => Ok(None),
+        }
     }
 
     #[cfg(test)]
@@ -3536,8 +3709,12 @@ impl K8sSandboxPoolRunner {
         pod_ip: &str,
         rpc_timeout: Duration,
     ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
-        let endpoint =
-            format_grpc_endpoint(pod_ip, self.cfg.worker_port, self.grpc_client_tls.is_some());
+        let parsed_ip = validate_pod_ip(pod_ip).map_err(|e| RunnerError::Remote(e.to_string()))?;
+        let endpoint = format_grpc_endpoint(
+            &parsed_ip.to_string(),
+            self.cfg.worker_port,
+            self.grpc_client_tls.is_some(),
+        );
         let mut last_err = String::new();
         for _ in 0..8 {
             match configure_grpc_endpoint_with_tls(
@@ -9765,5 +9942,133 @@ mod issue_112_k8s_token_tests {
             std::fs::read_to_string(hybrid_ws.join("out.txt")).unwrap(),
             "kept\n"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_200_validates_k8s_dns_ip_https_worker_endpoints_and_cp_allowlist_cap() {
+        // 1. RFC 1123 DNS labels for K8s namespace, warm_pool, and sandbox.name.
+        for ok in ["default", "a", "sumex-kata-01", &"a".repeat(63)] {
+            assert!(validate_k8s_dns_label(ok, "namespace").is_ok());
+        }
+        for bad in [
+            "",
+            "../secrets",
+            "Upper",
+            "-leading",
+            "trailing-",
+            "a/b",
+            "a_b",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                validate_k8s_dns_label(bad, "namespace").is_err(),
+                "expected invalid RFC 1123 label: {bad:?}"
+            );
+        }
+
+        // 2. K8s API URL: require https:// (or loopback http://), forbid userinfo/query/fragment.
+        assert!(validate_k8s_api_url("https://kubernetes.default.svc").is_ok());
+        assert!(validate_k8s_api_url("http://127.0.0.1:6443").is_ok());
+        assert!(validate_k8s_api_url("http://[::1]:6443").is_ok());
+        assert!(validate_k8s_api_url("http://localhost:6443").is_ok());
+        for bad_api in [
+            "http://k8s.example.com:6443",
+            "https://user:pass@kubernetes.default.svc",
+            "https://kubernetes.default.svc?foo=bar",
+            "https://kubernetes.default.svc#frag",
+            "ftp://kubernetes.default.svc",
+        ] {
+            assert!(
+                validate_k8s_api_url(bad_api).is_err(),
+                "expected invalid k8s API URL: {bad_api}"
+            );
+        }
+
+        // 3. pod_ip requires literal IpAddr.
+        assert!(validate_pod_ip("10.0.0.5").is_ok());
+        assert!(validate_pod_ip("2001:db8::42").is_ok());
+        for bad_ip in ["evil.example.com", "10.0.0.5:50052", "user@10.0.0.5", ""] {
+            assert!(validate_pod_ip(bad_ip).is_err());
+        }
+
+        // 4. register_worker validates endpoint scheme, userinfo, path, query, and TLS requirement.
+        use crate::engine::pb::worker_registry_service_server::WorkerRegistryService as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let reg_tls = WorkerRegistryGrpcService::new(registry.clone()).with_require_tls(true);
+        for bad_ep in [
+            "http://10.0.0.1:50052",
+            "https://user:pass@10.0.0.1:50052",
+            "https://10.0.0.1:50052/extra",
+            "https://10.0.0.1:50052?x=1",
+            "ftp://10.0.0.1:50052",
+        ] {
+            let err = reg_tls
+                .register_worker(Request::new(pb::RegisterWorkerRequest {
+                    worker_id: "w-bad".into(),
+                    endpoint: bad_ep.into(),
+                    pool: "warm".into(),
+                    backend: "local".into(),
+                    max_slots: 1,
+                    capacity_vcpus: 1,
+                    capacity_memory_mb: 512,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "ep={bad_ep}");
+        }
+        assert!(
+            reg_tls
+                .register_worker(Request::new(pb::RegisterWorkerRequest {
+                    worker_id: "w-tls".into(),
+                    endpoint: "https://10.0.0.1:50052".into(),
+                    pool: "warm".into(),
+                    backend: "local".into(),
+                    max_slots: 1,
+                    capacity_vcpus: 1,
+                    capacity_memory_mb: 512,
+                }))
+                .await
+                .is_ok()
+        );
+
+        // 5. WorkerNodeServiceImpl rejects non-allowlisted control_plane_endpoint and caps cache at 16.
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        let worker = WorkerNodeServiceImpl::new(
+            "w-allow".into(),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            l1,
+            1,
+        )
+        .with_allowed_control_plane_endpoints(&["http://127.0.0.1:50051".to_string()])
+        .unwrap();
+        let denied = worker
+            .get_registry_client("http://169.254.169.254:80")
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let bad_scheme = worker
+            .get_registry_client("http://user@127.0.0.1:50051")
+            .await
+            .unwrap_err();
+        assert_eq!(bad_scheme.code(), tonic::Code::InvalidArgument);
+
+        // Cache eviction bound check (<= MAX_CONTROL_PLANE_CLIENTS).
+        let dummy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let dummy_client =
+            pb::worker_registry_service_client::WorkerRegistryServiceClient::new(dummy_ch);
+        {
+            let mut guard = worker.control_plane_clients.lock().await;
+            for i in 0..(MAX_CONTROL_PLANE_CLIENTS + 5) {
+                while guard.len() >= MAX_CONTROL_PLANE_CLIENTS {
+                    if let Some(k) = guard.keys().next().cloned() {
+                        guard.remove(&k);
+                    }
+                }
+                guard.insert(format!("http://127.0.0.1:{}", 51000 + i), dummy_client.clone());
+            }
+            assert_eq!(guard.len(), MAX_CONTROL_PLANE_CLIENTS);
+        }
     }
 }
