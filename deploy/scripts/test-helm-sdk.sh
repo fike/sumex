@@ -24,6 +24,114 @@ run_helm() {
 
 cd "$ROOT_DIR"
 
+resolve_yaml_python() {
+  local cand
+  for cand in "${PYTHON_BIN:-}" python3 /usr/bin/python3 /usr/local/bin/python3; do
+    [[ -n "$cand" ]] || continue
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import yaml" >/dev/null 2>&1; then
+      command -v "$cand"
+      return 0
+    fi
+  done
+  command -v python3
+}
+
+PYTHON_YAML="$(resolve_yaml_python)"
+
+cat > "${TMP_DIR}/sumex_yaml.py" <<'PY'
+import json
+import os
+import shutil
+import subprocess
+
+_FORCE_CLI = os.environ.get("SUMEX_YAML_FORCE_CLI") == "1"
+_PYYAML = None
+if not _FORCE_CLI:
+    try:
+        import yaml as _PYYAML
+    except ImportError:
+        _PYYAML = None
+
+
+def _read_text(stream_or_str):
+    if hasattr(stream_or_str, "read"):
+        return stream_or_str.read()
+    return stream_or_str
+
+
+def _parse_via_cli(text):
+    conftest = shutil.which("conftest")
+    if conftest:
+        proc = subprocess.run(
+            [conftest, "parse", "-", "--parser", "yaml"],
+            input=text,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+    yq = shutil.which("yq")
+    if yq:
+        proc = subprocess.run(
+            [yq, "eval-all", "-o=json", "."],
+            input=text,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        raw = proc.stdout.strip()
+        if not raw:
+            return []
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            dec = json.JSONDecoder()
+            docs = []
+            idx = 0
+            while idx < len(raw):
+                while idx < len(raw) and raw[idx].isspace():
+                    idx += 1
+                if idx >= len(raw):
+                    break
+                obj, idx = dec.raw_decode(raw, idx)
+                docs.append(obj)
+            return docs
+    raise SystemExit(
+        "PyYAML, conftest, or yq is required for YAML validation"
+    )
+
+
+def safe_load(stream_or_str):
+    if _PYYAML is not None:
+        return _PYYAML.safe_load(stream_or_str)
+    data = _parse_via_cli(_read_text(stream_or_str))
+    if isinstance(data, list):
+        non_empty = [d for d in data if d is not None]
+        if len(non_empty) == 1:
+            return non_empty[0]
+        if not non_empty:
+            return None
+        raise ValueError("expected single YAML document, got multiple")
+    return data
+
+
+def safe_load_all(stream_or_str):
+    if _PYYAML is not None:
+        return list(_PYYAML.safe_load_all(stream_or_str))
+    data = _parse_via_cli(_read_text(stream_or_str))
+    if data is None:
+        return []
+    if isinstance(data, list):
+        return data
+    return [data]
+
+
+def safe_dump(obj):
+    if _PYYAML is not None:
+        return _PYYAML.safe_dump(obj)
+    return json.dumps(obj)
+PY
+
 echo "[1/5] Building and running @sumex/sdk unit tests..."
 npm --prefix "$SDK_DIR" test
 
@@ -112,13 +220,12 @@ CUSTOM_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set 'workerPool.extraVolumeMounts[0].name=extra-vol' \
   --set 'workerPool.extraVolumeMounts[0].mountPath=/extra')"
 
-python3 - "$DEFAULT_YAML" "$FULL_YAML" "$CUSTOM_YAML" <<'PY'
+SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$DEFAULT_YAML" "$FULL_YAML" "$CUSTOM_YAML" <<'PY'
+import os
 import sys
 
-try:
-    import yaml
-except ImportError as exc:
-    raise SystemExit(f"PyYAML is required for Helm manifest assertions: {exc}")
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 default_docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
 full_docs = [d for d in yaml.safe_load_all(sys.argv[2]) if d]
@@ -372,8 +479,11 @@ KATA_IMG_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set kataPool.offlineCache.enabled=true \
   --set kataPool.offlineCache.imageVolume.image=ghcr.io/fike/cargo-offline-cache:v1.0.0)"
 
-python3 - "$KATA_PVC_YAML" "$KATA_IMG_YAML" <<'PY'
-import sys, yaml
+SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$KATA_PVC_YAML" "$KATA_IMG_YAML" <<'PY'
+import os, sys
+
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 pvc_docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
 img_docs = [d for d in yaml.safe_load_all(sys.argv[2]) if d]
@@ -433,8 +543,11 @@ KATA_SUBPATH_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-syst
   --set kataPool.offlineCache.existingClaim=shared-cache \
   --set kataPool.offlineCache.subPath=cargo \
   --set kataPool.offlineCache.cargoOffline=false)"
-python3 - "$KATA_SUBPATH_YAML" "${TMP_DIR}" <<'PY'
-import os, subprocess, sys, yaml
+SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$KATA_SUBPATH_YAML" "${TMP_DIR}" <<'PY'
+import os, subprocess, sys
+
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
 tmp_root = sys.argv[2]
@@ -921,8 +1034,11 @@ test ! -e "$MOCK_LOG"
 grep -q "hydrate-cargo-cache.sh --with-advisory-db" "$ERR_LOG"
 
 # Verify raw K8s manifests parity (#112)
-python3 - "${ROOT_DIR}/deploy/k8s/sumex-daemonset.yaml" "${ROOT_DIR}/deploy/k8s/sumex-multi-tier.yaml" <<'PY'
-import sys, yaml
+SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "${ROOT_DIR}/deploy/k8s/sumex-daemonset.yaml" "${ROOT_DIR}/deploy/k8s/sumex-multi-tier.yaml" <<'PY'
+import os, sys
+
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     ds = yaml.safe_load(fh)
@@ -988,8 +1104,11 @@ MTLS_OPS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set 'workerPool.extraInitContainers[0].name=prepare-toolchains' \
   --set 'workerPool.extraInitContainers[0].image=ghcr.io/fike/sumex-worker:v0.2.0-rust')"
 
-python3 - "$MTLS_OPS_YAML" "$TMP_DIR" <<'PY'
-import os, subprocess, sys, time, yaml
+SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$MTLS_OPS_YAML" "$TMP_DIR" <<'PY'
+import os, subprocess, sys, time
+
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
 tmp_root = sys.argv[2]
@@ -1120,8 +1239,11 @@ SERVER_ONLY_TLS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-s
   --set workerPool.grpcTls.existingSecret=wp-tls \
   --set workerPool.grpcTls.caFile="")"
 
-python3 - "$KATA_MTLS_YAML" "$SERVER_ONLY_TLS_YAML" <<'PY'
-import sys, yaml
+SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$KATA_MTLS_YAML" "$SERVER_ONLY_TLS_YAML" <<'PY'
+import os, sys
+
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
 
 kata_docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
 srv_docs = [d for d in yaml.safe_load_all(sys.argv[2]) if d]

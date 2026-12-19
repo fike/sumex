@@ -3214,7 +3214,7 @@ struct K8sTokenProvider {
     token_file: Option<PathBuf>,
     refresh_ttl_ms: AtomicU64,
     cache: RwLock<K8sTokenCache>,
-    secret_vault: RwLock<Option<Arc<RwLock<sumex_policy::SecretVault>>>>,
+    redaction_vault: RwLock<Option<Arc<RwLock<sumex_policy::SecretVault>>>>,
     secret_ring_seq: AtomicU64,
 }
 
@@ -3243,7 +3243,7 @@ impl K8sTokenProvider {
                 last_loaded_at: Instant::now(),
                 last_mtime,
             }),
-            secret_vault: RwLock::new(None),
+            redaction_vault: RwLock::new(None),
             secret_ring_seq: AtomicU64::new(0),
         })
     }
@@ -3254,7 +3254,7 @@ impl K8sTokenProvider {
             return;
         }
         let vault_opt = self
-            .secret_vault
+            .redaction_vault
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
@@ -3268,8 +3268,11 @@ impl K8sTokenProvider {
         }
     }
 
-    fn set_secret_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
-        *self.secret_vault.write().unwrap_or_else(|p| p.into_inner()) = Some(vault);
+    fn attach_redaction_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
+        *self
+            .redaction_vault
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(vault);
         let current = self
             .cache
             .read()
@@ -3281,7 +3284,7 @@ impl K8sTokenProvider {
 
     fn redact(&self, text: &str) -> String {
         let vault_opt = self
-            .secret_vault
+            .redaction_vault
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
@@ -3588,9 +3591,8 @@ impl K8sSandboxPoolRunner {
         self
     }
 
-    pub fn with_secret_vault(self, vault: Arc<RwLock<sumex_policy::SecretVault>>) -> Self {
-        self.tokens.set_secret_vault(vault);
-        self
+    pub fn attach_redaction_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
+        self.tokens.attach_redaction_vault(vault);
     }
 
     fn claim_collection_url(&self) -> String {
@@ -10265,8 +10267,8 @@ mod issue_112_k8s_token_tests {
             registry,
         )
         .unwrap()
-        .with_token_refresh_ttl(Duration::from_millis(0))
-        .with_secret_vault(vault.clone());
+        .with_token_refresh_ttl(Duration::from_millis(0));
+        runner.attach_redaction_vault(vault.clone());
 
         // Rotate the file before calling create_claim_guarded so reload_on_unauthorized runs too.
         std::fs::write(&tok_file, &rotated_val).unwrap();

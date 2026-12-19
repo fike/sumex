@@ -443,7 +443,7 @@ fn build_optional_k8s_runner_with_tls(
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
     grpc_client_tls: Option<ClientTlsConfig>,
-    secret_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
+    redaction_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
     let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
         (Some(api_url), Some(warm_pool)) => {
@@ -498,7 +498,7 @@ fn build_optional_k8s_runner_with_tls(
         ),
         None => None,
     };
-    let mut k8s_runner = K8sSandboxPoolRunner::new(
+    let k8s_runner = K8sSandboxPoolRunner::new(
         K8sSandboxConfig {
             api_url,
             namespace: args.k8s_namespace.trim().to_string(),
@@ -514,8 +514,8 @@ fn build_optional_k8s_runner_with_tls(
         registry.clone(),
     )?
     .with_grpc_tls(grpc_client_tls);
-    if let Some(vault) = secret_vault {
-        k8s_runner = k8s_runner.with_secret_vault(vault);
+    if let Some(vault) = redaction_vault {
+        k8s_runner.attach_redaction_vault(vault);
     }
     Ok(Some(Arc::new(k8s_runner)))
 }
