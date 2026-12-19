@@ -48,10 +48,10 @@ enum HybridLocalBackend {
     about = "Sumex Agent-Native CI/CD Control Plane"
 )]
 struct Args {
-    #[arg(long, env = "SUMEX_GRPC_ADDR", default_value = "0.0.0.0:50051")]
+    #[arg(long, env = "SUMEX_GRPC_ADDR", default_value = "127.0.0.1:50051")]
     grpc_addr: SocketAddr,
 
-    #[arg(long, env = "SUMEX_HTTP_ADDR", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "SUMEX_HTTP_ADDR", default_value = "127.0.0.1:8080")]
     http_addr: SocketAddr,
 
     #[arg(long, env = "SUMEX_DATA_DIR", default_value = ".sumex-data")]
@@ -62,6 +62,10 @@ struct Args {
 
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     auth_token: Option<String>,
+
+    /// Explicitly allow unauthenticated non-loopback binds (development only; insecure)
+    #[arg(long, env = "SUMEX_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+    allow_unauthenticated: bool,
 
     /// Optional Control Plane JSON secrets file for automatic log redaction
     #[arg(long, env = "SUMEX_SECRETS_FILE")]
@@ -523,6 +527,59 @@ fn validate_auth_token_arg(auth_token: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn validate_listener_auth_policy(
+    grpc_addr: SocketAddr,
+    http_addr: SocketAddr,
+    auth_token: Option<&str>,
+    grpc_mtls: bool,
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    let has_token = auth_token.is_some_and(|t| !t.trim().is_empty());
+    if !grpc_addr.ip().is_loopback() && !has_token && !grpc_mtls && !allow_unauthenticated {
+        anyhow::bail!(
+            "refusing unauthenticated non-loopback gRPC bind {grpc_addr}: set --auth-token / SUMEX_AUTH_TOKEN, configure mTLS (--grpc-ca-cert), bind to 127.0.0.1/::1, or pass --allow-unauthenticated for development"
+        );
+    }
+    if !http_addr.ip().is_loopback() && !has_token && !allow_unauthenticated {
+        anyhow::bail!(
+            "refusing unauthenticated non-loopback HTTP/MCP bind {http_addr}: set --auth-token / SUMEX_AUTH_TOKEN, bind to 127.0.0.1/::1, or pass --allow-unauthenticated for development"
+        );
+    }
+    if allow_unauthenticated
+        && !has_token
+        && (!grpc_addr.ip().is_loopback() || !http_addr.ip().is_loopback())
+    {
+        tracing::warn!(
+            %grpc_addr,
+            %http_addr,
+            "starting sumex-server on non-loopback address without --auth-token (--allow-unauthenticated is set)"
+        );
+    }
+    Ok(())
+}
+
+fn detect_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
+    const SECRET_FLAGS: &[&str] = &[
+        "--auth-token",
+        "--github-token",
+        "--eval-api-key",
+        "--k8s-token",
+    ];
+    let mut found = Vec::new();
+    for arg in argv {
+        for flag in SECRET_FLAGS {
+            let matches_exact = arg == flag;
+            let matches_eq = arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='));
+            if (matches_exact || matches_eq) && !found.contains(flag) {
+                found.push(*flag);
+            }
+        }
+    }
+    found
+}
+
 fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
     if args.cluster_no_worker_timeout_secs == 0 {
         anyhow::bail!("--cluster-no-worker-timeout-secs must be >= 1");
@@ -624,11 +681,26 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    let raw_argv: Vec<String> = std::env::args().collect();
+    for flag in detect_cli_secret_flags(&raw_argv) {
+        tracing::warn!(
+            flag,
+            "secret passed on CLI argv is visible in process listings (/proc/<pid>/cmdline); prefer environment variables or secret files"
+        );
+    }
     let args = Args::parse();
     validate_auth_token_arg(args.auth_token.as_deref())?;
     let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
     let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
     let grpc_tls_enabled = grpc_server_tls.is_some();
+    let grpc_mtls = grpc_server_tls.is_some() && args.grpc_ca_cert.is_some();
+    validate_listener_auth_policy(
+        args.grpc_addr,
+        args.http_addr,
+        args.auth_token.as_deref(),
+        grpc_mtls,
+        args.allow_unauthenticated,
+    )?;
     let app_auth = load_github_app_auth(&args)?;
     validate_cluster_timeout_args(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
@@ -1400,5 +1472,49 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.grpc_tls_domain.as_deref(), Some("worker.sumex.svc"));
+    }
+
+    #[test]
+    fn issue_200_defaults_loopback_enforces_non_loopback_auth_and_warns_secret_argv() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert_eq!(defaults.grpc_addr, "127.0.0.1:50051".parse().unwrap());
+        assert_eq!(defaults.http_addr, "127.0.0.1:8080".parse().unwrap());
+        assert!(!defaults.allow_unauthenticated);
+
+        let loop_grpc = "127.0.0.1:50051".parse().unwrap();
+        let loop_http = "127.0.0.1:8080".parse().unwrap();
+        let any_grpc = "0.0.0.0:50051".parse().unwrap();
+        let any_http = "0.0.0.0:8080".parse().unwrap();
+
+        assert!(validate_listener_auth_policy(loop_grpc, loop_http, None, false, false).is_ok());
+        assert!(validate_listener_auth_policy(any_grpc, loop_http, None, false, false).is_err());
+        assert!(validate_listener_auth_policy(loop_grpc, any_http, None, false, false).is_err());
+        assert!(
+            validate_listener_auth_policy(any_grpc, loop_http, Some("tok"), false, false).is_ok()
+        );
+        assert!(validate_listener_auth_policy(any_grpc, loop_http, None, true, false).is_ok());
+        assert!(validate_listener_auth_policy(any_grpc, any_http, None, true, false).is_err());
+        assert!(validate_listener_auth_policy(any_grpc, any_http, None, false, true).is_ok());
+
+        let argv = vec![
+            "sumex-server".to_string(),
+            "--auth-token".to_string(),
+            "val".to_string(),
+            "--k8s-token=val".to_string(),
+            "--k8s-token-file".to_string(),
+            "/var/run/token".to_string(),
+            "--github-token".to_string(),
+            "val".to_string(),
+            "--eval-api-key=val".to_string(),
+        ];
+        assert_eq!(
+            detect_cli_secret_flags(&argv),
+            vec![
+                "--auth-token",
+                "--k8s-token",
+                "--github-token",
+                "--eval-api-key"
+            ]
+        );
     }
 }

@@ -41,7 +41,7 @@ struct Args {
     #[arg(
         long,
         env = "SUMEX_WORKER_LISTEN_ADDR",
-        default_value = "0.0.0.0:50052"
+        default_value = "127.0.0.1:50052"
     )]
     listen_addr: SocketAddr,
 
@@ -130,6 +130,10 @@ struct Args {
     /// Optional Bearer token authenticating Control Plane <-> Worker gRPC RPCs
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     auth_token: Option<String>,
+
+    /// Explicitly allow unauthenticated non-loopback binds (development only; insecure)
+    #[arg(long, env = "SUMEX_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+    allow_unauthenticated: bool,
 
     /// Optional PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on WorkerNodeService and peer clients
     #[arg(long, env = "SUMEX_GRPC_TLS_CERT")]
@@ -441,6 +445,43 @@ fn validate_auth_token_arg(auth_token: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn validate_worker_listener_auth(
+    listen_addr: SocketAddr,
+    auth_token: Option<&str>,
+    grpc_mtls: bool,
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    let has_token = auth_token.is_some_and(|t| !t.trim().is_empty());
+    if !listen_addr.ip().is_loopback() && !has_token && !grpc_mtls && !allow_unauthenticated {
+        anyhow::bail!(
+            "refusing unauthenticated non-loopback worker bind {listen_addr}: set --auth-token / SUMEX_AUTH_TOKEN, configure mTLS (--grpc-ca-cert), bind to 127.0.0.1/::1, or pass --allow-unauthenticated for development"
+        );
+    }
+    if allow_unauthenticated && !has_token && !listen_addr.ip().is_loopback() {
+        warn!(
+            %listen_addr,
+            "starting sumex-worker on non-loopback address without --auth-token (--allow-unauthenticated is set)"
+        );
+    }
+    Ok(())
+}
+
+fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for arg in argv {
+        if arg == "--auth-token"
+            || arg
+                .strip_prefix("--auth-token")
+                .is_some_and(|rest| rest.starts_with('='))
+        {
+            if !found.contains(&"--auth-token") {
+                found.push("--auth-token");
+            }
+        }
+    }
+    found
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -449,12 +490,26 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    let raw_argv: Vec<String> = std::env::args().collect();
+    for flag in detect_worker_cli_secret_flags(&raw_argv) {
+        warn!(
+            flag,
+            "secret passed on CLI argv is visible in process listings (/proc/<pid>/cmdline); prefer SUMEX_AUTH_TOKEN environment variable"
+        );
+    }
     let args = Args::parse();
     validate_auth_token_arg(args.auth_token.as_deref())?;
     let tls_opts = worker_grpc_tls_options(&args);
     let grpc_server_tls = tls_opts.build_server_tls_config()?;
     let grpc_client_tls = tls_opts.build_client_tls_config()?;
     let tls_enabled = grpc_server_tls.is_some();
+    let grpc_mtls = grpc_server_tls.is_some() && args.grpc_ca_cert.is_some();
+    validate_worker_listener_auth(
+        args.listen_addr,
+        args.auth_token.as_deref(),
+        grpc_mtls,
+        args.allow_unauthenticated,
+    )?;
 
     let worker_id = resolve_worker_id(args.worker_id);
     let advertise_endpoint =
@@ -990,5 +1045,24 @@ mod tests {
         assert!(opts.is_enabled());
         assert!(opts.has_identity());
         assert_eq!(opts.domain_name.as_deref(), Some("control-plane.sumex.svc"));
+    }
+
+    #[test]
+    fn issue_200_worker_defaults_loopback_enforces_auth_and_warns_secret_argv() {
+        let defaults = Args::try_parse_from(["sumex-worker"]).unwrap();
+        assert_eq!(defaults.listen_addr, "127.0.0.1:50052".parse().unwrap());
+        assert!(!defaults.allow_unauthenticated);
+
+        let loop_addr = "127.0.0.1:50052".parse().unwrap();
+        let any_addr = "0.0.0.0:50052".parse().unwrap();
+        assert!(validate_worker_listener_auth(loop_addr, None, false, false).is_ok());
+        assert!(validate_worker_listener_auth(any_addr, None, false, false).is_err());
+        assert!(validate_worker_listener_auth(any_addr, Some("tok"), false, false).is_ok());
+        assert!(validate_worker_listener_auth(any_addr, None, true, false).is_ok());
+        assert!(validate_worker_listener_auth(any_addr, None, false, true).is_ok());
+
+        let argv = vec!["sumex-worker".to_string(), "--auth-token=val".to_string()];
+        assert_eq!(detect_worker_cli_secret_flags(&argv), vec!["--auth-token"]);
+        assert!(detect_worker_cli_secret_flags(&["sumex-worker".to_string()]).is_empty());
     }
 }

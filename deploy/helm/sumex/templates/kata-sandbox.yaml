@@ -200,6 +200,9 @@ spec:
           imagePullPolicy: {{ .Values.workerPool.image.pullPolicy }}
           args:
             - "--listen-addr=0.0.0.0:{{ .Values.kataPool.workerPort | int64 }}"
+            {{- if .Values.controlPlane.auth.allowUnauthenticated }}
+            - "--allow-unauthenticated"
+            {{- end }}
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"

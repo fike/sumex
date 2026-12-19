@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- _No unreleased changes yet._
+### Security
+
+- **Breaking Change — Secure-by-Default Listeners (`sumex-server`, `sumex-worker`):** Default bind addresses changed from `0.0.0.0` to `127.0.0.1` (`127.0.0.1:50051`, `127.0.0.1:8080`, `127.0.0.1:50052`). Non-loopback binds now fail closed at startup unless `--auth-token` / `SUMEX_AUTH_TOKEN` (or gRPC mTLS for gRPC-only listeners) is configured, or `--allow-unauthenticated` / `SUMEX_ALLOW_UNAUTHENTICATED=true` is explicitly passed for development. Startup also warns when secret flags are passed via CLI argv (`#200`).
 
 ## [0.2.0] - 2026-12-17
 

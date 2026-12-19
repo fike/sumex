@@ -55,6 +55,9 @@ spec:
           imagePullPolicy: {{ .Values.workerPool.image.pullPolicy }}
           args:
             - "--listen-addr=0.0.0.0:50052"
+            {{- if .Values.controlPlane.auth.allowUnauthenticated }}
+            - "--allow-unauthenticated"
+            {{- end }}
             - "--control-plane-url={{ include "sumex.controlPlaneGrpcUrl" . }}"
             - "--pool={{ .Values.workerPool.pool }}"
             - "--max-slots={{ .Values.workerPool.maxSlots | int64 }}"

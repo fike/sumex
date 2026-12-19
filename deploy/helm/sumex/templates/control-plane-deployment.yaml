@@ -64,6 +64,9 @@ spec:
           args:
             - "--grpc-addr=0.0.0.0:{{ .Values.controlPlane.service.grpcPort | int64 }}"
             - "--http-addr=0.0.0.0:{{ .Values.controlPlane.service.httpPort | int64 }}"
+            {{- if .Values.controlPlane.auth.allowUnauthenticated }}
+            - "--allow-unauthenticated"
+            {{- end }}
             - "--data-dir=/var/lib/sumex"
             - "--runner={{ .Values.controlPlane.runner }}"
             - "--cluster-pool={{ .Values.controlPlane.clusterPool }}"

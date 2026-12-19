@@ -184,8 +184,10 @@ if [[ "$server_uid" != "10001" || "$worker_uid" != "10001" ]]; then
 fi
 
 echo "[4/6] Starting distributed Compose cluster (1 server + 2 workers)..."
+E2E_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 SUMEX_HOST_REPO_ROOT="$TMP_REPO" \
 SUMEX_RUNNER="cluster" \
+SUMEX_AUTH_TOKEN="$E2E_AUTH_TOKEN" \
 SUMEX_HTTP_PORT="$HTTP_PORT" \
 SUMEX_GRPC_PORT="$GRPC_PORT" \
   docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --profile distributed up -d --scale sumex-worker=2
@@ -193,7 +195,7 @@ SUMEX_GRPC_PORT="$GRPC_PORT" \
 echo "[5/6] Waiting for control plane health and 2 registered workers..."
 health_body="$(curl --retry 15 --retry-delay 1 --retry-connrefused -fsS "http://127.0.0.1:${HTTP_PORT}/healthz")"
 grep -q '"status":"ok"' <<< "$health_body"
-audit_body="$(curl -fsS "http://127.0.0.1:${HTTP_PORT}/audit/verify")"
+audit_body="$(curl -fsS -H "Authorization: Bearer ${E2E_AUTH_TOKEN}" "http://127.0.0.1:${HTTP_PORT}/audit/verify")"
 grep -q '"valid":true' <<< "$audit_body"
 
 registered=0
@@ -221,7 +223,7 @@ run_output="$(
   SUMEX_HOST_REPO_ROOT="$TMP_REPO" \
   SUMEX_HTTP_PORT="$HTTP_PORT" \
   SUMEX_GRPC_PORT="$GRPC_PORT" \
-    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T -w /workspace sumex-server \
+    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T -e "SUMEX_AUTH_TOKEN=${E2E_AUTH_TOKEN}" -w /workspace sumex-server \
     sumex --server http://127.0.0.1:50051 run
 )"
 printf '%s\n' "$run_output"
