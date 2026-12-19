@@ -1067,6 +1067,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(http_remote_err.contains("https://"));
+        assert!(http_remote_err.contains("http://eval.example.com"));
         assert!(!http_remote_err.contains(&fake_key));
 
         for ok_url in [
@@ -1096,5 +1097,18 @@ mod tests {
             .is_ok()
         );
         assert_eq!(cap_utf8_with_ellipsis("abcdef", 3), "abc");
+        assert_eq!(cap_utf8_with_ellipsis("abcdefghij", 8), "abcde...");
+        assert_eq!(
+            strip_markdown_code_fence("```my_json\n{\"ok\":true}\n```"),
+            "{\"ok\":true}"
+        );
+        assert_eq!(
+            strip_markdown_code_fence("```json-ld\n{\"ok\":true}\n```"),
+            "{\"ok\":true}"
+        );
+        assert_eq!(
+            strip_markdown_code_fence("```{\"ok\":true}\n```"),
+            "{\"ok\":true}"
+        );
     }
 }
