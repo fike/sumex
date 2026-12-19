@@ -1734,9 +1734,11 @@ mod tests {
         let max_len_id = "a".repeat(MAX_STEP_ID_LEN);
         let over_len_id = "a".repeat(MAX_STEP_ID_LEN + 1);
         assert!(mk_dag(&max_len_id, vec![]).validate_and_plan().is_ok());
-        assert!(mk_dag("A0_b-c.d:e", vec![mk_eval("Z9_y-x.w:v")])
-            .validate_and_plan()
-            .is_ok());
+        assert!(
+            mk_dag("A0_b-c.d:e", vec![mk_eval("Z9_y-x.w:v")])
+                .validate_and_plan()
+                .is_ok()
+        );
         assert!(matches!(
             mk_dag(&over_len_id, vec![]).validate_and_plan().unwrap_err(),
             DagError::InvalidStepId { ref id, reason }
@@ -1751,14 +1753,7 @@ mod tests {
         ));
 
         for bad in [
-            "bad#id",
-            "bad/id",
-            "bad\\id",
-            "bad`id",
-            "bad\nid",
-            "bad id",
-            "-lead",
-            ".lead",
+            "bad#id", "bad/id", "bad\\id", "bad`id", "bad\nid", "bad id", "-lead", ".lead",
         ] {
             assert!(
                 matches!(

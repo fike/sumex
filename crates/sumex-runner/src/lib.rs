@@ -1008,11 +1008,9 @@ fn insert_step_env_var(
             }
         }
         env.insert("MAVEN_OPTS".to_string(), merged);
-    } else if is_protected_runner_env_var(key)
-        || extra_env.keys().any(|k| k.eq_ignore_ascii_case(key))
+    } else if !is_protected_runner_env_var(key)
+        && !extra_env.keys().any(|k| k.eq_ignore_ascii_case(key))
     {
-        return;
-    } else {
         env.insert(key.to_string(), val);
     }
 }
@@ -1832,11 +1830,15 @@ mod tests {
         let cache_root = tempfile::tempdir().unwrap();
         let go_cache = cache_root.path().join("go-cache");
         let m2_cache = cache_root.path().join("m2");
-        let scope = derive_cargo_repo_scope(dir.path(), dir.path(), &StepDispatchContext::default());
+        let scope =
+            derive_cargo_repo_scope(dir.path(), dir.path(), &StepDispatchContext::default());
         let expected_go = go_cache.join(&scope);
         let expected_m2 = m2_cache.join(&scope);
         let mut extra = BTreeMap::new();
-        extra.insert("GOCACHE".to_string(), go_cache.to_string_lossy().into_owned());
+        extra.insert(
+            "GOCACHE".to_string(),
+            go_cache.to_string_lossy().into_owned(),
+        );
         extra.insert(
             "MAVEN_OPTS".to_string(),
             format!("-Dmaven.repo.local={}", m2_cache.display()),
@@ -1867,7 +1869,11 @@ mod tests {
         assert_eq!(out_local.exit_code, 0);
         assert_eq!(
             String::from_utf8_lossy(&out_local.stdout),
-            format!("{}|-Dmaven.repo.local={}", expected_go.display(), expected_m2.display())
+            format!(
+                "{}|-Dmaven.repo.local={}",
+                expected_go.display(),
+                expected_m2.display()
+            )
         );
 
         let overlay = OverlayIsolatedRunner::with_extra_env(extra);
@@ -2709,10 +2715,7 @@ mod tests {
             Some("/safe/rustup")
         );
         assert_eq!(built.get("TMPDIR").map(String::as_str), Some("/safe/tmp"));
-        assert_eq!(
-            built.get("GOCACHE").map(String::as_str),
-            Some("/safe/go")
-        );
+        assert_eq!(built.get("GOCACHE").map(String::as_str), Some("/safe/go"));
         assert_eq!(
             built.get("npm_config_cache").map(String::as_str),
             Some("/safe/npm")
@@ -2773,7 +2776,10 @@ mod tests {
         let pid_file = dir.path().join("orphan.pid");
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
-            .arg(format!("sleep 60 & echo $! > '{}'; exit 0", pid_file.display()))
+            .arg(format!(
+                "sleep 60 & echo $! > '{}'; exit 0",
+                pid_file.display()
+            ))
             .process_group(0)
             .kill_on_drop(true);
         let mut child = cmd.spawn().unwrap();

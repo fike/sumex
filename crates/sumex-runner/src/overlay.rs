@@ -580,13 +580,9 @@ mod tests {
     #[test]
     fn issue_203_overlay_command_times_out_and_preserves_work_root_on_failed_unmount() {
         let start = Instant::now();
-        let err = run_command_with_timeout(
-            "sleep",
-            &[],
-            Path::new("60"),
-            Duration::from_millis(80),
-        )
-        .unwrap_err();
+        let err =
+            run_command_with_timeout("sleep", &[], Path::new("60"), Duration::from_millis(80))
+                .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_millis(2000));
 
