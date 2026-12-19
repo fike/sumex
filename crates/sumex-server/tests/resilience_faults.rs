@@ -15,7 +15,7 @@ use sumex_core::dag::{
     ResourceLimits, Stage, StepSpec,
 };
 use sumex_core::merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeMergeQueue};
-use sumex_policy::{AuditActor, AuditLog};
+use sumex_policy::{AuditActor, AuditLog, AuditRecord};
 use sumex_runner::{LocalIsolatedRunner, SandboxRunner};
 use sumex_server::cluster::{
     K8sSandboxConfig, K8sSandboxPoolRunner, RemoteWorkerPoolRunner, StepResourceDemand,
@@ -447,32 +447,32 @@ fn audit_log_fail_closed_on_truncated_non_utf8_and_tampered_lines() {
         origin_ref: None,
     };
     audit
-        .append(
-            1_700_000_000_000,
-            actor.clone(),
-            "run_1".into(),
-            "org/repo".into(),
-            "base1".into(),
-            "tree1".into(),
-            "PASSED".into(),
-            "Allow".into(),
-            "Low".into(),
-            "sha256:slsa1".into(),
-        )
+        .append(AuditRecord {
+            timestamp_unix_ms: 1_700_000_000_000,
+            actor: actor.clone(),
+            run_id: "run_1".into(),
+            repo_id: "org/repo".into(),
+            base_commit: "base1".into(),
+            virtual_tree_hash: "tree1".into(),
+            run_state: "PASSED".into(),
+            policy_decision: "Allow".into(),
+            risk_level: "Low".into(),
+            provenance_cas_hash: "sha256:slsa1".into(),
+        })
         .expect("append 1");
     audit
-        .append(
-            1_700_000_001_000,
+        .append(AuditRecord {
+            timestamp_unix_ms: 1_700_000_001_000,
             actor,
-            "run_2".into(),
-            "org/repo".into(),
-            "base2".into(),
-            "tree2".into(),
-            "PASSED".into(),
-            "Allow".into(),
-            "Low".into(),
-            "sha256:slsa2".into(),
-        )
+            run_id: "run_2".into(),
+            repo_id: "org/repo".into(),
+            base_commit: "base2".into(),
+            virtual_tree_hash: "tree2".into(),
+            run_state: "PASSED".into(),
+            policy_decision: "Allow".into(),
+            risk_level: "Low".into(),
+            provenance_cas_hash: "sha256:slsa2".into(),
+        })
         .expect("append 2");
     assert_eq!(AuditLog::verify_chain_at(&path).expect("valid"), (true, 2));
 

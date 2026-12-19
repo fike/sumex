@@ -146,23 +146,25 @@ impl SecretVault {
     /// Scrubs all known secret values + common token formats from UTF-8 text.
     pub fn redact_str(&self, input: &str) -> String {
         static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
-            crate::compile_static_regex(
+            sumex_diff::compile_static_regex!(
                 r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:(?:\\[rn]|[ \t\r\n])*(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n\\]*|[A-Za-z0-9+/=,:.-]+))*)",
             )
         });
         static GH_PAT_RE: LazyLock<Regex> =
-            LazyLock::new(|| crate::compile_static_regex(r"github_pat_[A-Za-z0-9_]{20,}"));
+            LazyLock::new(|| sumex_diff::compile_static_regex!(r"github_pat_[A-Za-z0-9_]{20,}"));
         static GH_TOK_RE: LazyLock<Regex> =
-            LazyLock::new(|| crate::compile_static_regex(r"gh[pousr]_[A-Za-z0-9_]{20,}"));
+            LazyLock::new(|| sumex_diff::compile_static_regex!(r"gh[pousr]_[A-Za-z0-9_]{20,}"));
         static AWS_RE: LazyLock<Regex> =
-            LazyLock::new(|| crate::compile_static_regex(r"(?:AKIA|ASIA)[0-9A-Z]{16}"));
+            LazyLock::new(|| sumex_diff::compile_static_regex!(r"(?:AKIA|ASIA)[0-9A-Z]{16}"));
         static OTHER_TOK_RE: LazyLock<Regex> = LazyLock::new(|| {
-            crate::compile_static_regex(
+            sumex_diff::compile_static_regex!(
                 r"(?:xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36})",
             )
         });
         static SK_RE: LazyLock<Regex> = LazyLock::new(|| {
-            crate::compile_static_regex(r"(?:^|[^A-Za-z0-9])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})")
+            sumex_diff::compile_static_regex!(
+                r"(?:^|[^A-Za-z0-9])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})"
+            )
         });
 
         let marker_spans: Vec<(usize, usize)> = input

@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::endpoint::{
+    FETCH_BLOBS_RPC_TIMEOUT, MAX_CONTROL_PLANE_CLIENTS, MAX_FETCH_REQUEST_BYTES,
+    MAX_FETCH_RESPONSE_BYTES, MAX_GRPC_MESSAGE_BYTES, REGISTRY_RPC_TIMEOUT, blob_chunk_wire_len,
+    build_budgeted_digest_batch, check_grpc_bearer_auth, configure_grpc_endpoint_with_tls,
+    normalize_endpoint_origin, with_bearer_auth,
+};
+use super::l1_cas::{
+    L1CasStore, SYMLINK_UNIX_MODE, ensure_no_symlink_ancestors, sanitize_rel_path,
+    sanitize_symlink_target, validate_workspace_symlink_graph,
+};
+use crate::engine::pb;
+use anyhow::Result;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use sumex_core::StepSpec;
+use sumex_runner::SandboxRunner;
+use tokio::sync::{Notify, Semaphore};
+use tonic::transport::{Channel, ClientTlsConfig};
+use tonic::{Request, Response, Status};
+use tracing::{info, warn};
+use walkdir::WalkDir;
+
+pub(super) const FETCH_BATCH_SIZE: usize = 128;
+/// gRPC server executed inside each `sumex-worker` pod/VM.
+pub struct WorkerNodeServiceImpl {
+    pub(super) worker_id: String,
+    pub(super) inner_runner: Arc<dyn SandboxRunner>,
+    pub(super) l1_cas: Arc<L1CasStore>,
+    pub(super) slot_sem: Arc<Semaphore>,
+    pub(super) active_slots: Arc<AtomicU32>,
+    pub(super) draining: AtomicBool,
+    pub(super) drain_notify: Arc<Notify>,
+    pub(super) fetch_lock: tokio::sync::Mutex<()>,
+    pub(super) control_plane_clients: tokio::sync::Mutex<
+        HashMap<String, pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>>,
+    >,
+    pub(super) auth_token: Option<String>,
+    pub(super) grpc_client_tls: Option<ClientTlsConfig>,
+    pub(super) allowed_control_plane_origins: Vec<(String, String, u16)>,
+}
+
+impl WorkerNodeServiceImpl {
+    pub fn new(
+        worker_id: String,
+        inner_runner: Arc<dyn SandboxRunner>,
+        l1_cas: Arc<L1CasStore>,
+        max_slots: usize,
+    ) -> Self {
+        Self {
+            worker_id,
+            inner_runner,
+            l1_cas,
+            slot_sem: Arc::new(Semaphore::new(max_slots.max(1))),
+            active_slots: Arc::new(AtomicU32::new(0)),
+            draining: AtomicBool::new(false),
+            drain_notify: Arc::new(Notify::new()),
+            fetch_lock: tokio::sync::Mutex::new(()),
+            control_plane_clients: tokio::sync::Mutex::new(HashMap::new()),
+            auth_token: None,
+            grpc_client_tls: None,
+            allowed_control_plane_origins: Vec::new(),
+        }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
+        self.grpc_client_tls = client_tls;
+        self
+    }
+
+    pub fn with_allowed_control_plane_endpoints(mut self, endpoints: &[String]) -> Result<Self> {
+        let require_tls = self.grpc_client_tls.is_some();
+        let mut origins = Vec::with_capacity(endpoints.len());
+        for ep in endpoints {
+            let trimmed = ep.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let origin = normalize_endpoint_origin(trimmed, require_tls)?;
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        self.allowed_control_plane_origins = origins;
+        Ok(self)
+    }
+
+    pub(super) fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        check_grpc_bearer_auth(self.auth_token.as_deref(), req)
+    }
+
+    pub fn active_slots_count(&self) -> u32 {
+        self.active_slots.load(Ordering::Acquire)
+    }
+
+    /// Marks the worker as draining so readiness probes and new dispatches reject work.
+    pub fn start_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.drain_notify.notify_waiters();
+    }
+
+    /// Returns `true` once graceful shutdown draining has started.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `timeout` for all active RPCs/steps on this worker to complete.
+    pub async fn wait_for_drain(&self, timeout: Duration) -> bool {
+        if self.active_slots.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            // Register with Notify before checking active_slots so a concurrent drop
+            // between the atomic load and polling `select!` cannot lose the wakeup.
+            notified.as_mut().enable();
+            if self.active_slots.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(deadline - now) => {
+                    return self.active_slots.load(Ordering::Acquire) == 0;
+                }
+            }
+        }
+    }
+
+    /// Marks the worker draining, deregisters from the Control Plane, and drains active steps.
+    pub async fn graceful_drain(
+        &self,
+        control_plane_url: Option<&str>,
+        drain_timeout: Duration,
+    ) -> bool {
+        self.start_drain();
+        if let Some(cp_url) = control_plane_url.map(str::trim).filter(|s| !s.is_empty()) {
+            match self.get_registry_client(cp_url).await {
+                Ok(mut client) => {
+                    let dereg_req = with_bearer_auth(
+                        pb::DeregisterWorkerRequest {
+                            worker_id: self.worker_id.clone(),
+                        },
+                        self.auth_token.as_deref(),
+                    );
+                    match dereg_req {
+                        Ok(mut req) => {
+                            req.set_timeout(REGISTRY_RPC_TIMEOUT);
+                            if let Err(err) = client.deregister_worker(req).await {
+                                warn!(
+                                    worker_id = %self.worker_id,
+                                    error = %err,
+                                    "deregister_worker failed during graceful drain"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                worker_id = %self.worker_id,
+                                error = %err,
+                                "deregister_worker auth header invalid during graceful drain"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        worker_id = %self.worker_id,
+                        error = %err,
+                        "control plane unreachable during graceful drain"
+                    );
+                }
+            }
+        }
+        let drained = self.wait_for_drain(drain_timeout).await;
+        if drained {
+            info!(worker_id = %self.worker_id, "worker drained all active steps");
+        } else {
+            warn!(
+                worker_id = %self.worker_id,
+                remaining_slots = self.active_slots_count(),
+                "worker drain timeout elapsed with active steps remaining"
+            );
+        }
+        drained
+    }
+
+    pub(super) async fn get_registry_client(
+        &self,
+        endpoint: &str,
+    ) -> Result<pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>, Status>
+    {
+        let origin =
+            normalize_endpoint_origin(endpoint, self.grpc_client_tls.is_some()).map_err(|e| {
+                Status::invalid_argument(format!("invalid control_plane_endpoint: {e}"))
+            })?;
+        if !self.allowed_control_plane_origins.is_empty()
+            && !self.allowed_control_plane_origins.contains(&origin)
+        {
+            return Err(Status::permission_denied(
+                "control_plane_endpoint is not in the worker allowlist",
+            ));
+        }
+        {
+            let guard = self.control_plane_clients.lock().await;
+            if let Some(c) = guard.get(endpoint) {
+                return Ok(c.clone());
+            }
+        }
+        let channel = configure_grpc_endpoint_with_tls(
+            endpoint,
+            FETCH_BLOBS_RPC_TIMEOUT,
+            self.grpc_client_tls.as_ref(),
+        )
+        .map_err(|e| Status::invalid_argument(format!("invalid control_plane_endpoint: {e}")))?
+        .connect()
+        .await
+        .map_err(|e| Status::unavailable(format!("connect control plane {endpoint}: {e}")))?;
+        let client = pb::worker_registry_service_client::WorkerRegistryServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let mut guard = self.control_plane_clients.lock().await;
+        if !guard.contains_key(endpoint) {
+            while guard.len() >= MAX_CONTROL_PLANE_CLIENTS {
+                let Some(evict_key) = guard.keys().next().cloned() else {
+                    break;
+                };
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(endpoint.to_string(), client.clone());
+        Ok(client)
+    }
+
+    pub(super) async fn materialize_workspace(
+        &self,
+        req: &pb::ExecuteRemoteStepRequest,
+    ) -> Result<(tempfile::TempDir, u64, u64), Status> {
+        enum MaterializedEntry {
+            File {
+                rel: PathBuf,
+                hex: String,
+                mode: u32,
+            },
+            Symlink {
+                rel: PathBuf,
+                target: PathBuf,
+            },
+        }
+
+        let mut sanitized_entries = Vec::with_capacity(req.files.len());
+        let mut seen_paths = HashSet::with_capacity(req.files.len());
+        let mut symlink_graph: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for entry in &req.files {
+            let rel = sanitize_rel_path(&entry.path)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if !seen_paths.insert(rel.clone()) {
+                return Err(Status::invalid_argument(format!(
+                    "duplicate workspace entry path '{}'",
+                    rel.display()
+                )));
+            }
+            if !entry.symlink_target.is_empty() || entry.mode == SYMLINK_UNIX_MODE {
+                let target = sanitize_symlink_target(&rel, &entry.symlink_target)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                symlink_graph.insert(rel.clone(), target.clone());
+                sanitized_entries.push(MaterializedEntry::Symlink { rel, target });
+            } else {
+                let hex = sumex_core::cas::validate_sha256_hex(&entry.sha256)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                sanitized_entries.push(MaterializedEntry::File {
+                    rel,
+                    hex,
+                    mode: entry.mode,
+                });
+            }
+        }
+
+        validate_workspace_symlink_graph(&symlink_graph)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let (l1_cache_hits, blobs_fetched) = {
+            let _fetch_guard = self.fetch_lock.lock().await;
+            let mut missing_digests = Vec::new();
+            let mut seen_missing = HashSet::new();
+            let mut hits = 0u64;
+
+            for item in &sanitized_entries {
+                if let MaterializedEntry::File { hex, .. } = item {
+                    let exists = self
+                        .l1_cas
+                        .has(hex)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    if exists {
+                        hits += 1;
+                    } else if seen_missing.insert(hex.clone()) {
+                        missing_digests.push(hex.clone());
+                    }
+                }
+            }
+
+            let mut fetched = 0u64;
+            if !missing_digests.is_empty() {
+                if req.control_plane_endpoint.trim().is_empty() {
+                    return Err(Status::failed_precondition(
+                        "missing blobs in L1 CAS but control_plane_endpoint is empty",
+                    ));
+                }
+                let mut remaining: VecDeque<String> = missing_digests.into_iter().collect();
+                let mut pending_set: HashSet<String> = remaining.iter().cloned().collect();
+                let mut batch_limit = FETCH_BATCH_SIZE;
+
+                while !remaining.is_empty() {
+                    let batch = build_budgeted_digest_batch(
+                        &remaining,
+                        &req.workspace_token,
+                        batch_limit,
+                        MAX_FETCH_REQUEST_BYTES,
+                    );
+                    let requested_count = batch.len();
+                    let mut client = self
+                        .get_registry_client(&req.control_plane_endpoint)
+                        .await?;
+                    let mut fetch_req = with_bearer_auth(
+                        pb::FetchBlobsRequest {
+                            workspace_token: req.workspace_token.clone(),
+                            sha256_digests: batch.clone(),
+                        },
+                        self.auth_token.as_deref(),
+                    )?;
+                    fetch_req.set_timeout(FETCH_BLOBS_RPC_TIMEOUT);
+                    let resp = match client.fetch_blobs(fetch_req).await {
+                        Ok(r) => r.into_inner(),
+                        Err(_) => {
+                            self.control_plane_clients
+                                .lock()
+                                .await
+                                .remove(&req.control_plane_endpoint);
+                            let mut retry_client = self
+                                .get_registry_client(&req.control_plane_endpoint)
+                                .await?;
+                            let mut retry_req = with_bearer_auth(
+                                pb::FetchBlobsRequest {
+                                    workspace_token: req.workspace_token.clone(),
+                                    sha256_digests: batch,
+                                },
+                                self.auth_token.as_deref(),
+                            )?;
+                            retry_req.set_timeout(FETCH_BLOBS_RPC_TIMEOUT);
+                            match retry_client.fetch_blobs(retry_req).await {
+                                Ok(r) => r.into_inner(),
+                                Err(err) => {
+                                    self.control_plane_clients
+                                        .lock()
+                                        .await
+                                        .remove(&req.control_plane_endpoint);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    };
+                    if resp.blobs.is_empty() {
+                        return Err(Status::internal(
+                            "control plane returned empty FetchBlobsResponse for pending digests",
+                        ));
+                    }
+                    let mut batch_matched = 0usize;
+                    let mut batch_wire_bytes = 0usize;
+                    for chunk in resp.blobs {
+                        let chunk_hex = sumex_core::cas::validate_sha256_hex(&chunk.sha256)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                        batch_wire_bytes =
+                            batch_wire_bytes.saturating_add(blob_chunk_wire_len(&chunk));
+                        self.l1_cas
+                            .put_verified(&chunk_hex, &chunk.data)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                        if pending_set.remove(&chunk_hex) {
+                            batch_matched += 1;
+                            fetched += 1;
+                        }
+                    }
+                    if batch_matched == 0 {
+                        return Err(Status::internal(
+                            "control plane FetchBlobsResponse matched zero pending digests",
+                        ));
+                    }
+                    remaining.retain(|d| pending_set.contains(d));
+                    if batch_matched < requested_count && batch_wire_bytes > 0 {
+                        let avg = (batch_wire_bytes / batch_matched).max(1);
+                        batch_limit = (MAX_FETCH_RESPONSE_BYTES / avg).clamp(1, FETCH_BATCH_SIZE);
+                    } else if batch_matched == requested_count && batch_limit < FETCH_BATCH_SIZE {
+                        batch_limit = batch_limit.saturating_mul(2).min(FETCH_BATCH_SIZE);
+                    }
+                }
+            }
+            (hits, fetched)
+        };
+
+        // Materialize isolated step workspace under worker data_dir from L1 CAS:
+        // regular files first, then relative symlinks.
+        let workspaces_root = self.l1_cas.workspaces_dir();
+        std::fs::create_dir_all(&workspaces_root)
+            .map_err(|e| Status::internal(format!("create workspaces dir: {e}")))?;
+        let ws_dir = tempfile::Builder::new()
+            .prefix("step-")
+            .tempdir_in(&workspaces_root)
+            .map_err(|e| Status::internal(format!("create ephemeral step workspace: {e}")))?;
+        let read_only_lowerdir = self.inner_runner.backend_name() == "overlay_isolated";
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        for item in &sanitized_entries {
+            if let MaterializedEntry::File { rel, hex, mode } = item {
+                ensure_no_symlink_ancestors(ws_dir.path(), rel)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let src = self
+                    .l1_cas
+                    .object_path(hex)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                let dst = ws_dir.path().join(rel);
+                if let Some(parent) = dst.parent()
+                    && created_dirs.insert(parent.to_path_buf())
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+                }
+                materialize_blob_file(&src, &dst, *mode, read_only_lowerdir)
+                    .map_err(|e| Status::internal(format!("materialize {}: {e}", rel.display())))?;
+            }
+        }
+        for item in &sanitized_entries {
+            if let MaterializedEntry::Symlink { rel, target } = item {
+                ensure_no_symlink_ancestors(ws_dir.path(), rel)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let dst = ws_dir.path().join(rel);
+                if std::fs::symlink_metadata(&dst).is_ok() {
+                    return Err(Status::invalid_argument(format!(
+                        "symlink destination '{}' already exists",
+                        rel.display()
+                    )));
+                }
+                if let Some(parent) = dst.parent()
+                    && created_dirs.insert(parent.to_path_buf())
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+                }
+                create_relative_symlink(target, &dst)?;
+            }
+        }
+
+        let canon_ws_root =
+            std::fs::canonicalize(ws_dir.path()).map_err(|e| Status::internal(e.to_string()))?;
+        for item in &sanitized_entries {
+            if let MaterializedEntry::Symlink { rel, .. } = item {
+                let link_path = ws_dir.path().join(rel);
+                if let Ok(canon_target) = std::fs::canonicalize(&link_path)
+                    && !canon_target.starts_with(&canon_ws_root)
+                {
+                    return Err(Status::invalid_argument(format!(
+                        "symlink '{}' resolves outside workspace root",
+                        rel.display()
+                    )));
+                }
+            }
+        }
+
+        Ok((ws_dir, l1_cache_hits, blobs_fetched))
+    }
+}
+
+pub(super) struct ActiveSlotCounterGuard<'a> {
+    pub(super) counter: &'a AtomicU32,
+    pub(super) drain_notify: &'a Notify,
+}
+
+impl<'a> ActiveSlotCounterGuard<'a> {
+    pub(super) fn enter(counter: &'a AtomicU32, drain_notify: &'a Notify) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter,
+            drain_notify,
+        }
+    }
+}
+
+impl Drop for ActiveSlotCounterGuard<'_> {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drain_notify.notify_waiters();
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl {
+    async fn ping(
+        &self,
+        request: Request<pb::WorkerPingRequest>,
+    ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+        self.check_auth(&request)?;
+        let kernel_release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        Ok(Response::new(pb::WorkerPingResponse {
+            worker_id: self.worker_id.clone(),
+            backend: self.inner_runner.backend_name().to_string(),
+            kernel_release,
+            ready: !self.is_draining(),
+        }))
+    }
+
+    async fn execute_remote_step(
+        &self,
+        request: Request<pb::ExecuteRemoteStepRequest>,
+    ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+        self.check_auth(&request)?;
+        let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots, &self.drain_notify);
+        if self.is_draining() {
+            return Err(Status::unavailable(format!(
+                "worker '{}' is draining",
+                self.worker_id
+            )));
+        }
+
+        let req = request.into_inner();
+        let step: StepSpec = serde_json::from_str(&req.step_spec_json)
+            .map_err(|e| Status::invalid_argument(format!("invalid step_spec_json: {e}")))?;
+
+        let _permit = self
+            .slot_sem
+            .acquire()
+            .await
+            .map_err(|e| Status::internal(format!("slot semaphore closed: {e}")))?;
+        if self.is_draining() {
+            return Err(Status::unavailable(format!(
+                "worker '{}' is draining",
+                self.worker_id
+            )));
+        }
+
+        let (ws_dir, l1_cache_hits, blobs_fetched) = self.materialize_workspace(&req).await?;
+
+        let out = self
+            .inner_runner
+            .execute_step(ws_dir.path(), &step)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let (output_files, output_blobs) = if out.exit_code == 0 && !step.outputs.is_empty() {
+            collect_declared_outputs(ws_dir.path(), &step.outputs)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        Ok(Response::new(pb::ExecuteRemoteStepResponse {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            duration_ms: out.duration_ms,
+            vm_boot_ms: out.vm_boot_ms,
+            runner_backend: format!("remote:{}", out.runner_backend),
+            worker_id: self.worker_id.clone(),
+            l1_cache_hits,
+            blobs_fetched,
+            output_files,
+            output_blobs,
+        }))
+    }
+}
+
+pub(super) fn collect_declared_outputs(
+    ws_root: &Path,
+    outputs: &[String],
+) -> Result<(Vec<pb::WorkspaceFileEntry>, Vec<pb::BlobChunk>), Status> {
+    collect_declared_outputs_with_limit(ws_root, outputs, MAX_FETCH_RESPONSE_BYTES)
+}
+
+pub(super) fn collect_declared_outputs_with_limit(
+    ws_root: &Path,
+    outputs: &[String],
+    max_total_bytes: usize,
+) -> Result<(Vec<pb::WorkspaceFileEntry>, Vec<pb::BlobChunk>), Status> {
+    if outputs.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let matcher = sumex_core::patch::OutputMatcher::new(outputs)
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+    let mut files = Vec::new();
+    let mut blobs = Vec::new();
+    let mut seen_hashes = HashSet::new();
+    let mut total_bytes = 0usize;
+
+    for entry_res in WalkDir::new(ws_root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !(e.depth() == 1 && e.file_type().is_dir() && e.file_name() == ".git"))
+    {
+        let entry = entry_res.map_err(|e| Status::internal(format!("walk outputs: {e}")))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(ws_root)
+            .map_err(|e| Status::internal(format!("strip workspace prefix: {e}")))?;
+        if !matcher.is_match(rel) {
+            continue;
+        }
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| Status::invalid_argument("non-UTF-8 output path"))?
+            .to_string();
+        let meta = std::fs::symlink_metadata(entry.path())
+            .map_err(|e| Status::internal(format!("stat output {rel_str}: {e}")))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(Status::invalid_argument(format!(
+                "refusing non-regular output '{rel_str}'"
+            )));
+        }
+        if meta.len() > max_total_bytes as u64 {
+            return Err(Status::resource_exhausted(format!(
+                "declared output '{rel_str}' ({} bytes) exceeds remote output limit ({max_total_bytes} bytes)",
+                meta.len()
+            )));
+        }
+        let data = std::fs::read(entry.path())
+            .map_err(|e| Status::internal(format!("read output {rel_str}: {e}")))?;
+        let sha = hex::encode(Sha256::digest(&data));
+        let mode = read_unix_mode(entry.path());
+        total_bytes =
+            total_bytes.saturating_add(rel_str.len().saturating_add(sha.len()).saturating_add(16));
+        if seen_hashes.insert(sha.clone()) {
+            let chunk = pb::BlobChunk {
+                sha256: sha.clone(),
+                data,
+            };
+            total_bytes = total_bytes.saturating_add(blob_chunk_wire_len(&chunk));
+            if total_bytes > max_total_bytes {
+                return Err(Status::resource_exhausted(format!(
+                    "declared outputs exceed remote output limit ({max_total_bytes} bytes)"
+                )));
+            }
+            blobs.push(chunk);
+        } else if total_bytes > max_total_bytes {
+            return Err(Status::resource_exhausted(format!(
+                "declared outputs exceed remote output limit ({max_total_bytes} bytes)"
+            )));
+        }
+        files.push(pb::WorkspaceFileEntry {
+            path: rel_str,
+            sha256: sha,
+            mode,
+            symlink_target: String::new(),
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((files, blobs))
+}
+#[cfg(unix)]
+pub(super) fn read_unix_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o644)
+}
+
+#[cfg(not(unix))]
+pub(super) fn read_unix_mode(_path: &Path) -> u32 {
+    0o644
+}
+
+/// Materialization strategy used when staging an L1 CAS blob into a step workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializeStrategy {
+    HardLink,
+    Copy,
+}
+
+/// Safely materializes a CAS blob file from `src` to `dst`, hardlinking only when `src`
+/// already has exact `mode & 0o777` permissions and is read-only or destined for a read-only
+/// OverlayFS lowerdir; otherwise falls back to copying and applying the sanitized Unix mode.
+pub fn materialize_blob_file(
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+    read_only_lowerdir: bool,
+) -> std::io::Result<MaterializeStrategy> {
+    let sanitized_mode = mode & 0o777;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let src_meta = std::fs::symlink_metadata(src)?;
+        let src_mode = src_meta.permissions().mode() & 0o777;
+        let is_read_only = (sanitized_mode & 0o222) == 0;
+        if src_meta.file_type().is_file()
+            && src_mode == sanitized_mode
+            && (is_read_only || read_only_lowerdir)
+            && std::fs::hard_link(src, dst).is_ok()
+        {
+            return Ok(MaterializeStrategy::HardLink);
+        }
+    }
+    let _ = read_only_lowerdir;
+    std::fs::copy(src, dst)?;
+    set_unix_mode_io(dst, sanitized_mode)?;
+    Ok(MaterializeStrategy::Copy)
+}
+
+#[cfg(unix)]
+pub(super) fn set_unix_mode_io(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let sanitized_mode = mode & 0o777;
+    if sanitized_mode != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(sanitized_mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn set_unix_mode_io(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn create_relative_symlink(target: &Path, dst: &Path) -> Result<(), Status> {
+    std::os::unix::fs::symlink(target, dst)
+        .map_err(|e| Status::internal(format!("create symlink {}: {e}", dst.display())))
+}
+
+#[cfg(not(unix))]
+pub(super) fn create_relative_symlink(_target: &Path, _dst: &Path) -> Result<(), Status> {
+    Ok(())
+}

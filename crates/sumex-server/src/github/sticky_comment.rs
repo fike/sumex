@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::GitHubPoller;
+use super::api::{PaginatedFetch, is_rate_limit_response};
+use super::auth::SumexBotIdentity;
+use super::checks::{
+    append_diagnostics_markdown, build_overall_failure_desc, fenced_code_block,
+    tail_non_empty_lines, truncate, truncate_tail_utf8, utf8_prefix,
+};
+use super::git_mirror::validate_repo_slug;
+use anyhow::Result;
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use tracing::warn;
+
+pub(super) const MAX_PR_COMMENT_CHARS: usize = 65_536;
+pub(super) const MAX_STICKY_HISTORY_ENTRIES: usize = 10;
+
+pub(super) const STICKY_EVIDENCE_MARKER: &str = "<!-- sumex-ci-evidence -->";
+pub(super) const STICKY_HEAD_PREFIX: &str = "<!-- sumex-ci-head:v1:";
+pub(super) const STICKY_HISTORY_START: &str = "<!-- sumex-ci-history:start -->";
+pub(super) const STICKY_HISTORY_END: &str = "<!-- sumex-ci-history:end -->";
+
+pub(super) fn is_sumex_authored_comment(
+    comment: &serde_json::Value,
+    identity: Option<&SumexBotIdentity>,
+    is_app_auth: bool,
+) -> bool {
+    let Some(body) = comment.get("body").and_then(|b| b.as_str()) else {
+        return false;
+    };
+    if !body.contains("<!-- sumex-ci-evidence -->") {
+        return false;
+    }
+    let comment_app_id = comment
+        .get("performed_via_github_app")
+        .and_then(|a| a.get("id"))
+        .and_then(|v| v.as_u64());
+    let comment_app_slug = comment
+        .get("performed_via_github_app")
+        .and_then(|a| a.get("slug"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let user_obj = comment.get("user").filter(|v| !v.is_null());
+    let user_login = user_obj
+        .and_then(|u| u.get("login"))
+        .and_then(|l| l.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let user_type = user_obj
+        .and_then(|u| u.get("type"))
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    if let Some(id) = identity {
+        if let (Some(expected_app), Some(actual_app)) = (id.app_id, comment_app_id)
+            && expected_app == actual_app
+        {
+            return true;
+        }
+        if let Some(slug) = &comment_app_slug
+            && id
+                .logins
+                .iter()
+                .any(|l| l == slug || l == &format!("{slug}[bot]"))
+        {
+            return true;
+        }
+        if let Some(login) = &user_login {
+            if !id.logins.is_empty() {
+                return id.logins.iter().any(|l| l == login);
+            }
+            if is_app_auth {
+                return user_type.as_deref() == Some("bot") || login.ends_with("[bot]");
+            }
+        }
+    }
+
+    if is_app_auth && let Some(login) = &user_login {
+        return (user_type.as_deref() == Some("bot") || login.ends_with("[bot]"))
+            && body.trim_start().starts_with("<!-- sumex-ci-evidence -->");
+    }
+
+    user_login.is_none()
+        || (identity.is_none() && body.trim_start().starts_with("<!-- sumex-ci-evidence -->"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StickyRunEntry {
+    pub(super) commit_sha: String,
+    pub(super) state: String,
+    pub(super) policy: String,
+    pub(super) summary: String,
+    pub(super) duration: String,
+    pub(super) run_id: String,
+}
+
+pub(super) fn sticky_entry_for_run_result(res: &crate::engine::RunResult) -> StickyRunEntry {
+    let short_commit = utf8_prefix(&res.base_commit, 12);
+    let summary = if res.state == "PASSED" {
+        if res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired {
+            if res.policy.violations.is_empty() {
+                format!("Human review required ({:?} risk)", res.policy.risk_level)
+            } else {
+                format!(
+                    "Human review required: {}",
+                    res.policy.violations.join(", ")
+                )
+            }
+        } else {
+            format!("{} step(s) passed", res.steps.len())
+        }
+    } else if res.state == "BLOCKED_BY_POLICY" {
+        if res.policy.violations.is_empty() {
+            "Blocked by policy".to_string()
+        } else {
+            res.policy.violations.join(", ")
+        }
+    } else {
+        build_overall_failure_desc(res)
+    };
+    StickyRunEntry {
+        commit_sha: short_commit.to_string(),
+        state: res.state.clone(),
+        policy: format!("{:?}", res.policy.decision),
+        summary: truncate(&summary, 140),
+        duration: format!("{} ms", res.patch_to_feedback_ms),
+        run_id: res.run_id.clone(),
+    }
+}
+
+pub(super) fn encode_sticky_head_tag(entry: &StickyRunEntry) -> String {
+    use base64::Engine as _;
+    let json = serde_json::to_vec(entry).unwrap_or_default();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+    format!("{STICKY_HEAD_PREFIX}{encoded} -->")
+}
+
+pub(super) fn strip_history_block(body: &str) -> &str {
+    if let Some(start) = body.rfind(STICKY_HISTORY_START)
+        && let Some(tail) = body.get(start..)
+        && tail.contains(STICKY_HISTORY_END)
+    {
+        return body.get(..start).unwrap_or("").trim_end();
+    }
+    body
+}
+
+pub(super) fn strip_markdown_code(raw: &str) -> String {
+    raw.trim().trim_matches('`').trim().to_string()
+}
+
+pub(super) fn extract_state_token(cell: &str) -> String {
+    if let Some((_, after_open)) = cell.split_once('`')
+        && let Some((inside, _)) = after_open.split_once('`')
+    {
+        return inside.trim().to_string();
+    }
+    cell.split_whitespace()
+        .find(|w| w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or("UNKNOWN")
+        .to_string()
+}
+
+pub(super) fn parse_sticky_head_entry(comment_body: &str) -> Option<StickyRunEntry> {
+    use base64::Engine as _;
+    let head_part = strip_history_block(comment_body);
+    for line in head_part.lines().take(6) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(STICKY_HEAD_PREFIX)
+            && let Some(b64) = rest.strip_suffix("-->").map(str::trim)
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && let Ok(entry) = serde_json::from_slice::<StickyRunEntry>(&bytes)
+        {
+            return Some(entry);
+        }
+    }
+
+    // Fallback parser for legacy or synthetic sticky comments lacking `sumex-ci-head` metadata.
+    let mut state: Option<String> = None;
+    let mut commit_sha: Option<String> = None;
+    let mut run_id: Option<String> = None;
+    let mut policy: Option<String> = None;
+    for line in head_part.lines() {
+        let trimmed = line.trim();
+        if state.is_none()
+            && trimmed.starts_with("### ")
+            && let Some((_, after_open)) = trimmed.rsplit_once("(`")
+            && let Some((inside, _)) = after_open.split_once("`)")
+        {
+            state = Some(inside.trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Run ID:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            run_id = Some(val.trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Commit:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            commit_sha = Some(val.trim().to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **Policy:**")
+            && let Some(val) = rest.split('`').nth(1)
+        {
+            policy = Some(val.trim().to_string());
+        }
+    }
+    let parsed_state = state?;
+    Some(StickyRunEntry {
+        commit_sha: commit_sha.unwrap_or_else(|| "unknown".into()),
+        summary: parsed_state.clone(),
+        state: parsed_state,
+        policy: policy.unwrap_or_else(|| "-".into()),
+        duration: "-".into(),
+        run_id: run_id.unwrap_or_else(|| "-".into()),
+    })
+}
+
+pub(super) fn split_unescaped_pipes(line: &str) -> Vec<String> {
+    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push('\\');
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cells.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    cells.push(current);
+    cells
+}
+
+pub(super) fn parse_sticky_history(comment_body: &str) -> Vec<StickyRunEntry> {
+    let Some((_, after_start)) = comment_body.rsplit_once(STICKY_HISTORY_START) else {
+        return Vec::new();
+    };
+    let Some((section, _)) = after_start.split_once(STICKY_HISTORY_END) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with('|') && trimmed.ends_with('|')) {
+            continue;
+        }
+        let cells = split_unescaped_pipes(trimmed);
+        let [c0, c1, c2, c3, c4, c5, ..] = cells.as_slice() else {
+            continue;
+        };
+        let c0 = c0.trim();
+        if c0 == "Commit" || c0.starts_with(":---") || c0.starts_with("---") {
+            continue;
+        }
+        entries.push(StickyRunEntry {
+            commit_sha: strip_markdown_code(c0),
+            state: extract_state_token(c1.trim()),
+            policy: strip_markdown_code(c2.trim()),
+            summary: unescape_table_cell(c3.trim()),
+            duration: strip_markdown_code(c4.trim()),
+            run_id: strip_markdown_code(c5.trim()),
+        });
+    }
+    entries
+}
+
+pub(super) fn escape_table_cell(raw: &str) -> String {
+    let collapsed = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '`' => out.push_str("\\`"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(super) fn unescape_table_cell(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if matches!(next, '\\' | '|' | '`') => {
+                    chars.next();
+                    out.push(next);
+                }
+                _ => out.push('\\'),
+            }
+        } else if ch == '&' {
+            let rest: String = chars.clone().take(4).collect();
+            if rest.starts_with("lt;") {
+                for _ in 0..3 {
+                    chars.next();
+                }
+                out.push('<');
+            } else if rest.starts_with("gt;") {
+                for _ in 0..3 {
+                    chars.next();
+                }
+                out.push('>');
+            } else if rest == "amp;" {
+                for _ in 0..4 {
+                    chars.next();
+                }
+                out.push('&');
+            } else {
+                out.push('&');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(super) fn sanitize_code_cell(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' | '|' | '`' => ' ',
+            '<' => '(',
+            '>' => ')',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(super) fn render_sticky_history_block(entries: &[StickyRunEntry]) -> String {
+    let mut out = String::new();
+    out.push_str(STICKY_HISTORY_START);
+    out.push('\n');
+    out.push_str("<details>\n");
+    out.push_str(&format!(
+        "<summary>📜 Previous runs ({})</summary>\n\n",
+        entries.len()
+    ));
+    out.push_str("| Commit | State | Policy | Summary / Error | Duration | Run ID |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | ---: | :--- |\n");
+    for e in entries {
+        let commit = sanitize_code_cell(&e.commit_sha);
+        let state = sanitize_code_cell(&e.state);
+        let policy = sanitize_code_cell(&e.policy);
+        let summary = escape_table_cell(&e.summary);
+        let duration = sanitize_code_cell(&e.duration);
+        let run_id = sanitize_code_cell(&e.run_id);
+        let state_badge = match state.as_str() {
+            "PASSED" if policy == "HumanReviewRequired" => format!("⚠️ `{state}`"),
+            "PASSED" => format!("✅ `{state}`"),
+            "BLOCKED_BY_POLICY" => format!("🛑 `{state}`"),
+            _ => format!("❌ `{state}`"),
+        };
+        out.push_str(&format!(
+            "| `{commit}` | {state_badge} | `{policy}` | {summary} | `{duration}` | `{run_id}` |\n"
+        ));
+    }
+    out.push_str("\n</details>\n");
+    out.push_str(STICKY_HISTORY_END);
+    out
+}
+
+pub(super) fn fits_pr_comment_limit(s: &str) -> bool {
+    s.len() <= MAX_PR_COMMENT_CHARS && s.chars().count() <= MAX_PR_COMMENT_CHARS
+}
+
+pub(super) fn compact_head_log_evidence(head_md: &str) -> String {
+    if fits_pr_comment_limit(head_md) {
+        return head_md.to_string();
+    }
+    if let Some((prefix, _)) = head_md.split_once("\n#### Log Evidence") {
+        let note = "\n#### Log Evidence (extracted from SHA-256 CAS)\n\n_Omitted to fit GitHub's 65,536-character PR comment limit; inspect full step logs in CAS or Check Runs._\n";
+        let candidate = format!("{prefix}{note}");
+        if fits_pr_comment_limit(&candidate) {
+            return candidate;
+        }
+    }
+    truncate(head_md, MAX_PR_COMMENT_CHARS)
+}
+
+pub(super) fn compose_sticky_pr_comment(
+    existing_comment_body: Option<&str>,
+    new_head_md: &str,
+) -> String {
+    let new_head_clean = strip_history_block(new_head_md).trim_end_matches('\n');
+    let new_head_entry = parse_sticky_head_entry(new_head_clean);
+
+    let mut raw_history = Vec::new();
+    if let Some(old_body) = existing_comment_body {
+        if let Some(prev_head) = parse_sticky_head_entry(old_body) {
+            raw_history.push(prev_head);
+        }
+        raw_history.extend(parse_sticky_history(old_body));
+    }
+
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    if let Some(cur) = &new_head_entry {
+        seen_keys.insert((cur.commit_sha.clone(), cur.run_id.clone()));
+    }
+    let mut history = Vec::new();
+    for entry in raw_history {
+        if seen_keys.insert((entry.commit_sha.clone(), entry.run_id.clone())) {
+            history.push(entry);
+            if history.len() >= MAX_STICKY_HISTORY_ENTRIES {
+                break;
+            }
+        }
+    }
+
+    // Trim oldest history rows FIRST before ever touching current HEAD content.
+    while !history.is_empty() {
+        let candidate = format!(
+            "{new_head_clean}\n\n{}\n",
+            render_sticky_history_block(&history)
+        );
+        if fits_pr_comment_limit(&candidate) {
+            return candidate;
+        }
+        history.pop();
+    }
+
+    let with_trailing_newline = format!("{new_head_clean}\n");
+    if fits_pr_comment_limit(&with_trailing_newline) {
+        return with_trailing_newline;
+    }
+    compact_head_log_evidence(new_head_clean)
+}
+
+impl GitHubPoller {
+    pub(super) async fn build_evidence_markdown(
+        &self,
+        res: &crate::engine::RunResult,
+        pr_number: u64,
+    ) -> String {
+        self.build_ref_evidence_markdown(res, &format!("PR #{pr_number}"))
+            .await
+    }
+
+    pub(super) async fn build_ref_evidence_markdown(
+        &self,
+        res: &crate::engine::RunResult,
+        ref_label: &str,
+    ) -> String {
+        let icon = if res.state == "PASSED"
+            && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
+        {
+            "⚠️"
+        } else if res.state == "PASSED" {
+            "✅"
+        } else {
+            "❌"
+        };
+        let head_entry = sticky_entry_for_run_result(res);
+        let mut md = String::new();
+        md.push_str(STICKY_EVIDENCE_MARKER);
+        md.push('\n');
+        md.push_str(&encode_sticky_head_tag(&head_entry));
+        md.push('\n');
+        md.push_str(&format!(
+            "### {icon} Sumex CI — {ref_label} (`{}`)\n\n",
+            res.state
+        ));
+        md.push_str(&format!(
+            "- **Run ID:** `{}` | **Latency (`patch_to_feedback`):** `{} ms`\n",
+            res.run_id, res.patch_to_feedback_ms
+        ));
+        md.push_str(&format!(
+            "- **Commit:** `{}` | **Virtual Tree:** `{}`\n",
+            utf8_prefix(&res.base_commit, 12),
+            utf8_prefix(&res.virtual_tree_hash, 24)
+        ));
+        md.push_str(&format!(
+            "- **Policy:** `{:?}` (Risk: `{:?}`) | **SLSA Provenance v1:** `{}`\n\n",
+            res.policy.decision, res.policy.risk_level, res.provenance_cas_hash
+        ));
+
+        if !res.policy.violations.is_empty() {
+            md.push_str("#### 🛡️ Policy Violations\n\n");
+            for v in &res.policy.violations {
+                md.push_str(&format!("- `{v}`\n"));
+            }
+            md.push('\n');
+        }
+
+        let mut step_logs: HashMap<String, String> = HashMap::new();
+        for s in &res.steps {
+            let log_text = self.read_clean_cas_log(&s.raw_log_cas_hash).await;
+            step_logs.insert(s.step_id.clone(), log_text);
+        }
+
+        let failed_steps: Vec<_> = res.steps.iter().filter(|s| s.state != "PASSED").collect();
+        if !failed_steps.is_empty() {
+            md.push_str("#### 🚨 Root Cause\n\n");
+            for fs in &failed_steps {
+                md.push_str(&format!(
+                    "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
+                    fs.step_id, fs.state, fs.exit_code, fs.duration_ms
+                ));
+                let mut showed_structured = false;
+                for report in res.diagnostics.iter().filter(|r| r.step_id == fs.step_id) {
+                    if append_diagnostics_markdown(&mut md, report, "  ") {
+                        showed_structured = true;
+                    }
+                }
+                let has_file_loc = res
+                    .diagnostics
+                    .iter()
+                    .filter(|r| r.step_id == fs.step_id)
+                    .flat_map(|r| r.diagnostics.iter())
+                    .any(|d| d.file.is_some() && d.line.is_some());
+                if (!showed_structured || !has_file_loc)
+                    && let Some(raw_log) = step_logs.get(&fs.step_id)
+                {
+                    let tail = tail_non_empty_lines(raw_log, 25);
+                    if !tail.is_empty() {
+                        md.push_str(&format!("\n{}\n", fenced_code_block("text", &tail)));
+                    }
+                }
+            }
+            md.push('\n');
+        }
+
+        let advisory_steps: Vec<_> = res
+            .steps
+            .iter()
+            .filter(|s| {
+                s.state == "PASSED"
+                    && res
+                        .diagnostics
+                        .iter()
+                        .any(|r| r.step_id == s.step_id && !r.diagnostics.is_empty())
+            })
+            .collect();
+        if !advisory_steps.is_empty() {
+            md.push_str("#### ⚠️ Findings (Non-Blocking)\n\n");
+            for ps in &advisory_steps {
+                md.push_str(&format!(
+                    "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
+                    ps.step_id, ps.state, ps.exit_code, ps.duration_ms
+                ));
+                for report in res.diagnostics.iter().filter(|r| r.step_id == ps.step_id) {
+                    append_diagnostics_markdown(&mut md, report, "  ");
+                }
+            }
+            md.push('\n');
+        }
+
+        md.push_str("| Step | State | Cache | Duration | Exit | Log CAS Hash |\n");
+        md.push_str("| :--- | :---: | :--- | ---: | :---: | :--- |\n");
+        for s in &res.steps {
+            let sicon = if s.state == "PASSED" { "✅" } else { "❌" };
+            let short_hash = utf8_prefix(&s.raw_log_cas_hash, 19);
+            md.push_str(&format!(
+                "| `{}` | {} `{}` | `{}` | `{} ms` | `{}` | `{}` |\n",
+                s.step_id, sicon, s.state, s.cache_hit, s.duration_ms, s.exit_code, short_hash
+            ));
+        }
+
+        md.push_str("\n#### Log Evidence (extracted from SHA-256 CAS)\n");
+        for s in &res.steps {
+            let log_text = step_logs
+                .get(&s.step_id)
+                .map(|raw| {
+                    if raw.len() > 3500 {
+                        format!(
+                            "... (truncated, showing last 3500 bytes) ...\n{}",
+                            truncate_tail_utf8(raw, 3500)
+                        )
+                    } else {
+                        raw.clone()
+                    }
+                })
+                .unwrap_or_else(|| "(log not found in CAS)".to_string());
+            let block = fenced_code_block("text", &log_text);
+            md.push_str(&format!(
+                "\n<details>\n<summary><strong>{}</strong> — {} ({} ms, cache: {})</summary>\n\n{}\n\n</details>\n",
+                s.step_id, s.state, s.duration_ms, s.cache_hit, block
+            ));
+        }
+        md
+    }
+
+    pub(super) async fn upsert_pr_evidence_comment(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        body_md: &str,
+    ) -> Result<Option<String>> {
+        if self.config.dry_run_status {
+            return Ok(None);
+        }
+        validate_repo_slug(repo)?;
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(None);
+        }
+        let list_url = format!(
+            "{}/repos/{}/issues/{}/comments?per_page=100",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            pr_number
+        );
+        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        let identity = self.resolve_auth_identity(token.as_deref()).await;
+        let is_app_auth = self.config.app_auth.is_some();
+        let mut existing_comment: Option<(u64, String)> = None;
+        match self
+            .fetch_paginated_json_with_401_retry::<serde_json::Value>(
+                repo,
+                &list_url,
+                token.as_deref(),
+                None,
+                true,
+                false,
+            )
+            .await
+        {
+            Ok(PaginatedFetch::Items {
+                items: comments, ..
+            }) => {
+                for c in comments {
+                    if is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
+                        && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
+                    {
+                        let old_body = c
+                            .get("body")
+                            .and_then(|b| b.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        existing_comment = Some((cid, old_body));
+                        break;
+                    }
+                }
+            }
+            Ok(PaginatedFetch::NotFound | PaginatedFetch::NotModified) => {}
+            Err(err) => {
+                let redacted = self.sanitize_error(&format!("{err:#}"), token.as_deref());
+                warn!(
+                    repo = %repo,
+                    pr = pr_number,
+                    error = %redacted,
+                    "failed listing PR comments; aborting upsert to avoid duplicate comment"
+                );
+                return Ok(None);
+            }
+        }
+
+        let api_base = self.config.api_base_url.trim_end_matches('/');
+        let post_url = format!("{api_base}/repos/{repo}/issues/{pr_number}/comments");
+
+        if let Some((cid, old_body)) = existing_comment {
+            let patch_body = compose_sticky_pr_comment(Some(&old_body), body_md);
+            let patch_url = format!("{api_base}/repos/{repo}/issues/comments/{cid}");
+            let mut preq = self
+                .http_client()?
+                .patch(&patch_url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .json(&serde_json::json!({ "body": patch_body }));
+            if let Some(tok) = &token {
+                preq = preq.bearer_auth(tok);
+            }
+            let resp = preq.send().await?;
+            let st = resp.status();
+            let headers = resp.headers().clone();
+            if st.is_success() {
+                self.record_rate_limit(st, &headers).await;
+                let val: serde_json::Value = crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await?;
+                return Ok(val
+                    .get("html_url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from));
+            }
+            let raw_txt =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(st, &headers, Some(&raw_txt))
+                .await;
+            let txt = self.sanitize_error(&raw_txt, token.as_deref());
+            if is_rate_limit_response(st, &headers, &raw_txt) {
+                warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment hit rate limit; skipping POST fallback");
+                return Ok(None);
+            }
+            if st != StatusCode::FORBIDDEN && st != StatusCode::NOT_FOUND {
+                warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, body = %txt, "failed to PATCH PR evidence comment");
+                return Ok(None);
+            }
+            warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment denied/missing; falling back to POST");
+        }
+
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(None);
+        }
+
+        let post_body = compose_sticky_pr_comment(None, body_md);
+        let mut wreq = self
+            .http_client()?
+            .post(&post_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(&serde_json::json!({ "body": post_body }));
+        if let Some(tok) = &token {
+            wreq = wreq.bearer_auth(tok);
+        }
+
+        let resp = wreq.send().await?;
+        self.record_rate_limit(resp.status(), resp.headers()).await;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let txt = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token.as_deref(),
+            );
+            warn!(repo = %repo, pr = pr_number, %st, body = %txt, "failed to upsert PR evidence comment");
+            return Ok(None);
+        }
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await?;
+        Ok(val
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(String::from))
+    }
+}

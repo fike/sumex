@@ -1,0 +1,1155 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::endpoint::{
+    MAX_FETCH_RESPONSE_BYTES, MAX_SINGLE_FETCH_BLOB_BYTES, blob_chunk_wire_len,
+    check_grpc_bearer_auth, validate_grpc_endpoint_url,
+};
+use super::hash_ring::ConsistentHashRing;
+use super::l1_cas::{read_verified_blob_confined, strip_sha256_prefix};
+use super::remote_runner::format_queue_timeout_error;
+use crate::engine::pb;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use sumex_core::cas::unix_now_ms;
+use sumex_core::{CasStore, StepSpec};
+use sumex_runner::RunnerError;
+use tokio::sync::Notify;
+use tonic::{Request, Response, Status};
+use tracing::info;
+
+/// CPU and memory demand declared by a `StepSpec` for weighted cluster scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepResourceDemand {
+    pub vcpus: u32,
+    pub memory_mb: u32,
+}
+
+impl Default for StepResourceDemand {
+    fn default() -> Self {
+        Self {
+            vcpus: 1,
+            memory_mb: 512,
+        }
+    }
+}
+
+impl StepResourceDemand {
+    pub fn from_step(step: &StepSpec) -> Self {
+        Self {
+            vcpus: u32::from(step.resources.vcpus).max(1),
+            memory_mb: step.resources.memory_mb.max(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerInfo {
+    pub worker_id: String,
+    pub endpoint: String,
+    pub pool: String,
+    pub backend: String,
+    pub max_slots: u32,
+    pub in_flight: u32,
+    pub capacity_vcpus: u32,
+    pub used_vcpus: u32,
+    pub capacity_memory_mb: u32,
+    pub used_memory_mb: u32,
+    pub l1_cached_blobs: u64,
+    pub last_seen_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerStatusDto {
+    pub worker_id: String,
+    pub endpoint: String,
+    pub pool: String,
+    pub backend: String,
+    pub max_slots: u32,
+    pub in_flight: u32,
+    pub capacity_vcpus: u32,
+    pub used_vcpus: u32,
+    pub capacity_memory_mb: u32,
+    pub used_memory_mb: u32,
+    pub l1_cached_blobs: u64,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterStatusSnapshot {
+    pub queued_steps: u64,
+    pub total_workers: usize,
+    pub total_slots: u32,
+    pub in_flight_slots: u32,
+    pub total_vcpus: u32,
+    pub used_vcpus: u32,
+    pub total_memory_mb: u32,
+    pub used_memory_mb: u32,
+    pub workers: Vec<WorkerStatusDto>,
+}
+
+pub(super) struct WorkspaceBlobSource {
+    pub(super) workspace_root: Option<PathBuf>,
+    pub(super) files_by_hash: HashMap<String, PathBuf>,
+}
+
+pub(super) struct ActiveLease {
+    pub(super) worker_id: String,
+    pub(super) generation: u64,
+    pub(super) vcpus: u32,
+    pub(super) memory_mb: u32,
+}
+
+pub(super) struct WorkerGenerationState {
+    pub(super) generation: u64,
+    pub(super) endpoint: String,
+    pub(super) boot_nonce: String,
+    pub(super) l1_cached_blobs: u64,
+}
+
+pub(super) struct WorkerPoolState {
+    pub(super) workers: HashMap<String, WorkerInfo>,
+    pub(super) worker_generations: HashMap<String, WorkerGenerationState>,
+    pub(super) active_leases: HashMap<u64, ActiveLease>,
+    pub(super) next_generation: u64,
+    pub(super) next_lease_id: u64,
+}
+
+impl WorkerPoolState {
+    pub(super) fn new() -> Self {
+        Self {
+            workers: HashMap::new(),
+            worker_generations: HashMap::new(),
+            active_leases: HashMap::new(),
+            next_generation: 1,
+            next_lease_id: 1,
+        }
+    }
+
+    pub(super) fn prune_idle_generations(&mut self) {
+        let workers = &self.workers;
+        let active_leases = &self.active_leases;
+        self.worker_generations.retain(|wid, _| {
+            workers.contains_key(wid) || active_leases.values().any(|l| l.worker_id == *wid)
+        });
+    }
+
+    pub(super) fn prune_expired(&mut self, now: u64, ttl: u64) -> bool {
+        let prev = self.workers.len();
+        self.workers
+            .retain(|_, w| now.saturating_sub(w.last_seen_unix_ms) <= ttl);
+        let evicted = self.workers.len() < prev;
+        if evicted {
+            self.prune_idle_generations();
+        }
+        evicted
+    }
+
+    pub(super) fn reserved_for(&self, worker_id: &str, generation: u64) -> (u32, u32, u32) {
+        self.active_leases
+            .values()
+            .fold((0u32, 0u32, 0u32), |(slots, vcpus, mem), lease| {
+                if lease.worker_id == worker_id && lease.generation == generation {
+                    (
+                        slots.saturating_add(1),
+                        vcpus.saturating_add(lease.vcpus),
+                        mem.saturating_add(lease.memory_mb),
+                    )
+                } else {
+                    (slots, vcpus, mem)
+                }
+            })
+    }
+}
+
+pub(super) struct QueuedWaiter {
+    pub(super) ticket_id: u64,
+    pub(super) pool: String,
+    pub(super) demand: StepResourceDemand,
+}
+
+/// Control-plane registry tracking remote workers, active run workspaces, and queued demand.
+pub struct WorkerRegistry {
+    pub(super) heartbeat_ttl_ms: u64,
+    pub(super) state: Mutex<WorkerPoolState>,
+    pub(super) active_workspaces: RwLock<HashMap<String, WorkspaceBlobSource>>,
+    pub(super) cas: CasStore,
+    pub(super) queued_steps: AtomicU64,
+    pub(super) slot_notify: Notify,
+    pub(super) wait_queue: Mutex<VecDeque<QueuedWaiter>>,
+    pub(super) next_waiter_id: AtomicU64,
+    pub(super) topology_version: AtomicU64,
+}
+
+impl WorkerRegistry {
+    pub fn new(cas: CasStore, heartbeat_ttl_ms: u64) -> Self {
+        Self {
+            heartbeat_ttl_ms: heartbeat_ttl_ms.max(1_000),
+            state: Mutex::new(WorkerPoolState::new()),
+            active_workspaces: RwLock::new(HashMap::new()),
+            cas,
+            queued_steps: AtomicU64::new(0),
+            slot_notify: Notify::new(),
+            wait_queue: Mutex::new(VecDeque::new()),
+            next_waiter_id: AtomicU64::new(1),
+            topology_version: AtomicU64::new(0),
+        }
+    }
+
+    pub fn register_worker(&self, req: &pb::RegisterWorkerRequest) {
+        let now = unix_now_ms();
+        let pool = if req.pool.trim().is_empty() {
+            "warm".to_string()
+        } else {
+            req.pool.trim().to_string()
+        };
+        let max_slots = req.max_slots.max(1);
+        let capacity_vcpus = if req.capacity_vcpus == 0 {
+            max_slots
+        } else {
+            req.capacity_vcpus
+        };
+        let capacity_memory_mb = if req.capacity_memory_mb == 0 {
+            max_slots.saturating_mul(2048)
+        } else {
+            req.capacity_memory_mb
+        };
+        let mut topology_changed = false;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (generation, preserved_l1) = match state.worker_generations.get(&req.worker_id) {
+                Some(prev)
+                    if prev.endpoint == req.endpoint && prev.boot_nonce == req.boot_nonce =>
+                {
+                    let l1 = state
+                        .workers
+                        .get(&req.worker_id)
+                        .map(|w| w.l1_cached_blobs)
+                        .unwrap_or(prev.l1_cached_blobs);
+                    (prev.generation, l1)
+                }
+                Some(prev) => {
+                    let prev_gen = prev.generation;
+                    topology_changed = true;
+                    state
+                        .active_leases
+                        .retain(|_, l| !(l.worker_id == req.worker_id && l.generation == prev_gen));
+                    let next_gen = state.next_generation;
+                    state.next_generation = state.next_generation.saturating_add(1);
+                    (next_gen, 0)
+                }
+                None => {
+                    if state.workers.contains_key(&req.worker_id) {
+                        topology_changed = true;
+                    }
+                    let next_gen = state.next_generation;
+                    state.next_generation = state.next_generation.saturating_add(1);
+                    (next_gen, 0)
+                }
+            };
+            let (in_flight, used_vcpus, used_memory_mb) =
+                state.reserved_for(&req.worker_id, generation);
+            let info = WorkerInfo {
+                worker_id: req.worker_id.clone(),
+                endpoint: req.endpoint.clone(),
+                pool,
+                backend: req.backend.clone(),
+                max_slots,
+                in_flight,
+                capacity_vcpus,
+                used_vcpus,
+                capacity_memory_mb,
+                used_memory_mb,
+                l1_cached_blobs: preserved_l1,
+                last_seen_unix_ms: now,
+            };
+            state.workers.insert(req.worker_id.clone(), info);
+            state.worker_generations.insert(
+                req.worker_id.clone(),
+                WorkerGenerationState {
+                    generation,
+                    endpoint: req.endpoint.clone(),
+                    boot_nonce: req.boot_nonce.clone(),
+                    l1_cached_blobs: preserved_l1,
+                },
+            );
+        }
+        if topology_changed {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        self.slot_notify.notify_waiters();
+    }
+
+    pub fn heartbeat(&self, req: &pb::HeartbeatRequest) -> bool {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        if let Some(w) = state.workers.get_mut(&req.worker_id) {
+            w.l1_cached_blobs = req.l1_cached_blobs;
+            w.last_seen_unix_ms = now;
+            if let Some(gen_state) = state.worker_generations.get_mut(&req.worker_id) {
+                gen_state.l1_cached_blobs = req.l1_cached_blobs;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn deregister_worker(&self, worker_id: &str) -> bool {
+        self.deregister_worker_with_guard(worker_id, None)
+    }
+
+    /// Deregisters `worker_id` only if its active registration generation matches `generation`,
+    /// preventing stale RPC failures from evicting a newer worker generation.
+    pub fn deregister_worker_if_generation(&self, worker_id: &str, generation: u64) -> bool {
+        self.deregister_worker_with_guard(worker_id, Some(generation))
+    }
+
+    pub(super) fn deregister_worker_with_guard(
+        &self,
+        worker_id: &str,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        let removed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(expected_gen) = expected_generation
+                && state
+                    .worker_generations
+                    .get(worker_id)
+                    .map(|g| g.generation)
+                    != Some(expected_gen)
+            {
+                return false;
+            }
+            let removed = state.workers.remove(worker_id).is_some();
+            if removed {
+                state.prune_idle_generations();
+            }
+            removed
+        };
+        if removed {
+            self.topology_version.fetch_add(1, Ordering::Release);
+            self.slot_notify.notify_waiters();
+        }
+        removed
+    }
+
+    pub fn register_workspace(
+        self: &Arc<Self>,
+        token: String,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
+        self.register_workspace_inner(token, None, files_by_hash)
+    }
+
+    pub fn register_workspace_confined(
+        self: &Arc<Self>,
+        token: String,
+        workspace_root: &Path,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
+        let canon_root =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let normalized: HashMap<String, PathBuf> = files_by_hash
+            .into_iter()
+            .map(|(k, v)| {
+                let rel = v
+                    .strip_prefix(workspace_root)
+                    .or_else(|_| v.strip_prefix(&canon_root))
+                    .map(Path::to_path_buf)
+                    .unwrap_or(v);
+                (k, rel)
+            })
+            .collect();
+        self.register_workspace_inner(token, Some(canon_root), normalized)
+    }
+
+    pub(super) fn register_workspace_inner(
+        self: &Arc<Self>,
+        token: String,
+        workspace_root: Option<PathBuf>,
+        files_by_hash: HashMap<String, PathBuf>,
+    ) -> WorkspaceGuard {
+        let normalized: HashMap<String, PathBuf> = files_by_hash
+            .into_iter()
+            .map(|(k, v)| (strip_sha256_prefix(&k).to_ascii_lowercase(), v))
+            .collect();
+        if let Ok(mut guard) = self.active_workspaces.write() {
+            guard.insert(
+                token.clone(),
+                WorkspaceBlobSource {
+                    workspace_root,
+                    files_by_hash: normalized,
+                },
+            );
+        }
+        WorkspaceGuard {
+            registry: self.clone(),
+            token,
+        }
+    }
+
+    pub async fn fetch_blobs(
+        &self,
+        workspace_token: &str,
+        digests: &[String],
+    ) -> Result<Vec<pb::BlobChunk>, Status> {
+        self.fetch_blobs_with_budget(workspace_token, digests, MAX_FETCH_RESPONSE_BYTES)
+            .await
+    }
+
+    pub(super) async fn fetch_blobs_with_budget(
+        &self,
+        workspace_token: &str,
+        digests: &[String],
+        max_response_bytes: usize,
+    ) -> Result<Vec<pb::BlobChunk>, Status> {
+        if workspace_token.trim().is_empty() {
+            return Err(Status::permission_denied(
+                "invalid or expired workspace_token",
+            ));
+        }
+
+        let mut normalized_digests = Vec::with_capacity(digests.len());
+        let mut seen = HashSet::with_capacity(digests.len());
+        for digest in digests {
+            let hex = sumex_core::cas::validate_sha256_hex(digest)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if seen.insert(hex.clone()) {
+                normalized_digests.push(hex);
+            }
+        }
+
+        let (ws_root, paths): (Option<PathBuf>, Vec<(String, PathBuf)>) = {
+            let guard = self
+                .active_workspaces
+                .read()
+                .map_err(|_| Status::internal("workspace registry lock poisoned"))?;
+            let source = guard
+                .get(workspace_token)
+                .ok_or_else(|| Status::permission_denied("invalid or expired workspace_token"))?;
+            let mut resolved = Vec::with_capacity(normalized_digests.len());
+            for hex in normalized_digests {
+                let path = source.files_by_hash.get(&hex).cloned().ok_or_else(|| {
+                    Status::not_found(format!("digest '{hex}' is not authorized for workspace"))
+                })?;
+                resolved.push((hex, path));
+            }
+            (source.workspace_root.clone(), resolved)
+        };
+
+        let mut chunks = Vec::new();
+        let mut used_bytes = 0usize;
+        for (hex_digest, path) in paths {
+            let ws_root_clone = ws_root.clone();
+            let expected_hex = hex_digest.clone();
+            let maybe_bytes = tokio::task::spawn_blocking(move || {
+                read_verified_blob_confined(
+                    ws_root_clone,
+                    path,
+                    &expected_hex,
+                    MAX_SINGLE_FETCH_BLOB_BYTES,
+                )
+            })
+            .await
+            .map_err(|_| Status::internal("FetchBlobs read task failed"))??;
+
+            let bytes = match maybe_bytes {
+                Some(data) => data,
+                None => self
+                    .cas
+                    .get_blob(&format!("sha256:{hex_digest}"))
+                    .await
+                    .map_err(|e| Status::not_found(e.to_string()))?,
+            };
+            let chunk = pb::BlobChunk {
+                sha256: hex_digest,
+                data: bytes,
+            };
+            let wire_len = blob_chunk_wire_len(&chunk);
+            if wire_len > MAX_SINGLE_FETCH_BLOB_BYTES {
+                return Err(Status::resource_exhausted(format!(
+                    "blob '{}' ({} bytes) exceeds unary FetchBlobs limit",
+                    chunk.sha256,
+                    chunk.data.len()
+                )));
+            }
+            if !chunks.is_empty() && used_bytes.saturating_add(wire_len) > max_response_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(wire_len);
+            chunks.push(chunk);
+        }
+        Ok(chunks)
+    }
+
+    pub(super) fn worker_load_milli(w: &WorkerInfo) -> u64 {
+        let slot_load = (u64::from(w.in_flight) * 1024) / u64::from(w.max_slots.max(1));
+        let cpu_load = (u64::from(w.used_vcpus) * 1024) / u64::from(w.capacity_vcpus.max(1));
+        let mem_load =
+            (u64::from(w.used_memory_mb) * 1024) / u64::from(w.capacity_memory_mb.max(1));
+        slot_load.max(cpu_load).max(mem_load)
+    }
+
+    pub(super) fn try_reserve_resources(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+    ) -> Option<WorkerSlotLease> {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        self.try_reserve_resources_inner(&mut state, pool, repo_id, demand, None)
+    }
+
+    pub(super) fn try_reserve_resources_inner(
+        self: &Arc<Self>,
+        state: &mut WorkerPoolState,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        exclude_worker: Option<&str>,
+    ) -> Option<WorkerSlotLease> {
+        let pool_ids: Vec<String> = state
+            .workers
+            .values()
+            .filter(|w| pool == "*" || w.pool == pool)
+            .filter(|w| exclude_worker != Some(w.worker_id.as_str()))
+            .map(|w| w.worker_id.clone())
+            .collect();
+        if pool_ids.is_empty() {
+            return None;
+        }
+
+        let ring = ConsistentHashRing::rebuild(&pool_ids);
+        let candidates = ring.preference_order(repo_id);
+        let req_vcpus = demand.vcpus.max(1);
+        let req_mem = demand.memory_mb.max(1);
+
+        let chosen = candidates
+            .into_iter()
+            .enumerate()
+            .filter_map(|(rank, wid)| {
+                let w = state.workers.get(&wid)?;
+                if w.in_flight >= w.max_slots {
+                    return None;
+                }
+                let fits_vcpu = w.used_vcpus.saturating_add(req_vcpus) <= w.capacity_vcpus;
+                let fits_mem = w.used_memory_mb.saturating_add(req_mem) <= w.capacity_memory_mb;
+                let (oversized_penalty, res_vcpus, res_mem) = if fits_vcpu && fits_mem {
+                    (0u8, req_vcpus, req_mem)
+                } else if w.in_flight == 0
+                    && w.used_vcpus == 0
+                    && w.used_memory_mb == 0
+                    && (req_vcpus > w.capacity_vcpus || req_mem > w.capacity_memory_mb)
+                {
+                    // Oversized step exceeds a single worker's advertised capacity: run exclusively
+                    // on a completely idle worker so pipelines do not deadlock, while still preferring
+                    // larger workers (`oversized_penalty == 0`) when available.
+                    (1u8, w.capacity_vcpus, w.capacity_memory_mb)
+                } else {
+                    return None;
+                };
+                let load_milli = Self::worker_load_milli(w);
+                Some((oversized_penalty, load_milli, rank, wid, res_vcpus, res_mem))
+            })
+            .min_by_key(|(oversized, load_milli, rank, ..)| (*oversized, *load_milli, *rank));
+
+        if let Some((_, _, _, wid, res_vcpus, res_mem)) = chosen {
+            let endpoint = {
+                let w = state.workers.get_mut(&wid)?;
+                w.in_flight = w.in_flight.saturating_add(1);
+                w.used_vcpus = w.used_vcpus.saturating_add(res_vcpus);
+                w.used_memory_mb = w.used_memory_mb.saturating_add(res_mem);
+                w.endpoint.clone()
+            };
+            let generation = state
+                .worker_generations
+                .get(&wid)
+                .map(|g| g.generation)
+                .unwrap_or(0);
+            let lease_id = state.next_lease_id;
+            state.next_lease_id = state.next_lease_id.saturating_add(1);
+            state.active_leases.insert(
+                lease_id,
+                ActiveLease {
+                    worker_id: wid.clone(),
+                    generation,
+                    vcpus: res_vcpus,
+                    memory_mb: res_mem,
+                },
+            );
+            return Some(WorkerSlotLease {
+                registry: self.clone(),
+                lease_id,
+                generation,
+                worker_id: wid,
+                endpoint,
+                reserved_vcpus: res_vcpus,
+                reserved_memory_mb: res_mem,
+            });
+        }
+        None
+    }
+
+    pub(super) fn pools_match(a: &str, b: &str) -> bool {
+        a == b || a == "*" || b == "*"
+    }
+
+    /// Reserves capacity for a queued waiter while preserving lock order (`wait_queue` -> `state`).
+    /// On pools with `>= 2` healthy workers, if the pool head waiter is oversized for every worker,
+    /// reserve only the single least-loaded worker for the head waiter so smaller non-oversized
+    /// waiters behind it can backfill onto the remaining workers without starving the head waiter.
+    pub(super) fn try_reserve_for_waiter(
+        self: &Arc<Self>,
+        ticket_id: u64,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+    ) -> Option<WorkerSlotLease> {
+        let q = self
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let head = q.iter().find(|w| Self::pools_match(&w.pool, pool))?;
+        let head_ticket = head.ticket_id;
+        let head_pool = head.pool.clone();
+        let head_demand = head.demand;
+
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+
+        if head_ticket == ticket_id {
+            return self.try_reserve_resources_inner(&mut state, pool, repo_id, demand, None);
+        }
+
+        let head_vcpus = head_demand.vcpus.max(1);
+        let head_mem = head_demand.memory_mb.max(1);
+        let head_pool_workers: Vec<&WorkerInfo> = state
+            .workers
+            .values()
+            .filter(|w| head_pool == "*" || w.pool == head_pool)
+            .collect();
+        if head_pool_workers.len() < 2 {
+            return None;
+        }
+        let head_is_oversized = head_pool_workers
+            .iter()
+            .all(|w| w.capacity_vcpus < head_vcpus || w.capacity_memory_mb < head_mem);
+        if !head_is_oversized {
+            return None;
+        }
+
+        let req_vcpus = demand.vcpus.max(1);
+        let req_mem = demand.memory_mb.max(1);
+        let waiter_fits_somewhere = state
+            .workers
+            .values()
+            .filter(|w| pool == "*" || w.pool == pool)
+            .any(|w| w.capacity_vcpus >= req_vcpus && w.capacity_memory_mb >= req_mem);
+        if !waiter_fits_somewhere {
+            return None;
+        }
+
+        let reserved_worker_id = head_pool_workers
+            .iter()
+            .min_by_key(|w| {
+                (
+                    w.in_flight,
+                    Self::worker_load_milli(w),
+                    w.worker_id.as_str(),
+                )
+            })
+            .map(|w| w.worker_id.clone())?;
+        self.try_reserve_resources_inner(
+            &mut state,
+            pool,
+            repo_id,
+            demand,
+            Some(&reserved_worker_id),
+        )
+    }
+
+    /// Reserves on the fast path only when no matching waiter is already queued, preventing
+    /// newly arriving steps from starving queued waiters.
+    pub(super) fn try_reserve_fast_path(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+    ) -> Option<WorkerSlotLease> {
+        let q = self
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if q.iter().any(|w| Self::pools_match(&w.pool, pool)) {
+            return None;
+        }
+        self.try_reserve_resources(pool, repo_id, demand)
+    }
+
+    pub(super) async fn acquire_worker_resources_with_bounds(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        timeout: Duration,
+        wait_while_workers_active: bool,
+        max_queue_wait: Option<Duration>,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        if let Some(lease) = self.try_reserve_fast_path(pool, repo_id, demand) {
+            return Ok(lease);
+        }
+
+        let queue_guard = QueueWaiterGuard::enter(self, pool, demand);
+        let bounded_deadline = (!wait_while_workers_active).then(|| Instant::now() + timeout);
+        let queue_deadline = if wait_while_workers_active {
+            max_queue_wait.map(|d| Instant::now() + d)
+        } else {
+            None
+        };
+        let mut no_worker_since: Option<Instant> = None;
+
+        loop {
+            let notified = self.slot_notify.notified();
+            tokio::pin!(notified);
+            // Register with Notify before checking queue head / capacity so wakeups are never lost.
+            notified.as_mut().enable();
+
+            if let Some(lease) =
+                self.try_reserve_for_waiter(queue_guard.ticket_id, pool, repo_id, demand)
+            {
+                drop(queue_guard);
+                return Ok(lease);
+            }
+
+            let wait_for = if let Some(deadline) = bounded_deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RunnerError::Remote(format!(
+                        "no ready worker available in pool '{pool}' within {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                (deadline - now).min(Duration::from_millis(200))
+            } else {
+                let active_workers = self.active_worker_count(pool);
+                let now = Instant::now();
+                let no_worker_remaining = if active_workers > 0 {
+                    no_worker_since = None;
+                    None
+                } else {
+                    let since = *no_worker_since.get_or_insert(now);
+                    let elapsed = now.saturating_duration_since(since);
+                    if elapsed >= timeout {
+                        return Err(RunnerError::Remote(format!(
+                            "no ready worker available in pool '{pool}' within {}ms (0 healthy workers registered)",
+                            timeout.as_millis()
+                        )));
+                    }
+                    Some(timeout - elapsed)
+                };
+
+                let queue_remaining = if let Some(q_deadline) = queue_deadline {
+                    if now >= q_deadline {
+                        return Err(format_queue_timeout_error(
+                            pool,
+                            max_queue_wait.unwrap_or_default(),
+                            active_workers,
+                            self.queued_steps.load(Ordering::Acquire),
+                        ));
+                    }
+                    Some(q_deadline - now)
+                } else {
+                    None
+                };
+
+                [
+                    Some(Duration::from_millis(200)),
+                    no_worker_remaining,
+                    queue_remaining,
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(Duration::from_millis(200))
+            };
+
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait_for) => {}
+            }
+        }
+    }
+
+    pub async fn acquire_worker_slot(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        timeout: Duration,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources(pool, repo_id, StepResourceDemand::default(), timeout)
+            .await
+    }
+
+    /// Acquires worker capacity in FIFO order, failing if unavailable within `timeout`.
+    pub async fn acquire_worker_resources(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        timeout: Duration,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources_with_bounds(pool, repo_id, demand, timeout, false, None)
+            .await
+    }
+
+    /// Queues in strict FIFO order while healthy workers exist in `pool`, failing only when zero
+    /// healthy workers remain continuously for `no_worker_timeout`.
+    pub async fn acquire_worker_resources_queued(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        no_worker_timeout: Duration,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources_queued_bounded(pool, repo_id, demand, no_worker_timeout, None)
+            .await
+    }
+
+    /// Queues in strict FIFO order while healthy workers exist in `pool`, enforcing both a
+    /// continuous zero-worker timeout (`no_worker_timeout`) and an optional overall busy-queue
+    /// deadline (`max_queue_wait`).
+    pub async fn acquire_worker_resources_queued_bounded(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        no_worker_timeout: Duration,
+        max_queue_wait: Option<Duration>,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources_with_bounds(
+            pool,
+            repo_id,
+            demand,
+            no_worker_timeout,
+            true,
+            max_queue_wait,
+        )
+        .await
+    }
+
+    pub fn topology_version(&self) -> u64 {
+        self.topology_version.load(Ordering::Acquire)
+    }
+
+    pub fn active_endpoints(&self) -> HashSet<String> {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        state.workers.values().map(|w| w.endpoint.clone()).collect()
+    }
+
+    pub fn active_worker_count(&self, pool: &str) -> usize {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        state
+            .workers
+            .values()
+            .filter(|w| pool == "*" || w.pool == pool)
+            .count()
+    }
+
+    pub fn snapshot(&self) -> ClusterStatusSnapshot {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut workers = Vec::new();
+        let mut total_slots = 0u32;
+        let mut in_flight_slots = 0u32;
+        let mut total_vcpus = 0u32;
+        let mut used_vcpus = 0u32;
+        let mut total_memory_mb = 0u32;
+        let mut used_memory_mb = 0u32;
+
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.prune_expired(now, ttl) {
+                self.topology_version.fetch_add(1, Ordering::Release);
+            }
+            for w in state.workers.values() {
+                total_slots = total_slots.saturating_add(w.max_slots);
+                in_flight_slots = in_flight_slots.saturating_add(w.in_flight);
+                total_vcpus = total_vcpus.saturating_add(w.capacity_vcpus);
+                used_vcpus = used_vcpus.saturating_add(w.used_vcpus);
+                total_memory_mb = total_memory_mb.saturating_add(w.capacity_memory_mb);
+                used_memory_mb = used_memory_mb.saturating_add(w.used_memory_mb);
+                workers.push(WorkerStatusDto {
+                    worker_id: w.worker_id.clone(),
+                    endpoint: w.endpoint.clone(),
+                    pool: w.pool.clone(),
+                    backend: w.backend.clone(),
+                    max_slots: w.max_slots,
+                    in_flight: w.in_flight,
+                    capacity_vcpus: w.capacity_vcpus,
+                    used_vcpus: w.used_vcpus,
+                    capacity_memory_mb: w.capacity_memory_mb,
+                    used_memory_mb: w.used_memory_mb,
+                    l1_cached_blobs: w.l1_cached_blobs,
+                    age_ms: now.saturating_sub(w.last_seen_unix_ms),
+                });
+            }
+        }
+        workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+
+        ClusterStatusSnapshot {
+            queued_steps: self.queued_steps.load(Ordering::Acquire),
+            total_workers: workers.len(),
+            total_slots,
+            in_flight_slots,
+            total_vcpus,
+            used_vcpus,
+            total_memory_mb,
+            used_memory_mb,
+            workers,
+        }
+    }
+}
+
+pub struct WorkspaceGuard {
+    pub(super) registry: Arc<WorkerRegistry>,
+    pub(super) token: String,
+}
+
+impl Drop for WorkspaceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.active_workspaces.write() {
+            guard.remove(&self.token);
+        }
+    }
+}
+
+pub struct WorkerSlotLease {
+    pub(super) registry: Arc<WorkerRegistry>,
+    pub(super) lease_id: u64,
+    pub(super) generation: u64,
+    pub worker_id: String,
+    pub endpoint: String,
+    pub reserved_vcpus: u32,
+    pub reserved_memory_mb: u32,
+}
+
+impl Drop for WorkerSlotLease {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .registry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(removed) = state.active_leases.remove(&self.lease_id) {
+                let current_gen = state
+                    .worker_generations
+                    .get(&removed.worker_id)
+                    .map(|g| g.generation);
+                if current_gen == Some(self.generation)
+                    && let Some(w) = state.workers.get_mut(&removed.worker_id)
+                {
+                    w.in_flight = w.in_flight.saturating_sub(1);
+                    w.used_vcpus = w.used_vcpus.saturating_sub(removed.vcpus);
+                    w.used_memory_mb = w.used_memory_mb.saturating_sub(removed.memory_mb);
+                }
+                state.prune_idle_generations();
+            }
+        }
+        self.registry.slot_notify.notify_waiters();
+    }
+}
+
+/// RAII guard that enqueues a FIFO waiter ticket on entry and removes it + notifies
+/// remaining waiters on drop so cancelled or satisfied heads immediately promote the next waiter.
+pub(super) struct QueueWaiterGuard<'a> {
+    pub(super) registry: &'a WorkerRegistry,
+    pub(super) ticket_id: u64,
+}
+
+impl<'a> QueueWaiterGuard<'a> {
+    pub(super) fn enter(
+        registry: &'a WorkerRegistry,
+        pool: &str,
+        demand: StepResourceDemand,
+    ) -> Self {
+        let mut q = registry
+            .wait_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ticket_id = registry.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        q.push_back(QueuedWaiter {
+            ticket_id,
+            pool: pool.to_string(),
+            demand,
+        });
+        registry.queued_steps.fetch_add(1, Ordering::AcqRel);
+        Self {
+            registry,
+            ticket_id,
+        }
+    }
+}
+
+impl Drop for QueueWaiterGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut q = self
+                .registry
+                .wait_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = q.iter().position(|w| w.ticket_id == self.ticket_id) {
+                q.remove(pos);
+            }
+            self.registry.queued_steps.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.registry.slot_notify.notify_waiters();
+    }
+}
+/// gRPC service exposed by `sumex-server` for worker registration, heartbeats, and CAS blob sync.
+pub struct WorkerRegistryGrpcService {
+    pub(super) registry: Arc<WorkerRegistry>,
+    pub(super) auth_token: Option<String>,
+    pub(super) require_tls: bool,
+}
+
+impl WorkerRegistryGrpcService {
+    pub fn new(registry: Arc<WorkerRegistry>) -> Self {
+        Self {
+            registry,
+            auth_token: None,
+            require_tls: false,
+        }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    pub fn with_require_tls(mut self, require_tls: bool) -> Self {
+        self.require_tls = require_tls;
+        self
+    }
+
+    pub(super) fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        check_grpc_bearer_auth(self.auth_token.as_deref(), req)
+    }
+}
+
+#[tonic::async_trait]
+impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistryGrpcService {
+    async fn register_worker(
+        &self,
+        request: Request<pb::RegisterWorkerRequest>,
+    ) -> Result<Response<pb::RegisterWorkerResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        if req.worker_id.trim().is_empty() || req.endpoint.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "worker_id and endpoint are required",
+            ));
+        }
+        validate_grpc_endpoint_url(&req.endpoint, self.require_tls)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.registry.register_worker(&req);
+        info!(
+            worker_id = %req.worker_id,
+            endpoint = %req.endpoint,
+            pool = %req.pool,
+            backend = %req.backend,
+            max_slots = req.max_slots,
+            "registered remote worker"
+        );
+        Ok(Response::new(pb::RegisterWorkerResponse {
+            accepted: true,
+            heartbeat_ttl_ms: self.registry.heartbeat_ttl_ms,
+        }))
+    }
+
+    async fn heartbeat(
+        &self,
+        request: Request<pb::HeartbeatRequest>,
+    ) -> Result<Response<pb::HeartbeatResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let ok = self.registry.heartbeat(&req);
+        Ok(Response::new(pb::HeartbeatResponse { ok }))
+    }
+
+    async fn deregister_worker(
+        &self,
+        request: Request<pb::DeregisterWorkerRequest>,
+    ) -> Result<Response<pb::DeregisterWorkerResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let ok = self.registry.deregister_worker(&req.worker_id);
+        info!(worker_id = %req.worker_id, existed = ok, "deregistered remote worker");
+        Ok(Response::new(pb::DeregisterWorkerResponse { ok }))
+    }
+
+    async fn fetch_blobs(
+        &self,
+        request: Request<pb::FetchBlobsRequest>,
+    ) -> Result<Response<pb::FetchBlobsResponse>, Status> {
+        self.check_auth(&request)?;
+        let req = request.into_inner();
+        let blobs = self
+            .registry
+            .fetch_blobs(&req.workspace_token, &req.sha256_digests)
+            .await?;
+        Ok(Response::new(pb::FetchBlobsResponse { blobs }))
+    }
+}
