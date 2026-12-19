@@ -355,28 +355,29 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         if !req.wait_for_completion {
             let run_id = format!("run_{}", Ulid::generate());
             let queued_policy = default_queued_policy();
+            let queued_row = StoredRun {
+                run_id: run_id.clone(),
+                repo_id: sub.repo_id.clone(),
+                base_commit: sub.base_commit.clone(),
+                virtual_tree_hash: String::new(),
+                state: "QUEUED".to_string(),
+                patch_to_feedback_ms: 0,
+                policy_json: serde_json::to_string(&queued_policy)
+                    .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?,
+                steps_json: "[]".to_string(),
+                diagnostics_json: "[]".to_string(),
+                provenance_cas_hash: String::new(),
+                actor_json: serde_json::to_string(&sub.actor).unwrap_or_default(),
+                actor_id: sub.actor.identity.clone(),
+                actor_kind: sub.actor.kind.clone(),
+                model_name: sub.actor.model_name.clone(),
+                session_id: sub.actor.session_id.clone(),
+                eval_verdicts_json: "[]".to_string(),
+                ..Default::default()
+            };
             self.engine
                 .cas
-                .upsert_run(&StoredRun {
-                    run_id: run_id.clone(),
-                    repo_id: sub.repo_id.clone(),
-                    base_commit: sub.base_commit.clone(),
-                    virtual_tree_hash: String::new(),
-                    state: "QUEUED".to_string(),
-                    patch_to_feedback_ms: 0,
-                    policy_json: serde_json::to_string(&queued_policy)
-                        .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?,
-                    steps_json: "[]".to_string(),
-                    diagnostics_json: "[]".to_string(),
-                    provenance_cas_hash: String::new(),
-                    actor_json: serde_json::to_string(&sub.actor).unwrap_or_default(),
-                    actor_id: sub.actor.identity.clone(),
-                    actor_kind: sub.actor.kind.clone(),
-                    model_name: sub.actor.model_name.clone(),
-                    session_id: sub.actor.session_id.clone(),
-                    eval_verdicts_json: "[]".to_string(),
-                    ..Default::default()
-                })
+                .upsert_run(&queued_row)
                 .await
                 .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?;
 
@@ -414,6 +415,12 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 {
                     let mut guard = entry.lock().await;
                     guard.state = "RUNNING".to_string();
+                }
+                let mut running_row = queued_row;
+                running_row.state = "RUNNING".to_string();
+                if let Err(e) = engine.cas.upsert_run(&running_row).await {
+                    let redacted = engine.redact_str(&e.to_string());
+                    warn!(run_id = %run_id_bg, error = %redacted, "failed persisting RUNNING state for async submit_patch");
                 }
 
                 let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<pb::RunEvent>();
@@ -470,7 +477,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         let fail_policy = default_queued_policy();
                         let needs_failed_row = match engine.cas.get_run(&run_id_bg).await {
                             Ok(None) => true,
-                            Ok(Some(StoredRun { state, .. })) => state == "QUEUED",
+                            Ok(Some(StoredRun { state, .. })) => {
+                                matches!(state.as_str(), "QUEUED" | "RUNNING")
+                            }
                             Err(_) => false,
                         };
                         if needs_failed_row {

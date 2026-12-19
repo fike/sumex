@@ -737,6 +737,25 @@ async fn main() -> Result<()> {
     let app_auth = load_github_app_auth(&args)?;
     validate_cluster_timeout_args(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
+    match cas.reconcile_orphaned_runs().await {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::warn!(
+                reconciled = count,
+                "reconciled orphaned QUEUED/RUNNING runs to FAILED during startup"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed reconciling orphaned runs during startup");
+        }
+    }
+    let swept_socks = sumex_runner::firecracker::sweep_stale_socket_dirs(Duration::from_secs(300));
+    if swept_socks > 0 {
+        tracing::info!(
+            swept_socket_dirs = swept_socks,
+            "reaped stale Firecracker socket directories on startup"
+        );
+    }
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
     let secrets = build_secret_vault(&args)?;
     let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
@@ -773,6 +792,16 @@ async fn main() -> Result<()> {
                 pool_slots: args.fc_slots,
                 ..FirecrackerConfig::default()
             };
+            let swept_snaps = sumex_runner::firecracker::sweep_stale_snapshot_temps(
+                &args.fc_snapshot_dir,
+                Duration::from_secs(0),
+            );
+            if swept_snaps > 0 {
+                tracing::info!(
+                    swept_snapshot_temps = swept_snaps,
+                    "reaped stale Firecracker snapshot temp files on startup"
+                );
+            }
             let fc = FirecrackerRunner::new(cfg);
             fc.ensure_snapshot().await?;
             Arc::new(fc)

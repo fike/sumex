@@ -532,6 +532,14 @@ async fn main() -> Result<()> {
         L1CasStore::open(&args.data_dir)
             .with_context(|| format!("open L1 CAS at {}", args.data_dir.display()))?,
     );
+    let (swept_ws, swept_tmp) = l1_cas.sweep_stale_artifacts(Duration::from_secs(0));
+    if swept_ws > 0 || swept_tmp > 0 {
+        tracing::info!(
+            swept_workspaces = swept_ws,
+            swept_l1_temps = swept_tmp,
+            "reaped stale worker artifacts from prior run"
+        );
+    }
 
     let extra_env = build_worker_extra_env(
         &args.data_dir,

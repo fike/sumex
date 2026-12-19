@@ -545,7 +545,7 @@ impl CasStore {
             self.upsert_run(run).await?;
             return Ok(run.attempt_number);
         };
-        if run.state == "QUEUED" {
+        if matches!(run.state.as_str(), "QUEUED" | "RUNNING") {
             self.upsert_run(run).await?;
             return Ok(run.attempt_number);
         }
@@ -564,7 +564,7 @@ impl CasStore {
                 existing as u64
             } else {
                 let prior: i64 = sqlx::query_scalar(
-                    "SELECT MAX(COALESCE(MAX(attempt_number), 0), COUNT(*)) FROM runs WHERE session_id = ? AND state != 'QUEUED' AND run_id != ?",
+                    "SELECT MAX(COALESCE(MAX(attempt_number), 0), COUNT(*)) FROM runs WHERE session_id = ? AND state NOT IN ('QUEUED', 'RUNNING') AND run_id != ?",
                 )
                 .bind(sid)
                 .bind(&run.run_id)
@@ -631,14 +631,24 @@ impl CasStore {
         }))
     }
 
-    /// Counts persisted terminal runs for a given `session_id` (excluding transient `QUEUED` rows).
+    /// Transitions any orphaned `QUEUED` or `RUNNING` rows left behind by an abrupt crash to `FAILED`.
+    pub async fn reconcile_orphaned_runs(&self) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE runs SET state = 'FAILED' WHERE state = 'QUEUED' OR state = 'RUNNING'",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Counts persisted terminal runs for a given `session_id` (excluding transient `QUEUED`/`RUNNING` rows).
     pub async fn count_session_runs(&self, session_id: &str) -> Result<u64> {
         let sid = session_id.trim();
         if sid.is_empty() {
             return Ok(0);
         }
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM runs WHERE session_id = ? AND state != 'QUEUED'",
+            "SELECT COUNT(*) FROM runs WHERE session_id = ? AND state NOT IN ('QUEUED', 'RUNNING')",
         )
         .bind(sid)
         .fetch_one(&self.pool)
@@ -671,7 +681,7 @@ impl CasStore {
                    COALESCE(SUM(cache_hits_ast), 0) AS cache_hits_ast,
                    COALESCE(SUM(cache_misses), 0) AS cache_misses
             FROM runs
-            WHERE state != 'QUEUED'
+            WHERE state NOT IN ('QUEUED', 'RUNNING')
             "#,
         );
         push_runs_filters(&mut repo_qb, repo_filter, since_unix_ms);
@@ -690,7 +700,7 @@ impl CasStore {
                        COUNT(*) AS run_count,
                        MAX(attempt_number) AS max_attempt
                 FROM runs
-                WHERE state != 'QUEUED'
+                WHERE state NOT IN ('QUEUED', 'RUNNING')
                   AND session_id IS NOT NULL
                   AND TRIM(session_id, ' ' || char(9) || char(10) || char(13)) != ''
             "#,
@@ -710,7 +720,7 @@ impl CasStore {
                        session_id,
                        MAX(CASE WHEN state = 'PASSED' THEN 1 ELSE 0 END) AS has_passed
                 FROM runs
-                WHERE state != 'QUEUED'
+                WHERE state NOT IN ('QUEUED', 'RUNNING')
                   AND session_id IS NOT NULL
                   AND TRIM(session_id, ' ' || char(9) || char(10) || char(13)) != ''
             "#,
@@ -741,7 +751,7 @@ impl CasStore {
                    COALESCE(SUM(tokens_saved), 0) AS tokens_saved,
                    COALESCE(SUM(compute_vcpu_ms), 0) AS compute_vcpu_ms
             FROM runs
-            WHERE state != 'QUEUED'
+            WHERE state NOT IN ('QUEUED', 'RUNNING')
             "#,
         );
         push_runs_filters(&mut agent_qb, repo_filter, since_unix_ms);
@@ -2928,5 +2938,103 @@ mod tests {
         assert!(dot_keep.exists());
         assert_eq!(gc_stats.removed_blobs, 1);
         assert_eq!(gc_stats.freed_bytes, b"stale-tmp-bytes".len() as u64);
+    }
+
+    #[tokio::test]
+    async fn issue_204_reconciles_orphaned_runs_and_excludes_running_from_attempts_and_finops() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        assert_eq!(cas.reconcile_orphaned_runs().await.unwrap(), 0);
+
+        let mk_run = |id: &str, state: &str, session_id: Option<&str>| StoredRun {
+            run_id: id.into(),
+            repo_id: "org/repo".into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: state.into(),
+            patch_to_feedback_ms: 10,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: String::new(),
+            actor_json: "{}".into(),
+            actor_id: "agent".into(),
+            actor_kind: "AI".into(),
+            model_name: Some("m".into()),
+            session_id: session_id.map(String::from),
+            attempt_number: 0,
+            tokens_saved: 5,
+            compute_vcpu_ms: 10,
+            cache_hits_exact: 0,
+            cache_hits_ast: 0,
+            cache_misses: 1,
+            eval_verdicts_json: "[]".into(),
+        };
+
+        assert_eq!(
+            cas.upsert_run_with_attempt(&mk_run("r-queued", "QUEUED", Some("s1")))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            cas.upsert_run_with_attempt(&mk_run("r-running", "RUNNING", Some("s1")))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            cas.upsert_run_with_attempt(&mk_run("r-running-only", "RUNNING", Some("s-running")))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            cas.upsert_run_with_attempt(&mk_run("r-passed", "PASSED", Some("s1")))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            cas.upsert_run_with_attempt(&mk_run("r-failed", "FAILED", Some("s1")))
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(cas.count_session_runs("s1").await.unwrap(), 2);
+
+        let summary = cas.finops_summary(None, None).await.unwrap();
+        assert_eq!(summary.total_runs, 2);
+        assert_eq!(summary.total_sessions, 1);
+        assert_eq!(summary.converged_sessions, 1);
+        assert_eq!(summary.by_repo.len(), 1);
+        assert_eq!(summary.by_repo[0].runs, 2);
+        assert_eq!(summary.by_repo[0].abandonment_rate, 0.0);
+        assert_eq!(summary.by_agent.len(), 1);
+        assert_eq!(summary.by_agent[0].runs, 2);
+
+        assert_eq!(cas.reconcile_orphaned_runs().await.unwrap(), 3);
+        assert_eq!(
+            cas.get_run("r-queued").await.unwrap().unwrap().state,
+            "FAILED"
+        );
+        assert_eq!(
+            cas.get_run("r-running").await.unwrap().unwrap().state,
+            "FAILED"
+        );
+        assert_eq!(
+            cas.get_run("r-running-only").await.unwrap().unwrap().state,
+            "FAILED"
+        );
+        assert_eq!(
+            cas.get_run("r-passed").await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        assert_eq!(
+            cas.get_run("r-failed").await.unwrap().unwrap().state,
+            "FAILED"
+        );
+        assert_eq!(cas.reconcile_orphaned_runs().await.unwrap(), 0);
+        assert_eq!(cas.count_session_runs("s1").await.unwrap(), 4);
     }
 }

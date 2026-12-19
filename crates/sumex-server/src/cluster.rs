@@ -1569,6 +1569,73 @@ impl L1CasStore {
         self.blob_count.load(Ordering::Relaxed)
     }
 
+    /// Reaps orphaned `workspaces/step-*` directories and `l1-cas/objects/**.tmp.*` files older than `min_age`.
+    /// Never follows symlinks. Returns `(swept_workspaces, swept_tmp_files)`.
+    pub fn sweep_stale_artifacts(&self, min_age: Duration) -> (usize, usize) {
+        let mut swept_ws = 0usize;
+        let ws_dir = self.workspaces_dir();
+        if let Ok(entries) = std::fs::read_dir(&ws_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("step-") {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_dir() {
+                    continue;
+                }
+                let is_old = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age >= min_age);
+                if is_old && std::fs::remove_dir_all(&path).is_ok() {
+                    swept_ws = swept_ws.saturating_add(1);
+                }
+            }
+        }
+
+        let mut swept_tmp = 0usize;
+        if let Ok(shards) = std::fs::read_dir(&self.objects_dir) {
+            for shard in shards.flatten() {
+                let shard_path = shard.path();
+                let Ok(smeta) = std::fs::symlink_metadata(&shard_path) else {
+                    continue;
+                };
+                if !smeta.file_type().is_dir() {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(&shard_path) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    if !file.file_name().to_string_lossy().contains(".tmp.") {
+                        continue;
+                    }
+                    let fpath = file.path();
+                    let Ok(fmeta) = std::fs::symlink_metadata(&fpath) else {
+                        continue;
+                    };
+                    if !fmeta.file_type().is_file() {
+                        continue;
+                    }
+                    let is_old = fmeta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age >= min_age);
+                    if is_old && std::fs::remove_file(&fpath).is_ok() {
+                        swept_tmp = swept_tmp.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        (swept_ws, swept_tmp)
+    }
+
     fn normalize_digest(digest: &str) -> Result<Sha256Digest, RunnerError> {
         Sha256Digest::parse(digest).map_err(|e| RunnerError::Remote(e.to_string()))
     }
@@ -10313,5 +10380,57 @@ mod issue_112_k8s_token_tests {
         .to_string();
         assert!(!del_err.contains(&rotated_val), "delete error leaked value");
         assert!(del_err.contains("[REDACTED_BY_SUMEX]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_204_l1_cas_sweep_stale_artifacts_reaps_orphans_and_skips_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = L1CasStore::open(dir.path().join("worker")).unwrap();
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(600);
+
+        let ws_dir = store.workspaces_dir();
+        let stale_ws = ws_dir.join("step-old");
+        let fresh_ws = ws_dir.join("step-fresh");
+        let real_target = dir.path().join("real-ws");
+        std::fs::create_dir_all(&stale_ws).unwrap();
+        std::fs::create_dir_all(&fresh_ws).unwrap();
+        std::fs::create_dir_all(&real_target).unwrap();
+        let ws_link = ws_dir.join("step-link");
+        std::os::unix::fs::symlink(&real_target, &ws_link).unwrap();
+        std::fs::File::open(&stale_ws)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let shard = store.objects_dir.join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let stale_tmp = shard.join("deadbeef.tmp.1");
+        let live_blob = shard.join("deadbeef");
+        let fresh_tmp = shard.join("feedface.tmp.2");
+        let victim = dir.path().join("victim.tmp.3");
+        std::fs::write(&stale_tmp, b"partial").unwrap();
+        std::fs::write(&live_blob, b"complete").unwrap();
+        std::fs::write(&fresh_tmp, b"active").unwrap();
+        std::fs::write(&victim, b"keep").unwrap();
+        let tmp_link = shard.join("evil.tmp.4");
+        std::os::unix::fs::symlink(&victim, &tmp_link).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        assert_eq!(store.sweep_stale_artifacts(Duration::from_secs(60)), (1, 1));
+        assert!(!stale_ws.exists());
+        assert!(fresh_ws.exists());
+        assert!(ws_link.symlink_metadata().is_ok());
+        assert!(real_target.exists());
+        assert!(!stale_tmp.exists());
+        assert!(live_blob.exists());
+        assert!(fresh_tmp.exists());
+        assert!(victim.exists());
+        assert!(tmp_link.symlink_metadata().is_ok());
     }
 }
