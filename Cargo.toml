@@ -89,6 +89,7 @@ tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 walkdir = "3.0"
 tempfile = "3.20"
+libc = "0.2"
 clap = { version = "4.5", features = ["derive", "env"] }
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 ratatui = "0.30.2"

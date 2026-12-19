@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tracing::warn;
+
+const OVERLAY_MOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+const OVERLAY_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayBackend {
@@ -15,7 +18,7 @@ pub enum OverlayBackend {
 /// Prefers rootless `fuse-overlayfs` (`/dev/fuse`), falls back to kernel `mount -t overlay`,
 /// and can transparently degrade to filtered copy via `mount_or_copy`.
 pub struct OverlayMount {
-    _work_root: TempDir,
+    _work_root: Option<TempDir>,
     pub merged_dir: PathBuf,
     backend: OverlayBackend,
 }
@@ -99,14 +102,16 @@ impl OverlayMount {
 
         let opts = build_overlay_mount_opts(&canon_lower, &upper, &work)?;
 
-        if let Ok(status) = Command::new("fuse-overlayfs")
-            .args(["-o", &opts])
-            .arg(&merged)
-            .status()
-            && status.success()
+        if run_command_with_timeout(
+            "fuse-overlayfs",
+            &["-o", &opts],
+            &merged,
+            OVERLAY_MOUNT_TIMEOUT,
+        )
+        .unwrap_or(false)
         {
             return Ok(Self {
-                _work_root: work_root,
+                _work_root: Some(work_root),
                 merged_dir: merged,
                 backend: OverlayBackend::FuseOverlayfs,
             });
@@ -114,14 +119,16 @@ impl OverlayMount {
 
         reset_overlay_work_dirs(&upper, &work)?;
 
-        if let Ok(status) = Command::new("mount")
-            .args(["-t", "overlay", "overlay", "-o", &opts])
-            .arg(&merged)
-            .status()
-            && status.success()
+        if run_command_with_timeout(
+            "mount",
+            &["-t", "overlay", "overlay", "-o", &opts],
+            &merged,
+            OVERLAY_MOUNT_TIMEOUT,
+        )
+        .unwrap_or(false)
         {
             return Ok(Self {
-                _work_root: work_root,
+                _work_root: Some(work_root),
                 merged_dir: merged,
                 backend: OverlayBackend::KernelOverlay,
             });
@@ -149,7 +156,7 @@ impl OverlayMount {
         std::fs::create_dir_all(&merged)?;
         copy_dir_filtered(lower_dir, &merged, 0)?;
         Ok(Self {
-            _work_root: work_root,
+            _work_root: Some(work_root),
             merged_dir: merged,
             backend: OverlayBackend::CopyFallback,
         })
@@ -186,13 +193,45 @@ fn copy_dir_filtered(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()
     Ok(())
 }
 
-fn run_unmount_command(program: &str, args: &[&str], merged_dir: &Path) -> bool {
-    Command::new(program)
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    target: &Path,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    let mut child = Command::new(program)
         .args(args)
-        .arg(merged_dir)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            warn!(
+                program,
+                target = %target.display(),
+                timeout_ms = timeout.as_millis() as u64,
+                "overlay command timed out and was killed"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("overlay command '{program}' timed out"),
+            ));
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(10)));
+    }
+}
+
+fn run_unmount_command(program: &str, args: &[&str], merged_dir: &Path) -> bool {
+    run_command_with_timeout(program, args, merged_dir, OVERLAY_UNMOUNT_TIMEOUT).unwrap_or(false)
 }
 
 fn unmount_overlay_with(
@@ -242,9 +281,33 @@ fn unmount_overlay_with(
     }
 }
 
+impl OverlayMount {
+    fn cleanup_with(
+        &mut self,
+        sleep_on_retry: bool,
+        run_cmd: impl FnMut(&str, &[&str], &Path) -> bool,
+    ) -> bool {
+        let unmounted =
+            unmount_overlay_with(self.backend, &self.merged_dir, sleep_on_retry, run_cmd);
+        if unmounted {
+            self.backend = OverlayBackend::CopyFallback;
+            drop(self._work_root.take());
+        } else if let Some(work_root) = self._work_root.take() {
+            let kept = work_root.keep();
+            warn!(
+                merged_dir = %self.merged_dir.display(),
+                work_root = %kept.display(),
+                backend = ?self.backend,
+                "overlay unmount failed; preserving work_root to avoid deleting mounted lowerdir"
+            );
+        }
+        unmounted
+    }
+}
+
 impl Drop for OverlayMount {
     fn drop(&mut self) {
-        let _ = unmount_overlay_with(self.backend, &self.merged_dir, true, run_unmount_command);
+        let _ = self.cleanup_with(true, run_unmount_command);
     }
 }
 
@@ -511,5 +574,51 @@ mod tests {
             }
         ));
         assert_eq!(copy_calls, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_203_overlay_command_times_out_and_preserves_work_root_on_failed_unmount() {
+        let start = Instant::now();
+        let err =
+            run_command_with_timeout("sleep", &[], Path::new("60"), Duration::from_millis(80))
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(2000));
+
+        // Failed unmount must keep work_root on disk so TempDir::drop never traverses a live mount.
+        let root_fail = TempDir::new().unwrap();
+        let root_fail_path = root_fail.path().to_path_buf();
+        let merged_fail = root_fail_path.join("merged");
+        std::fs::create_dir_all(&merged_fail).unwrap();
+        let mut mount_fail = OverlayMount {
+            _work_root: Some(root_fail),
+            merged_dir: merged_fail,
+            backend: OverlayBackend::KernelOverlay,
+        };
+        assert!(!mount_fail.cleanup_with(false, |_, _, _| false));
+        drop(mount_fail);
+        assert!(
+            root_fail_path.exists(),
+            "work_root must be preserved when unmount fails"
+        );
+        std::fs::remove_dir_all(&root_fail_path).unwrap();
+
+        // Successful unmount allows TempDir::drop to delete work_root normally.
+        let root_ok = TempDir::new().unwrap();
+        let root_ok_path = root_ok.path().to_path_buf();
+        let merged_ok = root_ok_path.join("merged");
+        std::fs::create_dir_all(&merged_ok).unwrap();
+        let mut mount_ok = OverlayMount {
+            _work_root: Some(root_ok),
+            merged_dir: merged_ok,
+            backend: OverlayBackend::KernelOverlay,
+        };
+        assert!(mount_ok.cleanup_with(false, |_, _, _| true));
+        drop(mount_ok);
+        assert!(
+            !root_ok_path.exists(),
+            "work_root should be removed when unmount succeeds"
+        );
     }
 }

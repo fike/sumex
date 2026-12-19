@@ -2688,7 +2688,7 @@ mod tests {
         .execute(&legacy_pool)
         .await
         .unwrap();
-        drop(legacy_pool);
+        legacy_pool.close().await;
 
         // 8 concurrent opens on a legacy database must migrate cleanly with no duplicate-column error.
         let mut opens = tokio::task::JoinSet::new();

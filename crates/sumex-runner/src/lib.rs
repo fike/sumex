@@ -279,6 +279,32 @@ pub fn merge_maven_opts(existing: Option<&str>, maven_repo_local: &Path) -> Stri
     merge_maven_flag(Some(&with_repo), MAVEN_FILE_LOCK_FLAG)
 }
 
+fn force_maven_flag(existing: Option<&str>, flag: &str) -> String {
+    let parsed_flag = split_quoted_flags(flag);
+    let target_unquoted = parsed_flag
+        .first()
+        .map(|f| f.unquoted.as_str())
+        .unwrap_or(flag);
+    let prop_prefix = target_unquoted
+        .split_once('=')
+        .map(|(k, _)| format!("{k}="));
+
+    let mut kept: Vec<String> = Vec::new();
+    if let Some(s) = existing.map(str::trim).filter(|s| !s.is_empty()) {
+        for tok in split_quoted_flags(s) {
+            let matches_target = match &prop_prefix {
+                Some(prefix) => tok.unquoted.starts_with(prefix),
+                None => tok.unquoted == target_unquoted,
+            };
+            if !matches_target {
+                kept.push(tok.raw);
+            }
+        }
+    }
+    kept.push(flag.to_string());
+    kept.join(" ")
+}
+
 fn merge_maven_flag(existing: Option<&str>, flag: &str) -> String {
     let parsed_flag = split_quoted_flags(flag);
     let target_unquoted = parsed_flag
@@ -482,30 +508,95 @@ impl CargoTargetSlotAllocator {
     }
 }
 
-fn scope_extra_env_for_cargo(
+const REPO_SCOPED_CACHE_ENV_VARS: &[&str] = &[
+    "GOCACHE",
+    "GOMODCACHE",
+    "npm_config_cache",
+    "BUN_INSTALL_CACHE_DIR",
+    "UV_CACHE_DIR",
+    "PIP_CACHE_DIR",
+    "PLAYWRIGHT_BROWSERS_PATH",
+];
+
+fn scope_extra_env_for_repo(
     extra_env: &BTreeMap<String, String>,
     alloc: &CargoTargetSlotAllocator,
     workspace_root: &Path,
     workdir: &Path,
     ctx: &StepDispatchContext,
 ) -> std::io::Result<(BTreeMap<String, String>, Option<CargoTargetSlotGuard>)> {
-    let Some(base_target) = extra_env
+    let has_cargo = extra_env
+        .get("CARGO_TARGET_DIR")
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_maven = extra_env
+        .get("MAVEN_OPTS")
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_scoped_cache = REPO_SCOPED_CACHE_ENV_VARS
+        .iter()
+        .any(|k| extra_env.get(*k).is_some_and(|v| !v.trim().is_empty()));
+    if !has_cargo && !has_maven && !has_scoped_cache {
+        return Ok((extra_env.clone(), None));
+    }
+
+    let repo_scope = derive_cargo_repo_scope(workspace_root, workdir, ctx);
+    let mut scoped = extra_env.clone();
+
+    let cargo_guard = if let Some(base_target) = extra_env
         .get("CARGO_TARGET_DIR")
         .map(String::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return Ok((extra_env.clone(), None));
+    {
+        let guard = alloc.acquire(Path::new(base_target), &repo_scope)?;
+        scoped.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            guard.slot_dir.to_string_lossy().into_owned(),
+        );
+        Some(guard)
+    } else {
+        None
     };
 
-    let repo_scope = derive_cargo_repo_scope(workspace_root, workdir, ctx);
-    let guard = alloc.acquire(Path::new(base_target), &repo_scope)?;
-    let mut scoped = extra_env.clone();
-    scoped.insert(
-        "CARGO_TARGET_DIR".to_string(),
-        guard.slot_dir.to_string_lossy().into_owned(),
-    );
-    Ok((scoped, Some(guard)))
+    for key in REPO_SCOPED_CACHE_ENV_VARS {
+        if let Some(base_val) = extra_env
+            .get(*key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let scoped_dir = Path::new(base_val).join(&repo_scope);
+            std::fs::create_dir_all(&scoped_dir)?;
+            scoped.insert(
+                (*key).to_string(),
+                scoped_dir.to_string_lossy().into_owned(),
+            );
+        }
+    }
+
+    if let Some(maven_opts) = extra_env
+        .get("MAVEN_OPTS")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        for tok in split_quoted_flags(maven_opts) {
+            if let Some(base_repo) = tok
+                .unquoted
+                .strip_prefix("-Dmaven.repo.local=")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let scoped_m2 = Path::new(base_repo).join(&repo_scope);
+                std::fs::create_dir_all(&scoped_m2)?;
+                let updated =
+                    force_maven_flag(Some(maven_opts), &format_maven_repo_flag(&scoped_m2));
+                scoped.insert("MAVEN_OPTS".to_string(), updated);
+                break;
+            }
+        }
+    }
+
+    Ok((scoped, cargo_guard))
 }
 
 /// Phase 1 isolated local runner: executes step commands inside the materialized ephemeral
@@ -605,7 +696,7 @@ impl SandboxRunner for EnvLocalRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
-        let (scoped_env, _slot_guard) = scope_extra_env_for_cargo(
+        let (scoped_env, _slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
             &self.cargo_slots,
             workspace_root,
@@ -681,7 +772,7 @@ impl SandboxRunner for EnvOverlayRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        let (scoped_env, _slot_guard) = scope_extra_env_for_cargo(
+        let (scoped_env, _slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
             &self.cargo_slots,
             workspace_root,
@@ -713,6 +804,7 @@ fn sync_overlay_declared_outputs(
 }
 
 const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
+    // Control Plane & cloud credentials / sockets
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "SUMEX_AUTH_TOKEN",
@@ -726,12 +818,75 @@ const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
     "SUMEX_GITHUB_APP_INSTALLATION_ID",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "GCP_SERVICE_ACCOUNT_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "PYPI_TOKEN",
+    "TWINE_PASSWORD",
+    "NUGET_API_KEY",
+    "DOCKER_AUTH_CONFIG",
+    "VAULT_TOKEN",
+    "DATABASE_URL",
+    "SSH_AUTH_SOCK",
+    // Dynamic linker, libc & shell startup injection
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "CDPATH",
+    "ZDOTDIR",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "HOSTALIASES",
+    "LOCPATH",
+    "NLSPATH",
+    "RES_OPTIONS",
+    // Language runtime / interpreter hijack
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "JVM_OPTS",
+    // Rust / Cargo build-wrapper hijack
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC",
+    // Git command / exec injection
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_ASKPASS",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PROXY_COMMAND",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF",
 ];
 
 const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
@@ -742,6 +897,26 @@ const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
     "SUMEX_GRPC_",
     "DYLD_",
     "LD_",
+    "GIT_CONFIG_",
+    "BASH_FUNC_",
+    "CARGO_REGISTRIES_",
+];
+
+const PROTECTED_RUNNER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "TMPDIR",
+    "CARGO_TARGET_DIR",
+    "GOCACHE",
+    "GOMODCACHE",
+    "NPM_CONFIG_CACHE",
+    "BUN_INSTALL_CACHE_DIR",
+    "UV_CACHE_DIR",
+    "PIP_CACHE_DIR",
+    "PLAYWRIGHT_BROWSERS_PATH",
 ];
 
 /// Returns `true` if `key` is a sensitive Control Plane secret, credential, or dynamic-linker
@@ -751,12 +926,26 @@ pub fn is_denied_allowlist_env_var(key: &str) -> bool {
     if normalized.is_empty() || normalized.contains('=') || normalized.contains('\0') {
         return true;
     }
+    if normalized.starts_with("CARGO_TARGET_")
+        && (normalized.ends_with("_RUNNER")
+            || normalized.ends_with("_LINKER")
+            || normalized.ends_with("_RUSTFLAGS"))
+    {
+        return true;
+    }
     DENIED_ALLOWLIST_ENV_VARS
         .iter()
         .any(|denied| normalized == *denied)
         || DENIED_ALLOWLIST_ENV_PREFIXES
             .iter()
             .any(|prefix| normalized.starts_with(prefix))
+}
+
+pub(crate) fn is_protected_runner_env_var(key: &str) -> bool {
+    let normalized = key.trim().to_ascii_uppercase();
+    PROTECTED_RUNNER_ENV_VARS
+        .iter()
+        .any(|protected| normalized == *protected)
 }
 
 pub(crate) fn is_denied_static_env_var(key: &str) -> bool {
@@ -805,10 +994,7 @@ fn insert_step_env_var(
     val: String,
     extra_env: &BTreeMap<String, String>,
 ) {
-    if key == "CARGO_TARGET_DIR" && extra_env.contains_key("CARGO_TARGET_DIR") {
-        return;
-    }
-    if key == "MAVEN_OPTS"
+    if key.eq_ignore_ascii_case("MAVEN_OPTS")
         && let Some(extra_maven) = extra_env.get("MAVEN_OPTS")
     {
         let mut merged = val;
@@ -818,11 +1004,13 @@ fn insert_step_env_var(
                     .unquoted
                     .starts_with("-Daether.syncContext.named.factory=")
             {
-                merged = merge_maven_flag(Some(&merged), &tok.raw);
+                merged = force_maven_flag(Some(&merged), &tok.raw);
             }
         }
-        env.insert(key.to_string(), merged);
-    } else {
+        env.insert("MAVEN_OPTS".to_string(), merged);
+    } else if !is_protected_runner_env_var(key)
+        && !extra_env.keys().any(|k| k.eq_ignore_ascii_case(key))
+    {
         env.insert(key.to_string(), val);
     }
 }
@@ -877,13 +1065,10 @@ fn signal_process_group_with(pgid: u32, mut send_sigkill: impl FnMut(i32)) {
 #[cfg(unix)]
 fn kill_process_group(pgid: u32) {
     signal_process_group_with(pgid, |target| {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        // SAFETY: `signal_process_group_with` guarantees `target <= -2`, so `kill(target, 9)`
-        // never signals PID 0 (own process group) or -1 (all user processes).
+        // SAFETY: `signal_process_group_with` guarantees `target <= -2`, so `libc::kill`
+        // never targets PID 0 (own process group) or -1 (all user processes).
         unsafe {
-            let _ = kill(target, 9);
+            let _ = libc::kill(target as libc::pid_t, libc::SIGKILL);
         }
     });
 }
@@ -918,52 +1103,74 @@ impl Drop for ProcessGroupGuard {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn poll_child_unreaped(pid: u32) -> std::io::Result<Option<bool>> {
+    loop {
+        // SAFETY: `libc::siginfo_t` is a plain C ABI struct where all-zeros is a valid
+        // initial representation before the kernel populates it via `waitid`.
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `&raw mut siginfo` points to a valid, properly aligned, writable
+        // `libc::siginfo_t` for the duration of the syscall; `WNOWAIT` leaves the child
+        // unreaped so the caller can signal its process group before PID/PGID recycling.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &raw mut siginfo,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok((siginfo.si_signo != 0).then_some(true));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+            return Ok(Some(false));
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 async fn wait_child_unreaped(
     pid: u32,
     sigchld: &mut tokio::signal::unix::Signal,
 ) -> std::io::Result<bool> {
-    const P_PID: i32 = 1;
-    const WNOHANG: i32 = 1;
-    const WEXITED: i32 = 4;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const WNOWAIT: i32 = 0x0100_0000;
-    #[cfg(target_os = "macos")]
-    const WNOWAIT: i32 = 0x0000_0020;
-
-    #[repr(C, align(8))]
-    struct SigInfoPrefix {
-        si_signo: i32,
-        _rest: [u8; 252],
-    }
-
-    unsafe extern "C" {
-        fn waitid(idtype: i32, id: u32, infop: *mut SigInfoPrefix, options: i32) -> i32;
-    }
-
     loop {
-        let mut siginfo = SigInfoPrefix {
-            si_signo: 0,
-            _rest: [0u8; 252],
-        };
-        let rc = unsafe { waitid(P_PID, pid, &raw mut siginfo, WEXITED | WNOHANG | WNOWAIT) };
-        if rc == 0 {
-            if siginfo.si_signo != 0 {
-                return Ok(true);
-            }
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if matches!(err.raw_os_error(), Some(38) | Some(22)) {
-                return Ok(false);
-            }
-            return Err(err);
+        if let Some(done) = poll_child_unreaped(pid)? {
+            return Ok(done);
         }
         if sigchld.recv().await.is_none() {
             return Ok(false);
         }
     }
+}
+
+#[cfg(unix)]
+async fn wait_child_and_cleanup_pg<F, Fut>(
+    child: &mut tokio::process::Child,
+    pg_guard: &mut ProcessGroupGuard,
+    wait_unreaped: F,
+) -> std::io::Result<std::process::ExitStatus>
+where
+    F: FnOnce(u32) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<bool>>,
+{
+    if let Some(pid) = child.id()
+        && wait_unreaped(pid).await?
+    {
+        // Kill orphaned process-group children BEFORE `child.wait()` reaps `pid`,
+        // preventing any race with OS PID/PGID recycling.
+        pg_guard.kill_now();
+        return child.wait().await;
+    }
+    let status = child.wait().await;
+    // Even when `waitid(WNOWAIT)` is unavailable (`ENOSYS`/`EINVAL`/non-Linux),
+    // kill any remaining process-group members rather than silently disarming.
+    pg_guard.kill_now();
+    status
 }
 
 #[cfg(all(
@@ -1155,19 +1362,9 @@ async fn run_single_command_with_timeout(
 
     #[cfg(unix)]
     let status = {
-        let wait_fut = async {
-            if let Some(pid) = child.id()
-                && wait_child_unreaped(pid, sigchld).await?
-            {
-                // Kill orphaned process-group children BEFORE `child.wait()` reaps `pid`,
-                // preventing any race with OS PID/PGID recycling.
-                pg_guard.kill_now();
-                return child.wait().await;
-            }
-            let status = child.wait().await;
-            pg_guard.disarm();
-            status
-        };
+        let wait_fut = wait_child_and_cleanup_pg(&mut child, &mut pg_guard, |pid| {
+            wait_child_unreaped(pid, sigchld)
+        });
         match tokio::time::timeout(timeout, wait_fut).await {
             Ok(wait_res) => wait_res?,
             Err(_) => {
@@ -1236,7 +1433,11 @@ async fn execute_in_dir_with_env(
     }
 
     let step_env = build_step_env(step, extra_env, |k| std::env::var(k).ok());
-    let total_timeout = Duration::from_millis(step.resources.timeout_ms);
+    let clamped_timeout_ms = step.resources.timeout_ms.clamp(
+        sumex_core::dag::MIN_TIMEOUT_MS,
+        sumex_core::dag::MAX_TIMEOUT_MS,
+    );
+    let total_timeout = Duration::from_millis(clamped_timeout_ms);
     let t0 = Instant::now();
     let deadline = t0 + total_timeout;
 
@@ -1253,13 +1454,13 @@ async fn execute_in_dir_with_env(
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(RunnerError::TimedOut {
                 step: step.id.clone(),
-                timeout_ms: step.resources.timeout_ms,
+                timeout_ms: clamped_timeout_ms,
             });
         };
         if remaining.is_zero() {
             return Err(RunnerError::TimedOut {
                 step: step.id.clone(),
-                timeout_ms: step.resources.timeout_ms,
+                timeout_ms: clamped_timeout_ms,
             });
         }
 
@@ -1269,7 +1470,7 @@ async fn execute_in_dir_with_env(
             argv,
             &step_env,
             remaining,
-            step.resources.timeout_ms,
+            clamped_timeout_ms,
             #[cfg(unix)]
             &mut sigchld,
         )
@@ -1577,16 +1778,15 @@ mod tests {
             "BAD\0VAR",
         ];
         let safe_cases = [
-            "CARGO_TARGET_DIR",
             "SUMEX_PAGES_REMOTE",
             "SUMEX_PAGES_BRANCH",
-            "SSH_AUTH_SOCK",
             "SUMEX_GIT_AUTHOR_NAME",
             "SUMEX_GIT_AUTHOR_EMAIL",
         ];
 
         step.env_allowlist = denied_cases
             .iter()
+            .chain(["SSH_AUTH_SOCK", "CARGO_TARGET_DIR"].iter())
             .chain(safe_cases.iter())
             .map(|k| (*k).to_string())
             .collect();
@@ -1606,6 +1806,14 @@ mod tests {
                 "sensitive variable '{denied}' must be blocked from step.env_allowlist"
             );
         }
+        assert!(
+            !env.contains_key("SSH_AUTH_SOCK"),
+            "SSH_AUTH_SOCK must be blocked from step.env_allowlist"
+        );
+        assert!(
+            !env.contains_key("CARGO_TARGET_DIR"),
+            "protected runner env CARGO_TARGET_DIR must not be overridden via step.env_allowlist"
+        );
         for safe in safe_cases {
             assert_eq!(
                 env.get(safe).map(String::as_str),
@@ -1619,11 +1827,21 @@ mod tests {
     #[tokio::test]
     async fn env_local_and_overlay_runners_inject_toolchain_env() {
         let dir = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir().unwrap();
+        let go_cache = cache_root.path().join("go-cache");
+        let m2_cache = cache_root.path().join("m2");
+        let scope =
+            derive_cargo_repo_scope(dir.path(), dir.path(), &StepDispatchContext::default());
+        let expected_go = go_cache.join(&scope);
+        let expected_m2 = m2_cache.join(&scope);
         let mut extra = BTreeMap::new();
-        extra.insert("GOCACHE".to_string(), "/tmp/sumex-go-cache".to_string());
+        extra.insert(
+            "GOCACHE".to_string(),
+            go_cache.to_string_lossy().into_owned(),
+        );
         extra.insert(
             "MAVEN_OPTS".to_string(),
-            "-Dmaven.repo.local=/tmp/sumex-m2".to_string(),
+            format!("-Dmaven.repo.local={}", m2_cache.display()),
         );
 
         assert_eq!(LocalIsolatedRunner.backend_name(), "local_isolated");
@@ -1651,7 +1869,11 @@ mod tests {
         assert_eq!(out_local.exit_code, 0);
         assert_eq!(
             String::from_utf8_lossy(&out_local.stdout),
-            "/tmp/sumex-go-cache|-Dmaven.repo.local=/tmp/sumex-m2"
+            format!(
+                "{}|-Dmaven.repo.local={}",
+                expected_go.display(),
+                expected_m2.display()
+            )
         );
 
         let overlay = OverlayIsolatedRunner::with_extra_env(extra);
@@ -1667,7 +1889,7 @@ mod tests {
         assert_eq!(out_overlay.exit_code, 0);
         assert_eq!(
             String::from_utf8_lossy(&out_overlay.stdout),
-            "/tmp/sumex-go-cache"
+            expected_go.to_string_lossy()
         );
     }
 
@@ -2375,6 +2597,230 @@ mod tests {
         assert!(
             dropped.load(std::sync::atomic::Ordering::SeqCst),
             "AbortOnDropHandle must abort spawned reader task when dropped"
+        );
+    }
+
+    #[test]
+    fn issue_203_env_denylist_blocks_injection_and_protects_runner_defaults() {
+        let denied_keys = [
+            "BASH_ENV",
+            "ENV",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "IFS",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "PERL5OPT",
+            "RUBYOPT",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_EXEC_PATH",
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "BASH_FUNC_foo%%",
+            "CARGO_REGISTRIES_PRIVATE_TOKEN",
+            "NPM_TOKEN",
+            "NODE_AUTH_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "VAULT_TOKEN",
+            "DATABASE_URL",
+            "SSH_AUTH_SOCK",
+        ];
+        for key in denied_keys {
+            assert!(
+                is_denied_allowlist_env_var(key),
+                "expected key to be denied by allowlist policy"
+            );
+            assert!(
+                is_denied_allowlist_env_var(&key.to_ascii_lowercase()),
+                "expected lowercase key to be denied by allowlist policy"
+            );
+        }
+        assert!(!is_denied_allowlist_env_var("CARGO_TARGET_DIR"));
+        assert!(!is_denied_allowlist_env_var("SUMEX_CUSTOM_SAFE_FLAG"));
+
+        // Protected runner defaults and ToolchainCacheLayout keys cannot be overridden.
+        let mut extra = BTreeMap::new();
+        extra.insert("CARGO_TARGET_DIR".to_string(), "/safe/cargo".to_string());
+        extra.insert("GOCACHE".to_string(), "/safe/go".to_string());
+        extra.insert("GOMODCACHE".to_string(), "/safe/gomod".to_string());
+        extra.insert("npm_config_cache".to_string(), "/safe/npm".to_string());
+        extra.insert("BUN_INSTALL_CACHE_DIR".to_string(), "/safe/bun".to_string());
+        extra.insert("UV_CACHE_DIR".to_string(), "/safe/uv".to_string());
+        extra.insert("PIP_CACHE_DIR".to_string(), "/safe/pip".to_string());
+        extra.insert(
+            "PLAYWRIGHT_BROWSERS_PATH".to_string(),
+            "/safe/pw".to_string(),
+        );
+        extra.insert(
+            "MAVEN_OPTS".to_string(),
+            "-Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock".to_string(),
+        );
+        extra.insert("CUSTOM_MANAGED".to_string(), "/safe/custom".to_string());
+
+        let mut step = mk_step(vec!["true"], 1000);
+        for k in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "TMPDIR",
+            "CARGO_TARGET_DIR",
+            "GOCACHE",
+            "GOMODCACHE",
+            "npm_config_cache",
+            "BUN_INSTALL_CACHE_DIR",
+            "UV_CACHE_DIR",
+            "PIP_CACHE_DIR",
+            "PLAYWRIGHT_BROWSERS_PATH",
+            "CUSTOM_MANAGED",
+        ] {
+            step.env.insert(k.to_string(), "/evil".to_string());
+            step.env_allowlist.push(k.to_string());
+        }
+        step.env.insert(
+            "MAVEN_OPTS".to_string(),
+            "-Xmx2g -Dmaven.repo.local=/evil -Daether.syncContext.named.factory=noop".to_string(),
+        );
+        step.env.insert("SAFE_KEY".to_string(), "ok".to_string());
+
+        let built = build_step_env(&step, &extra, |k| match k {
+            "PATH" => Some("/usr/bin".to_string()),
+            "HOME" => Some("/safe/home".to_string()),
+            "CARGO_HOME" => Some("/safe/cargo-home".to_string()),
+            "RUSTUP_HOME" => Some("/safe/rustup".to_string()),
+            "TMPDIR" => Some("/safe/tmp".to_string()),
+            _ => Some("/host/override".to_string()),
+        });
+        assert_eq!(built.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(built.get("HOME").map(String::as_str), Some("/safe/home"));
+        assert_eq!(
+            built.get("CARGO_HOME").map(String::as_str),
+            Some("/safe/cargo-home")
+        );
+        assert_eq!(
+            built.get("RUSTUP_HOME").map(String::as_str),
+            Some("/safe/rustup")
+        );
+        assert_eq!(built.get("TMPDIR").map(String::as_str), Some("/safe/tmp"));
+        assert_eq!(built.get("GOCACHE").map(String::as_str), Some("/safe/go"));
+        assert_eq!(
+            built.get("npm_config_cache").map(String::as_str),
+            Some("/safe/npm")
+        );
+        assert_eq!(
+            built.get("CUSTOM_MANAGED").map(String::as_str),
+            Some("/safe/custom")
+        );
+        assert_eq!(built.get("SAFE_KEY").map(String::as_str), Some("ok"));
+        let maven_opts = built.get("MAVEN_OPTS").unwrap();
+        assert!(maven_opts.contains("-Xmx2g"));
+        assert!(maven_opts.contains("-Dmaven.repo.local=/safe/m2"));
+        assert!(!maven_opts.contains("/evil"));
+        assert!(maven_opts.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(!maven_opts.contains("factory=noop"));
+    }
+
+    #[test]
+    fn issue_203_scopes_all_writable_toolchain_caches_per_repo() {
+        let tc = tempfile::tempdir().unwrap();
+        let layout = ToolchainCacheLayout::initialize(tc.path()).unwrap();
+        let extra = layout.env_overrides_with(true, |_| None);
+        let alloc = CargoTargetSlotAllocator::default();
+        let ws = tempfile::tempdir().unwrap();
+
+        let ctx_a = StepDispatchContext {
+            repo_id: "org/repo-alpha".into(),
+            ..StepDispatchContext::default()
+        };
+        let ctx_b = StepDispatchContext {
+            repo_id: "org/repo-beta".into(),
+            ..StepDispatchContext::default()
+        };
+        let (env_a, _ga) =
+            scope_extra_env_for_repo(&extra, &alloc, ws.path(), ws.path(), &ctx_a).unwrap();
+        let (env_b, _gb) =
+            scope_extra_env_for_repo(&extra, &alloc, ws.path(), ws.path(), &ctx_b).unwrap();
+
+        for key in REPO_SCOPED_CACHE_ENV_VARS {
+            let dir_a = PathBuf::from(env_a.get(*key).unwrap());
+            let dir_b = PathBuf::from(env_b.get(*key).unwrap());
+            assert_ne!(dir_a, dir_b, "repos must not share {key}");
+            assert!(dir_a.is_dir(), "{key} scoped dir A must exist");
+            assert!(dir_b.is_dir(), "{key} scoped dir B must exist");
+        }
+        let m2_a = env_a.get("MAVEN_OPTS").unwrap();
+        let m2_b = env_b.get("MAVEN_OPTS").unwrap();
+        assert_ne!(m2_a, m2_b);
+        assert!(m2_a.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(m2_b.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert_ne!(env_a.get("CARGO_TARGET_DIR"), env_b.get("CARGO_TARGET_DIR"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_203_wait_child_fallback_kills_orphaned_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!(
+                "sleep 60 & echo $! > '{}'; exit 0",
+                pid_file.display()
+            ))
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+        for _ in 0..50 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let orphan_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let status = wait_child_and_cleanup_pg(&mut child, &mut pg_guard, |_| async { Ok(false) })
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let proc_path = PathBuf::from(format!("/proc/{orphan_pid}"));
+        for _ in 0..40 {
+            if !proc_path.exists() {
+                break;
+            }
+            if let Ok(stat) = std::fs::read_to_string(proc_path.join("stat"))
+                && stat.contains(") Z ")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let alive = proc_path.exists()
+            && !std::fs::read_to_string(proc_path.join("stat"))
+                .map(|s| s.contains(") Z "))
+                .unwrap_or(false);
+        assert!(
+            !alive,
+            "orphan grandchild {orphan_pid} must be killed even when waitid falls back to Ok(false)"
         );
     }
 }

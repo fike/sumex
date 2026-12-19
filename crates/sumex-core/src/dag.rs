@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
+pub const MAX_STEP_ID_LEN: usize = 128;
+pub const MIN_VCPUS: u8 = 1;
+pub const MAX_VCPUS: u8 = 128;
+pub const MIN_MEMORY_MB: u32 = 16;
+pub const MAX_MEMORY_MB: u32 = 524_288;
+pub const MIN_TIMEOUT_MS: u64 = 1;
+pub const MAX_TIMEOUT_MS: u64 = 86_400_000;
+pub const MAX_FLAKINESS_RETRIES: u8 = 10;
+
 #[derive(Debug, Error)]
 pub enum DagError {
     #[error("unsupported schema version: {0} (expected 1.0)")]
@@ -11,10 +20,14 @@ pub enum DagError {
     EmptySteps,
     #[error("step id must not be empty")]
     EmptyStepId,
+    #[error("step id '{id}' is invalid: {reason}")]
+    InvalidStepId { id: String, reason: &'static str },
     #[error("duplicate step id: {0}")]
     DuplicateStepId(String),
     #[error("eval id must not be empty")]
     EmptyEvalId,
+    #[error("eval id '{id}' is invalid: {reason}")]
+    InvalidEvalId { id: String, reason: &'static str },
     #[error("eval '{eval}' has empty rubric")]
     EmptyEvalRubric { eval: String },
     #[error("duplicate eval id or collision with step id: {0}")]
@@ -30,6 +43,20 @@ pub enum DagError {
         step: String,
         key: String,
         reason: &'static str,
+    },
+    #[error("step '{step}' has invalid resource limit {field}={value} (allowed {min}..={max})")]
+    InvalidResourceLimits {
+        step: String,
+        field: &'static str,
+        value: u64,
+        min: u64,
+        max: u64,
+    },
+    #[error("step '{step}' has max_retries={max_retries} exceeding maximum {max_allowed}")]
+    InvalidFlakinessConfig {
+        step: String,
+        max_retries: u8,
+        max_allowed: u8,
     },
     #[error("step '{step}' depends on unknown step '{dep}'")]
     UnknownDependency { step: String, dep: String },
@@ -340,9 +367,16 @@ impl DagSpec {
             if step.id.trim().is_empty() {
                 return Err(DagError::EmptyStepId);
             }
+            if let Err(reason) = validate_identifier(&step.id) {
+                return Err(DagError::InvalidStepId {
+                    id: step.id.clone(),
+                    reason,
+                });
+            }
             if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
             }
+            validate_step_limits(step)?;
             match (!step.command.is_empty(), !step.commands.is_empty()) {
                 (true, true) => {
                     return Err(DagError::ConflictingCommands {
@@ -401,6 +435,12 @@ impl DagSpec {
         for eval in &self.evals {
             if eval.id.trim().is_empty() {
                 return Err(DagError::EmptyEvalId);
+            }
+            if let Err(reason) = validate_identifier(&eval.id) {
+                return Err(DagError::InvalidEvalId {
+                    id: eval.id.clone(),
+                    reason,
+                });
             }
             if !all_ids.insert(eval.id.clone()) {
                 return Err(DagError::DuplicateEvalId(eval.id.clone()));
@@ -588,6 +628,60 @@ impl DagSpec {
         }
         out
     }
+}
+
+fn validate_identifier(id: &str) -> Result<(), &'static str> {
+    if id.len() > MAX_STEP_ID_LEN {
+        return Err("exceeds maximum length of 128 bytes");
+    }
+    if id.starts_with('-') || id.starts_with('.') {
+        return Err("must not start with '-' or '.'");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err("must contain only ASCII letters, digits, '-', '_', '.', or ':'");
+    }
+    Ok(())
+}
+
+fn validate_step_limits(step: &StepSpec) -> Result<(), DagError> {
+    if step.resources.vcpus < MIN_VCPUS || step.resources.vcpus > MAX_VCPUS {
+        return Err(DagError::InvalidResourceLimits {
+            step: step.id.clone(),
+            field: "vcpus",
+            value: u64::from(step.resources.vcpus),
+            min: u64::from(MIN_VCPUS),
+            max: u64::from(MAX_VCPUS),
+        });
+    }
+    if step.resources.memory_mb < MIN_MEMORY_MB || step.resources.memory_mb > MAX_MEMORY_MB {
+        return Err(DagError::InvalidResourceLimits {
+            step: step.id.clone(),
+            field: "memory_mb",
+            value: u64::from(step.resources.memory_mb),
+            min: u64::from(MIN_MEMORY_MB),
+            max: u64::from(MAX_MEMORY_MB),
+        });
+    }
+    if step.resources.timeout_ms < MIN_TIMEOUT_MS || step.resources.timeout_ms > MAX_TIMEOUT_MS {
+        return Err(DagError::InvalidResourceLimits {
+            step: step.id.clone(),
+            field: "timeout_ms",
+            value: step.resources.timeout_ms,
+            min: MIN_TIMEOUT_MS,
+            max: MAX_TIMEOUT_MS,
+        });
+    }
+    if step.flakiness.max_retries > MAX_FLAKINESS_RETRIES {
+        return Err(DagError::InvalidFlakinessConfig {
+            step: step.id.clone(),
+            max_retries: step.flakiness.max_retries,
+            max_allowed: MAX_FLAKINESS_RETRIES,
+        });
+    }
+    Ok(())
 }
 
 fn validate_argv(step_id: &str, argv: &[String]) -> Result<(), DagError> {
@@ -1603,5 +1697,176 @@ mod tests {
         assert_eq!(IsolationTier::Auto.as_str(), "auto");
         assert_eq!(IsolationTier::Warm.as_str(), "warm");
         assert_eq!(IsolationTier::EphemeralVm.as_str(), "ephemeral_vm");
+    }
+
+    #[test]
+    fn issue_203_validates_step_and_eval_identifiers() {
+        let mk_dag = |step_id: &str, evals: Vec<EvalSpec>| DagSpec {
+            schema_version: "1.0".into(),
+            name: "id-validation".into(),
+            steps: vec![mk_step(step_id, &[])],
+            evals,
+            schedule: None,
+        };
+        let mk_eval = |id: &str| EvalSpec {
+            id: id.into(),
+            depends_on: vec![],
+            model_profile: "default-judge".into(),
+            rubric: "check".into(),
+            blocking: false,
+        };
+
+        // Empty and whitespace-only identifiers retain EmptyStepId / EmptyEvalId.
+        for empty in ["", "   "] {
+            assert!(matches!(
+                mk_dag(empty, vec![]).validate_and_plan().unwrap_err(),
+                DagError::EmptyStepId
+            ));
+            assert!(matches!(
+                mk_dag("ok", vec![mk_eval(empty)])
+                    .validate_and_plan()
+                    .unwrap_err(),
+                DagError::EmptyEvalId
+            ));
+        }
+
+        // Exact length boundary and all allowed character classes.
+        let max_len_id = "a".repeat(MAX_STEP_ID_LEN);
+        let over_len_id = "a".repeat(MAX_STEP_ID_LEN + 1);
+        assert!(mk_dag(&max_len_id, vec![]).validate_and_plan().is_ok());
+        assert!(
+            mk_dag("A0_b-c.d:e", vec![mk_eval("Z9_y-x.w:v")])
+                .validate_and_plan()
+                .is_ok()
+        );
+        assert!(matches!(
+            mk_dag(&over_len_id, vec![]).validate_and_plan().unwrap_err(),
+            DagError::InvalidStepId { ref id, reason }
+                if id == &over_len_id && reason.contains("128")
+        ));
+        assert!(matches!(
+            mk_dag("ok", vec![mk_eval(&over_len_id)])
+                .validate_and_plan()
+                .unwrap_err(),
+            DagError::InvalidEvalId { ref id, reason }
+                if id == &over_len_id && reason.contains("128")
+        ));
+
+        for bad in [
+            "bad#id", "bad/id", "bad\\id", "bad`id", "bad\nid", "bad id", "-lead", ".lead",
+        ] {
+            assert!(
+                matches!(
+                    mk_dag(bad, vec![]).validate_and_plan().unwrap_err(),
+                    DagError::InvalidStepId { ref id, .. } if id == bad
+                ),
+                "expected InvalidStepId for {bad:?}"
+            );
+            assert!(
+                matches!(
+                    mk_dag("ok", vec![mk_eval(bad)])
+                        .validate_and_plan()
+                        .unwrap_err(),
+                    DagError::InvalidEvalId { ref id, .. } if id == bad
+                ),
+                "expected InvalidEvalId for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_203_bounds_resource_limits_and_flakiness_retries() {
+        let validate_step = |step: StepSpec| {
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "limits".into(),
+                steps: vec![step],
+                evals: vec![],
+                schedule: None,
+            }
+            .validate_and_plan()
+        };
+
+        // vcpus: 1..=128
+        for ok in [MIN_VCPUS, MAX_VCPUS] {
+            let mut s = mk_step("v", &[]);
+            s.resources.vcpus = ok;
+            assert!(validate_step(s).is_ok());
+        }
+        for bad in [0u8, MAX_VCPUS + 1] {
+            let mut s = mk_step("v", &[]);
+            s.resources.vcpus = bad;
+            assert!(matches!(
+                validate_step(s).unwrap_err(),
+                DagError::InvalidResourceLimits {
+                    ref step,
+                    field: "vcpus",
+                    value,
+                    min: 1,
+                    max: 128,
+                } if step == "v" && value == u64::from(bad)
+            ));
+        }
+
+        // memory_mb: 16..=524_288
+        for ok in [MIN_MEMORY_MB, MAX_MEMORY_MB] {
+            let mut s = mk_step("m", &[]);
+            s.resources.memory_mb = ok;
+            assert!(validate_step(s).is_ok());
+        }
+        for bad in [MIN_MEMORY_MB - 1, MAX_MEMORY_MB + 1] {
+            let mut s = mk_step("m", &[]);
+            s.resources.memory_mb = bad;
+            assert!(matches!(
+                validate_step(s).unwrap_err(),
+                DagError::InvalidResourceLimits {
+                    ref step,
+                    field: "memory_mb",
+                    value,
+                    min: 16,
+                    max: 524_288,
+                } if step == "m" && value == u64::from(bad)
+            ));
+        }
+
+        // timeout_ms: 1..=86_400_000
+        for ok in [MIN_TIMEOUT_MS, MAX_TIMEOUT_MS] {
+            let mut s = mk_step("t", &[]);
+            s.resources.timeout_ms = ok;
+            assert!(validate_step(s).is_ok());
+        }
+        for bad in [0u64, MAX_TIMEOUT_MS + 1] {
+            let mut s = mk_step("t", &[]);
+            s.resources.timeout_ms = bad;
+            assert!(matches!(
+                validate_step(s).unwrap_err(),
+                DagError::InvalidResourceLimits {
+                    ref step,
+                    field: "timeout_ms",
+                    value,
+                    min: 1,
+                    max: 86_400_000,
+                } if step == "t" && value == bad
+            ));
+        }
+
+        // flakiness.max_retries: 0..=10
+        for ok in [0u8, MAX_FLAKINESS_RETRIES] {
+            let mut s = mk_step("f", &[]);
+            s.flakiness.max_retries = ok;
+            assert!(validate_step(s).is_ok());
+        }
+        for bad in [MAX_FLAKINESS_RETRIES + 1, u8::MAX] {
+            let mut s = mk_step("f", &[]);
+            s.flakiness.max_retries = bad;
+            assert!(matches!(
+                validate_step(s).unwrap_err(),
+                DagError::InvalidFlakinessConfig {
+                    ref step,
+                    max_retries,
+                    max_allowed: 10,
+                } if step == "f" && max_retries == bad
+            ));
+        }
     }
 }

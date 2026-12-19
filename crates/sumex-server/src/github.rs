@@ -8056,7 +8056,7 @@ export default definePipeline({
         let repos_root = dir.path().join("repos");
         let repo_dir = repos_root.join("acme/fallback");
         std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
-        let long_step_id = "step-".to_string() + &"a".repeat(270);
+        let long_step_id = "step-".to_string() + &"a".repeat(120);
         std::fs::write(
             repo_dir.join(".sumex/pipeline.ts"),
             format!(
@@ -8275,6 +8275,20 @@ export default definePipeline({{
         .with_per_step_checks(true);
 
         poller.poll_repo("acme/fallback").await.unwrap();
+
+        let title_cap_id = poller
+            .start_check_run(
+                "acme/fallback",
+                "Sumex CI (Title Cap)",
+                &head_sha,
+                &"T".repeat(300),
+                "summary",
+            )
+            .await;
+        assert!(
+            title_cap_id.is_some(),
+            "expected >255-char Check Run title to be truncated rather than rejected with 422"
+        );
 
         assert!(
             !st.rejected_422.load(std::sync::atomic::Ordering::SeqCst),

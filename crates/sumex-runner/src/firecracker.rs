@@ -2,7 +2,9 @@ use crate::{RunnerError, SandboxRunner, StepExecutionOutput};
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,8 +17,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 use ulid::Ulid;
 
-const MAX_VSOCK_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_VSOCK_OUTPUT_BYTES: usize = 33_554_432;
 const MAX_HANDSHAKE_BANNER_BYTES: usize = 256;
+const MAX_FC_API_RESPONSE_BYTES: usize = 1_048_576;
+const FC_API_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WORKSPACE_TAR_BYTES: usize = 33_554_432;
 
 #[derive(Debug, Clone)]
 pub struct FirecrackerConfig {
@@ -29,6 +34,7 @@ pub struct FirecrackerConfig {
     pub vsock_port: u32,
     pub pool_slots: usize,
     pub enable_uffd_lazy_paging: bool,
+    pub guest_unprivileged_uid: Option<u32>,
 }
 
 impl Default for FirecrackerConfig {
@@ -43,6 +49,7 @@ impl Default for FirecrackerConfig {
             vsock_port: 5000,
             pool_slots: 4,
             enable_uffd_lazy_paging: false,
+            guest_unprivileged_uid: None,
         }
     }
 }
@@ -171,6 +178,31 @@ impl Drop for FirecrackerVmGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+            let mut reaped = false;
+            for _ in 0..10 {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    reaped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if !reaped {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                } else {
+                    let _ = std::thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < deadline {
+                            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    });
+                }
+            }
         }
         let _ = std::fs::remove_file(&self.api_sock);
         let _ = std::fs::remove_file(&self.vsock_path);
@@ -294,6 +326,40 @@ impl FirecrackerRunner {
         self.socket_dir.path().join(format!("vsock-{slot_id}.sock"))
     }
 
+    fn snapshot_config_fingerprint(&self, slot_id: usize) -> String {
+        let mut hasher = Sha256::new();
+        let hash_path_meta = |h: &mut Sha256, label: &[u8], path: &Path| {
+            h.update(label);
+            let raw = path.to_string_lossy();
+            h.update((raw.len() as u64).to_le_bytes());
+            h.update(raw.as_bytes());
+            if let Ok(meta) = std::fs::metadata(path) {
+                h.update([1u8]);
+                h.update(meta.len().to_le_bytes());
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                h.update(mtime_nanos.to_le_bytes());
+            } else {
+                h.update([0u8]);
+            }
+        };
+        hasher.update(b"sumex-fc-snap-v2\0");
+        let vsock_path = self.snap_vsock_path(slot_id);
+        let vsock_str = vsock_path.to_string_lossy();
+        hasher.update((vsock_str.len() as u64).to_le_bytes());
+        hasher.update(vsock_str.as_bytes());
+        hash_path_meta(&mut hasher, b"kernel:", &self.config.kernel_path);
+        hash_path_meta(&mut hasher, b"rootfs:", &self.config.rootfs_path);
+        hasher.update([self.config.vcpu_count]);
+        hasher.update(self.config.mem_size_mib.to_le_bytes());
+        hasher.update(self.config.vsock_port.to_le_bytes());
+        hex::encode(hasher.finalize())
+    }
+
     fn api_sock_path(&self, prefix: &str, slot_id: usize) -> PathBuf {
         self.socket_dir.path().join(format!(
             "{prefix}-{slot_id}-{}.sock",
@@ -316,20 +382,19 @@ impl FirecrackerRunner {
         let mem_path = self.snap_mem_path(slot_id);
         let vsock_marker = self.snap_vsock_marker_path(slot_id);
         let vsock_path = self.snap_vsock_path(slot_id);
-        let vsock_str = vsock_path.to_string_lossy();
+        let expected_fp = self.snapshot_config_fingerprint(slot_id);
 
         if state_path.exists()
             && mem_path.exists()
-            && std::fs::read_to_string(&vsock_marker).ok().as_deref() == Some(vsock_str.as_ref())
+            && std::fs::read_to_string(&vsock_marker).ok().as_deref() == Some(expected_fp.as_str())
         {
             return Ok(());
         }
-        if let Some(parent) = state_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let parent = state_path
+            .parent()
+            .ok_or_else(|| RunnerError::Firecracker("snapshot path missing parent dir".into()))?;
+        std::fs::create_dir_all(parent)?;
 
-        let _ = std::fs::remove_file(&state_path);
-        let _ = std::fs::remove_file(&mem_path);
         let _ = std::fs::remove_file(&vsock_marker);
 
         let nonce = generate_short_nonce_hex();
@@ -444,10 +509,17 @@ impl FirecrackerRunner {
         vm_guard.shutdown().await;
         setup_res?;
 
-        std::fs::write(&marker_tmp, vsock_str.as_bytes())?;
+        sync_file(&state_tmp)?;
+        sync_file(&mem_tmp)?;
+        {
+            let mut f = std::fs::File::create(&marker_tmp)?;
+            f.write_all(expected_fp.as_bytes())?;
+            f.sync_all()?;
+        }
         std::fs::rename(&state_tmp, &state_path)?;
         std::fs::rename(&mem_tmp, &mem_path)?;
         std::fs::rename(&marker_tmp, &vsock_marker)?;
+        sync_dir(parent)?;
         tmp_guard.disarm();
 
         info!(slot_id, "pre-warmed Firecracker memory snapshot ready");
@@ -492,7 +564,12 @@ impl SandboxRunner for FirecrackerRunner {
 
         let tar_b64 = pack_workspace_base64(workspace_root)?;
         let markers = FramingMarkers::random();
-        let script = build_guest_script(&tar_b64, step, &markers)?;
+        let script = build_guest_script_with_uid(
+            &tar_b64,
+            step,
+            &markers,
+            self.config.guest_unprivileged_uid,
+        )?;
 
         let t0 = Instant::now();
         let child = spawn_firecracker(&self.config.firecracker_bin, &api_sock).await?;
@@ -517,13 +594,18 @@ impl SandboxRunner for FirecrackerRunner {
             let vm_boot_ms = t0.elapsed().as_millis() as u64;
             debug!(step_id = %step.id, slot_id, vm_boot_ms, "Firecracker snapshot restored");
 
-            let timeout = Duration::from_millis(step.resources.timeout_ms);
-            let raw = vsock_exec_bytes(
+            let clamped_timeout_ms = step.resources.timeout_ms.clamp(
+                sumex_core::dag::MIN_TIMEOUT_MS,
+                sumex_core::dag::MAX_TIMEOUT_MS,
+            );
+            let timeout = Duration::from_millis(clamped_timeout_ms);
+            let raw = vsock_exec_bytes_for_step(
                 &vsock_path,
                 self.config.vsock_port,
                 &script,
                 markers.exit_prefix.as_bytes(),
                 timeout,
+                &step.id,
             )
             .await?;
 
@@ -599,13 +681,57 @@ async fn spawn_firecracker_with_timeout(
     )))
 }
 
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 async fn fc_api(
     api_sock: &Path,
     method: &str,
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<String, RunnerError> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(api_sock))
+    fc_api_with_limits(
+        api_sock,
+        method,
+        path,
+        body,
+        FC_API_TIMEOUT,
+        MAX_FC_API_RESPONSE_BYTES,
+    )
+    .await
+}
+
+async fn fc_api_with_limits(
+    api_sock: &Path,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+    total_timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<String, RunnerError> {
+    let deadline = Instant::now() + total_timeout;
+    let remaining = |dl: Instant| -> Result<Duration, RunnerError> {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(RunnerError::Firecracker(format!(
+                "API {method} {path} timed out"
+            )));
+        }
+        Ok(rem)
+    };
+
+    let mut stream = tokio::time::timeout(remaining(deadline)?, UnixStream::connect(api_sock))
         .await
         .map_err(|_| RunnerError::Firecracker(format!("connect {} timed out", api_sock.display())))?
         .map_err(|e| RunnerError::Firecracker(format!("connect {}: {e}", api_sock.display())))?;
@@ -615,7 +741,7 @@ async fn fc_api(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
+    tokio::time::timeout(remaining(deadline)?, stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| RunnerError::Firecracker(format!("API {method} {path} write timed out")))?
         .map_err(|e| RunnerError::Firecracker(e.to_string()))?;
@@ -626,12 +752,17 @@ async fn fc_api(
     let mut content_length: usize = 0;
 
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+        let n = tokio::time::timeout(remaining(deadline)?, stream.read(&mut tmp))
             .await
             .map_err(|_| RunnerError::Firecracker(format!("API {method} {path} timed out")))?
             .map_err(|e| RunnerError::Firecracker(e.to_string()))?;
         if n == 0 {
             break;
+        }
+        if buf.len().saturating_add(n) > max_response_bytes {
+            return Err(RunnerError::Firecracker(format!(
+                "API {method} {path} response exceeded {max_response_bytes} byte limit"
+            )));
         }
         buf.extend_from_slice(tmp.get(..n).unwrap_or_default());
 
@@ -645,14 +776,31 @@ async fn fc_api(
                 if let Some((k, v)) = line.split_once(':')
                     && k.trim().eq_ignore_ascii_case("content-length")
                 {
-                    content_length = v.trim().parse().unwrap_or(0);
+                    content_length = v.trim().parse::<usize>().map_err(|e| {
+                        RunnerError::Firecracker(format!(
+                            "API {method} {path} returned invalid Content-Length: {e}"
+                        ))
+                    })?;
+                    let expected_total = h_end.checked_add(content_length).ok_or_else(|| {
+                        RunnerError::Firecracker(format!(
+                            "API {method} {path} Content-Length overflow"
+                        ))
+                    })?;
+                    if expected_total > max_response_bytes {
+                        return Err(RunnerError::Firecracker(format!(
+                            "API {method} {path} response exceeded {max_response_bytes} byte limit"
+                        )));
+                    }
                 }
             }
         }
-        if let Some(h_end) = header_end
-            && buf.len() >= h_end + content_length
-        {
-            break;
+        if let Some(h_end) = header_end {
+            let expected_total = h_end.checked_add(content_length).ok_or_else(|| {
+                RunnerError::Firecracker(format!("API {method} {path} Content-Length overflow"))
+            })?;
+            if buf.len() >= expected_total {
+                break;
+            }
         }
     }
 
@@ -767,6 +915,30 @@ async fn vsock_exec_bytes(
     end_marker: &[u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, RunnerError> {
+    vsock_exec_bytes_for_step(
+        vsock_path,
+        port,
+        script,
+        end_marker,
+        timeout,
+        "firecracker-vsock",
+    )
+    .await
+}
+
+async fn vsock_exec_bytes_for_step(
+    vsock_path: &Path,
+    port: u32,
+    script: &str,
+    end_marker: &[u8],
+    timeout: Duration,
+    step_id: &str,
+) -> Result<Vec<u8>, RunnerError> {
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    let timed_out = || RunnerError::TimedOut {
+        step: step_id.to_string(),
+        timeout_ms,
+    };
     let deadline = Instant::now() + timeout;
     let mut last_err = String::new();
 
@@ -832,10 +1004,7 @@ async fn vsock_exec_bytes(
                         return Ok(raw_buf);
                     }
                     if Instant::now() >= deadline {
-                        return Err(RunnerError::Firecracker(format!(
-                            "vsock command timed out after {}ms",
-                            timeout.as_millis()
-                        )));
+                        return Err(timed_out());
                     }
 
                     tokio::select! {
@@ -876,10 +1045,7 @@ async fn vsock_exec_bytes(
                             }
                         }
                         _ = &mut deadline_sleep => {
-                            return Err(RunnerError::Firecracker(format!(
-                                "vsock command timed out after {}ms",
-                                timeout.as_millis()
-                            )));
+                            return Err(timed_out());
                         }
                     }
                 }
@@ -894,29 +1060,73 @@ async fn vsock_exec_bytes(
                 }
             }
             Err(_) => {
-                return Err(RunnerError::Firecracker(format!(
-                    "vsock command timed out after {}ms",
-                    timeout.as_millis()
-                )));
+                return Err(timed_out());
             }
         }
     }
 
+    if last_err.is_empty() {
+        return Err(timed_out());
+    }
     Err(RunnerError::Firecracker(format!(
         "failed to connect vsock {}: {last_err}",
         vsock_path.display()
     )))
 }
 
-fn pack_workspace_base64(root: &Path) -> Result<String, RunnerError> {
-    let mut buf = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut buf);
-        builder.follow_symlinks(false);
-        builder.append_dir_all(".", root)?;
-        builder.finish()?;
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!("workspace archive exceeded {} byte limit", self.limit),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
     }
-    Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pack_workspace_base64(root: &Path) -> Result<String, RunnerError> {
+    pack_workspace_base64_with_limit(root, MAX_WORKSPACE_TAR_BYTES)
+}
+
+fn pack_workspace_base64_with_limit(
+    root: &Path,
+    max_tar_bytes: usize,
+) -> Result<String, RunnerError> {
+    let mut writer = BoundedVecWriter {
+        buf: Vec::new(),
+        limit: max_tar_bytes,
+    };
+    {
+        let mut builder = tar::Builder::new(&mut writer);
+        builder.follow_symlinks(false);
+        builder.append_dir_all(".", root).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                RunnerError::Firecracker(e.to_string())
+            } else {
+                RunnerError::from(e)
+            }
+        })?;
+        builder.finish().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                RunnerError::Firecracker(e.to_string())
+            } else {
+                RunnerError::from(e)
+            }
+        })?;
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(&writer.buf))
 }
 
 struct FramedGuestOutput {
@@ -1026,6 +1236,7 @@ fn extract_outputs_from_tar_b64(
     let entries = archive
         .entries()
         .map_err(|e| RunnerError::Firecracker(format!("invalid guest output tar: {e}")))?;
+    let mut total_extracted: usize = 0;
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| {
             RunnerError::Firecracker(format!("corrupt guest output tar entry: {e}"))
@@ -1075,8 +1286,18 @@ fn extract_outputs_from_tar_b64(
             .header()
             .mode()
             .map_err(|e| RunnerError::Firecracker(format!("invalid mode for '{norm_str}': {e}")))?;
+        let remaining = MAX_VSOCK_OUTPUT_BYTES.saturating_sub(total_extracted);
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut entry, remaining.saturating_add(1) as u64),
+            &mut bytes,
+        )?;
+        if bytes.len() > remaining {
+            return Err(RunnerError::Firecracker(format!(
+                "guest output archive exceeded {MAX_VSOCK_OUTPUT_BYTES} byte extraction limit"
+            )));
+        }
+        total_extracted = total_extracted.saturating_add(bytes.len());
         sumex_core::patch::write_safe_output_file(ws_root, &norm_str, &bytes, mode)?;
     }
     Ok(())
@@ -1136,10 +1357,42 @@ fn is_posix_env_ident(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
+fn glob_to_find_path_pattern(glob: &str) -> String {
+    let trimmed = glob.trim().strip_prefix("./").unwrap_or(glob.trim());
+    let normalized = if trimmed.contains('{') || trimmed.contains('}') {
+        let static_prefix = trimmed
+            .split(['{', '*', '?', '['])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if static_prefix.is_empty() {
+            "*".to_string()
+        } else {
+            format!("{static_prefix}/*")
+        }
+    } else {
+        trimmed
+            .replace("/**/", "/*")
+            .replace("**/", "*")
+            .replace("**", "*")
+    };
+    format!("./{}", normalized.trim_start_matches('/'))
+}
+
+#[cfg(test)]
 fn build_guest_script(
     tar_b64: &str,
     step: &StepSpec,
     markers: &FramingMarkers,
+) -> Result<String, RunnerError> {
+    build_guest_script_with_uid(tar_b64, step, markers, None)
+}
+
+fn build_guest_script_with_uid(
+    tar_b64: &str,
+    step: &StepSpec,
+    markers: &FramingMarkers,
+    guest_unprivileged_uid: Option<u32>,
 ) -> Result<String, RunnerError> {
     let commands = step.effective_commands();
     if commands.is_empty()
@@ -1155,7 +1408,10 @@ fn build_guest_script(
     let mut env_exports = String::new();
     let mut env_prefix_args: Vec<String> = Vec::new();
     for (k, v) in &step.env {
-        if crate::is_denied_static_env_var(k) || v.contains('\0') {
+        if crate::is_denied_static_env_var(k)
+            || crate::is_protected_runner_env_var(k)
+            || v.contains('\0')
+        {
             continue;
         }
         if is_posix_env_ident(k) {
@@ -1167,23 +1423,36 @@ fn build_guest_script(
     let env_prefix = if env_prefix_args.is_empty() {
         String::new()
     } else {
-        format!("env {} ", env_prefix_args.join(" "))
+        format!("env -- {} ", env_prefix_args.join(" "))
+    };
+    let (drop_setup, drop_prefix) = match guest_unprivileged_uid.filter(|&u| u != 0) {
+        Some(uid) => (
+            format!("chmod 0600 /tmp/_sout /tmp/_serr\nchown -R {uid}:{uid} /tmp/ws\n"),
+            format!("setpriv --reuid={uid} --regid={uid} --clear-groups -- "),
+        ),
+        None => (String::new(), String::new()),
     };
 
-    let mut cmds_block = String::from(": > /tmp/_sout\n: > /tmp/_serr\nEC=0\n");
+    let mut cmds_block = String::from("EC=0\n");
     for argv in commands {
         let cmd_str = shell_join(argv);
         cmds_block.push_str(&format!(
-            "if [ \"$EC\" -eq 0 ]; then\n  {env_prefix}{cmd_str} >>/tmp/_sout 2>>/tmp/_serr\n  EC=$?\nfi\n"
+            "if [ \"$EC\" -eq 0 ]; then\n  {drop_prefix}{env_prefix}{cmd_str} >>/tmp/_sout 2>>/tmp/_serr\n  EC=$?\nfi\n"
         ));
     }
 
     let outputs_block = if step.outputs.is_empty() {
         String::new()
     } else {
+        let path_exprs: Vec<String> = step
+            .outputs
+            .iter()
+            .map(|glob| format!("-path {}", shell_escape(&glob_to_find_path_pattern(glob))))
+            .collect();
+        let find_filter = path_exprs.join(" -o ");
         format!(
             "echo '{}'\n\
-             if [ \"$EC\" -eq 0 ]; then (cd /tmp/ws && find . -path ./.git -prune -o -type f -print > /tmp/_olist && [ -s /tmp/_olist ] && tar -cf - -T /tmp/_olist 2>/dev/null | base64 | tr -d '\\n') || true; fi\n\
+             if [ \"$EC\" -eq 0 ]; then (cd /tmp/ws && find . -path ./.git -prune -o -type f \\( {find_filter} \\) -print0 > /tmp/_olist && [ -s /tmp/_olist ] && tar -cf - --null -T /tmp/_olist 2>/dev/null | base64 | tr -d '\\n') || true; fi\n\
              echo ''\n",
             markers.outputs_start
         )
@@ -1194,9 +1463,16 @@ fn build_guest_script(
          base64 -d <<'{}' | tar -xf -\n\
          {tar_b64}\n\
          {}\n\
+         : > /tmp/_sout\n\
+         : > /tmp/_serr\n\
+         {drop_setup}\
+         (\n\
          cd -- {workdir} || exit 1\n\
          {env_exports}\
          {cmds_block}\
+         exit \"$EC\"\n\
+         )\n\
+         EC=$?\n\
          echo '{}'\n\
          cat /tmp/_sout\n\
          echo '{}'\n\
@@ -1550,6 +1826,7 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert!(matches!(err, RunnerError::TimedOut { .. }));
         assert!(err.to_string().contains("timed out"), "got {err}");
 
         let bad_banner_sock = dir.path().join("bad-banner.sock");
@@ -1663,18 +1940,12 @@ mod tests {
             if !proc_path_2.exists() {
                 break;
             }
-            if let Ok(stat) = std::fs::read_to_string(proc_path_2.join("stat"))
-                && stat.contains(") Z ")
-            {
-                break;
-            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let alive = proc_path_2.exists()
-            && !std::fs::read_to_string(proc_path_2.join("stat"))
-                .map(|s| s.contains(") Z "))
-                .unwrap_or(false);
-        assert!(!alive, "FirecrackerVmGuard::drop must kill child {pid_2}");
+        assert!(
+            !proc_path_2.exists(),
+            "FirecrackerVmGuard::drop must kill and reap child {pid_2} (no zombie)"
+        );
 
         // Failed ensure_snapshot must not leave poisoned snapshot files behind.
         let snap_dir = dir.path().join("snaps");
@@ -2046,10 +2317,13 @@ mod tests {
 
         let script = build_guest_script("", &step, &markers).unwrap();
         assert!(script.contains("export SAFE_VAR='it'\\''s ok'"));
-        assert!(script.contains("env 'custom-key=v1' 'echo' 'one' >>/tmp/_sout 2>>/tmp/_serr"));
+        assert!(script.contains("env -- 'custom-key=v1' 'echo' 'one' >>/tmp/_sout 2>>/tmp/_serr"));
         assert!(
-            script.contains("env 'custom-key=v1' 'echo' 'it'\\''s two' >>/tmp/_sout 2>>/tmp/_serr")
+            script.contains(
+                "env -- 'custom-key=v1' 'echo' 'it'\\''s two' >>/tmp/_sout 2>>/tmp/_serr"
+            )
         );
+        assert!(script.contains("(\ncd -- '.' || exit 1\n"));
         assert!(script.contains("if [ \"$EC\" -eq 0 ]; then"));
         assert!(!script.contains("LD_PRELOAD"));
         assert!(!script.contains("LD_AUDIT"));
@@ -2152,5 +2426,241 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.len(), 64 * 64 * 1024 + marker.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn issue_203_fc_api_enforces_overflow_cap_and_total_deadline() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Content-Length overflow fails closed.
+        let overflow_sock = dir.path().join("overflow.sock");
+        let l1 = UnixListener::bind(&overflow_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l1.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n")
+                    .await;
+            }
+        });
+        let err = fc_api_with_limits(
+            &overflow_sock,
+            "GET",
+            "/vm",
+            None,
+            Duration::from_secs(2),
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("overflow") || err.to_string().contains("exceeded"),
+            "got {err}"
+        );
+
+        // 2. Oversized response body is rejected.
+        let big_sock = dir.path().join("big.sock");
+        let l2 = UnixListener::bind(&big_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l2.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let body = vec![b'A'; 4096];
+                let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+        let big_err =
+            fc_api_with_limits(&big_sock, "GET", "/vm", None, Duration::from_secs(2), 512)
+                .await
+                .unwrap_err();
+        assert!(big_err.to_string().contains("exceeded"), "got {big_err}");
+
+        // 3. Total deadline applies across slow trickling chunks (not reset per read).
+        let drip_sock = dir.path().join("drip.sock");
+        let l3 = UnixListener::bind(&drip_sock).unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l3.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+                    .await;
+                for _ in 0..40 {
+                    if s.write_all(b"x").await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        });
+        let start = Instant::now();
+        let drip_err = fc_api_with_limits(
+            &drip_sock,
+            "GET",
+            "/vm",
+            None,
+            Duration::from_millis(120),
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(drip_err.to_string().contains("timed out"), "got {drip_err}");
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn issue_203_guest_script_isolates_subshell_env_uid_and_nul_safe_outputs() {
+        let markers = FramingMarkers::random();
+        let mut step = StepSpec {
+            id: "fc-hardened".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec!["dist/**".into()],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+        };
+        step.env.insert("PATH".into(), "/tmp/ws/bin".into());
+        step.env.insert("HOME".into(), "/evil".into());
+        step.env.insert("TMPDIR".into(), "/evil".into());
+        step.env.insert("BASH_ENV".into(), "/evil.sh".into());
+        step.env
+            .insert("NODE_OPTIONS".into(), "--require /evil".into());
+        step.env.insert("SSH_AUTH_SOCK".into(), "/evil.sock".into());
+        step.env.insert("-S".into(), "evil".into());
+        step.env.insert("SAFE_FLAG".into(), "yes".into());
+
+        let script = build_guest_script_with_uid("", &step, &markers, Some(65534)).unwrap();
+        for blocked in [
+            "export PATH=",
+            "export HOME=",
+            "export TMPDIR=",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(!script.contains(blocked), "guest script leaked {blocked}");
+        }
+        assert!(script.contains("env -- '-S=evil' 'true'"));
+        assert!(script.contains("chmod 0600 /tmp/_sout /tmp/_serr"));
+        assert!(script.contains("chown -R 65534:65534 /tmp/ws"));
+        assert!(script.contains("setpriv --reuid=65534 --regid=65534 --clear-groups -- "));
+        let subshell_end = script.find(")\nEC=$?\n").unwrap();
+        let cat_pos = script.find("cat /tmp/_sout").unwrap();
+        assert!(subshell_end < cat_pos);
+
+        // Verify exact generated NUL-safe collector and execute `find -print0` + `tar --null -T`
+        // directly (without shell interpolation) on a filename containing `\n`.
+        #[cfg(unix)]
+        {
+            let pattern = glob_to_find_path_pattern("dist/**");
+            assert!(script.contains(&format!(
+                "find . -path ./.git -prune -o -type f \\( -path {} \\) -print0 > /tmp/_olist && [ -s /tmp/_olist ] && tar -cf - --null -T /tmp/_olist",
+                shell_escape(&pattern)
+            )));
+
+            let ws = tempfile::tempdir().unwrap();
+            let dist = ws.path().join("dist");
+            let src = ws.path().join("src");
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::create_dir_all(&src).unwrap();
+            let nl_name = "line1\nline2.txt";
+            std::fs::write(dist.join(nl_name), b"nl-payload").unwrap();
+            std::fs::write(src.join("ignore.rs"), b"skip").unwrap();
+
+            let olist = ws.path().join("_olist");
+            let find_out = std::process::Command::new("find")
+                .current_dir(ws.path())
+                .args([
+                    ".", "-path", "./.git", "-prune", "-o", "-type", "f", "(", "-path", &pattern,
+                    ")", "-print0",
+                ])
+                .output()
+                .unwrap();
+            assert!(find_out.status.success());
+            assert!(!find_out.stdout.is_empty());
+            std::fs::write(&olist, &find_out.stdout).unwrap();
+
+            let tar_out = std::process::Command::new("tar")
+                .current_dir(ws.path())
+                .args(["-cf", "-", "--null", "-T"])
+                .arg(&olist)
+                .output()
+                .unwrap();
+            assert!(tar_out.status.success());
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&tar_out.stdout);
+
+            let matcher = sumex_core::patch::OutputMatcher::new(&step.outputs).unwrap();
+            let host_ws = tempfile::tempdir().unwrap();
+            extract_outputs_from_tar_b64(b64.as_bytes(), host_ws.path(), &matcher).unwrap();
+            assert_eq!(
+                std::fs::read(host_ws.path().join("dist").join(nl_name)).unwrap(),
+                b"nl-payload"
+            );
+            assert!(!host_ws.path().join("src/ignore.rs").exists());
+        }
+    }
+
+    #[test]
+    fn issue_203_pack_limit_and_snapshot_fingerprint_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("big.bin"), vec![0u8; 4096]).unwrap();
+        let err = pack_workspace_base64_with_limit(&ws, 1024).unwrap_err();
+        assert!(err.to_string().contains("exceeded"), "got {err}");
+
+        let kernel = dir.path().join("vmlinux");
+        let rootfs = dir.path().join("rootfs.ext4");
+        std::fs::write(&kernel, b"k1").unwrap();
+        std::fs::write(&rootfs, b"r1").unwrap();
+
+        let base_cfg = FirecrackerConfig {
+            kernel_path: kernel.clone(),
+            rootfs_path: rootfs.clone(),
+            snapshot_dir: dir.path().join("snaps"),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            vsock_port: 5000,
+            ..Default::default()
+        };
+        let runner = FirecrackerRunner::new(base_cfg.clone());
+        let base_fp = runner.snapshot_config_fingerprint(0);
+        assert_eq!(base_fp, runner.snapshot_config_fingerprint(0));
+
+        // Changing vcpu_count, mem_size_mib, vsock_port, kernel_path, or rootfs_path must invalidate.
+        for mut_fn in [
+            Box::new(|c: &mut FirecrackerConfig| c.vcpu_count = 2)
+                as Box<dyn FnOnce(&mut FirecrackerConfig)>,
+            Box::new(|c: &mut FirecrackerConfig| c.mem_size_mib = 256),
+            Box::new(|c: &mut FirecrackerConfig| c.vsock_port = 5001),
+            Box::new(|c: &mut FirecrackerConfig| c.kernel_path = PathBuf::from("/other/vmlinux")),
+            Box::new(|c: &mut FirecrackerConfig| c.rootfs_path = PathBuf::from("/other/rootfs")),
+        ] {
+            let mut changed = base_cfg.clone();
+            mut_fn(&mut changed);
+            let r = FirecrackerRunner::new(changed);
+            assert_ne!(r.snapshot_config_fingerprint(0), base_fp);
+        }
+
+        // Changing kernel/rootfs file size also invalidates snapshot fingerprint.
+        std::fs::write(&kernel, b"k1-updated").unwrap();
+        assert_ne!(runner.snapshot_config_fingerprint(0), base_fp);
     }
 }
