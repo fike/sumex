@@ -39,6 +39,7 @@ resolve_yaml_python() {
 PYTHON_YAML="$(resolve_yaml_python)"
 
 YAML_HELPER_DIR="${ROOT_DIR}/deploy/scripts/lib"
+export PYTHONDONTWRITEBYTECODE=1
 FULL_YAML=""
 
 render_full_yaml() {
