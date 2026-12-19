@@ -365,7 +365,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                     state: "QUEUED".to_string(),
                     patch_to_feedback_ms: 0,
                     policy_json: serde_json::to_string(&queued_policy)
-                        .map_err(|e| Status::internal(e.to_string()))?,
+                        .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?,
                     steps_json: "[]".to_string(),
                     diagnostics_json: "[]".to_string(),
                     provenance_cas_hash: String::new(),
@@ -378,7 +378,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                     ..Default::default()
                 })
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+                .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?;
 
             let (tx, _) = broadcast::channel(128);
             let entry = Arc::new(Mutex::new(AsyncRunState {
@@ -464,7 +464,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         let _ = guard.tx.send(ev);
                     }
                     Err(err) => {
-                        let redacted_err = engine.secrets.redact_str(&err.to_string());
+                        let redacted_err = engine.redact_str(&err.to_string());
                         warn!(run_id = %run_id_bg, error = %redacted_err, "async submit_patch execution failed");
                         let elapsed_ms = unix_now_ms().saturating_sub(accepted_at_unix_ms);
                         let fail_policy = default_queued_policy();
@@ -535,7 +535,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             if crate::engine::is_overloaded_error(&e) {
                 Status::resource_exhausted(e.to_string())
             } else {
-                Status::internal(self.engine.secrets.redact_str(&e.to_string()))
+                Status::internal(self.engine.redact_str(&e.to_string()))
             }
         })?;
 
@@ -611,7 +611,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             .engine
             .get_run(&run_id)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?
             .ok_or_else(|| Status::not_found(format!("run '{run_id}' not found")))?;
         let engine = Arc::clone(&self.engine);
         let (out_tx, out_rx) = mpsc::channel::<Result<pb::RunEvent, Status>>(32);
@@ -663,7 +663,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             .engine
             .get_run(&req.run_id)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?
             .ok_or_else(|| Status::not_found(format!("run '{}' not found", req.run_id)))?;
 
         let distilled_diagnostics_json = run

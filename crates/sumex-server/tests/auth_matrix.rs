@@ -235,10 +235,7 @@ async fn http_sse_mcp_default_deny_auth_matrix() {
     // DNS-rebinding Host and cross-origin Origin must be rejected (403) on /mcp and /admin/gc
     // even when presenting a valid bearer token.
     for (method, path) in [("POST", "/mcp"), ("GET", "/mcp"), ("POST", "/admin/gc")] {
-        for (hdr_name, hdr_val) in [
-            ("host", "evil.example"),
-            ("origin", "https://evil.example"),
-        ] {
+        for (hdr_name, hdr_val) in [("host", "evil.example"), ("origin", "https://evil.example")] {
             let mut req = match method {
                 "GET" => client.get(format!("{base_url}{path}")),
                 "POST" => client.post(format!("{base_url}{path}")),

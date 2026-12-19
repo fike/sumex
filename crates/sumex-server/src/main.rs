@@ -443,6 +443,7 @@ fn build_optional_k8s_runner_with_tls(
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
     grpc_client_tls: Option<ClientTlsConfig>,
+    secret_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
     let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
         (Some(api_url), Some(warm_pool)) => {
@@ -497,7 +498,7 @@ fn build_optional_k8s_runner_with_tls(
         ),
         None => None,
     };
-    let k8s_runner = K8sSandboxPoolRunner::new(
+    let mut k8s_runner = K8sSandboxPoolRunner::new(
         K8sSandboxConfig {
             api_url,
             namespace: args.k8s_namespace.trim().to_string(),
@@ -513,6 +514,9 @@ fn build_optional_k8s_runner_with_tls(
         registry.clone(),
     )?
     .with_grpc_tls(grpc_client_tls);
+    if let Some(vault) = secret_vault {
+        k8s_runner = k8s_runner.with_secret_vault(vault);
+    }
     Ok(Some(Arc::new(k8s_runner)))
 }
 
@@ -522,7 +526,7 @@ fn build_optional_k8s_runner(
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
-    build_optional_k8s_runner_with_tls(args, advertise_url, registry, None)
+    build_optional_k8s_runner_with_tls(args, advertise_url, registry, None, None)
 }
 
 fn build_secret_vault(args: &Args) -> Result<SecretVault> {
@@ -535,6 +539,14 @@ fn build_secret_vault(args: &Args) -> Result<SecretVault> {
     ] {
         if let Some(val) = opt_val.filter(|v| !v.trim().is_empty()) {
             secrets.insert(name, val);
+        }
+    }
+    if let Some(path) = &args.k8s_token_file
+        && let Ok(raw) = std::fs::read_to_string(path)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            secrets.insert("SUMEX_K8S_TOKEN_FILE", trimmed);
         }
     }
     Ok(secrets)
@@ -727,6 +739,7 @@ async fn main() -> Result<()> {
     let cas = CasStore::open(&args.data_dir).await?;
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
     let secrets = build_secret_vault(&args)?;
+    let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
 
     let eval_client = args.eval_endpoint.as_ref().map(|base_url| {
         EvalClient::new(EvalConfig {
@@ -779,6 +792,7 @@ async fn main() -> Result<()> {
                 &advertise_url,
                 &worker_registry,
                 grpc_client_tls.clone(),
+                Some(runtime_secrets.clone()),
             )?;
             Arc::new(TieredClusterRunner::new(warm_pool, ephemeral_pool))
         }
@@ -815,6 +829,7 @@ async fn main() -> Result<()> {
                 &advertise_url,
                 &worker_registry,
                 grpc_client_tls.clone(),
+                Some(runtime_secrets.clone()),
             )?;
             Arc::new(HybridSpilloverRunner::new(
                 local_runner,
@@ -834,6 +849,7 @@ async fn main() -> Result<()> {
             &advertise_url,
             &worker_registry,
             grpc_client_tls,
+            Some(runtime_secrets.clone()),
         )?
         .context("--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox")?,
     };
@@ -848,12 +864,11 @@ async fn main() -> Result<()> {
         eval_client,
         secrets,
     )
+    .with_runtime_secrets(runtime_secrets)
     .with_policy(policy)
     .with_gc_max_age_secs(args.gc_max_age_secs)
     .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
-    .with_gc_runs_max_age_secs(
-        (args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs),
-    )
+    .with_gc_runs_max_age_secs((args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs))
     .with_max_concurrent_runs(args.max_concurrent_runs)
     .with_http_security(sumex_server::engine::HttpSecurityConfig {
         strict_loopback_host: args.http_addr.ip().is_loopback(),
@@ -911,11 +926,10 @@ async fn main() -> Result<()> {
         None
     };
 
-    let grpc_service = pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(
-        engine.clone(),
-    ))
-    .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
-    .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES);
+    let grpc_service =
+        pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()))
+            .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES);
     let worker_registry_service = cluster_enabled.then(|| {
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
@@ -1548,5 +1562,20 @@ mod tests {
                 "--eval-api-key"
             ]
         );
+    }
+
+    #[test]
+    fn issue_200_build_secret_vault_registers_k8s_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sa_jwt");
+        let file_val = format!("sa_file_{}", "z".repeat(28));
+        std::fs::write(&path, format!("{file_val}\n")).unwrap();
+
+        let mut args = Args::parse_from(["sumex-server"]);
+        args.k8s_token_file = Some(path);
+        let vault = build_secret_vault(&args).unwrap();
+        let scrubbed = vault.redact_str(&format!("leak={file_val}"));
+        assert!(!scrubbed.contains(&file_val), "vault missed k8s_token_file");
+        assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
     }
 }

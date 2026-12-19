@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Create auth Secret before applying (non-loopback binds fail closed without auth):
+#   kubectl -n sumex-system create secret generic sumex-auth --from-literal=auth-token="$(openssl rand -hex 32)"
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -29,6 +31,11 @@ spec:
           env:
             - name: TMPDIR
               value: /tmp
+            - name: SUMEX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sumex-auth
+                  key: auth-token
           ports:
             - containerPort: 50051
               name: grpc

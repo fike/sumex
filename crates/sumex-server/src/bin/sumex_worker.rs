@@ -477,14 +477,13 @@ fn validate_worker_listener_auth(
 fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
     let mut found = Vec::new();
     for arg in argv {
-        if arg == "--auth-token"
+        if (arg == "--auth-token"
             || arg
                 .strip_prefix("--auth-token")
-                .is_some_and(|rest| rest.starts_with('='))
+                .is_some_and(|rest| rest.starts_with('=')))
+            && !found.contains(&"--auth-token")
         {
-            if !found.contains(&"--auth-token") {
-                found.push("--auth-token");
-            }
+            found.push("--auth-token");
         }
     }
     found

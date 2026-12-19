@@ -165,7 +165,8 @@ fn extract_host_name(raw_host: &str) -> Result<String, StatusCode> {
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let parsed = reqwest::Url::parse(&format!("http://{trimmed}")).map_err(|_| StatusCode::FORBIDDEN)?;
+    let parsed =
+        reqwest::Url::parse(&format!("http://{trimmed}")).map_err(|_| StatusCode::FORBIDDEN)?;
     parsed
         .host_str()
         .map(|h| {
@@ -225,10 +226,8 @@ fn validate_origin_and_host(
         let same_origin = request_host
             .as_deref()
             .is_some_and(|rh| rh.eq_ignore_ascii_case(&origin_host));
-        let loopback_ok = is_loopback_name(&origin_host)
-            && request_host
-                .as_deref()
-                .is_none_or(is_loopback_name);
+        let loopback_ok =
+            is_loopback_name(&origin_host) && request_host.as_deref().is_none_or(is_loopback_name);
         if !explicitly_allowed && !same_origin && !loopback_ok {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -255,7 +254,10 @@ async fn audit_verify(State(state): State<HttpState>) -> Result<Json<Value>, Sta
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match verified {
         Ok((valid, entries)) => Ok(Json(json!({ "valid": valid, "entries": entries }))),
-        Err(e) => Ok(Json(json!({ "valid": false, "error": e.to_string() }))),
+        Err(e) => Ok(Json(json!({
+            "valid": false,
+            "error": state.engine.redact_str(&e.to_string())
+        }))),
     }
 }
 
@@ -592,7 +594,10 @@ async fn run_gc(State(state): State<HttpState>, headers: HeaderMap) -> Response 
         Ok(stats) => (StatusCode::OK, Json(json!({ "status": "ok", "gc": stats }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "status": "error", "error": e.to_string() })),
+            Json(json!({
+                "status": "error",
+                "error": state.engine.redact_str(&e.to_string())
+            })),
         )
             .into_response(),
     }
@@ -613,16 +618,19 @@ async fn handle_mcp_sse(
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let idle_timeout = state.sse_idle_timeout;
-    let sse_stream = stream::unfold((true, sse_permit, idle_timeout), |(first, permit, timeout)| async move {
-        if first {
-            let ev = Event::default().event("endpoint").data("/mcp");
-            Some((Ok::<Event, Infallible>(ev), (false, permit, timeout)))
-        } else {
-            tokio::time::sleep(timeout).await;
-            drop(permit);
-            None
-        }
-    });
+    let sse_stream = stream::unfold(
+        (true, sse_permit, idle_timeout),
+        |(first, permit, timeout)| async move {
+            if first {
+                let ev = Event::default().event("endpoint").data("/mcp");
+                Some((Ok::<Event, Infallible>(ev), (false, permit, timeout)))
+            } else {
+                tokio::time::sleep(timeout).await;
+                drop(permit);
+                None
+            }
+        },
+    );
     Ok(Sse::new(sse_stream).keep_alive(
         KeepAlive::new()
             .interval(std::time::Duration::from_secs(15))
@@ -1016,7 +1024,7 @@ async fn dispatch_tool(
                     if crate::engine::is_overloaded_error(&e) {
                         ToolDispatchError::Overloaded(e.to_string())
                     } else {
-                        ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
+                        ToolDispatchError::Execution(engine.redact_str(&e.to_string()))
                     }
                 })?;
 
@@ -1043,9 +1051,7 @@ async fn dispatch_tool(
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| {
-                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
-                })?
+                .map_err(|e| ToolDispatchError::Execution(engine.redact_str(&e.to_string())))?
                 .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
             Ok(json!({
                 "run_id": run.run_id,
@@ -1078,9 +1084,7 @@ async fn dispatch_tool(
             let run = engine
                 .get_run(run_id)
                 .await
-                .map_err(|e| {
-                    ToolDispatchError::Execution(engine.secrets.redact_str(&e.to_string()))
-                })?
+                .map_err(|e| ToolDispatchError::Execution(engine.redact_str(&e.to_string())))?
                 .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
             let mut diags = Vec::new();
             let mut remaining = max_diagnostics;
@@ -2970,5 +2974,75 @@ export default definePipeline({
             }
         }
         assert!(saw_429, "expected rate limiter to return 429 after burst");
+    }
+
+    #[tokio::test]
+    async fn issue_200_run_gc_and_audit_verify_redact_vault_secrets_from_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaked_val = format!("vault_err_{}", "m".repeat(24));
+        let cas_dir = dir.path().join(format!("cas_{leaked_val}"));
+        let cas = CasStore::open(&cas_dir).await.unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit = AuditLog::open(&audit_path).unwrap();
+
+        let mut vault = SecretVault::new();
+        vault.insert("ERR_SECRET", &leaked_val);
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault,
+        ));
+
+        // Corrupt CAS path (echoes path containing `leaked_val`) and audit log line.
+        std::fs::remove_dir_all(&cas_dir).unwrap();
+        std::fs::write(&cas_dir, b"not a directory").unwrap();
+        std::fs::write(&audit_path, format!("invalid_json_{leaked_val}\n")).unwrap();
+
+        let app = build_http_router(engine, None, None);
+        let gc_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/gc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gc_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let gc_body = String::from_utf8(
+            axum::body::to_bytes(gc_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!gc_body.contains(&leaked_val));
+
+        let audit_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/audit/verify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        let audit_body = String::from_utf8(
+            axum::body::to_bytes(audit_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!audit_body.contains(&leaked_val));
+        assert!(audit_body.contains("\"valid\":false"));
     }
 }

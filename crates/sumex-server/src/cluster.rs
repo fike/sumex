@@ -65,9 +65,7 @@ pub fn validate_k8s_dns_label(value: &str, field: &str) -> Result<()> {
     let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     if !bytes.first().copied().is_some_and(is_alnum) || !bytes.last().copied().is_some_and(is_alnum)
     {
-        anyhow::bail!(
-            "invalid Kubernetes {field} '{value}': must start and end with [a-z0-9]"
-        );
+        anyhow::bail!("invalid Kubernetes {field} '{value}': must start and end with [a-z0-9]");
     }
     if !bytes.iter().all(|&b| is_alnum(b) || b == b'-') {
         anyhow::bail!(
@@ -660,8 +658,8 @@ impl WorkerRegistry {
         workspace_root: &Path,
         files_by_hash: HashMap<String, PathBuf>,
     ) -> WorkspaceGuard {
-        let canon_root = std::fs::canonicalize(workspace_root)
-            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let canon_root =
+            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let normalized: HashMap<String, PathBuf> = files_by_hash
             .into_iter()
             .map(|(k, v)| {
@@ -1873,8 +1871,10 @@ impl WorkerNodeServiceImpl {
         endpoint: &str,
     ) -> Result<pb::worker_registry_service_client::WorkerRegistryServiceClient<Channel>, Status>
     {
-        let origin = normalize_endpoint_origin(endpoint, self.grpc_client_tls.is_some())
-            .map_err(|e| Status::invalid_argument(format!("invalid control_plane_endpoint: {e}")))?;
+        let origin =
+            normalize_endpoint_origin(endpoint, self.grpc_client_tls.is_some()).map_err(|e| {
+                Status::invalid_argument(format!("invalid control_plane_endpoint: {e}"))
+            })?;
         if !self.allowed_control_plane_origins.is_empty()
             && !self.allowed_control_plane_origins.contains(&origin)
         {
@@ -3207,11 +3207,15 @@ struct K8sTokenCache {
     last_mtime: Option<std::time::SystemTime>,
 }
 
+const K8S_TOKEN_RING_SLOTS: u64 = 8;
+
 #[derive(Debug)]
 struct K8sTokenProvider {
     token_file: Option<PathBuf>,
     refresh_ttl_ms: AtomicU64,
     cache: RwLock<K8sTokenCache>,
+    secret_vault: RwLock<Option<Arc<RwLock<sumex_policy::SecretVault>>>>,
+    secret_ring_seq: AtomicU64,
 }
 
 impl K8sTokenProvider {
@@ -3239,7 +3243,66 @@ impl K8sTokenProvider {
                 last_loaded_at: Instant::now(),
                 last_mtime,
             }),
+            secret_vault: RwLock::new(None),
+            secret_ring_seq: AtomicU64::new(0),
         })
+    }
+
+    fn register_token_in_vault(&self, token: &str) {
+        let trimmed = token.trim();
+        if trimmed.len() < 4 {
+            return;
+        }
+        let vault_opt = self
+            .secret_vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(vault) = vault_opt {
+            let slot = self.secret_ring_seq.fetch_add(1, Ordering::Relaxed) % K8S_TOKEN_RING_SLOTS;
+            let key = format!("SUMEX_K8S_TOKEN_RING_{slot}");
+            vault
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, trimmed);
+        }
+    }
+
+    fn set_secret_vault(&self, vault: Arc<RwLock<sumex_policy::SecretVault>>) {
+        *self.secret_vault.write().unwrap_or_else(|p| p.into_inner()) = Some(vault);
+        let current = self
+            .cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .token
+            .clone();
+        self.register_token_in_vault(&current);
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let vault_opt = self
+            .secret_vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut scrubbed = match vault_opt {
+            Some(vault) => vault
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .redact_str(text),
+            None => sumex_policy::SecretVault::new().redact_str(text),
+        };
+        let current = self
+            .cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .token
+            .clone();
+        let trimmed = current.trim();
+        if trimmed.len() >= 4 {
+            scrubbed = scrubbed.replace(trimmed, "[REDACTED_BY_SUMEX]");
+        }
+        scrubbed
     }
 
     fn set_refresh_ttl(&self, ttl: Duration) {
@@ -3272,16 +3335,24 @@ impl K8sTokenProvider {
 
         match load_k8s_token_file(path) {
             Ok((fresh_token, mtime)) => {
-                let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
-                guard.token = fresh_token.clone();
-                guard.last_loaded_at = Instant::now();
-                guard.last_mtime = mtime;
+                let changed = {
+                    let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                    let prev_changed = guard.token != fresh_token;
+                    guard.token = fresh_token.clone();
+                    guard.last_loaded_at = Instant::now();
+                    guard.last_mtime = mtime;
+                    prev_changed
+                };
+                if changed {
+                    self.register_token_in_vault(&fresh_token);
+                }
                 fresh_token
             }
             Err(err) => {
+                let redacted_err = self.redact(&format!("{err:#}"));
                 warn!(
                     path = %path.display(),
-                    error = %err,
+                    error = %redacted_err,
                     "failed refreshing Kubernetes ServiceAccount token; continuing with cached token"
                 );
                 cached_token
@@ -3293,16 +3364,24 @@ impl K8sTokenProvider {
         let path = self.token_file.as_ref()?;
         match load_k8s_token_file(path) {
             Ok((fresh_token, mtime)) => {
-                let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
-                guard.token = fresh_token.clone();
-                guard.last_loaded_at = Instant::now();
-                guard.last_mtime = mtime;
+                let changed = {
+                    let mut guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+                    let prev_changed = guard.token != fresh_token;
+                    guard.token = fresh_token.clone();
+                    guard.last_loaded_at = Instant::now();
+                    guard.last_mtime = mtime;
+                    prev_changed
+                };
+                if changed {
+                    self.register_token_in_vault(&fresh_token);
+                }
                 (fresh_token != failed_token).then_some(fresh_token)
             }
             Err(err) => {
+                let redacted_err = self.redact(&format!("{err:#}"));
                 warn!(
                     path = %path.display(),
-                    error = %err,
+                    error = %redacted_err,
                     "failed reloading Kubernetes ServiceAccount token after 401 Unauthorized"
                 );
                 None
@@ -3358,8 +3437,9 @@ async fn delete_claim_request(
     })
     .await
     .map_err(|e| {
-        warn!(claim = %claim_name, error = %e, "failed deleting SandboxClaim");
-        RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {e}"))
+        let redacted_err = tokens.redact(&e.to_string());
+        warn!(claim = %claim_name, error = %redacted_err, "failed deleting SandboxClaim");
+        RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {redacted_err}"))
     })?;
     let status = resp.status();
     if status.is_success() {
@@ -3370,7 +3450,7 @@ async fn delete_claim_request(
         debug!(claim = %claim_name, "ephemeral SandboxClaim already deleted (404 NotFound)");
         return Ok(());
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = tokens.redact(&resp.text().await.unwrap_or_default());
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         tracing::error!(
             claim = %claim_name,
@@ -3508,6 +3588,11 @@ impl K8sSandboxPoolRunner {
         self
     }
 
+    pub fn with_secret_vault(self, vault: Arc<RwLock<sumex_policy::SecretVault>>) -> Self {
+        self.tokens.set_secret_vault(vault);
+        self
+    }
+
     fn claim_collection_url(&self) -> String {
         format!(
             "{}/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/{}/sandboxclaims",
@@ -3558,7 +3643,8 @@ impl K8sSandboxPoolRunner {
                     guard.disarm();
                 }
                 return Err(RunnerError::Remote(format!(
-                    "create SandboxClaim {claim_name}: {e}"
+                    "create SandboxClaim {claim_name}: {}",
+                    self.tokens.redact(&e.to_string())
                 )));
             }
         };
@@ -3574,7 +3660,7 @@ impl K8sSandboxPoolRunner {
             ) {
                 guard.disarm();
             }
-            let text = resp.text().await.unwrap_or_default();
+            let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
             return Err(RunnerError::Remote(format!(
                 "create SandboxClaim {claim_name} failed ({status}): {text}"
             )));
@@ -3594,14 +3680,21 @@ impl K8sSandboxPoolRunner {
                 self.client.get(&url).bearer_auth(tok)
             })
             .await
-            .map_err(|e| RunnerError::Remote(format!("poll SandboxClaim {claim_name}: {e}")))?;
+            .map_err(|e| {
+                RunnerError::Remote(format!(
+                    "poll SandboxClaim {claim_name}: {}",
+                    self.tokens.redact(&e.to_string())
+                ))
+            })?;
             let status = resp.status();
             let retry_after = parse_retry_after(resp.headers());
             if status.is_success() {
-                let doc: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| RunnerError::Remote(format!("decode SandboxClaim JSON: {e}")))?;
+                let doc: Value = resp.json().await.map_err(|e| {
+                    RunnerError::Remote(format!(
+                        "decode SandboxClaim JSON: {}",
+                        self.tokens.redact(&e.to_string())
+                    ))
+                })?;
                 let is_ready = doc
                     .pointer("/status/conditions")
                     .and_then(|v| v.as_array())
@@ -3620,7 +3713,7 @@ impl K8sSandboxPoolRunner {
                         .unwrap_or(claim_name)
                         .to_string();
                     validate_k8s_dns_label(&sb_name, "sandbox.name")
-                        .map_err(|e| RunnerError::Remote(e.to_string()))?;
+                        .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
                     if let Some(ip) = doc
                         .pointer("/status/sandbox/podIPs")
                         .and_then(|v| v.as_array())
@@ -3632,17 +3725,17 @@ impl K8sSandboxPoolRunner {
                         && !ip.is_empty()
                     {
                         let parsed_ip = validate_pod_ip(ip)
-                            .map_err(|e| RunnerError::Remote(e.to_string()))?;
+                            .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
                         return Ok((sb_name, parsed_ip.to_string()));
                     }
                     if let Some(ip) = self.fetch_pod_ip(&sb_name).await? {
                         let parsed_ip = validate_pod_ip(&ip)
-                            .map_err(|e| RunnerError::Remote(e.to_string()))?;
+                            .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
                         return Ok((sb_name, parsed_ip.to_string()));
                     }
                 }
             } else if is_non_retryable_k8s_poll_status(status) {
-                let text = resp.text().await.unwrap_or_default();
+                let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
                 return Err(RunnerError::Remote(format!(
                     "poll SandboxClaim {claim_name} failed ({status}): {text}"
                 )));
@@ -3673,22 +3766,29 @@ impl K8sSandboxPoolRunner {
             self.client.get(&url).bearer_auth(tok)
         })
         .await
-        .map_err(|e| RunnerError::Remote(format!("get pod {pod_name}: {e}")))?;
+        .map_err(|e| {
+            RunnerError::Remote(format!(
+                "get pod {pod_name}: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
         let status = resp.status();
         if !status.is_success() {
             if status != reqwest::StatusCode::NOT_FOUND && is_non_retryable_k8s_poll_status(status)
             {
-                let text = resp.text().await.unwrap_or_default();
+                let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
                 return Err(RunnerError::Remote(format!(
                     "get pod {pod_name} failed ({status}): {text}"
                 )));
             }
             return Ok(None);
         }
-        let doc: Value = resp
-            .json()
-            .await
-            .map_err(|e| RunnerError::Remote(format!("decode pod JSON: {e}")))?;
+        let doc: Value = resp.json().await.map_err(|e| {
+            RunnerError::Remote(format!(
+                "decode pod JSON: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
         match doc
             .pointer("/status/podIP")
             .and_then(|v| v.as_str())
@@ -3696,7 +3796,7 @@ impl K8sSandboxPoolRunner {
         {
             Some(ip) => {
                 let parsed = validate_pod_ip(ip)
-                    .map_err(|e| RunnerError::Remote(e.to_string()))?;
+                    .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
                 Ok(Some(parsed.to_string()))
             }
             None => Ok(None),
@@ -10076,9 +10176,140 @@ mod issue_112_k8s_token_tests {
                         guard.remove(&k);
                     }
                 }
-                guard.insert(format!("http://127.0.0.1:{}", 51000 + i), dummy_client.clone());
+                guard.insert(
+                    format!("http://127.0.0.1:{}", 51000 + i),
+                    dummy_client.clone(),
+                );
             }
             assert_eq!(guard.len(), MAX_CONTROL_PLANE_CLIENTS);
         }
+    }
+
+    #[tokio::test]
+    async fn issue_200_k8s_rotated_token_registered_in_vault_and_error_bodies_redacted() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::{delete, post};
+        use axum::{Json, Router};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok_file = dir.path().join("sa_token");
+        let initial_val = format!("sa_init_{}", "a".repeat(28));
+        let rotated_val = format!("sa_rot_{}", "b".repeat(28));
+        std::fs::write(&tok_file, &initial_val).unwrap();
+
+        #[derive(Clone)]
+        struct EchoState {
+            init_echo: String,
+            rot_echo: String,
+            calls: Arc<AtomicU32>,
+        }
+        let state = EchoState {
+            init_echo: initial_val.clone(),
+            rot_echo: rotated_val.clone(),
+            calls: Arc::new(AtomicU32::new(0)),
+        };
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+                post(|State(st): State<EchoState>| async move {
+                    let n = st.calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "message": format!("bad bearer {}", st.init_echo) })),
+                        )
+                    } else {
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "message": format!("denied {} and {}", st.init_echo, st.rot_echo)
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+                delete(|State(st): State<EchoState>| async move {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("boom {}", st.rot_echo),
+                    )
+                }),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let vault = Arc::new(RwLock::new(sumex_policy::SecretVault::new()));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ci".to_string(),
+                warm_pool: "warm-pool".to_string(),
+                bearer_token: String::new(),
+                token_file: Some(tok_file.clone()),
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".to_string(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_token_refresh_ttl(Duration::from_millis(0))
+        .with_secret_vault(vault.clone());
+
+        // Rotate the file before calling create_claim_guarded so reload_on_unauthorized runs too.
+        std::fs::write(&tok_file, &rotated_val).unwrap();
+        let mut guard = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("claim-1"),
+            runner.tokens.clone(),
+            "claim-1".to_string(),
+        );
+        let create_err = runner
+            .create_claim_guarded("claim-1", &mut guard)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!create_err.contains(&initial_val), "initial value leaked");
+        assert!(!create_err.contains(&rotated_val), "rotated value leaked");
+        assert!(create_err.contains("[REDACTED_BY_SUMEX]"));
+
+        // Verify shared vault redacts both initial and rotated values.
+        let combined = format!("{} {}", initial_val, rotated_val);
+        let scrubbed = vault
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .redact_str(&combined);
+        assert!(
+            !scrubbed.contains(&initial_val),
+            "vault missed initial value"
+        );
+        assert!(
+            !scrubbed.contains(&rotated_val),
+            "vault missed rotated value"
+        );
+
+        let del_err = delete_claim_request(
+            &runner.client,
+            &runner.claim_item_url("claim-1"),
+            &runner.tokens,
+            "claim-1",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!del_err.contains(&rotated_val), "delete error leaked value");
+        assert!(del_err.contains("[REDACTED_BY_SUMEX]"));
     }
 }

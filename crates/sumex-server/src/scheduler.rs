@@ -314,7 +314,8 @@ impl PipelineScheduler {
                 ticker.tick().await;
                 let now_secs = unix_now_ms() / 1000;
                 if let Err(e) = self.tick_at(now_secs).await {
-                    warn!(error = %e, "pipeline scheduler tick failed");
+                    let redacted_err = self.engine.redact_str(&format!("{e:#}"));
+                    warn!(error = %redacted_err, "pipeline scheduler tick failed");
                 }
             }
         });
@@ -360,7 +361,8 @@ impl PipelineScheduler {
             let dag = match evaluate_pipeline_ts(&target.pipeline_ts) {
                 Ok(d) => d,
                 Err(e) => {
-                    warn!(repo = %target.repo_id, error = %e, "skipping scheduled check due to invalid pipeline.ts");
+                    let redacted_err = self.engine.redact_str(&format!("{e:#}"));
+                    warn!(repo = %target.repo_id, error = %redacted_err, "skipping scheduled check due to invalid pipeline.ts");
                     continue;
                 }
             };
@@ -392,7 +394,8 @@ impl PipelineScheduler {
                         matched_cron_min.is_some()
                     }
                     Err(e) => {
-                        warn!(repo = %target.repo_id, cron = %cron_expr, error = %e, "invalid cron schedule in pipeline.ts");
+                        let redacted_err = self.engine.redact_str(&format!("{e:#}"));
+                        warn!(repo = %target.repo_id, cron = %cron_expr, error = %redacted_err, "invalid cron schedule in pipeline.ts");
                         false
                     }
                 }
@@ -514,7 +517,8 @@ impl PipelineScheduler {
                         }
                     }
                     Err(e) => {
-                        warn!(repo = %target.repo_id, error = %e, "scheduled run execution failed");
+                        let redacted_err = engine.redact_str(&format!("{e:#}"));
+                        warn!(repo = %target.repo_id, error = %redacted_err, "scheduled run execution failed");
                     }
                 }
 
