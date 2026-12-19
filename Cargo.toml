@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sumex-diff",
     "crates/sumex-core",
     "crates/sumex-dsl",
     "crates/sumex-runner",
@@ -26,6 +27,7 @@ categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal crates
+sumex-diff = { path = "crates/sumex-diff", version = "0.2.0" }
 sumex-core = { path = "crates/sumex-core", version = "0.2.0" }
 sumex-dsl = { path = "crates/sumex-dsl", version = "0.2.0" }
 sumex-runner = { path = "crates/sumex-runner", version = "0.2.0" }

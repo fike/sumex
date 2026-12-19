@@ -233,9 +233,7 @@ pub fn build_check_run_annotations(
     annotations
 }
 
-fn has_windows_drive_prefix(raw: &str) -> bool {
-    matches!(raw.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
-}
+use sumex_diff::has_windows_drive_prefix;
 
 fn clean_safe_rel_segments(raw: &str) -> Option<String> {
     let trimmed = raw.trim();

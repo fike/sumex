@@ -16,9 +16,7 @@ pub enum BoundaryError {
     InvalidGlob { pattern: String, reason: String },
 }
 
-pub(crate) fn has_windows_drive_prefix(raw: &str) -> bool {
-    matches!(raw.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
-}
+pub(crate) use sumex_diff::has_windows_drive_prefix;
 
 pub(crate) fn is_safe_relative_path_str(raw: &str, allow_empty: bool) -> bool {
     if (!allow_empty && raw.is_empty())
