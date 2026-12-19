@@ -3277,6 +3277,7 @@ export default definePipeline({
             base_url: format!("http://{eval_addr}/v1"),
             model: "judge".into(),
             api_key: None,
+            allowed_models: vec![],
         });
         let mut secrets = SecretVault::new();
         let leaked_eval_tok = format!("tok_{}_eval_secret", "xyz");
@@ -3464,6 +3465,7 @@ export default definePipeline({
             base_url: format!("http://{eval_addr}/v1"),
             model: "judge".into(),
             api_key: None,
+            allowed_models: vec![],
         });
         let engine = SumexEngine::new(
             cas.clone(),
@@ -4121,6 +4123,7 @@ export default definePipeline({
             base_url: format!("http://{eval_addr}/v1"),
             model: "judge-model".into(),
             api_key: None,
+            allowed_models: vec![],
         };
 
         let pipeline = r#"import { definePipeline, step, evalStep } from "@sumex/sdk";

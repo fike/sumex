@@ -1,5 +1,5 @@
 pub mod evals;
-pub use evals::{EvalClient, EvalConfig, EvalVerdict};
+pub use evals::{EvalClient, EvalConfig, EvalVerdict, validate_eval_config};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};

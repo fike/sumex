@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 sumex-core.workspace = true
 sumex-diff.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -768,6 +768,7 @@ async fn main() -> Result<()> {
             base_url: base_url.clone(),
             model: args.eval_model.clone(),
             api_key: args.eval_api_key.clone(),
+            allowed_models: vec![],
         })
     });
 
