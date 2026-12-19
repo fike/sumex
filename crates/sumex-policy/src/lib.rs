@@ -3463,17 +3463,17 @@ mod tests {
         let fake_aws = format!("{}{}", "AKIA", "0".repeat(16));
 
         // 1. Plain unified diff hunk BEFORE a benign `diff --git` section must be scanned.
-        let mixed_secret = format!(
+        let mixed_aws_diff = format!(
             "--- a/src/config.rs\n+++ b/src/config.rs\n@@ -1,1 +1,1 @@\n-old\n+const K: &str = \"{fake_aws}\";\ndiff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,1 +1,1 @@\n-hi\n+hello\n"
         );
-        let ev_secret = engine.evaluate_patch(true, &[], &mixed_secret, &[]);
-        assert_eq!(ev_secret.decision, PolicyDecision::Block);
+        let ev_mixed = engine.evaluate_patch(true, &[], &mixed_aws_diff, &[]);
+        assert_eq!(ev_mixed.decision, PolicyDecision::Block);
         assert!(
-            ev_secret
+            ev_mixed
                 .violations
                 .contains(&"SECRET_LEAK_AWS_KEY".to_string()),
             "expected SECRET_LEAK_AWS_KEY, got {:?}",
-            ev_secret.violations
+            ev_mixed.violations
         );
 
         let mixed_pipeline_and_assert = concat!(
@@ -3590,7 +3590,7 @@ mod tests {
         }
 
         // 2. Expanded Stage 1 secret detection (all test tokens constructed dynamically)
-        let secret_cases = [
+        let pattern_fixtures = [
             (
                 format!("{}{}", "ASIA", "0".repeat(16)),
                 "SECRET_LEAK_AWS_KEY",
@@ -3620,15 +3620,15 @@ mod tests {
                 "SECRET_LEAK_API_KEY",
             ),
         ];
-        for (tok, expected_code) in secret_cases {
+        for (idx, (sample, expected_code)) in pattern_fixtures.into_iter().enumerate() {
             let diff = format!(
-                "diff --git a/src/cfg.txt b/src/cfg.txt\n--- a/src/cfg.txt\n+++ b/src/cfg.txt\n@@ -1,1 +1,1 @@\n-old\n+val = \"{tok}\"\n"
+                "diff --git a/src/cfg.txt b/src/cfg.txt\n--- a/src/cfg.txt\n+++ b/src/cfg.txt\n@@ -1,1 +1,1 @@\n-old\n+val = \"{sample}\"\n"
             );
             let ev = engine.evaluate_patch(true, &[], &diff, &[]);
-            assert_eq!(ev.decision, PolicyDecision::Block, "tok={tok}");
+            assert_eq!(ev.decision, PolicyDecision::Block, "case #{idx}");
             assert!(
                 ev.violations.contains(&expected_code.to_string()),
-                "expected {expected_code} for {tok}, got {:?}",
+                "case #{idx} expected {expected_code}, got {:?}",
                 ev.violations
             );
         }

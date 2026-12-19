@@ -494,14 +494,21 @@ mod tests {
         let google = format!("{}{}", "AIza", "B".repeat(35));
         let gitlab = format!("{}{}", "glpat-", "g".repeat(24));
         let npm = format!("{}{}", "npm_", "n".repeat(36));
-        for tok in [&sts, &usk, &slack, &google, &gitlab, &npm] {
+        for (idx, tok) in [&sts, &usk, &slack, &google, &gitlab, &npm]
+            .into_iter()
+            .enumerate()
+        {
             let line = format!("v={tok}!");
             let expected = if tok == &usk {
                 "v=prefix_[REDACTED_BY_SUMEX]!"
             } else {
                 "v=[REDACTED_BY_SUMEX]!"
             };
-            assert_eq!(vault.redact_str(&line), expected, "failed redacting {tok}");
+            assert_eq!(
+                vault.redact_str(&line),
+                expected,
+                "failed redacting case #{idx}"
+            );
         }
 
         // Inserting a new secret after redact_str populates OnceLock must invalidate the cached matcher.
