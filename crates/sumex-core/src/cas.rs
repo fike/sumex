@@ -6,14 +6,26 @@ use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write as _;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::fs;
 
 static TEMP_BLOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default maximum size for a single CAS blob read or write (64 MiB).
+pub const DEFAULT_MAX_BLOB_BYTES: usize = 67_108_864;
+
+/// Default minimum age in seconds before unreferenced CAS blobs may be pruned by GC (5 minutes).
+pub const DEFAULT_GC_MIN_BLOB_AGE_SECS: u64 = 300;
+
+/// Minimum age in seconds before orphaned `.*.tmp.*` crash files may be pruned by GC (1 hour).
+const DEFAULT_STALE_TMP_AGE_SECS: u64 = 3_600;
+
+/// Keyset page size used while snapshotting live blob references during GC.
+const GC_PAGE_SIZE: i64 = 1_024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CachedOutputFile {
@@ -122,9 +134,19 @@ pub struct FinOpsSummary {
     pub by_agent: Vec<AgentFinOpsSummary>,
 }
 
+/// Configuration options for a single CAS garbage collection cycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcOptions {
+    pub max_age_secs: u64,
+    pub min_blob_age_secs: u64,
+    pub runs_max_age_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcStats {
     pub removed_cache_entries: u64,
+    #[serde(default)]
+    pub removed_runs: u64,
     pub removed_blobs: u64,
     pub freed_bytes: u64,
 }
@@ -135,9 +157,23 @@ struct ActiveRunsState {
     epoch: u64,
     runs: HashMap<u64, (u64, HashSet<String>)>,
     pinned_counts: HashMap<String, usize>,
+    active_gc_sweeps: usize,
+    retired_during_gc: HashSet<String>,
 }
 
 impl ActiveRunsState {
+    fn begin_gc_sweep(&mut self) -> u64 {
+        self.active_gc_sweeps = self.active_gc_sweeps.saturating_add(1);
+        self.epoch
+    }
+
+    fn end_gc_sweep(&mut self) {
+        self.active_gc_sweeps = self.active_gc_sweeps.saturating_sub(1);
+        if self.active_gc_sweeps == 0 {
+            self.retired_during_gc.clear();
+        }
+    }
+
     fn pin_for_active_runs(&mut self, hex: &str) {
         let mut added = 0usize;
         for (_, set) in self.runs.values_mut() {
@@ -152,7 +188,11 @@ impl ActiveRunsState {
 
     fn unpin_run(&mut self, token: u64) {
         if let Some((_, hexes)) = self.runs.remove(&token) {
+            self.epoch = self.epoch.wrapping_add(1);
             for hex in hexes {
+                if self.active_gc_sweeps > 0 {
+                    self.retired_during_gc.insert(hex.clone());
+                }
                 if let Some(cnt) = self.pinned_counts.get_mut(&hex) {
                     if *cnt <= 1 {
                         self.pinned_counts.remove(&hex);
@@ -193,7 +233,7 @@ impl ActiveRunsState {
         start_epoch: u64,
         gc_start_ms: u64,
     ) -> bool {
-        if self.pinned_counts.contains_key(hex) {
+        if self.pinned_counts.contains_key(hex) || self.retired_during_gc.contains(hex) {
             return true;
         }
         if let Some(cutoff) = self.protect_after_ms(explicit_grace_cutoff, start_epoch, gc_start_ms)
@@ -203,6 +243,30 @@ impl ActiveRunsState {
             return true;
         }
         false
+    }
+}
+
+struct GcSweepGuard {
+    state: Arc<Mutex<ActiveRunsState>>,
+}
+
+impl GcSweepGuard {
+    fn enter(state: Arc<Mutex<ActiveRunsState>>) -> (Self, u64) {
+        let start_epoch = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .begin_gc_sweep();
+        (Self { state }, start_epoch)
+    }
+}
+
+impl Drop for GcSweepGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.end_gc_sweep();
     }
 }
 
@@ -228,6 +292,7 @@ pub struct CasStore {
     objects_cap_dir: Arc<cap_std::fs::Dir>,
     pool: SqlitePool,
     active_runs: Arc<Mutex<ActiveRunsState>>,
+    max_blob_bytes: usize,
 }
 
 impl CasStore {
@@ -245,59 +310,30 @@ impl CasStore {
             .filename(&db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal);
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(30));
         let pool = SqlitePool::connect_with(opts).await?;
 
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS action_cache (
-                action_key TEXT PRIMARY KEY,
-                exit_code INTEGER NOT NULL,
-                raw_log_cas_hash TEXT NOT NULL,
-                distilled_json TEXT,
-                duration_ms INTEGER NOT NULL,
-                outputs_json TEXT,
-                created_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS runs (
-                run_id TEXT PRIMARY KEY,
-                repo_id TEXT NOT NULL,
-                base_commit TEXT NOT NULL,
-                virtual_tree_hash TEXT NOT NULL,
-                state TEXT NOT NULL,
-                patch_to_feedback_ms INTEGER NOT NULL,
-                policy_json TEXT NOT NULL,
-                steps_json TEXT NOT NULL,
-                diagnostics_json TEXT NOT NULL,
-                provenance_cas_hash TEXT NOT NULL DEFAULT '',
-                actor_json TEXT NOT NULL DEFAULT '',
-                actor_id TEXT NOT NULL DEFAULT '',
-                actor_kind TEXT NOT NULL DEFAULT '',
-                model_name TEXT,
-                session_id TEXT,
-                attempt_number INTEGER NOT NULL DEFAULT 0,
-                tokens_saved INTEGER NOT NULL DEFAULT 0,
-                compute_vcpu_ms INTEGER NOT NULL DEFAULT 0,
-                cache_hits_exact INTEGER NOT NULL DEFAULT 0,
-                cache_hits_ast INTEGER NOT NULL DEFAULT 0,
-                cache_misses INTEGER NOT NULL DEFAULT 0,
-                eval_verdicts_json TEXT NOT NULL DEFAULT '[]',
-                created_at INTEGER NOT NULL
-            );
-            "#,
-        )
-        .execute(&pool)
-        .await?;
-
-        ensure_action_cache_outputs_column(&pool).await?;
-        ensure_runs_observability_columns(&pool).await?;
+        apply_schema_migrations(&pool).await?;
 
         Ok(Self {
             objects_dir,
             objects_cap_dir,
             pool,
             active_runs: Arc::new(Mutex::new(ActiveRunsState::default())),
+            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
         })
+    }
+
+    /// Overrides the maximum permitted byte size for single CAS blob reads and writes.
+    pub fn with_max_blob_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_blob_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the maximum permitted byte size for single CAS blob reads and writes.
+    pub fn max_blob_bytes(&self) -> usize {
+        self.max_blob_bytes
     }
 
     /// Registers an in-flight run so blobs created or deduplicated during it are protected from GC.
@@ -319,6 +355,13 @@ impl CasStore {
 
     /// Stores arbitrary bytes in content-addressable storage atomically and returns `sha256:<hex>`.
     pub async fn put_blob(&self, bytes: &[u8]) -> Result<String> {
+        if bytes.len() > self.max_blob_bytes {
+            anyhow::bail!(
+                "CAS blob exceeds maximum allowed size ({} bytes > {} bytes)",
+                bytes.len(),
+                self.max_blob_bytes
+            );
+        }
         let digest = Sha256Digest::parse(&sha256_hex(bytes))?;
         {
             let mut guard = self
@@ -329,6 +372,7 @@ impl CasStore {
         }
 
         let shard = digest.shard_prefix().to_string();
+        let expected_hex = digest.hex().to_string();
         let rel_path = digest.relative_object_path();
         let tmp_rel = PathBuf::from(&shard).join(format!(
             ".{}.tmp.{}.{}",
@@ -337,10 +381,18 @@ impl CasStore {
             TEMP_BLOB_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let cap_dir = Arc::clone(&self.objects_cap_dir);
+        let shard_dir = self.objects_dir.join(&shard);
         let payload = bytes.to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let needs_write = match cap_dir.metadata(&rel_path) {
-                Ok(meta) => !meta.is_file() || meta.len() != payload.len() as u64,
+                Ok(meta) => {
+                    !meta.is_file()
+                        || meta.len() != payload.len() as u64
+                        || cap_dir
+                            .read(&rel_path)
+                            .map(|existing| sha256_hex(&existing) != expected_hex)
+                            .unwrap_or(true)
+                }
                 Err(_) => true,
             };
             if needs_write {
@@ -352,7 +404,8 @@ impl CasStore {
                     tmp_file.write_all(&payload)?;
                     tmp_file.sync_all()?;
                     drop(tmp_file);
-                    cap_dir.rename(&tmp_rel, &cap_dir, &rel_path)
+                    cap_dir.rename(&tmp_rel, &cap_dir, &rel_path)?;
+                    sync_dir_path(&shard_dir)
                 })();
                 if res.is_err() {
                     let _ = cap_dir.remove_file(&tmp_rel);
@@ -371,10 +424,18 @@ impl CasStore {
         let rel_path = digest.relative_object_path();
         let cap_dir = Arc::clone(&self.objects_cap_dir);
         let hash_owned = hash.to_string();
-        let bytes = tokio::task::spawn_blocking(move || {
-            cap_dir
-                .read(&rel_path)
-                .with_context(|| format!("missing CAS blob {hash_owned}"))
+        let max_blob_bytes = self.max_blob_bytes;
+        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let file = cap_dir
+                .open(&rel_path)
+                .with_context(|| format!("missing CAS blob {hash_owned}"))?;
+            let meta = file.metadata()?;
+            if meta.len() > max_blob_bytes as u64 {
+                anyhow::bail!(
+                    "CAS blob {hash_owned} exceeds maximum allowed size ({max_blob_bytes} bytes)"
+                );
+            }
+            read_bounded_blob(file, max_blob_bytes, &hash_owned)
         })
         .await??;
         let actual = sha256_hex(&bytes);
@@ -392,23 +453,40 @@ impl CasStore {
         .fetch_optional(&self.pool)
         .await?;
 
-        row.map(|r| {
-            let outputs_raw: Option<String> = r.get("outputs_json");
-            let outputs = outputs_raw
-                .as_deref()
-                .map(decode_cached_outputs)
-                .transpose()?
-                .unwrap_or_default();
-            Ok(ActionCacheEntry {
-                action_key: r.get("action_key"),
-                exit_code: r.get("exit_code"),
-                raw_log_cas_hash: r.get("raw_log_cas_hash"),
-                distilled_json: r.get("distilled_json"),
-                duration_ms: r.get::<i64, _>("duration_ms") as u64,
-                outputs,
+        let entry = row
+            .map(|r| {
+                let outputs_raw: Option<String> = r.get("outputs_json");
+                let outputs = outputs_raw
+                    .as_deref()
+                    .map(decode_cached_outputs)
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok::<ActionCacheEntry, anyhow::Error>(ActionCacheEntry {
+                    action_key: r.get("action_key"),
+                    exit_code: r.get("exit_code"),
+                    raw_log_cas_hash: r.get("raw_log_cas_hash"),
+                    distilled_json: r.get("distilled_json"),
+                    duration_ms: r.get::<i64, _>("duration_ms") as u64,
+                    outputs,
+                })
             })
-        })
-        .transpose()
+            .transpose()?;
+
+        if let Some(ref hit) = entry {
+            let mut guard = self
+                .active_runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Ok(digest) = Sha256Digest::parse(&hit.raw_log_cas_hash) {
+                guard.pin_for_active_runs(digest.hex());
+            }
+            for out in &hit.outputs {
+                if let Ok(digest) = Sha256Digest::parse(&out.cas_hash) {
+                    guard.pin_for_active_runs(digest.hex());
+                }
+            }
+        }
+        Ok(entry)
     }
 
     pub async fn put_action_cache(&self, entry: &ActionCacheEntry) -> Result<()> {
@@ -439,48 +517,64 @@ impl CasStore {
 
     pub async fn upsert_run(&self, run: &StoredRun) -> Result<()> {
         let now = unix_now_ms() as i64;
-        let eval_verdicts_json = if run.eval_verdicts_json.is_empty() {
-            "[]"
-        } else {
-            run.eval_verdicts_json.as_str()
+        execute_upsert_run(&self.pool, run, run.attempt_number, now).await
+    }
+
+    /// Atomically assigns the next per-session `attempt_number` inside `BEGIN IMMEDIATE`
+    /// and upserts `run` while preserving `created_at` on updates.
+    pub async fn upsert_run_with_attempt(&self, run: &StoredRun) -> Result<u64> {
+        let Some(sid) = run
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            self.upsert_run(run).await?;
+            return Ok(run.attempt_number);
         };
-        sqlx::query(
-            r#"
-            INSERT OR REPLACE INTO runs
-                (run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms,
-                 policy_json, steps_json, diagnostics_json, provenance_cas_hash,
-                 actor_json, actor_id, actor_kind, model_name, session_id, attempt_number,
-                 tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses,
-                 eval_verdicts_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&run.run_id)
-        .bind(&run.repo_id)
-        .bind(&run.base_commit)
-        .bind(&run.virtual_tree_hash)
-        .bind(&run.state)
-        .bind(run.patch_to_feedback_ms as i64)
-        .bind(&run.policy_json)
-        .bind(&run.steps_json)
-        .bind(&run.diagnostics_json)
-        .bind(&run.provenance_cas_hash)
-        .bind(&run.actor_json)
-        .bind(&run.actor_id)
-        .bind(&run.actor_kind)
-        .bind(&run.model_name)
-        .bind(&run.session_id)
-        .bind(run.attempt_number as i64)
-        .bind(run.tokens_saved as i64)
-        .bind(run.compute_vcpu_ms as i64)
-        .bind(run.cache_hits_exact as i64)
-        .bind(run.cache_hits_ast as i64)
-        .bind(run.cache_misses as i64)
-        .bind(eval_verdicts_json)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        if run.state == "QUEUED" {
+            self.upsert_run(run).await?;
+            return Ok(run.attempt_number);
+        }
+
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let res = async {
+            let existing_attempt: Option<i64> =
+                sqlx::query_scalar("SELECT attempt_number FROM runs WHERE run_id = ?")
+                    .bind(&run.run_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let assigned = if let Some(existing) = existing_attempt
+                && existing > 0
+            {
+                existing as u64
+            } else {
+                let prior: i64 = sqlx::query_scalar(
+                    "SELECT MAX(COALESCE(MAX(attempt_number), 0), COUNT(*)) FROM runs WHERE session_id = ? AND state != 'QUEUED' AND run_id != ?",
+                )
+                .bind(sid)
+                .bind(&run.run_id)
+                .fetch_one(&mut *conn)
+                .await?;
+                (prior.max(0) as u64).saturating_add(1)
+            };
+            let now = unix_now_ms() as i64;
+            execute_upsert_run(&mut *conn, run, assigned, now).await?;
+            Ok::<u64, anyhow::Error>(assigned)
+        }
+        .await;
+
+        match res {
+            Ok(assigned) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(assigned)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<StoredRun>> {
@@ -539,55 +633,108 @@ impl CasStore {
         Ok(count as u64)
     }
 
-    /// Aggregates persistent Agentic FinOps telemetry across stored runs, optionally filtered by `repo_id` and `since_unix_ms`.
+    /// Aggregates persistent Agentic FinOps telemetry in SQL across stored runs,
+    /// optionally filtered by `repo_id` and `since_unix_ms`.
     pub async fn finops_summary(
         &self,
         repo_id: Option<&str>,
         since_unix_ms: Option<i64>,
     ) -> Result<FinOpsSummary> {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT repo_id, state, patch_to_feedback_ms, actor_id, model_name, session_id, attempt_number, tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses FROM runs WHERE state != 'QUEUED'",
+        let repo_filter = repo_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut tx = self.pool.begin().await?;
+
+        // 1. Per-repo totals (summed into global totals)
+        let mut repo_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT repo_id,
+                   COUNT(*) AS runs,
+                   SUM(CASE WHEN state = 'PASSED' THEN 1 ELSE 0 END) AS passed_runs,
+                   SUM(CASE WHEN state = 'FAILED' THEN 1 ELSE 0 END) AS failed_runs,
+                   SUM(CASE WHEN state = 'BLOCKED_BY_POLICY' THEN 1 ELSE 0 END) AS blocked_runs,
+                   COALESCE(SUM(patch_to_feedback_ms), 0) AS total_patch_ms,
+                   COALESCE(SUM(tokens_saved), 0) AS tokens_saved,
+                   COALESCE(SUM(compute_vcpu_ms), 0) AS compute_vcpu_ms,
+                   COALESCE(SUM(cache_hits_exact), 0) AS cache_hits_exact,
+                   COALESCE(SUM(cache_hits_ast), 0) AS cache_hits_ast,
+                   COALESCE(SUM(cache_misses), 0) AS cache_misses
+            FROM runs
+            WHERE state != 'QUEUED'
+            "#,
         );
-        if let Some(repo) = repo_id.map(str::trim).filter(|s| !s.is_empty()) {
-            qb.push(" AND repo_id = ");
-            qb.push_bind(repo);
-        }
-        if let Some(since) = since_unix_ms {
-            qb.push(" AND created_at >= ");
-            qb.push_bind(since);
-        }
-        let rows = qb.build().fetch_all(&self.pool).await?;
+        push_runs_filters(&mut repo_qb, repo_filter, since_unix_ms);
+        repo_qb.push(" GROUP BY repo_id ORDER BY repo_id ASC");
+        let repo_rows = repo_qb.build().fetch_all(&mut *tx).await?;
 
-        #[derive(Default)]
-        struct SessionAgg {
-            has_passed: bool,
-            run_count: u64,
-            max_attempt: u64,
+        // 2. Global session convergence
+        let mut sess_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT COUNT(*) AS total_sessions,
+                   COALESCE(SUM(has_passed), 0) AS converged_sessions,
+                   COALESCE(SUM(CASE WHEN has_passed = 1 THEN MAX(max_attempt, run_count) ELSE 0 END), 0) AS convergence_loops_sum
+            FROM (
+                SELECT session_id,
+                       MAX(CASE WHEN state = 'PASSED' THEN 1 ELSE 0 END) AS has_passed,
+                       COUNT(*) AS run_count,
+                       MAX(attempt_number) AS max_attempt
+                FROM runs
+                WHERE state != 'QUEUED'
+                  AND session_id IS NOT NULL
+                  AND TRIM(session_id, ' ' || char(9) || char(10) || char(13)) != ''
+            "#,
+        );
+        push_runs_filters(&mut sess_qb, repo_filter, since_unix_ms);
+        sess_qb.push(" GROUP BY session_id)");
+        let sess_row = sess_qb.build().fetch_one(&mut *tx).await?;
+
+        // 3. Per-repo session abandonment
+        let mut repo_sess_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT repo_id,
+                   COUNT(*) AS total_sessions,
+                   COALESCE(SUM(has_passed), 0) AS converged_sessions
+            FROM (
+                SELECT repo_id,
+                       session_id,
+                       MAX(CASE WHEN state = 'PASSED' THEN 1 ELSE 0 END) AS has_passed
+                FROM runs
+                WHERE state != 'QUEUED'
+                  AND session_id IS NOT NULL
+                  AND TRIM(session_id, ' ' || char(9) || char(10) || char(13)) != ''
+            "#,
+        );
+        push_runs_filters(&mut repo_sess_qb, repo_filter, since_unix_ms);
+        repo_sess_qb.push(" GROUP BY repo_id, session_id) GROUP BY repo_id ORDER BY repo_id ASC");
+        let repo_sess_rows = repo_sess_qb.build().fetch_all(&mut *tx).await?;
+        let mut repo_sessions: HashMap<String, (u64, u64)> = HashMap::new();
+        for r in repo_sess_rows {
+            repo_sessions.insert(
+                r.get("repo_id"),
+                (
+                    r.get::<i64, _>("total_sessions") as u64,
+                    r.get::<i64, _>("converged_sessions") as u64,
+                ),
+            );
         }
 
-        #[derive(Default)]
-        struct RepoAgg {
-            runs: u64,
-            passed_runs: u64,
-            failed_runs: u64,
-            blocked_runs: u64,
-            tokens_saved: u64,
-            compute_vcpu_ms: u64,
-            cache_hits_exact: u64,
-            cache_hits_ast: u64,
-            cache_misses: u64,
-            sessions: HashMap<String, bool>,
-        }
-
-        #[derive(Default)]
-        struct AgentAgg {
-            runs: u64,
-            passed_runs: u64,
-            failed_runs: u64,
-            blocked_runs: u64,
-            tokens_saved: u64,
-            compute_vcpu_ms: u64,
-        }
+        // 4. Per-agent totals
+        let mut agent_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT actor_id,
+                   NULLIF(model_name, '') AS eff_model,
+                   COUNT(*) AS runs,
+                   SUM(CASE WHEN state = 'PASSED' THEN 1 ELSE 0 END) AS passed_runs,
+                   SUM(CASE WHEN state = 'FAILED' THEN 1 ELSE 0 END) AS failed_runs,
+                   SUM(CASE WHEN state = 'BLOCKED_BY_POLICY' THEN 1 ELSE 0 END) AS blocked_runs,
+                   COALESCE(SUM(tokens_saved), 0) AS tokens_saved,
+                   COALESCE(SUM(compute_vcpu_ms), 0) AS compute_vcpu_ms
+            FROM runs
+            WHERE state != 'QUEUED'
+            "#,
+        );
+        push_runs_filters(&mut agent_qb, repo_filter, since_unix_ms);
+        agent_qb.push(" GROUP BY actor_id, eff_model ORDER BY actor_id ASC, eff_model ASC");
+        let agent_rows = agent_qb.build().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
 
         let mut total_runs = 0u64;
         let mut passed_runs = 0u64;
@@ -600,125 +747,69 @@ impl CasStore {
         let mut cache_hits_ast = 0u64;
         let mut cache_misses = 0u64;
 
-        let mut sessions: HashMap<String, SessionAgg> = HashMap::new();
-        let mut repos: BTreeMap<String, RepoAgg> = BTreeMap::new();
-        let mut agents: BTreeMap<(String, Option<String>), AgentAgg> = BTreeMap::new();
-
-        for r in rows {
-            let row_repo: String = r.get("repo_id");
-            let state: String = r.get("state");
-            let patch_ms = r.get::<i64, _>("patch_to_feedback_ms") as u64;
-            let actor_id: String = r.get("actor_id");
-            let model_name: Option<String> = r
-                .get::<Option<String>, _>("model_name")
-                .filter(|m| !m.is_empty());
-            let session_id: Option<String> = r.get("session_id");
-            let attempt_number = r.get::<i64, _>("attempt_number") as u64;
-            let tokens_saved = r.get::<i64, _>("tokens_saved") as u64;
-            let compute_vcpu_ms = r.get::<i64, _>("compute_vcpu_ms") as u64;
+        let mut by_repo = Vec::with_capacity(repo_rows.len());
+        for r in repo_rows {
+            let repo_name: String = r.get("repo_id");
+            let runs = r.get::<i64, _>("runs") as u64;
+            let passed = r.get::<i64, _>("passed_runs") as u64;
+            let failed = r.get::<i64, _>("failed_runs") as u64;
+            let blocked = r.get::<i64, _>("blocked_runs") as u64;
+            let patch_ms = r.get::<i64, _>("total_patch_ms") as u64;
+            let tokens = r.get::<i64, _>("tokens_saved") as u64;
+            let vcpu_ms = r.get::<i64, _>("compute_vcpu_ms") as u64;
             let exact = r.get::<i64, _>("cache_hits_exact") as u64;
             let ast = r.get::<i64, _>("cache_hits_ast") as u64;
             let misses = r.get::<i64, _>("cache_misses") as u64;
 
-            total_runs += 1;
+            total_runs = total_runs.saturating_add(runs);
+            passed_runs = passed_runs.saturating_add(passed);
+            failed_runs = failed_runs.saturating_add(failed);
+            blocked_runs = blocked_runs.saturating_add(blocked);
             total_patch_ms = total_patch_ms.saturating_add(patch_ms);
-            total_tokens_saved = total_tokens_saved.saturating_add(tokens_saved);
-            total_compute_vcpu_ms = total_compute_vcpu_ms.saturating_add(compute_vcpu_ms);
+            total_tokens_saved = total_tokens_saved.saturating_add(tokens);
+            total_compute_vcpu_ms = total_compute_vcpu_ms.saturating_add(vcpu_ms);
             cache_hits_exact = cache_hits_exact.saturating_add(exact);
             cache_hits_ast = cache_hits_ast.saturating_add(ast);
             cache_misses = cache_misses.saturating_add(misses);
 
-            let is_passed = state == "PASSED";
-            let is_failed = state == "FAILED";
-            let is_blocked = state == "BLOCKED_BY_POLICY";
-            if is_passed {
-                passed_runs += 1;
-            } else if is_failed {
-                failed_runs += 1;
-            } else if is_blocked {
-                blocked_runs += 1;
-            }
-
-            let repo_entry = repos.entry(row_repo).or_default();
-            repo_entry.runs += 1;
-            repo_entry.passed_runs += u64::from(is_passed);
-            repo_entry.failed_runs += u64::from(is_failed);
-            repo_entry.blocked_runs += u64::from(is_blocked);
-            repo_entry.tokens_saved = repo_entry.tokens_saved.saturating_add(tokens_saved);
-            repo_entry.compute_vcpu_ms = repo_entry.compute_vcpu_ms.saturating_add(compute_vcpu_ms);
-            repo_entry.cache_hits_exact = repo_entry.cache_hits_exact.saturating_add(exact);
-            repo_entry.cache_hits_ast = repo_entry.cache_hits_ast.saturating_add(ast);
-            repo_entry.cache_misses = repo_entry.cache_misses.saturating_add(misses);
-
-            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-                let sess = sessions.entry(sid.clone()).or_default();
-                sess.run_count += 1;
-                sess.max_attempt = sess.max_attempt.max(attempt_number);
-                if is_passed {
-                    sess.has_passed = true;
-                }
-
-                let repo_passed = repo_entry.sessions.entry(sid).or_insert(false);
-                if is_passed {
-                    *repo_passed = true;
-                }
-            }
-
-            let agent_entry = agents.entry((actor_id, model_name)).or_default();
-            agent_entry.runs += 1;
-            agent_entry.passed_runs += u64::from(is_passed);
-            agent_entry.failed_runs += u64::from(is_failed);
-            agent_entry.blocked_runs += u64::from(is_blocked);
-            agent_entry.tokens_saved = agent_entry.tokens_saved.saturating_add(tokens_saved);
-            agent_entry.compute_vcpu_ms =
-                agent_entry.compute_vcpu_ms.saturating_add(compute_vcpu_ms);
+            let (repo_total_sessions, repo_converged) =
+                repo_sessions.get(&repo_name).copied().unwrap_or((0, 0));
+            let repo_abandoned = repo_total_sessions.saturating_sub(repo_converged);
+            by_repo.push(RepoFinOpsSummary {
+                repo_id: repo_name,
+                runs,
+                passed_runs: passed,
+                failed_runs: failed,
+                blocked_runs: blocked,
+                tokens_saved: tokens,
+                compute_vcpu_ms: vcpu_ms,
+                cache_hits_exact: exact,
+                cache_hits_ast: ast,
+                cache_misses: misses,
+                abandonment_rate: ratio_or_zero(repo_abandoned, repo_total_sessions),
+            });
         }
 
-        let total_sessions = sessions.len() as u64;
-        let mut converged_sessions = 0u64;
-        let mut convergence_loops_sum = 0u64;
-        for sess in sessions.values() {
-            if sess.has_passed {
-                converged_sessions += 1;
-                convergence_loops_sum += sess.max_attempt.max(sess.run_count);
-            }
-        }
-        let abandoned_sessions = total_sessions - converged_sessions;
+        let total_sessions = sess_row.get::<i64, _>("total_sessions") as u64;
+        let converged_sessions = sess_row.get::<i64, _>("converged_sessions") as u64;
+        let convergence_loops_sum = sess_row.get::<i64, _>("convergence_loops_sum") as u64;
+        let abandoned_sessions = total_sessions.saturating_sub(converged_sessions);
 
-        let by_repo = repos
+        let by_agent = agent_rows
             .into_iter()
-            .map(|(repo_id, agg)| {
-                let repo_total_sessions = agg.sessions.len() as u64;
-                let repo_converged = agg.sessions.values().filter(|&&passed| passed).count() as u64;
-                let repo_abandoned = repo_total_sessions - repo_converged;
-                RepoFinOpsSummary {
-                    repo_id,
-                    runs: agg.runs,
-                    passed_runs: agg.passed_runs,
-                    failed_runs: agg.failed_runs,
-                    blocked_runs: agg.blocked_runs,
-                    tokens_saved: agg.tokens_saved,
-                    compute_vcpu_ms: agg.compute_vcpu_ms,
-                    cache_hits_exact: agg.cache_hits_exact,
-                    cache_hits_ast: agg.cache_hits_ast,
-                    cache_misses: agg.cache_misses,
-                    abandonment_rate: ratio_or_zero(repo_abandoned, repo_total_sessions),
+            .map(|r| {
+                let compute_vcpu_ms = r.get::<i64, _>("compute_vcpu_ms") as u64;
+                AgentFinOpsSummary {
+                    actor_id: r.get("actor_id"),
+                    model_name: r.get("eff_model"),
+                    runs: r.get::<i64, _>("runs") as u64,
+                    passed_runs: r.get::<i64, _>("passed_runs") as u64,
+                    failed_runs: r.get::<i64, _>("failed_runs") as u64,
+                    blocked_runs: r.get::<i64, _>("blocked_runs") as u64,
+                    tokens_saved: r.get::<i64, _>("tokens_saved") as u64,
+                    compute_vcpu_ms,
+                    compute_vcpu_seconds: compute_vcpu_ms as f64 / 1000.0,
                 }
-            })
-            .collect();
-
-        let by_agent = agents
-            .into_iter()
-            .map(|((actor_id, model_name), agg)| AgentFinOpsSummary {
-                actor_id,
-                model_name,
-                runs: agg.runs,
-                passed_runs: agg.passed_runs,
-                failed_runs: agg.failed_runs,
-                blocked_runs: agg.blocked_runs,
-                tokens_saved: agg.tokens_saved,
-                compute_vcpu_ms: agg.compute_vcpu_ms,
-                compute_vcpu_seconds: agg.compute_vcpu_ms as f64 / 1000.0,
             })
             .collect();
 
@@ -756,54 +847,68 @@ impl CasStore {
         max_age_secs: u64,
         min_blob_age_secs: u64,
     ) -> Result<GcStats> {
+        self.gc_with_options(GcOptions {
+            max_age_secs,
+            min_blob_age_secs,
+            runs_max_age_secs: None,
+        })
+        .await
+    }
+
+    /// Prunes stale `action_cache` entries, optional old terminal `runs` rows, stale `.tmp.` files,
+    /// and unreferenced CAS blobs older than `opts.min_blob_age_secs`.
+    pub async fn gc_with_options(&self, opts: GcOptions) -> Result<GcStats> {
+        self.gc_snapshot_and_sweep(opts, std::future::ready(()))
+            .await
+    }
+
+    async fn gc_snapshot_and_sweep(
+        &self,
+        opts: GcOptions,
+        on_snapshot: impl std::future::Future<Output = ()>,
+    ) -> Result<GcStats> {
         let now_ms = unix_now_ms();
-        let start_epoch = {
-            self.active_runs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .epoch
-        };
-        let max_age_ms = max_age_secs.saturating_mul(1000);
+        let (_gc_guard, start_epoch) = GcSweepGuard::enter(Arc::clone(&self.active_runs));
+        let max_age_ms = opts.max_age_secs.saturating_mul(1_000);
         let cutoff_ms = i64::try_from(now_ms.saturating_sub(max_age_ms)).unwrap_or(i64::MAX);
+
+        let mut tx = self.pool.begin().await?;
         let res = sqlx::query("DELETE FROM action_cache WHERE created_at < ?")
             .bind(cutoff_ms)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         let removed_cache_entries = res.rows_affected();
 
-        let live_rows = sqlx::query("SELECT raw_log_cas_hash, outputs_json FROM action_cache")
-            .fetch_all(&self.pool)
-            .await?;
-        let mut live_hashes: HashSet<String> = HashSet::new();
-        for r in live_rows {
-            let h: String = r.get("raw_log_cas_hash");
-            if let Ok(hex) = validate_sha256_hex(&h) {
-                live_hashes.insert(hex);
-            }
-            let outputs_json: Option<String> = r.get("outputs_json");
-            if let Some(oj) = outputs_json {
-                extract_sha256_digests(&oj, &mut live_hashes);
-            }
-        }
+        let removed_runs = if let Some(runs_max_age_secs) = opts.runs_max_age_secs {
+            let runs_cutoff_ms =
+                i64::try_from(now_ms.saturating_sub(runs_max_age_secs.saturating_mul(1_000)))
+                    .unwrap_or(i64::MAX);
+            sqlx::query(
+                "DELETE FROM runs WHERE created_at < ? AND state != 'QUEUED' AND state != 'RUNNING'",
+            )
+            .bind(runs_cutoff_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        } else {
+            0
+        };
 
-        // Also keep any blob referenced by runs (steps_json and SLSA provenance_cas_hash)
-        let run_rows = sqlx::query("SELECT steps_json, provenance_cas_hash FROM runs")
-            .fetch_all(&self.pool)
-            .await?;
-        for r in run_rows {
-            let s: String = r.get("steps_json");
-            extract_sha256_digests(&s, &mut live_hashes);
-            let prov: String = r.get("provenance_cas_hash");
-            if let Ok(hex) = validate_sha256_hex(&prov) {
-                live_hashes.insert(hex);
-            }
-        }
+        let live_hashes = gc_collect_live_hashes_paged(&mut tx, GC_PAGE_SIZE).await?;
+        tx.commit().await?;
 
-        let explicit_grace = if min_blob_age_secs > 0 {
-            Some(now_ms.saturating_sub(min_blob_age_secs.saturating_mul(1000)))
+        on_snapshot.await;
+
+        let explicit_grace = if opts.min_blob_age_secs > 0 {
+            Some(now_ms.saturating_sub(opts.min_blob_age_secs.saturating_mul(1_000)))
         } else {
             None
         };
+        let tmp_cutoff_ms = now_ms.saturating_sub(
+            opts.min_blob_age_secs
+                .max(DEFAULT_STALE_TMP_AGE_SECS)
+                .saturating_mul(1_000),
+        );
 
         let objects_dir = self.objects_dir.clone();
         let active_runs = Arc::clone(&self.active_runs);
@@ -820,6 +925,30 @@ impl CasStore {
                         continue;
                     };
                     if name.starts_with('.') {
+                        if !name.contains(".tmp.") {
+                            continue;
+                        }
+                        let Ok(meta) = entry.metadata() else {
+                            continue;
+                        };
+                        let mtime_ms = system_time_ms(meta.modified().ok());
+                        let guard = active_runs
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let preserve = match (
+                            mtime_ms,
+                            guard.protect_after_ms(Some(tmp_cutoff_ms), start_epoch, now_ms),
+                        ) {
+                            (Some(m), Some(cutoff)) => m >= cutoff,
+                            _ => true,
+                        };
+                        if preserve {
+                            continue;
+                        }
+                        if std::fs::remove_file(entry.path()).is_ok() {
+                            removed += 1;
+                            freed += meta.len();
+                        }
                         continue;
                     }
                     let key = name.to_ascii_lowercase();
@@ -829,12 +958,7 @@ impl CasStore {
                     let Ok(meta) = entry.metadata() else {
                         continue;
                     };
-                    let mtime_ms = meta.modified().ok().map(|mtime| {
-                        mtime
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0)
-                    });
+                    let mtime_ms = system_time_ms(meta.modified().ok());
                     // Hold `active_runs` lock across pin/grace verification and unlink so
                     // concurrent `put_blob` deduplication cannot race with `remove_file`.
                     let guard = active_runs
@@ -860,24 +984,330 @@ impl CasStore {
 
         Ok(GcStats {
             removed_cache_entries,
+            removed_runs,
             removed_blobs,
             freed_bytes,
         })
     }
 }
 
-async fn ensure_action_cache_outputs_column(pool: &SqlitePool) -> Result<()> {
-    let cols = sqlx::query("PRAGMA table_info(action_cache);")
-        .fetch_all(pool)
-        .await?;
-    if !cols
-        .iter()
-        .any(|row| row.get::<String, _>("name") == "outputs_json")
-    {
-        sqlx::query("ALTER TABLE action_cache ADD COLUMN outputs_json TEXT;")
-            .execute(pool)
-            .await?;
+fn sync_dir_path(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+fn read_bounded_blob(
+    mut reader: impl std::io::Read,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        anyhow::bail!("CAS blob {label} exceeds maximum allowed size ({max_bytes} bytes)");
     }
+    Ok(bytes)
+}
+
+fn system_time_ms(mtime: Option<std::time::SystemTime>) -> Option<u64> {
+    mtime.map(|t| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    })
+}
+
+fn push_runs_filters(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    repo_filter: Option<&str>,
+    since_unix_ms: Option<i64>,
+) {
+    if let Some(repo) = repo_filter {
+        qb.push(" AND repo_id = ");
+        qb.push_bind(repo);
+    }
+    if let Some(since) = since_unix_ms {
+        qb.push(" AND created_at >= ");
+        qb.push_bind(since);
+    }
+}
+
+async fn execute_upsert_run<'e, E>(
+    executor: E,
+    run: &StoredRun,
+    attempt_number: u64,
+    now_ms: i64,
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let eval_verdicts_json = if run.eval_verdicts_json.is_empty() {
+        "[]"
+    } else {
+        run.eval_verdicts_json.as_str()
+    };
+    sqlx::query(
+        r#"
+        INSERT INTO runs
+            (run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms,
+             policy_json, steps_json, diagnostics_json, provenance_cas_hash,
+             actor_json, actor_id, actor_kind, model_name, session_id, attempt_number,
+             tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses,
+             eval_verdicts_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+            repo_id = excluded.repo_id,
+            base_commit = excluded.base_commit,
+            virtual_tree_hash = excluded.virtual_tree_hash,
+            state = excluded.state,
+            patch_to_feedback_ms = excluded.patch_to_feedback_ms,
+            policy_json = excluded.policy_json,
+            steps_json = excluded.steps_json,
+            diagnostics_json = excluded.diagnostics_json,
+            provenance_cas_hash = excluded.provenance_cas_hash,
+            actor_json = excluded.actor_json,
+            actor_id = excluded.actor_id,
+            actor_kind = excluded.actor_kind,
+            model_name = excluded.model_name,
+            session_id = excluded.session_id,
+            attempt_number = excluded.attempt_number,
+            tokens_saved = excluded.tokens_saved,
+            compute_vcpu_ms = excluded.compute_vcpu_ms,
+            cache_hits_exact = excluded.cache_hits_exact,
+            cache_hits_ast = excluded.cache_hits_ast,
+            cache_misses = excluded.cache_misses,
+            eval_verdicts_json = excluded.eval_verdicts_json
+        "#,
+    )
+    .bind(&run.run_id)
+    .bind(&run.repo_id)
+    .bind(&run.base_commit)
+    .bind(&run.virtual_tree_hash)
+    .bind(&run.state)
+    .bind(run.patch_to_feedback_ms as i64)
+    .bind(&run.policy_json)
+    .bind(&run.steps_json)
+    .bind(&run.diagnostics_json)
+    .bind(&run.provenance_cas_hash)
+    .bind(&run.actor_json)
+    .bind(&run.actor_id)
+    .bind(&run.actor_kind)
+    .bind(&run.model_name)
+    .bind(&run.session_id)
+    .bind(attempt_number as i64)
+    .bind(run.tokens_saved as i64)
+    .bind(run.compute_vcpu_ms as i64)
+    .bind(run.cache_hits_exact as i64)
+    .bind(run.cache_hits_ast as i64)
+    .bind(run.cache_misses as i64)
+    .bind(eval_verdicts_json)
+    .bind(now_ms)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+async fn gc_collect_live_hashes_paged(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    page_size: i64,
+) -> Result<HashSet<String>> {
+    let mut live_hashes: HashSet<String> = HashSet::new();
+    let mut last_cache_rowid = 0i64;
+    loop {
+        let rows = sqlx::query(
+            "SELECT rowid, raw_log_cas_hash, outputs_json FROM action_cache WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+        )
+        .bind(last_cache_rowid)
+        .bind(page_size)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for r in &rows {
+            last_cache_rowid = r.get("rowid");
+            let h: String = r.get("raw_log_cas_hash");
+            if let Ok(hex) = validate_sha256_hex(&h) {
+                live_hashes.insert(hex);
+            }
+            let outputs_json: Option<String> = r.get("outputs_json");
+            if let Some(oj) = outputs_json {
+                extract_sha256_digests(&oj, &mut live_hashes);
+            }
+        }
+        if (rows.len() as i64) < page_size {
+            break;
+        }
+    }
+
+    let mut last_run_rowid = 0i64;
+    loop {
+        let rows = sqlx::query(
+            "SELECT rowid, steps_json, provenance_cas_hash FROM runs WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+        )
+        .bind(last_run_rowid)
+        .bind(page_size)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for r in &rows {
+            last_run_rowid = r.get("rowid");
+            let s: String = r.get("steps_json");
+            extract_sha256_digests(&s, &mut live_hashes);
+            let prov: String = r.get("provenance_cas_hash");
+            if let Ok(hex) = validate_sha256_hex(&prov) {
+                live_hashes.insert(hex);
+            }
+        }
+        if (rows.len() as i64) < page_size {
+            break;
+        }
+    }
+    Ok(live_hashes)
+}
+
+async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let res = async {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&mut *conn)
+        .await?;
+        let applied_rows = sqlx::query("SELECT version FROM schema_migrations")
+            .fetch_all(&mut *conn)
+            .await?;
+        let applied: HashSet<i64> = applied_rows
+            .into_iter()
+            .map(|r| r.get::<i64, _>("version"))
+            .collect();
+        let now = unix_now_ms() as i64;
+
+        if !applied.contains(&1) {
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS action_cache (
+                    action_key TEXT PRIMARY KEY,
+                    exit_code INTEGER NOT NULL,
+                    raw_log_cas_hash TEXT NOT NULL,
+                    distilled_json TEXT,
+                    duration_ms INTEGER NOT NULL,
+                    outputs_json TEXT,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    repo_id TEXT NOT NULL,
+                    base_commit TEXT NOT NULL,
+                    virtual_tree_hash TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    patch_to_feedback_ms INTEGER NOT NULL,
+                    policy_json TEXT NOT NULL,
+                    steps_json TEXT NOT NULL,
+                    diagnostics_json TEXT NOT NULL,
+                    provenance_cas_hash TEXT NOT NULL DEFAULT '',
+                    actor_json TEXT NOT NULL DEFAULT '',
+                    actor_id TEXT NOT NULL DEFAULT '',
+                    actor_kind TEXT NOT NULL DEFAULT '',
+                    model_name TEXT,
+                    session_id TEXT,
+                    attempt_number INTEGER NOT NULL DEFAULT 0,
+                    tokens_saved INTEGER NOT NULL DEFAULT 0,
+                    compute_vcpu_ms INTEGER NOT NULL DEFAULT 0,
+                    cache_hits_exact INTEGER NOT NULL DEFAULT 0,
+                    cache_hits_ast INTEGER NOT NULL DEFAULT 0,
+                    cache_misses INTEGER NOT NULL DEFAULT 0,
+                    eval_verdicts_json TEXT NOT NULL DEFAULT '[]',
+                    created_at INTEGER NOT NULL
+                );
+                "#,
+            )
+            .execute(&mut *conn)
+            .await?;
+            record_migration(&mut conn, 1, "v1_initial_tables", now).await?;
+        }
+
+        if !applied.contains(&2) {
+            let cols = sqlx::query("PRAGMA table_info(action_cache);")
+                .fetch_all(&mut *conn)
+                .await?;
+            if !cols
+                .iter()
+                .any(|row| row.get::<String, _>("name") == "outputs_json")
+            {
+                sqlx::query("ALTER TABLE action_cache ADD COLUMN outputs_json TEXT;")
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            record_migration(&mut conn, 2, "v2_action_cache_outputs_json", now).await?;
+        }
+
+        if !applied.contains(&3) {
+            let cols = sqlx::query("PRAGMA table_info(runs);")
+                .fetch_all(&mut *conn)
+                .await?;
+            let existing: HashSet<String> = cols
+                .into_iter()
+                .map(|row| row.get::<String, _>("name"))
+                .collect();
+            for &(col, alter_sql) in RUNS_MIGRATION_COLUMNS {
+                if !existing.contains(col) {
+                    sqlx::query(alter_sql).execute(&mut *conn).await?;
+                }
+            }
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_runs_repo_created ON runs(repo_id, created_at);",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);")
+                .execute(&mut *conn)
+                .await?;
+            record_migration(&mut conn, 3, "v3_runs_observability_and_indexes", now).await?;
+        }
+
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    match res {
+        Ok(()) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(err)
+        }
+    }
+}
+
+async fn record_migration(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    version: i64,
+    name: &str,
+    applied_at: i64,
+) -> Result<()> {
+    sqlx::query("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)")
+        .bind(version)
+        .bind(name)
+        .bind(applied_at)
+        .execute(&mut **conn)
+        .await?;
     Ok(())
 }
 
@@ -929,28 +1359,6 @@ const RUNS_MIGRATION_COLUMNS: &[(&str, &str)] = &[
         "ALTER TABLE runs ADD COLUMN eval_verdicts_json TEXT NOT NULL DEFAULT '[]';",
     ),
 ];
-
-async fn ensure_runs_observability_columns(pool: &SqlitePool) -> Result<()> {
-    let cols = sqlx::query("PRAGMA table_info(runs);")
-        .fetch_all(pool)
-        .await?;
-    let existing: HashSet<String> = cols
-        .into_iter()
-        .map(|row| row.get::<String, _>("name"))
-        .collect();
-    for &(col, alter_sql) in RUNS_MIGRATION_COLUMNS {
-        if !existing.contains(col) {
-            sqlx::query(alter_sql).execute(pool).await?;
-        }
-    }
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_repo_created ON runs(repo_id, created_at);")
-        .execute(pool)
-        .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);")
-        .execute(pool)
-        .await?;
-    Ok(())
-}
 
 fn ratio_or_zero(numerator: u64, denominator: u64) -> f64 {
     if denominator == 0 {
@@ -2042,5 +2450,439 @@ mod tests {
         st.unpin_run(2);
         assert!(!st.pinned_counts.contains_key("abcd"));
         assert!(!st.should_preserve_blob("abcd", Some(0), None, 1, 70_000));
+    }
+
+    #[tokio::test]
+    async fn issue_201_gc_race_retired_pins_and_cache_hit_pinning() {
+        assert_eq!(DEFAULT_MAX_BLOB_BYTES, 67_108_864);
+        assert_eq!(DEFAULT_GC_MIN_BLOB_AGE_SECS, 300);
+
+        // 1. Direct ActiveRunsState sweep/epoch/retired_during_gc boundary tests.
+        let mut st = ActiveRunsState::default();
+        assert_eq!(st.begin_gc_sweep(), 0);
+        assert_eq!(st.active_gc_sweeps, 1);
+        assert_eq!(st.begin_gc_sweep(), 0);
+        assert_eq!(st.active_gc_sweeps, 2);
+
+        st.runs.insert(10, (1_000, HashSet::new()));
+        st.pin_for_active_runs("deadbeef");
+        let epoch_before = st.epoch;
+        st.unpin_run(10);
+        assert_eq!(st.epoch, epoch_before.wrapping_add(1));
+        assert!(!st.pinned_counts.contains_key("deadbeef"));
+        assert!(st.retired_during_gc.contains("deadbeef"));
+        assert!(st.should_preserve_blob("deadbeef", Some(0), None, 0, 50_000));
+
+        // Nested end_gc_sweep keeps retired_during_gc until count reaches 0.
+        st.end_gc_sweep();
+        assert_eq!(st.active_gc_sweeps, 1);
+        assert!(st.retired_during_gc.contains("deadbeef"));
+        st.end_gc_sweep();
+        assert_eq!(st.active_gc_sweeps, 0);
+        assert!(st.retired_during_gc.is_empty());
+        assert!(!st.should_preserve_blob("deadbeef", Some(0), None, 1, 50_000));
+
+        // 2. Deterministic mid-sweep race: run starts & finishes between SQLite snapshot and disk walk.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        let aged_orphan_bytes = b"unrelated-aged-orphan-201";
+        let aged_orphan = cas.put_blob(aged_orphan_bytes).await.unwrap();
+        let aged_dedup_bytes = b"mid-sweep-dedup-201";
+        let aged_dedup = cas.put_blob(aged_dedup_bytes).await.unwrap();
+        let cached_log = cas.put_blob(b"mid-sweep-cached-log-201").await.unwrap();
+        let cached_out = cas.put_blob(b"mid-sweep-cached-out-201").await.unwrap();
+
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "hit-mid-sweep".into(),
+            exit_code: 0,
+            raw_log_cas_hash: cached_log.clone(),
+            distilled_json: None,
+            duration_ms: 5,
+            outputs: vec![CachedOutputFile {
+                path: "out.bin".into(),
+                cas_hash: cached_out.clone(),
+                mode: 0o644,
+            }],
+        })
+        .await
+        .unwrap();
+
+        let backdate = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+        for h in [&aged_orphan, &aged_dedup, &cached_log, &cached_out] {
+            let hx = h.strip_prefix("sha256:").unwrap();
+            let p = cas.objects_dir.join(hx.get(..2).unwrap()).join(hx);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(backdate)
+                .unwrap();
+        }
+        let old_ms = (unix_now_ms() - 10_000) as i64;
+        sqlx::query("UPDATE action_cache SET created_at = ?")
+            .bind(old_ms)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+
+        // Capture cache hit while an active run holds a lease, then finish the run mid-sweep.
+        let run_guard = cas.enter_active_run();
+        let hit = cas
+            .get_action_cache("hit-mid-sweep")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.raw_log_cas_hash, cached_log);
+        let dedup_hit = cas.put_blob(aged_dedup_bytes).await.unwrap();
+        assert_eq!(dedup_hit, aged_dedup);
+        let cas_for_hook = cas.clone();
+        let mut fresh_hash = String::new();
+        let fresh_slot = Arc::new(Mutex::new(String::new()));
+        let fresh_slot_hook = Arc::clone(&fresh_slot);
+        let stats = cas
+            .gc_snapshot_and_sweep(
+                GcOptions {
+                    max_age_secs: 0,
+                    min_blob_age_secs: 0,
+                    runs_max_age_secs: None,
+                },
+                async move {
+                    let h = cas_for_hook.put_blob(b"mid-sweep-fresh-201").await.unwrap();
+                    *fresh_slot_hook.lock().unwrap() = h;
+                    drop(run_guard);
+                },
+            )
+            .await
+            .unwrap();
+        fresh_hash.push_str(&fresh_slot.lock().unwrap());
+
+        assert_eq!(stats.removed_cache_entries, 1);
+        assert_eq!(stats.removed_blobs, 1);
+        assert_eq!(stats.freed_bytes, aged_orphan_bytes.len() as u64);
+        assert!(cas.get_blob(&aged_orphan).await.is_err());
+        assert!(cas.get_blob(&aged_dedup).await.is_ok());
+        assert!(cas.get_blob(&cached_log).await.is_ok());
+        assert!(cas.get_blob(&cached_out).await.is_ok());
+        assert!(cas.get_blob(&fresh_hash).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn issue_201_blob_caps_same_length_self_heal_and_dir_fsync() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(sync_dir_path(dir.path()).is_ok());
+        assert!(sync_dir_path(&dir.path().join("does-not-exist")).is_err());
+
+        // Direct read_bounded_blob boundary tests (exact cap and cap + 1).
+        assert_eq!(
+            read_bounded_blob(std::io::Cursor::new(b"12345678"), 8, "sha256:x").unwrap(),
+            b"12345678"
+        );
+        assert!(read_bounded_blob(std::io::Cursor::new(b"123456789"), 8, "sha256:x").is_err());
+
+        let cas = CasStore::open(dir.path())
+            .await
+            .unwrap()
+            .with_max_blob_bytes(16);
+        assert_eq!(cas.max_blob_bytes(), 16);
+
+        let exact_payload = b"0123456789abcdef";
+        let hash = cas.put_blob(exact_payload).await.unwrap();
+        assert_eq!(cas.get_blob(&hash).await.unwrap(), exact_payload);
+
+        let over_err = cas.put_blob(b"0123456789abcdefX").await.unwrap_err();
+        assert!(over_err.to_string().contains("maximum allowed size"));
+
+        // Same-length bit flip on disk is self-healed by put_blob.
+        let hx = hash.strip_prefix("sha256:").unwrap();
+        let blob_path = cas.objects_dir.join(hx.get(..2).unwrap()).join(hx);
+        let flipped = b"X123456789abcdef";
+        assert_eq!(flipped.len(), exact_payload.len());
+        std::fs::write(&blob_path, flipped).unwrap();
+        assert_eq!(cas.put_blob(exact_payload).await.unwrap(), hash);
+        assert_eq!(cas.get_blob(&hash).await.unwrap(), exact_payload);
+
+        // Oversized existing blob on disk fails closed on get_blob.
+        let huge_payload = b"0123456789abcdef0";
+        let huge_hex = sha256_hex(huge_payload);
+        let huge_path = cas
+            .objects_dir
+            .join(huge_hex.get(..2).unwrap())
+            .join(&huge_hex);
+        std::fs::create_dir_all(huge_path.parent().unwrap()).unwrap();
+        std::fs::write(&huge_path, huge_payload).unwrap();
+        let get_err = cas
+            .get_blob(&format!("sha256:{huge_hex}"))
+            .await
+            .unwrap_err();
+        assert!(get_err.to_string().contains("maximum allowed size"));
+    }
+
+    #[tokio::test]
+    async fn issue_201_migrations_concurrent_attempts_retention_paging_and_tmp_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sumex.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let legacy_pool = SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE action_cache (
+                action_key TEXT PRIMARY KEY,
+                exit_code INTEGER NOT NULL,
+                raw_log_cas_hash TEXT NOT NULL,
+                distilled_json TEXT,
+                duration_ms INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL,
+                base_commit TEXT NOT NULL,
+                virtual_tree_hash TEXT NOT NULL,
+                state TEXT NOT NULL,
+                patch_to_feedback_ms INTEGER NOT NULL,
+                policy_json TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                diagnostics_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+        drop(legacy_pool);
+
+        // 8 concurrent opens on a legacy database must migrate cleanly with no duplicate-column error.
+        let mut opens = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let p = dir.path().to_path_buf();
+            opens.spawn(async move { CasStore::open(p).await });
+        }
+        let mut cas_opt = None;
+        while let Some(res) = opens.join_next().await {
+            cas_opt = Some(res.unwrap().unwrap());
+        }
+        let cas = cas_opt.unwrap();
+
+        let busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout;")
+            .fetch_one(&cas.pool)
+            .await
+            .unwrap();
+        assert_eq!(busy_timeout, 30_000);
+
+        let mig_rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT version, applied_at FROM schema_migrations ORDER BY version")
+                .fetch_all(&cas.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Reopening is idempotent and does not rewrite applied_at.
+        let reopened = CasStore::open(dir.path()).await.unwrap();
+        let mig_rows_after: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT version, applied_at FROM schema_migrations ORDER BY version")
+                .fetch_all(&reopened.pool)
+                .await
+                .unwrap();
+        assert_eq!(mig_rows, mig_rows_after);
+
+        // upsert_run preserves created_at across updates; None/blank/QUEUED preserve attempt_number.
+        let run_base = StoredRun {
+            run_id: "preserve-ts".into(),
+            repo_id: "org/r".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 10,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            session_id: None,
+            attempt_number: 7,
+            ..Default::default()
+        };
+        assert_eq!(cas.upsert_run_with_attempt(&run_base).await.unwrap(), 7);
+        sqlx::query("UPDATE runs SET created_at = 123456 WHERE run_id = 'preserve-ts'")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        let mut updated = run_base.clone();
+        updated.state = "FAILED".into();
+        cas.upsert_run(&updated).await.unwrap();
+        let created_at: i64 =
+            sqlx::query_scalar("SELECT created_at FROM runs WHERE run_id = 'preserve-ts'")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        assert_eq!(created_at, 123_456);
+
+        let queued_run = StoredRun {
+            run_id: "queued-attempt".into(),
+            session_id: Some("sess-q".into()),
+            state: "QUEUED".into(),
+            attempt_number: 0,
+            ..run_base.clone()
+        };
+        assert_eq!(cas.upsert_run_with_attempt(&queued_run).await.unwrap(), 0);
+        let blank_run = StoredRun {
+            run_id: "blank-attempt".into(),
+            session_id: Some("   ".into()),
+            state: "PASSED".into(),
+            attempt_number: 3,
+            ..run_base.clone()
+        };
+        assert_eq!(cas.upsert_run_with_attempt(&blank_run).await.unwrap(), 3);
+
+        // 4 concurrent upsert_run_with_attempt calls on same session assign distinct {1,2,3,4}.
+        let mut attempts_join = tokio::task::JoinSet::new();
+        for i in 0..4 {
+            let cas_c = cas.clone();
+            let base = run_base.clone();
+            attempts_join.spawn(async move {
+                cas_c
+                    .upsert_run_with_attempt(&StoredRun {
+                        run_id: format!("conc-{i}"),
+                        session_id: Some("sess-conc".into()),
+                        state: "FAILED".into(),
+                        attempt_number: 0,
+                        ..base
+                    })
+                    .await
+                    .unwrap()
+            });
+        }
+        let mut assigned = Vec::new();
+        while let Some(res) = attempts_join.join_next().await {
+            assigned.push(res.unwrap());
+        }
+        assigned.sort_unstable();
+        assert_eq!(assigned, vec![1, 2, 3, 4]);
+
+        // Re-upsert of existing run preserves its assigned attempt_number and created_at.
+        let orig_conc0 = cas.get_run("conc-0").await.unwrap().unwrap();
+        let orig_ts: i64 =
+            sqlx::query_scalar("SELECT created_at FROM runs WHERE run_id = 'conc-0'")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        let reassigned = cas
+            .upsert_run_with_attempt(&StoredRun {
+                state: "PASSED".into(),
+                attempt_number: 0,
+                ..orig_conc0.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reassigned, orig_conc0.attempt_number);
+        let after_ts: i64 =
+            sqlx::query_scalar("SELECT created_at FROM runs WHERE run_id = 'conc-0'")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        assert_eq!(after_ts, orig_ts);
+
+        // Keyset paging collects all live hashes across multiple pages (page_size = 2).
+        let mut expected_live = HashSet::new();
+        for i in 0..5 {
+            let log_h = cas
+                .put_blob(format!("paged-cache-{i}").as_bytes())
+                .await
+                .unwrap();
+            expected_live.insert(log_h.strip_prefix("sha256:").unwrap().to_string());
+            cas.put_action_cache(&ActionCacheEntry {
+                action_key: format!("pk-{i}"),
+                exit_code: 0,
+                raw_log_cas_hash: log_h,
+                distilled_json: None,
+                duration_ms: 1,
+                outputs: vec![],
+            })
+            .await
+            .unwrap();
+
+            let r_h = cas
+                .put_blob(format!("paged-run-{i}").as_bytes())
+                .await
+                .unwrap();
+            expected_live.insert(r_h.strip_prefix("sha256:").unwrap().to_string());
+            cas.upsert_run(&StoredRun {
+                run_id: format!("paged-r-{i}"),
+                provenance_cas_hash: r_h,
+                ..run_base.clone()
+            })
+            .await
+            .unwrap();
+        }
+        let mut tx = cas.pool.begin().await.unwrap();
+        let paged_live = gc_collect_live_hashes_paged(&mut tx, 2).await.unwrap();
+        tx.commit().await.unwrap();
+        for h in &expected_live {
+            assert!(paged_live.contains(h), "missing paged hash {h}");
+        }
+
+        // runs_max_age_secs prunes old terminal runs while keeping old QUEUED/RUNNING and fresh runs.
+        for (id, state, age_ms) in [
+            ("old-passed", "PASSED", 10_000i64),
+            ("old-queued", "QUEUED", 10_000i64),
+            ("old-running", "RUNNING", 10_000i64),
+        ] {
+            cas.upsert_run(&StoredRun {
+                run_id: id.into(),
+                state: state.into(),
+                ..run_base.clone()
+            })
+            .await
+            .unwrap();
+            sqlx::query("UPDATE runs SET created_at = ? WHERE run_id = ?")
+                .bind((unix_now_ms() as i64) - age_ms)
+                .bind(id)
+                .execute(&cas.pool)
+                .await
+                .unwrap();
+        }
+
+        // Stale `.tmp.` pruning deletes aged `.tmp.`, preserves fresh `.tmp.` and non-tmp dotfiles.
+        let shard = cas.objects_dir.join("00");
+        std::fs::create_dir_all(&shard).unwrap();
+        let stale_tmp = shard.join(".deadbeef.tmp.1.1");
+        let fresh_tmp = shard.join(".feedface.tmp.1.2");
+        let dot_keep = shard.join(".keep-marker");
+        std::fs::write(&stale_tmp, b"stale-tmp-bytes").unwrap();
+        std::fs::write(&fresh_tmp, b"fresh-tmp-bytes").unwrap();
+        std::fs::write(&dot_keep, b"dot-keep").unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        let gc_stats = cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 60,
+                runs_max_age_secs: Some(5),
+            })
+            .await
+            .unwrap();
+        // old-passed + preserve-ts (created_at = 123456) are both old terminal runs.
+        assert_eq!(gc_stats.removed_runs, 2);
+        assert!(cas.get_run("old-passed").await.unwrap().is_none());
+        assert!(cas.get_run("preserve-ts").await.unwrap().is_none());
+        assert!(cas.get_run("old-queued").await.unwrap().is_some());
+        assert!(cas.get_run("old-running").await.unwrap().is_some());
+        assert!(cas.get_run("paged-r-0").await.unwrap().is_some());
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.exists());
+        assert!(dot_keep.exists());
+        assert_eq!(gc_stats.removed_blobs, 1);
+        assert_eq!(gc_stats.freed_bytes, b"stale-tmp-bytes".len() as u64);
     }
 }
