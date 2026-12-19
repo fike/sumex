@@ -18,14 +18,14 @@ fuzz_target!(|data: &[u8]| {
         _ => DistillerKind::Generic,
     };
     let (stdout, stderr) = rest.split_at(rest.len() / 2);
-    let _ = sumex_distill::distill_output(
-        "fuzz-run",
-        "fuzz-step",
-        &kind,
-        stdout,
-        stderr,
-        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-        None,
-        50,
-    );
+    let _ = sumex_distill::distill_output(&sumex_distill::DistillRequest {
+        run_id: "fuzz-run",
+        step_id: "fuzz-step",
+        kind: &kind,
+        raw_stdout: stdout,
+        raw_stderr: stderr,
+        raw_log_cas_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        workspace_root: None,
+        max_diagnostics: 50,
+    });
 });

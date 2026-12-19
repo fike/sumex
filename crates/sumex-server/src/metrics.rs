@@ -16,6 +16,18 @@ const PATCH_TO_FEEDBACK_BOUNDS: &[f64] = &[
 const COMPRESSION_RATIO_BOUNDS: &[f64] = &[0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0];
 const CONVERGENCE_LOOPS_BOUNDS: &[f64] = &[1.0, 2.0, 3.0, 5.0, 8.0, 13.0];
 
+/// Metrics fields recorded for a single completed pipeline run.
+#[derive(Debug, Clone, Copy)]
+pub struct RunMetricsRecord<'a> {
+    pub state: &'a str,
+    pub patch_to_feedback_ms: u64,
+    pub tokens_saved: u64,
+    pub compute_vcpu_ms: u64,
+    pub exact_hits: u64,
+    pub ast_hits: u64,
+    pub misses: u64,
+}
+
 /// Manages the process-wide OpenTelemetry `SdkMeterProvider` lifecycle and flushes metrics on shutdown.
 pub struct TelemetryGuard {
     provider: SdkMeterProvider,
@@ -208,18 +220,8 @@ impl MetricsRegistry {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_run(
-        &self,
-        state: &str,
-        patch_to_feedback_ms: u64,
-        tokens_saved: u64,
-        compute_vcpu_ms: u64,
-        exact_hits: u64,
-        ast_hits: u64,
-        misses: u64,
-    ) {
-        match state {
+    pub fn record_run(&self, record: &RunMetricsRecord<'_>) {
+        match record.state {
             "PASSED" => {
                 self.runs_passed.fetch_add(1, Ordering::Relaxed);
             }
@@ -238,15 +240,17 @@ impl MetricsRegistry {
             }
         }
         self.cache_hits_exact
-            .fetch_add(exact_hits, Ordering::Relaxed);
-        self.cache_hits_ast.fetch_add(ast_hits, Ordering::Relaxed);
-        self.cache_misses.fetch_add(misses, Ordering::Relaxed);
+            .fetch_add(record.exact_hits, Ordering::Relaxed);
+        self.cache_hits_ast
+            .fetch_add(record.ast_hits, Ordering::Relaxed);
+        self.cache_misses
+            .fetch_add(record.misses, Ordering::Relaxed);
         self.tokens_saved_total
-            .fetch_add(tokens_saved, Ordering::Relaxed);
+            .fetch_add(record.tokens_saved, Ordering::Relaxed);
         self.compute_vcpu_ms_total
-            .fetch_add(compute_vcpu_ms, Ordering::Relaxed);
+            .fetch_add(record.compute_vcpu_ms, Ordering::Relaxed);
         self.patch_to_feedback_ms
-            .observe(patch_to_feedback_ms as f64);
+            .observe(record.patch_to_feedback_ms as f64);
     }
 
     pub fn record_compression_ratio(&self, ratio: f64) {
@@ -591,10 +595,42 @@ mod tests {
         );
 
         let reg = MetricsRegistry::new();
-        reg.record_run("PASSED", 25, 150, 40, 1, 0, 1);
-        reg.record_run("FAILED", 1500, 300, 100, 0, 1, 2);
-        reg.record_run("BLOCKED_BY_POLICY", 120_000, 0, 0, 0, 0, 0);
-        reg.record_run("CANCELLED", 5, 0, 0, 0, 0, 0);
+        reg.record_run(&RunMetricsRecord {
+            state: "PASSED",
+            patch_to_feedback_ms: 25,
+            tokens_saved: 150,
+            compute_vcpu_ms: 40,
+            exact_hits: 1,
+            ast_hits: 0,
+            misses: 1,
+        });
+        reg.record_run(&RunMetricsRecord {
+            state: "FAILED",
+            patch_to_feedback_ms: 1500,
+            tokens_saved: 300,
+            compute_vcpu_ms: 100,
+            exact_hits: 0,
+            ast_hits: 1,
+            misses: 2,
+        });
+        reg.record_run(&RunMetricsRecord {
+            state: "BLOCKED_BY_POLICY",
+            patch_to_feedback_ms: 120_000,
+            tokens_saved: 0,
+            compute_vcpu_ms: 0,
+            exact_hits: 0,
+            ast_hits: 0,
+            misses: 0,
+        });
+        reg.record_run(&RunMetricsRecord {
+            state: "CANCELLED",
+            patch_to_feedback_ms: 5,
+            tokens_saved: 0,
+            compute_vcpu_ms: 0,
+            exact_hits: 0,
+            ast_hits: 0,
+            misses: 0,
+        });
         reg.record_compression_ratio(0.85);
         reg.record_compression_ratio(0.95);
         reg.record_convergence_loops(2);

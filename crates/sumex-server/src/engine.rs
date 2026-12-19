@@ -12,11 +12,13 @@ use sumex_core::{
     ActionCacheEntry, CachePolicy, CasStore, FileDelta, QueueItemStatus, QueuedPatch,
     SpeculativeMergeQueue, Stage, StoredRun, VirtualWorkspace,
 };
-use sumex_distill::{DistilledDiagnostics, EvalClient, EvalVerdict, distill_output};
+use sumex_distill::{
+    DistillRequest, DistilledDiagnostics, EvalClient, EvalVerdict, distill_output,
+};
 use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::{
-    AuditActor, AuditLog, PolicyDecision, PolicyEngine, PolicyEvaluation, PolicyFileDelta,
-    PolicyFileOp, SecretVault, build_slsa_provenance,
+    AuditActor, AuditLog, AuditRecord, PolicyDecision, PolicyEngine, PolicyEvaluation,
+    PolicyFileDelta, PolicyFileOp, SecretVault, SlsaProvenanceInput, build_slsa_provenance,
 };
 use sumex_runner::{SandboxRunner, StepDispatchContext};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -1241,16 +1243,16 @@ impl SumexEngine {
                         let diag_ws =
                             sumex_runner::resolve_contained_workdir(&ws_root, &step.workdir)
                                 .unwrap_or_else(|_| ws_root.clone());
-                        let mut diag = distill_output(
-                            &run_id_c,
-                            &step.id,
-                            &step.distiller,
-                            &clean_stdout,
-                            &clean_stderr,
-                            &raw_log_hash,
-                            Some(&diag_ws),
-                            10,
-                        );
+                        let mut diag = distill_output(&DistillRequest {
+                            run_id: &run_id_c,
+                            step_id: &step.id,
+                            kind: &step.distiller,
+                            raw_stdout: &clean_stdout,
+                            raw_stderr: &clean_stderr,
+                            raw_log_cas_hash: &raw_log_hash,
+                            workspace_root: Some(&diag_ws),
+                            max_diagnostics: 10,
+                        });
                         let trimmed_wd = step.workdir.trim();
                         diag.workdir =
                             (!trimmed_wd.is_empty() && trimmed_wd != "." && trimmed_wd != "./")
@@ -1565,32 +1567,32 @@ impl SumexEngine {
             .iter()
             .map(|s| (s.step_id.clone(), s.raw_log_cas_hash.clone()))
             .collect();
-        let slsa = build_slsa_provenance(
+        let slsa = build_slsa_provenance(&SlsaProvenanceInput {
             run_id,
-            &sub.repo_id,
-            &sub.base_commit,
+            repo_id: &sub.repo_id,
+            base_commit: &sub.base_commit,
             virtual_tree_hash,
-            self.runner.backend_name(),
-            &sub.actor,
-            &step_hashes,
-            now,
-        );
+            runner_backend: self.runner.backend_name(),
+            actor: &sub.actor,
+            step_log_hashes: &step_hashes,
+            finished_on_unix_ms: now,
+        });
         let slsa_bytes = serde_json::to_vec(&slsa)?;
         let provenance_cas_hash = self.cas.put_blob(&slsa_bytes).await?;
 
         let mut audit = self.audit_log.lock().await;
-        audit.append(
-            now,
-            sub.actor.clone(),
-            run_id.to_string(),
-            sub.repo_id.clone(),
-            sub.base_commit.clone(),
-            virtual_tree_hash.to_string(),
-            run_state.to_string(),
-            format!("{:?}", policy_eval.decision).to_uppercase(),
-            format!("{:?}", policy_eval.risk_level).to_uppercase(),
-            provenance_cas_hash.clone(),
-        )?;
+        audit.append(AuditRecord {
+            timestamp_unix_ms: now,
+            actor: sub.actor.clone(),
+            run_id: run_id.to_string(),
+            repo_id: sub.repo_id.clone(),
+            base_commit: sub.base_commit.clone(),
+            virtual_tree_hash: virtual_tree_hash.to_string(),
+            run_state: run_state.to_string(),
+            policy_decision: format!("{:?}", policy_eval.decision).to_uppercase(),
+            risk_level: format!("{:?}", policy_eval.risk_level).to_uppercase(),
+            provenance_cas_hash: provenance_cas_hash.clone(),
+        })?;
 
         Ok(provenance_cas_hash)
     }
@@ -1634,15 +1636,15 @@ impl SumexEngine {
 
         self.patch_to_feedback_hist
             .record(result.patch_to_feedback_ms as f64, &[]);
-        self.metrics.record_run(
-            &result.state,
-            result.patch_to_feedback_ms,
+        self.metrics.record_run(&crate::metrics::RunMetricsRecord {
+            state: &result.state,
+            patch_to_feedback_ms: result.patch_to_feedback_ms,
             tokens_saved,
             compute_vcpu_ms,
-            cache_hits_exact,
-            cache_hits_ast,
-            cache_misses,
-        );
+            exact_hits: cache_hits_exact,
+            ast_hits: cache_hits_ast,
+            misses: cache_misses,
+        });
         for diag in &result.diagnostics {
             self.metrics
                 .record_compression_ratio(diag.compression.compression_ratio);

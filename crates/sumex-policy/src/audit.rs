@@ -112,6 +112,21 @@ fn read_bounded_line(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// Record of fields appended to the hash-chained audit log.
+#[derive(Debug, Clone)]
+pub struct AuditRecord {
+    pub timestamp_unix_ms: u64,
+    pub actor: AuditActor,
+    pub run_id: String,
+    pub repo_id: String,
+    pub base_commit: String,
+    pub virtual_tree_hash: String,
+    pub run_state: String,
+    pub policy_decision: String,
+    pub risk_level: String,
+    pub provenance_cas_hash: String,
+}
+
 impl AuditLog {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -137,20 +152,19 @@ impl AuditLog {
         Ok(Self { path })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn append(
-        &mut self,
-        timestamp_unix_ms: u64,
-        actor: AuditActor,
-        run_id: String,
-        repo_id: String,
-        base_commit: String,
-        virtual_tree_hash: String,
-        run_state: String,
-        policy_decision: String,
-        risk_level: String,
-        provenance_cas_hash: String,
-    ) -> std::io::Result<AuditEntry> {
+    pub fn append(&mut self, record: AuditRecord) -> std::io::Result<AuditEntry> {
+        let AuditRecord {
+            timestamp_unix_ms,
+            actor,
+            run_id,
+            repo_id,
+            base_commit,
+            virtual_tree_hash,
+            run_state,
+            policy_decision,
+            risk_level,
+            provenance_cas_hash,
+        } = record;
         let (mut file, _) = open_or_create_audit_file(&self.path, sync_parent_dir)?;
         file.lock()?;
 
@@ -376,18 +390,18 @@ mod tests {
         let _guard = RemoveOnDrop(PathBuf::from(&rel_name));
         let mut log = AuditLog::open(&rel_name).unwrap();
         let entry = log
-            .append(
-                1000,
-                sample_actor(),
-                "run_rel".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:tree".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:prov".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 1000,
+                actor: sample_actor(),
+                run_id: "run_rel".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:tree".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:prov".into(),
+            })
             .unwrap();
         assert_eq!(entry.seq, 1);
         assert_eq!(AuditLog::verify_chain_at(&rel_name).unwrap(), (true, 1));
@@ -402,32 +416,32 @@ mod tests {
         let mut log2 = AuditLog::open(&path).unwrap();
 
         let e1 = log1
-            .append(
-                100,
-                sample_actor(),
-                "r1".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:1".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p1".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 100,
+                actor: sample_actor(),
+                run_id: "r1".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:1".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p1".into(),
+            })
             .unwrap();
         let e2 = log2
-            .append(
-                200,
-                sample_actor(),
-                "r2".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:2".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p2".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 200,
+                actor: sample_actor(),
+                run_id: "r2".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:2".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p2".into(),
+            })
             .unwrap();
         assert_eq!(e1.seq, 1);
         assert_eq!(e2.seq, 2);
@@ -440,18 +454,18 @@ mod tests {
                     let mut handle = AuditLog::open(&p).unwrap();
                     for i in 0..5 {
                         handle
-                            .append(
-                                300 + (t * 10 + i) as u64,
-                                sample_actor(),
-                                format!("r_{t}_{i}"),
-                                "repo".into(),
-                                "HEAD".into(),
-                                "sha256:t".into(),
-                                "PASSED".into(),
-                                "AUTO_MERGE".into(),
-                                "LOW".into(),
-                                "sha256:pt".into(),
-                            )
+                            .append(AuditRecord {
+                                timestamp_unix_ms: 300 + (t * 10 + i) as u64,
+                                actor: sample_actor(),
+                                run_id: format!("r_{t}_{i}"),
+                                repo_id: "repo".into(),
+                                base_commit: "HEAD".into(),
+                                virtual_tree_hash: "sha256:t".into(),
+                                run_state: "PASSED".into(),
+                                policy_decision: "AUTO_MERGE".into(),
+                                risk_level: "LOW".into(),
+                                provenance_cas_hash: "sha256:pt".into(),
+                            })
                             .unwrap();
                     }
                 });
@@ -467,18 +481,18 @@ mod tests {
         let path = dir.join("audit.jsonl");
         let mut log = AuditLog::open(&path).unwrap();
         let e1 = log
-            .append(
-                100,
-                sample_actor(),
-                "r1".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:1".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p1".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 100,
+                actor: sample_actor(),
+                run_id: "r1".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:1".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p1".into(),
+            })
             .unwrap();
 
         // Non-UTF-8 bytes appended after valid line must NOT silently return Ok((true, 1))
@@ -488,18 +502,18 @@ mod tests {
         assert!(AuditLog::verify_chain_at(&path).is_err());
 
         // Appending onto tampered file must fail closed
-        let err = log.append(
-            200,
-            sample_actor(),
-            "r2".into(),
-            "repo".into(),
-            "HEAD".into(),
-            "sha256:2".into(),
-            "PASSED".into(),
-            "AUTO_MERGE".into(),
-            "LOW".into(),
-            "sha256:p2".into(),
-        );
+        let err = log.append(AuditRecord {
+            timestamp_unix_ms: 200,
+            actor: sample_actor(),
+            run_id: "r2".into(),
+            repo_id: "repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:2".into(),
+            run_state: "PASSED".into(),
+            policy_decision: "AUTO_MERGE".into(),
+            risk_level: "LOW".into(),
+            provenance_cas_hash: "sha256:p2".into(),
+        });
         assert!(err.is_err());
 
         // Non-contiguous seq (seq=1 -> seq=3 with recomputed valid hashes) must fail verification
@@ -534,18 +548,18 @@ mod tests {
 
         // Tampered append on invalid JSON also fails closed
         assert!(
-            log.append(
-                300,
-                sample_actor(),
-                "r3".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:3".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p3".into(),
-            )
+            log.append(AuditRecord {
+                timestamp_unix_ms: 300,
+                actor: sample_actor(),
+                run_id: "r3".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:3".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p3".into(),
+            })
             .is_err()
         );
     }
@@ -558,18 +572,18 @@ mod tests {
         // 1. Opening a tampered valid-UTF-8 audit log must fail closed with InvalidData.
         {
             let mut log = AuditLog::open(&path).unwrap();
-            log.append(
-                100,
-                sample_actor(),
-                "r1".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:1".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p1".into(),
-            )
+            log.append(AuditRecord {
+                timestamp_unix_ms: 100,
+                actor: sample_actor(),
+                run_id: "r1".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:1".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p1".into(),
+            })
             .unwrap();
         }
         let orig_text = std::fs::read_to_string(&path).unwrap();
@@ -584,35 +598,35 @@ mod tests {
         std::fs::write(&no_nl_path, orig_text.trim_end_matches('\n')).unwrap();
         let mut no_nl_log = AuditLog::open(&no_nl_path).unwrap();
         no_nl_log
-            .append(
-                200,
-                sample_actor(),
-                "r2".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:2".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p2".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 200,
+                actor: sample_actor(),
+                run_id: "r2".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:2".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p2".into(),
+            })
             .unwrap();
         assert_eq!(AuditLog::verify_chain_at(&no_nl_path).unwrap(), (true, 2));
 
         let mut nl_log = AuditLog::open(&path).unwrap();
         nl_log
-            .append(
-                200,
-                sample_actor(),
-                "r2".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:2".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p2".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 200,
+                actor: sample_actor(),
+                run_id: "r2".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:2".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p2".into(),
+            })
             .unwrap();
         let nl_raw = std::fs::read_to_string(&path).unwrap();
         assert!(!nl_raw.contains("\n\n"));
@@ -623,18 +637,18 @@ mod tests {
         std::fs::write(&empty_path, b"").unwrap();
         let mut empty_log = AuditLog::open(&empty_path).unwrap();
         empty_log
-            .append(
-                100,
-                sample_actor(),
-                "r_empty".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:e".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:pe".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 100,
+                actor: sample_actor(),
+                run_id: "r_empty".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:e".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:pe".into(),
+            })
             .unwrap();
         let empty_raw = std::fs::read_to_string(&empty_path).unwrap();
         assert!(!empty_raw.starts_with('\n'));
@@ -734,18 +748,18 @@ mod tests {
         assert_eq!(log.verify_chain_with_anchor(None).unwrap(), (true, 0));
 
         let entry = log
-            .append(
-                1000,
-                sample_actor(),
-                "r1".into(),
-                "repo".into(),
-                "HEAD".into(),
-                "sha256:1".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:p1".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 1000,
+                actor: sample_actor(),
+                run_id: "r1".into(),
+                repo_id: "repo".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:1".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:p1".into(),
+            })
             .unwrap();
         let head = log.head_hash().unwrap();
         assert_eq!(head, entry.entry_hash);

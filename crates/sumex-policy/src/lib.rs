@@ -2,9 +2,9 @@ pub mod audit;
 pub mod secrets;
 pub mod slsa;
 
-pub use audit::{AuditActor, AuditEntry, AuditLog};
+pub use audit::{AuditActor, AuditEntry, AuditLog, AuditRecord};
 pub use secrets::{SecretString, SecretVault};
-pub use slsa::{SlsaStatement, build_slsa_provenance};
+pub use slsa::{SlsaProvenanceInput, SlsaStatement, build_slsa_provenance};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -103,13 +103,6 @@ impl Default for PolicyEngine {
     }
 }
 
-pub(crate) fn compile_static_regex(pat: &str) -> Regex {
-    match Regex::new(pat) {
-        Ok(re) => re,
-        Err(err) => panic!("invalid static regex '{pat}': {err}"),
-    }
-}
-
 impl PolicyEngine {
     /// Two-stage Governance & Guardrails:
     /// - Stage 1 (Pre-PR): Secret leak blocking, Trust Separation (`.sumex/` edits), Test Integrity Delta.
@@ -131,21 +124,23 @@ impl PolicyEngine {
             static SECRET_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
                 vec![
                     (
-                        compile_static_regex(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+                        sumex_diff::compile_static_regex!(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
                         "SECRET_LEAK_AWS_KEY",
                     ),
                     (
-                        compile_static_regex(r"(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}"),
+                        sumex_diff::compile_static_regex!(
+                            r"(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}"
+                        ),
                         "SECRET_LEAK_GITHUB_TOKEN",
                     ),
                     (
-                        compile_static_regex(
+                        sumex_diff::compile_static_regex!(
                             r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
                         ),
                         "SECRET_LEAK_PRIVATE_KEY",
                     ),
                     (
-                        compile_static_regex(
+                        sumex_diff::compile_static_regex!(
                             r"(?:(?:^|[^A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36})",
                         ),
                         "SECRET_LEAK_API_KEY",
@@ -196,27 +191,27 @@ impl PolicyEngine {
         // 3. Test Integrity Delta (anti-Reward Hacking)
         if self.detect_reward_hacking {
             static ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(
+                sumex_diff::compile_static_regex!(
                     r"(?:\b(?:debug_)?assert\w*\s*!|\bassert(?:\.\w+\s*\(|\s+[^;\n]+|\s*\()|\bexpect\(|\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
                 )
             });
             static RUST_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(
+                sumex_diff::compile_static_regex!(
                     r"(?:\b(?:debug_)?assert\w*\s*!|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
                 )
             });
             static TRIVIAL_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(
+                sumex_diff::compile_static_regex!(
                     r"(?:\b(?:debug_)?assert\s*!\s*\(\s*true\s*(?:,|\))|\b(?:debug_)?assert_eq\s*!\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|0\s*,\s*0|1\s*,\s*1)\s*(?:,|\))|\bassert\s+True\b|\bexpect\(\s*true\s*\)\s*\.to(?:Be|Equal)\(\s*true\s*\))",
                 )
             });
             static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(
+                sumex_diff::compile_static_regex!(
                     r"(?:#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*!?\s*\[\s*cfg_attr\s*\([^\]\n]*\b(?:allow|expect|ignore)\b|#\s*\[\s*ignore\b)",
                 )
             });
             static COMMENT_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(
+                sumex_diff::compile_static_regex!(
                     r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*(?:ruff:\s*)?noqa|#\s*type:\s*ignore|//\s*nolint)",
                 )
             });
@@ -277,7 +272,7 @@ impl PolicyEngine {
             });
             let touches_test_file = signals.non_deleted_paths.iter().any(|p| is_test_path(p));
             static INLINE_TEST_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(
+                sumex_diff::compile_static_regex!(
                     r"(?m)^\s*(#\[test\]|#\[tokio::test\]|func Test|def test_|it\(|test\()",
                 )
             });
@@ -1333,45 +1328,45 @@ mod tests {
             session_id: Some("sess_1".into()),
             origin_ref: Some("issue#42".into()),
         };
-        let slsa = build_slsa_provenance(
-            "run_1",
-            "sumex",
-            "HEAD",
-            "sha256:abcd",
-            "firecracker_snapshot",
-            &actor,
-            &[("check".into(), "sha256:1234".into())],
-            1700000000000,
-        );
+        let slsa = build_slsa_provenance(&SlsaProvenanceInput {
+            run_id: "run_1",
+            repo_id: "sumex",
+            base_commit: "HEAD",
+            virtual_tree_hash: "sha256:abcd",
+            runner_backend: "firecracker_snapshot",
+            actor: &actor,
+            step_log_hashes: &[("check".into(), "sha256:1234".into())],
+            finished_on_unix_ms: 1700000000000,
+        });
         assert_eq!(slsa.predicate_type, "https://slsa.dev/provenance/v1");
 
         let e1 = log
-            .append(
-                1700000000000,
-                actor.clone(),
-                "run_1".into(),
-                "sumex".into(),
-                "HEAD".into(),
-                "sha256:abcd".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:prov1".into(),
-            )
+            .append(AuditRecord {
+                timestamp_unix_ms: 1700000000000,
+                actor: actor.clone(),
+                run_id: "run_1".into(),
+                repo_id: "sumex".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:abcd".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:prov1".into(),
+            })
             .unwrap();
         let e2 = log
-            .append(
-                1700000001000,
+            .append(AuditRecord {
+                timestamp_unix_ms: 1700000001000,
                 actor,
-                "run_2".into(),
-                "sumex".into(),
-                "HEAD".into(),
-                "sha256:efgh".into(),
-                "PASSED".into(),
-                "AUTO_MERGE".into(),
-                "LOW".into(),
-                "sha256:prov2".into(),
-            )
+                run_id: "run_2".into(),
+                repo_id: "sumex".into(),
+                base_commit: "HEAD".into(),
+                virtual_tree_hash: "sha256:efgh".into(),
+                run_state: "PASSED".into(),
+                policy_decision: "AUTO_MERGE".into(),
+                risk_level: "LOW".into(),
+                provenance_cas_hash: "sha256:prov2".into(),
+            })
             .unwrap();
 
         assert_eq!(e1.seq, 1);

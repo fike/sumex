@@ -230,6 +230,21 @@ pub fn visit_diff_header_lines(diff: &str, mut f: impl FnMut(&str, bool) -> Cont
     }
 }
 
+/// Compiles a compile-time-known `regex::Regex` pattern without `unwrap`/`expect`.
+/// Callers must depend on the `regex` crate.
+#[macro_export]
+macro_rules! compile_static_regex {
+    ($pat:expr $(,)?) => {{
+        let pat: &str = $pat;
+        match ::regex::Regex::new(pat) {
+            ::core::result::Result::Ok(re) => re,
+            ::core::result::Result::Err(err) => {
+                ::core::panic!("invalid static regex '{pat}': {err}")
+            }
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

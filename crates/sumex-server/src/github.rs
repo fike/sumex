@@ -4022,93 +4022,16 @@ async fn load_planned_steps_for_commit(
 /// Strips ANSI CSI (`ESC[...` / C1 `0x9B`), OSC/DCS/APC/PM/SOS (`ESC]...` etc.), and 3-byte charset sequences,
 /// bounding unterminated escapes so trailing log content is never swallowed. Normalizes CRLF to LF.
 pub fn strip_ansi_codes(input: &str) -> String {
-    const MAX_CSI_CHARS: usize = 128;
-    const MAX_STR_CHARS: usize = 512;
-
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    while let Some(&ch) = chars.get(i) {
-        if ch == '\x1b' {
-            match chars.get(i + 1).copied() {
-                Some('[') => {
-                    let mut j = i + 2;
-                    let mut found_end = None;
-                    let limit = (i + 2 + MAX_CSI_CHARS).min(chars.len());
-                    while let Some(&c) = chars.get(j)
-                        && j < limit
-                    {
-                        if ('@'..='~').contains(&c) {
-                            found_end = Some(j + 1);
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if let Some(end) = found_end {
-                        i = end;
-                    } else {
-                        i += 2;
-                    }
-                }
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    let mut j = i + 2;
-                    let mut found_end = None;
-                    let limit = (i + 2 + MAX_STR_CHARS).min(chars.len());
-                    while let Some(&c) = chars.get(j)
-                        && j < limit
-                    {
-                        if c == '\x07' {
-                            found_end = Some(j + 1);
-                            break;
-                        }
-                        if c == '\x1b' && chars.get(j + 1).copied() == Some('\\') {
-                            found_end = Some(j + 2);
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if let Some(end) = found_end {
-                        i = end;
-                    } else {
-                        i += 2;
-                    }
-                }
-                Some('(' | ')' | '*' | '+' | '#' | '%') => {
-                    i = (i + 3).min(chars.len());
-                }
-                Some(_) => {
-                    i += 2;
-                }
-                None => {
-                    i += 1;
-                }
-            }
-        } else if ch == '\u{009B}' {
-            let mut j = i + 1;
-            let mut found_end = None;
-            let limit = (i + 1 + MAX_CSI_CHARS).min(chars.len());
-            while let Some(&c) = chars.get(j)
-                && j < limit
-            {
-                if ('@'..='~').contains(&c) {
-                    found_end = Some(j + 1);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = found_end {
-                i = end;
-            } else {
-                i += 1;
-            }
-        } else if ch == '\r' {
-            if chars.get(i + 1).copied() != Some('\n') {
+    let stripped = sumex_distill::strip_ansi(input);
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek().copied() != Some('\n') {
                 out.push('\n');
             }
-            i += 1;
         } else {
             out.push(ch);
-            i += 1;
         }
     }
     out

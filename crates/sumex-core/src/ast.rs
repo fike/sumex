@@ -77,7 +77,12 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
         }
         AstLanguage::TypeScript | AstLanguage::Tsx => {
             let scope = TsScope::default();
-            collect_ts_public(root, bytes, "", &scope, &mut signatures, &mut needs_exact);
+            let mut collector = TsCollector {
+                src: bytes,
+                out: &mut signatures,
+                needs_exact: &mut needs_exact,
+            };
+            collector.collect_public(root, "", &scope);
         }
     }
     ExtractedApi {
@@ -990,114 +995,312 @@ fn contains_any_identifier_in(node: Node<'_>, src: &[u8], names: &HashSet<String
         .any(|c| contains_any_identifier_in(c, src, names))
 }
 
-fn collect_ts_public(
-    node: Node<'_>,
-    src: &[u8],
-    prefix: &str,
-    outer_scope: &TsScope,
-    out: &mut Vec<String>,
-    needs_exact: &mut bool,
-) {
-    let scope = outer_scope.extend_from_block(node, src);
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "ambient_declaration" {
-            if has_ts_local_ref_before(child, src, &scope, usize::MAX) {
-                *needs_exact = true;
-            }
-            out.push(apply_ts_prefix(
-                prefix,
-                &strip_trailing_semi(&node_code(child, src)),
-            ));
-            continue;
-        }
-        if child.kind() != "export_statement" {
-            continue;
-        }
-        let export_decos: Vec<Node<'_>> = {
-            let mut dcursor = child.walk();
-            child
-                .children(&mut dcursor)
-                .filter(|c| c.kind() == "decorator")
-                .collect()
-        };
-        let is_default = has_token_child(child, "default");
-        let export_kw = if is_default {
-            "export default"
-        } else {
-            "export"
-        };
+struct TsCollector<'a> {
+    src: &'a [u8],
+    out: &'a mut Vec<String>,
+    needs_exact: &'a mut bool,
+}
 
-        if has_token_child(child, "=") {
-            *needs_exact = true;
-            out.push(apply_ts_prefix(
-                prefix,
-                &strip_trailing_semi(&node_code(child, src)),
-            ));
-        } else if let Some(decl) = child.child_by_field_name("declaration") {
-            collect_ts_exported_decl(
-                decl,
-                src,
-                prefix,
-                export_kw,
-                &export_decos,
-                &scope,
-                out,
-                needs_exact,
-            );
-        } else if let Some(val) = child.child_by_field_name("value") {
-            let inner = unwrap_parens(val);
-            match inner.kind() {
-                "arrow_function" | "function_expression" | "generator_function" => {
-                    if inner.child_by_field_name("return_type").is_none() {
-                        *needs_exact = true;
-                    }
-                    if let Some(body) = inner.child_by_field_name("body") {
-                        if has_ts_local_ref_before(child, src, &scope, body.start_byte()) {
-                            *needs_exact = true;
+impl TsCollector<'_> {
+    fn collect_public(&mut self, node: Node<'_>, prefix: &str, outer_scope: &TsScope) {
+        let src = self.src;
+        let scope = outer_scope.extend_from_block(node, src);
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "ambient_declaration" {
+                if has_ts_local_ref_before(child, src, &scope, usize::MAX) {
+                    *self.needs_exact = true;
+                }
+                self.out.push(apply_ts_prefix(
+                    prefix,
+                    &strip_trailing_semi(&node_code(child, src)),
+                ));
+                continue;
+            }
+            if child.kind() != "export_statement" {
+                continue;
+            }
+            let export_decos: Vec<Node<'_>> = {
+                let mut dcursor = child.walk();
+                child
+                    .children(&mut dcursor)
+                    .filter(|c| c.kind() == "decorator")
+                    .collect()
+            };
+            let is_default = has_token_child(child, "default");
+            let export_kw = if is_default {
+                "export default"
+            } else {
+                "export"
+            };
+
+            if has_token_child(child, "=") {
+                *self.needs_exact = true;
+                self.out.push(apply_ts_prefix(
+                    prefix,
+                    &strip_trailing_semi(&node_code(child, src)),
+                ));
+            } else if let Some(decl) = child.child_by_field_name("declaration") {
+                self.collect_exported_decl(decl, prefix, export_kw, &export_decos, &scope);
+            } else if let Some(val) = child.child_by_field_name("value") {
+                let inner = unwrap_parens(val);
+                match inner.kind() {
+                    "arrow_function" | "function_expression" | "generator_function" => {
+                        if inner.child_by_field_name("return_type").is_none() {
+                            *self.needs_exact = true;
                         }
-                        let sig = signature_before_node(child, src, body);
-                        out.push(apply_ts_prefix(prefix, &sig));
-                    } else {
-                        out.push(apply_ts_prefix(
+                        if let Some(body) = inner.child_by_field_name("body") {
+                            if has_ts_local_ref_before(child, src, &scope, body.start_byte()) {
+                                *self.needs_exact = true;
+                            }
+                            let sig = signature_before_node(child, src, body);
+                            self.out.push(apply_ts_prefix(prefix, &sig));
+                        } else {
+                            self.out.push(apply_ts_prefix(
+                                prefix,
+                                &strip_trailing_semi(&node_code(child, src)),
+                            ));
+                        }
+                    }
+                    "class" => {
+                        self.collect_class(inner, prefix, export_kw, &export_decos, &scope);
+                    }
+                    _ => {
+                        if inner.kind() != "identifier"
+                            || scope.all_names.contains(&node_code(inner, src))
+                        {
+                            *self.needs_exact = true;
+                        }
+                        self.out.push(apply_ts_prefix(
                             prefix,
                             &strip_trailing_semi(&node_code(child, src)),
                         ));
                     }
                 }
-                "class" => collect_ts_class(
-                    inner,
-                    src,
+            } else {
+                // Re-exports and export clauses: `export { ... }`, `export { ... } from ...`, `export * from ...`, etc.
+                if child.child_by_field_name("source").is_none()
+                    && export_clause_references_local(child, src, &scope.all_names)
+                {
+                    *self.needs_exact = true;
+                }
+                self.out.push(apply_ts_prefix(
                     prefix,
-                    export_kw,
-                    &export_decos,
-                    &scope,
-                    out,
-                    needs_exact,
-                ),
-                _ => {
-                    if inner.kind() != "identifier"
-                        || scope.all_names.contains(&node_code(inner, src))
-                    {
-                        *needs_exact = true;
+                    &strip_trailing_semi(&node_code(child, src)),
+                ));
+            }
+        }
+    }
+
+    fn collect_exported_decl(
+        &mut self,
+        decl: Node<'_>,
+        prefix: &str,
+        export_kw: &str,
+        export_decos: &[Node<'_>],
+        scope: &TsScope,
+    ) {
+        let src = self.src;
+        match decl.kind() {
+            "function_declaration" | "generator_function_declaration" => {
+                if decl.child_by_field_name("return_type").is_none() {
+                    *self.needs_exact = true;
+                }
+                let stop_byte = decl
+                    .child_by_field_name("body")
+                    .map_or(usize::MAX, |b| b.start_byte());
+                if has_ts_local_ref_before(decl, src, scope, stop_byte) {
+                    *self.needs_exact = true;
+                }
+                let sig = signature_without_body(decl, src, "statement_block");
+                self.out
+                    .push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
+            }
+            "function_signature"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "enum_declaration"
+            | "ambient_declaration" => {
+                if has_ts_local_ref_before(decl, src, scope, usize::MAX) {
+                    *self.needs_exact = true;
+                }
+                let sig = strip_trailing_semi(&node_code(decl, src));
+                self.out
+                    .push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
+            }
+            "import_alias" => {
+                if let Some(target) = decl.named_child(1)
+                    && leftmost_identifier(target, src)
+                        .is_some_and(|id| scope.all_names.contains(&id))
+                {
+                    *self.needs_exact = true;
+                }
+                let sig = strip_trailing_semi(&node_code(decl, src));
+                self.out
+                    .push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                self.collect_class(decl, prefix, export_kw, export_decos, scope);
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                let kw = decl
+                    .child(0)
+                    .map(|c| node_code(c, src))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "const".to_string());
+                let mut dcursor = decl.walk();
+                for item in decl.children(&mut dcursor) {
+                    if item.kind() == "variable_declarator" {
+                        let type_node = item.child_by_field_name("type");
+                        if let Some(val) = item.child_by_field_name("value") {
+                            let inner = unwrap_parens(val);
+                            if matches!(
+                                inner.kind(),
+                                "arrow_function" | "function_expression" | "generator_function"
+                            ) {
+                                if type_node.is_none()
+                                    && inner.child_by_field_name("return_type").is_none()
+                                {
+                                    *self.needs_exact = true;
+                                }
+                                let stop_byte = inner
+                                    .child_by_field_name("body")
+                                    .map_or(usize::MAX, |b| b.start_byte());
+                                if has_ts_local_ref_before(item, src, scope, stop_byte) {
+                                    *self.needs_exact = true;
+                                }
+                            } else if type_node
+                                .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
+                            {
+                                *self.needs_exact = true;
+                            }
+                        } else if type_node
+                            .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
+                        {
+                            *self.needs_exact = true;
+                        }
+                        let sig = extract_ts_declarator(item, src);
+                        self.out
+                            .push(apply_ts_prefix(prefix, &format!("{export_kw} {kw} {sig}")));
                     }
-                    out.push(apply_ts_prefix(
-                        prefix,
-                        &strip_trailing_semi(&node_code(child, src)),
-                    ));
                 }
             }
-        } else {
-            // Re-exports and export clauses: `export { ... }`, `export { ... } from ...`, `export * from ...`, etc.
-            if child.child_by_field_name("source").is_none()
-                && export_clause_references_local(child, src, &scope.all_names)
-            {
-                *needs_exact = true;
+            "internal_module" | "module" => {
+                if let Some(body) = decl.child_by_field_name("body") {
+                    let header = signature_without_body(decl, src, "statement_block");
+                    let full_header = apply_ts_prefix(prefix, &format!("{export_kw} {header}"));
+                    self.out.push(full_header.clone());
+                    self.collect_public(body, &full_header, scope);
+                } else {
+                    let sig = strip_trailing_semi(&node_code(decl, src));
+                    self.out
+                        .push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
+                }
             }
-            out.push(apply_ts_prefix(
-                prefix,
-                &strip_trailing_semi(&node_code(child, src)),
-            ));
+            _ => {}
+        }
+    }
+
+    fn collect_class(
+        &mut self,
+        class_node: Node<'_>,
+        prefix: &str,
+        export_kw: &str,
+        export_decos: &[Node<'_>],
+        scope: &TsScope,
+    ) {
+        let src = self.src;
+        let body_opt = class_node.child_by_field_name("body");
+        let stop_byte = body_opt.map_or(usize::MAX, |b| b.start_byte());
+        if has_ts_local_ref_before(class_node, src, scope, stop_byte) {
+            *self.needs_exact = true;
+        }
+        let header = signature_without_body(class_node, src, "class_body");
+        let full_header = apply_ts_prefix(
+            prefix,
+            &prepend_ts_decos(export_decos, &format!("{export_kw} {header}"), src),
+        );
+        self.out.push(full_header.clone());
+
+        let Some(body) = body_opt else {
+            return;
+        };
+        let mut pending_decos = Vec::new();
+        let mut cursor = body.walk();
+        for member in body.children(&mut cursor) {
+            if is_comment_kind(member.kind()) {
+                continue;
+            }
+            if member.kind() == "decorator" {
+                pending_decos.push(member);
+                continue;
+            }
+            let decs = std::mem::take(&mut pending_decos);
+            if is_private_ts_member(member, src) {
+                continue;
+            }
+            match member.kind() {
+                "method_definition" => {
+                    let is_ctor = is_ts_constructor(member, src);
+                    let is_setter = has_token_child(member, "set");
+                    if !is_ctor && !is_setter && member.child_by_field_name("return_type").is_none()
+                    {
+                        *self.needs_exact = true;
+                    }
+                    let mstop = member
+                        .child_by_field_name("body")
+                        .map_or(usize::MAX, |b| b.start_byte());
+                    if has_ts_local_ref_before(member, src, scope, mstop) {
+                        *self.needs_exact = true;
+                    }
+                    let sig = prepend_ts_decos(
+                        &decs,
+                        &signature_without_body(member, src, "statement_block"),
+                        src,
+                    );
+                    self.out.push(format!("{full_header} :: {sig}"));
+                }
+                "abstract_method_signature" | "method_signature" | "index_signature" => {
+                    if has_ts_local_ref_before(member, src, scope, usize::MAX) {
+                        *self.needs_exact = true;
+                    }
+                    let sig =
+                        prepend_ts_decos(&decs, &strip_trailing_semi(&node_code(member, src)), src);
+                    self.out.push(format!("{full_header} :: {sig}"));
+                }
+                "public_field_definition" => {
+                    let has_type = member.child_by_field_name("type").is_some();
+                    if let Some(val) = member.child_by_field_name("value") {
+                        let inner = unwrap_parens(val);
+                        if matches!(
+                            inner.kind(),
+                            "arrow_function" | "function_expression" | "generator_function"
+                        ) {
+                            if !has_type && inner.child_by_field_name("return_type").is_none() {
+                                *self.needs_exact = true;
+                            }
+                            let fstop = inner
+                                .child_by_field_name("body")
+                                .map_or(usize::MAX, |b| b.start_byte());
+                            if has_ts_local_ref_before(member, src, scope, fstop) {
+                                *self.needs_exact = true;
+                            }
+                        } else if !has_type && !is_ts_simple_literal(inner) {
+                            *self.needs_exact = true;
+                        } else if let Some(type_node) = member.child_by_field_name("type")
+                            && has_ts_local_ref_before(type_node, src, scope, usize::MAX)
+                        {
+                            *self.needs_exact = true;
+                        }
+                    } else if has_ts_local_ref_before(member, src, scope, usize::MAX) {
+                        *self.needs_exact = true;
+                    }
+                    let sig =
+                        prepend_ts_decos(&decs, &extract_ts_field_signature(member, src), src);
+                    self.out.push(format!("{full_header} :: {sig}"));
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -1125,223 +1328,6 @@ fn export_clause_references_local(
         }
     }
     false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_ts_exported_decl(
-    decl: Node<'_>,
-    src: &[u8],
-    prefix: &str,
-    export_kw: &str,
-    export_decos: &[Node<'_>],
-    scope: &TsScope,
-    out: &mut Vec<String>,
-    needs_exact: &mut bool,
-) {
-    match decl.kind() {
-        "function_declaration" | "generator_function_declaration" => {
-            if decl.child_by_field_name("return_type").is_none() {
-                *needs_exact = true;
-            }
-            let stop_byte = decl
-                .child_by_field_name("body")
-                .map_or(usize::MAX, |b| b.start_byte());
-            if has_ts_local_ref_before(decl, src, scope, stop_byte) {
-                *needs_exact = true;
-            }
-            let sig = signature_without_body(decl, src, "statement_block");
-            out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
-        }
-        "function_signature"
-        | "interface_declaration"
-        | "type_alias_declaration"
-        | "enum_declaration"
-        | "ambient_declaration" => {
-            if has_ts_local_ref_before(decl, src, scope, usize::MAX) {
-                *needs_exact = true;
-            }
-            let sig = strip_trailing_semi(&node_code(decl, src));
-            out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
-        }
-        "import_alias" => {
-            if let Some(target) = decl.named_child(1)
-                && leftmost_identifier(target, src).is_some_and(|id| scope.all_names.contains(&id))
-            {
-                *needs_exact = true;
-            }
-            let sig = strip_trailing_semi(&node_code(decl, src));
-            out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
-        }
-        "class_declaration" | "abstract_class_declaration" => {
-            collect_ts_class(
-                decl,
-                src,
-                prefix,
-                export_kw,
-                export_decos,
-                scope,
-                out,
-                needs_exact,
-            );
-        }
-        "lexical_declaration" | "variable_declaration" => {
-            let kw = decl
-                .child(0)
-                .map(|c| node_code(c, src))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "const".to_string());
-            let mut dcursor = decl.walk();
-            for item in decl.children(&mut dcursor) {
-                if item.kind() == "variable_declarator" {
-                    let type_node = item.child_by_field_name("type");
-                    if let Some(val) = item.child_by_field_name("value") {
-                        let inner = unwrap_parens(val);
-                        if matches!(
-                            inner.kind(),
-                            "arrow_function" | "function_expression" | "generator_function"
-                        ) {
-                            if type_node.is_none()
-                                && inner.child_by_field_name("return_type").is_none()
-                            {
-                                *needs_exact = true;
-                            }
-                            let stop_byte = inner
-                                .child_by_field_name("body")
-                                .map_or(usize::MAX, |b| b.start_byte());
-                            if has_ts_local_ref_before(item, src, scope, stop_byte) {
-                                *needs_exact = true;
-                            }
-                        } else if type_node
-                            .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
-                        {
-                            *needs_exact = true;
-                        }
-                    } else if type_node
-                        .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
-                    {
-                        *needs_exact = true;
-                    }
-                    let sig = extract_ts_declarator(item, src);
-                    out.push(apply_ts_prefix(prefix, &format!("{export_kw} {kw} {sig}")));
-                }
-            }
-        }
-        "internal_module" | "module" => {
-            if let Some(body) = decl.child_by_field_name("body") {
-                let header = signature_without_body(decl, src, "statement_block");
-                let full_header = apply_ts_prefix(prefix, &format!("{export_kw} {header}"));
-                out.push(full_header.clone());
-                collect_ts_public(body, src, &full_header, scope, out, needs_exact);
-            } else {
-                let sig = strip_trailing_semi(&node_code(decl, src));
-                out.push(apply_ts_prefix(prefix, &format!("{export_kw} {sig}")));
-            }
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_ts_class(
-    class_node: Node<'_>,
-    src: &[u8],
-    prefix: &str,
-    export_kw: &str,
-    export_decos: &[Node<'_>],
-    scope: &TsScope,
-    out: &mut Vec<String>,
-    needs_exact: &mut bool,
-) {
-    let body_opt = class_node.child_by_field_name("body");
-    let stop_byte = body_opt.map_or(usize::MAX, |b| b.start_byte());
-    if has_ts_local_ref_before(class_node, src, scope, stop_byte) {
-        *needs_exact = true;
-    }
-    let header = signature_without_body(class_node, src, "class_body");
-    let full_header = apply_ts_prefix(
-        prefix,
-        &prepend_ts_decos(export_decos, &format!("{export_kw} {header}"), src),
-    );
-    out.push(full_header.clone());
-
-    let Some(body) = body_opt else {
-        return;
-    };
-    let mut pending_decos = Vec::new();
-    let mut cursor = body.walk();
-    for member in body.children(&mut cursor) {
-        if is_comment_kind(member.kind()) {
-            continue;
-        }
-        if member.kind() == "decorator" {
-            pending_decos.push(member);
-            continue;
-        }
-        let decs = std::mem::take(&mut pending_decos);
-        if is_private_ts_member(member, src) {
-            continue;
-        }
-        match member.kind() {
-            "method_definition" => {
-                let is_ctor = is_ts_constructor(member, src);
-                let is_setter = has_token_child(member, "set");
-                if !is_ctor && !is_setter && member.child_by_field_name("return_type").is_none() {
-                    *needs_exact = true;
-                }
-                let mstop = member
-                    .child_by_field_name("body")
-                    .map_or(usize::MAX, |b| b.start_byte());
-                if has_ts_local_ref_before(member, src, scope, mstop) {
-                    *needs_exact = true;
-                }
-                let sig = prepend_ts_decos(
-                    &decs,
-                    &signature_without_body(member, src, "statement_block"),
-                    src,
-                );
-                out.push(format!("{full_header} :: {sig}"));
-            }
-            "abstract_method_signature" | "method_signature" | "index_signature" => {
-                if has_ts_local_ref_before(member, src, scope, usize::MAX) {
-                    *needs_exact = true;
-                }
-                let sig =
-                    prepend_ts_decos(&decs, &strip_trailing_semi(&node_code(member, src)), src);
-                out.push(format!("{full_header} :: {sig}"));
-            }
-            "public_field_definition" => {
-                let has_type = member.child_by_field_name("type").is_some();
-                if let Some(val) = member.child_by_field_name("value") {
-                    let inner = unwrap_parens(val);
-                    if matches!(
-                        inner.kind(),
-                        "arrow_function" | "function_expression" | "generator_function"
-                    ) {
-                        if !has_type && inner.child_by_field_name("return_type").is_none() {
-                            *needs_exact = true;
-                        }
-                        let fstop = inner
-                            .child_by_field_name("body")
-                            .map_or(usize::MAX, |b| b.start_byte());
-                        if has_ts_local_ref_before(member, src, scope, fstop) {
-                            *needs_exact = true;
-                        }
-                    } else if !has_type && !is_ts_simple_literal(inner) {
-                        *needs_exact = true;
-                    } else if let Some(type_node) = member.child_by_field_name("type")
-                        && has_ts_local_ref_before(type_node, src, scope, usize::MAX)
-                    {
-                        *needs_exact = true;
-                    }
-                } else if has_ts_local_ref_before(member, src, scope, usize::MAX) {
-                    *needs_exact = true;
-                }
-                let sig = prepend_ts_decos(&decs, &extract_ts_field_signature(member, src), src);
-                out.push(format!("{full_header} :: {sig}"));
-            }
-            _ => {}
-        }
-    }
 }
 
 fn prepend_ts_decos(decos: &[Node<'_>], item_sig: &str, src: &[u8]) -> String {

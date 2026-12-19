@@ -86,17 +86,30 @@ fn format_rfc3339_utc_ms(unix_ms: u64) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_slsa_provenance(
-    run_id: &str,
-    repo_id: &str,
-    base_commit: &str,
-    virtual_tree_hash: &str,
-    runner_backend: &str,
-    actor: &AuditActor,
-    step_log_hashes: &[(String, String)],
-    finished_on_unix_ms: u64,
-) -> SlsaStatement {
+/// Input parameters for constructing a SLSA v1.0 provenance statement.
+#[derive(Debug, Clone, Copy)]
+pub struct SlsaProvenanceInput<'a> {
+    pub run_id: &'a str,
+    pub repo_id: &'a str,
+    pub base_commit: &'a str,
+    pub virtual_tree_hash: &'a str,
+    pub runner_backend: &'a str,
+    pub actor: &'a AuditActor,
+    pub step_log_hashes: &'a [(String, String)],
+    pub finished_on_unix_ms: u64,
+}
+
+pub fn build_slsa_provenance(input: &SlsaProvenanceInput<'_>) -> SlsaStatement {
+    let SlsaProvenanceInput {
+        run_id,
+        repo_id,
+        base_commit,
+        virtual_tree_hash,
+        runner_backend,
+        actor,
+        step_log_hashes,
+        finished_on_unix_ms,
+    } = *input;
     let hex_digest = virtual_tree_hash
         .strip_prefix("sha256:")
         .unwrap_or(virtual_tree_hash)
@@ -169,16 +182,16 @@ mod tests {
             session_id: None,
             origin_ref: None,
         };
-        let slsa = build_slsa_provenance(
-            "run_42",
-            "acme/repo",
-            "abc123",
-            "sha256:deadbeef",
-            "overlay",
-            &actor,
-            &[("test".into(), "sha256:cafe".into())],
-            1_700_000_000_123,
-        );
+        let slsa = build_slsa_provenance(&SlsaProvenanceInput {
+            run_id: "run_42",
+            repo_id: "acme/repo",
+            base_commit: "abc123",
+            virtual_tree_hash: "sha256:deadbeef",
+            runner_backend: "overlay",
+            actor: &actor,
+            step_log_hashes: &[("test".into(), "sha256:cafe".into())],
+            finished_on_unix_ms: 1_700_000_000_123,
+        });
 
         assert_eq!(
             slsa.predicate.run_details.metadata.finished_on,

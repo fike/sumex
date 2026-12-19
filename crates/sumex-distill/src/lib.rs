@@ -102,18 +102,31 @@ fn cap_diagnostic_fields(diag: &mut DistilledDiagnostic) {
     }
 }
 
+/// Request parameters for distilling raw step output into structured diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct DistillRequest<'a> {
+    pub run_id: &'a str,
+    pub step_id: &'a str,
+    pub kind: &'a DistillerKind,
+    pub raw_stdout: &'a [u8],
+    pub raw_stderr: &'a [u8],
+    pub raw_log_cas_hash: &'a str,
+    pub workspace_root: Option<&'a Path>,
+    pub max_diagnostics: usize,
+}
+
 /// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics.
-#[allow(clippy::too_many_arguments)]
-pub fn distill_output(
-    run_id: &str,
-    step_id: &str,
-    kind: &DistillerKind,
-    raw_stdout: &[u8],
-    raw_stderr: &[u8],
-    raw_log_cas_hash: &str,
-    workspace_root: Option<&Path>,
-    max_diagnostics: usize,
-) -> DistilledDiagnostics {
+pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
+    let DistillRequest {
+        run_id,
+        step_id,
+        kind,
+        raw_stdout,
+        raw_stderr,
+        raw_log_cas_hash,
+        workspace_root,
+        max_diagnostics,
+    } = *req;
     let raw_bytes = raw_stdout.len() + raw_stderr.len();
     let stdout_str = strip_ansi(&String::from_utf8_lossy(raw_stdout));
     let stderr_str = strip_ansi(&String::from_utf8_lossy(raw_stderr));
@@ -344,21 +357,15 @@ fn parse_cargo_json(stdout: &str, workspace_root: Option<&Path>) -> Vec<Distille
     diags
 }
 
-fn compile_static_regex(pat: &str) -> Regex {
-    match Regex::new(pat) {
-        Ok(re) => re,
-        Err(err) => panic!("invalid static regex '{pat}': {err}"),
-    }
-}
-
 fn parse_rustc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
     use std::sync::LazyLock;
     static ERR_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"(?m)^error(?:\[(E\d+)\])?: (.+)$"));
-    static NEXT_BLOCK_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"(?m)^(?:error|warning)(?:\[[^\]]+\])?:"));
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"(?m)^error(?:\[(E\d+)\])?: (.+)$"));
+    static NEXT_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(r"(?m)^(?:error|warning)(?:\[[^\]]+\])?:")
+    });
     static LOC_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"-->\s+([^:\n]+):(\d+):(\d+)"));
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"-->\s+([^:\n]+):(\d+):(\d+)"));
     let mut diags = Vec::new();
 
     for cap in ERR_RE.captures_iter(text) {
@@ -410,10 +417,10 @@ fn parse_rustc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledD
 fn parse_tsc_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
     use std::sync::LazyLock;
     static CLASSIC_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(r"^([^\s(]+)\((\d+),(\d+)\):\s+error\s+(TS\d+):\s+(.+)$")
+        sumex_diff::compile_static_regex!(r"^([^\s(]+)\((\d+),(\d+)\):\s+error\s+(TS\d+):\s+(.+)$")
     });
     static PRETTY_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(r"^([^\s:]+):(\d+):(\d+)\s+-\s+error\s+(TS\d+):\s+(.+)$")
+        sumex_diff::compile_static_regex!(r"^([^\s:]+):(\d+):(\d+)\s+-\s+error\s+(TS\d+):\s+(.+)$")
     });
     let mut diags = Vec::new();
     for line in text.lines() {
@@ -503,18 +510,23 @@ fn parse_pytest_text(text: &str, workspace_root: Option<&Path>) -> Vec<Distilled
 
     let lines: Vec<&str> = text.lines().collect();
     static PYTEST_FRAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(
+        sumex_diff::compile_static_regex!(
             r"^([^\s:]+\.py):(\d+):\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure))(?::\s*(.+))?$",
         )
     });
     static PY_LINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(r"^([^\s:]+\.pyi?):(\d+)(?::(\d+))?:\s*([A-Z]+\d+|error):?\s+(.+)$")
+        sumex_diff::compile_static_regex!(
+            r"^([^\s:]+\.pyi?):(\d+)(?::(\d+))?:\s*([A-Z]+\d+|error):?\s+(.+)$"
+        )
     });
     static TRACEBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(r#"^File "([^"]+\.py)", line (\d+)(?:, in ([A-Za-z0-9_<>.]+))?"#)
+        sumex_diff::compile_static_regex!(
+            r#"^File "([^"]+\.py)", line (\d+)(?:, in ([A-Za-z0-9_<>.]+))?"#
+        )
     });
-    static EXC_LINE_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^[A-Za-z_][A-Za-z0-9_.]*(?::(?:\s.*|$))?$"));
+    static EXC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(r"^[A-Za-z_][A-Za-z0-9_.]*(?::(?:\s.*|$))?$")
+    });
     let pytest_frame_re = &*PYTEST_FRAME_RE;
     let py_lint_re = &*PY_LINT_RE;
     let traceback_re = &*TRACEBACK_RE;
@@ -649,15 +661,15 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
     use std::sync::LazyLock;
 
     static RUN_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^===\s+(?:RUN|CONT|NAME)\s+(\S+)"));
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^===\s+(?:RUN|CONT|NAME)\s+(\S+)"));
     static PAUSE_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^===\s+PAUSE\s+(\S+)"));
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^===\s+PAUSE\s+(\S+)"));
     static PASS_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^---\s+(?:PASS|SKIP):\s+(\S+)"));
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^---\s+(?:PASS|SKIP):\s+(\S+)"));
     static FAIL_RE: LazyLock<Regex> =
-        LazyLock::new(|| compile_static_regex(r"^---\s+FAIL:\s+(\S+)"));
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^---\s+FAIL:\s+(\S+)"));
     static GO_LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(r"^[ \t]*(?:\./)?([^\s:]+\.go):(\d+)(?::(\d+))?:\s*(.+)$")
+        sumex_diff::compile_static_regex!(r"^[ \t]*(?:\./)?([^\s:]+\.go):(\d+)(?::(\d+))?:\s*(.+)$")
     });
     let run_re = &*RUN_RE;
     let pause_re = &*PAUSE_RE;
@@ -810,7 +822,9 @@ fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiag
 fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<DistilledDiagnostic> {
     use std::sync::LazyLock;
     static GENERIC_RE: LazyLock<Regex> = LazyLock::new(|| {
-        compile_static_regex(r"(?m)^([^\s:]+):(\d+)(?::(\d+))?:\s*(?:error|ERROR|FAILED):\s*(.+)$")
+        sumex_diff::compile_static_regex!(
+            r"(?m)^([^\s:]+):(\d+)(?::(\d+))?:\s*(?:error|ERROR|FAILED):\s*(.+)$"
+        )
     });
     let mut diags = Vec::new();
     for cap in GENERIC_RE.captures_iter(text) {
@@ -1875,7 +1889,7 @@ fn extract_snippet(
     })
 }
 
-fn strip_ansi(input: &str) -> String {
+pub fn strip_ansi(input: &str) -> String {
     const MAX_CSI_SEQ_LEN: usize = 128;
     const MAX_OSC_SEQ_LEN: usize = 512;
 
@@ -1947,7 +1961,7 @@ fn strip_ansi(input: &str) -> String {
                     chars = lookahead;
                 }
             }
-            Some('(' | ')' | '*' | '+') => {
+            Some('(' | ')' | '*' | '+' | '#' | '%') => {
                 chars.next();
                 if matches!(chars.peek(), Some(' '..='~')) {
                     chars.next();
@@ -1978,16 +1992,16 @@ mod tests {
             "error[E0308]: mismatched types\n  --> src/lib.rs:42:10\n   |\n42 |     \"bad\"\n   |     ^^^^^ expected `u32`, found `&str`\n",
         );
 
-        let report = distill_output(
-            "run_1",
-            "check",
-            &DistillerKind::Auto,
-            b"",
-            noisy.as_bytes(),
-            "sha256:abc",
-            None,
-            10,
-        );
+        let report = distill_output(&DistillRequest {
+            run_id: "run_1",
+            step_id: "check",
+            kind: &DistillerKind::Auto,
+            raw_stdout: b"",
+            raw_stderr: noisy.as_bytes(),
+            raw_log_cas_hash: "sha256:abc",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
         assert_eq!(report.diagnostics[0].file.as_deref(), Some("src/lib.rs"));
@@ -2023,31 +2037,31 @@ mod tests {
         })
         .to_string();
 
-        let report = distill_output(
-            "run_c",
-            "check",
-            &DistillerKind::Cargo,
-            cargo_json.as_bytes(),
-            b"",
-            "sha256:111",
-            Some(dir.path()),
-            10,
-        );
+        let report = distill_output(&DistillRequest {
+            run_id: "run_c",
+            step_id: "check",
+            kind: &DistillerKind::Cargo,
+            raw_stdout: cargo_json.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:111",
+            workspace_root: Some(dir.path()),
+            max_diagnostics: 10,
+        });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
         assert_eq!(report.diagnostics[0].hint.as_deref(), Some("return a u32"));
         assert!(report.diagnostics[0].ast_context.is_some());
 
-        let generic_rep = distill_output(
-            "run_g",
-            "lint",
-            &DistillerKind::Generic,
-            b"app/index.py:10:4: error: undefined name 'foo'\n",
-            b"",
-            "sha256:222",
-            None,
-            10,
-        );
+        let generic_rep = distill_output(&DistillRequest {
+            run_id: "run_g",
+            step_id: "lint",
+            kind: &DistillerKind::Generic,
+            raw_stdout: b"app/index.py:10:4: error: undefined name 'foo'\n",
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:222",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(generic_rep.diagnostics.len(), 1);
         assert_eq!(
             generic_rep.diagnostics[0].file.as_deref(),
@@ -2055,16 +2069,16 @@ mod tests {
         );
         assert_eq!(generic_rep.diagnostics[0].line, Some(10));
 
-        let fallback = distill_output(
-            "run_f",
-            "run",
-            &DistillerKind::Generic,
-            b"",
-            b"fatal: unexpected crash\n",
-            "sha256:333",
-            None,
-            10,
-        );
+        let fallback = distill_output(&DistillRequest {
+            run_id: "run_f",
+            step_id: "run",
+            kind: &DistillerKind::Generic,
+            raw_stdout: b"",
+            raw_stderr: b"fatal: unexpected crash\n",
+            raw_log_cas_hash: "sha256:333",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(fallback.diagnostics.len(), 1);
         assert!(fallback.diagnostics[0].message.contains("unexpected crash"));
     }
@@ -2073,16 +2087,16 @@ mod tests {
     fn distills_tsc_type_error() {
         let raw =
             "src/app.ts(14,7): error TS2322: Type 'string' is not assignable to type 'number'.\n";
-        let report = distill_output(
-            "run_2",
-            "typecheck",
-            &DistillerKind::Tsc,
-            raw.as_bytes(),
-            b"",
-            "sha256:def",
-            None,
-            10,
-        );
+        let report = distill_output(&DistillRequest {
+            run_id: "run_2",
+            step_id: "typecheck",
+            kind: &DistillerKind::Tsc,
+            raw_stdout: raw.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:def",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("TS2322"));
         assert_eq!(report.diagnostics[0].file.as_deref(), Some("src/app.ts"));
@@ -2119,16 +2133,16 @@ mod tests {
              pkg/unused.py:1:8: F401 'sys' imported but unused\n",
         );
 
-        let py_rep = distill_output(
-            "run_py",
-            "pytest",
-            &DistillerKind::Pytest,
-            noisy_py.as_bytes(),
-            b"",
-            "sha256:py",
-            Some(dir.path()),
-            10,
-        );
+        let py_rep = distill_output(&DistillRequest {
+            run_id: "run_py",
+            step_id: "pytest",
+            kind: &DistillerKind::Pytest,
+            raw_stdout: noisy_py.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:py",
+            workspace_root: Some(dir.path()),
+            max_diagnostics: 10,
+        });
         assert_eq!(py_rep.diagnostics.len(), 2);
         assert_eq!(
             py_rep.diagnostics[0].file.as_deref(),
@@ -2151,16 +2165,16 @@ mod tests {
                       === RUN   TestCalc\n    calc_test.go:4: expected 5, got 4\n\
                       --- FAIL: TestCalc (0.01s)\n\
                       pkg/calc_test.go:4:10: undefined: helperFn\n";
-        let go_rep = distill_output(
-            "run_go",
-            "gate",
-            &DistillerKind::Go,
-            go_log.as_bytes(),
-            b"",
-            "sha256:go",
-            Some(dir.path()),
-            10,
-        );
+        let go_rep = distill_output(&DistillRequest {
+            run_id: "run_go",
+            step_id: "gate",
+            kind: &DistillerKind::Go,
+            raw_stdout: go_log.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:go",
+            workspace_root: Some(dir.path()),
+            max_diagnostics: 10,
+        });
         assert_eq!(go_rep.diagnostics.len(), 2);
         assert_eq!(go_rep.diagnostics[0].category, "test_failure");
         assert_eq!(
@@ -2175,16 +2189,16 @@ mod tests {
         assert!(go_rep.diagnostics[1].ast_context.is_some());
 
         // Auto distiller detects Go without explicit distiller override
-        let auto_go = distill_output(
-            "run_auto_go",
-            "go",
-            &DistillerKind::Auto,
-            b"pkg/main.go:9:2: syntax error: unexpected newline\n",
-            b"",
-            "sha256:ago",
-            None,
-            10,
-        );
+        let auto_go = distill_output(&DistillRequest {
+            run_id: "run_auto_go",
+            step_id: "go",
+            kind: &DistillerKind::Auto,
+            raw_stdout: b"pkg/main.go:9:2: syntax error: unexpected newline\n",
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:ago",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(auto_go.diagnostics.len(), 1);
         assert_eq!(auto_go.diagnostics[0].category, "compile_error");
     }
@@ -2247,16 +2261,16 @@ mod tests {
                 }
             })
             .to_string();
-            let rep = distill_output(
-                "run_leak",
-                "check",
-                &DistillerKind::Cargo,
-                cargo_json.as_bytes(),
-                b"",
-                "sha256:000",
-                Some(&ws),
-                10,
-            );
+            let rep = distill_output(&DistillRequest {
+                run_id: "run_leak",
+                step_id: "check",
+                kind: &DistillerKind::Cargo,
+                raw_stdout: cargo_json.as_bytes(),
+                raw_stderr: b"",
+                raw_log_cas_hash: "sha256:000",
+                workspace_root: Some(&ws),
+                max_diagnostics: 10,
+            });
             assert_eq!(rep.diagnostics.len(), 1);
             assert!(rep.diagnostics[0].ast_context.is_none());
         }
@@ -2277,16 +2291,16 @@ mod tests {
         let padding = "x".repeat(298);
         let log_utf8 =
             format!("error[E0308]: mismatched types\n{padding}🦀\n  --> src/lib.rs:10:5\n");
-        let rep_utf8 = distill_output(
-            "run_utf8",
-            "check",
-            &DistillerKind::Cargo,
-            b"",
-            log_utf8.as_bytes(),
-            "sha256:u",
-            None,
-            10,
-        );
+        let rep_utf8 = distill_output(&DistillRequest {
+            run_id: "run_utf8",
+            step_id: "check",
+            kind: &DistillerKind::Cargo,
+            raw_stdout: b"",
+            raw_stderr: log_utf8.as_bytes(),
+            raw_log_cas_hash: "sha256:u",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep_utf8.diagnostics.len(), 1);
         assert_eq!(rep_utf8.diagnostics[0].code.as_deref(), Some("E0308"));
         assert_eq!(rep_utf8.diagnostics[0].file, None);
@@ -2298,16 +2312,16 @@ warning: unused variable\n\
   --> src/warn.rs:3:9\n\
 error[E0425]: cannot find value `x`\n\
   --> src/main.rs:12:5\n";
-        let rep_scoped = distill_output(
-            "run_scoped",
-            "check",
-            &DistillerKind::Cargo,
-            b"",
-            log_scoped.as_bytes(),
-            "sha256:s",
-            None,
-            10,
-        );
+        let rep_scoped = distill_output(&DistillRequest {
+            run_id: "run_scoped",
+            step_id: "check",
+            kind: &DistillerKind::Cargo,
+            raw_stdout: b"",
+            raw_stderr: log_scoped.as_bytes(),
+            raw_log_cas_hash: "sha256:s",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep_scoped.diagnostics.len(), 2);
         assert_eq!(rep_scoped.diagnostics[0].file, None);
         assert_eq!(rep_scoped.diagnostics[0].line, None);
@@ -2352,16 +2366,16 @@ error[E0425]: cannot find value `x`\n\
             }
         });
         let json_stream = format!("{real_msg}\n{abort_msg}\n{compile_msg}\n");
-        let rep_json = distill_output(
-            "run_json_noise",
-            "check",
-            &DistillerKind::Cargo,
-            json_stream.as_bytes(),
-            b"",
-            "sha256:jn",
-            None,
-            10,
-        );
+        let rep_json = distill_output(&DistillRequest {
+            run_id: "run_json_noise",
+            step_id: "check",
+            kind: &DistillerKind::Cargo,
+            raw_stdout: json_stream.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:jn",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep_json.diagnostics.len(), 1);
         assert_eq!(rep_json.diagnostics[0].code.as_deref(), Some("E0425"));
     }
@@ -2371,16 +2385,16 @@ error[E0425]: cannot find value `x`\n\
         let tsc_with_wrapper = "\
 src/app.ts:14:7 - error TS2322: Type 'string' is not assignable to type 'number'.\n\
 error: Command failed with exit code 2\n";
-        let rep_tsc = distill_output(
-            "run_auto_tsc",
-            "typecheck",
-            &DistillerKind::Auto,
-            tsc_with_wrapper.as_bytes(),
-            b"",
-            "sha256:atsc",
-            None,
-            10,
-        );
+        let rep_tsc = distill_output(&DistillRequest {
+            run_id: "run_auto_tsc",
+            step_id: "typecheck",
+            kind: &DistillerKind::Auto,
+            raw_stdout: tsc_with_wrapper.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:atsc",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep_tsc.diagnostics.len(), 1);
         assert_eq!(rep_tsc.diagnostics[0].code.as_deref(), Some("TS2322"));
         assert_eq!(rep_tsc.diagnostics[0].file.as_deref(), Some("src/app.ts"));
@@ -2390,16 +2404,16 @@ error: Command failed with exit code 2\n";
         let pytest_with_wrapper = "\
 tests/test_app.py:8: AssertionError: bad value\n\
 error: Command failed with exit code 1\n";
-        let rep_py = distill_output(
-            "run_auto_py",
-            "test",
-            &DistillerKind::Auto,
-            pytest_with_wrapper.as_bytes(),
-            b"",
-            "sha256:apy",
-            None,
-            10,
-        );
+        let rep_py = distill_output(&DistillRequest {
+            run_id: "run_auto_py",
+            step_id: "test",
+            kind: &DistillerKind::Auto,
+            raw_stdout: pytest_with_wrapper.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:apy",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep_py.diagnostics.len(), 1);
         assert_eq!(
             rep_py.diagnostics[0].file.as_deref(),
@@ -2413,16 +2427,16 @@ error: Command failed with exit code 1\n";
         let go_with_wrapper = "\
 pkg/main.go:12:4: undefined: missingSym\n\
 error: Command failed with exit code 2\n";
-        let rep_go = distill_output(
-            "run_auto_go2",
-            "build",
-            &DistillerKind::Auto,
-            go_with_wrapper.as_bytes(),
-            b"",
-            "sha256:ago2",
-            None,
-            10,
-        );
+        let rep_go = distill_output(&DistillRequest {
+            run_id: "run_auto_go2",
+            step_id: "build",
+            kind: &DistillerKind::Auto,
+            raw_stdout: go_with_wrapper.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:ago2",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep_go.diagnostics.len(), 1);
         assert_eq!(rep_go.diagnostics[0].file.as_deref(), Some("pkg/main.go"));
         assert_eq!(rep_go.diagnostics[0].category, "compile_error");
@@ -2444,16 +2458,16 @@ error: Command failed with exit code 2\n";
             "src/typed.py:19: error: Incompatible return value type (got \"str\", expected \"int\")  [return-value]\n",
         );
 
-        let rep = distill_output(
-            "run_py_fixes",
-            "python",
-            &DistillerKind::Pytest,
-            log.as_bytes(),
-            b"",
-            "sha256:pyf",
-            None,
-            10,
-        );
+        let rep = distill_output(&DistillRequest {
+            run_id: "run_py_fixes",
+            step_id: "python",
+            kind: &DistillerKind::Pytest,
+            raw_stdout: log.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:pyf",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         // Should NOT contain DeprecationWarning or UserWarning, nor echoed source / `~~^~~`.
         assert!(
             !rep.diagnostics
@@ -2502,16 +2516,16 @@ error: Command failed with exit code 2\n";
 pkg/calc_test.go:4:10: undefined: helperFn\n\
 pkg/other.go:7:3: syntax error\n";
 
-        let rep = distill_output(
-            "run_go_fixes",
-            "go-test",
-            &DistillerKind::Go,
-            log.as_bytes(),
-            b"",
-            "sha256:gof",
-            None,
-            10,
-        );
+        let rep = distill_output(&DistillRequest {
+            run_id: "run_go_fixes",
+            step_id: "go-test",
+            kind: &DistillerKind::Go,
+            raw_stdout: log.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:gof",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep.diagnostics.len(), 3, "got: {:?}", rep.diagnostics);
         assert_eq!(rep.diagnostics[0].file.as_deref(), Some("fail_test.go"));
         assert_eq!(rep.diagnostics[0].category, "test_failure");
@@ -2535,16 +2549,16 @@ pkg/other.go:7:3: syntax error\n";
             "src/a.ts(10,2): error TS1005: ';' expected.\n",
             "src/b.ts:22:15 - error TS2345: Argument of type 'number' is not assignable.\n",
         );
-        let tsc_rep = distill_output(
-            "run_tsc_mix",
-            "tsc",
-            &DistillerKind::Tsc,
-            tsc_mixed.as_bytes(),
-            b"",
-            "sha256:tm",
-            None,
-            10,
-        );
+        let tsc_rep = distill_output(&DistillRequest {
+            run_id: "run_tsc_mix",
+            step_id: "tsc",
+            kind: &DistillerKind::Tsc,
+            raw_stdout: tsc_mixed.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:tm",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(tsc_rep.diagnostics.len(), 2);
         assert_eq!(tsc_rep.diagnostics[0].code.as_deref(), Some("TS1005"));
         assert_eq!(tsc_rep.diagnostics[0].file.as_deref(), Some("src/a.ts"));
@@ -2560,16 +2574,16 @@ pkg/other.go:7:3: syntax error\n";
             "    x = a + b\n",
             "        ~~^~~\n",
         );
-        let tb_rep = distill_output(
-            "run_trunc",
-            "pytest",
-            &DistillerKind::Pytest,
-            truncated_tb.as_bytes(),
-            b"",
-            "sha256:tr",
-            None,
-            10,
-        );
+        let tb_rep = distill_output(&DistillRequest {
+            run_id: "run_trunc",
+            step_id: "pytest",
+            kind: &DistillerKind::Pytest,
+            raw_stdout: truncated_tb.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:tr",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(tb_rep.diagnostics.len(), 1);
         assert_eq!(tb_rep.diagnostics[0].message, "Traceback failure");
 
@@ -2586,16 +2600,16 @@ pkg/other.go:7:3: syntax error\n";
             "    b_test.go:25: expected 10\n",
             "--- FAIL: TestB (0.01s)\n",
         );
-        let go_rep = distill_output(
-            "run_go_par",
-            "go",
-            &DistillerKind::Go,
-            go_parallel.as_bytes(),
-            b"",
-            "sha256:gp",
-            None,
-            10,
-        );
+        let go_rep = distill_output(&DistillRequest {
+            run_id: "run_go_par",
+            step_id: "go",
+            kind: &DistillerKind::Go,
+            raw_stdout: go_parallel.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:gp",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(go_rep.diagnostics.len(), 1);
         assert_eq!(go_rep.diagnostics[0].id, "diag_1");
         assert_eq!(go_rep.diagnostics[0].file.as_deref(), Some("b_test.go"));
@@ -2612,16 +2626,16 @@ pkg/other.go:7:3: syntax error\n";
         let clean = strip_ansi(raw);
         assert_eq!(clean, "src/app.ts:14:7 - error TS2322: bad\n");
 
-        let rep = distill_output(
-            "run_ansi",
-            "typecheck",
-            &DistillerKind::Auto,
-            raw.as_bytes(),
-            b"",
-            "sha256:ansi",
-            None,
-            10,
-        );
+        let rep = distill_output(&DistillRequest {
+            run_id: "run_ansi",
+            step_id: "typecheck",
+            kind: &DistillerKind::Auto,
+            raw_stdout: raw.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:ansi",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(rep.diagnostics.len(), 1);
         assert_eq!(rep.diagnostics[0].code.as_deref(), Some("TS2322"));
     }
@@ -2772,16 +2786,16 @@ pkg/other.go:7:3: syntax error\n";
         let with_banner = format!("\x1b[33mScanning workspace...\x1b[0m\n{sarif}\nScan done.\n");
         assert!(is_sarif_payload(with_banner.as_bytes(), b""));
 
-        let rep = distill_output(
-            "run_sarif",
-            "sast",
-            &DistillerKind::Auto,
-            with_banner.as_bytes(),
-            b"",
-            "sha256:sarif",
-            Some(dir.path()),
-            10,
-        );
+        let rep = distill_output(&DistillRequest {
+            run_id: "run_sarif",
+            step_id: "sast",
+            kind: &DistillerKind::Auto,
+            raw_stdout: with_banner.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:sarif",
+            workspace_root: Some(dir.path()),
+            max_diagnostics: 10,
+        });
         assert_eq!(rep.workdir, None);
         let serialized = serde_json::to_string(&rep).unwrap();
         assert!(!serialized.contains("\"workdir\""));
@@ -2844,16 +2858,16 @@ pkg/other.go:7:3: syntax error\n";
             r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"uirapia"}},"results":[]}]}"#;
         assert!(is_sarif_payload(empty_sarif.as_bytes(), b""));
         for kind in [&DistillerKind::Sarif, &DistillerKind::Auto] {
-            let rep = distill_output(
-                "run_clean",
-                "sast",
+            let rep = distill_output(&DistillRequest {
+                run_id: "run_clean",
+                step_id: "sast",
                 kind,
-                empty_sarif.as_bytes(),
-                b"",
-                "sha256:empty",
-                None,
-                10,
-            );
+                raw_stdout: empty_sarif.as_bytes(),
+                raw_stderr: b"",
+                raw_log_cas_hash: "sha256:empty",
+                workspace_root: None,
+                max_diagnostics: 10,
+            });
             assert!(
                 rep.diagnostics.is_empty(),
                 "clean SARIF must not emit fallback error for {kind:?}: {:?}",
@@ -2862,16 +2876,16 @@ pkg/other.go:7:3: syntax error\n";
         }
 
         // Non-SARIF crash text under DistillerKind::Sarif falls back to runtime error.
-        let crash = distill_output(
-            "run_crash",
-            "sast",
-            &DistillerKind::Sarif,
-            b"",
-            b"fatal: scanner crashed\n",
-            "sha256:crash",
-            None,
-            10,
-        );
+        let crash = distill_output(&DistillRequest {
+            run_id: "run_crash",
+            step_id: "sast",
+            kind: &DistillerKind::Sarif,
+            raw_stdout: b"",
+            raw_stderr: b"fatal: scanner crashed\n",
+            raw_log_cas_hash: "sha256:crash",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(crash.diagnostics.len(), 1);
         assert_eq!(crash.diagnostics[0].category, "runtime_error");
 
@@ -2912,16 +2926,16 @@ pkg/other.go:7:3: syntax error\n";
         })
         .to_string();
         let ws = tempfile::tempdir().unwrap();
-        let bad_rep = distill_output(
-            "run_bad_uri",
-            "sast",
-            &DistillerKind::Sarif,
-            bad_sarif.as_bytes(),
-            b"",
-            "sha256:baduri",
-            Some(ws.path()),
-            20,
-        );
+        let bad_rep = distill_output(&DistillRequest {
+            run_id: "run_bad_uri",
+            step_id: "sast",
+            kind: &DistillerKind::Sarif,
+            raw_stdout: bad_sarif.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:baduri",
+            workspace_root: Some(ws.path()),
+            max_diagnostics: 20,
+        });
         assert_eq!(bad_rep.diagnostics.len(), unsafe_uris.len());
         for d in &bad_rep.diagnostics {
             assert_eq!(d.file, None, "unsafe URI leaked as file: {:?}", d);
@@ -3025,16 +3039,16 @@ pkg/other.go:7:3: syntax error\n";
             "    parse_test.go:25: expected 42, got 0\n",
             "--- FAIL: TestParse/a+b:case[0] (0.01s)\n",
         );
-        let go_rep = distill_output(
-            "run_go_subtest",
-            "go",
-            &DistillerKind::Go,
-            go_log.as_bytes(),
-            b"",
-            "sha256:gosub",
-            None,
-            10,
-        );
+        let go_rep = distill_output(&DistillRequest {
+            run_id: "run_go_subtest",
+            step_id: "go",
+            kind: &DistillerKind::Go,
+            raw_stdout: go_log.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:gosub",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(go_rep.diagnostics.len(), 1, "got: {:?}", go_rep.diagnostics);
         assert_eq!(
             go_rep.diagnostics[0].symbol_signature.as_deref(),
@@ -3046,16 +3060,16 @@ pkg/other.go:7:3: syntax error\n";
             "    parse_test.go:12: mismatch\n",
             "--- FAIL: TestParse/x=1 (0.00s)\n",
         );
-        let go_eq_rep = distill_output(
-            "run_go_eq",
-            "go",
-            &DistillerKind::Go,
-            go_eq_fail.as_bytes(),
-            b"",
-            "sha256:goeq",
-            None,
-            10,
-        );
+        let go_eq_rep = distill_output(&DistillRequest {
+            run_id: "run_go_eq",
+            step_id: "go",
+            kind: &DistillerKind::Go,
+            raw_stdout: go_eq_fail.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:goeq",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(go_eq_rep.diagnostics.len(), 1);
         assert_eq!(
             go_eq_rep.diagnostics[0].symbol_signature.as_deref(),
@@ -3121,16 +3135,16 @@ pkg/other.go:7:3: syntax error\n";
             (DistillerKind::Generic, huge.clone()),
         ];
         for (kind, payload) in cases {
-            let rep = distill_output(
-                "run_cap",
-                "step",
-                &kind,
-                payload.as_bytes(),
-                b"",
-                "sha256:cap",
-                None,
-                10,
-            );
+            let rep = distill_output(&DistillRequest {
+                run_id: "run_cap",
+                step_id: "step",
+                kind: &kind,
+                raw_stdout: payload.as_bytes(),
+                raw_stderr: b"",
+                raw_log_cas_hash: "sha256:cap",
+                workspace_root: None,
+                max_diagnostics: 10,
+            });
             assert!(!rep.diagnostics.is_empty(), "kind={kind:?}");
             for d in &rep.diagnostics {
                 assert!(d.message.len() <= MAX_DIAG_MESSAGE_BYTES);
@@ -3199,16 +3213,16 @@ pkg/other.go:7:3: syntax error\n";
             "--- PASS: TestTwo (0.00s)\n",
             "--- FAIL: TestOne (0.01s)\n",
         );
-        let go_rep = distill_output(
-            "run_go_name",
-            "go",
-            &DistillerKind::Go,
-            go_par.as_bytes(),
-            b"",
-            "sha256:goname",
-            None,
-            10,
-        );
+        let go_rep = distill_output(&DistillRequest {
+            run_id: "run_go_name",
+            step_id: "go",
+            kind: &DistillerKind::Go,
+            raw_stdout: go_par.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:goname",
+            workspace_root: None,
+            max_diagnostics: 10,
+        });
         assert_eq!(go_rep.diagnostics.len(), 2, "got: {:?}", go_rep.diagnostics);
         assert_eq!(go_rep.diagnostics[0].file.as_deref(), Some("one_test.go"));
         assert_eq!(
