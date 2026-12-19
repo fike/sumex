@@ -293,10 +293,13 @@ fn normalize_annotation_path(raw: &str, workdir: Option<&str>) -> Option<String>
     Some(clean_path)
 }
 
+const MAX_GIT_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
+
 pub struct GitHubPoller {
     config: GitHubConfig,
     engine: Arc<SumexEngine>,
-    http: reqwest::Client,
+    http: std::result::Result<reqwest::Client, String>,
     etags: RwLock<HashMap<String, String>>,
     seen_shas: RwLock<HashSet<(String, String)>>,
     cursors: RwLock<PollerCursorState>,
@@ -326,14 +329,13 @@ impl GitHubPoller {
         .to_string();
         let http = reqwest::Client::builder()
             .user_agent(SUMEX_GITHUB_USER_AGENT)
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(crate::http_util::DEFAULT_HTTP_CONNECT_TIMEOUT)
+            .timeout(crate::http_util::DEFAULT_HTTP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|err| {
-                warn!(
-                    error = %err,
-                    "failed to configure reqwest client; falling back to default client"
-                );
-                reqwest::Client::new()
+            .map_err(|err| {
+                warn!(error = %err, "failed to configure GitHub reqwest client; requests will fail closed");
+                err.to_string()
             });
         let loaded_cursors = config
             .state_path
@@ -440,7 +442,7 @@ impl GitHubPoller {
             None => {
                 let inst_url = format!("{api_base}/repos/{repo}/installation");
                 let resp = self
-                    .http
+                    .http_client()?
                     .get(&inst_url)
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
@@ -451,13 +453,24 @@ impl GitHubPoller {
                 self.record_rate_limit(resp.status(), resp.headers()).await;
                 if !resp.status().is_success() {
                     let st = resp.status();
-                    let body =
-                        self.sanitize_error(&resp.text().await.unwrap_or_default(), Some(&jwt));
+                    let body = self.sanitize_error(
+                        &crate::http_util::read_capped_text(
+                            resp,
+                            crate::http_util::MAX_ERROR_BODY_BYTES,
+                        )
+                        .await
+                        .unwrap_or_default(),
+                        Some(&jwt),
+                    );
                     anyhow::bail!(
                         "GitHub App installation lookup {inst_url} returned {st}: {body}"
                     );
                 }
-                let val: serde_json::Value = resp.json().await?;
+                let val: serde_json::Value = crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await?;
                 val.get("id")
                     .and_then(|v| v.as_u64())
                     .context("missing installation id in GitHub response")?
@@ -466,7 +479,7 @@ impl GitHubPoller {
 
         let token_url = format!("{api_base}/app/installations/{installation_id}/access_tokens");
         let resp = self
-            .http
+            .http_client()?
             .post(&token_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -477,10 +490,17 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let st = resp.status();
-            let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), Some(&jwt));
+            let body = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                Some(&jwt),
+            );
             anyhow::bail!("GitHub App access_tokens {token_url} returned {st}: {body}");
         }
-        let val: serde_json::Value = resp.json().await?;
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await?;
         let token = val
             .get("token")
             .and_then(|v| v.as_str())
@@ -579,6 +599,12 @@ impl GitHubPoller {
         }))
     }
 
+    fn http_client(&self) -> Result<&reqwest::Client> {
+        self.http
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("GitHub HTTP client unavailable: {err}"))
+    }
+
     fn repo_lock(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.repo_locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(repo.to_string())
@@ -601,8 +627,8 @@ impl GitHubPoller {
         if let Some(app) = &self.config.app_auth {
             let app_id_parsed = app.app_id.parse::<u64>().ok();
             if let Ok(jwt) = build_app_jwt(&app.app_id, &app.private_key_pem, unix_now_ms() / 1000)
-                && let Ok(resp) = self
-                    .http
+                && let Ok(http) = self.http_client()
+                && let Ok(resp) = http
                     .get(format!("{api_base}/app"))
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
@@ -612,7 +638,11 @@ impl GitHubPoller {
             {
                 self.record_rate_limit(resp.status(), resp.headers()).await;
                 if resp.status() == StatusCode::OK
-                    && let Ok(val) = resp.json::<serde_json::Value>().await
+                    && let Ok(val) = crate::http_util::read_capped_json::<serde_json::Value>(
+                        resp,
+                        crate::http_util::MAX_API_RESPONSE_BYTES,
+                    )
+                    .await
                 {
                     let mut logins = Vec::new();
                     if let Some(slug) = val
@@ -640,8 +670,8 @@ impl GitHubPoller {
         }
 
         let tok = token?;
-        if let Ok(resp) = self
-            .http
+        let http = self.http_client().ok()?;
+        if let Ok(resp) = http
             .get(format!("{api_base}/user"))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -651,7 +681,11 @@ impl GitHubPoller {
         {
             self.record_rate_limit(resp.status(), resp.headers()).await;
             if resp.status() == StatusCode::OK
-                && let Ok(val) = resp.json::<serde_json::Value>().await
+                && let Ok(val) = crate::http_util::read_capped_json::<serde_json::Value>(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await
                 && let Some(login) = val
                     .get("login")
                     .and_then(|v| v.as_str())
@@ -731,7 +765,7 @@ impl GitHubPoller {
             self.ensure_rate_limit_ok().await?;
 
             let mut req = self
-                .http
+                .http_client()?
                 .get(&url)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
@@ -765,7 +799,15 @@ impl GitHubPoller {
                 return Ok(PaginatedFetch::NotFound);
             }
             if !status.is_success() {
-                let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), token);
+                let body = self.sanitize_error(
+                    &crate::http_util::read_capped_text(
+                        resp,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                    token,
+                );
                 anyhow::bail!("GitHub API {url} returned {status}: {body}");
             }
 
@@ -777,7 +819,9 @@ impl GitHubPoller {
                     .map(String::from);
             }
             let following = parse_next_link(resp.headers(), &self.config.api_base_url);
-            let page_items: Vec<T> = resp.json().await?;
+            let page_items: Vec<T> =
+                crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                    .await?;
             items.extend(page_items);
             page += 1;
             next_url = following;
@@ -890,8 +934,10 @@ impl GitHubPoller {
             self.config.api_base_url.trim_end_matches('/'),
             repo
         );
-        let mut req = self
-            .http
+        let Ok(http) = self.http_client() else {
+            return "main".to_string();
+        };
+        let mut req = http
             .get(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
@@ -906,7 +952,13 @@ impl GitHubPoller {
         if status != StatusCode::OK {
             return "main".to_string();
         }
-        let Some(branch) = resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+        let Some(branch) = crate::http_util::read_capped_json::<serde_json::Value>(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| {
             v.get("default_branch")
                 .and_then(|b| b.as_str())
                 .map(str::trim)
@@ -934,7 +986,7 @@ impl GitHubPoller {
         );
         let etag_key = format!("branch:{repo}:{branch}");
         let mut req = self
-            .http
+            .http_client()?
             .get(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
@@ -957,7 +1009,12 @@ impl GitHubPoller {
         }
         if !status.is_success() {
             self.etags.write().await.remove(&etag_key);
-            let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), token);
+            let body = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token,
+            );
             anyhow::bail!("GitHub API {url} returned {status}: {body}");
         }
         let response_etag = resp
@@ -966,7 +1023,12 @@ impl GitHubPoller {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
 
-        let info: GhBranchInfo = match resp.json().await {
+        let info: GhBranchInfo = match crate::http_util::read_capped_json(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        {
             Ok(i) => i,
             Err(e) => {
                 self.etags.write().await.remove(&etag_key);
@@ -2262,7 +2324,7 @@ impl GitHubPoller {
         }
 
         let mut req = self
-            .http
+            .http_client()?
             .post(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2277,8 +2339,12 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text =
-                self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
+            let text = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token.as_deref(),
+            );
             warn!(repo = %repo, sha = %sha, %status, body = %text, "failed to post GitHub commit status");
         }
         Ok(())
@@ -2490,7 +2556,7 @@ impl GitHubPoller {
             let patch_body = compose_sticky_pr_comment(Some(&old_body), body_md);
             let patch_url = format!("{api_base}/repos/{repo}/issues/comments/{cid}");
             let mut preq = self
-                .http
+                .http_client()?
                 .patch(&patch_url)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2502,13 +2568,22 @@ impl GitHubPoller {
             let st = resp.status();
             self.record_rate_limit(st, resp.headers()).await;
             if st.is_success() {
-                let val: serde_json::Value = resp.json().await?;
+                let val: serde_json::Value = crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await?;
                 return Ok(val
                     .get("html_url")
                     .and_then(|v| v.as_str())
                     .map(String::from));
             }
-            let txt = self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
+            let txt = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token.as_deref(),
+            );
             if st != StatusCode::FORBIDDEN && st != StatusCode::NOT_FOUND {
                 warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, body = %txt, "failed to PATCH PR evidence comment");
                 return Ok(None);
@@ -2518,7 +2593,7 @@ impl GitHubPoller {
 
         let post_body = compose_sticky_pr_comment(None, body_md);
         let mut wreq = self
-            .http
+            .http_client()?
             .post(&post_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2531,11 +2606,18 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let st = resp.status();
-            let txt = self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
+            let txt = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token.as_deref(),
+            );
             warn!(repo = %repo, pr = pr_number, %st, body = %txt, "failed to upsert PR evidence comment");
             return Ok(None);
         }
-        let val: serde_json::Value = resp.json().await?;
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await?;
         Ok(val
             .get("html_url")
             .and_then(|v| v.as_str())
@@ -2639,7 +2721,8 @@ impl GitHubPoller {
             }
         }
         let mut req = self
-            .http
+            .http_client()
+            .ok()?
             .post(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2652,7 +2735,10 @@ impl GitHubPoller {
         if !resp.status().is_success() {
             return None;
         }
-        let val: serde_json::Value = resp.json().await.ok()?;
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .ok()?;
         let id = val.get("id").and_then(|v| v.as_u64())?;
         let html_url = val
             .get("html_url")
@@ -2695,7 +2781,8 @@ impl GitHubPoller {
             }
         }
         let mut req = self
-            .http
+            .http_client()
+            .ok()?
             .patch(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2708,11 +2795,13 @@ impl GitHubPoller {
         if !resp.status().is_success() {
             return None;
         }
-        let html_url = resp
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("html_url").and_then(|u| u.as_str()).map(String::from));
+        let html_url = crate::http_util::read_capped_json::<serde_json::Value>(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("html_url").and_then(|u| u.as_str()).map(String::from));
         Some(html_url)
     }
 
@@ -3812,25 +3901,32 @@ async fn wait_child_with_timeout(
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output> {
-    use tokio::io::AsyncReadExt;
-
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
     let wait_and_drain = async {
         let read_stdout = async {
-            let mut buf = Vec::new();
             if let Some(ref mut pipe) = stdout_pipe {
-                pipe.read_to_end(&mut buf).await?;
+                let (buf, truncated) =
+                    crate::http_util::read_capped_reader(pipe, MAX_GIT_STDOUT_BYTES).await?;
+                if truncated {
+                    return std::io::Result::Err(std::io::Error::other(format!(
+                        "git {label} stdout exceeded cap of {MAX_GIT_STDOUT_BYTES} bytes"
+                    )));
+                }
+                Ok(buf)
+            } else {
+                std::io::Result::Ok(Vec::new())
             }
-            std::io::Result::Ok(buf)
         };
         let read_stderr = async {
-            let mut buf = Vec::new();
             if let Some(ref mut pipe) = stderr_pipe {
-                pipe.read_to_end(&mut buf).await?;
+                let (buf, _) =
+                    crate::http_util::read_capped_reader(pipe, MAX_GIT_STDERR_BYTES).await?;
+                Ok(buf)
+            } else {
+                std::io::Result::Ok(Vec::new())
             }
-            std::io::Result::Ok(buf)
         };
         tokio::try_join!(child.wait(), read_stdout, read_stderr)
     };
@@ -11729,5 +11825,93 @@ export default definePipeline({
             .await
             .expect("poller backoff sleep must abort promptly on shutdown")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue_204_github_client_refuses_redirects_and_git_stdout_is_capped() {
+        use axum::Router;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::get;
+
+        let hit_target = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_c = hit_target.clone();
+        let target_app = Router::new().route(
+            "/ssrf",
+            get(move || {
+                let h = hit_c.clone();
+                async move {
+                    h.store(true, std::sync::atomic::Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let t_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t_addr = t_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(t_listener, target_app).await;
+        });
+
+        let gh_app = Router::new().route(
+            "/repos/acme/demo/pulls",
+            get(move || async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, format!("http://{t_addr}/ssrf"))
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }),
+        );
+        let g_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let g_addr = g_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(g_listener, gh_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{g_addr}"),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+        let err = poller
+            .poll_open_prs("acme/demo", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("302"));
+        assert!(!hit_target.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Oversized stdout fails closed with cap error.
+        let mut cmd = tokio::process::Command::new("dd");
+        cmd.args(["if=/dev/zero", "bs=1048576", "count=33", "status=none"]);
+        let git_err = format!(
+            "{:#}",
+            run_git_command_with_timeout(cmd, Duration::from_secs(10), "big-diff")
+                .await
+                .unwrap_err()
+        );
+        assert!(git_err.contains("exceeded cap"), "unexpected: {git_err}");
     }
 }

@@ -3520,7 +3520,11 @@ async fn delete_claim_request(
         debug!(claim = %claim_name, "ephemeral SandboxClaim already deleted (404 NotFound)");
         return Ok(());
     }
-    let body = tokens.redact(&resp.text().await.unwrap_or_default());
+    let body = tokens.redact(
+        &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default(),
+    );
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         tracing::error!(
             claim = %claim_name,
@@ -3653,7 +3657,10 @@ impl K8sSandboxPoolRunner {
         cfg.api_url = validate_k8s_api_url(&cfg.api_url)?;
         validate_k8s_dns_label(&cfg.namespace, "namespace")?;
         validate_k8s_dns_label(&cfg.warm_pool, "warm_pool")?;
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(crate::http_util::DEFAULT_HTTP_CONNECT_TIMEOUT)
+            .timeout(crate::http_util::DEFAULT_HTTP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(ref pem) = cfg.ca_cert_pem {
             let cert = reqwest::Certificate::from_pem(pem)
                 .context("invalid Kubernetes CA PEM certificate")?;
@@ -3732,17 +3739,24 @@ impl K8sSandboxPoolRunner {
         })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = self.tokens.redact(&resp.text().await.unwrap_or_default());
+            let body = self.tokens.redact(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+            );
             return Err(RunnerError::Remote(format!(
                 "list SandboxClaims failed ({status}): {body}"
             )));
         }
-        let doc: Value = resp.json().await.map_err(|e| {
-            RunnerError::Remote(format!(
-                "decode SandboxClaim list JSON: {}",
-                self.tokens.redact(&e.to_string())
-            ))
-        })?;
+        let doc: Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    RunnerError::Remote(format!(
+                        "decode SandboxClaim list JSON: {}",
+                        self.tokens.redact(&e.to_string())
+                    ))
+                })?;
         let Some(items) = doc.get("items").and_then(Value::as_array) else {
             return Ok(0);
         };
@@ -3884,7 +3898,11 @@ impl K8sSandboxPoolRunner {
             ) {
                 guard.disarm();
             }
-            let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
+            let text = self.tokens.redact(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+            );
             return Err(RunnerError::Remote(format!(
                 "create SandboxClaim {claim_name} failed ({status}): {text}"
             )));
@@ -3913,7 +3931,12 @@ impl K8sSandboxPoolRunner {
             let status = resp.status();
             let retry_after = parse_retry_after(resp.headers());
             if status.is_success() {
-                let doc: Value = resp.json().await.map_err(|e| {
+                let doc: Value = crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await
+                .map_err(|e| {
                     RunnerError::Remote(format!(
                         "decode SandboxClaim JSON: {}",
                         self.tokens.redact(&e.to_string())
@@ -3959,7 +3982,14 @@ impl K8sSandboxPoolRunner {
                     }
                 }
             } else if is_non_retryable_k8s_poll_status(status) {
-                let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
+                let text = self.tokens.redact(
+                    &crate::http_util::read_capped_text(
+                        resp,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                );
                 return Err(RunnerError::Remote(format!(
                     "poll SandboxClaim {claim_name} failed ({status}): {text}"
                 )));
@@ -4000,19 +4030,29 @@ impl K8sSandboxPoolRunner {
         if !status.is_success() {
             if status != reqwest::StatusCode::NOT_FOUND && is_non_retryable_k8s_poll_status(status)
             {
-                let text = self.tokens.redact(&resp.text().await.unwrap_or_default());
+                let text = self.tokens.redact(
+                    &crate::http_util::read_capped_text(
+                        resp,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                );
                 return Err(RunnerError::Remote(format!(
                     "get pod {pod_name} failed ({status}): {text}"
                 )));
             }
             return Ok(None);
         }
-        let doc: Value = resp.json().await.map_err(|e| {
-            RunnerError::Remote(format!(
-                "decode pod JSON: {}",
-                self.tokens.redact(&e.to_string())
-            ))
-        })?;
+        let doc: Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    RunnerError::Remote(format!(
+                        "decode pod JSON: {}",
+                        self.tokens.redact(&e.to_string())
+                    ))
+                })?;
         match doc
             .pointer("/status/podIP")
             .and_then(|v| v.as_str())
@@ -10719,5 +10759,81 @@ mod issue_112_k8s_token_tests {
         assert_eq!(reaped, 1);
         let deleted = st.deleted_names.lock().await.clone();
         assert_eq!(deleted, vec!["sumex-claim-drop", "sumex-claim-expired"]);
+    }
+
+    #[tokio::test]
+    async fn issue_204_k8s_client_refuses_http_redirects() {
+        use axum::Router;
+        use axum::http::{StatusCode, header};
+        use axum::response::Response;
+        use axum::routing::post;
+
+        let hit_target = Arc::new(AtomicBool::new(false));
+        let hit_c = hit_target.clone();
+        let target_app = Router::new().route(
+            "/ssrf",
+            post(move || {
+                let h = hit_c.clone();
+                async move {
+                    h.store(true, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let t_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t_addr = t_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(t_listener, target_app).await;
+        });
+
+        let k8s_app = Router::new().route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+            post(move || async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, format!("http://{t_addr}/ssrf"))
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }),
+        );
+        let k_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k_addr = k_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k_listener, k8s_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k_addr}"),
+                namespace: "ci".into(),
+                warm_pool: "warm-pool".into(),
+                bearer_token: "dummy-redir-val".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap();
+        let mut guard = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("sumex-claim-redir"),
+            runner.tokens.clone(),
+            "sumex-claim-redir".into(),
+        );
+        guard.disarm();
+        let err = runner
+            .create_claim_guarded("sumex-claim-redir", &mut guard)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("302"));
+        assert!(!hit_target.load(Ordering::SeqCst));
     }
 }
