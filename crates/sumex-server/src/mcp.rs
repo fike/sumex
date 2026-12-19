@@ -514,14 +514,27 @@ async fn stream_run_events_sse(
     let idle_timeout = state.sse_idle_timeout;
     if let Some(rx) = state.engine.subscribe_events(&run_id).await {
         let engine = state.engine.clone();
+        let shutdown_rx = engine.shutdown_rx();
         let sse_stream = stream::unfold(
-            (rx, engine, run_id, false, sse_permit, idle_timeout),
-            |(mut rx, engine, run_id, done, permit, idle_timeout)| async move {
+            (
+                rx,
+                engine,
+                run_id,
+                false,
+                sse_permit,
+                idle_timeout,
+                shutdown_rx,
+            ),
+            |(mut rx, engine, run_id, done, permit, idle_timeout, mut shutdown_rx)| async move {
                 if done {
                     return None;
                 }
                 loop {
-                    match tokio::time::timeout(idle_timeout, rx.recv()).await {
+                    let recv_res = tokio::select! {
+                        () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => return None,
+                        res = tokio::time::timeout(idle_timeout, rx.recv()) => res,
+                    };
+                    match recv_res {
                         Err(_) => return None,
                         Ok(Ok(ev)) => {
                             let terminal = matches!(
@@ -532,7 +545,15 @@ async fn stream_run_events_sse(
                                 let event = Event::default().event(ev_name).data(data);
                                 return Some((
                                     Ok::<Event, Infallible>(event),
-                                    (rx, engine, run_id, terminal, permit, idle_timeout),
+                                    (
+                                        rx,
+                                        engine,
+                                        run_id,
+                                        terminal,
+                                        permit,
+                                        idle_timeout,
+                                        shutdown_rx,
+                                    ),
                                 ));
                             }
                         }
@@ -542,7 +563,7 @@ async fn stream_run_events_sse(
                             {
                                 return Some((
                                     Ok::<Event, Infallible>(run_completed_sse_event(&run)),
-                                    (rx, engine, run_id, true, permit, idle_timeout),
+                                    (rx, engine, run_id, true, permit, idle_timeout, shutdown_rx),
                                 ));
                             }
                         }
@@ -552,7 +573,7 @@ async fn stream_run_events_sse(
                             {
                                 return Some((
                                     Ok::<Event, Infallible>(run_completed_sse_event(&run)),
-                                    (rx, engine, run_id, true, permit, idle_timeout),
+                                    (rx, engine, run_id, true, permit, idle_timeout, shutdown_rx),
                                 ));
                             }
                             return None;
@@ -618,14 +639,21 @@ async fn handle_mcp_sse(
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let idle_timeout = state.sse_idle_timeout;
+    let shutdown_rx = state.engine.shutdown_rx();
     let sse_stream = stream::unfold(
-        (true, sse_permit, idle_timeout),
-        |(first, permit, timeout)| async move {
+        (true, sse_permit, idle_timeout, shutdown_rx),
+        |(first, permit, timeout, mut shutdown_rx)| async move {
             if first {
                 let ev = Event::default().event("endpoint").data("/mcp");
-                Some((Ok::<Event, Infallible>(ev), (false, permit, timeout)))
+                Some((
+                    Ok::<Event, Infallible>(ev),
+                    (false, permit, timeout, shutdown_rx),
+                ))
             } else {
-                tokio::time::sleep(timeout).await;
+                tokio::select! {
+                    () = tokio::time::sleep(timeout) => {}
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {}
+                }
                 drop(permit);
                 None
             }
@@ -3044,5 +3072,71 @@ export default definePipeline({
         .unwrap();
         assert!(!audit_body.contains(&leaked_val));
         assert!(audit_body.contains("\"valid\":false"));
+    }
+
+    #[tokio::test]
+    async fn issue_204_sse_streams_close_promptly_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                Some("tok-shut".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(rx),
+        );
+        let _keep_tx = engine.register_events("run-live");
+        let app = build_http_router(engine, None, None);
+
+        let mcp_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/mcp")
+                    .header("authorization", "Bearer tok-shut")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_resp.status(), StatusCode::OK);
+        let mcp_body = mcp_resp.into_body();
+
+        let run_resp = app
+            .oneshot(
+                Request::get("/runs/run-live/events")
+                    .header("authorization", "Bearer tok-shut")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_body = run_resp.into_body();
+
+        let mcp_task =
+            tokio::spawn(async move { axum::body::to_bytes(mcp_body, 64 * 1024).await.unwrap() });
+        let run_task =
+            tokio::spawn(async move { axum::body::to_bytes(run_body, 64 * 1024).await.unwrap() });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tx.send(true).unwrap();
+
+        let mcp_bytes = tokio::time::timeout(std::time::Duration::from_secs(1), mcp_task)
+            .await
+            .expect("GET /mcp SSE must close promptly on shutdown")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&mcp_bytes).contains("/mcp"));
+
+        let _run_bytes = tokio::time::timeout(std::time::Duration::from_secs(1), run_task)
+            .await
+            .expect("run events SSE must close promptly on shutdown")
+            .unwrap();
     }
 }

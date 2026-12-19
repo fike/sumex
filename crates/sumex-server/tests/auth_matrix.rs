@@ -477,6 +477,7 @@ async fn grpc_services_default_deny_auth_matrix() {
                     max_slots: 1,
                     capacity_vcpus: 2,
                     capacity_memory_mb: 512,
+                    boot_nonce: String::new(),
                 }),
                 hdr,
             ))
@@ -495,6 +496,7 @@ async fn grpc_services_default_deny_auth_matrix() {
                     max_slots: 1,
                     capacity_vcpus: 2,
                     capacity_memory_mb: 512,
+                    boot_nonce: String::new(),
                 },
                 Some(grpc_token),
             )

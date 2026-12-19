@@ -112,13 +112,18 @@ pub fn parse_stage_filter(raw: Option<&str>) -> std::result::Result<Vec<Stage>, 
     Ok(parsed)
 }
 
+/// Bounded capacity for per-run observer `mpsc` event channels.
+pub const RUN_EVENT_CHANNEL_CAPACITY: usize = 1024;
+
 fn emit_run_event(
     tx: &broadcast::Sender<pb::RunEvent>,
-    observer: Option<&mpsc::UnboundedSender<pb::RunEvent>>,
+    observer: Option<&mpsc::Sender<pb::RunEvent>>,
     ev: pb::RunEvent,
 ) {
-    if let Some(obs) = observer {
-        let _ = obs.send(ev.clone());
+    if let Some(obs) = observer
+        && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = obs.try_send(ev.clone())
+    {
+        warn!(run_id = %ev.run_id, "dropping run observer event because bounded channel is full");
     }
     let _ = tx.send(ev);
 }
@@ -238,12 +243,29 @@ impl Default for HttpSecurityConfig {
     }
 }
 
+/// Awaits the shutdown watch channel becoming `true` (or closing); pends forever when `None`.
+pub async fn wait_for_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(r) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *r.borrow() {
+            return;
+        }
+        if r.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 pub struct SumexEngine {
     pub cas: CasStore,
     pub runner: Arc<dyn SandboxRunner>,
     pub policy: PolicyEngine,
     pub secrets: Arc<SecretVault>,
     runtime_secrets: Arc<std::sync::RwLock<SecretVault>>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pub repo_root: Option<PathBuf>,
     pub auth_token: Option<String>,
     pub eval_client: Option<EvalClient>,
@@ -306,6 +328,7 @@ impl SumexEngine {
             policy: PolicyEngine::default(),
             secrets: Arc::new(secrets),
             runtime_secrets,
+            shutdown_rx: None,
             repo_root,
             auth_token,
             eval_client,
@@ -350,6 +373,19 @@ impl SumexEngine {
     ) -> Self {
         self.runtime_secrets = runtime_secrets;
         self
+    }
+
+    pub fn with_shutdown(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
+    }
+
+    pub fn shutdown_rx(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.shutdown_rx.clone()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
     }
 
     pub fn runtime_secrets(&self) -> Arc<std::sync::RwLock<SecretVault>> {
@@ -438,21 +474,41 @@ impl SumexEngine {
 
     /// Spawns a background periodic CAS garbage collector (no-op when `interval_secs == 0`).
     pub fn spawn_periodic_gc(self: &Arc<Self>, interval_secs: u64, max_age_secs: u64) {
+        let _ =
+            self.spawn_periodic_gc_with_shutdown(interval_secs, max_age_secs, self.shutdown_rx());
+    }
+
+    /// Spawns a shutdown-aware background periodic CAS garbage collector (no-op when `interval_secs == 0`).
+    pub fn spawn_periodic_gc_with_shutdown(
+        self: &Arc<Self>,
+        interval_secs: u64,
+        max_age_secs: u64,
+        mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if interval_secs == 0 {
-            return;
+            return None;
         }
         let engine = Arc::clone(self);
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at process startup.
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = wait_for_shutdown(&mut shutdown_rx) => return,
+            }
             loop {
-                ticker.tick().await;
-                if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
-                    warn!(error = %e, "periodic CAS garbage collection failed");
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
+                            let redacted = engine.redact_str(&format!("{e:#}"));
+                            warn!(error = %redacted, "periodic CAS garbage collection failed");
+                        }
+                    }
+                    () = wait_for_shutdown(&mut shutdown_rx) => break,
                 }
             }
-        });
+        }))
     }
 
     pub fn verify_bearer(&self, header_val: Option<&str>) -> bool {
@@ -538,7 +594,7 @@ impl SumexEngine {
     pub async fn execute_patch_with_events(
         &self,
         sub: PatchSubmission,
-        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        observer: Option<mpsc::Sender<pb::RunEvent>>,
     ) -> Result<RunResult> {
         self.execute_patch_with_events_and_id(sub, observer, None)
             .await
@@ -547,7 +603,7 @@ impl SumexEngine {
     pub(crate) async fn execute_patch_with_events_and_id(
         &self,
         sub: PatchSubmission,
-        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        observer: Option<mpsc::Sender<pb::RunEvent>>,
         explicit_run_id: Option<String>,
     ) -> Result<RunResult> {
         let base_repo = self.resolve_repo_path(&sub.repo_id);
@@ -576,7 +632,7 @@ impl SumexEngine {
         &self,
         sub: PatchSubmission,
         trusted_base_repo: PathBuf,
-        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        observer: Option<mpsc::Sender<pb::RunEvent>>,
     ) -> Result<RunResult> {
         self.execute_patch_inner(
             sub,
@@ -594,7 +650,7 @@ impl SumexEngine {
         &self,
         sub: PatchSubmission,
         options: TrustedExecutionOptions,
-        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        observer: Option<mpsc::Sender<pb::RunEvent>>,
     ) -> Result<RunResult> {
         self.execute_patch_inner(sub, options, observer, None).await
     }
@@ -603,7 +659,7 @@ impl SumexEngine {
         &self,
         sub: PatchSubmission,
         options: TrustedExecutionOptions,
-        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        observer: Option<mpsc::Sender<pb::RunEvent>>,
         explicit_run_id: Option<String>,
     ) -> Result<RunResult> {
         struct RunExecutionGuard<'a> {
@@ -658,7 +714,7 @@ impl SumexEngine {
         queued_in_mq: &mut bool,
         sub: PatchSubmission,
         options: TrustedExecutionOptions,
-        observer: Option<mpsc::UnboundedSender<pb::RunEvent>>,
+        observer: Option<mpsc::Sender<pb::RunEvent>>,
     ) -> Result<RunResult> {
         let base_repo = options.trusted_base_repo;
         let t0 = Instant::now();
@@ -1032,41 +1088,147 @@ impl SumexEngine {
                         },
                     );
 
-                    let mut exec = runner
-                        .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
-                        .await?;
+                    let retry_enabled =
+                        step.flakiness.retry_on_fail && step.flakiness.max_retries > 0;
                     let mut reexecutions: u8 = 0;
                     let mut flaky_detected = false;
-
-                    // Automatic Flakiness Detection: double re-execution on failure
-                    if exec.exit_code != 0
-                        && step.flakiness.retry_on_fail
-                        && step.flakiness.max_retries > 0
-                    {
-                        for _ in 0..step.flakiness.max_retries {
-                            reexecutions += 1;
-                            let retry_exec = runner
-                                .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
+                    let mut attempt_logs: Vec<(String, i32, Vec<u8>, Vec<u8>)> = Vec::new();
+                    let (exec, clean_stdout, clean_stderr) = if retry_enabled {
+                        async fn run_isolated_attempt(
+                            runner: &Arc<dyn SandboxRunner>,
+                            ws_root: &Path,
+                            step: &sumex_core::StepSpec,
+                            dispatch_ctx: &StepDispatchContext,
+                        ) -> anyhow::Result<(
+                            sumex_runner::StepExecutionOutput,
+                            Vec<sumex_core::patch::CollectedOutput>,
+                        )> {
+                            let overlay = sumex_runner::OverlayMount::mount_or_copy(ws_root)?;
+                            let out = runner
+                                .execute_step_with_context(&overlay.merged_dir, step, dispatch_ctx)
                                 .await?;
-                            if retry_exec.exit_code == 0 {
-                                flaky_detected = true;
-                                exec = retry_exec;
-                                break;
+                            let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
+                                sumex_core::patch::collect_declared_output_files(
+                                    &overlay.merged_dir,
+                                    &step.outputs,
+                                )?
+                            } else {
+                                Vec::new()
+                            };
+                            drop(overlay);
+                            Ok((out, collected))
+                        }
+
+                        let (first_exec, first_outputs) =
+                            run_isolated_attempt(&runner, &ws_root, &step, &dispatch_ctx).await?;
+                        let first_out =
+                            redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
+                        let first_err =
+                            redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stderr);
+                        let mut total_duration_ms = first_exec.duration_ms;
+                        let mut total_vm_boot_ms = first_exec.vm_boot_ms;
+                        attempt_logs.push((
+                            format!("attempt 1/{}", step.flakiness.max_retries.saturating_add(1)),
+                            first_exec.exit_code,
+                            first_out.clone(),
+                            first_err.clone(),
+                        ));
+
+                        let mut chosen_exec = first_exec;
+                        let mut chosen_stdout = first_out;
+                        let mut chosen_stderr = first_err;
+                        let mut winning_outputs = if chosen_exec.exit_code == 0 {
+                            Some(first_outputs)
+                        } else {
+                            None
+                        };
+
+                        if chosen_exec.exit_code != 0 {
+                            for retry_idx in 1..=step.flakiness.max_retries {
+                                reexecutions = reexecutions.saturating_add(1);
+                                let (retry_exec, retry_outputs) =
+                                    run_isolated_attempt(&runner, &ws_root, &step, &dispatch_ctx)
+                                        .await?;
+                                total_duration_ms =
+                                    total_duration_ms.saturating_add(retry_exec.duration_ms);
+                                total_vm_boot_ms =
+                                    total_vm_boot_ms.saturating_add(retry_exec.vm_boot_ms);
+                                let r_out = redact_bytes_dual(
+                                    &secrets,
+                                    &runtime_secrets,
+                                    &retry_exec.stdout,
+                                );
+                                let r_err = redact_bytes_dual(
+                                    &secrets,
+                                    &runtime_secrets,
+                                    &retry_exec.stderr,
+                                );
+                                attempt_logs.push((
+                                    format!("retry {retry_idx}/{}", step.flakiness.max_retries),
+                                    retry_exec.exit_code,
+                                    r_out.clone(),
+                                    r_err.clone(),
+                                ));
+                                if retry_exec.exit_code == 0 {
+                                    flaky_detected = true;
+                                    chosen_exec = retry_exec;
+                                    chosen_stdout = r_out;
+                                    chosen_stderr = r_err;
+                                    winning_outputs = Some(retry_outputs);
+                                    break;
+                                }
                             }
                         }
-                    }
 
-                    // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
-                    let clean_stdout = redact_bytes_dual(&secrets, &runtime_secrets, &exec.stdout);
-                    let clean_stderr = redact_bytes_dual(&secrets, &runtime_secrets, &exec.stderr);
+                        if let Some(collected) = winning_outputs
+                            && !collected.is_empty()
+                        {
+                            sumex_core::patch::write_declared_outputs(&ws_root, &collected)?;
+                        }
+                        chosen_exec.duration_ms = total_duration_ms;
+                        chosen_exec.vm_boot_ms = total_vm_boot_ms;
+                        (chosen_exec, chosen_stdout, chosen_stderr)
+                    } else {
+                        let first_exec = runner
+                            .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
+                            .await?;
+                        // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
+                        let clean_stdout =
+                            redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
+                        let clean_stderr =
+                            redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stderr);
+                        (first_exec, clean_stdout, clean_stderr)
+                    };
 
-                    let mut raw_combined =
-                        Vec::with_capacity(clean_stdout.len() + clean_stderr.len() + 1);
-                    raw_combined.extend_from_slice(&clean_stdout);
-                    if !clean_stderr.is_empty() {
-                        raw_combined.push(b'\n');
-                        raw_combined.extend_from_slice(&clean_stderr);
-                    }
+                    let raw_combined = if reexecutions == 0 {
+                        let mut buf =
+                            Vec::with_capacity(clean_stdout.len() + clean_stderr.len() + 1);
+                        buf.extend_from_slice(&clean_stdout);
+                        if !clean_stderr.is_empty() {
+                            buf.push(b'\n');
+                            buf.extend_from_slice(&clean_stderr);
+                        }
+                        buf
+                    } else {
+                        let mut buf = Vec::new();
+                        for (idx, (label, exit_code, out, err)) in attempt_logs.iter().enumerate() {
+                            if idx > 0 {
+                                buf.push(b'\n');
+                            }
+                            buf.extend_from_slice(
+                                format!("--- [sumex] {label} (exit_code={exit_code}) ---\n")
+                                    .as_bytes(),
+                            );
+                            buf.extend_from_slice(out);
+                            if !err.is_empty() {
+                                if !out.is_empty() && !out.ends_with(b"\n") {
+                                    buf.push(b'\n');
+                                }
+                                buf.extend_from_slice(err);
+                            }
+                        }
+                        buf
+                    };
                     let raw_log_hash = cas.put_blob(&raw_combined).await?;
 
                     let passed = exec.exit_code == 0;
@@ -2733,7 +2895,7 @@ export default definePipeline({
         })
         .to_string();
 
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
         let res = engine
             .execute_patch_with_events(
                 PatchSubmission {
@@ -3337,7 +3499,7 @@ export default definePipeline({
   ]
 });"#;
         let t_abort = std::time::Instant::now();
-        let (abort_obs_tx, mut abort_obs_rx) = mpsc::unbounded_channel();
+        let (abort_obs_tx, mut abort_obs_rx) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
         let abort_err = engine
             .execute_patch_with_events(
                 PatchSubmission {
@@ -3385,7 +3547,7 @@ export default definePipeline({
         assert_eq!(persisted_failed.state, "FAILED");
 
         // 2. BLOCKED_BY_POLICY emits RunCompleted and evicts events.
-        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (obs_tx, mut obs_rx) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
         let dyn_secret = format!("ghp_{}", "a".repeat(36));
         let blocked = engine
             .execute_patch_with_events(
@@ -3819,7 +3981,7 @@ export default definePipeline({
             preapplied_diff: false,
         };
 
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
         let res = engine
             .execute_patch_with_options(
                 sub.clone(),
@@ -3886,7 +4048,7 @@ export default definePipeline({
         assert_eq!(diag_steps, vec!["sarif-auto", "sarif-explicit"]);
 
         // Second run hits EXACT_CAS and replays SARIF diagnostics + DiagnosticsReady events.
-        let (ev_tx2, mut ev_rx2) = mpsc::unbounded_channel();
+        let (ev_tx2, mut ev_rx2) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
         let res2 = engine
             .execute_patch_with_options(
                 sub,
@@ -4230,7 +4392,7 @@ export default definePipeline({
   name: "slow-cancel",
   steps: [step("sleep", { cache_policy: "disabled", command: ["sleep", "5"] })]
 });"#;
-        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (obs_tx, mut obs_rx) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
         {
             let fut = engine.execute_patch_with_events(
                 PatchSubmission {
@@ -4435,5 +4597,155 @@ export default definePipeline({{
         let after = engine.redact_str(&format!("after {dyn_val}"));
         assert!(!after.contains(&dyn_val));
         assert!(after.contains("[REDACTED_BY_SUMEX]"));
+    }
+
+    #[tokio::test]
+    async fn issue_204_spawn_periodic_gc_exits_promptly_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(sumex_runner::LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(rx),
+        );
+        let handle = engine
+            .spawn_periodic_gc_with_shutdown(3600, 3600, engine.shutdown_rx())
+            .unwrap();
+        assert!(tx.send(true).is_ok());
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("GC task must exit promptly on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue_204_flaky_retry_isolates_attempts_preserves_logs_and_bounds_observer() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".sumex")).unwrap();
+        let flag_file = dir.path().join("attempt1.flag");
+        let pipeline = format!(
+            r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "flaky-iso",
+  steps: [
+    step("flaky", {{
+      command: ["sh", "-c", "if [ -e polluted.txt ]; then echo POLLUTED >&2; exit 2; fi; if [ ! -e \"$FLAG_FILE\" ]; then echo fail-attempt-1 >&2; echo dirty > polluted.txt; touch \"$FLAG_FILE\"; sleep 0.05; exit 1; fi; echo retry-ok; echo artifact-ok > out.txt"],
+      outputs: ["out.txt"],
+      env: {{ FLAG_FILE: "{}" }},
+      cache_policy: "disabled",
+      flakiness: {{ retry_on_fail: true, max_retries: 1 }}
+    }}),
+    step("verify", {{
+      depends_on: ["flaky"],
+      command: ["cat", "out.txt"],
+      cache_policy: "disabled"
+    }})
+  ]
+}});"#,
+            flag_file.display()
+        );
+        std::fs::write(repo.join(".sumex/pipeline.ts"), pipeline).unwrap();
+        std::fs::write(repo.join("README.md"), "ok\n").unwrap();
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas.clone(),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let res = engine
+            .execute_patch_in_dir(
+                PatchSubmission {
+                    repo_id: "flaky-repo".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![],
+                    actor: AuditActor {
+                        kind: "HUMAN".into(),
+                        identity: "tester".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    target_steps: vec![],
+                    stages: vec![],
+                    speculative_queue: false,
+                    preapplied_diff: true,
+                },
+                repo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.state, "PASSED");
+        let flaky = res.steps.iter().find(|s| s.step_id == "flaky").unwrap();
+        let verify = res.steps.iter().find(|s| s.step_id == "verify").unwrap();
+        assert!(flaky.flaky_detected);
+        assert!(
+            flaky.duration_ms >= 40,
+            "expected cumulative duration >= 40ms, got {}",
+            flaky.duration_ms
+        );
+        let raw_log =
+            String::from_utf8_lossy(&cas.get_blob(&flaky.raw_log_cas_hash).await.unwrap())
+                .to_string();
+        assert!(
+            raw_log.contains("attempt 1/2 (exit_code=1)"),
+            "log={raw_log}"
+        );
+        assert!(raw_log.contains("fail-attempt-1"), "log={raw_log}");
+        assert!(raw_log.contains("retry 1/1 (exit_code=0)"), "log={raw_log}");
+        assert!(raw_log.contains("retry-ok"), "log={raw_log}");
+        assert!(
+            !raw_log.contains("POLLUTED"),
+            "polluted.txt leaked into retry: {raw_log}"
+        );
+        let verify_log =
+            String::from_utf8_lossy(&cas.get_blob(&verify.raw_log_cas_hash).await.unwrap())
+                .to_string();
+        assert!(
+            verify_log.contains("artifact-ok"),
+            "verify_log={verify_log}"
+        );
+
+        // Bounded emit_run_event drops cleanly without panic or blocking when channel is full.
+        let (btx, _brx) = broadcast::channel(4);
+        let (otx, mut orx) = mpsc::channel(1);
+        emit_run_event(
+            &btx,
+            Some(&otx),
+            pb::RunEvent {
+                run_id: "r1".into(),
+                timestamp_unix_ms: 1,
+                payload: None,
+            },
+        );
+        emit_run_event(
+            &btx,
+            Some(&otx),
+            pb::RunEvent {
+                run_id: "r2".into(),
+                timestamp_unix_ms: 2,
+                payload: None,
+            },
+        );
+        assert_eq!(orx.recv().await.unwrap().run_id, "r1");
+        assert!(orx.try_recv().is_err());
     }
 }

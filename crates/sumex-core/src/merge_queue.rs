@@ -31,20 +31,45 @@ pub struct SpeculativeBatch {
     pub has_path_conflict: bool,
 }
 
+pub const MAX_MERGE_QUEUE_HISTORY: usize = 1024;
+
 /// Optimistic Concurrency Control (OCC) Speculative Merge Queue.
 /// Scales merge throughput from O(N * T) toward O(T + log N) by speculating
 /// `[P1]`, `[P1+P2]`, `[P1+P2+P3]` in parallel and bisecting/re-speculating only on failure.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SpeculativeMergeQueue {
     queue: VecDeque<QueuedPatch>,
-    merged: Vec<String>,
-    rejected: Vec<String>,
+    merged: VecDeque<String>,
+    rejected: VecDeque<String>,
     passed_ready: HashSet<String>,
+    max_history: usize,
+}
+
+impl Default for SpeculativeMergeQueue {
+    fn default() -> Self {
+        Self::with_max_history(MAX_MERGE_QUEUE_HISTORY)
+    }
+}
+
+fn push_bounded(buf: &mut VecDeque<String>, max_history: usize, id: String) {
+    buf.push_back(id);
+    let excess = buf.len().saturating_sub(max_history);
+    buf.drain(..excess);
 }
 
 impl SpeculativeMergeQueue {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_history(max_history: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            merged: VecDeque::new(),
+            rejected: VecDeque::new(),
+            passed_ready: HashSet::new(),
+            max_history: max_history.max(1),
+        }
     }
 
     /// Enqueues a patch if its `patch_id` is non-empty and not already active, merged, or rejected.
@@ -135,7 +160,7 @@ impl SpeculativeMergeQueue {
             }
             if let Some(mut done) = self.queue.remove(pos) {
                 done.status = QueueItemStatus::Merged;
-                self.merged.push(done.patch_id);
+                push_bounded(&mut self.merged, self.max_history, done.patch_id);
             }
             while let Some((next_pos, next_id)) =
                 self.queue.iter().enumerate().find_map(|(idx, item)| {
@@ -148,7 +173,7 @@ impl SpeculativeMergeQueue {
                 }
                 if let Some(mut next_done) = self.queue.remove(next_pos) {
                     next_done.status = QueueItemStatus::Merged;
-                    self.merged.push(next_done.patch_id);
+                    push_bounded(&mut self.merged, self.max_history, next_done.patch_id);
                 }
             }
         } else if let Some(mut failed) = self.queue.remove(pos) {
@@ -156,7 +181,7 @@ impl SpeculativeMergeQueue {
             failed.status = QueueItemStatus::Rejected;
             let lane_repo = failed.repo_id;
             let lane_base = failed.base_commit;
-            self.rejected.push(failed.patch_id);
+            push_bounded(&mut self.rejected, self.max_history, failed.patch_id);
             for item in self.queue.iter_mut().skip(pos) {
                 if item.repo_id == lane_repo && item.base_commit == lane_base {
                     item.status = QueueItemStatus::Pending;
@@ -169,8 +194,8 @@ impl SpeculativeMergeQueue {
     pub fn snapshot(&self) -> (Vec<QueuedPatch>, Vec<String>, Vec<String>) {
         (
             self.queue.iter().cloned().collect(),
-            self.merged.clone(),
-            self.rejected.clone(),
+            self.merged.iter().cloned().collect(),
+            self.rejected.iter().cloned().collect(),
         )
     }
 }
@@ -394,5 +419,39 @@ mod tests {
         assert!(q4.passed_ready.contains("R2"));
         q4.report_outcome("R2", false);
         assert!(q4.passed_ready.is_empty());
+    }
+
+    #[test]
+    fn issue_204_merge_queue_bounds_merged_and_rejected_history() {
+        let def = SpeculativeMergeQueue::default();
+        assert_eq!(def.max_history, MAX_MERGE_QUEUE_HISTORY);
+
+        let mut clamped = SpeculativeMergeQueue::with_max_history(0);
+        assert_eq!(clamped.max_history, 1);
+        assert!(clamped.enqueue(mk_patch("C1", &["src/a.rs"])));
+        clamped.report_outcome("C1", true);
+        assert!(clamped.enqueue(mk_patch("C2", &["src/b.rs"])));
+        clamped.report_outcome("C2", true);
+        assert_eq!(clamped.snapshot().1, vec!["C2"]);
+
+        let mut q = SpeculativeMergeQueue::with_max_history(2);
+        for id in ["M1", "M2", "M3"] {
+            assert!(q.enqueue(mk_patch(id, &["src/m.rs"])));
+            q.report_outcome(id, true);
+        }
+        assert_eq!(q.snapshot().1, vec!["M2", "M3"]);
+
+        // Cascade path also obeys bound.
+        assert!(q.enqueue(mk_patch("K1", &["src/k1.rs"])));
+        assert!(q.enqueue(mk_patch("K2", &["src/k2.rs"])));
+        q.report_outcome("K2", true);
+        q.report_outcome("K1", true);
+        assert_eq!(q.snapshot().1, vec!["K1", "K2"]);
+
+        for id in ["X1", "X2", "X3"] {
+            assert!(q.enqueue(mk_patch(id, &["src/x.rs"])));
+            q.report_outcome(id, false);
+        }
+        assert_eq!(q.snapshot().2, vec!["X2", "X3"]);
     }
 }

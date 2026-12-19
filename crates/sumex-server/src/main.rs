@@ -444,7 +444,7 @@ fn build_optional_k8s_runner_with_tls(
     registry: &Arc<WorkerRegistry>,
     grpc_client_tls: Option<ClientTlsConfig>,
     redaction_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
-) -> Result<Option<Arc<dyn SandboxRunner>>> {
+) -> Result<Option<Arc<K8sSandboxPoolRunner>>> {
     let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
         (Some(api_url), Some(warm_pool)) => {
             let api = api_url.trim();
@@ -526,7 +526,10 @@ fn build_optional_k8s_runner(
     advertise_url: &str,
     registry: &Arc<WorkerRegistry>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
-    build_optional_k8s_runner_with_tls(args, advertise_url, registry, None, None)
+    Ok(
+        build_optional_k8s_runner_with_tls(args, advertise_url, registry, None, None)?
+            .map(|r| r as Arc<dyn SandboxRunner>),
+    )
 }
 
 fn build_secret_vault(args: &Args) -> Result<SecretVault> {
@@ -737,6 +740,25 @@ async fn main() -> Result<()> {
     let app_auth = load_github_app_auth(&args)?;
     validate_cluster_timeout_args(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
+    match cas.reconcile_orphaned_runs().await {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::warn!(
+                reconciled = count,
+                "reconciled orphaned QUEUED/RUNNING runs to FAILED during startup"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed reconciling orphaned runs during startup");
+        }
+    }
+    let swept_socks = sumex_runner::firecracker::sweep_stale_socket_dirs(Duration::from_secs(300));
+    if swept_socks > 0 {
+        tracing::info!(
+            swept_socket_dirs = swept_socks,
+            "reaped stale Firecracker socket directories on startup"
+        );
+    }
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
     let secrets = build_secret_vault(&args)?;
     let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
@@ -761,6 +783,7 @@ async fn main() -> Result<()> {
         grpc_tls_enabled || grpc_client_tls.is_some(),
     )?;
 
+    let mut k8s_runner_handle: Option<Arc<K8sSandboxPoolRunner>> = None;
     let runner: Arc<dyn SandboxRunner> = match args.runner {
         RunnerBackend::Local => Arc::new(LocalIsolatedRunner),
         RunnerBackend::Overlay => Arc::new(OverlayIsolatedRunner),
@@ -773,6 +796,16 @@ async fn main() -> Result<()> {
                 pool_slots: args.fc_slots,
                 ..FirecrackerConfig::default()
             };
+            let swept_snaps = sumex_runner::firecracker::sweep_stale_snapshot_temps(
+                &args.fc_snapshot_dir,
+                Duration::from_secs(0),
+            );
+            if swept_snaps > 0 {
+                tracing::info!(
+                    swept_snapshot_temps = swept_snaps,
+                    "reaped stale Firecracker snapshot temp files on startup"
+                );
+            }
             let fc = FirecrackerRunner::new(cfg);
             fc.ensure_snapshot().await?;
             Arc::new(fc)
@@ -794,7 +827,11 @@ async fn main() -> Result<()> {
                 grpc_client_tls.clone(),
                 Some(runtime_secrets.clone()),
             )?;
-            Arc::new(TieredClusterRunner::new(warm_pool, ephemeral_pool))
+            k8s_runner_handle = ephemeral_pool.clone();
+            Arc::new(TieredClusterRunner::new(
+                warm_pool,
+                ephemeral_pool.map(|r| r as Arc<dyn SandboxRunner>),
+            ))
         }
         RunnerBackend::Hybrid => {
             let tc_root = args.data_dir.join("toolchains");
@@ -831,10 +868,11 @@ async fn main() -> Result<()> {
                 grpc_client_tls.clone(),
                 Some(runtime_secrets.clone()),
             )?;
+            k8s_runner_handle = ephemeral_pool_b.clone();
             Arc::new(HybridSpilloverRunner::new(
                 local_runner,
                 remote_pool_a,
-                ephemeral_pool_b,
+                ephemeral_pool_b.map(|r| r as Arc<dyn SandboxRunner>),
                 worker_registry.clone(),
                 HybridSpilloverConfig {
                     local_slots: args.local_slots,
@@ -844,15 +882,37 @@ async fn main() -> Result<()> {
                 },
             ))
         }
-        RunnerBackend::K8sSandbox => build_optional_k8s_runner_with_tls(
-            &args,
-            &advertise_url,
-            &worker_registry,
-            grpc_client_tls,
-            Some(runtime_secrets.clone()),
-        )?
-        .context("--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox")?,
+        RunnerBackend::K8sSandbox => {
+            let k8s = build_optional_k8s_runner_with_tls(
+                &args,
+                &advertise_url,
+                &worker_registry,
+                grpc_client_tls,
+                Some(runtime_secrets.clone()),
+            )?
+            .context("--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox")?;
+            k8s_runner_handle = Some(k8s.clone());
+            k8s
+        }
     };
+
+    if let Some(ref k8s) = k8s_runner_handle {
+        let now_secs = sumex_core::cas::unix_now_ms() / 1000;
+        match k8s.reap_orphaned_claims(now_secs).await {
+            Ok(0) => {}
+            Ok(reaped) => {
+                tracing::info!(
+                    reaped,
+                    "reaped expired orphaned Kubernetes SandboxClaims on startup"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed reaping orphaned Kubernetes SandboxClaims on startup");
+            }
+        }
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let policy = build_policy_engine(&args);
     let mut engine_builder = SumexEngine::new(
@@ -865,6 +925,7 @@ async fn main() -> Result<()> {
         secrets,
     )
     .with_runtime_secrets(runtime_secrets)
+    .with_shutdown(shutdown_rx.clone())
     .with_policy(policy)
     .with_gc_max_age_secs(args.gc_max_age_secs)
     .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
@@ -889,7 +950,11 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to bind HTTP listener {}", args.http_addr))?;
 
-    engine.spawn_periodic_gc(args.gc_interval_secs, args.gc_max_age_secs);
+    let gc_handle = engine.spawn_periodic_gc_with_shutdown(
+        args.gc_interval_secs,
+        args.gc_max_age_secs,
+        Some(shutdown_rx.clone()),
+    );
 
     let mirrors_dir = args.data_dir.join("mirrors");
     let scheduler = Arc::new(PipelineScheduler::new(
@@ -897,8 +962,11 @@ async fn main() -> Result<()> {
         args.repo_root.clone(),
         Some(mirrors_dir.clone()),
     ));
-    scheduler.clone().spawn(args.scheduler_tick_secs);
+    let scheduler_handle = scheduler
+        .clone()
+        .spawn_with_shutdown(args.scheduler_tick_secs, Some(shutdown_rx.clone()));
 
+    let mut poller_handle = None;
     let github_poller = if !args.github_repos.is_empty() {
         let poller = Arc::new(
             GitHubPoller::new(
@@ -920,16 +988,19 @@ async fn main() -> Result<()> {
             .with_details_base_url(args.github_details_base_url.clone())
             .with_bot_actors(args.github_bot_actors.clone()),
         );
-        poller.clone().spawn();
+        poller_handle = poller
+            .clone()
+            .spawn_with_shutdown(Some(shutdown_rx.clone()));
         Some(poller)
     } else {
         None
     };
 
-    let grpc_service =
-        pb::control_plane_server::ControlPlaneServer::new(ControlPlaneService::new(engine.clone()))
-            .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES);
+    let cp_service = ControlPlaneService::new(engine.clone());
+    let cp_drain = cp_service.clone();
+    let grpc_service = pb::control_plane_server::ControlPlaneServer::new(cp_service)
+        .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES);
     let worker_registry_service = cluster_enabled.then(|| {
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
@@ -956,7 +1027,6 @@ async fn main() -> Result<()> {
         "starting sumex-server (gRPC + MCP Streamable HTTP/SSE)"
     );
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut grpc_shutdown = shutdown_rx.clone();
     let mut http_shutdown = shutdown_rx;
     tokio::spawn(async move {
@@ -983,10 +1053,37 @@ async fn main() -> Result<()> {
         let _ = http_shutdown.wait_for(|&s| s).await;
     });
 
-    tokio::try_join!(
-        async { grpc_fut.await.map_err(anyhow::Error::from) },
-        async { http_fut.await.map_err(anyhow::Error::from) }
-    )?;
+    match tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::try_join!(
+            async { grpc_fut.await.map_err(anyhow::Error::from) },
+            async { http_fut.await.map_err(anyhow::Error::from) }
+        )
+    })
+    .await
+    {
+        Ok(res) => {
+            let _ = res?;
+        }
+        Err(_) => {
+            tracing::warn!("timed out waiting 15s for gRPC/HTTP listeners to drain");
+        }
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        for handle in [gc_handle, scheduler_handle, poller_handle]
+            .into_iter()
+            .flatten()
+        {
+            let _ = handle.await;
+        }
+        if !cp_drain.drain_async_runs(Duration::from_secs(10)).await {
+            tracing::warn!("timed out waiting for async submit_patch runs to drain");
+        }
+        if let Some(ref k8s) = k8s_runner_handle {
+            let _ = k8s.drain_claim_cleanups(Duration::from_secs(10)).await;
+        }
+    })
+    .await;
 
     if let Err(e) = telemetry_guard.shutdown() {
         tracing::warn!(error = %e, "failed to flush OpenTelemetry metrics on shutdown");

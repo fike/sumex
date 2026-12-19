@@ -293,15 +293,88 @@ fn normalize_annotation_path(raw: &str, workdir: Option<&str>) -> Option<String>
     Some(clean_path)
 }
 
+const MAX_GIT_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
+const MAX_PR_FAILURE_ENTRIES: usize = 4096;
+const MAX_PR_FAILURE_ATTEMPTS: u32 = 5;
+const PR_FAILURE_INITIAL_BACKOFF_MS: u64 = 60_000;
+const DEFAULT_BRANCH_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
+const MAX_TELEMETRY_RECORDS: usize = 500;
+const MAX_CURSOR_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy)]
+struct PrFailureBackoff {
+    attempts: u32,
+    next_retry_ms: u64,
+}
+
+fn push_capped<T>(buf: &mut Vec<T>, item: T, max_len: usize) {
+    buf.push(item);
+    if buf.len() > max_len {
+        let excess = buf.len() - max_len;
+        buf.drain(..excess);
+    }
+}
+
+fn insert_cursor_sha(set: &mut HashSet<(String, String)>, key: (String, String)) {
+    if set.len() >= MAX_CURSOR_ENTRIES && !set.contains(&key) {
+        let remove_n = (set.len() + 1).saturating_sub(MAX_CURSOR_ENTRIES);
+        let to_drop: Vec<_> = set.iter().take(remove_n).cloned().collect();
+        for k in to_drop {
+            set.remove(&k);
+        }
+    }
+    set.insert(key);
+}
+
+fn insert_cursor_pr_key(
+    set: &mut HashSet<(String, u64, String, String)>,
+    key: (String, u64, String, String),
+) {
+    if set.len() >= MAX_CURSOR_ENTRIES && !set.contains(&key) {
+        let remove_n = (set.len() + 1).saturating_sub(MAX_CURSOR_ENTRIES);
+        let to_drop: Vec<_> = set.iter().take(remove_n).cloned().collect();
+        for k in to_drop {
+            set.remove(&k);
+        }
+    }
+    set.insert(key);
+}
+
+fn insert_cursor_tag(map: &mut HashMap<String, HashSet<String>>, repo: &str, tag: String) {
+    let set = map.entry(repo.to_string()).or_default();
+    if set.len() >= MAX_CURSOR_ENTRIES && !set.contains(&tag) {
+        let remove_n = (set.len() + 1).saturating_sub(MAX_CURSOR_ENTRIES);
+        let to_drop: Vec<_> = set.iter().take(remove_n).cloned().collect();
+        for k in to_drop {
+            set.remove(&k);
+        }
+    }
+    set.insert(tag);
+}
+
+fn insert_cursor_branch_head(map: &mut HashMap<String, String>, repo: String, sha: String) {
+    if map.len() >= MAX_CURSOR_ENTRIES
+        && !map.contains_key(&repo)
+        && let Some(k) = map.keys().next().cloned()
+    {
+        map.remove(&k);
+    }
+    map.insert(repo, sha);
+}
+
 pub struct GitHubPoller {
     config: GitHubConfig,
     engine: Arc<SumexEngine>,
-    http: reqwest::Client,
+    http: std::result::Result<reqwest::Client, String>,
     etags: RwLock<HashMap<String, String>>,
     seen_shas: RwLock<HashSet<(String, String)>>,
     cursors: RwLock<PollerCursorState>,
-    default_branches: RwLock<HashMap<String, String>>,
+    cursor_persist_lock: Arc<tokio::sync::Mutex<()>>,
+    pr_failures: RwLock<HashMap<(String, u64, String), PrFailureBackoff>>,
+    default_branches: RwLock<HashMap<String, (String, u64)>>,
     installation_tokens: RwLock<HashMap<String, CachedInstallationToken>>,
+    token_refresh_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     auth_identity: RwLock<Option<SumexBotIdentity>>,
     repo_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     mirror_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -326,24 +399,48 @@ impl GitHubPoller {
         .to_string();
         let http = reqwest::Client::builder()
             .user_agent(SUMEX_GITHUB_USER_AGENT)
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(crate::http_util::DEFAULT_HTTP_CONNECT_TIMEOUT)
+            .timeout(crate::http_util::DEFAULT_HTTP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|err| {
-                warn!(
-                    error = %err,
-                    "failed to configure reqwest client; falling back to default client"
-                );
-                reqwest::Client::new()
+            .map_err(|err| {
+                warn!(error = %err, "failed to configure GitHub reqwest client; requests will fail closed");
+                err.to_string()
             });
-        let loaded_cursors = config
-            .state_path
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice::<PollerCursorState>(&bytes).ok())
-            .unwrap_or_default();
+        let loaded_cursors = match config.state_path.as_deref() {
+            Some(p) if p.exists() => match std::fs::read(p) {
+                Ok(bytes) => match serde_json::from_slice::<PollerCursorState>(&bytes) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        let quarantined = p.with_file_name(format!(
+                            "{}.corrupt.{}",
+                            p.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+                            unix_now_ms()
+                        ));
+                        warn!(
+                            path = %p.display(),
+                            backup = %quarantined.display(),
+                            error = %err,
+                            "corrupt GitHub poller cursor JSON; quarantining and starting fresh"
+                        );
+                        let _ = std::fs::rename(p, &quarantined);
+                        PollerCursorState::default()
+                    }
+                },
+                Err(err) => {
+                    warn!(
+                        path = %p.display(),
+                        error = %err,
+                        "failed reading GitHub poller cursor state; starting fresh"
+                    );
+                    PollerCursorState::default()
+                }
+            },
+            _ => PollerCursorState::default(),
+        };
         let mut seen_pr_shas = loaded_cursors.seen_pr_shas.clone();
         for (repo, _, head_sha, _) in &loaded_cursors.seen_pr_keys {
-            seen_pr_shas.insert((repo.clone(), head_sha.clone()));
+            insert_cursor_sha(&mut seen_pr_shas, (repo.clone(), head_sha.clone()));
         }
         Self {
             config,
@@ -352,8 +449,11 @@ impl GitHubPoller {
             etags: RwLock::new(HashMap::new()),
             seen_shas: RwLock::new(seen_pr_shas),
             cursors: RwLock::new(loaded_cursors),
+            cursor_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pr_failures: RwLock::new(HashMap::new()),
             default_branches: RwLock::new(HashMap::new()),
             installation_tokens: RwLock::new(HashMap::new()),
+            token_refresh_locks: std::sync::Mutex::new(HashMap::new()),
             auth_identity: RwLock::new(None),
             repo_locks: std::sync::Mutex::new(HashMap::new()),
             mirror_locks: std::sync::Mutex::new(HashMap::new()),
@@ -399,23 +499,83 @@ impl GitHubPoller {
     }
 
     async fn persist_cursors(&self) {
-        let Some(path) = &self.config.state_path else {
+        let Some(path) = self.config.state_path.clone() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _persist_guard = self.cursor_persist_lock.lock().await;
         let mut snapshot = self.cursors.read().await.clone();
         snapshot.seen_pr_shas = self.seen_shas.read().await.clone();
-        if let Ok(json) = serde_json::to_vec_pretty(&snapshot) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
+        let json = match serde_json::to_vec_pretty(&snapshot) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed serializing GitHub poller cursor state");
+                return;
+            }
+        };
+        let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write as _;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+            if let Some(dir) = parent {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_file_name(format!(
+                "{}.{}.tmp",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+                ulid::Ulid::generate()
+            ));
+            let mut file = std::fs::File::create(&tmp)?;
+            if let Err(err) = file.write_all(&json).and_then(|()| file.sync_all()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+            drop(file);
+            if let Err(err) = std::fs::rename(&tmp, &path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+            #[cfg(unix)]
+            if let Some(dir) = parent
+                && let Ok(df) = std::fs::File::open(dir)
+            {
+                let _ = df.sync_all();
+            }
+            Ok(())
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(error = %err, "failed atomically persisting GitHub poller cursor state");
+            }
+            Err(err) => {
+                warn!(error = %err, "GitHub poller cursor persist task panicked or cancelled");
             }
         }
     }
 
+    fn token_refresh_lock(&self, cache_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .token_refresh_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.entry(cache_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn invalidate_auth_token(&self, repo: &str) {
+        let Some(app) = &self.config.app_auth else {
+            return;
+        };
+        let cache_key = app
+            .installation_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| repo.to_string());
+        self.installation_tokens.write().await.remove(&cache_key);
+    }
+
     async fn resolve_auth_token(&self, repo: &str) -> Result<Option<String>> {
+        validate_repo_slug(repo)?;
         let Some(app) = &self.config.app_auth else {
             return Ok(self.config.token.clone());
         };
@@ -432,6 +592,16 @@ impl GitHubPoller {
             return Ok(Some(cached.token.clone()));
         }
 
+        // Singleflight per cache_key so concurrent polls do not stampede access_tokens.
+        let refresh_lock = self.token_refresh_lock(&cache_key);
+        let _refresh_guard = refresh_lock.lock().await;
+        let now_ms = unix_now_ms();
+        if let Some(cached) = self.installation_tokens.read().await.get(&cache_key)
+            && now_ms < cached.expires_at_ms.saturating_sub(120_000)
+        {
+            return Ok(Some(cached.token.clone()));
+        }
+
         let jwt = build_app_jwt(&app.app_id, &app.private_key_pem, now_ms / 1000)?;
         let api_base = self.config.api_base_url.trim_end_matches('/');
 
@@ -440,7 +610,7 @@ impl GitHubPoller {
             None => {
                 let inst_url = format!("{api_base}/repos/{repo}/installation");
                 let resp = self
-                    .http
+                    .http_client()?
                     .get(&inst_url)
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
@@ -448,16 +618,28 @@ impl GitHubPoller {
                     .send()
                     .await
                     .context("GitHub API GET repo installation failed")?;
-                self.record_rate_limit(resp.status(), resp.headers()).await;
-                if !resp.status().is_success() {
-                    let st = resp.status();
-                    let body =
-                        self.sanitize_error(&resp.text().await.unwrap_or_default(), Some(&jwt));
+                let st = resp.status();
+                let headers = resp.headers().clone();
+                if !st.is_success() {
+                    let raw_body = crate::http_util::read_capped_text(
+                        resp,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    self.record_rate_limit_with_body(st, &headers, Some(&raw_body))
+                        .await;
+                    let body = self.sanitize_error(&raw_body, Some(&jwt));
                     anyhow::bail!(
                         "GitHub App installation lookup {inst_url} returned {st}: {body}"
                     );
                 }
-                let val: serde_json::Value = resp.json().await?;
+                self.record_rate_limit(st, &headers).await;
+                let val: serde_json::Value = crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await?;
                 val.get("id")
                     .and_then(|v| v.as_u64())
                     .context("missing installation id in GitHub response")?
@@ -466,7 +648,7 @@ impl GitHubPoller {
 
         let token_url = format!("{api_base}/app/installations/{installation_id}/access_tokens");
         let resp = self
-            .http
+            .http_client()?
             .post(&token_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -474,24 +656,38 @@ impl GitHubPoller {
             .send()
             .await
             .context("GitHub API POST installation access_tokens failed")?;
-        self.record_rate_limit(resp.status(), resp.headers()).await;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), Some(&jwt));
+        let st = resp.status();
+        let headers = resp.headers().clone();
+        if !st.is_success() {
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(st, &headers, Some(&raw_body))
+                .await;
+            let body = self.sanitize_error(&raw_body, Some(&jwt));
             anyhow::bail!("GitHub App access_tokens {token_url} returned {st}: {body}");
         }
-        let val: serde_json::Value = resp.json().await?;
+        self.record_rate_limit(st, &headers).await;
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await?;
         let token = val
             .get("token")
             .and_then(|v| v.as_str())
             .context("missing token in GitHub App access_tokens response")?
             .to_string();
+        let expires_at_ms = val
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339_utc_ms)
+            .unwrap_or_else(|| unix_now_ms() + 55 * 60 * 1000);
 
         self.installation_tokens.write().await.insert(
             cache_key,
             CachedInstallationToken {
                 token: token.clone(),
-                expires_at_ms: unix_now_ms() + 55 * 60 * 1000,
+                expires_at_ms,
             },
         );
 
@@ -507,8 +703,19 @@ impl GitHubPoller {
     }
 
     async fn record_rate_limit(&self, status: StatusCode, headers: &reqwest::header::HeaderMap) {
+        self.record_rate_limit_with_body(status, headers, None)
+            .await;
+    }
+
+    async fn record_rate_limit_with_body(
+        &self,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: Option<&str>,
+    ) {
         let now_ms = unix_now_ms();
-        let Some(until_ms) = compute_rate_limit_until_ms(status, headers, now_ms) else {
+        let Some(until_ms) = compute_rate_limit_until_ms_with_body(status, headers, body, now_ms)
+        else {
             return;
         };
         let mut guard = self.rate_limit_until_ms.write().await;
@@ -534,7 +741,16 @@ impl GitHubPoller {
 
     /// Spawns the background outbound polling loop (zero inbound ports required).
     pub fn spawn(self: Arc<Self>) {
-        tokio::spawn(async move {
+        let shutdown_rx = self.engine.shutdown_rx();
+        let _ = self.spawn_with_shutdown(shutdown_rx);
+    }
+
+    /// Spawns a shutdown-aware background outbound polling loop (interrupts backoff sleeps promptly).
+    pub fn spawn_with_shutdown(
+        self: Arc<Self>,
+        mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        Some(tokio::spawn(async move {
             info!(
                 repos = ?self.config.repos,
                 interval_secs = self.config.poll_interval_secs,
@@ -546,19 +762,34 @@ impl GitHubPoller {
                 tokio::time::interval(Duration::from_secs(self.config.poll_interval_secs.max(1)));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                }
                 let rem = self.rate_limit_remaining_ms().await;
                 if rem > 0 {
-                    tokio::time::sleep(Duration::from_millis(rem.min(MAX_RATE_LIMIT_BACKOFF_MS)))
-                        .await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(rem.min(MAX_RATE_LIMIT_BACKOFF_MS))) => {}
+                        () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                    }
                 }
                 for repo in &self.config.repos {
+                    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return;
+                    }
                     if let Err(e) = self.poll_repo(repo).await {
-                        warn!(repo = %repo, error = %e, "GitHub poll cycle failed");
+                        let redacted_err = self.sanitize_error(&format!("{e:#}"), None);
+                        warn!(repo = %repo, error = %redacted_err, "GitHub poll cycle failed");
                     }
                 }
             }
-        });
+        }))
+    }
+
+    fn http_client(&self) -> Result<&reqwest::Client> {
+        self.http
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("GitHub HTTP client unavailable: {err}"))
     }
 
     fn repo_lock(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -583,8 +814,8 @@ impl GitHubPoller {
         if let Some(app) = &self.config.app_auth {
             let app_id_parsed = app.app_id.parse::<u64>().ok();
             if let Ok(jwt) = build_app_jwt(&app.app_id, &app.private_key_pem, unix_now_ms() / 1000)
-                && let Ok(resp) = self
-                    .http
+                && let Ok(http) = self.http_client()
+                && let Ok(resp) = http
                     .get(format!("{api_base}/app"))
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
@@ -594,7 +825,11 @@ impl GitHubPoller {
             {
                 self.record_rate_limit(resp.status(), resp.headers()).await;
                 if resp.status() == StatusCode::OK
-                    && let Ok(val) = resp.json::<serde_json::Value>().await
+                    && let Ok(val) = crate::http_util::read_capped_json::<serde_json::Value>(
+                        resp,
+                        crate::http_util::MAX_API_RESPONSE_BYTES,
+                    )
+                    .await
                 {
                     let mut logins = Vec::new();
                     if let Some(slug) = val
@@ -622,8 +857,8 @@ impl GitHubPoller {
         }
 
         let tok = token?;
-        if let Ok(resp) = self
-            .http
+        let http = self.http_client().ok()?;
+        if let Ok(resp) = http
             .get(format!("{api_base}/user"))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -633,7 +868,11 @@ impl GitHubPoller {
         {
             self.record_rate_limit(resp.status(), resp.headers()).await;
             if resp.status() == StatusCode::OK
-                && let Ok(val) = resp.json::<serde_json::Value>().await
+                && let Ok(val) = crate::http_util::read_capped_json::<serde_json::Value>(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await
                 && let Some(login) = val
                     .get("login")
                     .and_then(|v| v.as_str())
@@ -652,6 +891,7 @@ impl GitHubPoller {
     }
 
     pub async fn poll_repo(&self, repo: &str) -> Result<()> {
+        validate_repo_slug(repo)?;
         let lock = self.repo_lock(repo);
         let _repo_guard = lock.lock().await;
         let rem = self.rate_limit_remaining_ms().await;
@@ -694,11 +934,13 @@ impl GitHubPoller {
         let mut next_url = Some(initial_url.to_string());
         let mut page = 0usize;
         let mut truncated = false;
+        let mut cycle_detected = false;
 
         while let Some(url) = next_url.take() {
             if !visited.insert(url.clone()) {
                 warn!(url = %url, "detected cycle in GitHub Link pagination; stopping");
                 truncated = true;
+                cycle_detected = true;
                 break;
             }
             if page >= MAX_GITHUB_PAGES {
@@ -713,7 +955,7 @@ impl GitHubPoller {
             self.ensure_rate_limit_ok().await?;
 
             let mut req = self
-                .http
+                .http_client()?
                 .get(&url)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
@@ -737,29 +979,41 @@ impl GitHubPoller {
             }
 
             let status = resp.status();
-            self.record_rate_limit(status, resp.headers()).await;
+            let headers = resp.headers().clone();
 
             if page == 0 && status == StatusCode::NOT_MODIFIED {
+                self.record_rate_limit(status, &headers).await;
                 self.telemetry.write().await.not_modified_304_hits += 1;
                 return Ok(PaginatedFetch::NotModified);
             }
             if page == 0 && allow_404 && status == StatusCode::NOT_FOUND {
+                self.record_rate_limit(status, &headers).await;
                 return Ok(PaginatedFetch::NotFound);
             }
             if !status.is_success() {
-                let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), token);
+                let raw_body = crate::http_util::read_capped_text(
+                    resp,
+                    crate::http_util::MAX_ERROR_BODY_BYTES,
+                )
+                .await
+                .unwrap_or_default();
+                self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                    .await;
+                let body = self.sanitize_error(&raw_body, token);
                 anyhow::bail!("GitHub API {url} returned {status}: {body}");
             }
+            self.record_rate_limit(status, &headers).await;
 
             if page == 0 {
-                page1_etag = resp
-                    .headers()
+                page1_etag = headers
                     .get("etag")
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
             }
-            let following = parse_next_link(resp.headers(), &self.config.api_base_url);
-            let page_items: Vec<T> = resp.json().await?;
+            let following = parse_next_link(&headers, &self.config.api_base_url);
+            let page_items: Vec<T> =
+                crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                    .await?;
             items.extend(page_items);
             page += 1;
             next_url = following;
@@ -769,10 +1023,47 @@ impl GitHubPoller {
             items,
             etag: page1_etag,
             truncated,
+            cycle_detected,
         })
     }
 
+    async fn fetch_paginated_json_with_401_retry<T: serde::de::DeserializeOwned>(
+        &self,
+        repo: &str,
+        initial_url: &str,
+        token: Option<&str>,
+        if_none_match: Option<&str>,
+        allow_404: bool,
+        count_poll_telemetry: bool,
+    ) -> Result<PaginatedFetch<T>> {
+        let first = self
+            .fetch_paginated_json(
+                initial_url,
+                token,
+                if_none_match,
+                allow_404,
+                count_poll_telemetry,
+            )
+            .await;
+        match first {
+            Err(e) if self.config.app_auth.is_some() && e.to_string().contains("returned 401 ") => {
+                self.invalidate_auth_token(repo).await;
+                let refreshed = self.resolve_auth_token(repo).await?;
+                self.fetch_paginated_json(
+                    initial_url,
+                    refreshed.as_deref(),
+                    if_none_match,
+                    allow_404,
+                    false,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
     async fn poll_open_prs(&self, repo: &str, token: Option<&str>) -> Result<()> {
+        validate_repo_slug(repo)?;
         let url = format!(
             "{}/repos/{}/pulls?state=open&per_page=100",
             self.config.api_base_url.trim_end_matches('/'),
@@ -782,7 +1073,14 @@ impl GitHubPoller {
         let etag_key = format!("pulls:{repo}");
         let cached_etag = self.etags.read().await.get(&etag_key).cloned();
         let fetched = match self
-            .fetch_paginated_json::<GhPullRequest>(&url, token, cached_etag.as_deref(), false, true)
+            .fetch_paginated_json_with_401_retry::<GhPullRequest>(
+                repo,
+                &url,
+                token,
+                cached_etag.as_deref(),
+                false,
+                true,
+            )
             .await
         {
             Ok(f) => f,
@@ -791,16 +1089,18 @@ impl GitHubPoller {
                 return Err(e);
             }
         };
-        let (prs, response_etag, truncated) = match fetched {
+        let (prs, response_etag, truncated, _cycle) = match fetched {
             PaginatedFetch::NotModified | PaginatedFetch::NotFound => return Ok(()),
             PaginatedFetch::Items {
                 items,
                 etag,
                 truncated,
-            } => (items, etag, truncated),
+                cycle_detected,
+            } => (items, etag, truncated, cycle_detected),
         };
 
         let mut all_succeeded = true;
+        let now_ms = unix_now_ms();
         for pr in prs {
             let base_sha = pr.base.as_ref().map(|b| b.sha.clone()).unwrap_or_default();
             let key = (repo.to_string(), pr.head.sha.clone());
@@ -829,19 +1129,61 @@ impl GitHubPoller {
                 continue;
             }
 
+            let fail_key = (repo.to_string(), pr.number, pr.head.sha.clone());
+            if let Some(backoff) = self.pr_failures.read().await.get(&fail_key).copied() {
+                if backoff.attempts >= MAX_PR_FAILURE_ATTEMPTS {
+                    continue;
+                }
+                if now_ms < backoff.next_retry_ms {
+                    // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
+                    all_succeeded = false;
+                    continue;
+                }
+            }
+
             match self.process_pr(repo, &pr).await {
                 Ok(()) => {
-                    self.seen_shas.write().await.insert(key);
-                    self.cursors.write().await.seen_pr_keys.insert(detailed_key);
+                    self.pr_failures.write().await.remove(&fail_key);
+                    insert_cursor_sha(&mut *self.seen_shas.write().await, key);
+                    insert_cursor_pr_key(
+                        &mut self.cursors.write().await.seen_pr_keys,
+                        detailed_key,
+                    );
                     self.persist_cursors().await;
                 }
                 Err(e) => {
-                    all_succeeded = false;
+                    let attempts = {
+                        let mut failures = self.pr_failures.write().await;
+                        if failures.len() >= MAX_PR_FAILURE_ENTRIES
+                            && !failures.contains_key(&fail_key)
+                            && let Some(oldest) = failures
+                                .iter()
+                                .min_by_key(|(_, v)| v.next_retry_ms)
+                                .map(|(k, _)| k.clone())
+                        {
+                            failures.remove(&oldest);
+                        }
+                        let entry = failures.entry(fail_key).or_insert(PrFailureBackoff {
+                            attempts: 0,
+                            next_retry_ms: 0,
+                        });
+                        entry.attempts = entry.attempts.saturating_add(1);
+                        let exp_shift = entry.attempts.saturating_sub(1).min(6);
+                        let delay_ms = PR_FAILURE_INITIAL_BACKOFF_MS
+                            .saturating_mul(1u64 << exp_shift)
+                            .min(MAX_RATE_LIMIT_BACKOFF_MS);
+                        entry.next_retry_ms = unix_now_ms().saturating_add(delay_ms);
+                        entry.attempts
+                    };
+                    if attempts < MAX_PR_FAILURE_ATTEMPTS {
+                        all_succeeded = false;
+                    }
                     let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
                     warn!(
                         repo = %repo,
                         pr = pr.number,
                         sha = %pr.head.sha,
+                        attempts,
                         error = %redacted_err,
                         "failed processing PR"
                     );
@@ -861,7 +1203,13 @@ impl GitHubPoller {
     }
 
     async fn resolve_default_branch(&self, repo: &str, token: Option<&str>) -> String {
-        if let Some(b) = self.default_branches.read().await.get(repo) {
+        if validate_repo_slug(repo).is_err() {
+            return "main".to_string();
+        }
+        let now_ms = unix_now_ms();
+        if let Some((b, cached_at)) = self.default_branches.read().await.get(repo)
+            && now_ms.saturating_sub(*cached_at) < DEFAULT_BRANCH_CACHE_TTL_MS
+        {
             return b.clone();
         }
         if self.rate_limit_remaining_ms().await > 0 {
@@ -872,8 +1220,10 @@ impl GitHubPoller {
             self.config.api_base_url.trim_end_matches('/'),
             repo
         );
-        let mut req = self
-            .http
+        let Ok(http) = self.http_client() else {
+            return "main".to_string();
+        };
+        let mut req = http
             .get(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
@@ -888,7 +1238,13 @@ impl GitHubPoller {
         if status != StatusCode::OK {
             return "main".to_string();
         }
-        let Some(branch) = resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+        let Some(branch) = crate::http_util::read_capped_json::<serde_json::Value>(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| {
             v.get("default_branch")
                 .and_then(|b| b.as_str())
                 .map(str::trim)
@@ -900,11 +1256,12 @@ impl GitHubPoller {
         self.default_branches
             .write()
             .await
-            .insert(repo.to_string(), branch.clone());
+            .insert(repo.to_string(), (branch.clone(), unix_now_ms()));
         branch
     }
 
     async fn poll_default_branch(&self, repo: &str, token: Option<&str>) -> Result<()> {
+        validate_repo_slug(repo)?;
         self.ensure_rate_limit_ok().await?;
         let branch = self.resolve_default_branch(repo, token).await;
         self.ensure_rate_limit_ok().await?;
@@ -915,44 +1272,72 @@ impl GitHubPoller {
             branch
         );
         let etag_key = format!("branch:{repo}:{branch}");
-        let mut req = self
-            .http
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(etag) = self.etags.read().await.get(&etag_key) {
-            req = req.header("If-None-Match", etag);
-        }
-
-        let resp = req.send().await.context("GitHub API GET branch failed")?;
+        let mut active_token = token.map(String::from);
+        let mut retried_401 = false;
+        let resp = loop {
+            let mut req = self
+                .http_client()?
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(tok) = active_token.as_deref() {
+                req = req.bearer_auth(tok);
+            }
+            if let Some(etag) = self.etags.read().await.get(&etag_key) {
+                req = req.header("If-None-Match", etag);
+            }
+            let r = req.send().await.context("GitHub API GET branch failed")?;
+            if r.status() == StatusCode::UNAUTHORIZED
+                && self.config.app_auth.is_some()
+                && !retried_401
+            {
+                retried_401 = true;
+                self.invalidate_auth_token(repo).await;
+                active_token = self.resolve_auth_token(repo).await?;
+                continue;
+            }
+            break r;
+        };
         let status = resp.status();
-        self.record_rate_limit(status, resp.headers()).await;
+        let headers = resp.headers().clone();
         if status == StatusCode::NOT_MODIFIED {
+            self.record_rate_limit(status, &headers).await;
             self.telemetry.write().await.not_modified_304_hits += 1;
             return Ok(());
         }
         if status == StatusCode::NOT_FOUND {
+            self.record_rate_limit(status, &headers).await;
+            self.default_branches.write().await.remove(repo);
+            self.etags.write().await.remove(&etag_key);
             return Ok(());
         }
         if !status.is_success() {
             self.etags.write().await.remove(&etag_key);
-            let body = self.sanitize_error(&resp.text().await.unwrap_or_default(), token);
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                .await;
+            let body = self.sanitize_error(&raw_body, active_token.as_deref());
             anyhow::bail!("GitHub API {url} returned {status}: {body}");
         }
-        let response_etag = resp
-            .headers()
+        self.record_rate_limit(status, &headers).await;
+        let response_etag = headers
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
 
-        let info: GhBranchInfo = match resp.json().await {
+        let info: GhBranchInfo = match crate::http_util::read_capped_json(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        {
             Ok(i) => i,
             Err(e) => {
                 self.etags.write().await.remove(&etag_key);
-                return Err(e.into());
+                return Err(e);
             }
         };
         let sha = info.commit.sha;
@@ -965,11 +1350,11 @@ impl GitHubPoller {
         }
 
         if prev.is_none() && self.config.seed_initial_refs {
-            self.cursors
-                .write()
-                .await
-                .branch_heads
-                .insert(repo.to_string(), sha.clone());
+            insert_cursor_branch_head(
+                &mut self.cursors.write().await.branch_heads,
+                repo.to_string(),
+                sha.clone(),
+            );
             self.persist_cursors().await;
             if let Some(etag) = response_etag {
                 self.etags.write().await.insert(etag_key, etag);
@@ -988,11 +1373,11 @@ impl GitHubPoller {
             .await
         {
             Ok(()) => {
-                self.cursors
-                    .write()
-                    .await
-                    .branch_heads
-                    .insert(repo.to_string(), sha);
+                insert_cursor_branch_head(
+                    &mut self.cursors.write().await.branch_heads,
+                    repo.to_string(),
+                    sha,
+                );
                 self.persist_cursors().await;
                 if let Some(etag) = response_etag {
                     self.etags.write().await.insert(etag_key, etag);
@@ -1007,6 +1392,7 @@ impl GitHubPoller {
     }
 
     async fn poll_release_tags(&self, repo: &str, token: Option<&str>) -> Result<()> {
+        validate_repo_slug(repo)?;
         let url = format!(
             "{}/repos/{}/tags?per_page=100",
             self.config.api_base_url.trim_end_matches('/'),
@@ -1015,7 +1401,14 @@ impl GitHubPoller {
         let etag_key = format!("tags:{repo}");
         let cached_etag = self.etags.read().await.get(&etag_key).cloned();
         let fetched = match self
-            .fetch_paginated_json::<GhTagInfo>(&url, token, cached_etag.as_deref(), true, false)
+            .fetch_paginated_json_with_401_retry::<GhTagInfo>(
+                repo,
+                &url,
+                token,
+                cached_etag.as_deref(),
+                true,
+                false,
+            )
             .await
         {
             Ok(f) => f,
@@ -1024,13 +1417,14 @@ impl GitHubPoller {
                 return Err(e);
             }
         };
-        let (tags, response_etag, truncated) = match fetched {
+        let (tags, response_etag, _truncated, cycle_detected) = match fetched {
             PaginatedFetch::NotModified | PaginatedFetch::NotFound => return Ok(()),
             PaginatedFetch::Items {
                 items,
                 etag,
                 truncated,
-            } => (items, etag, truncated),
+                cycle_detected,
+            } => (items, etag, truncated, cycle_detected),
         };
 
         let mut seen_in_batch = HashSet::new();
@@ -1042,7 +1436,11 @@ impl GitHubPoller {
         let seeded_now = {
             let mut cur = self.cursors.write().await;
             if !cur.seen_tags.contains_key(repo) && self.config.seed_initial_refs {
-                let initial: HashSet<String> = v_tags.iter().map(|t| t.name.clone()).collect();
+                let initial: HashSet<String> = v_tags
+                    .iter()
+                    .take(MAX_CURSOR_ENTRIES)
+                    .map(|t| t.name.clone())
+                    .collect();
                 cur.seen_tags.insert(repo.to_string(), initial);
                 true
             } else {
@@ -1051,7 +1449,7 @@ impl GitHubPoller {
         };
         if seeded_now {
             self.persist_cursors().await;
-            if !truncated && let Some(etag) = response_etag {
+            if !cycle_detected && let Some(etag) = response_etag {
                 self.etags.write().await.insert(etag_key, etag);
             }
             info!(repo = %repo, count = v_tags.len(), "seeded existing release tags without retroactive runs");
@@ -1076,23 +1474,20 @@ impl GitHubPoller {
                 .await
             {
                 Ok(()) => {
-                    self.cursors
-                        .write()
-                        .await
-                        .seen_tags
-                        .entry(repo.to_string())
-                        .or_default()
-                        .insert(tag.name);
+                    insert_cursor_tag(&mut self.cursors.write().await.seen_tags, repo, tag.name);
                     self.persist_cursors().await;
                 }
                 Err(e) => {
                     all_succeeded = false;
-                    warn!(repo = %repo, tag = %tag.name, sha = %tag.commit.sha, error = %e, "failed processing release tag");
+                    let redacted = self.sanitize_error(&format!("{e:#}"), token);
+                    warn!(repo = %repo, tag = %tag.name, sha = %tag.commit.sha, error = %redacted, "failed processing release tag");
                 }
             }
         }
 
-        if all_succeeded && !truncated {
+        // Cache page-1 ETag even when truncated by MAX_GITHUB_PAGES (>5000 tags),
+        // unless pagination hit a cycle.
+        if all_succeeded && !cycle_detected {
             if let Some(etag) = response_etag {
                 self.etags.write().await.insert(etag_key, etag);
             }
@@ -1277,18 +1672,18 @@ impl GitHubPoller {
                 )
                 .await;
 
-                self.telemetry
-                    .write()
-                    .await
-                    .evaluated_prs
-                    .push(EvaluatedPrRecord {
+                push_capped(
+                    &mut self.telemetry.write().await.evaluated_prs,
+                    EvaluatedPrRecord {
                         repo: repo.to_string(),
                         pr_number: pr.number,
                         head_sha: pr.head.sha.clone(),
                         run_id: res.run_id,
                         state: res.state,
                         latency_ms: res.patch_to_feedback_ms,
-                    });
+                    },
+                    MAX_TELEMETRY_RECORDS,
+                );
             }
             Err(e) => {
                 self.report_runner_error(
@@ -1514,11 +1909,9 @@ impl GitHubPoller {
         )
         .await;
 
-        self.telemetry
-            .write()
-            .await
-            .evaluated_events
-            .push(EvaluatedEventRecord {
+        push_capped(
+            &mut self.telemetry.write().await.evaluated_events,
+            EvaluatedEventRecord {
                 kind: "branch_push".into(),
                 repo: repo.to_string(),
                 reference: branch.to_string(),
@@ -1526,7 +1919,9 @@ impl GitHubPoller {
                 run_id: res.run_id,
                 state: res.state,
                 latency_ms: res.patch_to_feedback_ms,
-            });
+            },
+            MAX_TELEMETRY_RECORDS,
+        );
 
         Ok(())
     }
@@ -1675,11 +2070,9 @@ impl GitHubPoller {
             )
             .await;
 
-        self.telemetry
-            .write()
-            .await
-            .evaluated_events
-            .push(EvaluatedEventRecord {
+        push_capped(
+            &mut self.telemetry.write().await.evaluated_events,
+            EvaluatedEventRecord {
                 kind: "release_tag".into(),
                 repo: repo.to_string(),
                 reference: tag.to_string(),
@@ -1687,7 +2080,9 @@ impl GitHubPoller {
                 run_id: res.run_id,
                 state: res.state,
                 latency_ms: res.patch_to_feedback_ms,
-            });
+            },
+            MAX_TELEMETRY_RECORDS,
+        );
 
         Ok(())
     }
@@ -1811,7 +2206,11 @@ impl GitHubPoller {
         }
 
         let tracked_default_branch = if branch_head.is_some() {
-            self.default_branches.read().await.get(repo).cloned()
+            self.default_branches
+                .read()
+                .await
+                .get(repo)
+                .map(|(branch, _)| branch.clone())
         } else {
             None
         };
@@ -2222,6 +2621,10 @@ impl GitHubPoller {
             );
             return Ok(());
         }
+        validate_repo_slug(repo)?;
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(());
+        }
 
         let url = format!(
             "{}/repos/{}/statuses/{}",
@@ -2244,7 +2647,7 @@ impl GitHubPoller {
         }
 
         let mut req = self
-            .http
+            .http_client()?
             .post(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2259,8 +2662,12 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text =
-                self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
+            let text = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token.as_deref(),
+            );
             warn!(repo = %repo, sha = %sha, %status, body = %text, "failed to post GitHub commit status");
         }
         Ok(())
@@ -2428,6 +2835,10 @@ impl GitHubPoller {
         if self.config.dry_run_status {
             return Ok(None);
         }
+        validate_repo_slug(repo)?;
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(None);
+        }
         let list_url = format!(
             "{}/repos/{}/issues/{}/comments?per_page=100",
             self.config.api_base_url.trim_end_matches('/'),
@@ -2438,10 +2849,9 @@ impl GitHubPoller {
         let identity = self.resolve_auth_identity(token.as_deref()).await;
         let is_app_auth = self.config.app_auth.is_some();
         let mut existing_comment: Option<(u64, String)> = None;
-        if let Ok(PaginatedFetch::Items {
-            items: comments, ..
-        }) = self
-            .fetch_paginated_json::<serde_json::Value>(
+        match self
+            .fetch_paginated_json_with_401_retry::<serde_json::Value>(
+                repo,
                 &list_url,
                 token.as_deref(),
                 None,
@@ -2450,18 +2860,33 @@ impl GitHubPoller {
             )
             .await
         {
-            for c in comments {
-                if is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
-                    && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
-                {
-                    let old_body = c
-                        .get("body")
-                        .and_then(|b| b.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    existing_comment = Some((cid, old_body));
-                    break;
+            Ok(PaginatedFetch::Items {
+                items: comments, ..
+            }) => {
+                for c in comments {
+                    if is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
+                        && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
+                    {
+                        let old_body = c
+                            .get("body")
+                            .and_then(|b| b.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        existing_comment = Some((cid, old_body));
+                        break;
+                    }
                 }
+            }
+            Ok(PaginatedFetch::NotFound | PaginatedFetch::NotModified) => {}
+            Err(err) => {
+                let redacted = self.sanitize_error(&format!("{err:#}"), token.as_deref());
+                warn!(
+                    repo = %repo,
+                    pr = pr_number,
+                    error = %redacted,
+                    "failed listing PR comments; aborting upsert to avoid duplicate comment"
+                );
+                return Ok(None);
             }
         }
 
@@ -2472,7 +2897,7 @@ impl GitHubPoller {
             let patch_body = compose_sticky_pr_comment(Some(&old_body), body_md);
             let patch_url = format!("{api_base}/repos/{repo}/issues/comments/{cid}");
             let mut preq = self
-                .http
+                .http_client()?
                 .patch(&patch_url)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2482,15 +2907,30 @@ impl GitHubPoller {
             }
             let resp = preq.send().await?;
             let st = resp.status();
-            self.record_rate_limit(st, resp.headers()).await;
+            let headers = resp.headers().clone();
             if st.is_success() {
-                let val: serde_json::Value = resp.json().await?;
+                self.record_rate_limit(st, &headers).await;
+                let val: serde_json::Value = crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await?;
                 return Ok(val
                     .get("html_url")
                     .and_then(|v| v.as_str())
                     .map(String::from));
             }
-            let txt = self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
+            let raw_txt =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(st, &headers, Some(&raw_txt))
+                .await;
+            let txt = self.sanitize_error(&raw_txt, token.as_deref());
+            if is_rate_limit_response(st, &headers, &raw_txt) {
+                warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment hit rate limit; skipping POST fallback");
+                return Ok(None);
+            }
             if st != StatusCode::FORBIDDEN && st != StatusCode::NOT_FOUND {
                 warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, body = %txt, "failed to PATCH PR evidence comment");
                 return Ok(None);
@@ -2498,9 +2938,13 @@ impl GitHubPoller {
             warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment denied/missing; falling back to POST");
         }
 
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(None);
+        }
+
         let post_body = compose_sticky_pr_comment(None, body_md);
         let mut wreq = self
-            .http
+            .http_client()?
             .post(&post_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2513,11 +2957,18 @@ impl GitHubPoller {
         self.record_rate_limit(resp.status(), resp.headers()).await;
         if !resp.status().is_success() {
             let st = resp.status();
-            let txt = self.sanitize_error(&resp.text().await.unwrap_or_default(), token.as_deref());
+            let txt = self.sanitize_error(
+                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                token.as_deref(),
+            );
             warn!(repo = %repo, pr = pr_number, %st, body = %txt, "failed to upsert PR evidence comment");
             return Ok(None);
         }
-        let val: serde_json::Value = resp.json().await?;
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await?;
         Ok(val
             .get("html_url")
             .and_then(|v| v.as_str())
@@ -2592,7 +3043,10 @@ impl GitHubPoller {
         &self,
         params: CreateCheckRunParams<'_>,
     ) -> Option<(u64, Option<String>)> {
-        if self.config.dry_run_status {
+        if self.config.dry_run_status
+            || validate_repo_slug(params.repo).is_err()
+            || self.rate_limit_remaining_ms().await > 0
+        {
             return None;
         }
         let url = format!(
@@ -2621,7 +3075,8 @@ impl GitHubPoller {
             }
         }
         let mut req = self
-            .http
+            .http_client()
+            .ok()?
             .post(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2634,7 +3089,10 @@ impl GitHubPoller {
         if !resp.status().is_success() {
             return None;
         }
-        let val: serde_json::Value = resp.json().await.ok()?;
+        let val: serde_json::Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .ok()?;
         let id = val.get("id").and_then(|v| v.as_u64())?;
         let html_url = val
             .get("html_url")
@@ -2648,7 +3106,10 @@ impl GitHubPoller {
         repo: &str,
         patch: CheckRunPatch<'_>,
     ) -> Option<Option<String>> {
-        if self.config.dry_run_status {
+        if self.config.dry_run_status
+            || validate_repo_slug(repo).is_err()
+            || self.rate_limit_remaining_ms().await > 0
+        {
             return None;
         }
         let url = format!(
@@ -2677,7 +3138,8 @@ impl GitHubPoller {
             }
         }
         let mut req = self
-            .http
+            .http_client()
+            .ok()?
             .patch(&url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -2690,11 +3152,13 @@ impl GitHubPoller {
         if !resp.status().is_success() {
             return None;
         }
-        let html_url = resp
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("html_url").and_then(|u| u.as_str()).map(String::from));
+        let html_url = crate::http_util::read_capped_json::<serde_json::Value>(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        .ok()
+        .and_then(|v| v.get("html_url").and_then(|u| u.as_str()).map(String::from));
         Some(html_url)
     }
 
@@ -2767,8 +3231,9 @@ impl GitHubPoller {
             }
         }
 
-        let (ev_tx, mut ev_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::engine::pb::RunEvent>();
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<crate::engine::pb::RunEvent>(
+            crate::engine::RUN_EVENT_CHANNEL_CAPACITY,
+        );
         let mut run_id: Option<String> = None;
         let mut step_diags: HashMap<String, sumex_distill::DistilledDiagnostics> = HashMap::new();
         let mut completed_steps: HashSet<String> = HashSet::new();
@@ -3156,26 +3621,161 @@ enum PaginatedFetch<T> {
         items: Vec<T>,
         etag: Option<String>,
         truncated: bool,
+        cycle_detected: bool,
     },
 }
 
-fn compute_rate_limit_until_ms(
+/// Converts proleptic Gregorian `(year, month, day)` to days since Unix epoch 1970-01-01 (Howard Hinnant).
+fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parses an RFC 7231 IMF-fixdate header (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`) into UTC unix seconds.
+fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .split_once(',')
+        .map(|(_, r)| r.trim())
+        .unwrap_or(trimmed);
+    let mut parts = rest.split_whitespace();
+    let day: u8 = parts.next()?.parse().ok()?;
+    let month_str = parts.next()?;
+    let month: u8 = match month_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_part = parts.next()?;
+    let tz = parts.next()?;
+    if tz != "GMT" && tz != "UTC" {
+        return None;
+    }
+    let mut hms = time_part.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    Some(
+        (days as u64)
+            .saturating_mul(86_400)
+            .saturating_add(hour * 3600 + min * 60 + sec),
+    )
+}
+
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into unix milliseconds.
+fn parse_rfc3339_utc_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (date_part, rest) = trimmed.split_once('T')?;
+    let time_part = rest.strip_suffix('Z')?;
+    let time_part = time_part.split('.').next()?;
+    let mut ymd = date_part.split('-');
+    let year: i64 = ymd.next()?.parse().ok()?;
+    let month: u8 = ymd.next()?.parse().ok()?;
+    let day: u8 = ymd.next()?.parse().ok()?;
+    if ymd.next().is_some() {
+        return None;
+    }
+    let mut hms = time_part.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .saturating_mul(86_400)
+        .saturating_add(hour * 3600 + min * 60 + sec);
+    Some(secs.saturating_mul(1000))
+}
+
+fn is_secondary_rate_limit_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("secondary rate limit")
+        || lower.contains("abuse detection")
+        || lower.contains("api rate limit exceeded")
+}
+
+fn is_rate_limit_response(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    if status == StatusCode::FORBIDDEN || status == StatusCode::SERVICE_UNAVAILABLE {
+        let remaining_zero = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.trim() == "0");
+        if remaining_zero || headers.contains_key(reqwest::header::RETRY_AFTER) {
+            return true;
+        }
+        return is_secondary_rate_limit_body(body);
+    }
+    false
+}
+
+fn compute_rate_limit_until_ms_with_body(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: Option<&str>,
     now_ms: u64,
 ) -> Option<u64> {
     if (status == StatusCode::TOO_MANY_REQUESTS
         || status == StatusCode::FORBIDDEN
         || status == StatusCode::SERVICE_UNAVAILABLE)
-        && let Some(secs) = headers
+        && let Some(raw_retry) = headers
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
     {
-        let backoff_ms = secs
-            .saturating_mul(1000)
-            .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
-        return Some(now_ms.saturating_add(backoff_ms));
+        if let Ok(secs) = raw_retry.trim().parse::<u64>() {
+            let backoff_ms = secs
+                .saturating_mul(1000)
+                .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
+            return Some(now_ms.saturating_add(backoff_ms));
+        }
+        if let Some(target_secs) = parse_http_date_unix_secs(raw_retry) {
+            let target_ms = target_secs.saturating_mul(1000);
+            if target_ms > now_ms {
+                let backoff_ms = target_ms
+                    .saturating_sub(now_ms)
+                    .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
+                return Some(now_ms.saturating_add(backoff_ms));
+            }
+            return Some(now_ms.saturating_add(1000));
+        }
     }
 
     let remaining_zero = headers
@@ -3196,6 +3796,12 @@ fn compute_rate_limit_until_ms(
         if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
             return Some(now_ms.saturating_add(60_000));
         }
+    }
+
+    if (status == StatusCode::FORBIDDEN || status == StatusCode::SERVICE_UNAVAILABLE)
+        && body.is_some_and(is_secondary_rate_limit_body)
+    {
+        return Some(now_ms.saturating_add(60_000));
     }
 
     if status == StatusCode::TOO_MANY_REQUESTS {
@@ -3413,44 +4019,96 @@ async fn load_planned_steps_for_commit(
     plan_steps_from_dag(&dag, stages)
 }
 
-/// Strips ANSI CSI (`ESC[...`) and OSC (`ESC]...`) terminal sequences and normalizes CRLF to LF.
+/// Strips ANSI CSI (`ESC[...` / C1 `0x9B`), OSC/DCS/APC/PM/SOS (`ESC]...` etc.), and 3-byte charset sequences,
+/// bounding unterminated escapes so trailing log content is never swallowed. Normalizes CRLF to LF.
 pub fn strip_ansi_codes(input: &str) -> String {
+    const MAX_CSI_CHARS: usize = 128;
+    const MAX_STR_CHARS: usize = 512;
+
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while let Some(&ch) = chars.get(i) {
         if ch == '\x1b' {
-            match chars.peek().copied() {
+            match chars.get(i + 1).copied() {
                 Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
+                    let mut j = i + 2;
+                    let mut found_end = None;
+                    let limit = (i + 2 + MAX_CSI_CHARS).min(chars.len());
+                    while let Some(&c) = chars.get(j)
+                        && j < limit
+                    {
                         if ('@'..='~').contains(&c) {
+                            found_end = Some(j + 1);
                             break;
                         }
+                        j += 1;
+                    }
+                    if let Some(end) = found_end {
+                        i = end;
+                    } else {
+                        i += 2;
                     }
                 }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    let mut j = i + 2;
+                    let mut found_end = None;
+                    let limit = (i + 2 + MAX_STR_CHARS).min(chars.len());
+                    while let Some(&c) = chars.get(j)
+                        && j < limit
+                    {
                         if c == '\x07' {
+                            found_end = Some(j + 1);
                             break;
                         }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
+                        if c == '\x1b' && chars.get(j + 1).copied() == Some('\\') {
+                            found_end = Some(j + 2);
                             break;
                         }
+                        j += 1;
                     }
+                    if let Some(end) = found_end {
+                        i = end;
+                    } else {
+                        i += 2;
+                    }
+                }
+                Some('(' | ')' | '*' | '+' | '#' | '%') => {
+                    i = (i + 3).min(chars.len());
                 }
                 Some(_) => {
-                    chars.next();
+                    i += 2;
                 }
-                None => {}
+                None => {
+                    i += 1;
+                }
+            }
+        } else if ch == '\u{009B}' {
+            let mut j = i + 1;
+            let mut found_end = None;
+            let limit = (i + 1 + MAX_CSI_CHARS).min(chars.len());
+            while let Some(&c) = chars.get(j)
+                && j < limit
+            {
+                if ('@'..='~').contains(&c) {
+                    found_end = Some(j + 1);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                i = end;
+            } else {
+                i += 1;
             }
         } else if ch == '\r' {
-            if chars.peek() != Some(&'\n') {
+            if chars.get(i + 1).copied() != Some('\n') {
                 out.push('\n');
             }
+            i += 1;
         } else {
             out.push(ch);
+            i += 1;
         }
     }
     out
@@ -3794,25 +4452,32 @@ async fn wait_child_with_timeout(
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output> {
-    use tokio::io::AsyncReadExt;
-
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
     let wait_and_drain = async {
         let read_stdout = async {
-            let mut buf = Vec::new();
             if let Some(ref mut pipe) = stdout_pipe {
-                pipe.read_to_end(&mut buf).await?;
+                let (buf, truncated) =
+                    crate::http_util::read_capped_reader(pipe, MAX_GIT_STDOUT_BYTES).await?;
+                if truncated {
+                    return std::io::Result::Err(std::io::Error::other(format!(
+                        "git {label} stdout exceeded cap of {MAX_GIT_STDOUT_BYTES} bytes"
+                    )));
+                }
+                Ok(buf)
+            } else {
+                std::io::Result::Ok(Vec::new())
             }
-            std::io::Result::Ok(buf)
         };
         let read_stderr = async {
-            let mut buf = Vec::new();
             if let Some(ref mut pipe) = stderr_pipe {
-                pipe.read_to_end(&mut buf).await?;
+                let (buf, _) =
+                    crate::http_util::read_capped_reader(pipe, MAX_GIT_STDERR_BYTES).await?;
+                Ok(buf)
+            } else {
+                std::io::Result::Ok(Vec::new())
             }
-            std::io::Result::Ok(buf)
         };
         tokio::try_join!(child.wait(), read_stdout, read_stderr)
     };
@@ -4098,12 +4763,20 @@ fn is_safe_repo_slug(repo: &str) -> bool {
     }
     [owner, name].into_iter().all(|seg| {
         !seg.is_empty()
+            && !seg.starts_with('-')
             && seg != "."
             && seg != ".."
             && seg
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     })
+}
+
+fn validate_repo_slug(repo: &str) -> Result<()> {
+    if !is_safe_repo_slug(repo) {
+        anyhow::bail!("invalid GitHub repository slug '{repo}'");
+    }
+    Ok(())
 }
 
 fn is_safe_refspec(rf: &str) -> bool {
@@ -4796,19 +5469,19 @@ fn is_untrusted_pr(repo: &str, pr: &GhPullRequest) -> bool {
         pr.base.as_ref().and_then(|b| b.repo.as_ref()),
     ) {
         (Some(head), Some(base)) => {
-            head.full_name.trim().is_empty()
-                || base.full_name.trim().is_empty()
-                || !head
-                    .full_name
-                    .trim()
-                    .eq_ignore_ascii_case(base.full_name.trim())
+            let h = head.full_name.trim();
+            let b = base.full_name.trim();
+            h.is_empty()
+                || b.is_empty()
+                || !h.eq_ignore_ascii_case(b)
+                || !b.eq_ignore_ascii_case(repo.trim())
         }
         (None, Some(_)) => true,
         (Some(head), None) => {
             head.full_name.trim().is_empty()
                 || !head.full_name.trim().eq_ignore_ascii_case(repo.trim())
         }
-        (None, None) => false,
+        (None, None) => true,
     };
 
     let untrusted_assoc = pr
@@ -4993,7 +5666,7 @@ export default definePipeline({
                         let body = serde_json::json!([{
                             "number": 7,
                             "title": "Test PR",
-                            "head": { "sha": st.head_sha, "ref": "feat/test" },
+                            "head": { "sha": st.head_sha, "ref": "feat/test", "repo": { "full_name": "acme/demo" } },
                             "user": { "login": "fike" }
                         }]);
                         let mut resp = Json(body).into_response();
@@ -5282,7 +5955,7 @@ export default definePipeline({
                         Json(serde_json::json!([{
                             "number": 1,
                             "title": "Failing PR",
-                            "head": { "sha": st.head_sha, "ref": "feat/fail" },
+                            "head": { "sha": st.head_sha, "ref": "feat/fail", "repo": { "full_name": "acme/demo" } },
                             "user": { "login": "fike" }
                         }]))
                     },
@@ -6239,7 +6912,7 @@ export default definePipeline({
                     Json(serde_json::json!([{
                         "number": 42,
                         "title": "Live check logs PR",
-                        "head": { "sha": s.sha, "ref": "feat/live" },
+                        "head": { "sha": s.sha, "ref": "feat/live", "repo": { "full_name": "acme/live" } },
                         "user": { "login": "fike" }
                     }]))
                 }),
@@ -6666,8 +7339,8 @@ export default definePipeline({
         *prs_payload.lock().await = vec![serde_json::json!({
             "number": 10,
             "title": "Clean PR",
-            "head": { "sha": clean_sha, "ref": "pr-clean" },
-            "base": { "sha": base_sha, "ref": "main" },
+            "head": { "sha": clean_sha, "ref": "pr-clean", "repo": { "full_name": "acme/sec" } },
+            "base": { "sha": base_sha, "ref": "main", "repo": { "full_name": "acme/sec" } },
             "user": { "login": "fike", "type": "User" }
         })];
         poller.poll_repo("acme/sec").await.unwrap();
@@ -6685,8 +7358,8 @@ export default definePipeline({
         *prs_payload.lock().await = vec![serde_json::json!({
             "number": 11,
             "title": "Bot pipeline edit",
-            "head": { "sha": pipeline_sha, "ref": "pr-pipeline" },
-            "base": { "sha": base_sha, "ref": "main" },
+            "head": { "sha": pipeline_sha, "ref": "pr-pipeline", "repo": { "full_name": "acme/sec" } },
+            "base": { "sha": base_sha, "ref": "main", "repo": { "full_name": "acme/sec" } },
             "user": { "login": "dependabot[bot]", "type": "Bot" }
         })];
         poller.poll_repo("acme/sec").await.unwrap();
@@ -6707,8 +7380,8 @@ export default definePipeline({
         *prs_payload.lock().await = vec![serde_json::json!({
             "number": 12,
             "title": "Drop assertion PR",
-            "head": { "sha": assert_sha, "ref": "pr-drop-assert" },
-            "base": { "sha": base_sha, "ref": "main" },
+            "head": { "sha": assert_sha, "ref": "pr-drop-assert", "repo": { "full_name": "acme/sec" } },
+            "base": { "sha": base_sha, "ref": "main", "repo": { "full_name": "acme/sec" } },
             "user": { "login": "custom-agent-1", "type": "User" }
         })];
         poller.poll_repo("acme/sec").await.unwrap();
@@ -6728,8 +7401,8 @@ export default definePipeline({
         *prs_payload.lock().await = vec![serde_json::json!({
             "number": 13,
             "title": "Secret leak PR",
-            "head": { "sha": secret_sha, "ref": "pr-secret" },
-            "base": { "sha": base_sha, "ref": "main" },
+            "head": { "sha": secret_sha, "ref": "pr-secret", "repo": { "full_name": "acme/sec" } },
+            "base": { "sha": base_sha, "ref": "main", "repo": { "full_name": "acme/sec" } },
             "user": { "login": "fike", "type": "User" }
         })];
         poller.poll_repo("acme/sec").await.unwrap();
@@ -7002,8 +7675,8 @@ export default definePipeline({
                 author_association: assoc.map(String::from),
             };
 
-        // Legacy mock without repo metadata or author_association remains trusted.
-        assert!(!is_untrusted_pr("acme/demo", &mk_pr(None, None, None)));
+        // Missing head/base repo metadata now fails closed as untrusted.
+        assert!(is_untrusted_pr("acme/demo", &mk_pr(None, None, None)));
         // Same-repo trusted collaborator/member/owner PRs remain trusted.
         assert!(!is_untrusted_pr(
             "acme/demo",
@@ -7043,7 +7716,7 @@ export default definePipeline({
             "user": { "login": "fike", "type": "User" }
         }))
         .unwrap();
-        assert!(!is_untrusted_pr("acme/demo", &legacy));
+        assert!(is_untrusted_pr("acme/demo", &legacy));
 
         let deleted_fork: GhPullRequest = serde_json::from_value(serde_json::json!({
             "number": 10,
@@ -8153,7 +8826,7 @@ export default definePipeline({{
                     Json(serde_json::json!([{
                         "number": 5,
                         "title": "Fallback test PR",
-                        "head": { "sha": s.sha, "ref": "feat/fallback" },
+                        "head": { "sha": s.sha, "ref": "feat/fallback", "repo": { "full_name": "acme/fallback" } },
                         "user": { "login": "fike" }
                     }]))
                 }),
@@ -8449,7 +9122,7 @@ export default definePipeline({
                         let mut resp = Json(serde_json::json!([{
                             "number": 10,
                             "title": "Retry PR",
-                            "head": { "sha": sha, "ref": "feat/retry" },
+                            "head": { "sha": sha, "ref": "feat/retry", "repo": { "full_name": "acme/retry" } },
                             "user": { "login": "fike" }
                         }]))
                         .into_response();
@@ -8713,7 +9386,7 @@ export default definePipeline({
                             let mut resp = Json(serde_json::json!([{
                                 "number": 1,
                                 "title": "PR 1",
-                                "head": { "sha": s.sha1, "ref": "feat/1" },
+                                "head": { "sha": s.sha1, "ref": "feat/1", "repo": { "full_name": "acme/page" } },
                                 "user": { "login": "fike" }
                             }]))
                             .into_response();
@@ -8726,7 +9399,7 @@ export default definePipeline({
                             let mut resp = Json(serde_json::json!([{
                                 "number": 2,
                                 "title": "PR 2",
-                                "head": { "sha": s.sha2, "ref": "feat/2" },
+                                "head": { "sha": s.sha2, "ref": "feat/2", "repo": { "full_name": "acme/page" } },
                                 "user": { "login": "fike" }
                             }]))
                             .into_response();
@@ -9080,7 +9753,7 @@ export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true
                 .read()
                 .await
                 .get("acme/rl")
-                .map(String::as_str),
+                .map(|(branch, _)| branch.as_str()),
             Some("develop")
         );
         assert!(poller.rate_limit_remaining_ms().await > 0);
@@ -10635,7 +11308,7 @@ export default definePipeline({
                     Json(serde_json::json!([{
                         "number": 7,
                         "title": "SARIF annotations PR",
-                        "head": { "sha": s.sha, "ref": "feat/sarif" },
+                        "head": { "sha": s.sha, "ref": "feat/sarif", "repo": { "full_name": "acme/sarif-pr" } },
                         "user": { "login": "fike" }
                     }]))
                 }),
@@ -11178,7 +11851,7 @@ export default definePipeline({
                         Json(serde_json::json!([{
                             "number": 5,
                             "title": "Multi-command preview",
-                            "head": { "sha": s.sha, "ref": "feat/multi" },
+                            "head": { "sha": s.sha, "ref": "feat/multi", "repo": { "full_name": "acme/multi-cmd" } },
                             "user": { "login": "fike" }
                         }]))
                     },
@@ -11666,5 +12339,812 @@ export default definePipeline({
         assert!(!redacted_summary.contains(&custom_val));
         assert!(!redacted_summary.contains(&built_in_val));
         assert!(redacted_summary.contains("[REDACTED_BY_SUMEX]"));
+    }
+
+    #[tokio::test]
+    async fn issue_204_poller_spawn_interrupts_one_hour_backoff_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(sumex_runner::LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(rx),
+        );
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine.clone(),
+        ));
+        *poller.rate_limit_until_ms.write().await = unix_now_ms() + 3_600_000;
+        let handle = poller
+            .spawn_with_shutdown(engine.shutdown_rx())
+            .expect("spawn handle");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("poller backoff sleep must abort promptly on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue_204_github_client_refuses_redirects_and_git_stdout_is_capped() {
+        use axum::Router;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::get;
+
+        let hit_target = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_c = hit_target.clone();
+        let target_app = Router::new().route(
+            "/ssrf",
+            get(move || {
+                let h = hit_c.clone();
+                async move {
+                    h.store(true, std::sync::atomic::Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let t_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t_addr = t_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(t_listener, target_app).await;
+        });
+
+        let gh_app = Router::new().route(
+            "/repos/acme/demo/pulls",
+            get(move || async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, format!("http://{t_addr}/ssrf"))
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }),
+        );
+        let g_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let g_addr = g_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(g_listener, gh_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{g_addr}"),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+        let err = poller
+            .poll_open_prs("acme/demo", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("302"));
+        assert!(!hit_target.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Oversized stdout fails closed with cap error.
+        let mut cmd = tokio::process::Command::new("dd");
+        cmd.args(["if=/dev/zero", "bs=1048576", "count=33", "status=none"]);
+        let git_err = format!(
+            "{:#}",
+            run_git_command_with_timeout(cmd, Duration::from_secs(10), "big-diff")
+                .await
+                .unwrap_err()
+        );
+        assert!(git_err.contains("exceeded cap"), "unexpected: {git_err}");
+    }
+
+    #[test]
+    fn issue_204_http_date_secondary_403_ansi_slug_and_bounds() {
+        // 1. RFC 7231 IMF-fixdate & RFC 3339 UTC parsing.
+        assert_eq!(
+            parse_http_date_unix_secs("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-12-19T12:00:00Z"),
+            Some(1_797_681_600_000)
+        );
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert(
+            reqwest::header::RETRY_AFTER,
+            "Thu, 01 Jan 1970 00:02:00 GMT".parse().unwrap(),
+        );
+        let until_http_date = compute_rate_limit_until_ms_with_body(
+            StatusCode::TOO_MANY_REQUESTS,
+            &hdrs,
+            None,
+            60_000,
+        )
+        .unwrap();
+        assert_eq!(until_http_date, 120_000);
+
+        // 2. Secondary rate-limit 403 without headers.
+        let empty_hdrs = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            compute_rate_limit_until_ms_with_body(
+                StatusCode::FORBIDDEN,
+                &empty_hdrs,
+                Some(r#"{"message":"You have exceeded a secondary rate limit."}"#),
+                1_000,
+            ),
+            Some(61_000)
+        );
+        assert!(is_rate_limit_response(
+            StatusCode::FORBIDDEN,
+            &empty_hdrs,
+            "You have exceeded a secondary rate limit."
+        ));
+        assert!(!is_rate_limit_response(
+            StatusCode::FORBIDDEN,
+            &empty_hdrs,
+            "Resource not accessible by integration"
+        ));
+
+        // 3. Repo slug rejects leading dash on repo name segment.
+        assert!(is_safe_repo_slug("acme/demo-1"));
+        assert!(!is_safe_repo_slug("acme/-demo"));
+        assert!(!is_safe_repo_slug("acme/demo/extra"));
+        assert!(validate_repo_slug("acme/-bad").is_err());
+
+        // 4. Bounded strip_ansi_codes preserves text after unterminated ESC[/ESC].
+        let unterminated_csi = format!("\x1b[{}", "3".repeat(200));
+        let cleaned_csi = strip_ansi_codes(&format!("pre{unterminated_csi}KEEP"));
+        assert!(cleaned_csi.starts_with("pre"));
+        assert!(cleaned_csi.ends_with("KEEP"));
+        let unterminated_osc = format!("\x1b]{}", "a".repeat(600));
+        let cleaned_osc = strip_ansi_codes(&format!("head{unterminated_osc}TAIL"));
+        assert!(cleaned_osc.starts_with("head"));
+        assert!(cleaned_osc.ends_with("TAIL"));
+        assert_eq!(strip_ansi_codes("a\x1b(Bb\u{009B}31mc"), "abc");
+
+        // 5. Bounded telemetry & cursor helpers.
+        let mut tel = Vec::new();
+        for i in 0..(MAX_TELEMETRY_RECORDS + 5) {
+            push_capped(&mut tel, i, MAX_TELEMETRY_RECORDS);
+        }
+        assert_eq!(tel.len(), MAX_TELEMETRY_RECORDS);
+        assert_eq!(tel.first().copied(), Some(5));
+
+        let mut shas = HashSet::new();
+        for i in 0..(MAX_CURSOR_ENTRIES + 3) {
+            insert_cursor_sha(&mut shas, ("a/b".into(), format!("sha_{i}")));
+        }
+        assert_eq!(shas.len(), MAX_CURSOR_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn issue_204_poller_comment_403_rate_limit_no_post_and_corrupt_cursor_quarantine() {
+        use axum::Router;
+        use axum::routing::{get, patch};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let post_c = post_calls.clone();
+        let list_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let list_f = list_fail.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/demo/issues/1/comments",
+                get(move || {
+                    let f = list_f.clone();
+                    async move {
+                        if f.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({})),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!([{
+                                    "id": 42,
+                                    "body": "<!-- sumex-ci-evidence -->\nold"
+                                }])),
+                            )
+                        }
+                    }
+                })
+                .post(move || {
+                    let p = post_c.clone();
+                    async move {
+                        p.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": 99, "html_url": "http://x" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/issues/comments/42",
+                patch(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({
+                            "message": "You have exceeded a secondary rate limit."
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/demo/branches/old-main",
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("github_poller_state.json");
+        std::fs::write(&state_path, b"{not valid json").unwrap();
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: Some(state_path.clone()),
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Corrupt cursor JSON was quarantined instead of overwritten silently.
+        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("github_poller_state.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            std::fs::read(quarantined[0].path()).unwrap(),
+            b"{not valid json"
+        );
+
+        // Persist writes atomically with no leftover temp file.
+        poller.persist_cursors().await;
+        assert!(state_path.exists());
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp"))
+        );
+
+        // 403 secondary rate-limit on PATCH sets backoff and skips POST fallback.
+        let _ = poller
+            .upsert_pr_evidence_comment("acme/demo", 1, "body")
+            .await
+            .unwrap();
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+        assert!(poller.rate_limit_remaining_ms().await > 0);
+
+        // Clear backoff; list comments error must NOT fall through to POST duplicate comment.
+        *poller.rate_limit_until_ms.write().await = 0;
+        list_fail.store(true, Ordering::SeqCst);
+        let _ = poller
+            .upsert_pr_evidence_comment("acme/demo", 1, "body")
+            .await
+            .unwrap();
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+        // 404 on default branch invalidates cached branch & ETag.
+        poller
+            .default_branches
+            .write()
+            .await
+            .insert("acme/demo".into(), ("old-main".into(), unix_now_ms()));
+        poller
+            .etags
+            .write()
+            .await
+            .insert("branch:acme/demo:old-main".into(), "\"e1\"".into());
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert!(
+            !poller
+                .default_branches
+                .read()
+                .await
+                .contains_key("acme/demo")
+        );
+        assert!(
+            !poller
+                .etags
+                .read()
+                .await
+                .contains_key("branch:acme/demo:old-main")
+        );
+
+        // Invalid repo slug rejected at REST API entry.
+        assert!(poller.poll_repo("acme/-bad").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn issue_204_poller_pr_failure_backoff_and_over_5000_tags_etag() {
+        use axum::Router;
+        use axum::http::header;
+        use axum::response::Response;
+        use axum::routing::get;
+
+        let tag_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tc = tag_calls.clone();
+        let app = Router::new().route(
+            "/repos/acme/demo/tags",
+            get(move |req: axum::http::Request<axum::body::Body>| {
+                let c = tc.clone();
+                async move {
+                    let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if req.headers().get("if-none-match").and_then(|v| v.to_str().ok())
+                        == Some("\"tags-etag-1\"")
+                    {
+                        return Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    let link_next = format!(
+                        "<http://{}/repos/acme/demo/tags?page={}>; rel=\"next\"",
+                        req.headers()
+                            .get(header::HOST)
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or("127.0.0.1"),
+                        n + 2
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("etag", "\"tags-etag-1\"")
+                        .header("link", link_next)
+                        .body(axum::body::Body::from(
+                            serde_json::json!([
+                                { "name": "v1.0.0", "commit": { "sha": "0123456789abcdef0123456789abcdef01234567" } }
+                            ])
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        // First poll hits MAX_GITHUB_PAGES (50), seeds, and STILL caches page-1 ETag.
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(
+            tag_calls.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_GITHUB_PAGES
+        );
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get("tags:acme/demo")
+                .map(String::as_str),
+            Some("\"tags-etag-1\"")
+        );
+
+        // Second poll gets 304 Not Modified in 1 HTTP call instead of re-fetching 50 pages.
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(
+            tag_calls.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_GITHUB_PAGES + 1
+        );
+        assert_eq!(poller.telemetry.read().await.not_modified_304_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn issue_204_poller_pr_failure_backoff_token_singleflight_401_and_write_gating() {
+        use axum::Router;
+        use axum::response::Response;
+        use axum::routing::{get, patch, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success(), "openssl failed");
+        let pem_bytes = key_out.stdout;
+
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let branch_calls = Arc::new(AtomicUsize::new(0));
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let status_calls = Arc::new(AtomicUsize::new(0));
+
+        let tc = token_calls.clone();
+        let bc = branch_calls.clone();
+        let wc = write_calls.clone();
+        let wc2 = write_calls.clone();
+        let wc3 = write_calls.clone();
+        let sc = status_calls.clone();
+
+        let missing_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let app = Router::new()
+            .route(
+                "/app/installations/77/access_tokens",
+                post(move || {
+                    let c = tc.clone();
+                    async move {
+                        let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({
+                                "token": format!("inst_ephemeral_{n}"),
+                                "expires_at": "2099-01-01T00:00:00Z"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/pulls",
+                get(move || async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("etag", "\"pr-fail-e1\"")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!([{
+                                "number": 9,
+                                "title": "Broken PR",
+                                "head": {
+                                    "sha": missing_sha,
+                                    "ref": "feat/broken",
+                                    "repo": { "full_name": "acme/demo" }
+                                },
+                                "user": { "login": "fike" }
+                            }])
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/repos/acme/demo/branches/main",
+                get(move || {
+                    let c = bc.clone();
+                    async move {
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({ "message": "bad credentials" })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "name": "main",
+                                    "commit": { "sha": missing_sha }
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/statuses/{sha}",
+                post(move || {
+                    let s = sc.clone();
+                    let w = wc.clone();
+                    async move {
+                        s.fetch_add(1, Ordering::SeqCst);
+                        w.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": 1 })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/check-runs",
+                post(move || {
+                    let w = wc2.clone();
+                    async move {
+                        w.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": 1 })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/check-runs/{id}",
+                patch(move || {
+                    let w = wc3.clone();
+                    async move {
+                        w.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, axum::Json(serde_json::json!({ "id": 1 })))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/issues/{pr}/comments",
+                get(|| async { axum::Json(serde_json::json!([])) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 1, "html_url": "http://x" })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "42".into(),
+                    private_key_pem: pem_bytes,
+                    installation_id: Some(77),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: dir.path().join("empty").to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        ));
+
+        // 1. Concurrent resolve_auth_token calls coalesce via singleflight to 1 HTTP call.
+        let (t1, t2) = tokio::join!(
+            poller.resolve_auth_token("acme/demo"),
+            poller.resolve_auth_token("acme/demo")
+        );
+        let t1 = t1.unwrap().unwrap();
+        let t2 = t2.unwrap().unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+
+        // 2. 401 on /branches/main invalidates cached token and retries once with a fresh token.
+        poller
+            .default_branches
+            .write()
+            .await
+            .insert("acme/demo".into(), ("main".into(), unix_now_ms()));
+        let auth_before = poller.resolve_auth_token("acme/demo").await.unwrap();
+        poller
+            .poll_default_branch("acme/demo", auth_before.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(branch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+
+        // 3. pr_failures backoff skips during cooldown without caching pulls ETag, retries after expiry,
+        //    and caches pulls ETag once MAX_PR_FAILURE_ATTEMPTS (5) is reached.
+        let status_before_prs = status_calls.load(Ordering::SeqCst);
+        let fail_key = ("acme/demo".to_string(), 9u64, missing_sha.to_string());
+        let tok_now = poller.resolve_auth_token("acme/demo").await.unwrap();
+        poller
+            .poll_open_prs("acme/demo", tok_now.as_deref())
+            .await
+            .unwrap();
+        let status_after_first = status_calls.load(Ordering::SeqCst);
+        assert_eq!(status_after_first, status_before_prs + 2);
+        assert!(!poller.etags.read().await.contains_key("pulls:acme/demo"));
+        assert_eq!(
+            poller
+                .pr_failures
+                .read()
+                .await
+                .get(&fail_key)
+                .map(|b| b.attempts),
+            Some(1)
+        );
+
+        // Poll 2 during cooldown: must skip PR processing AND keep pulls ETag uncached.
+        poller
+            .poll_open_prs("acme/demo", tok_now.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(status_calls.load(Ordering::SeqCst), status_after_first);
+        assert!(!poller.etags.read().await.contains_key("pulls:acme/demo"));
+
+        // Expire cooldown -> Poll 3 retries PR processing.
+        poller
+            .pr_failures
+            .write()
+            .await
+            .get_mut(&fail_key)
+            .unwrap()
+            .next_retry_ms = 0;
+        poller
+            .poll_open_prs("acme/demo", tok_now.as_deref())
+            .await
+            .unwrap();
+        let status_after_retry = status_calls.load(Ordering::SeqCst);
+        assert_eq!(status_after_retry, status_before_prs + 4);
+        assert_eq!(
+            poller
+                .pr_failures
+                .read()
+                .await
+                .get(&fail_key)
+                .map(|b| b.attempts),
+            Some(2)
+        );
+
+        // At MAX_PR_FAILURE_ATTEMPTS -> skips and caches pulls ETag.
+        poller
+            .pr_failures
+            .write()
+            .await
+            .get_mut(&fail_key)
+            .unwrap()
+            .attempts = MAX_PR_FAILURE_ATTEMPTS;
+        poller
+            .poll_open_prs("acme/demo", tok_now.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(status_calls.load(Ordering::SeqCst), status_after_retry);
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get("pulls:acme/demo")
+                .map(String::as_str),
+            Some("\"pr-fail-e1\"")
+        );
+
+        // 4. Write API backoff gating: 0 HTTP calls while rate_limit_until_ms is in the future.
+        let writes_before = write_calls.load(Ordering::SeqCst);
+        *poller.rate_limit_until_ms.write().await = unix_now_ms() + 60_000;
+        let _ = poller
+            .post_commit_status("acme/demo", missing_sha, "Sumex CI", "pending", "d", None)
+            .await;
+        assert!(
+            poller
+                .create_check_run_ext(CreateCheckRunParams {
+                    repo: "acme/demo",
+                    check_name: "Sumex CI",
+                    sha: missing_sha,
+                    status: "queued",
+                    conclusion: None,
+                    details_url: None,
+                    output: serde_json::json!({ "title": "t", "summary": "s" }),
+                })
+                .await
+                .is_none()
+        );
+        assert!(
+            poller
+                .patch_check_run_ext(
+                    "acme/demo",
+                    CheckRunPatch {
+                        check_id: 1,
+                        check_name: "Sumex CI",
+                        status: "completed",
+                        conclusion: Some("success"),
+                        details_url: None,
+                        output: serde_json::json!({ "title": "t", "summary": "s" }),
+                    },
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(write_calls.load(Ordering::SeqCst), writes_before);
     }
 }

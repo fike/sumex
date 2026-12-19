@@ -430,8 +430,8 @@ export default definePipeline({
                             Json(json!([{
                                 "number": 2,
                                 "title": "Clean PR page 2",
-                                "head": { "sha": s.pr2_sha, "ref": "pr-clean" },
-                                "base": { "sha": s.base_sha, "ref": "main" },
+                                "head": { "sha": s.pr2_sha, "ref": "pr-clean", "repo": { "full_name": "acme/contract" } },
+                                "base": { "sha": s.base_sha, "ref": "main", "repo": { "full_name": "acme/contract" } },
                                 "user": { "login": "fike", "type": "User" }
                             }])),
                         )
@@ -451,8 +451,8 @@ export default definePipeline({
                         Json(json!([{
                             "number": 1,
                             "title": "Noisy fail PR",
-                            "head": { "sha": s.pr1_sha, "ref": "pr-noisy" },
-                            "base": { "sha": s.base_sha, "ref": "main" },
+                            "head": { "sha": s.pr1_sha, "ref": "pr-noisy", "repo": { "full_name": "acme/contract" } },
+                            "base": { "sha": s.base_sha, "ref": "main", "repo": { "full_name": "acme/contract" } },
                             "user": { "login": "fike", "type": "User" }
                         }])),
                     )

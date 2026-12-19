@@ -287,6 +287,90 @@ pub struct FirecrackerRunner {
     slot_locks: Arc<Vec<tokio::sync::Mutex<()>>>,
 }
 
+/// Removes orphaned `sfx-*` socket directories under `base_dir` older than `min_age` (never follows symlinks).
+pub fn sweep_stale_socket_dirs_in(base_dir: &Path, min_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("sfx-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let is_old = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if is_old && std::fs::remove_dir_all(&path).is_ok() {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
+/// Removes orphaned `sfx-*` socket directories from `/tmp` (and `std::env::temp_dir()` when distinct).
+pub fn sweep_stale_socket_dirs(min_age: Duration) -> usize {
+    let mut removed = sweep_stale_socket_dirs_in(Path::new("/tmp"), min_age);
+    let tmp = std::env::temp_dir();
+    if tmp != Path::new("/tmp") {
+        removed = removed.saturating_add(sweep_stale_socket_dirs_in(&tmp, min_age));
+    }
+    removed
+}
+
+/// Removes orphaned `*.tmp` files inside `snapshot_dir/slot_*` older than `min_age` (never follows symlinks).
+pub fn sweep_stale_snapshot_temps(snapshot_dir: &Path, min_age: Duration) -> usize {
+    let Ok(slots) = std::fs::read_dir(snapshot_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for slot in slots.flatten() {
+        if !slot.file_name().to_string_lossy().starts_with("slot_") {
+            continue;
+        }
+        let slot_path = slot.path();
+        let Ok(slot_meta) = std::fs::symlink_metadata(&slot_path) else {
+            continue;
+        };
+        if !slot_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&slot_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if !file.file_name().to_string_lossy().ends_with(".tmp") {
+                continue;
+            }
+            let fpath = file.path();
+            let Ok(fmeta) = std::fs::symlink_metadata(&fpath) else {
+                continue;
+            };
+            if !fmeta.file_type().is_file() {
+                continue;
+            }
+            let is_old = fmeta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age >= min_age);
+            if is_old && std::fs::remove_file(&fpath).is_ok() {
+                removed = removed.saturating_add(1);
+            }
+        }
+    }
+    removed
+}
+
 impl FirecrackerRunner {
     pub fn new(config: FirecrackerConfig) -> Self {
         let count = config.pool_slots.max(1);
@@ -369,6 +453,7 @@ impl FirecrackerRunner {
 
     /// Pre-warms slot 0 at startup (additional slots warm lazily on first concurrent use).
     pub async fn ensure_snapshot(&self) -> Result<(), RunnerError> {
+        let _ = sweep_stale_snapshot_temps(&self.config.snapshot_dir, Duration::from_secs(60));
         self.ensure_slot_snapshot(0).await
     }
 
@@ -2662,5 +2747,70 @@ mod tests {
         // Changing kernel/rootfs file size also invalidates snapshot fingerprint.
         std::fs::write(&kernel, b"k1-updated").unwrap();
         assert_ne!(runner.snapshot_config_fingerprint(0), base_fp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_204_sweeps_stale_socket_dirs_and_snapshot_temps_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(600);
+
+        let stale_sock = dir.path().join("sfx-old");
+        let fresh_sock = dir.path().join("sfx-fresh");
+        let unrelated = dir.path().join("keep-dir");
+        let real_target = dir.path().join("real-target");
+        std::fs::create_dir_all(&stale_sock).unwrap();
+        std::fs::create_dir_all(&fresh_sock).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::create_dir_all(&real_target).unwrap();
+        let sock_link = dir.path().join("sfx-link");
+        std::os::unix::fs::symlink(&real_target, &sock_link).unwrap();
+        filetime_set_modified_dir(&stale_sock, old_time);
+
+        assert_eq!(
+            sweep_stale_socket_dirs_in(dir.path(), Duration::from_secs(60)),
+            1
+        );
+        assert!(!stale_sock.exists());
+        assert!(fresh_sock.exists());
+        assert!(unrelated.exists());
+        assert!(sock_link.symlink_metadata().is_ok());
+        assert!(real_target.exists());
+
+        let snap_root = dir.path().join("snaps");
+        let slot0 = snap_root.join("slot_0");
+        std::fs::create_dir_all(&slot0).unwrap();
+        let stale_tmp = slot0.join("vmstate.snap.1.tmp");
+        let fresh_tmp = slot0.join("mem.snap.2.tmp");
+        let keep_snap = slot0.join("vmstate.snap");
+        let target_file = dir.path().join("victim.tmp");
+        std::fs::write(&stale_tmp, b"old").unwrap();
+        std::fs::write(&fresh_tmp, b"new").unwrap();
+        std::fs::write(&keep_snap, b"ok").unwrap();
+        std::fs::write(&target_file, b"keep").unwrap();
+        let tmp_link = slot0.join("evil.tmp");
+        std::os::unix::fs::symlink(&target_file, &tmp_link).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        assert_eq!(
+            sweep_stale_snapshot_temps(&snap_root, Duration::from_secs(60)),
+            1
+        );
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.exists());
+        assert!(keep_snap.exists());
+        assert!(target_file.exists());
+        assert!(tmp_link.symlink_metadata().is_ok());
+    }
+
+    #[cfg(unix)]
+    fn filetime_set_modified_dir(path: &Path, time: std::time::SystemTime) {
+        let dir_file = std::fs::File::open(path).unwrap();
+        let _ = dir_file.set_modified(time);
     }
 }

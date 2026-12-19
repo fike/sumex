@@ -2,7 +2,7 @@ use crate::engine::{
     PatchSubmission, RunResult, RunStepResult, SumexEngine, pb, policy_to_pb,
     run_result_to_completed_event, state_str_to_pb, step_to_pb,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use sumex_core::cas::unix_now_ms;
@@ -17,6 +17,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 const LOG_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_ASYNC_RUN_HISTORY: usize = 1024;
 
 struct AsyncRunState {
     state: String,
@@ -24,14 +25,25 @@ struct AsyncRunState {
     steps: Vec<RunStepResult>,
     diagnostics: Vec<DistilledDiagnostics>,
     patch_to_feedback_ms: u64,
-    history: Vec<pb::RunEvent>,
+    history: VecDeque<pb::RunEvent>,
     tx: broadcast::Sender<pb::RunEvent>,
+}
+
+impl AsyncRunState {
+    fn push_history(&mut self, ev: pb::RunEvent) {
+        if self.history.len() >= MAX_ASYNC_RUN_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(ev);
+    }
 }
 
 struct AsyncRunGuard {
     async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
     engine: Arc<SumexEngine>,
     run_id: String,
+    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
+    drain_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for AsyncRunGuard {
@@ -41,12 +53,22 @@ impl Drop for AsyncRunGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.run_id);
         self.engine.unregister_events(&self.run_id);
+        if self
+            .active_async_runs
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.drain_notify.notify_waiters();
+        }
     }
 }
 
+#[derive(Clone)]
 pub struct ControlPlaneService {
     engine: Arc<SumexEngine>,
     async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
+    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
+    drain_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ControlPlaneService {
@@ -54,7 +76,28 @@ impl ControlPlaneService {
         Self {
             engine,
             async_runs: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            active_async_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            drain_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Waits up to `timeout` for all accepted async `submit_patch` runs to finish.
+    pub async fn drain_async_runs(&self, timeout: std::time::Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.drain_notify.notified();
+                if self
+                    .active_async_runs
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+                {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -266,6 +309,7 @@ async fn drive_live_stream(
     out_tx: mpsc::Sender<Result<pb::RunEvent, Status>>,
 ) {
     let mut seen_log_steps = HashSet::new();
+    let mut shutdown_rx = engine.shutdown_rx();
     for ev in history {
         match forward_stream_event(ev, include_raw_logs, &engine, &mut seen_log_steps, &out_tx)
             .await
@@ -275,7 +319,11 @@ async fn drive_live_stream(
         }
     }
     loop {
-        match rx.recv().await {
+        let recv_res = tokio::select! {
+            () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => return,
+            res = rx.recv() => res,
+        };
+        match recv_res {
             Ok(ev) => {
                 match forward_stream_event(
                     ev,
@@ -331,6 +379,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         request: Request<pb::SubmitPatchRequest>,
     ) -> Result<Response<pb::SubmitPatchResponse>, Status> {
         self.check_auth(&request)?;
+        if self.engine.is_shutting_down() {
+            return Err(Status::unavailable("server is shutting down"));
+        }
         let req = request.into_inner();
 
         let actor = parse_grpc_actor(req.actor)?;
@@ -355,28 +406,29 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         if !req.wait_for_completion {
             let run_id = format!("run_{}", Ulid::generate());
             let queued_policy = default_queued_policy();
+            let queued_row = StoredRun {
+                run_id: run_id.clone(),
+                repo_id: sub.repo_id.clone(),
+                base_commit: sub.base_commit.clone(),
+                virtual_tree_hash: String::new(),
+                state: "QUEUED".to_string(),
+                patch_to_feedback_ms: 0,
+                policy_json: serde_json::to_string(&queued_policy)
+                    .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?,
+                steps_json: "[]".to_string(),
+                diagnostics_json: "[]".to_string(),
+                provenance_cas_hash: String::new(),
+                actor_json: serde_json::to_string(&sub.actor).unwrap_or_default(),
+                actor_id: sub.actor.identity.clone(),
+                actor_kind: sub.actor.kind.clone(),
+                model_name: sub.actor.model_name.clone(),
+                session_id: sub.actor.session_id.clone(),
+                eval_verdicts_json: "[]".to_string(),
+                ..Default::default()
+            };
             self.engine
                 .cas
-                .upsert_run(&StoredRun {
-                    run_id: run_id.clone(),
-                    repo_id: sub.repo_id.clone(),
-                    base_commit: sub.base_commit.clone(),
-                    virtual_tree_hash: String::new(),
-                    state: "QUEUED".to_string(),
-                    patch_to_feedback_ms: 0,
-                    policy_json: serde_json::to_string(&queued_policy)
-                        .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?,
-                    steps_json: "[]".to_string(),
-                    diagnostics_json: "[]".to_string(),
-                    provenance_cas_hash: String::new(),
-                    actor_json: serde_json::to_string(&sub.actor).unwrap_or_default(),
-                    actor_id: sub.actor.identity.clone(),
-                    actor_kind: sub.actor.kind.clone(),
-                    model_name: sub.actor.model_name.clone(),
-                    session_id: sub.actor.session_id.clone(),
-                    eval_verdicts_json: "[]".to_string(),
-                    ..Default::default()
-                })
+                .upsert_run(&queued_row)
                 .await
                 .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?;
 
@@ -387,7 +439,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 steps: vec![],
                 diagnostics: vec![],
                 patch_to_feedback_ms: 0,
-                history: vec![],
+                history: VecDeque::new(),
                 tx,
             }));
             self.async_runs
@@ -398,10 +450,14 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             // subscribers never fall through to SQLite and emit a premature QUEUED completion.
             let _ = self.engine.register_events(&run_id);
 
+            self.active_async_runs
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let async_guard = AsyncRunGuard {
                 async_runs: Arc::clone(&self.async_runs),
                 engine: Arc::clone(&self.engine),
                 run_id: run_id.clone(),
+                active_async_runs: Arc::clone(&self.active_async_runs),
+                drain_notify: Arc::clone(&self.drain_notify),
             };
             let engine = Arc::clone(&self.engine);
             let run_id_bg = run_id.clone();
@@ -415,8 +471,15 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                     let mut guard = entry.lock().await;
                     guard.state = "RUNNING".to_string();
                 }
+                let mut running_row = queued_row;
+                running_row.state = "RUNNING".to_string();
+                if let Err(e) = engine.cas.upsert_run(&running_row).await {
+                    let redacted = engine.redact_str(&e.to_string());
+                    warn!(run_id = %run_id_bg, error = %redacted, "failed persisting RUNNING state for async submit_patch");
+                }
 
-                let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<pb::RunEvent>();
+                let (obs_tx, mut obs_rx) =
+                    mpsc::channel::<pb::RunEvent>(crate::engine::RUN_EVENT_CHANNEL_CAPACITY);
                 let exec_fut = engine.execute_patch_with_events_and_id(
                     sub,
                     Some(obs_tx),
@@ -437,12 +500,12 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                                 if let Some(parsed) = diag {
                                     guard.diagnostics.push(parsed);
                                 }
-                                guard.history.push(ev.clone());
+                                guard.push_history(ev.clone());
                                 let _ = guard.tx.send(ev);
                             }
                             _ => {
                                 let mut guard = entry.lock().await;
-                                guard.history.push(ev.clone());
+                                guard.push_history(ev.clone());
                                 let _ = guard.tx.send(ev);
                             }
                         }
@@ -460,7 +523,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         guard.steps = res.steps;
                         guard.diagnostics = res.diagnostics;
                         guard.patch_to_feedback_ms = res.patch_to_feedback_ms;
-                        guard.history.push(ev.clone());
+                        guard.push_history(ev.clone());
                         let _ = guard.tx.send(ev);
                     }
                     Err(err) => {
@@ -470,7 +533,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         let fail_policy = default_queued_policy();
                         let needs_failed_row = match engine.cas.get_run(&run_id_bg).await {
                             Ok(None) => true,
-                            Ok(Some(StoredRun { state, .. })) => state == "QUEUED",
+                            Ok(Some(StoredRun { state, .. })) => {
+                                matches!(state.as_str(), "QUEUED" | "RUNNING")
+                            }
                             Err(_) => false,
                         };
                         if needs_failed_row {
@@ -513,7 +578,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         guard.state = "FAILED".to_string();
                         guard.policy = Some(fail_policy);
                         guard.patch_to_feedback_ms = elapsed_ms;
-                        guard.history.push(ev.clone());
+                        guard.push_history(ev.clone());
                         let _ = guard.tx.send(ev);
                     }
                 }
@@ -565,6 +630,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         request: Request<pb::StreamRunEventsRequest>,
     ) -> Result<Response<Self::StreamRunEventsStream>, Status> {
         self.check_auth(&request)?;
+        if self.engine.is_shutting_down() {
+            return Err(Status::unavailable("server is shutting down"));
+        }
         let req = request.into_inner();
         let run_id = req.run_id;
         let include_raw_logs = req.include_raw_logs;
@@ -578,7 +646,10 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         if let Some(entry) = entry {
             let (history, rx) = {
                 let guard = entry.lock().await;
-                (guard.history.clone(), guard.tx.subscribe())
+                (
+                    guard.history.iter().cloned().collect(),
+                    guard.tx.subscribe(),
+                )
             };
             let engine = Arc::clone(&self.engine);
             let (out_tx, out_rx) = mpsc::channel::<Result<pb::RunEvent, Status>>(128);
@@ -634,6 +705,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         request: Request<pb::GetRunStatusRequest>,
     ) -> Result<Response<pb::GetRunStatusResponse>, Status> {
         self.check_auth(&request)?;
+        if self.engine.is_shutting_down() {
+            return Err(Status::unavailable("server is shutting down"));
+        }
         let req = request.into_inner();
 
         let entry = self
@@ -1358,7 +1432,7 @@ export default definePipeline({
             steps: Vec::new(),
             diagnostics: Vec::new(),
             patch_to_feedback_ms: 0,
-            history: Vec::new(),
+            history: VecDeque::new(),
             tx,
         }));
         svc.async_runs
@@ -1368,10 +1442,14 @@ export default definePipeline({
         assert!(engine.subscribe_events(&aborted_run_id).await.is_some());
         assert!(svc.async_runs.read().unwrap().contains_key(&aborted_run_id));
 
+        svc.active_async_runs
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let guard = AsyncRunGuard {
             async_runs: svc.async_runs.clone(),
             engine: engine.clone(),
             run_id: aborted_run_id.clone(),
+            active_async_runs: svc.active_async_runs.clone(),
+            drain_notify: svc.drain_notify.clone(),
         };
         let handle = tokio::spawn(async move {
             let _guard = guard;
@@ -1442,6 +1520,83 @@ export default definePipeline({
         assert!(
             engine.subscribe_events(&resp.run_id).await.is_none(),
             "engine.events entry should be cleaned up when async run finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_204_drive_live_stream_closes_on_shutdown_and_rejects_new_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(sumex_runner::LocalIsolatedRunner),
+                None,
+                Some("tok".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(shut_rx),
+        );
+        let (_btx, brx) = broadcast::channel(8);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(drive_live_stream(
+            engine.clone(),
+            "r-open".into(),
+            false,
+            vec![],
+            brx,
+            out_tx,
+        ));
+        shut_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("drive_live_stream must exit promptly on shutdown")
+            .unwrap();
+        assert!(out_rx.recv().await.is_none());
+
+        let svc = ControlPlaneService::new(engine);
+        let mut req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            ..Default::default()
+        });
+        req.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let err = svc.submit_patch(req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            svc.drain_async_runs(std::time::Duration::from_millis(50))
+                .await
+        );
+    }
+
+    #[test]
+    fn issue_204_async_run_state_bounds_history_ring() {
+        let (tx, _rx) = broadcast::channel(8);
+        let mut st = AsyncRunState {
+            state: "RUNNING".into(),
+            policy: None,
+            steps: Vec::new(),
+            diagnostics: Vec::new(),
+            patch_to_feedback_ms: 0,
+            history: VecDeque::new(),
+            tx,
+        };
+        for i in 0..(MAX_ASYNC_RUN_HISTORY + 10) {
+            st.push_history(pb::RunEvent {
+                run_id: format!("r-{i}"),
+                timestamp_unix_ms: i as u64,
+                payload: None,
+            });
+        }
+        assert_eq!(st.history.len(), MAX_ASYNC_RUN_HISTORY);
+        assert_eq!(st.history.front().unwrap().run_id, "r-10");
+        assert_eq!(
+            st.history.back().unwrap().run_id,
+            format!("r-{}", MAX_ASYNC_RUN_HISTORY + 9)
         );
     }
 }
