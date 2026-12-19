@@ -306,6 +306,19 @@ impl CasStore {
         );
 
         let db_path = data_dir.join("sumex.db");
+        let init_lock_path = data_dir.join(".sumex.db.init.lock");
+        let init_lock = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&init_lock_path)?;
+            f.lock()?;
+            Ok(f)
+        })
+        .await??;
+
         let opts = SqliteConnectOptions::new()
             .filename(&db_path)
             .create_if_missing(true)
@@ -315,6 +328,8 @@ impl CasStore {
         let pool = SqlitePool::connect_with(opts).await?;
 
         apply_schema_migrations(&pool).await?;
+        let _ = init_lock.unlock();
+        drop(init_lock);
 
         Ok(Self {
             objects_dir,
@@ -385,14 +400,12 @@ impl CasStore {
         let payload = bytes.to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let needs_write = match cap_dir.metadata(&rel_path) {
-                Ok(meta) => {
-                    !meta.is_file()
-                        || meta.len() != payload.len() as u64
-                        || cap_dir
-                            .read(&rel_path)
-                            .map(|existing| sha256_hex(&existing) != expected_hex)
-                            .unwrap_or(true)
-                }
+                Ok(meta) => !existing_blob_matches(
+                    &meta,
+                    payload.len() as u64,
+                    || cap_dir.read(&rel_path),
+                    &expected_hex,
+                ),
                 Err(_) => true,
             };
             if needs_write {
@@ -991,6 +1004,19 @@ impl CasStore {
     }
 }
 
+fn existing_blob_matches(
+    meta: &cap_std::fs::Metadata,
+    expected_len: u64,
+    read_bytes: impl FnOnce() -> std::io::Result<Vec<u8>>,
+    expected_hex: &str,
+) -> bool {
+    meta.is_file()
+        && meta.len() == expected_len
+        && read_bytes()
+            .map(|existing| sha256_hex(&existing) == expected_hex)
+            .unwrap_or(false)
+}
+
 fn sync_dir_path(path: &Path) -> std::io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
@@ -1137,9 +1163,6 @@ async fn gc_collect_live_hashes_paged(
                 extract_sha256_digests(&oj, &mut live_hashes);
             }
         }
-        if (rows.len() as i64) < page_size {
-            break;
-        }
     }
 
     let mut last_run_rowid = 0i64;
@@ -1162,9 +1185,6 @@ async fn gc_collect_live_hashes_paged(
             if let Ok(hex) = validate_sha256_hex(&prov) {
                 live_hashes.insert(hex);
             }
-        }
-        if (rows.len() as i64) < page_size {
-            break;
         }
     }
     Ok(live_hashes)
@@ -2593,9 +2613,24 @@ mod tests {
         let over_err = cas.put_blob(b"0123456789abcdefX").await.unwrap_err();
         assert!(over_err.to_string().contains("maximum allowed size"));
 
-        // Same-length bit flip on disk is self-healed by put_blob.
+        // Same-length bit flip on disk is self-healed by put_blob; mismatched length short-circuits before reading.
         let hx = hash.strip_prefix("sha256:").unwrap();
         let blob_path = cas.objects_dir.join(hx.get(..2).unwrap()).join(hx);
+        let cap_meta = cas
+            .objects_cap_dir
+            .metadata(format!("{}/{hx}", hx.get(..2).unwrap()))
+            .unwrap();
+        let mut read_called = false;
+        assert!(!existing_blob_matches(
+            &cap_meta,
+            (exact_payload.len() + 1) as u64,
+            || {
+                read_called = true;
+                Ok(exact_payload.to_vec())
+            },
+            hx
+        ));
+        assert!(!read_called);
         let flipped = b"X123456789abcdef";
         assert_eq!(flipped.len(), exact_payload.len());
         std::fs::write(&blob_path, flipped).unwrap();
@@ -2730,6 +2765,15 @@ mod tests {
             ..run_base.clone()
         };
         assert_eq!(cas.upsert_run_with_attempt(&queued_run).await.unwrap(), 0);
+        // Transitioning an existing QUEUED row (attempt_number = 0) to PASSED assigns attempt 1 (not 0).
+        let promoted = cas
+            .upsert_run_with_attempt(&StoredRun {
+                state: "PASSED".into(),
+                ..queued_run.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(promoted, 1);
         let blank_run = StoredRun {
             run_id: "blank-attempt".into(),
             session_id: Some("   ".into()),

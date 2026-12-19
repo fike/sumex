@@ -194,12 +194,17 @@ impl WorkspaceFileIndex {
             repo_id: "",
             step_id,
             command,
+            commands: &[],
             workdir,
             self_inputs: input_globs,
             upstream_inputs: &[],
             outputs: &[],
             env_vars: &[],
-            ..Default::default()
+            static_env: &[],
+            distiller: "",
+            isolation: "",
+            runner_backend: "",
+            platform: "",
         })
     }
 
@@ -1242,7 +1247,7 @@ fn read_confined_local_pipeline(base: &Path) -> Result<Option<Vec<u8>>, PatchErr
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.is_file() {
         return Err(PatchError::UnsafePath(".sumex/pipeline.ts".into()));
     }
     let file = base_cap_dir.open(pipeline_rel)?.into_std();
@@ -1324,7 +1329,7 @@ pub fn collect_declared_output_files_with_limits(
         let clean = validate_rel_workspace_path(rel_str)?;
         ensure_no_symlink_in_path(ws_root, &clean, true)?;
         let cap_meta = ws_cap_dir.symlink_metadata(&clean)?;
-        if cap_meta.file_type().is_symlink() || !cap_meta.is_file() {
+        if !cap_meta.is_file() {
             return Err(PatchError::UnsafePath(clean.to_string_lossy().to_string()));
         }
         let std_file = ws_cap_dir.open(&clean)?.into_std();
@@ -1616,11 +1621,7 @@ fn read_bounded_stream(mut reader: impl Read, max_bytes: u64) -> std::io::Result
     let cap = max_bytes as usize;
     let mut tail = Vec::new();
     let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
+    while let n @ 1.. = reader.read(&mut chunk)? {
         let slice = chunk.get(..n).unwrap_or(&[]);
         if slice.len() >= cap {
             tail.clear();
@@ -1628,9 +1629,7 @@ fn read_bounded_stream(mut reader: impl Read, max_bytes: u64) -> std::io::Result
             tail.extend_from_slice(slice.get(start..).unwrap_or(&[]));
         } else {
             let overflow = tail.len().saturating_add(slice.len()).saturating_sub(cap);
-            if overflow > 0 {
-                tail.drain(..overflow);
-            }
+            tail.drain(..overflow);
             tail.extend_from_slice(slice);
         }
     }
@@ -4943,6 +4942,14 @@ mod tests {
             assert!(matches!(
                 read_confined_local_pipeline(base_dir_link.path()),
                 Err(PatchError::UnsafePath(_))
+            ));
+
+            // Non-NotFound metadata error (e.g. `.sumex` is a regular file -> ENOTDIR) must fail closed.
+            let base_file_as_dir = tempfile::tempdir().unwrap();
+            std::fs::write(base_file_as_dir.path().join(".sumex"), b"not-a-dir").unwrap();
+            assert!(matches!(
+                read_confined_local_pipeline(base_file_as_dir.path()),
+                Err(PatchError::Io(_))
             ));
 
             // Deleting `.sumex//pipeline.ts` or `././.sumex/pipeline.ts` must NOT resurrect untracked local pipeline.
