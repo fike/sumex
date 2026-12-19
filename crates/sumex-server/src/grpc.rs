@@ -32,6 +32,8 @@ struct AsyncRunGuard {
     async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
     engine: Arc<SumexEngine>,
     run_id: String,
+    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
+    drain_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for AsyncRunGuard {
@@ -41,12 +43,22 @@ impl Drop for AsyncRunGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.run_id);
         self.engine.unregister_events(&self.run_id);
+        if self
+            .active_async_runs
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.drain_notify.notify_waiters();
+        }
     }
 }
 
+#[derive(Clone)]
 pub struct ControlPlaneService {
     engine: Arc<SumexEngine>,
     async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
+    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
+    drain_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ControlPlaneService {
@@ -54,7 +66,28 @@ impl ControlPlaneService {
         Self {
             engine,
             async_runs: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            active_async_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            drain_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Waits up to `timeout` for all accepted async `submit_patch` runs to finish.
+    pub async fn drain_async_runs(&self, timeout: std::time::Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.drain_notify.notified();
+                if self
+                    .active_async_runs
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+                {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -266,6 +299,7 @@ async fn drive_live_stream(
     out_tx: mpsc::Sender<Result<pb::RunEvent, Status>>,
 ) {
     let mut seen_log_steps = HashSet::new();
+    let mut shutdown_rx = engine.shutdown_rx();
     for ev in history {
         match forward_stream_event(ev, include_raw_logs, &engine, &mut seen_log_steps, &out_tx)
             .await
@@ -275,7 +309,11 @@ async fn drive_live_stream(
         }
     }
     loop {
-        match rx.recv().await {
+        let recv_res = tokio::select! {
+            () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => return,
+            res = rx.recv() => res,
+        };
+        match recv_res {
             Ok(ev) => {
                 match forward_stream_event(
                     ev,
@@ -331,6 +369,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         request: Request<pb::SubmitPatchRequest>,
     ) -> Result<Response<pb::SubmitPatchResponse>, Status> {
         self.check_auth(&request)?;
+        if self.engine.is_shutting_down() {
+            return Err(Status::unavailable("server is shutting down"));
+        }
         let req = request.into_inner();
 
         let actor = parse_grpc_actor(req.actor)?;
@@ -399,10 +440,14 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             // subscribers never fall through to SQLite and emit a premature QUEUED completion.
             let _ = self.engine.register_events(&run_id);
 
+            self.active_async_runs
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let async_guard = AsyncRunGuard {
                 async_runs: Arc::clone(&self.async_runs),
                 engine: Arc::clone(&self.engine),
                 run_id: run_id.clone(),
+                active_async_runs: Arc::clone(&self.active_async_runs),
+                drain_notify: Arc::clone(&self.drain_notify),
             };
             let engine = Arc::clone(&self.engine);
             let run_id_bg = run_id.clone();
@@ -574,6 +619,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         request: Request<pb::StreamRunEventsRequest>,
     ) -> Result<Response<Self::StreamRunEventsStream>, Status> {
         self.check_auth(&request)?;
+        if self.engine.is_shutting_down() {
+            return Err(Status::unavailable("server is shutting down"));
+        }
         let req = request.into_inner();
         let run_id = req.run_id;
         let include_raw_logs = req.include_raw_logs;
@@ -643,6 +691,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         request: Request<pb::GetRunStatusRequest>,
     ) -> Result<Response<pb::GetRunStatusResponse>, Status> {
         self.check_auth(&request)?;
+        if self.engine.is_shutting_down() {
+            return Err(Status::unavailable("server is shutting down"));
+        }
         let req = request.into_inner();
 
         let entry = self
@@ -1377,10 +1428,14 @@ export default definePipeline({
         assert!(engine.subscribe_events(&aborted_run_id).await.is_some());
         assert!(svc.async_runs.read().unwrap().contains_key(&aborted_run_id));
 
+        svc.active_async_runs
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let guard = AsyncRunGuard {
             async_runs: svc.async_runs.clone(),
             engine: engine.clone(),
             run_id: aborted_run_id.clone(),
+            active_async_runs: svc.active_async_runs.clone(),
+            drain_notify: svc.drain_notify.clone(),
         };
         let handle = tokio::spawn(async move {
             let _guard = guard;
@@ -1451,6 +1506,56 @@ export default definePipeline({
         assert!(
             engine.subscribe_events(&resp.run_id).await.is_none(),
             "engine.events entry should be cleaned up when async run finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_204_drive_live_stream_closes_on_shutdown_and_rejects_new_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(sumex_runner::LocalIsolatedRunner),
+                None,
+                Some("tok".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(shut_rx),
+        );
+        let (_btx, brx) = broadcast::channel(8);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(drive_live_stream(
+            engine.clone(),
+            "r-open".into(),
+            false,
+            vec![],
+            brx,
+            out_tx,
+        ));
+        shut_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("drive_live_stream must exit promptly on shutdown")
+            .unwrap();
+        assert!(out_rx.recv().await.is_none());
+
+        let svc = ControlPlaneService::new(engine);
+        let mut req = Request::new(pb::SubmitPatchRequest {
+            repo_id: "mem".into(),
+            ..Default::default()
+        });
+        req.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let err = svc.submit_patch(req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            svc.drain_async_runs(std::time::Duration::from_millis(50))
+                .await
         );
     }
 }

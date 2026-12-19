@@ -3541,12 +3541,23 @@ async fn delete_claim_request(
     )))
 }
 
+const DEFAULT_K8S_CLAIM_TTL_SECS: u64 = 3600;
+const K8S_MANAGED_BY_LABEL_KEY: &str = "app.kubernetes.io/managed-by";
+const K8S_MANAGED_BY_LABEL_VAL: &str = "sumex-server";
+const K8S_OWNER_LABEL_KEY: &str = "sumex.dev/control-plane";
+const K8S_POOL_LABEL_KEY: &str = "sumex.dev/warm-pool";
+const K8S_CREATED_AT_ANNOTATION_KEY: &str = "sumex.dev/created-at-unix-secs";
+const K8S_TTL_SECS_ANNOTATION_KEY: &str = "sumex.dev/ttl-secs";
+
+type ClaimCleanupTaskList = Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
 struct SandboxClaimGuard {
     client: reqwest::Client,
     url: String,
     tokens: Arc<K8sTokenProvider>,
     claim_name: String,
     armed: bool,
+    cleanup_tasks: Option<ClaimCleanupTaskList>,
 }
 
 impl SandboxClaimGuard {
@@ -3562,7 +3573,13 @@ impl SandboxClaimGuard {
             tokens,
             claim_name,
             armed: true,
+            cleanup_tasks: None,
         }
+    }
+
+    fn with_cleanup_tasks(mut self, tasks: ClaimCleanupTaskList) -> Self {
+        self.cleanup_tasks = Some(tasks);
+        self
     }
 
     fn disarm(&mut self) {
@@ -3592,9 +3609,21 @@ impl Drop for SandboxClaimGuard {
         let claim_name = self.claim_name.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(async move {
+                let join = handle.spawn(async move {
                     let _ = delete_claim_request(&client, &url, &tokens, &claim_name).await;
                 });
+                if let Some(tasks) = self.cleanup_tasks.clone() {
+                    if let Ok(mut list) = tasks.try_lock() {
+                        list.retain(|h| !h.is_finished());
+                        list.push(join);
+                    } else {
+                        handle.spawn(async move {
+                            let mut list = tasks.lock().await;
+                            list.retain(|h| !h.is_finished());
+                            list.push(join);
+                        });
+                    }
+                }
             }
             Err(_) => {
                 warn!(
@@ -3614,6 +3643,9 @@ pub struct K8sSandboxPoolRunner {
     registry: Arc<WorkerRegistry>,
     rpc_timeout_overhead: Duration,
     grpc_client_tls: Option<ClientTlsConfig>,
+    owner_id: String,
+    claim_ttl_secs: u64,
+    cleanup_tasks: ClaimCleanupTaskList,
 }
 
 impl K8sSandboxPoolRunner {
@@ -3633,6 +3665,7 @@ impl K8sSandboxPoolRunner {
             cfg.token_file.clone(),
             DEFAULT_K8S_TOKEN_REFRESH_TTL,
         )?);
+        let owner_id = format!("cp-{}", Ulid::generate().to_string().to_ascii_lowercase());
         Ok(Self {
             client,
             cfg,
@@ -3640,7 +3673,119 @@ impl K8sSandboxPoolRunner {
             registry,
             rpc_timeout_overhead: DEFAULT_EXECUTE_RPC_OVERHEAD,
             grpc_client_tls: None,
+            owner_id,
+            claim_ttl_secs: DEFAULT_K8S_CLAIM_TTL_SECS,
+            cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    pub fn with_owner_id(mut self, owner_id: impl Into<String>) -> Result<Self> {
+        let val = owner_id.into();
+        validate_k8s_dns_label(&val, "owner_id")?;
+        self.owner_id = val;
+        Ok(self)
+    }
+
+    pub fn with_claim_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.claim_ttl_secs = ttl_secs.max(1);
+        self
+    }
+
+    /// Awaits all pending `Drop`-spawned `SandboxClaim` DELETE tasks up to `timeout`.
+    pub async fn drain_claim_cleanups(&self, timeout: Duration) -> usize {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut list = self.cleanup_tasks.lock().await;
+            std::mem::take(&mut *list)
+        };
+        let count = handles.len();
+        if count == 0 {
+            return 0;
+        }
+        let _ = tokio::time::timeout(timeout, async {
+            for h in handles {
+                let _ = h.await;
+            }
+        })
+        .await;
+        count
+    }
+
+    /// Lists managed `SandboxClaim`s for this warm pool and deletes any whose TTL has expired.
+    pub async fn reap_orphaned_claims(&self, now_unix_secs: u64) -> Result<usize, RunnerError> {
+        let url = format!(
+            "{}?labelSelector={}%3D{}%2C{}%3D{}",
+            self.claim_collection_url(),
+            K8S_MANAGED_BY_LABEL_KEY,
+            K8S_MANAGED_BY_LABEL_VAL,
+            K8S_POOL_LABEL_KEY,
+            self.cfg.warm_pool
+        );
+        let resp = send_k8s_auth_request(&self.tokens, "reap-list", |tok| {
+            self.client.get(&url).bearer_auth(tok)
+        })
+        .await
+        .map_err(|e| {
+            RunnerError::Remote(format!(
+                "list SandboxClaims for reap: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = self.tokens.redact(&resp.text().await.unwrap_or_default());
+            return Err(RunnerError::Remote(format!(
+                "list SandboxClaims failed ({status}): {body}"
+            )));
+        }
+        let doc: Value = resp.json().await.map_err(|e| {
+            RunnerError::Remote(format!(
+                "decode SandboxClaim list JSON: {}",
+                self.tokens.redact(&e.to_string())
+            ))
+        })?;
+        let Some(items) = doc.get("items").and_then(Value::as_array) else {
+            return Ok(0);
+        };
+        let mut reaped = 0usize;
+        for item in items {
+            let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) else {
+                continue;
+            };
+            if validate_k8s_dns_label(name, "metadata.name").is_err() {
+                continue;
+            }
+            let created_secs = item
+                .pointer(&format!(
+                    "/metadata/annotations/{}",
+                    K8S_CREATED_AT_ANNOTATION_KEY.replace('/', "~1")
+                ))
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let ttl_secs = item
+                .pointer(&format!(
+                    "/metadata/annotations/{}",
+                    K8S_TTL_SECS_ANNOTATION_KEY.replace('/', "~1")
+                ))
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(self.claim_ttl_secs);
+            let Some(created) = created_secs else {
+                continue;
+            };
+            if created.saturating_add(ttl_secs) <= now_unix_secs
+                && delete_claim_request(
+                    &self.client,
+                    &self.claim_item_url(name),
+                    &self.tokens,
+                    name,
+                )
+                .await
+                .is_ok()
+            {
+                reaped = reaped.saturating_add(1);
+            }
+        }
+        Ok(reaped)
     }
 
     pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
@@ -3687,12 +3832,22 @@ impl K8sSandboxPoolRunner {
         claim_name: &str,
         guard: &mut SandboxClaimGuard,
     ) -> Result<(), RunnerError> {
+        let now_secs = unix_now_ms() / 1000;
         let body = json!({
             "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
             "kind": "SandboxClaim",
             "metadata": {
                 "name": claim_name,
                 "namespace": self.cfg.namespace,
+                "labels": {
+                    K8S_MANAGED_BY_LABEL_KEY: K8S_MANAGED_BY_LABEL_VAL,
+                    K8S_OWNER_LABEL_KEY: self.owner_id,
+                    K8S_POOL_LABEL_KEY: self.cfg.warm_pool,
+                },
+                "annotations": {
+                    K8S_CREATED_AT_ANNOTATION_KEY: now_secs.to_string(),
+                    K8S_TTL_SECS_ANNOTATION_KEY: self.claim_ttl_secs.to_string(),
+                },
             },
             "spec": {
                 "warmPoolRef": {
@@ -3962,7 +4117,8 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             self.claim_item_url(&claim_name),
             self.tokens.clone(),
             claim_name.clone(),
-        );
+        )
+        .with_cleanup_tasks(self.cleanup_tasks.clone());
         if let Err(err) = self
             .create_claim_guarded(&claim_name, &mut claim_guard)
             .await
@@ -10432,5 +10588,136 @@ mod issue_112_k8s_token_tests {
         assert!(fresh_tmp.exists());
         assert!(victim.exists());
         assert!(tmp_link.symlink_metadata().is_ok());
+    }
+
+    #[tokio::test]
+    async fn issue_204_k8s_claim_labels_reaper_and_drop_cleanup_drain() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::StatusCode;
+        use axum::routing::{delete, post};
+        use axum::{Json, Router};
+
+        #[derive(Clone, Default)]
+        struct MockK8s {
+            created_bodies: Arc<tokio::sync::Mutex<Vec<Value>>>,
+            deleted_names: Arc<tokio::sync::Mutex<Vec<String>>>,
+        }
+        let st = MockK8s::default();
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+                post(
+                    |State(s): State<MockK8s>, Json(body): Json<Value>| async move {
+                        s.created_bodies.lock().await.push(body);
+                        (StatusCode::CREATED, Json(json!({})))
+                    },
+                )
+                .get(|| async move {
+                    Json(json!({
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-expired",
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "100",
+                                        "sumex.dev/ttl-secs": "50"
+                                    }
+                                }
+                            },
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-active",
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "1900",
+                                        "sumex.dev/ttl-secs": "500"
+                                    }
+                                }
+                            },
+                            {
+                                "metadata": {
+                                    "name": "INVALID_NAME"
+                                }
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+                delete(
+                    |State(s): State<MockK8s>, AxumPath(name): AxumPath<String>| async move {
+                        s.deleted_names.lock().await.push(name);
+                        (StatusCode::OK, Json(json!({})))
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ci".to_string(),
+                warm_pool: "warm-pool".to_string(),
+                bearer_token: "dummy-k8s-val".to_string(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".to_string(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_owner_id("cp-test-1")
+        .unwrap()
+        .with_claim_ttl_secs(120);
+
+        let mut guard = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("sumex-claim-drop"),
+            runner.tokens.clone(),
+            "sumex-claim-drop".into(),
+        )
+        .with_cleanup_tasks(runner.cleanup_tasks.clone());
+        runner
+            .create_claim_guarded("sumex-claim-drop", &mut guard)
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(runner.drain_claim_cleanups(Duration::from_secs(2)).await, 1);
+
+        let bodies = st.created_bodies.lock().await;
+        assert_eq!(
+            bodies[0]["metadata"]["labels"]["app.kubernetes.io/managed-by"],
+            "sumex-server"
+        );
+        assert_eq!(
+            bodies[0]["metadata"]["labels"]["sumex.dev/control-plane"],
+            "cp-test-1"
+        );
+        assert_eq!(
+            bodies[0]["metadata"]["labels"]["sumex.dev/warm-pool"],
+            "warm-pool"
+        );
+        assert_eq!(
+            bodies[0]["metadata"]["annotations"]["sumex.dev/ttl-secs"],
+            "120"
+        );
+        drop(bodies);
+
+        let reaped = runner.reap_orphaned_claims(2000).await.unwrap();
+        assert_eq!(reaped, 1);
+        let deleted = st.deleted_names.lock().await.clone();
+        assert_eq!(deleted, vec!["sumex-claim-drop", "sumex-claim-expired"]);
     }
 }

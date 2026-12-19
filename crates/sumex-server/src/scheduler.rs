@@ -302,23 +302,40 @@ impl PipelineScheduler {
 
     /// Spawns the background scheduler loop (no-op when `tick_secs == 0`).
     pub fn spawn(self: Arc<Self>, tick_secs: u64) {
+        let shutdown_rx = self.engine.shutdown_rx();
+        let _ = self.spawn_with_shutdown(tick_secs, shutdown_rx);
+    }
+
+    /// Spawns a shutdown-aware background scheduler loop (no-op when `tick_secs == 0`).
+    pub fn spawn_with_shutdown(
+        self: Arc<Self>,
+        tick_secs: u64,
+        mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if tick_secs == 0 {
-            return;
+            return None;
         }
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             info!(tick_secs, "starting Sumex pipeline cron scheduler");
             let mut ticker = tokio::time::interval(Duration::from_secs(tick_secs));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => return,
+            }
             loop {
-                ticker.tick().await;
-                let now_secs = unix_now_ms() / 1000;
-                if let Err(e) = self.tick_at(now_secs).await {
-                    let redacted_err = self.engine.redact_str(&format!("{e:#}"));
-                    warn!(error = %redacted_err, "pipeline scheduler tick failed");
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let now_secs = unix_now_ms() / 1000;
+                        if let Err(e) = self.tick_at(now_secs).await {
+                            let redacted_err = self.engine.redact_str(&format!("{e:#}"));
+                            warn!(error = %redacted_err, "pipeline scheduler tick failed");
+                        }
+                    }
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
                 }
             }
-        });
+        }))
     }
 
     /// Evaluates all discovered pipelines over `(last_tick, now_unix_secs]` and spawns due runs asynchronously.
@@ -354,6 +371,19 @@ impl PipelineScheduler {
         })
         .await
         .context("discover_targets task failed")?;
+
+        {
+            let active_keys: HashSet<String> = targets.iter().map(|t| t.key.clone()).collect();
+            let in_flight_snapshot = self.in_flight.lock().await.clone();
+            self.last_cron_minute
+                .lock()
+                .await
+                .retain(|k, _| active_keys.contains(k) || in_flight_snapshot.contains(k));
+            self.last_interval_secs
+                .lock()
+                .await
+                .retain(|k, _| active_keys.contains(k) || in_flight_snapshot.contains(k));
+        }
 
         let mut launched = 0usize;
 
@@ -1035,5 +1065,82 @@ export default definePipeline({
         assert_eq!(targets_2.len(), 1);
         assert_eq!(targets_2[0].base_commit, sha2);
         assert!(targets_2[0].pipeline_ts.contains("mirror-v2"));
+    }
+
+    #[tokio::test]
+    async fn issue_204_scheduler_exits_on_shutdown_and_prunes_deleted_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(sumex_runner::LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                sumex_policy::SecretVault::new(),
+            )
+            .with_shutdown(rx),
+        );
+        let repo_root = dir.path().join("repos");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let sched = Arc::new(PipelineScheduler::new(engine, Some(repo_root), None));
+        sched
+            .last_cron_minute
+            .lock()
+            .await
+            .insert("deleted-repo".into(), 123);
+        sched
+            .last_interval_secs
+            .lock()
+            .await
+            .insert("deleted-repo".into(), 456);
+        sched
+            .in_flight
+            .lock()
+            .await
+            .insert("active-inflight".into());
+        sched
+            .last_interval_secs
+            .lock()
+            .await
+            .insert("active-inflight".into(), 789);
+
+        let _ = sched.tick_at(1_000).await.unwrap();
+        assert!(
+            !sched
+                .last_cron_minute
+                .lock()
+                .await
+                .contains_key("deleted-repo")
+        );
+        assert!(
+            !sched
+                .last_interval_secs
+                .lock()
+                .await
+                .contains_key("deleted-repo")
+        );
+        assert!(
+            sched
+                .last_interval_secs
+                .lock()
+                .await
+                .contains_key("active-inflight")
+        );
+
+        let handle = sched
+            .spawn_with_shutdown(3600, Some(tx.subscribe()))
+            .unwrap();
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("scheduler must exit promptly on shutdown")
+            .unwrap();
     }
 }

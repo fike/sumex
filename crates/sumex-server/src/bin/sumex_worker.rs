@@ -278,12 +278,13 @@ async fn register_with_retry(
     node: &WorkerNodeServiceImpl,
     auth_token: Option<&str>,
     client_tls: Option<&ClientTlsConfig>,
+    shutdown_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Option<
     pb::worker_registry_service_client::WorkerRegistryServiceClient<tonic::transport::Channel>,
 > {
     let mut attempt: u64 = 0;
     loop {
-        if node.is_draining() {
+        if node.is_draining() || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return None;
         }
         attempt = attempt.saturating_add(1);
@@ -309,7 +310,10 @@ async fn register_with_retry(
         if node.is_draining() {
             return None;
         }
-        tokio::time::sleep(Duration::from_millis((attempt * 150).min(1500))).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis((attempt * 150).min(1500))) => {}
+            () = sumex_server::engine::wait_for_shutdown(shutdown_rx) => return None,
+        }
     }
 }
 
@@ -627,7 +631,9 @@ async fn main() -> Result<()> {
         capacity_memory_mb,
     };
 
-    if let Some(cp_url) = args.control_plane_url.clone() {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let hb_handle = if let Some(cp_url) = args.control_plane_url.clone() {
         let wid = worker_id;
         let l1 = l1_cas.clone();
         let node = node_svc.clone();
@@ -635,24 +641,33 @@ async fn main() -> Result<()> {
         let reg_req = register_req.clone();
         let auth_tok = args.auth_token.clone();
         let client_tls = grpc_client_tls.clone();
+        let mut hb_shutdown = Some(shutdown_rx.clone());
 
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             // Brief yield so gRPC server binds before Control Plane dispatches to it.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                () = sumex_server::engine::wait_for_shutdown(&mut hb_shutdown) => return,
+            }
             let Some(mut client) = register_with_retry(
                 &cp_url,
                 &reg_req,
                 &node,
                 auth_tok.as_deref(),
                 client_tls.as_ref(),
+                &mut hb_shutdown,
             )
             .await
             else {
                 return;
             };
             let mut interval = tokio::time::interval(Duration::from_secs(hb_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    () = sumex_server::engine::wait_for_shutdown(&mut hb_shutdown) => break,
+                }
                 if node.is_draining() {
                     break;
                 }
@@ -678,6 +693,7 @@ async fn main() -> Result<()> {
                             &node,
                             auth_tok.as_deref(),
                             client_tls.as_ref(),
+                            &mut hb_shutdown,
                         )
                         .await
                         else {
@@ -687,8 +703,10 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     let drain_timeout = Duration::from_secs(args.drain_timeout_secs);
     let cp_down = args.control_plane_url;
@@ -703,11 +721,16 @@ async fn main() -> Result<()> {
         .add_service(grpc_svc)
         .serve_with_shutdown(args.listen_addr, async move {
             shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
             node_down
                 .graceful_drain(cp_down.as_deref(), drain_timeout)
                 .await;
         })
         .await?;
+
+    if let Some(h) = hb_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
 
     Ok(())
 }

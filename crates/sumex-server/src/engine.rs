@@ -238,12 +238,29 @@ impl Default for HttpSecurityConfig {
     }
 }
 
+/// Awaits the shutdown watch channel becoming `true` (or closing); pends forever when `None`.
+pub async fn wait_for_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(r) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *r.borrow() {
+            return;
+        }
+        if r.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 pub struct SumexEngine {
     pub cas: CasStore,
     pub runner: Arc<dyn SandboxRunner>,
     pub policy: PolicyEngine,
     pub secrets: Arc<SecretVault>,
     runtime_secrets: Arc<std::sync::RwLock<SecretVault>>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pub repo_root: Option<PathBuf>,
     pub auth_token: Option<String>,
     pub eval_client: Option<EvalClient>,
@@ -306,6 +323,7 @@ impl SumexEngine {
             policy: PolicyEngine::default(),
             secrets: Arc::new(secrets),
             runtime_secrets,
+            shutdown_rx: None,
             repo_root,
             auth_token,
             eval_client,
@@ -350,6 +368,19 @@ impl SumexEngine {
     ) -> Self {
         self.runtime_secrets = runtime_secrets;
         self
+    }
+
+    pub fn with_shutdown(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
+    }
+
+    pub fn shutdown_rx(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.shutdown_rx.clone()
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
     }
 
     pub fn runtime_secrets(&self) -> Arc<std::sync::RwLock<SecretVault>> {
@@ -438,21 +469,41 @@ impl SumexEngine {
 
     /// Spawns a background periodic CAS garbage collector (no-op when `interval_secs == 0`).
     pub fn spawn_periodic_gc(self: &Arc<Self>, interval_secs: u64, max_age_secs: u64) {
+        let _ =
+            self.spawn_periodic_gc_with_shutdown(interval_secs, max_age_secs, self.shutdown_rx());
+    }
+
+    /// Spawns a shutdown-aware background periodic CAS garbage collector (no-op when `interval_secs == 0`).
+    pub fn spawn_periodic_gc_with_shutdown(
+        self: &Arc<Self>,
+        interval_secs: u64,
+        max_age_secs: u64,
+        mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if interval_secs == 0 {
-            return;
+            return None;
         }
         let engine = Arc::clone(self);
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at process startup.
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = wait_for_shutdown(&mut shutdown_rx) => return,
+            }
             loop {
-                ticker.tick().await;
-                if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
-                    warn!(error = %e, "periodic CAS garbage collection failed");
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
+                            let redacted = engine.redact_str(&format!("{e:#}"));
+                            warn!(error = %redacted, "periodic CAS garbage collection failed");
+                        }
+                    }
+                    () = wait_for_shutdown(&mut shutdown_rx) => break,
                 }
             }
-        });
+        }))
     }
 
     pub fn verify_bearer(&self, header_val: Option<&str>) -> bool {
@@ -4435,5 +4486,33 @@ export default definePipeline({{
         let after = engine.redact_str(&format!("after {dyn_val}"));
         assert!(!after.contains(&dyn_val));
         assert!(after.contains("[REDACTED_BY_SUMEX]"));
+    }
+
+    #[tokio::test]
+    async fn issue_204_spawn_periodic_gc_exits_promptly_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(sumex_runner::LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(rx),
+        );
+        let handle = engine
+            .spawn_periodic_gc_with_shutdown(3600, 3600, engine.shutdown_rx())
+            .unwrap();
+        assert!(tx.send(true).is_ok());
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("GC task must exit promptly on shutdown")
+            .unwrap();
     }
 }

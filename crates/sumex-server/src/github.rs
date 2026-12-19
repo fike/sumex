@@ -534,7 +534,16 @@ impl GitHubPoller {
 
     /// Spawns the background outbound polling loop (zero inbound ports required).
     pub fn spawn(self: Arc<Self>) {
-        tokio::spawn(async move {
+        let shutdown_rx = self.engine.shutdown_rx();
+        let _ = self.spawn_with_shutdown(shutdown_rx);
+    }
+
+    /// Spawns a shutdown-aware background outbound polling loop (interrupts backoff sleeps promptly).
+    pub fn spawn_with_shutdown(
+        self: Arc<Self>,
+        mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        Some(tokio::spawn(async move {
             info!(
                 repos = ?self.config.repos,
                 interval_secs = self.config.poll_interval_secs,
@@ -546,19 +555,28 @@ impl GitHubPoller {
                 tokio::time::interval(Duration::from_secs(self.config.poll_interval_secs.max(1)));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                }
                 let rem = self.rate_limit_remaining_ms().await;
                 if rem > 0 {
-                    tokio::time::sleep(Duration::from_millis(rem.min(MAX_RATE_LIMIT_BACKOFF_MS)))
-                        .await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(rem.min(MAX_RATE_LIMIT_BACKOFF_MS))) => {}
+                        () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                    }
                 }
                 for repo in &self.config.repos {
+                    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return;
+                    }
                     if let Err(e) = self.poll_repo(repo).await {
-                        warn!(repo = %repo, error = %e, "GitHub poll cycle failed");
+                        let redacted_err = self.sanitize_error(&format!("{e:#}"), None);
+                        warn!(repo = %repo, error = %redacted_err, "GitHub poll cycle failed");
                     }
                 }
             }
-        });
+        }))
     }
 
     fn repo_lock(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -11666,5 +11684,50 @@ export default definePipeline({
         assert!(!redacted_summary.contains(&custom_val));
         assert!(!redacted_summary.contains(&built_in_val));
         assert!(redacted_summary.contains("[REDACTED_BY_SUMEX]"));
+    }
+
+    #[tokio::test]
+    async fn issue_204_poller_spawn_interrupts_one_hour_backoff_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(sumex_runner::LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(rx),
+        );
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:0".into(),
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine.clone(),
+        ));
+        *poller.rate_limit_until_ms.write().await = unix_now_ms() + 3_600_000;
+        let handle = poller
+            .spawn_with_shutdown(engine.shutdown_rx())
+            .expect("spawn handle");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("poller backoff sleep must abort promptly on shutdown")
+            .unwrap();
     }
 }
