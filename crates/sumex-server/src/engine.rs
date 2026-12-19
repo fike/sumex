@@ -745,6 +745,7 @@ impl SumexEngine {
                     upstream_inputs: &upstream_inputs,
                     outputs: &step.outputs,
                     env_vars: &resolved_env,
+                    ..Default::default()
                 };
                 let action_key = file_index.compute_scoped_action_key(&key_inputs)?;
                 let all_deps_passed = !step.depends_on.is_empty()
@@ -2367,6 +2368,7 @@ export default definePipeline({{
                 upstream_inputs: &upstream_inputs,
                 outputs: &step.outputs,
                 env_vars: &resolved_env,
+                ..Default::default()
             })
             .unwrap();
 

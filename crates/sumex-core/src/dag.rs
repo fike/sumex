@@ -120,6 +120,21 @@ pub enum DistillerKind {
     Generic,
 }
 
+impl DistillerKind {
+    /// Returns the canonical snake_case distiller identifier used in config and cache keys.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cargo => "cargo",
+            Self::Tsc => "tsc",
+            Self::Pytest => "pytest",
+            Self::Go => "go",
+            Self::Sarif => "sarif",
+            Self::Generic => "generic",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationTier {
@@ -127,6 +142,17 @@ pub enum IsolationTier {
     Auto,
     Warm,
     EphemeralVm,
+}
+
+impl IsolationTier {
+    /// Returns the canonical snake_case isolation tier identifier used in config and cache keys.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Warm => "warm",
+            Self::EphemeralVm => "ephemeral_vm",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1562,5 +1588,20 @@ mod tests {
         let from_empty_json: FlakinessConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty_json.retry_on_fail, def.retry_on_fail);
         assert_eq!(from_empty_json.max_retries, def.max_retries);
+    }
+
+    #[test]
+    fn issue_201_distiller_and_isolation_as_str_canonical_values() {
+        assert_eq!(DistillerKind::Auto.as_str(), "auto");
+        assert_eq!(DistillerKind::Cargo.as_str(), "cargo");
+        assert_eq!(DistillerKind::Tsc.as_str(), "tsc");
+        assert_eq!(DistillerKind::Pytest.as_str(), "pytest");
+        assert_eq!(DistillerKind::Go.as_str(), "go");
+        assert_eq!(DistillerKind::Sarif.as_str(), "sarif");
+        assert_eq!(DistillerKind::Generic.as_str(), "generic");
+
+        assert_eq!(IsolationTier::Auto.as_str(), "auto");
+        assert_eq!(IsolationTier::Warm.as_str(), "warm");
+        assert_eq!(IsolationTier::EphemeralVm.as_str(), "ephemeral_vm");
     }
 }

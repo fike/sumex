@@ -21,6 +21,25 @@ pub enum PatchError {
     InvalidGlob(#[from] globset::Error),
     #[error("failed to apply unified diff: {0}")]
     GitApplyFailed(String),
+    #[error("size limit exceeded: {0}")]
+    SizeLimitExceeded(String),
+}
+
+/// Default maximum size for a single declared output file read from a workspace (64 MiB).
+pub const DEFAULT_MAX_OUTPUT_FILE_BYTES: u64 = 67_108_864;
+
+/// Default maximum cumulative size for all declared output files collected from a step (256 MiB).
+pub const DEFAULT_MAX_TOTAL_OUTPUT_BYTES: u64 = 268_435_456;
+
+/// Maximum stderr bytes retained from `git archive` / `tar` subprocesses (64 KiB).
+const MAX_CAPTURED_STDERR_BYTES: u64 = 65_536;
+
+/// Maximum permitted byte size for an untracked local `.sumex/pipeline.ts` carry-over (256 KiB).
+const MAX_LOCAL_PIPELINE_BYTES: u64 = 262_144;
+
+/// Returns the canonical host platform identifier (`<os>/<arch>`) used in CAS action keys.
+pub fn default_action_platform() -> String {
+    format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,16 +60,22 @@ pub struct FileDelta {
 
 /// Scoped step input globs and execution environment inputs separating self-step inputs
 /// (always exact-byte hashed) from upstream dependency interface inputs (eligible for `AST_EARLY_CUTOFF`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ActionKeyInputs<'a> {
     pub repo_id: &'a str,
     pub step_id: &'a str,
     pub command: &'a [String],
+    pub commands: &'a [Vec<String>],
     pub workdir: &'a str,
     pub self_inputs: &'a [String],
     pub upstream_inputs: &'a [String],
     pub outputs: &'a [String],
     pub env_vars: &'a [(String, Option<String>)],
+    pub static_env: &'a [(String, String)],
+    pub distiller: &'a str,
+    pub isolation: &'a str,
+    pub runner_backend: &'a str,
+    pub platform: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +199,7 @@ impl WorkspaceFileIndex {
             upstream_inputs: &[],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         })
     }
 
@@ -254,7 +280,11 @@ impl WorkspaceFileIndex {
                 let fhash = match crate::ast::AstLanguage::from_path(rel_path) {
                     Some(lang) if allowed_langs.contains(&lang) => {
                         has_ast_upstream = true;
-                        cached_or_compute_ast_hash(&mut self.ast_cache, root, rel_path, lang)?
+                        format!(
+                            "{}:{:03o}",
+                            cached_or_compute_ast_hash(&mut self.ast_cache, root, rel_path, lang)?,
+                            meta.exec_mode
+                        )
                     }
                     _ => format!("{}:{:03o}", meta.sha256, meta.exec_mode),
                 };
@@ -540,14 +570,27 @@ fn init_action_hasher(domain_tag: Option<&[u8]>, inputs: &ActionKeyInputs<'_>) -
     hash_len_bytes(&mut hasher, inputs.repo_id.as_bytes());
     hash_len_bytes(&mut hasher, inputs.step_id.as_bytes());
     hash_len_bytes(&mut hasher, inputs.workdir.as_bytes());
-    hasher.update((inputs.command.len() as u64).to_le_bytes());
-    for arg in inputs.command {
-        hash_len_bytes(&mut hasher, arg.as_bytes());
+    if !inputs.commands.is_empty() {
+        hasher.update([1]);
+        hasher.update((inputs.commands.len() as u64).to_le_bytes());
+        for subcmd in inputs.commands {
+            hasher.update((subcmd.len() as u64).to_le_bytes());
+            for arg in subcmd {
+                hash_len_bytes(&mut hasher, arg.as_bytes());
+            }
+        }
+    } else {
+        hasher.update([0]);
+        hasher.update((inputs.command.len() as u64).to_le_bytes());
+        for arg in inputs.command {
+            hash_len_bytes(&mut hasher, arg.as_bytes());
+        }
     }
     hasher.update((inputs.outputs.len() as u64).to_le_bytes());
     for out in inputs.outputs {
         hash_len_bytes(&mut hasher, out.as_bytes());
     }
+    hasher.update([0]);
     let sorted_env: BTreeMap<&str, Option<&str>> = inputs
         .env_vars
         .iter()
@@ -563,6 +606,25 @@ fn init_action_hasher(domain_tag: Option<&[u8]>, inputs: &ActionKeyInputs<'_>) -
             }
             None => hasher.update([0]),
         }
+    }
+    hasher.update([1]);
+    let sorted_static: BTreeMap<&str, &str> = inputs
+        .static_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    hasher.update((sorted_static.len() as u64).to_le_bytes());
+    for (key, val) in sorted_static {
+        hash_len_bytes(&mut hasher, key.as_bytes());
+        hash_len_bytes(&mut hasher, val.as_bytes());
+    }
+    hash_len_bytes(&mut hasher, inputs.distiller.as_bytes());
+    hash_len_bytes(&mut hasher, inputs.isolation.as_bytes());
+    hash_len_bytes(&mut hasher, inputs.runner_backend.as_bytes());
+    if inputs.platform.is_empty() {
+        hash_len_bytes(&mut hasher, default_action_platform().as_bytes());
+    } else {
+        hash_len_bytes(&mut hasher, inputs.platform.as_bytes());
     }
     hasher
 }
@@ -884,6 +946,8 @@ impl VirtualWorkspace {
             incremental_index = Some(WorkspaceFileIndex::default());
         }
 
+        validate_workspace_symlinks(&root)?;
+
         let mut diff_parse_incomplete = false;
         if !unified_diff.trim().is_empty() {
             let diff_paths = extract_touched_paths_from_diff(unified_diff);
@@ -973,19 +1037,14 @@ impl VirtualWorkspace {
 
         // Carry over untracked `.sumex/pipeline.ts` if present locally but not yet committed or supplied in deltas
         if let Some(base) = extracted_git_base
-            && !touched_paths
-                .iter()
-                .any(|p| p.trim_start_matches("./") == ".sumex/pipeline.ts")
+            && !touched_paths.iter().any(|p| is_pipeline_touched_path(p))
+            && let Some(bytes) = read_confined_local_pipeline(base)?
         {
-            let local_pipeline = base.join(".sumex").join("pipeline.ts");
             let pipeline_rel = Path::new(".sumex/pipeline.ts");
-            if local_pipeline.exists() {
-                ensure_no_symlink_in_path(&root, pipeline_rel, true)?;
-                if ws_cap_dir.symlink_metadata(pipeline_rel).is_err() {
-                    let bytes = std::fs::read(&local_pipeline)?;
-                    write_confined_file(&ws_cap_dir, pipeline_rel, &bytes, None)?;
-                    index_refresh_paths.push(".sumex/pipeline.ts".to_string());
-                }
+            ensure_no_symlink_in_path(&root, pipeline_rel, true)?;
+            if ws_cap_dir.symlink_metadata(pipeline_rel).is_err() {
+                write_confined_file(&ws_cap_dir, pipeline_rel, &bytes, None)?;
+                index_refresh_paths.push(".sumex/pipeline.ts".to_string());
             }
         }
 
@@ -1166,17 +1225,82 @@ pub fn build_output_globset(outputs: &[String]) -> Result<globset::GlobSet, Patc
     Ok(builder.build()?)
 }
 
+fn is_pipeline_touched_path(raw: &str) -> bool {
+    crate::boundary::WorkspaceRelPath::parse(raw).is_ok_and(|p| {
+        p.as_path()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".sumex/pipeline.ts")
+    })
+}
+
+fn read_confined_local_pipeline(base: &Path) -> Result<Option<Vec<u8>>, PatchError> {
+    let pipeline_rel = Path::new(".sumex/pipeline.ts");
+    ensure_no_symlink_in_path(base, pipeline_rel, true)?;
+    let base_cap_dir = cap_std::fs::Dir::open_ambient_dir(base, cap_std::ambient_authority())?;
+    let meta = match base_cap_dir.symlink_metadata(pipeline_rel) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(PatchError::UnsafePath(".sumex/pipeline.ts".into()));
+    }
+    let file = base_cap_dir.open(pipeline_rel)?.into_std();
+    let bytes = read_bounded_file_bytes(file, MAX_LOCAL_PIPELINE_BYTES, ".sumex/pipeline.ts")?;
+    Ok(Some(bytes))
+}
+
+fn read_bounded_file_bytes(
+    mut file: std::fs::File,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, PatchError> {
+    if file.metadata()?.len() > max_bytes {
+        return Err(PatchError::SizeLimitExceeded(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(PatchError::SizeLimitExceeded(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Collects regular files matching declared `step.outputs` globs (including under `target/` and
-/// `node_modules/` when explicitly matched) without following symlinks.
+/// `node_modules/` when explicitly matched) without following symlinks, enforcing default byte caps.
 pub fn collect_declared_output_files(
     ws_root: &Path,
     outputs: &[String],
+) -> Result<Vec<CollectedOutput>, PatchError> {
+    collect_declared_output_files_with_limits(
+        ws_root,
+        outputs,
+        DEFAULT_MAX_OUTPUT_FILE_BYTES,
+        DEFAULT_MAX_TOTAL_OUTPUT_BYTES,
+    )
+}
+
+/// Collects regular files matching declared `step.outputs` globs via `cap_std::fs::Dir`
+/// without following symlinks, enforcing per-file and cumulative byte limits.
+pub fn collect_declared_output_files_with_limits(
+    ws_root: &Path,
+    outputs: &[String],
+    max_file_bytes: u64,
+    max_total_bytes: u64,
 ) -> Result<Vec<CollectedOutput>, PatchError> {
     if outputs.is_empty() {
         return Ok(Vec::new());
     }
     let globset = build_output_globset(outputs)?;
+    let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(ws_root, cap_std::ambient_authority())?;
     let mut collected = Vec::new();
+    let mut total_bytes = 0u64;
     for entry_res in WalkDir::new(ws_root)
         .min_depth(1)
         .follow_links(false)
@@ -1199,11 +1323,24 @@ pub fn collect_declared_output_files(
             .ok_or_else(|| PatchError::UnsafePath(rel.to_string_lossy().to_string()))?;
         let clean = validate_rel_workspace_path(rel_str)?;
         ensure_no_symlink_in_path(ws_root, &clean, true)?;
-        let meta = std::fs::symlink_metadata(entry.path())?;
-        let bytes = std::fs::read(entry.path())?;
+        let cap_meta = ws_cap_dir.symlink_metadata(&clean)?;
+        if cap_meta.file_type().is_symlink() || !cap_meta.is_file() {
+            return Err(PatchError::UnsafePath(clean.to_string_lossy().to_string()));
+        }
+        let std_file = ws_cap_dir.open(&clean)?.into_std();
+        let meta = std_file.metadata()?;
+        let clean_str = clean.to_string_lossy().to_string();
+        let bytes = read_bounded_file_bytes(std_file, max_file_bytes, &clean_str)?;
+        let next_total = total_bytes.saturating_add(bytes.len() as u64);
+        if next_total > max_total_bytes {
+            return Err(PatchError::SizeLimitExceeded(format!(
+                "declared outputs exceed maximum total size ({max_total_bytes} bytes)"
+            )));
+        }
+        total_bytes = next_total;
         let mode = read_full_unix_mode(&meta);
         collected.push(CollectedOutput {
-            rel_path: clean.to_string_lossy().to_string(),
+            rel_path: clean_str,
             bytes,
             mode,
         });
@@ -1404,17 +1541,45 @@ fn is_git_repo(p: &Path) -> bool {
     p.join(".git").exists() || (p.join("HEAD").is_file() && p.join("objects").is_dir())
 }
 
-fn git_command(cwd: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(cwd);
+fn scrub_git_env(cmd: &mut Command, env_keys: impl IntoIterator<Item = OsString>) {
     for var in [
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
         "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_ATTR_NOSYSTEM",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_PAGER",
+        "GIT_ASKPASS",
+        "GIT_EDITOR",
     ] {
         cmd.env_remove(var);
     }
+    for key in env_keys {
+        if let Some(s) = key.to_str()
+            && (s.starts_with("GIT_CONFIG_KEY_") || s.starts_with("GIT_CONFIG_VALUE_"))
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+}
+
+fn git_command(cwd: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd);
+    scrub_git_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
     cmd
 }
 
@@ -1443,6 +1608,35 @@ fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), Patch
     run_streaming_tar_pipeline(git_child, Path::new("tar"), dst)
 }
 
+fn tar_extract_args() -> &'static [&'static str] {
+    &["-xf", "-", "--no-same-owner", "--no-same-permissions"]
+}
+
+fn read_bounded_stream(mut reader: impl Read, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let cap = max_bytes as usize;
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let slice = chunk.get(..n).unwrap_or(&[]);
+        if slice.len() >= cap {
+            tail.clear();
+            let start = slice.len() - cap;
+            tail.extend_from_slice(slice.get(start..).unwrap_or(&[]));
+        } else {
+            let overflow = tail.len().saturating_add(slice.len()).saturating_sub(cap);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(slice);
+        }
+    }
+    Ok(tail)
+}
+
 fn run_streaming_tar_pipeline(
     mut producer: std::process::Child,
     tar_program: &Path,
@@ -1456,20 +1650,16 @@ fn run_streaming_tar_pipeline(
         .stderr
         .take()
         .ok_or_else(|| std::io::Error::other("missing git archive stderr pipe"))?;
-    let stderr_thread = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        let mut reader = stderr;
-        reader.read_to_end(&mut buf)?;
-        Ok(buf)
-    });
-    let tar_status = match Command::new(tar_program)
-        .args(["-xf", "-"])
+    let stderr_thread =
+        std::thread::spawn(move || read_bounded_stream(stderr, MAX_CAPTURED_STDERR_BYTES));
+    let mut tar_child = match Command::new(tar_program)
+        .args(tar_extract_args())
         .current_dir(dst)
         .stdin(stdout)
-        .stderr(std::process::Stdio::null())
-        .status()
+        .stderr(std::process::Stdio::piped())
+        .spawn()
     {
-        Ok(status) => status,
+        Ok(child) => child,
         Err(e) => {
             let _ = producer.kill();
             let _ = producer.wait();
@@ -1477,17 +1667,35 @@ fn run_streaming_tar_pipeline(
             return Err(e.into());
         }
     };
+    let tar_stderr_thread = tar_child
+        .stderr
+        .take()
+        .map(|err| std::thread::spawn(move || read_bounded_stream(err, MAX_CAPTURED_STDERR_BYTES)));
+    let tar_status = tar_child.wait()?;
     let producer_status = producer.wait()?;
     let stderr_bytes = stderr_thread
         .join()
         .map_err(|_| std::io::Error::other("stderr reader thread panicked"))??;
+    let tar_stderr_bytes = match tar_stderr_thread {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| std::io::Error::other("tar stderr reader thread panicked"))??,
+        None => Vec::new(),
+    };
     if !producer_status.success() {
         return Err(
             std::io::Error::other(String::from_utf8_lossy(&stderr_bytes).to_string()).into(),
         );
     }
     if !tar_status.success() {
-        return Err(std::io::Error::other("tar extract failed").into());
+        let tar_msg = String::from_utf8_lossy(&tar_stderr_bytes);
+        let trimmed = tar_msg.trim();
+        let msg = if trimmed.is_empty() {
+            "tar extract failed".to_string()
+        } else {
+            format!("tar extract failed: {trimmed}")
+        };
+        return Err(std::io::Error::other(msg).into());
     }
     Ok(())
 }
@@ -1550,6 +1758,7 @@ mod tests {
             upstream_inputs: &["src/**/*.rs".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let k1 = ws1.compute_scoped_action_key(&scoped_inputs).unwrap();
         let ast1 = ws1
@@ -1763,6 +1972,7 @@ mod tests {
             upstream_inputs: &["src/**".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let ast_rust_only = ws_sub
             .compute_ast_action_key(&sub_ast_inputs, &["rust".into()])
@@ -1834,6 +2044,7 @@ mod tests {
             upstream_inputs: &["sub/src/**".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let k_cached1 = ws_bare
             .initial_index
@@ -1869,6 +2080,7 @@ mod tests {
                         upstream_inputs: &["sub/src/**".into()],
                         outputs: &[],
                         env_vars: &[],
+                        ..Default::default()
                     },
                     &[],
                 )
@@ -1964,6 +2176,7 @@ mod tests {
             upstream_inputs: &[],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         assert_eq!(
             ws1.compute_ast_action_key(&self_only_inputs, &["rust".into()])
@@ -1981,6 +2194,7 @@ mod tests {
             upstream_inputs: &["crates/core/**/*.rs".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         assert_eq!(
             ws1.compute_ast_action_key(&overlap_inputs, &["rust".into()])
@@ -1998,6 +2212,7 @@ mod tests {
             upstream_inputs: &["crates/core/**".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let exact1 = ws1.compute_scoped_action_key(&app_inputs).unwrap();
         assert_eq!(
@@ -2133,6 +2348,7 @@ mod tests {
             upstream_inputs: &["crates/core/README.txt".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         assert_eq!(
             ws1.compute_ast_action_key(&txt_only_inputs, &["rust".into()])
@@ -2157,6 +2373,7 @@ mod tests {
             upstream_inputs: &["packages/ui/**/*.tsx".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let tsx_exact1 = ws_tsx1.compute_scoped_action_key(&tsx_inputs).unwrap();
         let tsx_ast1 = ws_tsx1
@@ -2512,6 +2729,7 @@ mod tests {
             upstream_inputs: &[],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let scoped_self = ActionKeyInputs {
             repo_id: "",
@@ -2522,6 +2740,7 @@ mod tests {
             upstream_inputs: &[],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let scoped_unrelated = ActionKeyInputs {
             repo_id: "",
@@ -2532,6 +2751,7 @@ mod tests {
             upstream_inputs: &[],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let scoped_upstream = ActionKeyInputs {
             repo_id: "",
@@ -2542,6 +2762,7 @@ mod tests {
             upstream_inputs: &[".claude/**/*".to_string()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let ast_inputs = ActionKeyInputs {
             repo_id: "",
@@ -2552,6 +2773,7 @@ mod tests {
             upstream_inputs: &["src/lib.rs".to_string()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let ast_upstream_sym = ActionKeyInputs {
             repo_id: "",
@@ -2562,6 +2784,7 @@ mod tests {
             upstream_inputs: &["src/lib.rs".to_string(), ".claude/**/*".to_string()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
 
         let tree_before = idx1.tree_hash();
@@ -2995,6 +3218,7 @@ mod tests {
                     upstream_inputs: &["up_*".into()],
                     outputs: &[],
                     env_vars: &[],
+                    ..Default::default()
                 },
                 &["rust".into()],
             );
@@ -3015,6 +3239,7 @@ mod tests {
             upstream_inputs: &["src/**".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         assert!(idx_glob.compute_scoped_action_key(&bad_glob).is_err());
         assert!(
@@ -3096,6 +3321,7 @@ mod tests {
             upstream_inputs: &["up/**".to_string()],
             outputs: &out_a,
             env_vars: &env_ab_1,
+            ..Default::default()
         };
         let k_base = idx.compute_scoped_action_key(&base_inputs).unwrap();
         let ast_base = idx
@@ -3543,6 +3769,7 @@ mod tests {
             upstream_inputs: &["up/**".into()],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         let ast_before = idx
             .compute_ast_action_key(root, &ast_inputs, &["rust".into()])
@@ -3859,6 +4086,7 @@ mod tests {
             upstream_inputs: &[],
             outputs: &[],
             env_vars: &[],
+            ..Default::default()
         };
         assert_eq!(
             ws_c1_patched
@@ -4553,5 +4781,382 @@ mod tests {
                 .map(String::as_str),
             Some(sha256_hex(b"real\n").as_str())
         );
+    }
+
+    #[test]
+    fn issue_201_action_key_carry_over_outputs_tar_git_and_preapply_symlinks() {
+        assert_eq!(DEFAULT_MAX_OUTPUT_FILE_BYTES, 67_108_864);
+        assert_eq!(DEFAULT_MAX_TOTAL_OUTPUT_BYTES, 268_435_456);
+        assert_eq!(
+            default_action_platform(),
+            format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+        );
+        assert_eq!(
+            tar_extract_args(),
+            &["-xf", "-", "--no-same-owner", "--no-same-permissions"]
+        );
+
+        // 1. Action key completeness: distiller, isolation, runner_backend, platform,
+        //    multi-command vs sentinel argv[0], static_env vs `static:` allowlist prefix, and AST exec_mode.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let up_rs = dir.path().join("src/lib.rs");
+        std::fs::write(&up_rs, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let mut idx = WorkspaceFileIndex::scan(dir.path()).unwrap();
+        let cmd_single = vec!["__sumex_commands_v1__".to_string(), "1".into(), "a".into()];
+        let cmds_multi = vec![vec!["a".to_string()]];
+        let env_prefixed = vec![("static:FOO".to_string(), Some("1".to_string()))];
+        let static_foo = vec![("FOO".to_string(), "1".to_string())];
+        let base_in = ActionKeyInputs {
+            repo_id: "org/repo",
+            step_id: "lint",
+            command: &cmd_single,
+            commands: &[],
+            workdir: ".",
+            self_inputs: &["app/**".into()],
+            upstream_inputs: &["src/**".into()],
+            outputs: &[],
+            env_vars: &[],
+            static_env: &[],
+            distiller: "generic",
+            isolation: "auto",
+            runner_backend: "local",
+            platform: "linux/x86_64",
+        };
+        let k_base = idx.compute_scoped_action_key(&base_in).unwrap();
+        assert_ne!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                distiller: "sarif",
+                ..base_in
+            })
+            .unwrap(),
+            k_base
+        );
+        assert_ne!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                isolation: "ephemeral_vm",
+                ..base_in
+            })
+            .unwrap(),
+            k_base
+        );
+        assert_ne!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                runner_backend: "firecracker",
+                ..base_in
+            })
+            .unwrap(),
+            k_base
+        );
+        assert_ne!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                platform: "macos/aarch64",
+                ..base_in
+            })
+            .unwrap(),
+            k_base
+        );
+        assert_ne!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                command: &[],
+                commands: &cmds_multi,
+                ..base_in
+            })
+            .unwrap(),
+            k_base
+        );
+        assert_ne!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                env_vars: &env_prefixed,
+                static_env: &[],
+                ..base_in
+            })
+            .unwrap(),
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                env_vars: &[],
+                static_env: &static_foo,
+                ..base_in
+            })
+            .unwrap()
+        );
+        // Empty platform falls back to host default_action_platform().
+        let host_plat = default_action_platform();
+        assert_eq!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                platform: "",
+                ..base_in
+            })
+            .unwrap(),
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                platform: &host_plat,
+                ..base_in
+            })
+            .unwrap()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ast_before = idx
+                .compute_ast_action_key(dir.path(), &base_in, &["rust".into()])
+                .unwrap()
+                .unwrap();
+            std::fs::set_permissions(&up_rs, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut idx_exec = WorkspaceFileIndex::scan(dir.path()).unwrap();
+            let ast_after = idx_exec
+                .compute_ast_action_key(dir.path(), &base_in, &["rust".into()])
+                .unwrap()
+                .unwrap();
+            assert_ne!(ast_before, ast_after);
+        }
+
+        // 2. is_pipeline_touched_path normalizes weird relative paths.
+        assert!(is_pipeline_touched_path(".sumex/pipeline.ts"));
+        assert!(is_pipeline_touched_path(".sumex//pipeline.ts"));
+        assert!(is_pipeline_touched_path("././.sumex/pipeline.ts"));
+        assert!(is_pipeline_touched_path(".SUMEX/PIPELINE.TS"));
+        assert!(!is_pipeline_touched_path(".sumex/other.ts"));
+        assert!(!is_pipeline_touched_path("../.sumex/pipeline.ts"));
+
+        // 3. Carry-over `.sumex/pipeline.ts` rejects host symlinks and respects normalized deletions.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("secret_pipe.ts");
+            std::fs::write(&outside_file, "export default {}").unwrap();
+
+            let base_file_link = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(base_file_link.path().join(".sumex")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_file,
+                base_file_link.path().join(".sumex/pipeline.ts"),
+            )
+            .unwrap();
+            assert!(matches!(
+                read_confined_local_pipeline(base_file_link.path()),
+                Err(PatchError::UnsafePath(_))
+            ));
+
+            let base_dir_link = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), base_dir_link.path().join(".sumex"))
+                .unwrap();
+            assert!(matches!(
+                read_confined_local_pipeline(base_dir_link.path()),
+                Err(PatchError::UnsafePath(_))
+            ));
+
+            // Deleting `.sumex//pipeline.ts` or `././.sumex/pipeline.ts` must NOT resurrect untracked local pipeline.
+            struct GitBaseStub;
+            impl WorkspaceProvider for GitBaseStub {
+                fn materialize_base(
+                    &self,
+                    _base_repo: &Path,
+                    _base_commit: &str,
+                    _dst: &Path,
+                ) -> Result<MaterializedBaseTree, PatchError> {
+                    Ok(MaterializedBaseTree {
+                        extracted_via_git: true,
+                        base_index: None,
+                    })
+                }
+            }
+            let repo_local = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(repo_local.path().join(".sumex")).unwrap();
+            std::fs::write(
+                repo_local.path().join(".sumex/pipeline.ts"),
+                "// untracked\n",
+            )
+            .unwrap();
+            assert_eq!(
+                read_confined_local_pipeline(repo_local.path()).unwrap(),
+                Some(b"// untracked\n".to_vec())
+            );
+            for del_path in [".sumex//pipeline.ts", "././.sumex/pipeline.ts"] {
+                let ws = VirtualWorkspace::materialize_with_provider(
+                    Some(repo_local.path()),
+                    "",
+                    "",
+                    &[FileDelta {
+                        path: del_path.into(),
+                        op: FileDeltaOp::Delete,
+                        content: vec![],
+                        mode: None,
+                    }],
+                    false,
+                    &GitBaseStub,
+                )
+                .unwrap();
+                assert!(
+                    !ws.root.join(".sumex/pipeline.ts").exists(),
+                    "deleted {del_path} resurrected local pipeline"
+                );
+            }
+            // Valid untracked regular pipeline carries over cleanly when untouched.
+            let ws_carry = VirtualWorkspace::materialize_with_provider(
+                Some(repo_local.path()),
+                "",
+                "",
+                &[],
+                false,
+                &GitBaseStub,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(ws_carry.root.join(".sumex/pipeline.ts")).unwrap(),
+                "// untracked\n"
+            );
+        }
+
+        // 4. collect_declared_output_files_with_limits exact byte caps (per-file & cumulative).
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::write(out_dir.path().join("a.bin"), b"12345678").unwrap();
+        std::fs::write(out_dir.path().join("b.bin"), b"abcdefgh").unwrap();
+        let outs = vec!["*.bin".to_string()];
+        let ok_exact =
+            collect_declared_output_files_with_limits(out_dir.path(), &outs, 8, 16).unwrap();
+        assert_eq!(ok_exact.len(), 2);
+        assert!(matches!(
+            collect_declared_output_files_with_limits(out_dir.path(), &outs, 7, 16),
+            Err(PatchError::SizeLimitExceeded(_))
+        ));
+        assert!(matches!(
+            collect_declared_output_files_with_limits(out_dir.path(), &outs, 8, 15),
+            Err(PatchError::SizeLimitExceeded(_))
+        ));
+
+        // 5. git_command / scrub_git_env removes hostile vars and pins hermetic config.
+        let mut cmd = Command::new("git");
+        scrub_git_env(
+            &mut cmd,
+            vec![
+                OsString::from("GIT_CONFIG_KEY_0"),
+                OsString::from("GIT_CONFIG_VALUE_0"),
+                OsString::from("PATH"),
+            ],
+        );
+        let envs: HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        for removed in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_ATTR_NOSYSTEM",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_PAGER",
+            "GIT_ASKPASS",
+            "GIT_EDITOR",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+        ] {
+            assert_eq!(envs.get(removed), Some(&None), "var {removed} not removed");
+        }
+        assert_eq!(
+            envs.get("GIT_CONFIG_GLOBAL").and_then(Option::as_deref),
+            Some("/dev/null")
+        );
+        assert_eq!(
+            envs.get("GIT_CONFIG_NOSYSTEM").and_then(Option::as_deref),
+            Some("1")
+        );
+        assert_eq!(
+            envs.get("GIT_TERMINAL_PROMPT").and_then(Option::as_deref),
+            Some("0")
+        );
+        assert!(!envs.contains_key("PATH"));
+
+        // 6. Bounded stderr stream cap (tail-preserving) & tar stderr capture on failure.
+        let mut big_err = vec![b'a'; 60_000];
+        big_err.extend(std::iter::repeat_n(b'z', 10_000));
+        let captured =
+            read_bounded_stream(std::io::Cursor::new(big_err), MAX_CAPTURED_STDERR_BYTES).unwrap();
+        assert_eq!(captured.len(), MAX_CAPTURED_STDERR_BYTES as usize);
+        assert!(captured.ends_with(&[b'z'; 16]));
+        assert_eq!(
+            read_bounded_stream(std::io::Cursor::new(b"abcdef"), 4).unwrap(),
+            b"cdef"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = tempfile::tempdir().unwrap();
+            let fake_tar = bin_dir.path().join("fake-tar");
+            std::fs::write(
+                &fake_tar,
+                "#!/bin/sh\necho 'tar-boom-detail' >&2\ncat >/dev/null\nexit 2\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_tar, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let producer = Command::new("printf")
+                .arg("payload")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let err = run_streaming_tar_pipeline(producer, &fake_tar, bin_dir.path()).unwrap_err();
+            assert!(
+                err.to_string().contains("tar-boom-detail"),
+                "expected captured tar stderr, got: {err}"
+            );
+
+            // 7. Pre-apply symlink check blocks escaping symlink BEFORE `git apply` writes outside root.
+            struct EscapingBaseProvider(PathBuf);
+            impl WorkspaceProvider for EscapingBaseProvider {
+                fn materialize_base(
+                    &self,
+                    _base_repo: &Path,
+                    _base_commit: &str,
+                    dst: &Path,
+                ) -> Result<MaterializedBaseTree, PatchError> {
+                    std::os::unix::fs::symlink(&self.0, dst.join("escape_dir"))?;
+                    Ok(MaterializedBaseTree {
+                        extracted_via_git: false,
+                        base_index: None,
+                    })
+                }
+            }
+            let outside_target = tempfile::tempdir().unwrap();
+            let victim = outside_target.path().join("victim.txt");
+            std::fs::write(&victim, "original\n").unwrap();
+            let escape_diff = concat!(
+                "diff --git a/escape_dir/victim.txt b/escape_dir/victim.txt\n",
+                "--- a/escape_dir/victim.txt\n",
+                "+++ b/escape_dir/victim.txt\n",
+                "@@ -1,1 +1,1 @@\n",
+                "-original\n",
+                "+pwned\n",
+            );
+            let dummy_base = tempfile::tempdir().unwrap();
+            let err = match VirtualWorkspace::materialize_with_provider(
+                Some(dummy_base.path()),
+                "",
+                escape_diff,
+                &[],
+                true,
+                &EscapingBaseProvider(outside_target.path().to_path_buf()),
+            ) {
+                Ok(_) => panic!("expected pre-apply escaping symlink to fail"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, PatchError::UnsafePath(_)));
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
+        }
     }
 }
