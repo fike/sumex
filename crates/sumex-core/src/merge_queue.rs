@@ -53,9 +53,8 @@ impl Default for SpeculativeMergeQueue {
 
 fn push_bounded(buf: &mut VecDeque<String>, max_history: usize, id: String) {
     buf.push_back(id);
-    while buf.len() > max_history {
-        buf.pop_front();
-    }
+    let excess = buf.len().saturating_sub(max_history);
+    buf.drain(..excess);
 }
 
 impl SpeculativeMergeQueue {
