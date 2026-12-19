@@ -229,6 +229,7 @@ async fn fifo_worker_queue_cancellation_unblocks_next_waiter() {
         max_slots: 1,
         capacity_vcpus: 4,
         capacity_memory_mb: 2048,
+        boot_nonce: String::new(),
     });
 
     let lease_holder = registry
@@ -559,6 +560,7 @@ async fn remote_worker_rpc_stall_times_out_and_releases_slot() {
         max_slots: 1,
         capacity_vcpus: 2,
         capacity_memory_mb: 1024,
+        boot_nonce: String::new(),
     });
 
     let mut runner =

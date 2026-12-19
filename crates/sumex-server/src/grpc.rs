@@ -2,7 +2,7 @@ use crate::engine::{
     PatchSubmission, RunResult, RunStepResult, SumexEngine, pb, policy_to_pb,
     run_result_to_completed_event, state_str_to_pb, step_to_pb,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use sumex_core::cas::unix_now_ms;
@@ -17,6 +17,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 const LOG_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_ASYNC_RUN_HISTORY: usize = 1024;
 
 struct AsyncRunState {
     state: String,
@@ -24,8 +25,17 @@ struct AsyncRunState {
     steps: Vec<RunStepResult>,
     diagnostics: Vec<DistilledDiagnostics>,
     patch_to_feedback_ms: u64,
-    history: Vec<pb::RunEvent>,
+    history: VecDeque<pb::RunEvent>,
     tx: broadcast::Sender<pb::RunEvent>,
+}
+
+impl AsyncRunState {
+    fn push_history(&mut self, ev: pb::RunEvent) {
+        if self.history.len() >= MAX_ASYNC_RUN_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(ev);
+    }
 }
 
 struct AsyncRunGuard {
@@ -429,7 +439,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 steps: vec![],
                 diagnostics: vec![],
                 patch_to_feedback_ms: 0,
-                history: vec![],
+                history: VecDeque::new(),
                 tx,
             }));
             self.async_runs
@@ -468,7 +478,8 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                     warn!(run_id = %run_id_bg, error = %redacted, "failed persisting RUNNING state for async submit_patch");
                 }
 
-                let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<pb::RunEvent>();
+                let (obs_tx, mut obs_rx) =
+                    mpsc::channel::<pb::RunEvent>(crate::engine::RUN_EVENT_CHANNEL_CAPACITY);
                 let exec_fut = engine.execute_patch_with_events_and_id(
                     sub,
                     Some(obs_tx),
@@ -489,12 +500,12 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                                 if let Some(parsed) = diag {
                                     guard.diagnostics.push(parsed);
                                 }
-                                guard.history.push(ev.clone());
+                                guard.push_history(ev.clone());
                                 let _ = guard.tx.send(ev);
                             }
                             _ => {
                                 let mut guard = entry.lock().await;
-                                guard.history.push(ev.clone());
+                                guard.push_history(ev.clone());
                                 let _ = guard.tx.send(ev);
                             }
                         }
@@ -512,7 +523,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         guard.steps = res.steps;
                         guard.diagnostics = res.diagnostics;
                         guard.patch_to_feedback_ms = res.patch_to_feedback_ms;
-                        guard.history.push(ev.clone());
+                        guard.push_history(ev.clone());
                         let _ = guard.tx.send(ev);
                     }
                     Err(err) => {
@@ -567,7 +578,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         guard.state = "FAILED".to_string();
                         guard.policy = Some(fail_policy);
                         guard.patch_to_feedback_ms = elapsed_ms;
-                        guard.history.push(ev.clone());
+                        guard.push_history(ev.clone());
                         let _ = guard.tx.send(ev);
                     }
                 }
@@ -635,7 +646,10 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         if let Some(entry) = entry {
             let (history, rx) = {
                 let guard = entry.lock().await;
-                (guard.history.clone(), guard.tx.subscribe())
+                (
+                    guard.history.iter().cloned().collect(),
+                    guard.tx.subscribe(),
+                )
             };
             let engine = Arc::clone(&self.engine);
             let (out_tx, out_rx) = mpsc::channel::<Result<pb::RunEvent, Status>>(128);
@@ -1418,7 +1432,7 @@ export default definePipeline({
             steps: Vec::new(),
             diagnostics: Vec::new(),
             patch_to_feedback_ms: 0,
-            history: Vec::new(),
+            history: VecDeque::new(),
             tx,
         }));
         svc.async_runs
@@ -1556,6 +1570,33 @@ export default definePipeline({
         assert!(
             svc.drain_async_runs(std::time::Duration::from_millis(50))
                 .await
+        );
+    }
+
+    #[test]
+    fn issue_204_async_run_state_bounds_history_ring() {
+        let (tx, _rx) = broadcast::channel(8);
+        let mut st = AsyncRunState {
+            state: "RUNNING".into(),
+            policy: None,
+            steps: Vec::new(),
+            diagnostics: Vec::new(),
+            patch_to_feedback_ms: 0,
+            history: VecDeque::new(),
+            tx,
+        };
+        for i in 0..(MAX_ASYNC_RUN_HISTORY + 10) {
+            st.push_history(pb::RunEvent {
+                run_id: format!("r-{i}"),
+                timestamp_unix_ms: i as u64,
+                payload: None,
+            });
+        }
+        assert_eq!(st.history.len(), MAX_ASYNC_RUN_HISTORY);
+        assert_eq!(st.history.front().unwrap().run_id, "r-10");
+        assert_eq!(
+            st.history.back().unwrap().run_id,
+            format!("r-{}", MAX_ASYNC_RUN_HISTORY + 9)
         );
     }
 }

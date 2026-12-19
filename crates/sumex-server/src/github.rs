@@ -3231,8 +3231,9 @@ impl GitHubPoller {
             }
         }
 
-        let (ev_tx, mut ev_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::engine::pb::RunEvent>();
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<crate::engine::pb::RunEvent>(
+            crate::engine::RUN_EVENT_CHANNEL_CAPACITY,
+        );
         let mut run_id: Option<String> = None;
         let mut step_diags: HashMap<String, sumex_distill::DistilledDiagnostics> = HashMap::new();
         let mut completed_steps: HashSet<String> = HashSet::new();

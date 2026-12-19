@@ -621,6 +621,7 @@ async fn main() -> Result<()> {
         "starting sumex-worker"
     );
 
+    let boot_nonce = Ulid::generate().to_string();
     let register_req = pb::RegisterWorkerRequest {
         worker_id: worker_id.clone(),
         endpoint: advertise_endpoint,
@@ -629,6 +630,7 @@ async fn main() -> Result<()> {
         max_slots: args.max_slots.max(1) as u32,
         capacity_vcpus,
         capacity_memory_mb,
+        boot_nonce,
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
