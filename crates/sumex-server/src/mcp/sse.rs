@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{HttpState, validate_origin_and_host};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures::stream;
+use serde_json::{Value, json};
+use std::convert::Infallible;
+
+pub(super) fn pb_run_state_str(state: i32) -> &'static str {
+    use crate::engine::pb::RunState;
+    match RunState::try_from(state) {
+        Ok(RunState::Queued) => "QUEUED",
+        Ok(RunState::Running) => "RUNNING",
+        Ok(RunState::Passed) => "PASSED",
+        Ok(RunState::Failed) => "FAILED",
+        Ok(RunState::BlockedByPolicy) => "BLOCKED_BY_POLICY",
+        Ok(RunState::Cancelled) => "CANCELLED",
+        Ok(RunState::Unspecified) | Err(_) => "UNSPECIFIED",
+    }
+}
+
+pub(super) fn pb_cache_hit_str(hit: i32) -> &'static str {
+    use crate::engine::pb::CacheHitKind;
+    match CacheHitKind::try_from(hit) {
+        Ok(CacheHitKind::CacheHitExactCas) => "EXACT_CAS",
+        Ok(CacheHitKind::CacheHitAstEarlyCutoff) => "AST_EARLY_CUTOFF",
+        Ok(CacheHitKind::CacheHitNone) | Err(_) => "NONE",
+    }
+}
+
+pub(super) fn normalize_policy_decision_str(raw: &str) -> &str {
+    match raw {
+        "HUMANREVIEWREQUIRED" => "HUMAN_REVIEW_REQUIRED",
+        "AUTOMERGE" => "AUTO_MERGE",
+        other => other,
+    }
+}
+
+pub(super) fn pb_policy_to_json(p: &crate::engine::pb::PolicySummary) -> Value {
+    json!({
+        "risk_level": p.risk_level,
+        "decision": normalize_policy_decision_str(&p.decision),
+        "violations": p.violations,
+        "blast_radius_score": p.blast_radius_score,
+    })
+}
+
+pub(super) fn pb_step_to_json(s: &crate::engine::pb::StepSummary) -> Value {
+    json!({
+        "step_id": s.step_id,
+        "state": pb_run_state_str(s.state),
+        "cache_hit": pb_cache_hit_str(s.cache_hit),
+        "duration_ms": s.duration_ms,
+        "exit_code": s.exit_code,
+        "flaky_detected": s.flaky_detected,
+        "raw_log_cas_hash": s.raw_log_cas_hash,
+        "runner_backend": s.runner_backend,
+        "vm_boot_ms": s.vm_boot_ms,
+        "worker_id": (!s.worker_id.is_empty()).then_some(&s.worker_id),
+        "l1_cache_hits": s.l1_cache_hits,
+        "blobs_fetched": s.blobs_fetched,
+    })
+}
+
+pub(super) fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, String)> {
+    use crate::engine::pb::run_event::Payload;
+    let payload = ev.payload.as_ref()?;
+    let (name, val) = match payload {
+        Payload::StepStarted(s) => (
+            "step_started",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": s.step_id,
+                "runner_backend": s.runner_backend,
+                "vm_boot_ms": s.vm_boot_ms,
+            }),
+        ),
+        Payload::StepFinished(f) => (
+            "step_finished",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": f.summary.as_ref().map(|s| s.step_id.as_str()).unwrap_or(""),
+                "duration_ms": f.summary.as_ref().map(|s| s.duration_ms).unwrap_or(0),
+                "exit_code": f.summary.as_ref().map(|s| s.exit_code).unwrap_or(-1),
+            }),
+        ),
+        Payload::DiagnosticsReady(d) => (
+            "diagnostics_ready",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": d.step_id,
+                "compression_ratio": d.compression_ratio,
+            }),
+        ),
+        Payload::PolicyEvaluated(p) => (
+            "policy_evaluated",
+            json!({
+                "run_id": ev.run_id,
+                "decision": p.policy.as_ref().map(|x| normalize_policy_decision_str(&x.decision)).unwrap_or(""),
+                "risk_level": p.policy.as_ref().map(|x| x.risk_level.as_str()).unwrap_or(""),
+            }),
+        ),
+        Payload::RunCompleted(c) => (
+            "run_completed",
+            json!({
+                "run_id": ev.run_id,
+                "state": pb_run_state_str(c.final_state),
+                "patch_to_feedback_ms": c.patch_to_feedback_ms,
+                "provenance_cas_hash": c.provenance_cas_hash,
+                "policy": c.policy.as_ref().map(pb_policy_to_json),
+                "steps": c.steps.iter().map(pb_step_to_json).collect::<Vec<_>>(),
+            }),
+        ),
+        Payload::LogChunk(l) => (
+            "log_chunk",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": l.step_id,
+                "is_stderr": l.is_stderr,
+                "bytes": l.chunk.len(),
+            }),
+        ),
+    };
+    Some((name, val.to_string()))
+}
+
+pub(super) fn is_terminal_run_state(state: &str) -> bool {
+    matches!(
+        state,
+        "PASSED" | "FAILED" | "BLOCKED_BY_POLICY" | "CANCELLED"
+    )
+}
+
+pub(super) fn run_completed_sse_event(run: &crate::engine::RunResult) -> Event {
+    let ev = crate::engine::run_result_to_completed_event(run);
+    let data = run_event_to_sse(&ev)
+        .map(|(_, d)| d)
+        .unwrap_or_else(|| "{}".to_string());
+    Event::default().event("run_completed").data(data)
+}
+
+pub(super) async fn stream_run_events_sse(
+    State(state): State<HttpState>,
+    Path(run_id): Path<String>,
+) -> Result<Response, StatusCode> {
+    let sse_permit = state
+        .sse_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let idle_timeout = state.sse_idle_timeout;
+    if let Some(rx) = state.engine.subscribe_events(&run_id).await {
+        let engine = state.engine.clone();
+        let shutdown_rx = engine.shutdown_rx();
+        let sse_stream = stream::unfold(
+            (
+                rx,
+                engine,
+                run_id,
+                false,
+                sse_permit,
+                idle_timeout,
+                shutdown_rx,
+            ),
+            |(mut rx, engine, run_id, done, permit, idle_timeout, mut shutdown_rx)| async move {
+                if done {
+                    return None;
+                }
+                loop {
+                    let recv_res = tokio::select! {
+                        () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => return None,
+                        res = tokio::time::timeout(idle_timeout, rx.recv()) => res,
+                    };
+                    match recv_res {
+                        Err(_) => return None,
+                        Ok(Ok(ev)) => {
+                            let terminal = matches!(
+                                ev.payload,
+                                Some(crate::engine::pb::run_event::Payload::RunCompleted(_))
+                            );
+                            if let Some((ev_name, data)) = run_event_to_sse(&ev) {
+                                let event = Event::default().event(ev_name).data(data);
+                                return Some((
+                                    Ok::<Event, Infallible>(event),
+                                    (
+                                        rx,
+                                        engine,
+                                        run_id,
+                                        terminal,
+                                        permit,
+                                        idle_timeout,
+                                        shutdown_rx,
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                            if let Ok(Some(run)) = engine.get_run(&run_id).await
+                                && is_terminal_run_state(&run.state)
+                            {
+                                return Some((
+                                    Ok::<Event, Infallible>(run_completed_sse_event(&run)),
+                                    (rx, engine, run_id, true, permit, idle_timeout, shutdown_rx),
+                                ));
+                            }
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                            if let Ok(Some(run)) = engine.get_run(&run_id).await
+                                && is_terminal_run_state(&run.state)
+                            {
+                                return Some((
+                                    Ok::<Event, Infallible>(run_completed_sse_event(&run)),
+                                    (rx, engine, run_id, true, permit, idle_timeout, shutdown_rx),
+                                ));
+                            }
+                            return None;
+                        }
+                    }
+                }
+            },
+        );
+        return Ok(Sse::new(sse_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+
+    match state.engine.get_run(&run_id).await {
+        Ok(Some(run)) if is_terminal_run_state(&run.state) => {
+            let sse_stream = stream::once(async move {
+                let _permit = sse_permit;
+                Ok::<Event, Infallible>(run_completed_sse_event(&run))
+            });
+            Ok(Sse::new(sse_stream)
+                .keep_alive(KeepAlive::default())
+                .into_response())
+        }
+        Ok(Some(_)) => Err(StatusCode::CONFLICT),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+pub(super) async fn handle_mcp_sse(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !state.engine.verify_bearer(auth) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    validate_origin_and_host(&headers, state.engine.http_security())?;
+    let sse_permit = state
+        .sse_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let idle_timeout = state.sse_idle_timeout;
+    let shutdown_rx = state.engine.shutdown_rx();
+    let sse_stream = stream::unfold(
+        (true, sse_permit, idle_timeout, shutdown_rx),
+        |(first, permit, timeout, mut shutdown_rx)| async move {
+            if first {
+                let ev = Event::default().event("endpoint").data("/mcp");
+                Some((
+                    Ok::<Event, Infallible>(ev),
+                    (false, permit, timeout, shutdown_rx),
+                ))
+            } else {
+                tokio::select! {
+                    () = tokio::time::sleep(timeout) => {}
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {}
+                }
+                drop(permit);
+                None
+            }
+        },
+    );
+    Ok(Sse::new(sse_stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
