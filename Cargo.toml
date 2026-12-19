@@ -79,6 +79,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 
 # Utilities & CLI/TUI
+aho-corasick = "1.1"
 base64 = "0.23"
 regex = "1.11"
 globset = "0.4"

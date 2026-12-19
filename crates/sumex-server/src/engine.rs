@@ -576,7 +576,10 @@ impl SumexEngine {
         );
         let touched_pipeline_in_diff = ws.touched_paths.iter().any(|p| {
             let norm = normalize_rel_path_for_check(p);
-            norm == ".sumex/pipeline.ts" || norm == ".sumex"
+            norm.eq_ignore_ascii_case(".sumex")
+                || norm
+                    .get(..7)
+                    .is_some_and(|pref| pref.eq_ignore_ascii_case(".sumex/"))
         });
         let disk_pipeline_differs =
             options

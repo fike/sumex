@@ -4548,6 +4548,7 @@ dependencies = [
 name = "sumex-policy"
 version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "hex",
  "proptest",
  "regex",

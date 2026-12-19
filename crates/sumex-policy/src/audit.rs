@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 const GENESIS_HASH: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Maximum permitted byte length for a single JSONL line in `audit.jsonl`.
+pub const MAX_AUDIT_LINE_BYTES: usize = 1_048_576;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditActor {
     pub kind: String, // "AGENT" | "HUMAN"
@@ -56,6 +59,59 @@ fn commit_append_bytes(
     Ok(())
 }
 
+fn sync_parent_dir(path: &Path) -> std::io::Result<bool> {
+    let Some(parent) = parent_dir_to_create(path) else {
+        return Ok(false);
+    };
+    File::open(parent)?.sync_all()?;
+    Ok(true)
+}
+
+fn open_or_create_audit_file(
+    path: &Path,
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<bool>,
+) -> std::io::Result<(File, bool)> {
+    let existed = path.exists();
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let synced_parent = if !existed {
+        sync_parent(path).unwrap_or(false)
+    } else {
+        false
+    };
+    Ok((file, synced_parent))
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let read = reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(2))
+        .read_until(b'\n', &mut buf)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    let content = match buf.strip_suffix(b"\n") {
+        Some(no_lf) => no_lf.strip_suffix(b"\r").unwrap_or(no_lf),
+        None => buf.as_slice(),
+    };
+    if content.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("audit log line exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 impl AuditLog {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -95,11 +151,7 @@ impl AuditLog {
         risk_level: String,
         provenance_cas_hash: String,
     ) -> std::io::Result<AuditEntry> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&self.path)?;
+        let (mut file, _) = open_or_create_audit_file(&self.path, sync_parent_dir)?;
         file.lock()?;
 
         let append_res = (|| -> std::io::Result<AuditEntry> {
@@ -167,6 +219,45 @@ impl AuditLog {
         Self::verify_chain_at(&self.path)
     }
 
+    /// Returns the current head hash of the audit log (`GENESIS_HASH` when absent or empty).
+    pub fn head_hash(&self) -> std::io::Result<String> {
+        if !self.path.exists() {
+            return Ok(GENESIS_HASH.to_string());
+        }
+        let file = File::open(&self.path)?;
+        file.lock_shared()?;
+        let res = verify_chain_reader(BufReader::new(&file));
+        let unlock_res = file.unlock();
+        let (valid, _, head) = res?;
+        unlock_res?;
+        if !valid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "audit log failed hash-chain verification",
+            ));
+        }
+        Ok(head)
+    }
+
+    /// Verifies the entire hash chain and optionally asserts it matches an external `expected_head`.
+    pub fn verify_chain_with_anchor(
+        &self,
+        expected_head: Option<&str>,
+    ) -> std::io::Result<(bool, usize)> {
+        if !self.path.exists() {
+            let valid = expected_head.is_none_or(|h| h == GENESIS_HASH);
+            return Ok((valid, 0));
+        }
+        let file = File::open(&self.path)?;
+        file.lock_shared()?;
+        let res = verify_chain_reader(BufReader::new(&file));
+        let unlock_res = file.unlock();
+        let (valid, count, head) = res?;
+        unlock_res?;
+        let anchor_ok = expected_head.is_none_or(|h| h == head);
+        Ok((valid && anchor_ok, count))
+    }
+
     /// Verifies an audit log file at `path` from genesis to head.
     pub fn verify_chain_at(path: impl AsRef<Path>) -> std::io::Result<(bool, usize)> {
         let path = path.as_ref();
@@ -183,16 +274,19 @@ impl AuditLog {
     }
 }
 
-fn verify_chain_reader(reader: impl BufRead) -> std::io::Result<(bool, usize, String)> {
+fn verify_chain_reader(mut reader: impl BufRead) -> std::io::Result<(bool, usize, String)> {
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut count = 0usize;
 
-    for line_res in reader.lines() {
-        let line = line_res?;
+    while let Some(raw) = read_bounded_line(&mut reader, MAX_AUDIT_LINE_BYTES)? {
+        if raw.is_empty() {
+            break;
+        }
+        let line = raw.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<AuditEntry>(&line) else {
+        let Ok(entry) = serde_json::from_str::<AuditEntry>(line) else {
             return Ok((false, count, expected_prev));
         };
         if entry.seq != (count as u64) + 1 {
@@ -586,5 +680,140 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), orig_bytes);
         assert_eq!(AuditLog::verify_chain_at(&path).unwrap(), (true, 2));
+    }
+
+    #[test]
+    fn issue_202_bounded_line_reads_and_external_head_anchor() {
+        assert_eq!(MAX_AUDIT_LINE_BYTES, 1_048_576);
+        let (_guard, dir) = unique_test_dir();
+
+        // sync_parent_dir returns Ok(true) for existing parent, Ok(false) without parent, Err on missing parent.
+        assert!(sync_parent_dir(&dir.join("audit.jsonl")).unwrap());
+        assert!(!sync_parent_dir(Path::new("audit.jsonl")).unwrap());
+        assert!(sync_parent_dir(&dir.join("missing").join("audit.jsonl")).is_err());
+
+        // open_or_create_audit_file calls sync_parent only when creating a new file and degrades on sync error.
+        let init_path = dir.join("init.jsonl");
+        let mut sync_calls = 0usize;
+        let (_, synced_first) = open_or_create_audit_file(&init_path, |_| {
+            sync_calls += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert!(synced_first);
+        assert_eq!(sync_calls, 1);
+
+        let (_, synced_second) = open_or_create_audit_file(&init_path, |_| {
+            sync_calls += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!synced_second);
+        assert_eq!(sync_calls, 1);
+
+        let err_sync_path = dir.join("init_err.jsonl");
+        let (_, synced_err) = open_or_create_audit_file(&err_sync_path, |_| {
+            Err(std::io::Error::other("simulated parent fsync error"))
+        })
+        .unwrap();
+        assert!(!synced_err);
+
+        let path = dir.join("nested").join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+
+        // Missing file reports GENESIS_HASH and honors matching/mismatching anchors.
+        assert_eq!(log.head_hash().unwrap(), GENESIS_HASH);
+        assert_eq!(
+            log.verify_chain_with_anchor(Some(GENESIS_HASH)).unwrap(),
+            (true, 0)
+        );
+        assert_eq!(
+            log.verify_chain_with_anchor(Some("sha256:bad")).unwrap(),
+            (false, 0)
+        );
+        assert_eq!(log.verify_chain_with_anchor(None).unwrap(), (true, 0));
+
+        let entry = log
+            .append(
+                1000,
+                sample_actor(),
+                "r1".into(),
+                "repo".into(),
+                "HEAD".into(),
+                "sha256:1".into(),
+                "PASSED".into(),
+                "AUTO_MERGE".into(),
+                "LOW".into(),
+                "sha256:p1".into(),
+            )
+            .unwrap();
+        let head = log.head_hash().unwrap();
+        assert_eq!(head, entry.entry_hash);
+        assert_eq!(
+            log.verify_chain_with_anchor(Some(&head)).unwrap(),
+            (true, 1)
+        );
+        assert_eq!(
+            log.verify_chain_with_anchor(Some(GENESIS_HASH)).unwrap(),
+            (false, 1)
+        );
+        assert_eq!(log.verify_chain_with_anchor(None).unwrap(), (true, 1));
+
+        // Direct read_bounded_line boundary tests (exact cap, CRLF at exact cap, over cap with/without LF, non-UTF-8).
+        let exact = format!("{}\n", "a".repeat(8));
+        let mut cur = std::io::Cursor::new(exact.as_bytes());
+        assert_eq!(
+            read_bounded_line(&mut cur, 8).unwrap(),
+            Some("aaaaaaaa\n".into())
+        );
+        assert_eq!(read_bounded_line(&mut cur, 8).unwrap(), None);
+
+        let crlf = format!("{}\r\n", "b".repeat(8));
+        assert_eq!(
+            read_bounded_line(&mut std::io::Cursor::new(crlf.as_bytes()), 8).unwrap(),
+            Some("bbbbbbbb\r\n".into())
+        );
+
+        let over = format!("{}\n", "a".repeat(9));
+        let err = read_bounded_line(&mut std::io::Cursor::new(over.as_bytes()), 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let over_no_lf = "a".repeat(9);
+        let err_no_lf =
+            read_bounded_line(&mut std::io::Cursor::new(over_no_lf.as_bytes()), 8).unwrap_err();
+        assert_eq!(err_no_lf.kind(), std::io::ErrorKind::InvalidData);
+
+        let bad_utf8 = b"\xff\xfe\n";
+        let err_u = read_bounded_line(&mut std::io::Cursor::new(&bad_utf8[..]), 8).unwrap_err();
+        assert_eq!(err_u.kind(), std::io::ErrorKind::InvalidData);
+
+        // Oversized line in audit.jsonl fails closed on head_hash().
+        let huge_path = dir.join("huge.jsonl");
+        std::fs::write(
+            &huge_path,
+            format!("{}\n", "x".repeat(MAX_AUDIT_LINE_BYTES + 1)),
+        )
+        .unwrap();
+        let huge_log = AuditLog { path: huge_path };
+        assert_eq!(
+            huge_log.head_hash().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // Corrupted file reports InvalidData from head_hash() and fails verify_chain_with_anchor.
+        let bad_path = dir.join("bad.jsonl");
+        std::fs::write(&bad_path, "{not-json}\n").unwrap();
+        let bad_log = AuditLog { path: bad_path };
+        assert_eq!(
+            bad_log.head_hash().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(bad_log.verify_chain_with_anchor(None).unwrap(), (false, 0));
+        assert_eq!(
+            bad_log
+                .verify_chain_with_anchor(Some(GENESIS_HASH))
+                .unwrap(),
+            (false, 0)
+        );
     }
 }

@@ -1,8 +1,9 @@
+use aho_corasick::AhoCorasick;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use zeroize::Zeroizing;
 
 const REDACTED_MARKER: &str = "[REDACTED_BY_SUMEX]";
@@ -63,6 +64,19 @@ impl From<&str> for SecretString {
 #[derive(Clone, Default)]
 pub struct SecretVault {
     secrets: HashMap<String, SecretString>,
+    matcher: OnceLock<Option<AhoCorasick>>,
+}
+
+fn build_secret_matcher(secrets: &HashMap<String, SecretString>) -> Option<AhoCorasick> {
+    let patterns: Vec<&str> = secrets
+        .values()
+        .map(SecretString::expose)
+        .filter(|v| v.len() >= 4)
+        .collect();
+    if patterns.is_empty() {
+        return None;
+    }
+    AhoCorasick::new(patterns).ok()
 }
 
 impl fmt::Debug for SecretVault {
@@ -113,7 +127,10 @@ impl SecretVault {
             }
         }
 
-        Ok(Self { secrets })
+        Ok(Self {
+            secrets,
+            matcher: OnceLock::new(),
+        })
     }
 
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
@@ -123,13 +140,14 @@ impl SecretVault {
     /// Inserts a typed `SecretString` entry into the vault.
     pub fn insert_secret(&mut self, key: impl Into<String>, value: SecretString) {
         self.secrets.insert(key.into(), value);
+        self.matcher = OnceLock::new();
     }
 
     /// Scrubs all known secret values + common token formats from UTF-8 text.
     pub fn redact_str(&self, input: &str) -> String {
         static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
             crate::compile_static_regex(
-                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:[ \t\r\n]*[A-Za-z0-9+/=]+)*)",
+                r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:(?:\\[rn]|[ \t\r\n])*(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n\\]*|[A-Za-z0-9+/=,:.-]+))*)",
             )
         });
         static GH_PAT_RE: LazyLock<Regex> =
@@ -137,11 +155,14 @@ impl SecretVault {
         static GH_TOK_RE: LazyLock<Regex> =
             LazyLock::new(|| crate::compile_static_regex(r"gh[pousr]_[A-Za-z0-9_]{20,}"));
         static AWS_RE: LazyLock<Regex> =
-            LazyLock::new(|| crate::compile_static_regex(r"AKIA[0-9A-Z]{16}"));
-        static SK_RE: LazyLock<Regex> = LazyLock::new(|| {
+            LazyLock::new(|| crate::compile_static_regex(r"(?:AKIA|ASIA)[0-9A-Z]{16}"));
+        static OTHER_TOK_RE: LazyLock<Regex> = LazyLock::new(|| {
             crate::compile_static_regex(
-                r"(?:^|[^A-Za-z0-9_])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})",
+                r"(?:xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36})",
             )
+        });
+        static SK_RE: LazyLock<Regex> = LazyLock::new(|| {
+            crate::compile_static_regex(r"(?:^|[^A-Za-z0-9])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})")
         });
 
         let marker_spans: Vec<(usize, usize)> = input
@@ -154,29 +175,18 @@ impl SecretVault {
 
         let mut ranges: Vec<(usize, usize)> = Vec::new();
 
-        for val in self
-            .secrets
-            .values()
-            .map(SecretString::expose)
-            .filter(|v| v.len() >= 4)
+        if let Some(matcher) = self
+            .matcher
+            .get_or_init(|| build_secret_matcher(&self.secrets))
         {
-            let Some(first) = input.find(val) else {
-                continue;
-            };
-            if let Some(after_first) = input.get(first..) {
-                for (rel, _) in after_first.char_indices() {
-                    let start = first + rel;
-                    if input.get(start..).is_some_and(|s| s.starts_with(val)) {
-                        let end = start + val.len();
-                        if !inside_marker(start, end) {
-                            ranges.push((start, end));
-                        }
-                    }
+            for m in matcher.find_overlapping_iter(input) {
+                if !inside_marker(m.start(), m.end()) {
+                    ranges.push((m.start(), m.end()));
                 }
             }
         }
 
-        for re in [&*PEM_RE, &*GH_PAT_RE, &*GH_TOK_RE, &*AWS_RE] {
+        for re in [&*PEM_RE, &*GH_PAT_RE, &*GH_TOK_RE, &*AWS_RE, &*OTHER_TOK_RE] {
             for m in re.find_iter(input) {
                 ranges.push((m.start(), m.end()));
             }
@@ -454,5 +464,57 @@ mod tests {
 
         let trunc_hdr_only = format!("hdr=-----BEGIN {}PRIVATE KEY-----", "EC ");
         assert_eq!(vault.redact_str(&trunc_hdr_only), "hdr=[REDACTED_BY_SUMEX]");
+
+        // Issue #202: PGP block, truncated encrypted PEM with Proc-Type/DEK-Info, JSON-escaped \n,
+        // and expanded API token formats (ASIA, _sk-, xoxb-, AIza, glpat-, npm_).
+        let pgp_block = format!(
+            "a=-----BEGIN {}-----\nABC123\n-----END {}----- z",
+            "PGP PRIVATE KEY BLOCK", "PGP PRIVATE KEY BLOCK"
+        );
+        assert_eq!(vault.redact_str(&pgp_block), "a=[REDACTED_BY_SUMEX] z");
+
+        let enc_pem = format!(
+            "k=-----BEGIN {}PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123\nMIIEowIBAAKCAQEA",
+            "RSA "
+        );
+        assert_eq!(vault.redact_str(&enc_pem), "k=[REDACTED_BY_SUMEX]");
+
+        let json_pem = format!(
+            r#"{{"k":"-----BEGIN {}PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nBgkqhki"}}"#,
+            ""
+        );
+        assert_eq!(
+            vault.redact_str(&json_pem),
+            r#"{"k":"[REDACTED_BY_SUMEX]"}"#
+        );
+
+        let sts = format!("{}{}", "ASIA", "9".repeat(16));
+        let usk = format!("prefix_{}{}", "sk-", "z".repeat(24));
+        let slack = format!("{}{}", "xoxb-", "1".repeat(24));
+        let google = format!("{}{}", "AIza", "B".repeat(35));
+        let gitlab = format!("{}{}", "glpat-", "g".repeat(24));
+        let npm = format!("{}{}", "npm_", "n".repeat(36));
+        for tok in [&sts, &usk, &slack, &google, &gitlab, &npm] {
+            let line = format!("v={tok}!");
+            let expected = if tok == &usk {
+                "v=prefix_[REDACTED_BY_SUMEX]!"
+            } else {
+                "v=[REDACTED_BY_SUMEX]!"
+            };
+            assert_eq!(vault.redact_str(&line), expected, "failed redacting {tok}");
+        }
+
+        // Inserting a new secret after redact_str populates OnceLock must invalidate the cached matcher.
+        let mut dynamic_vault = SecretVault::new();
+        dynamic_vault.insert("FIRST", "first_secret_1234");
+        assert_eq!(
+            dynamic_vault.redact_str("a=first_secret_1234"),
+            "a=[REDACTED_BY_SUMEX]"
+        );
+        dynamic_vault.insert("SECOND", "second_secret_5678");
+        assert_eq!(
+            dynamic_vault.redact_str("a=first_secret_1234 b=second_secret_5678"),
+            "a=[REDACTED_BY_SUMEX] b=[REDACTED_BY_SUMEX]"
+        );
     }
 }

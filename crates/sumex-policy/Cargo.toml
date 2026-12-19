@@ -14,6 +14,7 @@ categories.workspace = true
 description = "Security guardrails, secret redaction, hash-chained audit logs, and SLSA v1.0 provenance for Sumex"
 
 [dependencies]
+aho-corasick.workspace = true
 hex.workspace = true
 regex.workspace = true
 serde.workspace = true
