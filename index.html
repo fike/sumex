@@ -1,0 +1,939 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>Sumex — Agent-Native Speculative CI/CD Engine in Rust</title>
+  <meta name="description" content="Sumex is an agent-native speculative CI/CD engine and distributed execution control plane in Rust (Apache-2.0) featuring CAS + AST Early Cutoff, oxc/rquickjs TypeScript pipelines, Firecracker/Kata isolation, and zero-webhook GitHub Check Runs.">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="stylesheet" href="./styles/main.css?v=dd27077b6a41">
+  <script type="module" src="./scripts/main.js?v=b466d12d8dfa"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="site-logo" href="./">
+        <img src="./assets/favicon.svg" alt="" width="28" height="28">
+        <span>Sumex</span>
+        <span class="logo-version">v0.2.0</span>
+      </a>
+
+      <div class="header-controls">
+        <nav class="site-nav" aria-label="Primary">
+          <button
+            class="menu-button"
+            type="button"
+            popovertarget="site-menu"
+            popovertargetaction="toggle"
+            aria-controls="site-menu"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16"/>
+            </svg>
+            <span>Menu</span>
+          </button>
+
+          <ul id="site-menu" class="site-menu" popover="auto">
+            <li><a href="#speculative">Speculative CI/CD</a></li>
+            <li><a href="#workflows">Workflows</a></li>
+            <li><a href="#benchmarks">Benchmarks</a></li>
+            <li><a href="#architecture">Architecture</a></li>
+            <li><a href="#distribution">Deploy</a></li>
+            <li><a href="./docs/">Documentation</a></li>
+            <li><a href="https://github.com/fike/sumex">GitHub</a></li>
+          </ul>
+        </nav>
+
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color scheme">
+          <span class="icon-to-dark" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+            </svg>
+          </span>
+          <span class="icon-to-light" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+          </span>
+          <span class="visually-hidden">Toggle color scheme</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="dossier-hero" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div class="hero-thesis">
+          <h1 id="hero-heading">Speculative CI/CD built for sub-second feedback.</h1>
+          <p class="hero-lead">
+            Instead of reactive CI that waits for <code>git commit</code> and <code>push</code>, <strong>Sumex</strong> speculatively validates your uncommitted diffs inside an isolated virtual workspace <strong>before you commit</strong>&mdash;and runs GitHub PR checks with <strong>zero inbound webhooks</strong>. Author pipelines once in TypeScript (or import <code>.github/workflows/*.yml</code>), skip unaffected work in <code>0 ms</code> via <strong>content-addressed + AST caching</strong>, and return compact JSON diagnostics to terminals, <strong>MCP coding agents</strong>, and <strong>GitHub Check Runs</strong>.
+          </p>
+
+          <ul class="tolerance-strip" aria-label="Verified benchmark tolerances">
+            <li class="tolerance-pill"><strong>0.85 s</strong> warm + AST (vs 98.0 s GHA)</li>
+            <li class="tolerance-pill"><strong>0 inbound ports</strong> outbound ETag GitHub polling</li>
+            <li class="tolerance-pill"><strong>99.97%</strong> K8s worker blob reuse</li>
+            <li class="tolerance-pill"><strong>&gt;80&ndash;98%</strong> log compression</li>
+          </ul>
+
+          <div class="install-console" aria-label="Quick installation commands">
+            <div class="install-console-head">
+              <span>INSTALL · SHA-256 VERIFIED · CARGO-BINSTALL</span>
+              <span>APACHE-2.0</span>
+            </div>
+            <div class="install-row">
+              <pre><code id="cmd-install-sh">curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh &amp;&amp; bash install.sh --components all</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="cmd-install-sh" aria-label="Copy shell installer command">
+                  <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="1"/>
+                    <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                  </svg>
+                  <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                    <path d="M20 6 9 17l-5-5"/>
+                  </svg>
+                  <span>Copy</span>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+            <div class="install-row">
+              <pre><code id="cmd-install-cargo">cargo binstall sumex-cli sumex-server</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="cmd-install-cargo" aria-label="Copy cargo-binstall command">
+                  <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="1"/>
+                    <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                  </svg>
+                  <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                    <path d="M20 6 9 17l-5-5"/>
+                  </svg>
+                  <span>Copy</span>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="hero-actions">
+            <a id="hero-primary-cta" class="btn-primary" href="./docs/tutorials/quickstart.html">Read Quickstart</a>
+            <a class="btn-secondary" href="#speculative">Why Speculative?</a>
+            <a class="btn-secondary" href="./docs/explanation/from-ci-to-sumex.html">Core Concepts</a>
+            <a class="btn-secondary" href="./docs/">Docs Hub</a>
+          </div>
+        </div>
+
+        <aside class="calibration-plate" aria-label="Speculative control plane architecture readout">
+          <div class="plate-header">
+            <span class="plate-title">SPECULATIVE DISPATCH · DAG + CAS</span>
+            <span class="plate-status">ZERO INBOUND PORTS</span>
+          </div>
+
+          <div class="plate-schematic">
+            <svg viewBox="0 0 520 156" role="img" aria-label="Sequential diagram showing unified diff or GitHub poller input flowing step-by-step through TypeScript DSL parsing, PolicyEngine guardrails, CAS and AST cache check, optional Overlay, Firecracker, or Kata runner execution on cache misses, and into Check Runs and MCP outputs">
+              <rect x="8" y="42" width="118" height="72" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              <text x="67" y="72" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="currentColor">PATCH / POLL</text>
+              <text x="67" y="91" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">MCP · CLI · ETag</text>
+
+              <path d="M126 78h22v-54h14" stroke="currentColor" stroke-width="1.4" fill="none"/>
+
+              <rect x="162" y="10" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="28" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor">1. DSL (oxc + rquickjs)</text>
+              <path d="M259 38v8" stroke="currentColor" stroke-width="1.4" fill="none"/>
+
+              <rect x="162" y="46" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="64" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor">2. Policy &amp; SecretVault</text>
+              <path d="M259 74v8" stroke="currentColor" stroke-width="1.4" fill="none"/>
+
+              <rect x="162" y="82" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="100" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor">3. CAS + AST Cache (0 ms hit)</text>
+              <path d="M259 110v8" stroke="currentColor" stroke-width="1.4" fill="none"/>
+
+              <rect x="162" y="118" width="194" height="28" fill="none" stroke="currentColor" stroke-width="1.4"/>
+              <text x="259" y="136" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.5" fill="currentColor">4. Overlay / Firecracker / Kata</text>
+
+              <path d="M356 96h16V78h16M356 132h16V78" stroke="currentColor" stroke-width="1.4" fill="none"/>
+
+              <rect x="388" y="28" width="124" height="100" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+              <text x="450" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="var(--accent)">CHECK RUNS</text>
+              <text x="450" y="76" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">MCP · gRPC · TUI</text>
+              <text x="450" y="96" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">Distilled JSON</text>
+              <text x="450" y="114" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--signal)">SLSA v1.0 JSON + Audit</text>
+            </svg>
+          </div>
+
+          <ul class="channel-list">
+            <li class="channel-item">
+              <span class="channel-name">Zero-Runtime TypeScript DSL</span>
+              <span class="channel-meta"><code>oxc</code> transpiler + embedded <code>rquickjs</code> sandbox (16 MiB, 200 ms)</span>
+              <span class="channel-badge">SUMEX-DSL</span>
+            </li>
+            <li class="channel-item">
+              <span class="channel-name">CAS + Tree-sitter Early Cutoff</span>
+              <span class="channel-meta">SQLite WAL + SHA-256 blobs, Rust/TS AST pruning &amp; OCC queue state tracking</span>
+              <span class="channel-badge">EXACT + AST</span>
+            </li>
+            <li class="channel-item">
+              <span class="channel-name">Multi-Tier Runners &amp; MicroVMs</span>
+              <span class="channel-meta">Rootless Overlay CoW, Firecracker KVM &amp; K8s Pool A / Kata Pool B</span>
+              <span class="channel-badge">4.4&ndash;53.6 ms</span>
+            </li>
+            <li class="channel-item">
+              <span class="channel-name">PolicyEngine &amp; Outbound GitHub</span>
+              <span class="channel-meta">Pre-PR secret hard-block, hash-chained audit &amp; ETag <code>304</code> poller</span>
+              <span class="channel-badge">SLSA v1.0</span>
+            </li>
+          </ul>
+
+          <div class="plate-footer">
+            <span>SUITE B 7-JOB COLD: <strong>24.43 s (3.5x VS GHA)</strong></span>
+            <span>PR #2 WARM ACTIVE COMPUTE: <strong>0.54 s (VS 256 s GHA)</strong></span>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="speculative" class="dossier-section" aria-labelledby="speculative-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="speculative-heading">What is Speculative CI/CD&mdash;and how does Sumex implement it?</h2>
+          <p>Traditional CI is reactive: checks start only after <code>git commit</code> and <code>push</code>, paying <code>10&ndash;22&nbsp;s</code> cloud VM boot times, noisy <code>"fixup"</code> commits, and serialized <code>O(N&nbsp;*&nbsp;T)</code> merge queues. Borrowing from CPU speculation and <strong>Optimistic Concurrency Control (OCC)</strong>, Sumex runs your pipeline against a disposable <strong>hypothetical state</strong> (&ldquo;what if this uncommitted diff or stacked PR batch were already merged?&rdquo;)&mdash;keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails.</p>
+        </div>
+
+        <div class="speculative-grid" aria-label="Sumex speculative execution loops and impact">
+          <article class="calibration-plate speculative-card">
+            <div class="plate-header">
+              <span class="plate-title">LOOP 1 · PRE-COMMIT &amp; MCP</span>
+              <span class="plate-status">v0.2.0 SHIPPED</span>
+            </div>
+            <p class="speculative-body">
+              <code>sumex run</code>, <code>sumex watch</code>, and MCP <code>submit_patch</code> send uncommitted <code>unified_diff</code> + <code>extra_files</code> into an isolated <code>VirtualWorkspace</code> (<code>git archive</code> + <code>git apply</code> + <code>cap-std</code>). Sumex runs <code>sumex-dsl</code>, <code>PolicyEngine</code>, <code>EXACT_CAS</code> / <code>AST_EARLY_CUTOFF</code>, and <code>SecretVault</code> with <strong>zero Git commits or working-tree mutations</strong>&mdash;returning compact JSON diagnostics and unsigned SLSA v1.0 provenance before you commit.
+            </p>
+            <div class="plate-footer">
+              <span>ZERO BRANCH POLLUTION</span>
+              <a href="./docs/explanation/why-these-technologies.html#1-why-speculative-cicd-and-how-sumex-implements-it">How Loop 1 Works</a>
+            </div>
+          </article>
+
+          <article class="calibration-plate speculative-card">
+            <div class="plate-header">
+              <span class="plate-title">LOOP 2 · OCC MERGE QUEUE</span>
+              <span class="plate-status">v0.2.0 + #67</span>
+            </div>
+            <p class="speculative-body">
+              Opt-in <code>speculative_queue: true</code> groups concurrent PRs on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. In <code>v0.2.0</code>, <code>sumex-core</code> runs the FIFO queue state machine, batch planning, and <code>passed_ready</code> cascades exposed on <code>GET /queue</code>; stacked <code>[P1+P2]</code> virtual-tree execution and opt-in auto-merge are tracked in <a href="https://github.com/fike/sumex/issues/67">#67</a>.
+            </p>
+            <div class="plate-footer">
+              <span>PHASED IMPLEMENTATION</span>
+              <a href="./docs/explanation/speculative-engine.html#4-two-speculative-modes-pre-commit-patching--speculativemergequeue-occ">Queue Boundary</a>
+            </div>
+          </article>
+
+          <article class="calibration-plate speculative-card">
+            <div class="plate-header">
+              <span class="plate-title">WHY IT MATTERS</span>
+              <span class="plate-status">HUMANS + AGENTS</span>
+            </div>
+            <p class="speculative-body">
+              Developers get <strong>&lt;1 s</strong> local polyglot feedback before pushing, while AI coding agents iterate safely in memory over <code>/mcp</code> with <strong>&gt;80&ndash;98%</strong> smaller JSON errors and zero WIP branches. Both loops run the exact same <code>.sumex/pipeline.ts</code> DAG used to publish decoupled <code>Sumex CI</code> and <code>Sumex Policy</code> GitHub Check Runs.
+            </p>
+            <div class="plate-footer">
+              <span>ONE PIPELINE DAG</span>
+              <a href="./docs/explanation/from-ci-to-sumex.html#5-two-meanings-of-speculative-in-sumex">Core Concepts</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="workflows" class="dossier-section" aria-labelledby="workflows-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="workflows-heading">Built for local diffs, AI coding agents, and self-hosted GitHub CI/CD</h2>
+          <p>Author pipelines once in TypeScript and execute them speculatively from the terminal, over MCP, or automatically against GitHub Pull Requests, branch merges, and release tags.</p>
+        </div>
+
+        <div class="crate-grid mental-model-grid" aria-label="How Sumex maps to traditional CI/CD">
+          <article class="crate-cell">
+            <h3>Diff-First &amp; Zero Webhooks</h3>
+            <p>Run the exact same step dependency graph (DAG) on uncommitted local diffs (<code>sumex watch</code>), agent patches (<code>/mcp</code>), or GitHub PRs via outbound ETag <code>304</code> polling.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Hermetic TypeScript Config</h3>
+            <p>Import YAML via <code>sumex import-gha</code> into <code>.sumex/pipeline.ts</code>, evaluated in a <code>16 MiB</code> embedded Rust sandbox with no Node.js runtime.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>0 ms Action &amp; AST Caching</h3>
+            <p>Skip unchanged jobs via <code>EXACT_CAS</code> and prune comment or private-body Rust/TS edits via <code>tree-sitter</code> <code>AST_EARLY_CUTOFF</code>.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Risk-Tiered Isolation</h3>
+            <p>Execute routine <code>pre_pr</code> steps in <code>4.4&ndash;8.4 ms</code> on OverlayFS or warm <strong>Pool A</strong> workers (persistent cluster Pods); route high-risk and <code>release</code> builds to Firecracker or single-use Kata <strong>Pool B</strong> microVMs.</p>
+          </article>
+        </div>
+
+        <div class="tabs">
+          <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Sumex workflows">
+            <button type="button" role="tab" id="tab-speculative" aria-selected="true" focusgroupstart>Local Speculative TUI</button>
+            <button type="button" role="tab" id="tab-mcp" aria-selected="false">AI Agent MCP &amp; Distill</button>
+            <button type="button" role="tab" id="tab-github" aria-selected="false">Zero-Webhook GitHub CI/CD</button>
+            <button type="button" role="tab" id="tab-k8s" aria-selected="false">Docker &amp; Multi-Tier K8s</button>
+          </div>
+
+          <div role="tabpanel" id="panel-speculative" aria-labelledby="tab-speculative" tabindex="0">
+            <div class="panel-inner">
+              <div class="panel-copy">
+                <h3>Test uncommitted diffs before creating a single commit</h3>
+                <p><code>sumex run --tui</code> and <code>sumex watch</code> stream only uncommitted Git changes over gRPC into a virtual workspace. Unchanged DAG waves hit CAS immediately, while AST-equivalent edits prune downstream suites.</p>
+                <ul class="panel-facts">
+                  <li><span>Transport</span><strong>gRPC (<code>:50051</code>) + Ratatui TUI</strong></li>
+                  <li><span>Local isolation</span><strong><code>fuse-overlayfs</code> CoW + copy fallback</strong></li>
+                  <li><span>Stage selection</span><strong><code>pre_pr</code>, <code>post_merge</code> (<code>post_pr</code>), <code>release</code>, <code>scheduled</code>, <code>eval</code>, comma-separated, or <code>all</code>/<code>*</code></strong></li>
+                  <li><span>SDK tooling</span><strong><code>npm install -D @sumex/sdk</code></strong></li>
+                </ul>
+              </div>
+              <div class="panel-code">
+                <div class="panel-code-head">
+                  <span>TERMINAL · SPECULATIVE LOCAL LOOP</span>
+                  <span class="copy">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-speculative" aria-label="Copy speculative CLI workflow commands">
+                      <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="9" y="9" width="13" height="13" rx="1"/>
+                        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                      </svg>
+                      <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                        <path d="M20 6 9 17l-5-5"/>
+                      </svg>
+                      <span>Copy</span>
+                    </button>
+                    <span class="tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-speculative"><span class="code-comment"># Terminal 1 — Start control plane daemon (Copy-on-Write or auto fallback)</span>
+sumex-server --repo-root . --runner overlay --data-dir .sumex-data
+
+<span class="code-comment"># Terminal 2 — Create starter .sumex/pipeline.ts and validate uncommitted diffs</span>
+sumex init
+sumex run --tui
+<span class="code-comment"># Or re-run continuously on save: sumex watch</span>
+
+<span class="code-comment"># Expected second-run output when inputs match cache:</span>
+<span class="code-ok"># Sumex Run run_01J... =&gt; Passed (12 ms) | check: CacheHitExactCas (0 ms)</span></code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp" hidden="until-found">
+            <div class="panel-inner">
+              <div class="panel-copy">
+                <h3>API-first MCP feedback with compact distilled diagnostics</h3>
+                <p>Autonomous agents call <code>submit_patch</code> over Streamable HTTP/SSE (<code>/mcp</code>) without polluting Git branches. <code>sumex-distill</code> compresses noisy build output by &gt;80&ndash;98% while <code>PolicyEngine</code> enforces trust separation and SLSA provenance.</p>
+                <ul class="panel-facts">
+                  <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
+                  <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code></strong></li>
+                  <li><span>Built-in distillers</span><strong><code>auto</code>, <code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code></strong></li>
+                  <li><span>Attestation</span><strong>Unsigned SLSA v1.0 JSON + hash-chained <code>audit.jsonl</code></strong></li>
+                  <li><span>Secret scrubbing</span><strong><code>SecretVault</code> before CAS storage</strong></li>
+                </ul>
+              </div>
+              <div class="panel-code">
+                <div class="panel-code-head">
+                  <span>MCP CLIENT CONFIG (<code>.mcp.json</code> / <code>.cursor/mcp.json</code>)</span>
+                  <span class="copy">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-mcp" aria-label="Copy MCP client configuration">
+                      <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="9" y="9" width="13" height="13" rx="1"/>
+                        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                      </svg>
+                      <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                        <path d="M20 6 9 17l-5-5"/>
+                      </svg>
+                      <span>Copy</span>
+                    </button>
+                    <span class="tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-mcp">{
+  "mcpServers": {
+    "sumex": {
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-github" aria-labelledby="tab-github" hidden="until-found">
+            <div class="panel-inner">
+              <div class="panel-copy">
+                <h3>Self-hosted GitHub Check Runs via outbound ETag polling</h3>
+                <p>No public webhook URL or <code>.github/workflows/*.yml</code> files needed. <code>sumex-server</code> signs short-lived GitHub App RS256 JWTs, polls with <code>If-None-Match</code> ETags (<code>304 Not Modified</code>), and publishes per-step Check Runs with redacted console logs.</p>
+                <ul class="panel-facts">
+                  <li><span>PR events</span><strong><code>pre_pr</code> step Check Runs, dedicated <code>Sumex Policy</code> verdict, and inline diff annotations</strong></li>
+                  <li><span>Default-branch push</span><strong><code>pre_pr</code> + <code>post_merge</code> automation</strong></li>
+                  <li><span>Release &amp; cron</span><strong><code>v*</code> tags (<code>release</code>) + <code>schedule</code></strong></li>
+                  <li><span>Workflow import</span><strong><code>sumex import-gha --workflow ...</code></strong></li>
+                </ul>
+              </div>
+              <div class="panel-code">
+                <div class="panel-code-head">
+                  <span>GITHUB APP POLLER · ZERO INBOUND PORTS</span>
+                  <span class="copy">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-github" aria-label="Copy GitHub App poller startup command">
+                      <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="9" y="9" width="13" height="13" rx="1"/>
+                        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                      </svg>
+                      <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                        <path d="M20 6 9 17l-5-5"/>
+                      </svg>
+                      <span>Copy</span>
+                    </button>
+                    <span class="tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-github"><span class="code-comment"># Start outbound GitHub App ETag poller</span>
+sumex-server \
+  --repo-root /var/lib/sumex/repos \
+  --runner overlay \
+  --github-repo fike/sumex \
+  --github-app-id &lt;GITHUB_APP_ID&gt; \
+  --github-app-private-key ~/.config/sumex/github-app.pem \
+  --github-poll-secs 15</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-k8s" aria-labelledby="tab-k8s" hidden="until-found">
+            <div class="panel-inner">
+              <div class="panel-copy">
+                <h3>Scale across warm Pool A workers and Kata Pool B microVMs</h3>
+                <p>In hybrid or cluster modes, Sumex keeps fast pre-PR steps on <strong>Pool A</strong> (persistent warm worker Pods syncing deltas into isolated <code>emptyDir</code> storage) and routes high-risk diffs or <code>release</code> builds into single-use Kata <strong>Pool B</strong> microVMs.</p>
+                <ul class="panel-facts">
+                  <li><span>Container security</span><strong>Multi-stage non-root UID <code>10001</code></strong></li>
+                  <li><span>Pool A affinity</span><strong>Consistent Hash ring + singleflight coalescing</strong></li>
+                  <li><span>Pool B isolation</span><strong><code>SandboxWarmPool</code> + <code>kata-clh-runtime-rs</code></strong></li>
+                  <li><span>Elastic scaling</span><strong>HPA + KEDA via <code>GET /cluster/status</code></strong></li>
+                </ul>
+              </div>
+              <div class="panel-code">
+                <div class="panel-code-head">
+                  <span>DOCKER COMPOSE &amp; HELM DEPLOYMENT</span>
+                  <span class="copy">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-k8s" aria-label="Copy Docker Compose and Helm commands">
+                      <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="9" y="9" width="13" height="13" rx="1"/>
+                        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                      </svg>
+                      <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                        <path d="M20 6 9 17l-5-5"/>
+                      </svg>
+                      <span>Copy</span>
+                    </button>
+                    <span class="tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-k8s"><span class="code-comment"># From a cloned sumex repo — Distributed Docker Compose (hybrid + 2 workers)</span>
+SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
+  --profile distributed up -d --build --scale sumex-worker=2
+
+<span class="code-comment"># Production Kubernetes Helm chart (local checkout or oci://ghcr.io/fike/charts/sumex)</span>
+helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="dossier-section" aria-labelledby="benchmarks-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="benchmarks-heading">Empirical benchmarks across a 7-job polyglot monorepo</h2>
+          <p>Controlled A/B measurements on the open-source <strong>CharlesCD</strong> repository (<code>Go 1.24</code>, <code>Node 22 / 65 Jest tests</code>, <code>Java 17 / Maven</code>, <code>Kotlin</code>, and 3,373-file SAST) comparing GitHub-hosted <code>ubuntu-latest</code> VMs (~28 vCPUs) against Sumex single-node, <code>4-vCPU</code> cgroup-throttled, and Kubernetes topologies across both <strong>Wall-Clock E2E</strong> (developer wait) and <strong>Total Job Time</strong> (cumulative runner-seconds).</p>
+        </div>
+
+        <div class="bench-charts-grid" aria-label="CharlesCD benchmark and isolation latency charts">
+          <figure id="chart-e2e-wallclock" class="calibration-plate chart-plate" data-zoomable-chart>
+            <div class="plate-header">
+              <span class="plate-title">5-COMMIT A/B PROGRESSION · GHA VS SUMEX</span>
+              <div class="plate-header-actions">
+                <span class="plate-status">PEAK 100.3x (115.3x SINGLE-PR CLEAN)</span>
+                <button type="button" class="chart-zoom-btn" data-zoom-target="chart-e2e-wallclock" aria-label="Zoom chart: 5-Commit A/B Progression">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7"/>
+                    <path d="m20 20-3.5-3.5M11 8v6M8 11h6"/>
+                  </svg>
+                  <span>Zoom</span>
+                </button>
+              </div>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span><span>Sumex E2E</span></span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-muted" aria-hidden="true"></span><span>GitHub Actions baseline</span></span>
+            </div>
+            <ol class="chart-list">
+              <li class="chart-row">
+                <span class="chart-row-label">PR #1 Cold · 6 svcs (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="68.97" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">80.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #1 Cold · 6 svcs (Sumex)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="17.41" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">20.20 s (4.0x)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #1 Fix · 6 svcs (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="89.66" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">104.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #1 Fix · 6 svcs (Sumex)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="2.05" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">2.38 s (43.7x)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #1 Warm+AST · 6 svcs (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="100" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">116.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #1 Warm+AST · 6 svcs (Sumex)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.2" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">1.16 s (100.3x)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #2 Cold+SAST · 7j (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="73.28" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">85.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #2 Cold+SAST · 7j (Sumex)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="16.11" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">18.69 s (4.5x)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #2 Warm+AST · 7j (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="84.48" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">98.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">PR #2 Warm+AST · 7j (Sumex)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.54" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">1.79 s (54.7x)</span>
+              </li>
+              <li class="chart-row chart-row-total">
+                <span class="chart-row-label">5-Commit Total Wait (vs 483 s)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="9.16" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">44.22 s (10.9x)</span>
+              </li>
+            </ol>
+            <figcaption class="plate-footer">
+              <span>SEQUENTIAL PR #1 &rarr; PR #2 · MOOVE CAS HIT IN PR #2</span>
+              <span><strong><a href="./docs/BENCHMARK-CHARLESCD.html">Full Study</a></strong></span>
+            </figcaption>
+          </figure>
+
+          <figure id="chart-isolation-latency" class="calibration-plate chart-plate" data-zoomable-chart>
+            <div class="plate-header">
+              <span class="plate-title">PER-STEP ISOLATION LATENCY · AVG E2E</span>
+              <div class="plate-header-actions">
+                <span class="plate-status">4.4 &ndash; 53.6 ms</span>
+                <button type="button" class="chart-zoom-btn" data-zoom-target="chart-isolation-latency" aria-label="Zoom chart: Per-Step Isolation Latency">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7"/>
+                    <path d="m20 20-3.5-3.5M11 8v6M8 11h6"/>
+                  </svg>
+                  <span>Zoom</span>
+                </button>
+              </div>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span><span>Sumex Multi-Tier Execution</span></span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-signal" aria-hidden="true"></span><span>Legacy subprocess claim baseline</span></span>
+            </div>
+            <ol class="chart-list">
+              <li class="chart-row">
+                <span class="chart-row-label">K8s Pool A · Warm L1 Sync</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.31" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">4.4 ms (0 ms boot)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">K8s Pool A · Cold (10 blobs)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.78" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">6.0 ms (delta)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">Local Overlay CoW Runner</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="2.49" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">8.4 ms (0 ms)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">Firecracker KVM Snapshot</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="15.60" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">52.6 ms (4.4 ms vm)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label">Pool B · Kata WarmPool</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="15.90" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">53.6 ms (23.6 ms claim)</span>
+              </li>
+              <li class="chart-row chart-row-total">
+                <span class="chart-row-label">Legacy kubectl claim (opt)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-signal" fill="#b45309" x="0" y="0" width="100" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-warn">337.1 ms</span>
+              </li>
+            </ol>
+            <figcaption class="plate-footer">
+              <span>DIRECT HTTP/TLS K8S CLIENT · NO KUBECTL</span>
+              <span><strong><a href="./docs/RFC-002-DISTRIBUTED-K8S.html">RFC-002 Telemetry</a></strong></span>
+            </figcaption>
+          </figure>
+        </div>
+
+        <div class="crate-grid bench-decoder-grid" aria-label="Benchmark key architectural explanations">
+              <article class="crate-cell">
+            <h3>87%&ndash;96% Ephemeral VM Tax</h3>
+            <p>On warm Go microservices (<code>gate</code>, <code>compass</code>, <code>hermes</code> in CharlesCD), GitHub Actions spends <code>20&ndash;22 s</code> booting VMs, checking out Git, and restoring caches for <code>1&ndash;3 s</code> of <code>go test</code>. Sumex skips unchanged services in <code>0 ms</code> via <code>EXACT_CAS</code>.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>0 ms AST Cutoff vs 0.54 s Compute</h3>
+            <p>Internal or comment edits in TypeScript (the CharlesCD <code>butler</code> service; <code>v0.1.0</code> baseline before the <code>v0.2.0</code> lib/app split) leave normalized public signatures unchanged via <code>tree-sitter</code>, pruning <code>52 s</code> of Node/Jest to <code>0 ms</code> and leaving only <code>0.54 s</code> of live SAST work (<code>474x</code> less than GHA&rsquo;s <code>256.0 s</code>).</p>
+          </article>
+          <article class="crate-cell">
+            <h3>4-vCPU Parity &amp; 4-PR Swarms</h3>
+            <p>Cgroup-throttled to <code>8</code> total vCPUs (<code>4 vCPU</code> host + <code>1</code> K8s Pod = <code>46.38 s</code>), Sumex beats <code>~28</code> cloud vCPUs on GHA (<code>85.0 s</code>), while 4-worker K8s and Hybrid spillover cut 4-PR swarm latency by <code>1.58x&ndash;2.59x</code>.</p>
+          </article>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="topo-caption" class="table-wrapper">
+          <table class="data-table">
+            <caption id="topo-caption" class="table-caption">Clean-CAS 7-job topology comparison on CharlesCD (3,382 workspace blobs; all 7 jobs compiled cold from empty CAS; 5 EXACT_CAS + 1 AST_EARLY_CUTOFF + live SAST on Warm)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Topology / Mode</th>
+                <th scope="col" class="num">Cold E2E</th>
+                <th scope="col" class="num">Cold Job Time</th>
+                <th scope="col" class="num">Warm + AST E2E</th>
+                <th scope="col">Architectural Highlight</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">GitHub Actions (<code>ubuntu-latest</code>)</th>
+                <td data-label="Cold E2E" class="num">85.00 s</td>
+                <td data-label="Cold Job Time" class="num">415.00 s</td>
+                <td data-label="Warm + AST E2E" class="num delta-warn">98.00 s</td>
+                <td data-label="Architectural Highlight">7 parallel ephemeral cloud VMs (~28 vCPUs)</td>
+              </tr>
+              <tr class="row-baseline">
+                <th scope="row">Sumex Local (<code>OverlayIsolatedRunner</code>)</th>
+                <td data-label="Cold E2E" class="num delta-good">24.43 s (3.5x)</td>
+                <td data-label="Cold Job Time" class="num">60.00 s (6.9x less)</td>
+                <td data-label="Warm + AST E2E" class="num delta-good">0.85 s (115.3x)</td>
+                <td data-label="Architectural Highlight">Zero-network rootless CoW isolation + CAS</td>
+              </tr>
+              <tr>
+                <th scope="row">Sumex Hybrid (<code>Local Tier 0 + 3 Pool A Pods</code>)</th>
+                <td data-label="Cold E2E" class="num delta-good">24.93 s (3.4x)</td>
+                <td data-label="Cold Job Time" class="num">62.26 s (6.7x less)</td>
+                <td data-label="Warm + AST E2E" class="num delta-good">0.88 s (111.6x)</td>
+                <td data-label="Architectural Highlight">4 local host jobs + 3 in K8s on Cold; 7/7 local on Warm</td>
+              </tr>
+              <tr>
+                <th scope="row">Sumex Distributed K8s (<code>3 Pool A Pods</code>)</th>
+                <td data-label="Cold E2E" class="num delta-good">32.18 s (2.6x)</td>
+                <td data-label="Cold Job Time" class="num">106.27 s (3.9x less)</td>
+                <td data-label="Warm + AST E2E" class="num delta-good">0.92 s (106.5x)</td>
+                <td data-label="Architectural Highlight"><code>99.97%</code> L1 hit rate on Warm (1 blob / 3,381 hits)</td>
+              </tr>
+              <tr>
+                <th scope="row">Sumex Compact Hybrid (<code>4 vCPUs + 1 Pod</code>)</th>
+                <td data-label="Cold E2E" class="num delta-good">46.38 s (1.8x)</td>
+                <td data-label="Cold Job Time" class="num">87.06 s (4.8x less)</td>
+                <td data-label="Warm + AST E2E" class="num">&mdash;</td>
+                <td data-label="Architectural Highlight">8 total vCPUs outperforming 28 vCPUs on GitHub Actions</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="dossier-section" aria-labelledby="architecture-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="architecture-heading">Modular subsystems across clean trust boundaries</h2>
+          <p>Seven focused Rust crates plus <code>@sumex/sdk</code> separate pipeline parsing, policy governance, cache storage, output distillation, and sandbox dispatch across verifiable trust boundaries.</p>
+        </div>
+
+        <div class="crate-grid">
+          <article class="crate-cell">
+            <h3>DAG, Cache &amp; Virtual Trees (<code>sumex-core</code>)</h3>
+            <p>Wave planner, SQLite WAL + SHA-256 content-addressed storage + GC, clean virtual workspaces, <code>tree-sitter</code> Rust/TS AST Early Cutoff, and speculative merge-queue state tracking.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Hermetic DSL Sandbox (<code>sumex-dsl</code>)</h3>
+            <p>Zero-Node TypeScript pipeline evaluator pairing <code>oxc</code> transpilation with an isolated, deterministic <code>rquickjs</code> sandbox.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Execution Isolation Backends (<code>sumex-runner</code>)</h3>
+            <p>Pluggable isolation backends: scrubbed host processes (<code>local</code>), rootless <code>fuse-overlayfs</code> copy-on-write workspaces (<code>overlay</code>), and KVM microVMs (<code>firecracker</code> over <code>AF_VSOCK</code>).</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Diagnostic Distillation &amp; Evals (<code>sumex-distill</code>)</h3>
+            <p>Compact structured diagnostics (<code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code> fallback) plus OpenAI-compatible <code>evalStep</code> judges.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Policy, Secrets &amp; Provenance (<code>sumex-policy</code>)</h3>
+            <p>Secret hard-block, <code>.sumex/</code> trust separation, Test Integrity Delta, optional TDD gate, redaction-only <code>SecretVault</code>, hash-chained audit log, and unsigned SLSA v1.0 JSON provenance.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Control Plane &amp; Workers (<code>sumex-server</code>)</h3>
+            <p>HTTP/MCP/<code>/metrics</code>/<code>/finops</code> server, gRPC (with optional TLS/mTLS), <code>sumex-worker</code> nodes, Pool A/B cluster scheduler, and outbound GitHub App ETag poller.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Developer CLI &amp; TUI (<code>sumex-cli</code>)</h3>
+            <p>Terminal CLI and Ratatui TUI (<code>init</code>, <code>run</code>, <code>watch</code>, <code>status</code>, <code>import-gha</code>) streaming uncommitted Git diffs.</p>
+          </article>
+          <article class="crate-cell">
+            <h3>Typed Pipeline SDK (<code>@sumex/sdk</code>)</h3>
+            <p>Dual ESM/CJS TypeScript types and helpers (<code>definePipeline</code>, <code>step</code>, <code>evalStep</code>, <code>parallel</code>) with embedded sandbox prelude parity.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="distribution" class="dossier-section" aria-labelledby="distribution-heading">
+      <div class="container">
+        <div class="section-header">
+          <h2 id="distribution-heading">Deploy Sumex &amp; choose your isolation tier</h2>
+          <p>Start with pre-built binaries on a single workstation or scale to multi-tier Kubernetes clusters with warm Pool A workers and single-use Kata Pool B microVMs.</p>
+        </div>
+
+        <div class="release-grid">
+          <article class="calibration-plate" aria-label="Deployment options summary">
+            <div class="plate-header">
+              <span class="plate-title">DISTRIBUTION · v0.2.0</span>
+              <span class="plate-status">APACHE-2.0</span>
+            </div>
+
+            <ul class="channel-list">
+              <li class="channel-item">
+                <span class="channel-name">SHA-256 Verified Binaries</span>
+                <span class="channel-meta"><code>deploy/scripts/install.sh</code>, <code>SHA256SUMS</code>, and <code>cargo binstall</code> crates</span>
+                <span class="channel-badge">CLI + SERVER</span>
+              </li>
+              <li class="channel-item">
+                <span class="channel-name">Non-Root OCI &amp; Compose Stack</span>
+                <span class="channel-meta">SHA-pinned multi-stage builds (UID <code>10001</code>) with standalone or <code>--profile distributed</code></span>
+                <span class="channel-badge">COMPOSE</span>
+              </li>
+              <li class="channel-item">
+                <span class="channel-name">Production Kubernetes Helm Chart</span>
+                <span class="channel-meta">Single-node, hybrid spillover, Pool A HPA + KEDA, Pool B Kata <code>offlineCache</code>, gRPC mTLS, <code>ServiceMonitor</code>, backup <code>CronJob</code> &amp; <code>NetworkPolicy</code></span>
+                <span class="channel-badge">HELM</span>
+              </li>
+              <li class="channel-item">
+                <span class="channel-name">Verified Supply Chain</span>
+                <span class="channel-meta">Mutation testing, RustSec/<code>cargo-deny</code>, Conftest/Trivy/Hadolint, SAST, and OpenSSF Scorecard</span>
+                <span class="channel-badge"><a href="./docs/security/assurance-case.html">ASSURANCE</a></span>
+              </li>
+            </ul>
+
+            <div class="plate-footer">
+              <a href="./docs/how-to/distributed-kubernetes.html">Kubernetes &amp; Helm Guide</a>
+              <a href="https://github.com/fike/sumex/blob/main/CHANGELOG.md">v0.2.0 Changelog</a>
+            </div>
+          </article>
+
+          <div tabindex="0" role="region" aria-labelledby="verify-table-caption" class="table-wrapper">
+            <table class="data-table">
+              <caption id="verify-table-caption" class="table-caption">Choose your Sumex deployment topology by environment and isolation requirement</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Target Environment</th>
+                  <th scope="col">Server <code>--runner</code> Mode</th>
+                  <th scope="col">Isolation &amp; Best Fit</th>
+                  <th scope="col">Guide</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Developer Laptop (Linux / macOS)</th>
+                  <td data-label="Server --runner Mode"><code>overlay</code> (or <code>local</code>)</td>
+                  <td data-label="Isolation &amp; Best Fit">Fast pre-commit loops (<code>git diff HEAD</code> + MCP) with scrubbed env and copy-on-write workspaces (copy fallback on macOS)</td>
+                  <td data-label="Guide"><a href="./docs/tutorials/quickstart.html">Quickstart</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Single Linux CI Host (Self-Hosted GitHub)</th>
+                  <td data-label="Server --runner Mode"><code>overlay</code> or <code>firecracker</code></td>
+                  <td data-label="Isolation &amp; Best Fit">Outbound GitHub ETag <code>304</code> poller; choose <code>firecracker</code> (KVM) for hardware microVM isolation on untrusted PRs</td>
+                  <td data-label="Guide"><a href="./docs/how-to/github-dogfood-agents.html">GitHub App CI</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Docker Compose Hybrid Burst</th>
+                  <td data-label="Server --runner Mode"><code>hybrid</code></td>
+                  <td data-label="Isolation &amp; Best Fit">Fast Tier 0 local slots spilling concurrent DAG waves into Pool A <code>sumex-worker</code> containers</td>
+                  <td data-label="Guide"><a href="./docs/how-to/distributed-kubernetes.html">Compose &amp; Helm</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Kubernetes Trusted Cluster (Pool A)</th>
+                  <td data-label="Server --runner Mode"><code>cluster</code> (HPA / KEDA)</td>
+                  <td data-label="Isolation &amp; Best Fit">Consistent-hash warm worker Pods with isolated L1 blob caches and persistent Go/Rust/Node/Python caches</td>
+                  <td data-label="Guide"><a href="./docs/how-to/distributed-kubernetes.html">K8s Pool A</a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Kubernetes Untrusted PRs (Pool A + Pool B Kata)</th>
+                  <td data-label="Server --runner Mode"><code>cluster</code> + <code>--k8s-api-url</code> + <code>--k8s-warm-pool</code> (or <code>k8s-sandbox</code>)</td>
+                  <td data-label="Isolation &amp; Best Fit">Routes <code>HIGH</code>-risk diffs, <code>release</code> stages, and <code>ephemeral_vm</code> steps to single-use Kata Cloud Hypervisor VMs</td>
+                  <td data-label="Guide"><a href="./docs/how-to/kata-offline-cache.html">Pool B &amp; Offline</a></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="dossier-close" aria-labelledby="close-heading">
+      <div class="container">
+        <div class="close-band">
+          <div>
+            <h2 id="close-heading">Explore the documentation &amp; guides</h2>
+            <p>Follow the hands-on quickstart tutorial, configure self-hosted GitHub App polling and AI coding agents over MCP, inspect SDK schemas, or review architectural benchmarks.</p>
+          </div>
+          <div class="hero-actions">
+            <a class="btn-primary" href="./docs/">Open Documentation Hub</a>
+            <a class="btn-secondary" href="./docs/how-to/github-dogfood-agents.html">GitHub App &amp; MCP Guide</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <dialog id="chart-zoom-dialog" class="chart-zoom-dialog" closedby="any" aria-labelledby="chart-zoom-title">
+      <div class="chart-zoom-header">
+        <div class="chart-zoom-heading">
+          <h1 id="chart-zoom-title" class="chart-zoom-title">BENCHMARK CHART</h1>
+          <span id="chart-zoom-status" class="plate-status"></span>
+        </div>
+        <div class="chart-zoom-controls">
+          <button type="button" id="chart-zoom-scale" class="chart-zoom-btn" aria-pressed="false">Full Width</button>
+          <form method="dialog" class="chart-zoom-close-form">
+            <button type="submit" class="chart-zoom-btn chart-zoom-close" autofocus>Close [Esc]</button>
+          </form>
+        </div>
+      </div>
+      <div id="chart-zoom-stage" class="chart-zoom-stage" tabindex="0" role="region" aria-labelledby="chart-zoom-title"></div>
+    </dialog>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>Sumex — Agent-Native Speculative CI/CD Engine. Open-source under <a href="https://github.com/fike/sumex/blob/main/LICENSE">Apache License 2.0</a>.</p>
+      <ul class="footer-links">
+        <li><a href="./docs/">Docs</a></li>
+        <li><a href="./docs/explanation/from-ci-to-sumex.html">Core Concepts</a></li>
+        <li><a href="./docs/explanation/why-these-technologies.html">Why Speculative CI/CD &amp; Tech Stack</a></li>
+        <li><a href="./docs/explanation/caching-and-ast-cutoff.html">Caching &amp; AST</a></li>
+        <li><a href="./docs/explanation/isolation-and-execution-tiers.html">Isolation Tiers</a></li>
+        <li><a href="./docs/explanation/agent-workflows-distillation-finops.html">Agents &amp; FinOps</a></li>
+        <li><a href="./docs/tutorials/quickstart.html">Quickstart</a></li>
+        <li><a href="./docs/reference/pipeline-sdk.html">Pipeline SDK</a></li>
+        <li><a href="./docs/reference/cli-server-api.html">CLI &amp; API</a></li>
+        <li><a href="./docs/reference/glossary.html">Glossary</a></li>
+        <li><a href="./docs/BENCHMARK-CHARLESCD.html">Benchmarks</a></li>
+        <li><a href="./docs/RFC-001.html">RFC-001</a></li>
+        <li><a href="./docs/RFC-002-DISTRIBUTED-K8S.html">RFC-002</a></li>
+        <li><a href="https://github.com/fike/sumex/blob/main/CHANGELOG.md">Changelog</a></li>
+        <li><a href="https://github.com/fike/sumex/blob/main/SECURITY.md">Security</a></li>
+        <li><a href="https://github.com/fike/sumex">GitHub</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>

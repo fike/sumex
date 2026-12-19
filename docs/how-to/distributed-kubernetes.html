@@ -1,0 +1,384 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Docker Compose, Multi-Tier Kubernetes &amp; Helm - Sumex Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/sumex-book-44e2429c.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-84a2561d.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-2df8539c.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Sumex Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex/edit/main/docs/../../docs/how-to/distributed-kubernetes.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="docker-compose-multi-tier-kubernetes--helm"><a class="header" href="#docker-compose-multi-tier-kubernetes--helm">Docker Compose, Multi-Tier Kubernetes &amp; Helm</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>Scale Sumex beyond a single host using hardened container images, Docker Compose spillover profiles, or multi-tier Kubernetes worker pools.</p>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p><strong>Prerequisites &amp; Architecture Context:</strong> Understand single-host concepts first via the <a href="../tutorials/quickstart.html">Quickstart</a> and <a href="../explanation/from-ci-to-sumex.html">From GitHub Actions to Sumex: Core Concepts</a>. For pool/terminology definitions see the <a href="../reference/glossary.html">Glossary of Sumex Terms</a>, <a href="../explanation/speculative-engine.html">Speculative Engine, Virtual Workspaces &amp; Hermetic DSL</a>, <a href="../explanation/isolation-and-execution-tiers.html">Execution Tiers, Worker Pools &amp; MicroVM Isolation</a>, and the <a href="../RFC-002-DISTRIBUTED-K8S.html">Distributed Kubernetes Architecture RFC (<code>RFC-002</code>)</a>. Requires Helm 3.12+ (for JSON Schema values checks) and Kubernetes <code>&gt;= 1.28</code> (<code>SandboxWarmPool</code> / <code>SandboxClaim</code> CRDs for Pool B; KEDA <code>v2+</code> optional for queue-depth autoscaling).</p>
+</blockquote>
+<h2 id="1-docker-compose-single-node--distributed-profile"><a class="header" href="#1-docker-compose-single-node--distributed-profile">1. Docker Compose (Single-Node &amp; Distributed Profile)</a></h2>
+<p>Both <a href="https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.server">Dockerfile.server</a> and <a href="https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.worker">Dockerfile.worker</a> build multi-stage images running as non-root UID <code>10001</code>. Copy <code>deploy/.env.example</code> to customize optional overrides such as <code>SUMEX_AUTH_TOKEN</code>, <code>SUMEX_GITHUB_REPOS</code>, or <code>SUMEX_RUNNER</code>.</p>
+<p>Start the standalone control plane (<code>:8080</code> HTTP/MCP, <code>:50051</code> gRPC):</p>
+<pre><code class="language-bash">docker compose -f deploy/docker-compose.yml up -d --build
+</code></pre>
+<p>Enable remote worker spillover with the <code>distributed</code> profile:</p>
+<pre><code class="language-bash">SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
+  --profile distributed up -d --build --scale sumex-worker=2
+</code></pre>
+<p>Workers register over gRPC with the Control Plane and synchronize missing workspace blobs on demand from the Control Plane’s <strong>L2 CAS</strong> into isolated per-worker <strong>L1 CAS</strong> (<code>emptyDir</code>, ephemeral per-Pod disk / local NVMe), eliminating <code>git clone</code> per step and shared <code>ReadWriteMany</code> (RWX) network filesystems (such as NFS/EFS).</p>
+<h2 id="2-kubernetes-deployment-via-helm"><a class="header" href="#2-kubernetes-deployment-via-helm">2. Kubernetes Deployment via Helm</a></h2>
+<p>The <a href="https://github.com/fike/sumex/tree/main/deploy/helm/sumex">deploy/helm/sumex</a> Helm chart supports single-node deployments, hybrid spillover (<strong>Tier 0</strong> local slots on <code>sumex-server</code> overflowing to remote workers), and multi-tier cluster isolation (full flag specs live in the <a href="../reference/cli-server-api.html">CLI, Control Plane, Worker &amp; Policy Reference</a>):</p>
+<pre><code class="language-bash">helm install sumex ./deploy/helm/sumex \
+  --namespace sumex-system \
+  --create-namespace
+</code></pre>
+<p><strong>Verify the installation:</strong> Confirm Pods are <code>Running</code>, then forward the HTTP port and inspect registered workers (<code>--auth-token</code> users should pass <code>Authorization: Bearer ...</code>):</p>
+<pre><code class="language-bash">kubectl get pods -n sumex-system
+kubectl -n sumex-system port-forward svc/sumex-control-plane 8080:8080 &amp;
+curl -s http://127.0.0.1:8080/cluster/status
+</code></pre>
+<h3 id="quick-terminology-key"><a class="header" href="#quick-terminology-key">Quick Terminology Key</a></h3>
+<p>If you have not read <a href="../explanation/isolation-and-execution-tiers.html">Execution Tiers, Worker Pools &amp; MicroVM Isolation</a> yet, here is what each Kubernetes term below refers to:</p>
+<ul>
+<li><strong>Tier 0 (<code>--runner hybrid</code>):</strong> Local fast slots on <code>sumex-server</code> before overflowing excess steps to cluster workers.</li>
+<li><strong>Pool A (<code>workerPool</code>):</strong> Long-lived <code>sumex-worker</code> Pods holding local L1 blob caches (<code>emptyDir</code>) and compiler caches (<code>ToolchainCacheLayout</code>).</li>
+<li><strong>Pool B (<code>kataPool</code>):</strong> Optional single-use <strong>Kata Containers</strong> (<code>RuntimeClass: kata-clh-runtime-rs</code>, lightweight Cloud Hypervisor VMs) pre-booted by <strong><code>kubernetes-sigs/agent-sandbox</code></strong> (<code>SandboxWarmPool</code> / <code>SandboxClaim</code> CRDs) for <code>HIGH</code>-risk diffs and <code>release</code> builds.</li>
+<li><strong>Model C (<code>workerPool.autoscaling.keda</code>):</strong> Queue-depth autoscaling via KEDA polling <code>GET /cluster/status</code> (<code>cluster.queued_steps</code>).</li>
+</ul>
+<h3 id="multi-tier-worker-pools-rfc-002"><a class="header" href="#multi-tier-worker-pools-rfc-002">Multi-Tier Worker Pools (<code>RFC-002</code>)</a></h3>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/diagram-execution-tiers-routing.svg" alt="Multi-Tier Kubernetes Execution Architecture: Tier 0, Pool A, Pool B Kata, and KEDA Model C"><span class="img-wrapper"><img src="../assets/diagram-execution-tiers-routing.svg" alt="Multi-Tier Kubernetes Execution Architecture: Tier 0, Pool A, Pool B Kata, and KEDA Model C"></span></label></p>
+<ul>
+<li><strong>Local Host Spillover (“Tier 0” via <code>--runner hybrid</code>):</strong> Executes routine steps in local Control Plane slots (<code>--local-slots</code>, <code>--local-vcpus</code>, <code>--hybrid-local-backend</code>) and overflows excess waves automatically to Pool A workers. Set <code>--hybrid-queue-for-autoscaler</code> (<code>controlPlane.hybrid.queueForAutoscaler: true</code>) so requests queue for Pool A even when <code>0</code> workers are registered yet.</li>
+<li><strong>Pool A — Warm Long-Lived Workers (<code>--runner cluster</code> / <code>hybrid</code>):</strong> Persistent <code>sumex-worker</code> Pods backed by isolated <code>emptyDir</code> / NVMe L1 CAS and persistent toolchain caches (Go build/mod caches, Cargo target, Maven repository, npm, Bun, <code>uv</code>, pip, and Playwright browser caches). Consistent hashing (64 virtual nodes per worker) routes repeat repository runs to warm affinity Pods, while per-worker <code>fetch_lock</code> coalescing prevents duplicate cold CAS blob fetches.</li>
+<li><strong>Pool B — Zero-Trust Ephemeral MicroVMs (<code>--k8s-warm-pool</code> / <code>--runner k8s-sandbox</code>):</strong> Claims pre-warmed <code>SandboxWarmPool</code> Pods (<code>kubernetes-sigs/agent-sandbox</code>) using <code>RuntimeClass: kata-clh-runtime-rs</code> and deletes each <code>SandboxClaim</code> immediately upon step completion. Automatically selected for <code>"HIGH"</code> risk diffs, <code>stage: "release"</code> builds, or explicit <code>isolation: "ephemeral_vm"</code> steps. <strong>Important:</strong> When <code>kataPool.enabled=false</code> (<code>--k8s-warm-pool</code> / <code>--k8s-api-url</code> omitted) in <code>cluster</code> or <code>hybrid</code> mode, those steps <strong>silently fall back</strong> to warm Pool A workers (or Tier 0 local in <code>hybrid</code> when <code>0</code> workers exist and <code>queueForAutoscaler=false</code>).</li>
+<li><strong>Elastic Horizontal Autoscaling (“Model C” in <code>RFC-002</code>):</strong> Exposes live <code>cluster.queued_steps</code>, <code>cluster.total_workers</code>, <code>cluster.total_slots</code>, and <code>cluster.in_flight_slots</code> at <code>GET /cluster/status</code> for native chart KEDA <code>ScaledObject</code> triggers (<code>workerPool.autoscaling.keda.enabled=true</code>). <em>(Note: the chart’s fallback <code>workerPool.autoscaling.hpa</code> scales on Pod CPU utilization rather than <code>queued_steps</code>, and Prometheus <code>GET /metrics</code> exports run/cache/FinOps telemetry rather than <code>queued_steps</code>.)</em></li>
+</ul>
+<h3 id="copy-pasteable-production-valuesyaml-hybrid--pool-a-keda--pool-b-kata"><a class="header" href="#copy-pasteable-production-valuesyaml-hybrid--pool-a-keda--pool-b-kata">Copy-Pasteable Production <code>values.yaml</code> (Hybrid + Pool A KEDA + Pool B Kata)</a></h3>
+<pre><code class="language-yaml">controlPlane:
+  runner: hybrid
+  clusterQueueTimeoutSecs: 1800
+  hybrid:
+    localSlots: 4
+    localBackend: local
+    queueForAutoscaler: true
+  auth:
+    existingSecret: sumex-auth          # key: auth-token
+  github:
+    repos: ["your-org/your-repo"]
+    appId: "123456"
+    existingSecret: sumex-github-app    # key: github-app.pem
+  grpcTls:
+    enabled: true
+    certManager:
+      enabled: true
+      issuerRef:
+        name: sumex-internal-ca
+        kind: ClusterIssuer
+  persistence:
+    enabled: true
+    size: 50Gi
+  metrics:
+    serviceMonitor:
+      enabled: true
+
+workerPool:
+  enabled: true
+  replicas: 2
+  image:
+    tag: "v0.2.0-rust"
+  maxSlots: 4
+  drainTimeoutSecs: 30
+  terminationGracePeriodSeconds: 45
+  grpcTls:
+    enabled: true
+    certManager:
+      enabled: true
+      issuerRef:
+        name: sumex-internal-ca
+        kind: ClusterIssuer
+  autoscaling:
+    keda:
+      enabled: true
+      minReplicaCount: 1
+      maxReplicaCount: 16
+      pollingInterval: 5
+      cooldownPeriod: 60
+      targetQueuedSteps: "2"
+
+kataPool:
+  enabled: true
+  warmReplicas: 2
+  runtimeClassName: kata-clh-runtime-rs
+  grpcTls:
+    enabled: true
+    certManager:
+      enabled: true
+      issuerRef:
+        name: sumex-internal-ca
+        kind: ClusterIssuer
+</code></pre>
+<p>When <code>workerPool.autoscaling.keda.enabled=true</code>, the chart renders a <code>keda.sh/v1alpha1</code> <code>ScaledObject</code> targeting <code>http://&lt;fullname&gt;-control-plane.&lt;ns&gt;.svc.cluster.local:8080/cluster/status</code> at <code>valueLocation: "cluster.queued_steps"</code> (plus an automatic <code>TriggerAuthentication</code> Bearer token when <code>controlPlane.auth</code> is set).</p>
+<h3 id="hardening--offline-cache-options-in-chart-values"><a class="header" href="#hardening--offline-cache-options-in-chart-values">Hardening &amp; Offline Cache Options in Chart Values</a></h3>
+<ul>
+<li><strong>PersistentVolumeClaim (PVC) Persistence &amp; Single-Writer Safety:</strong> Retain CAS blobs, SQLite WAL state, repository mirrors, and <code>audit.jsonl</code> across control plane restarts. <code>values.schema.json</code> caps <code>controlPlane.replicas</code> at <code>1</code>, and enabling <code>controlPlane.persistence.enabled=true</code> automatically configures <code>strategy: type: Recreate</code> to prevent <code>ReadWriteOnce</code> (single-node volume) <code>Multi-Attach</code> upgrade deadlocks.</li>
+<li><strong>Scoped RBAC &amp; NetworkPolicy:</strong> Restricts Pool B control-plane RBAC strictly to <code>sandboxclaims</code> and <code>pods</code>, allows DNS <code>UDP/TCP :53</code> in Kata <code>Managed</code> egress so <code>.svc.cluster.local</code> resolves, and blocks public <code>:443</code> / cloud metadata egress by default.</li>
+<li><strong>Portable Pool B Offline Dependency Caches:</strong> Configure <code>kataPool.offlineCache</code> with <code>existingClaim</code> (<code>RWX</code>/<code>ROX</code> PVC) or OCI <code>imageVolume</code>, internal mirror egress (<code>kataPool.networkPolicy.extraEgress</code>), and secondary Cargo workspace hydration (<code>deploy/scripts/hydrate-cargo-cache.sh</code>) — see <a href="./kata-offline-cache.html">Pool B Offline Dependency Caches &amp; Cargo Workspace Hydration</a>.</li>
+<li><strong>Ingress &amp; Values Validation:</strong> Bundled <code>values.schema.json</code> and template guards validate chart configuration (<code>controlPlane.runner=k8s-sandbox</code> requiring <code>kataPool.enabled=true</code>, DNS-1123 pool names, <code>github.appId</code> requiring <code>github.existingSecret</code>, <code>grpcTls.enabled</code> requiring <code>existingSecret</code> or <code>certManager.enabled</code>, <code>backup.enabled</code> requiring <code>persistence.enabled</code> and <code>destinationClaim</code>, and <code>terminationGracePeriodSeconds &gt;= drainTimeoutSecs</code>) at <code>helm install</code> / <code>helm upgrade</code> time.</li>
+<li><strong>Worker Container Toolchain Flavors &amp; Init Hooks:</strong> <code>.github/workflows/release-containers.yml</code> publishes multi-arch (<code>linux/amd64</code>, <code>linux/arm64</code>) images with SPDX Software Bill of Materials (SBOMs) and keyless Cosign signatures for <code>ghcr.io/fike/sumex-server</code>, <code>ghcr.io/fike/sumex-worker</code> (minimal <code>runtime</code> target), <code>ghcr.io/fike/sumex-worker:&lt;version&gt;-rust</code> (<code>runtime-rust</code> target), and <code>ghcr.io/fike/sumex-worker:&lt;version&gt;-polyglot</code> (<code>runtime-polyglot</code> target, including Node.js, Python 3, Go, and Rust), alongside an OCI Helm chart at <code>oci://ghcr.io/fike/charts/sumex</code>. Pool A workers also support <code>workerPool.extraInitContainers</code> alongside <code>extraVolumes</code> / <code>extraVolumeMounts</code>.</li>
+<li><strong>gRPC TLS / mutual TLS (mTLS) (<code>controlPlane.grpcTls</code> &amp; <code>workerPool.grpcTls</code>):</strong> Enable encrypted and mutually authenticated gRPC (<code>:50051</code> / <code>:50052</code>) via pre-existing Kubernetes Secrets (<code>existingSecret</code>, mounted with <code>defaultMode: 0440</code> at <code>/etc/sumex/tls</code>) or <code>cert-manager.io/v1</code> <code>Certificate</code> resources (<code>certManager.enabled=true</code>). Switching <code>controlPlane.grpcTls.enabled=true</code> automatically updates <code>--control-plane-advertise-url</code> and worker <code>--control-plane-url</code> to <code>https://</code>.</li>
+<li><strong>Prometheus <code>ServiceMonitor</code> &amp; Consistent SQLite / <code>audit.jsonl</code> Backups:</strong> Set <code>controlPlane.metrics.serviceMonitor.enabled=true</code> to scrape <code>/metrics</code> (automatically attaching <code>bearerTokenSecret</code> when auth is enabled), and configure <code>controlPlane.backup.enabled=true</code> with a <code>destinationClaim</code> PVC to schedule a rootless <code>CronJob</code> co-located with the control plane running <code>sqlite3 ... ".backup ..."</code> and copying <code>audit.jsonl</code>.</li>
+<li><strong>Digest-Pinned Scripts:</strong> <code>deploy/docker/Dockerfile.tools</code> tracks container digests referenced by helper scripts (<code>SCORECARD_IMAGE</code>, <code>HELM_IMAGE</code>) for Dependabot updates and is verified against <code>deploy/scripts/check-image-digests.sh</code>.</li>
+</ul>
+<h2 id="3-bare-metal-systemd--raw-kubernetes-manifests"><a class="header" href="#3-bare-metal-systemd--raw-kubernetes-manifests">3. Bare-Metal <code>systemd</code> &amp; Raw Kubernetes Manifests</a></h2>
+<p>For environments that prefer declarative raw manifests or host-level service units over Helm:</p>
+<ul>
+<li><strong>Bare-Metal <code>systemd</code> Control Plane Unit:</strong> <a href="https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service">deploy/systemd/sumex-server.service</a> (hardened service template for Linux hosts running <code>overlay</code> or <code>firecracker</code> runners).</li>
+<li><strong>Firecracker Bare-Metal Prerequisites (<code>--runner firecracker</code>):</strong> Requires host <code>/dev/kvm</code> read/write access for the service account, the <code>firecracker</code> binary (<code>/usr/local/bin/firecracker</code>, override <code>--fc-bin</code>), an uncompressed Linux kernel image (<code>/var/lib/sumex/fc/vmlinux</code>, <code>--fc-kernel</code>), an ext4 rootfs image (<code>/var/lib/sumex/fc/rootfs.ext4</code>, <code>--fc-rootfs</code>, mounted read-only by Firecracker while workspaces run in <code>/tmp</code> tmpfs; buildable via <code>deploy/scripts/build-rootfs.sh</code>), and optionally a warm snapshot directory (<code>/var/lib/sumex/fc-snaps</code>, <code>--fc-snapshot-dir</code>). Tune slot concurrency with <code>--fc-slots</code> (default <code>4</code>). <em>(Note: <code>v0.2.0</code> uses fixed <code>1 vCPU</code> / <code>128 MiB</code> snapshot settings.)</em></li>
+<li><strong>Multi-Tier Kubernetes Reference Manifest:</strong> <a href="https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-multi-tier.yaml">deploy/k8s/sumex-multi-tier.yaml</a> (<code>sumex-server</code> Control Plane, Pool A warm <code>sumex-worker</code> Deployment, and Pool B Kata <code>SandboxWarmPool</code>).</li>
+<li><strong>Node-Level Runner DaemonSet:</strong> <a href="https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-daemonset.yaml">deploy/k8s/sumex-daemonset.yaml</a> (schedules one rootless <code>sumex-server --runner=overlay</code> Pod per node with <code>/dev/fuse</code>, <code>/dev/kvm</code>, and an <code>fsGroup: 10001</code> <code>emptyDir</code> CAS volume—or optional pre-provisioned <code>hostPath</code> <code>Directory</code>).</li>
+</ul>
+<h2 id="4-troubleshooting"><a class="header" href="#4-troubleshooting">4. Troubleshooting</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Symptom</th><th style="text-align: left">Likely Cause</th><th style="text-align: left">Fix</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>helm install</code> fails schema/template validation</strong></td><td style="text-align: left">Missing paired fields (e.g., <code>k8s-sandbox</code> without <code>kataPool.enabled=true</code>, <code>github.appId</code> without <code>github.existingSecret</code>, <code>grpcTls.enabled</code> without <code>existingSecret</code>/<code>certManager</code>, or <code>terminationGracePeriodSeconds &lt; drainTimeoutSecs</code>)</td><td style="text-align: left">Check the schema error message and ensure paired secrets/timeouts match the production example above</td></tr>
+<tr><td style="text-align: left"><strong>Queued steps time out waiting for workers</strong></td><td style="text-align: left">Zero Pool A workers registered within <code>--cluster-no-worker-timeout-secs</code> (<code>600s</code>) or KEDA scale-from-zero ran with <code>queueForAutoscaler: false</code></td><td style="text-align: left">Set <code>controlPlane.hybrid.queueForAutoscaler: true</code>, inspect <code>GET /cluster/status</code>, and verify worker <code>--control-plane-url</code> (<code>https://</code> if gRPC TLS is enabled)</td></tr>
+<tr><td style="text-align: left"><strong>High-risk or <code>ephemeral_vm</code> steps run on Pool A instead of Kata</strong></td><td style="text-align: left"><code>kataPool.enabled=false</code> (<code>--k8s-warm-pool</code> / <code>--k8s-api-url</code> unset) in <code>cluster</code>/<code>hybrid</code> mode</td><td style="text-align: left">Set <code>controlPlane.runner: k8s-sandbox</code> (fails closed) or enable <code>kataPool.enabled=true</code> and verify <code>RuntimeClass: kata-clh-runtime-rs</code> on cluster nodes</td></tr>
+<tr><td style="text-align: left"><strong>PVC upgrade stuck in <code>Multi-Attach</code></strong></td><td style="text-align: left">Overriding <code>controlPlane.replicas &gt; 1</code> or bypassing chart <code>Recreate</code> strategy on <code>ReadWriteOnce</code> storage</td><td style="text-align: left">Keep <code>controlPlane.replicas: 1</code> with <code>controlPlane.persistence.enabled=true</code></td></tr>
+</tbody>
+</table>
+</div>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../how-to/github-dogfood-agents.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../how-to/kata-offline-cache.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../how-to/github-dogfood-agents.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../how-to/kata-offline-cache.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/sumex-book-1ec19f0b.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

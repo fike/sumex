@@ -1,0 +1,114 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="496" viewBox="0 0 960 496" role="img" aria-labelledby="title desc">
+  <title id="title">Why Risk-Tiered Isolation: Processes, Containers, MicroVMs &amp; Cloud VMs</title>
+  <desc id="desc">Four-column layered comparison contrasting host processes/overlayfs, warm container Pods (Pool A), hardware microVMs (Firecracker and Pool B Kata Containers), and traditional cloud VMs across kernel boundaries, cache warmth, and latency.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0369a1"/>
+    </marker>
+    <marker id="arrow-poola" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#15803d"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <rect width="960" height="496" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Why Risk-Tiered Isolation: Processes, Containers, MicroVMs &amp; Cloud VMs</text>
+  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Sumex pairs sub-10 ms trusted fast-paths with ephemeral KVM microVMs for untrusted PRs and releases</text>
+  <line x1="32" y1="74" x2="928" y2="74" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="32" y="88" width="212" height="354" rx="6" fill="#f8fafc" stroke="#0369a1" stroke-width="1.2"/>
+  <text x="46" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0369a1">1. HOST / OVERLAY</text>
+  <rect x="44" y="118" width="188" height="56" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="56" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Build / Test Step</text>
+  <text x="56" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">Runs via direct execve</text>
+  <rect x="44" y="182" width="188" height="66" rx="5" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="56" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Env Scrub + CoW FS</text>
+  <text x="56" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Clears host secret env</text>
+  <text x="56" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">fuse-overlayfs / copy</text>
+  <rect x="44" y="256" width="188" height="66" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="56" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Shared Host Kernel</text>
+  <text x="56" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">No Linux namespaces or</text>
+  <text x="56" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">cgroups v2 yet in v0.2.0</text>
+  <rect x="44" y="332" width="188" height="96" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="56" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Latency &amp; Best Fit</text>
+  <text x="56" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">~8.4 ms E2E (0 ms warm)</text>
+  <text x="56" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Trusted local pre-PR</text>
+  <text x="56" y="396" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">dev loops (--runner</text>
+  <text x="56" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">overlay or local)</text>
+  <rect x="260" y="88" width="212" height="354" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.2"/>
+  <text x="274" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1d4ed8">2. WARM POD (POOL A)</text>
+  <rect x="272" y="118" width="188" height="56" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="284" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Build / Test Step</text>
+  <text x="284" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">Isolated step workdir</text>
+  <rect x="272" y="182" width="188" height="66" rx="5" fill="#eff6ff" stroke="#2563eb" stroke-width="1.4"/>
+  <text x="284" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1d4ed8">Pod + L1 CAS + Cache</text>
+  <text x="284" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Pod emptyDir L1 blobs</text>
+  <text x="284" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">ToolchainCacheLayout</text>
+  <rect x="272" y="256" width="188" height="66" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="284" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Shared Node Kernel</text>
+  <text x="284" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Container namespaces</text>
+  <text x="284" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">(shared Linux kernel)</text>
+  <rect x="272" y="332" width="188" height="96" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="284" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Latency &amp; Best Fit</text>
+  <text x="284" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">4.4 ms L1 delta sync</text>
+  <text x="284" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">99.97% blob reuse;</text>
+  <text x="284" y="396" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">trusted cluster builds</text>
+  <text x="284" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">(--runner cluster)</text>
+  <rect x="488" y="88" width="212" height="354" rx="6" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.2"/>
+  <text x="502" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#5b21b6">3. HARDWARE MICROVM</text>
+  <rect x="500" y="118" width="188" height="56" rx="5" fill="#ffffff" stroke="#6d28d9" stroke-width="1.4"/>
+  <text x="512" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">Single-Use Build Step</text>
+  <text x="512" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#5b21b6">Destroyed after 1 step</text>
+  <rect x="500" y="182" width="188" height="66" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
+  <text x="512" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">Dedicated Guest Kernel</text>
+  <text x="512" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Isolated Linux kernel</text>
+  <text x="512" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">No host/node kernel share</text>
+  <rect x="500" y="256" width="188" height="66" rx="5" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.4"/>
+  <text x="512" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">KVM MicroVM Layer</text>
+  <text x="512" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Firecracker (AF_VSOCK) or</text>
+  <text x="512" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Kata Cloud Hypervisor</text>
+  <rect x="500" y="332" width="188" height="96" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="512" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Latency &amp; Best Fit</text>
+  <text x="512" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0f172a">~53 ms E2E (4.4/23.6 ms)</text>
+  <text x="512" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Untrusted fork PRs,</text>
+  <text x="512" y="396" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">HIGH risk &amp; release</text>
+  <text x="512" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">(firecracker / Pool B)</text>
+  <rect x="716" y="88" width="212" height="354" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+  <text x="730" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#334155">4. CLOUD EPHEMERAL VM</text>
+  <rect x="728" y="118" width="188" height="56" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="740" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Full Job (Cold Run)</text>
+  <text x="740" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">No AST or 0 ms skip</text>
+  <rect x="728" y="182" width="188" height="66" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4"/>
+  <text x="740" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b91c1c">Full OS + Cold Tax</text>
+  <text x="740" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">VM boot + git checkout</text>
+  <text x="740" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">+ actions/cache unpack</text>
+  <rect x="728" y="256" width="188" height="66" rx="5" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+  <text x="740" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#334155">Cloud Hypervisor</text>
+  <text x="740" y="292" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Dedicated VM per job</text>
+  <text x="740" y="306" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">(~28 vCPUs for 7 jobs)</text>
+  <rect x="728" y="332" width="188" height="96" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="740" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Latency &amp; Best Fit</text>
+  <text x="740" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b91c1c">10–22 s fixed tax / job</text>
+  <text x="740" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">87–96% overhead on</text>
+  <text x="740" y="396" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">warm Go builds; slow</text>
+  <text x="740" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">for AI agent loops</text>
+  <line x1="32" y1="458" x2="928" y2="458" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="481" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Risk-tiered routing avoids paying a 10–22 s cloud VM tax on safe edits while keeping untrusted PRs inside a VM</text>
+  <text x="928" y="481" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">4.4–8.4 ms fast path | ~53 ms MicroVM</text>
+</svg>

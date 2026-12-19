@@ -1,0 +1,112 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="524" viewBox="0 0 960 524" role="img" aria-labelledby="title desc">
+  <title id="title">Why Speculative CI/CD — And How Sumex Implements Both Loops</title>
+  <desc id="desc">Two-band architecture diagram showing Loop 1 pre-commit patch speculation (CLI and MCP submit_patch into VirtualWorkspace, sumex-dsl, AST CAS, PolicyEngine, and distilled proof before Git commit) and Loop 2 SpeculativeMergeQueue optimistic concurrency control contrasting O(N*T) serial queues with O(T + log N) stacked batches, distinguishing v0.2.0 shipped state machine from #67 stacked merge execution.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0369a1"/>
+    </marker>
+    <marker id="arrow-poola" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#15803d"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <rect width="960" height="524" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Why Speculative CI/CD — And How Sumex Implements Both Loops</text>
+  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Loop 1 verifies uncommitted patches in VirtualWorkspace (v0.2.0); Loop 2 tracks OCC merge lanes (v0.2.0 + #67)</text>
+  <line x1="32" y1="74" x2="928" y2="74" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="32" y="86" width="896" height="174" rx="6" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.2"/>
+  <text x="46" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0369a1">LOOP 1 · PRE-COMMIT &amp; MCP PATCH SPECULATION (SHIPPED IN v0.2.0 — ZERO GIT COMMITS)</text>
+  <rect x="48" y="116" width="196" height="130" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4"/>
+  <text x="60" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b91c1c">Reactive CI (Old Loop)</text>
+  <text x="60" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Commit -&gt; push -&gt; wait -&gt;</text>
+  <text x="60" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">fail -&gt; push &#x27;fixup&#x27; commit</text>
+  <text x="60" y="184" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">Git history &amp; agent context</text>
+  <text x="60" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">polluted before green check</text>
+  <text x="60" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b91c1c">Slow per-turn feedback</text>
+  <line x1="256" y1="118" x2="256" y2="244" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5 3"/>
+  <rect x="268" y="116" width="194" height="130" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="280" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">1. Patch Input</text>
+  <rect x="400" y="123" width="52" height="18" rx="3" fill="#0369a1"/>
+  <text x="426.0" y="135.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">v0.2.0</text>
+  <text x="280" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">CLI: sumex run / watch</text>
+  <text x="280" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">MCP: submit_patch</text>
+  <text x="280" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">unified_diff + extra_files</text>
+  <text x="280" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#15803d">No commit, branch, or push</text>
+  <text x="280" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">1 MiB/file | 2 MiB max</text>
+  <path d="M 462 181 L 482 181" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <rect x="482" y="116" width="210" height="130" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="494" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">2. VirtualWorkspace</text>
+  <rect x="643" y="123" width="39" height="18" rx="3" fill="#0d9488"/>
+  <text x="662.5" y="135.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">CORE</text>
+  <text x="494" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">git archive &lt;base&gt;^{tree}</text>
+  <text x="494" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">git apply + cap-std files</text>
+  <text x="494" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0f766e">oxc/rquickjs DAG + AST CAS</text>
+  <text x="494" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">PolicyEngine pre/post gates</text>
+  <text x="494" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Host working tree untouched</text>
+  <path d="M 692 181 L 712 181" fill="none" stroke="#15803d" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <rect x="712" y="116" width="200" height="130" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
+  <text x="724" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">3. Proven Verdict</text>
+  <rect x="869" y="123" width="33" height="18" rx="3" fill="#15803d"/>
+  <text x="885.5" y="135.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">OUT</text>
+  <text x="724" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Compact JSON diagnostics</text>
+  <text x="724" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">SecretVault [REDACTED]</text>
+  <text x="724" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">Unsigned SLSA v1.0 + Audit</text>
+  <text x="724" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#15803d">Green -&gt; commit clean tree</text>
+  <text x="724" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">Red -&gt; edit diff &amp; rerun</text>
+  <rect x="32" y="274" width="896" height="198" rx="6" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.2"/>
+  <text x="46" y="294" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#5b21b6">LOOP 2 · OCC SPECULATIVE MERGE QUEUE (speculative_queue: true — PHASED v0.2.0 / #67)</text>
+  <rect x="48" y="304" width="252" height="154" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="60" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">Why OCC: Serial vs. Parallel</text>
+  <text x="60" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#b45309">Serial Queue: O(N * T)</text>
+  <text x="60" y="356" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">P1 -&gt; merge -&gt; rebase P2 -&gt; P2...</text>
+  <text x="60" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#5b21b6">OCC Lane (same repo + base):</text>
+  <text x="60" y="388" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#5b21b6">[P1], [P1+P2], [P1+P2+P3]</text>
+  <text x="60" y="404" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Run concurrently if paths don&#x27;t</text>
+  <text x="60" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">conflict -&gt; wall time O(T + log N)</text>
+  <text x="60" y="436" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Fail at P2: prune P2, keep P1+P3</text>
+  <path d="M 300 381 L 324 381" fill="none" stroke="#6d28d9" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+  <rect x="324" y="304" width="302" height="154" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
+  <text x="336" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">Queue State Machine</text>
+  <rect x="513" y="311" width="103" height="18" rx="3" fill="#15803d"/>
+  <text x="564.5" y="323.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">v0.2.0 SHIPPED</text>
+  <text x="336" y="340" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">crates/sumex-core/src/merge_queue.rs</text>
+  <text x="336" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">- (repo_id, base_commit) FIFO lanes</text>
+  <text x="336" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">- Deduplicates active submissions</text>
+  <text x="336" y="388" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">- plan_speculative_batches()</text>
+  <text x="336" y="404" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">- has_path_conflict() batch slicing</text>
+  <text x="336" y="420" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">- report_outcome() + passed_ready</text>
+  <text x="336" y="436" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">- Exposed via GET /queue</text>
+  <path d="M 626 381 L 650 381" fill="none" stroke="#d97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+  <rect x="650" y="304" width="262" height="154" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="662" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Engine &amp; Auto-Merge</text>
+  <rect x="818" y="311" width="84" height="18" rx="3" fill="#d97706"/>
+  <text x="860.0" y="323.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">v0.2 -&gt; #67</text>
+  <text x="662" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">v0.2.0 SumexEngine (engine.rs):</text>
+  <text x="662" y="356" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">  Runs each PR on its own base;</text>
+  <text x="662" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">  tracks queue state on GET /queue</text>
+  <text x="662" y="388" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#b45309">Tracked in #67 (v0.3.0):</text>
+  <text x="662" y="404" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">  + Stacked [P1+P2] tree compose</text>
+  <text x="662" y="420" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">  + Auto re-speculate after fail</text>
+  <text x="662" y="436" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">  + Opt-in Git/GitHub merge</text>
+  <line x1="32" y1="486" x2="928" y2="486" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="509" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Loop 1 avoids Git/agent rework before commit; Loop 2 scales multi-PR merge validation via OCC</text>
+  <text x="928" y="509" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">Loop 1: v0.2.0 | Loop 2: State Machine v0.2.0 / Stacked #67</text>
+</svg>
