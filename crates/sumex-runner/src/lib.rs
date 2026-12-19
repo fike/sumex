@@ -530,9 +530,7 @@ pub struct EnvLocalRunner {
     cargo_slots: Arc<CargoTargetSlotAllocator>,
 }
 
-pub(crate) fn has_windows_drive_prefix(raw: &str) -> bool {
-    matches!(raw.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
-}
+pub(crate) use sumex_diff::has_windows_drive_prefix;
 
 /// Validates that `raw_workdir` is relative and resolves inside canonical `workspace_root` to an existing directory.
 pub fn resolve_contained_workdir(

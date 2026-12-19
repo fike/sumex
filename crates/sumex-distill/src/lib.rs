@@ -1281,9 +1281,7 @@ fn strip_file_scheme(raw: &str) -> (&str, bool) {
     }
 }
 
-fn has_windows_drive_prefix(raw: &str) -> bool {
-    matches!(raw.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
-}
+use sumex_diff::has_windows_drive_prefix;
 
 fn normalize_sarif_uri(
     raw: &str,

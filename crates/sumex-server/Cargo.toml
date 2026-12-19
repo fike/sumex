@@ -51,6 +51,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sumex-core.workspace = true
+sumex-diff.workspace = true
 sumex-distill.workspace = true
 sumex-dsl.workspace = true
 sumex-policy.workspace = true

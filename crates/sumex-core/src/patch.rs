@@ -1053,55 +1053,9 @@ impl VirtualWorkspace {
     }
 }
 
-fn visit_diff_header_lines(diff: &str, mut f: impl FnMut(&str, bool) -> std::ops::ControlFlow<()>) {
-    let mut old_rem = 0usize;
-    let mut new_rem = 0usize;
-
-    for raw_line in diff.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if old_rem > 0 || new_rem > 0 {
-            if line.starts_with("diff --git ") {
-                old_rem = 0;
-                new_rem = 0;
-            } else if let Some((o, n)) = parse_hunk_header(line) {
-                old_rem = o;
-                new_rem = n;
-                if f(line, true).is_break() {
-                    break;
-                }
-                continue;
-            } else if line.starts_with('+') {
-                new_rem = new_rem.saturating_sub(1);
-                continue;
-            } else if line.starts_with('-') {
-                old_rem = old_rem.saturating_sub(1);
-                continue;
-            } else if line.starts_with(' ') || line.is_empty() {
-                old_rem = old_rem.saturating_sub(1);
-                new_rem = new_rem.saturating_sub(1);
-                continue;
-            } else if line.starts_with('\\') {
-                continue;
-            } else {
-                old_rem = 0;
-                new_rem = 0;
-            }
-        }
-
-        if let Some((o, n)) = parse_hunk_header(line) {
-            old_rem = o;
-            new_rem = n;
-            if f(line, true).is_break() {
-                break;
-            }
-            continue;
-        }
-
-        if f(line, false).is_break() {
-            break;
-        }
-    }
-}
+use sumex_diff::{
+    parse_diff_git_paths, parse_diff_header_path, strip_p1_prefix, visit_diff_header_lines,
+};
 
 /// Returns `true` if `diff` contains a `GIT binary patch` header outside `@@ ... @@` hunk bodies.
 pub fn contains_git_binary_patch(diff: &str) -> bool {
@@ -1165,148 +1119,6 @@ fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
         std::ops::ControlFlow::Continue(())
     });
     paths
-}
-
-fn parse_c_quoted_token(input: &str) -> Option<(String, &str)> {
-    let rest = input.strip_prefix('"')?;
-    let mut out = Vec::new();
-    let mut iter = rest.bytes().enumerate().peekable();
-    while let Some((idx, b)) = iter.next() {
-        match b {
-            b'"' => {
-                return rest
-                    .get(idx + 1..)
-                    .map(|tail| (String::from_utf8_lossy(&out).into_owned(), tail));
-            }
-            b'\\' => {
-                let (_, esc) = iter.next()?;
-                match esc {
-                    b'a' => out.push(0x07),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0c),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'v' => out.push(0x0b),
-                    b'\\' => out.push(b'\\'),
-                    b'"' => out.push(b'"'),
-                    b'0'..=b'7' => {
-                        let mut val = esc - b'0';
-                        for _ in 0..2 {
-                            if let Some(&(_, d @ b'0'..=b'7')) = iter.peek() {
-                                val = val.wrapping_mul(8).wrapping_add(d - b'0');
-                                iter.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push(val);
-                    }
-                    other => out.push(other),
-                }
-            }
-            b => out.push(b),
-        }
-    }
-    None
-}
-
-fn parse_diff_header_path(raw: &str) -> String {
-    let trimmed = raw.trim_end_matches('\r');
-    if let Some((decoded, _)) = parse_c_quoted_token(trimmed) {
-        decoded
-    } else {
-        trimmed
-            .split('\t')
-            .next()
-            .unwrap_or(trimmed)
-            .trim()
-            .to_string()
-    }
-}
-
-fn strip_p1_prefix(path: &str) -> Option<&str> {
-    if path == "/dev/null" {
-        return None;
-    }
-    let stripped = match path.split_once('/') {
-        Some((_, rest)) => rest,
-        None => path,
-    };
-    if stripped.is_empty() {
-        None
-    } else {
-        Some(stripped)
-    }
-}
-
-fn push_unique_p1_pair(out: &mut Vec<String>, left: &str, right: &str) {
-    if let Some(lp) = strip_p1_prefix(left) {
-        out.push(lp.to_string());
-    }
-    if let Some(rp) = strip_p1_prefix(right)
-        && !out.iter().any(|existing| existing == rp)
-    {
-        out.push(rp.to_string());
-    }
-}
-
-fn parse_diff_git_paths(rest: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let rest = rest.trim_end_matches('\r');
-    if let Some((left, after)) = parse_c_quoted_token(rest) {
-        let right = parse_diff_header_path(after.trim_start());
-        push_unique_p1_pair(&mut out, &left, &right);
-        return out;
-    }
-    if let Some((left_raw, _)) = rest.split_once(" \"") {
-        let right_raw = rest.get(left_raw.len() + 1..).unwrap_or_default();
-        let left = parse_diff_header_path(left_raw);
-        let right = parse_diff_header_path(right_raw);
-        push_unique_p1_pair(&mut out, &left, &right);
-        return out;
-    }
-    for (idx, _) in rest.match_indices(' ') {
-        let l = rest.get(..idx).unwrap_or_default();
-        let Some(r) = rest.get(idx..).and_then(|s| s.strip_prefix(' ')) else {
-            continue;
-        };
-        if let (Some(lp), Some(rp)) = (strip_p1_prefix(l), strip_p1_prefix(r))
-            && lp == rp
-        {
-            out.push(lp.to_string());
-            return out;
-        }
-    }
-    if let Some((l, r)) = rest.split_once(' ')
-        && !r.contains(' ')
-    {
-        push_unique_p1_pair(&mut out, l, r);
-    }
-    out
-}
-
-fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
-    let header = line.strip_prefix("@@ ")?.split(" @@").next()?;
-    let mut parts = header.split_whitespace();
-    let old_tok = parts.next()?.strip_prefix('-')?;
-    let new_tok = parts.next()?.strip_prefix('+')?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let parse_count = |tok: &str| -> Option<usize> {
-        match tok.split_once(',') {
-            Some((start, count)) => {
-                start.parse::<usize>().ok()?;
-                count.parse::<usize>().ok()
-            }
-            None => {
-                tok.parse::<usize>().ok()?;
-                Some(1)
-            }
-        }
-    };
-    Some((parse_count(old_tok)?, parse_count(new_tok)?))
 }
 
 fn build_globset(input_globs: &[String]) -> Result<globset::GlobSet, PatchError> {
@@ -2624,6 +2436,7 @@ mod tests {
         assert!(!edge_paths.contains(&String::new()));
 
         // Direct checks for C-quoting, diff --git variations, and hunk header validation
+        use sumex_diff::{parse_c_quoted_token, parse_hunk_header};
         assert_eq!(
             parse_c_quoted_token(r#""" tail"#),
             Some(("".to_string(), " tail"))
@@ -2632,6 +2445,7 @@ mod tests {
             parse_c_quoted_token(r#""a\a\b\f\n\r\t\v\\\"\7\q" tail"#),
             Some(("a\x07\x08\x0c\n\r\t\x0b\\\"\x07q".to_string(), " tail"))
         );
+        assert_eq!(parse_c_quoted_token(r#""\400""#), None);
         assert_eq!(parse_c_quoted_token("plain"), None);
         assert_eq!(parse_c_quoted_token("\"unterminated"), None);
         assert_eq!(parse_c_quoted_token("\"trailing\\"), None);
@@ -2645,8 +2459,15 @@ mod tests {
             vec!["left.rs".to_string(), "right space.rs".to_string()]
         );
         assert_eq!(
+            parse_diff_git_paths(r#"a/my "q" f.rs "b/.sumex/pipeline.ts""#),
+            vec![
+                "my \"q\" f.rs".to_string(),
+                ".sumex/pipeline.ts".to_string()
+            ]
+        );
+        assert_eq!(
             parse_diff_git_paths("a/old name.rs b/new name.rs"),
-            Vec::<String>::new()
+            vec!["old name.rs".to_string(), "new name.rs".to_string()]
         );
         assert_eq!(parse_hunk_header("@@ -1 +1 @@"), Some((1, 1)));
         assert_eq!(parse_hunk_header("@@ -0,0 +0,0 @@"), Some((0, 0)));

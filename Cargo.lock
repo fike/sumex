@@ -4495,6 +4495,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
+ "sumex-diff",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4504,6 +4505,10 @@ dependencies = [
  "tree-sitter-typescript",
  "walkdir",
 ]
+
+[[package]]
+name = "sumex-diff"
+version = "0.2.0"
 
 [[package]]
 name = "sumex-distill"
@@ -4516,6 +4521,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sumex-core",
+ "sumex-diff",
  "tempfile",
  "tokio",
 ]
@@ -4542,12 +4548,14 @@ dependencies = [
 name = "sumex-policy"
 version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "hex",
  "proptest",
  "regex",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "sumex-diff",
  "zeroize",
 ]
 
@@ -4561,6 +4569,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sumex-core",
+ "sumex-diff",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -4596,6 +4605,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sumex-core",
+ "sumex-diff",
  "sumex-distill",
  "sumex-dsl",
  "sumex-policy",

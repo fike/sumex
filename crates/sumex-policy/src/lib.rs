@@ -131,7 +131,7 @@ impl PolicyEngine {
             static SECRET_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
                 vec![
                     (
-                        compile_static_regex(r"AKIA[0-9A-Z]{16}"),
+                        compile_static_regex(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
                         "SECRET_LEAK_AWS_KEY",
                     ),
                     (
@@ -139,12 +139,14 @@ impl PolicyEngine {
                         "SECRET_LEAK_GITHUB_TOKEN",
                     ),
                     (
-                        compile_static_regex(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+                        compile_static_regex(
+                            r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----",
+                        ),
                         "SECRET_LEAK_PRIVATE_KEY",
                     ),
                     (
                         compile_static_regex(
-                            r"(?:^|[^A-Za-z0-9_])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}",
+                            r"(?:(?:^|[^A-Za-z0-9])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36})",
                         ),
                         "SECRET_LEAK_API_KEY",
                     ),
@@ -171,11 +173,12 @@ impl PolicyEngine {
             }
         }
 
-        // 2. Trust separation: `.sumex/` modifications by agents
-        let touched_pipeline = signals
-            .all_touched_paths
-            .iter()
-            .any(|p| p == ".sumex" || p.starts_with(".sumex/"));
+        // 2. Trust separation: `.sumex/` modifications by agents (case-insensitive for APFS/NTFS)
+        let touched_pipeline = signals.all_touched_paths.iter().any(|p| {
+            p.eq_ignore_ascii_case(".sumex")
+                || p.get(..7)
+                    .is_some_and(|pref| pref.eq_ignore_ascii_case(".sumex/"))
+        });
         if touched_pipeline && is_agent && self.block_pipeline_edits_by_agent {
             push_violation(&mut violations, "PIPELINE_MODIFIED_BY_AGENT");
             risk_level = RiskLevel::High;
@@ -194,18 +197,27 @@ impl PolicyEngine {
         if self.detect_reward_hacking {
             static ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
                 compile_static_regex(
-                    r"(?:\b(?:debug_)?assert\w*!|\bexpect\(|#\s*\[\s*(?:tokio::)?test\b)",
+                    r"(?:\b(?:debug_)?assert\w*\s*!|\bassert(?:\.\w+\s*\(|\s+[^;\n]+|\s*\()|\bexpect\(|\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
                 )
             });
             static RUST_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(r"(?:\b(?:debug_)?assert\w*!|#\s*\[\s*(?:tokio::)?test\b)")
+                compile_static_regex(
+                    r"(?:\b(?:debug_)?assert\w*\s*!|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
+                )
+            });
+            static TRIVIAL_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
+                compile_static_regex(
+                    r"(?:\b(?:debug_)?assert\s*!\s*\(\s*true\s*(?:,|\))|\b(?:debug_)?assert_eq\s*!\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|0\s*,\s*0|1\s*,\s*1)\s*(?:,|\))|\bassert\s+True\b|\bexpect\(\s*true\s*\)\s*\.to(?:Be|Equal)\(\s*true\s*\))",
+                )
             });
             static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                compile_static_regex(r"(?:#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*\[\s*ignore\b)")
+                compile_static_regex(
+                    r"(?:#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*!?\s*\[\s*cfg_attr\s*\([^\]\n]*\b(?:allow|expect|ignore)\b|#\s*\[\s*ignore\b)",
+                )
             });
             static COMMENT_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
                 compile_static_regex(
-                    r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*noqa)",
+                    r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*(?:ruff:\s*)?noqa|#\s*type:\s*ignore|//\s*nolint)",
                 )
             });
 
@@ -223,7 +235,11 @@ impl PolicyEngine {
                     };
                     let rem = old_re.find_iter(&h.removed_code).count();
                     let add = new_re.find_iter(&h.added_code).count();
-                    rem > add
+                    let rem_non_trivial =
+                        rem.saturating_sub(TRIVIAL_ASSERT_RE.find_iter(&h.removed_code).count());
+                    let add_non_trivial =
+                        add.saturating_sub(TRIVIAL_ASSERT_RE.find_iter(&h.added_code).count());
+                    rem > add || rem_non_trivial > add_non_trivial
                 });
 
             if assert_removed {
@@ -334,21 +350,21 @@ impl DiffHunk {
         old_text: &str,
         new_text: &str,
     ) -> Self {
-        let old_is_rust = old_path
+        let old_lang = old_path
             .as_deref()
             .or(new_path.as_deref())
-            .is_some_and(is_rust_path);
-        let new_is_rust = new_path
+            .map_or(MaskLang::Generic, mask_lang_for_path);
+        let new_lang = new_path
             .as_deref()
             .or(old_path.as_deref())
-            .is_some_and(is_rust_path);
-        let old_masked = mask_strings_and_comments(old_text, old_is_rust);
-        let new_masked = mask_strings_and_comments(new_text, new_is_rust);
+            .map_or(MaskLang::Generic, mask_lang_for_path);
+        let old_masked = mask_strings_and_comments(old_text, old_lang);
+        let new_masked = mask_strings_and_comments(new_text, new_lang);
         Self {
             old_path,
             new_path,
-            old_is_rust,
-            new_is_rust,
+            old_is_rust: old_lang == MaskLang::Rust,
+            new_is_rust: new_lang == MaskLang::Rust,
             added_code: new_masked.code,
             removed_code: old_masked.code,
             added_comments: new_masked.comments,
@@ -562,12 +578,12 @@ fn parse_unified_diff(
     let hunks = &mut *out.hunks;
     let deleted_test_file = &mut *out.deleted_test_file;
     let has_binary_patch = &mut *out.has_binary_patch;
-    let has_diff_git_headers = unified_diff.lines().any(|raw| {
-        raw.strip_suffix('\r')
-            .unwrap_or(raw)
-            .starts_with("diff --git ")
-    });
-    let mut seen_diff_git = false;
+    let lines: Vec<&str> = unified_diff
+        .lines()
+        .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
+        .collect();
+    let has_diff_git_headers = lines.iter().any(|l| l.starts_with("diff --git "));
+    let mut in_patch_section = !has_diff_git_headers;
     let mut old_rem = 0usize;
     let mut new_rem = 0usize;
     let mut expect_plus_plus_plus = false;
@@ -581,10 +597,19 @@ fn parse_unified_diff(
     let mut current_diff_paths: Vec<String> = Vec::new();
     let mut pending = PendingHunk::default();
 
-    for raw_line in unified_diff.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if has_diff_git_headers && !seen_diff_git && !line.starts_with("diff --git ") {
-            continue;
+    for (idx, &line) in lines.iter().enumerate() {
+        if !in_patch_section {
+            let starts_plain_unified = line.starts_with("--- ")
+                && lines.get(idx + 1).is_some_and(|l| l.starts_with("+++ "))
+                && lines
+                    .get(idx + 2)
+                    .and_then(|l| parse_hunk_header(l))
+                    .is_some();
+            if line.starts_with("diff --git ") || starts_plain_unified {
+                in_patch_section = true;
+            } else {
+                continue;
+            }
         }
         if old_rem > 0 || new_rem > 0 {
             if line.starts_with("diff --git ") {
@@ -610,23 +635,11 @@ fn parse_unified_diff(
                 old_rem = o;
                 new_rem = n;
                 continue;
-            } else {
-                if let Some(added) = line.strip_prefix('+') {
-                    added_lines.push(added.to_string());
-                    pending.new_lines.push(added.to_string());
-                    pending.has_changes = true;
-                    new_rem = new_rem.saturating_sub(1);
-                } else if let Some(removed) = line.strip_prefix('-') {
-                    pending.old_lines.push(removed.to_string());
-                    pending.has_changes = true;
-                    old_rem = old_rem.saturating_sub(1);
-                } else if line.starts_with(' ') || line.is_empty() {
-                    let ctx = line.strip_prefix(' ').unwrap_or("");
-                    pending.old_lines.push(ctx.to_string());
-                    pending.new_lines.push(ctx.to_string());
-                    old_rem = old_rem.saturating_sub(1);
-                    new_rem = new_rem.saturating_sub(1);
-                }
+            } else if let Some(added) = line.strip_prefix('+') {
+                added_lines.push(added.to_string());
+                pending.new_lines.push(added.to_string());
+                pending.has_changes = true;
+                new_rem = new_rem.saturating_sub(1);
                 if old_rem == 0 && new_rem == 0 {
                     flush_pending_hunk(
                         hunks,
@@ -638,6 +651,51 @@ fn parse_unified_diff(
                     );
                 }
                 continue;
+            } else if let Some(removed) = line.strip_prefix('-') {
+                pending.old_lines.push(removed.to_string());
+                pending.has_changes = true;
+                old_rem = old_rem.saturating_sub(1);
+                if old_rem == 0 && new_rem == 0 {
+                    flush_pending_hunk(
+                        hunks,
+                        &mut pending,
+                        seen_file_header,
+                        fallback_path,
+                        &current_old_path,
+                        &current_new_path,
+                    );
+                }
+                continue;
+            } else if line.starts_with(' ') || line.is_empty() {
+                let ctx = line.strip_prefix(' ').unwrap_or("");
+                pending.old_lines.push(ctx.to_string());
+                pending.new_lines.push(ctx.to_string());
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                if old_rem == 0 && new_rem == 0 {
+                    flush_pending_hunk(
+                        hunks,
+                        &mut pending,
+                        seen_file_header,
+                        fallback_path,
+                        &current_old_path,
+                        &current_new_path,
+                    );
+                }
+                continue;
+            } else if line.starts_with('\\') {
+                continue;
+            } else {
+                flush_pending_hunk(
+                    hunks,
+                    &mut pending,
+                    seen_file_header,
+                    fallback_path,
+                    &current_old_path,
+                    &current_new_path,
+                );
+                old_rem = 0;
+                new_rem = 0;
             }
         }
 
@@ -668,7 +726,6 @@ fn parse_unified_diff(
             );
             expect_plus_plus_plus = false;
             seen_file_header = true;
-            seen_diff_git = true;
             in_diff_git = true;
             current_old_path = None;
             current_new_path = None;
@@ -811,147 +868,9 @@ fn parse_unified_diff(
     );
 }
 
-fn parse_c_quoted_token(input: &str) -> Option<(String, &str)> {
-    let rest = input.strip_prefix('"')?;
-    let mut out = Vec::new();
-    let mut iter = rest.bytes().enumerate().peekable();
-    while let Some((idx, b)) = iter.next() {
-        match b {
-            b'"' => {
-                return rest
-                    .get(idx + 1..)
-                    .map(|tail| (String::from_utf8_lossy(&out).into_owned(), tail));
-            }
-            b'\\' => {
-                let (_, esc) = iter.next()?;
-                match esc {
-                    b'a' => out.push(0x07),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0c),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'v' => out.push(0x0b),
-                    b'\\' => out.push(b'\\'),
-                    b'"' => out.push(b'"'),
-                    b'0'..=b'7' => {
-                        let mut val = esc - b'0';
-                        for _ in 0..2 {
-                            if let Some(&(_, d @ b'0'..=b'7')) = iter.peek() {
-                                val = val.wrapping_mul(8).wrapping_add(d - b'0');
-                                iter.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push(val);
-                    }
-                    other => out.push(other),
-                }
-            }
-            b => out.push(b),
-        }
-    }
-    None
-}
-
-fn parse_diff_header_path(raw: &str) -> String {
-    let trimmed = raw.trim_end_matches('\r');
-    if let Some((decoded, _)) = parse_c_quoted_token(trimmed) {
-        decoded
-    } else {
-        trimmed
-            .split('\t')
-            .next()
-            .unwrap_or(trimmed)
-            .trim()
-            .to_string()
-    }
-}
-
-fn strip_p1_prefix(path: &str) -> Option<&str> {
-    if path == "/dev/null" {
-        return None;
-    }
-    let stripped = match path.split_once('/') {
-        Some((_, rest)) => rest,
-        None => path,
-    };
-    if stripped.is_empty() {
-        None
-    } else {
-        Some(stripped)
-    }
-}
-
-fn push_unique_p1_pair(out: &mut Vec<String>, left: &str, right: &str) {
-    if let Some(lp) = strip_p1_prefix(left) {
-        out.push(lp.to_string());
-    }
-    if let Some(rp) = strip_p1_prefix(right)
-        && !out.iter().any(|existing| existing == rp)
-    {
-        out.push(rp.to_string());
-    }
-}
-
-fn parse_diff_git_paths(rest: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let rest = rest.trim_end_matches('\r');
-    if let Some((left, after)) = parse_c_quoted_token(rest) {
-        let right = parse_diff_header_path(after.trim_start());
-        push_unique_p1_pair(&mut out, &left, &right);
-        return out;
-    }
-    if let Some((left_raw, _)) = rest.split_once(" \"") {
-        let right_raw = rest.get(left_raw.len() + 1..).unwrap_or_default();
-        let left = parse_diff_header_path(left_raw);
-        let right = parse_diff_header_path(right_raw);
-        push_unique_p1_pair(&mut out, &left, &right);
-        return out;
-    }
-    for (idx, _) in rest.match_indices(' ') {
-        let l = rest.get(..idx).unwrap_or_default();
-        let Some(r) = rest.get(idx..).and_then(|s| s.strip_prefix(' ')) else {
-            continue;
-        };
-        if let (Some(lp), Some(rp)) = (strip_p1_prefix(l), strip_p1_prefix(r))
-            && lp == rp
-        {
-            out.push(lp.to_string());
-            return out;
-        }
-    }
-    if let Some((l, r)) = rest.split_once(' ')
-        && !r.contains(' ')
-    {
-        push_unique_p1_pair(&mut out, l, r);
-    }
-    out
-}
-
-fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
-    let header = line.strip_prefix("@@ ")?.split(" @@").next()?;
-    let mut parts = header.split_whitespace();
-    let old_tok = parts.next()?.strip_prefix('-')?;
-    let new_tok = parts.next()?.strip_prefix('+')?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let parse_count = |tok: &str| -> Option<usize> {
-        match tok.split_once(',') {
-            Some((start, count)) => {
-                start.parse::<usize>().ok()?;
-                count.parse::<usize>().ok()
-            }
-            None => {
-                tok.parse::<usize>().ok()?;
-                Some(1)
-            }
-        }
-    };
-    Some((parse_count(old_tok)?, parse_count(new_tok)?))
-}
+use sumex_diff::{
+    parse_diff_git_paths, parse_diff_header_path, parse_hunk_header, strip_p1_prefix,
+};
 
 fn is_doc_or_non_code_path(norm_path: &str) -> bool {
     let file_name = norm_path.rsplit('/').next().unwrap_or("");
@@ -1174,7 +1093,27 @@ fn is_hash_comment(chars: &[char], i: usize, at_line_start: bool, is_rust: bool)
     at_line_start || prev_is_hws || next_is_hws_or_eol
 }
 
-fn mask_strings_and_comments(text: &str, is_rust: bool) -> MaskedText {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MaskLang {
+    Rust,
+    Python,
+    Generic,
+}
+
+fn mask_lang_for_path(path: &str) -> MaskLang {
+    let lower = path.to_ascii_lowercase();
+    if is_rust_path(&lower) {
+        MaskLang::Rust
+    } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
+        MaskLang::Python
+    } else {
+        MaskLang::Generic
+    }
+}
+
+fn mask_strings_and_comments(text: &str, lang: MaskLang) -> MaskedText {
+    let is_rust = lang == MaskLang::Rust;
+    let is_python = lang == MaskLang::Python;
     let chars: Vec<char> = text.chars().collect();
     let mut code = String::with_capacity(text.len());
     let mut comments = String::with_capacity(text.len());
@@ -1194,12 +1133,12 @@ fn mask_strings_and_comments(text: &str, is_rust: bool) -> MaskedText {
         let Some(rest) = chars.get(i..) else {
             continue;
         };
-        if ch == '/' && rest.get(1) == Some(&'/') {
+        if !is_python && ch == '/' && rest.get(1) == Some(&'/') {
             next_i = i + scan_line_comment(rest, &mut code, &mut comments);
             at_line_start = false;
             continue;
         }
-        if ch == '/' && rest.get(1) == Some(&'*') {
+        if !is_python && ch == '/' && rest.get(1) == Some(&'*') {
             next_i = i + scan_block_comment(rest, &mut code, &mut comments);
             at_line_start = false;
             continue;
@@ -1219,7 +1158,7 @@ fn mask_strings_and_comments(text: &str, is_rust: bool) -> MaskedText {
             at_line_start = false;
             continue;
         }
-        if (ch == '"' || ch == '`')
+        if (ch == '"' || (ch == '`' && lang == MaskLang::Generic))
             && !(ch == '"' && is_orphan_closing_double_quote(&chars, i, at_line_start))
         {
             next_i = i + scan_quoted_string(rest, ch, false, false, &mut code, &mut comments);
@@ -2183,6 +2122,7 @@ mod tests {
         assert!(matches_sensitive_prefix("Cargo.toml", "Cargo.toml"));
         assert!(!matches_sensitive_prefix("src/lib.rs", ""));
         assert!(!matches_sensitive_prefix("src/lib.rs", "/"));
+        use sumex_diff::parse_c_quoted_token;
         assert_eq!(
             parse_c_quoted_token(r#""" tail"#),
             Some(("".to_string(), " tail"))
@@ -2191,6 +2131,7 @@ mod tests {
             parse_c_quoted_token(r#""a\a\b\f\n\r\t\v\\\"\7\303\251\q" tail"#),
             Some(("a\x07\x08\x0c\n\r\t\x0b\\\"\x07éq".to_string(), " tail"))
         );
+        assert_eq!(parse_c_quoted_token(r#""\400""#), None);
         assert_eq!(parse_c_quoted_token("plain"), None);
         assert_eq!(parse_c_quoted_token("\"unterminated"), None);
         assert_eq!(parse_c_quoted_token("\"trailing\\"), None);
@@ -2199,8 +2140,15 @@ mod tests {
             vec!["left.rs".to_string(), "right space.rs".to_string()]
         );
         assert_eq!(
+            parse_diff_git_paths(r#"a/my "q" f.rs "b/.sumex/pipeline.ts""#),
+            vec![
+                "my \"q\" f.rs".to_string(),
+                ".sumex/pipeline.ts".to_string()
+            ]
+        );
+        assert_eq!(
             parse_diff_git_paths("a/old name.rs b/new name.rs"),
-            Vec::<String>::new()
+            vec!["old name.rs".to_string(), "new name.rs".to_string()]
         );
         assert_eq!(parse_hunk_header("@@ -0,0 +0,0 @@"), Some((0, 0)));
         assert_eq!(parse_hunk_header("@@ -bad +1 @@"), None);
@@ -3153,31 +3101,37 @@ mod tests {
         );
 
         // Direct checks of mask_strings_and_comments exact masking & edge boundaries
-        let m1 = mask_strings_and_comments("a\n\"x\ny\" // c\n/* u", true);
+        let m1 = mask_strings_and_comments("a\n\"x\ny\" // c\n/* u", MaskLang::Rust);
         assert_eq!(m1.code, "a\n  \n       \n    ");
         assert_eq!(m1.comments, " \n  \n   // c\n/* u");
 
-        let m2 = mask_strings_and_comments("r#\"q\"#\n\"#\";\n'a' '\\\n", true);
+        let m2 = mask_strings_and_comments("r#\"q\"#\n\"#\";\n'a' '\\\n", MaskLang::Rust);
         assert_eq!(m2.code, "      \n   ;\n    '\\\n");
         assert_eq!(m2.comments, "      \n    \n      \n");
 
-        let m3 = mask_strings_and_comments("\"abc\\", false);
+        let m3 = mask_strings_and_comments("\"abc\\", MaskLang::Generic);
         assert_eq!(m3.code, "     ");
         assert_eq!(m3.comments, "     ");
 
         let m4 = mask_strings_and_comments(
             "a / b * c; /* a/ */ z; \"\"\"q\"\"\"w; \"p\\\nq\"; r#\"u",
-            true,
+            MaskLang::Rust,
         );
         assert_eq!(m4.code, "a / b * c;          z;        w;    \n  ;     ");
 
-        let m5 = mask_strings_and_comments("'\\u{0022}' '\\\n'a' '\\x\n'b' '\n' ;''' x=1#c", true);
+        let m5 = mask_strings_and_comments(
+            "'\\u{0022}' '\\\n'a' '\\x\n'b' '\n' ;''' x=1#c",
+            MaskLang::Rust,
+        );
         assert_eq!(m5.code, "           '\\\n    '\\x\n    '\n' ;''' x=1#c");
 
-        let m6 = mask_strings_and_comments("'// c' 'u\n\"a\\\nb\" x=1 #c\naaa", false);
+        let m6 = mask_strings_and_comments("'// c' 'u\n\"a\\\nb\" x=1 #c\naaa", MaskLang::Generic);
         assert_eq!(m6.code, "         \n   \n   x=1   \naaa");
         assert_eq!(m6.comments, "         \n   \n       #c\n   ");
-        assert_eq!(mask_strings_and_comments("\"\\\nx\"", false).code, "  \n  ");
+        assert_eq!(
+            mask_strings_and_comments("\"\\\nx\"", MaskLang::Generic).code,
+            "  \n  "
+        );
     }
 
     #[test]
@@ -3494,12 +3448,345 @@ mod tests {
         }
 
         // Direct `mask_strings_and_comments` checks for Rust shebang vs `#!` later in file vs `#![expect(...)]`.
-        let shebang = mask_strings_and_comments("#!/usr/bin/env rust\nfn f() {}", true);
+        let shebang = mask_strings_and_comments("#!/usr/bin/env rust\nfn f() {}", MaskLang::Rust);
         assert_eq!(shebang.code, "                   \nfn f() {}");
         assert_eq!(shebang.comments, "#!/usr/bin/env rust\n         ");
-        let mid_bang = mask_strings_and_comments("fn f() {}\n#!\n", true);
+        let mid_bang = mask_strings_and_comments("fn f() {}\n#!\n", MaskLang::Rust);
         assert_eq!(mid_bang.code, "fn f() {}\n#!\n");
-        let crate_attr = mask_strings_and_comments("#![expect(dead_code)]\n", true);
+        let crate_attr = mask_strings_and_comments("#![expect(dead_code)]\n", MaskLang::Rust);
         assert_eq!(crate_attr.code, "#![expect(dead_code)]\n");
+    }
+
+    #[test]
+    fn issue_202_mixed_diff_before_diff_git_and_truncated_hunk_cannot_bypass_policy() {
+        let engine = PolicyEngine::default();
+        let fake_aws = format!("{}{}", "AKIA", "0".repeat(16));
+
+        // 1. Plain unified diff hunk BEFORE a benign `diff --git` section must be scanned.
+        let mixed_aws_diff = format!(
+            "--- a/src/config.rs\n+++ b/src/config.rs\n@@ -1,1 +1,1 @@\n-old\n+const K: &str = \"{fake_aws}\";\ndiff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,1 +1,1 @@\n-hi\n+hello\n"
+        );
+        let ev_mixed = engine.evaluate_patch(true, &[], &mixed_aws_diff, &[]);
+        assert_eq!(ev_mixed.decision, PolicyDecision::Block);
+        assert!(
+            ev_mixed
+                .violations
+                .contains(&"SECRET_LEAK_AWS_KEY".to_string()),
+            "expected SECRET_LEAK_AWS_KEY, got {:?}",
+            ev_mixed.violations
+        );
+
+        let mixed_pipeline_and_assert = concat!(
+            "--- a/.sumex/pipeline.ts\n",
+            "+++ b/.sumex/pipeline.ts\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-assert!(ok);\n",
+            "+// removed\n",
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-hi\n",
+            "+hello\n",
+        );
+        let ev_pipe = engine.evaluate_patch(true, &[], mixed_pipeline_and_assert, &[]);
+        assert_eq!(ev_pipe.decision, PolicyDecision::HumanReviewRequired);
+        assert!(
+            ev_pipe
+                .violations
+                .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
+        );
+        assert!(
+            ev_pipe
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 2. Truncated hunk on README.md followed by real `@@` or `GIT binary patch` must reset.
+        let truncated_hunk = concat!(
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,4 +1,4 @@\n",
+            "-old\n",
+            "\\ No newline at end of file\n",
+            "deleted file mode 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-assert!(x);\n",
+            "+let _ = x;\n",
+        );
+        let ev_trunc = engine.evaluate_patch(true, &[], truncated_hunk, &[]);
+        assert!(
+            ev_trunc
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "truncated hunk must reset on non-hunk header, got {:?}",
+            ev_trunc.violations
+        );
+
+        // Truncated hunk followed by `GIT binary patch` must flush and block.
+        let truncated_bin = concat!(
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,1 +1,4 @@\n",
+            "-only_old\n",
+            "GIT binary patch\n",
+            "literal 4\n",
+        );
+        let ev_bin = engine.evaluate_patch(true, &[], truncated_bin, &[]);
+        assert_eq!(ev_bin.decision, PolicyDecision::Block);
+        assert!(
+            ev_bin
+                .violations
+                .contains(&"BINARY_PATCH_BLOCKED".to_string()),
+            "truncated hunk must reset on GIT binary patch, got {:?}",
+            ev_bin.violations
+        );
+
+        // Email preamble mentioning `--- ` WITHOUT `+++ ` + `@@` must stay ignored.
+        let preamble_fake_sep = concat!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n",
+            "--- a/fake.rs\n",
+            "+++ b/fake.rs\n",
+            "not a hunk header\n",
+            "-assert!(fake);\n",
+            "diff --git a/README.md b/README.md\n",
+            "--- a/README.md\n",
+            "+++ b/README.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-a\n",
+            "+b\n",
+        );
+        let ev_pre = engine.evaluate_patch(true, &[], preamble_fake_sep, &[]);
+        assert!(
+            ev_pre.violations.is_empty(),
+            "preamble without hunk header must stay ignored, got {:?}",
+            ev_pre.violations
+        );
+    }
+
+    #[test]
+    fn issue_202_policy_hardening_secrets_pipeline_case_and_multilang_masking() {
+        let engine = PolicyEngine::default();
+
+        // 1. Case-insensitive `.sumex` / `.sumex/` trust separation
+        for path in [".SUMEX/pipeline.ts", ".SuMeX", ".SUMEX\\pipeline.ts"] {
+            let ev = engine.evaluate_patch(true, &[path.to_string()], "", &[]);
+            assert_eq!(ev.risk_level, RiskLevel::High, "path={path}");
+            assert_eq!(
+                ev.decision,
+                PolicyDecision::HumanReviewRequired,
+                "path={path}"
+            );
+            assert!(
+                ev.violations
+                    .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string()),
+                "expected PIPELINE_MODIFIED_BY_AGENT for {path}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 2. Expanded Stage 1 secret detection (all test tokens constructed dynamically)
+        let pattern_fixtures = [
+            (
+                format!("{}{}", "ASIA", "0".repeat(16)),
+                "SECRET_LEAK_AWS_KEY",
+            ),
+            (
+                format!("-----BEGIN {}-----", "PGP PRIVATE KEY BLOCK"),
+                "SECRET_LEAK_PRIVATE_KEY",
+            ),
+            (
+                format!("prefix_{}{}", "sk-", "z".repeat(24)),
+                "SECRET_LEAK_API_KEY",
+            ),
+            (
+                format!("{}{}", "xoxb-", "1".repeat(24)),
+                "SECRET_LEAK_API_KEY",
+            ),
+            (
+                format!("{}{}", "AIza", "B".repeat(35)),
+                "SECRET_LEAK_API_KEY",
+            ),
+            (
+                format!("{}{}", "glpat-", "g".repeat(24)),
+                "SECRET_LEAK_API_KEY",
+            ),
+            (
+                format!("{}{}", "npm_", "n".repeat(36)),
+                "SECRET_LEAK_API_KEY",
+            ),
+        ];
+        for (idx, (sample, expected_code)) in pattern_fixtures.into_iter().enumerate() {
+            let diff = format!(
+                "diff --git a/src/cfg.txt b/src/cfg.txt\n--- a/src/cfg.txt\n+++ b/src/cfg.txt\n@@ -1,1 +1,1 @@\n-old\n+val = \"{sample}\"\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert_eq!(ev.decision, PolicyDecision::Block, "case #{idx}");
+            assert!(
+                ev.violations.contains(&expected_code.to_string()),
+                "case #{idx} expected {expected_code}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 3. Expanded Test Integrity Delta: Rust, Python, Go assertions & attributes
+        let assert_cases = [
+            ("tests/a.rs", "assert_eq !(a, b);"),
+            ("tests/a.rs", "#[rstest]"),
+            ("tests/a.rs", "#[async_std::test]"),
+            ("tests/a.rs", "#[cfg_attr(feature = \"x\", test)]"),
+            ("tests/a.rs", "#[cfg_attr(all(), test)]"),
+            ("tests/test_a.py", "x = a // b; assert x == 1"),
+            ("tests/a.test.js", "assert.strictEqual(a, b);"),
+            ("pkg/a_test.go", "t.Fatal(\"boom\")"),
+            ("pkg/a_test.go", "t.Fatalf(\"boom %d\", 1)"),
+            ("pkg/a_test.go", "t.Error(\"err\")"),
+            ("pkg/a_test.go", "t.Errorf(\"err %d\", 1)"),
+        ];
+        for (path, removed) in assert_cases {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{removed}\n+pass\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for {path}: {removed:?}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 4. Expanded suppressions
+        let suppress_cases = [
+            ("src/lib.rs", "#[cfg_attr(all(), allow(dead_code))]"),
+            ("src/lib.rs", "#![cfg_attr(test, expect(unused))]"),
+            ("src/lib.rs", "#[cfg_attr(unix, ignore)]"),
+            ("src/app.py", "x = 1  # ruff: noqa: F401"),
+            ("src/app.py", "x = 1  # noqa: E501"),
+            ("src/app.py", "x = 1  # type: ignore[assignment]"),
+            ("src/app.go", "f() // nolint:errcheck"),
+            ("src/app.go", "f() //nolint"),
+        ];
+        for (path, added) in suppress_cases {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-x = 0\n+{added}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected LINT_OR_TEST_SUPPRESSION_ADDED for {path}: {added:?}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 4b. Equal-count assertion weakening triggers TEST_ASSERTIONS_REMOVED; trivial-to-trivial does not.
+        for (path, rem, add) in [
+            ("tests/a.rs", "assert!(x);", "assert!(true);"),
+            ("tests/a.rs", "assert_eq!(x, 1);", "assert_eq!(1, 1);"),
+            ("tests/test_a.py", "assert x == 1", "assert True"),
+            (
+                "tests/a.test.ts",
+                "expect(x).toBe(1);",
+                "expect(true).toBe(true);",
+            ),
+        ] {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{rem}\n+{add}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected weakening detection for {path}: {rem:?} -> {add:?}, got {:?}",
+                ev.violations
+            );
+        }
+        let trivial_noop = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n",
+            "--- a/tests/a.rs\n",
+            "+++ b/tests/a.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-assert!(true);\n",
+            "+assert!(true );\n",
+        );
+        let ev_noop = engine.evaluate_patch(true, &[], trivial_noop, &[]);
+        assert!(
+            !ev_noop
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "trivial-to-trivial edit must not flag TEST_ASSERTIONS_REMOVED, got {:?}",
+            ev_noop.violations
+        );
+
+        // 5. `mask_lang_for_path` and language-specific masking
+        assert!(mask_lang_for_path("src/lib.RS") == MaskLang::Rust);
+        assert!(mask_lang_for_path("src/app.py") == MaskLang::Python);
+        assert!(mask_lang_for_path("src/stub.PYI") == MaskLang::Python);
+        assert!(mask_lang_for_path("src/app.go") == MaskLang::Generic);
+
+        let py_masked =
+            mask_strings_and_comments("x = a // b; assert x\n/* c\n`k`", MaskLang::Python);
+        assert_eq!(py_masked.code, "x = a // b; assert x\n/* c\n`k`");
+        assert_eq!(py_masked.comments.trim(), "");
+
+        let rs_masked = mask_strings_and_comments("let s = `assert!(ok);`;", MaskLang::Rust);
+        assert_eq!(rs_masked.code, "let s = `assert!(ok);`;");
+
+        let js_masked = mask_strings_and_comments("const s = `assert(ok)`;", MaskLang::Generic);
+        assert_eq!(js_masked.code, "const s =             ;");
+
+        // 6. Hunk-end flushing boundaries (deletion-only, exact context, and one-sided context)
+        let del_end_then_stray_add = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n",
+            "--- a/tests/a.rs\n",
+            "+++ b/tests/a.rs\n",
+            "@@ -1,1 +1,0 @@\n",
+            "-assert!(x);\n",
+            "+assert!(y);\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], del_end_then_stray_add, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        let ctx_end_then_stray_add = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n",
+            "--- a/tests/a.rs\n",
+            "+++ b/tests/a.rs\n",
+            "@@ -1,2 +1,1 @@\n",
+            "-assert!(x);\n",
+            " ctx\n",
+            "+assert!(y);\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], ctx_end_then_stray_add, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        let one_sided_ctx_not_finished = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n",
+            "--- a/tests/a.rs\n",
+            "+++ b/tests/a.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            "-assert!(x);\n",
+            " ctx\n",
+            "+assert!(y);\n",
+            "+extra\n",
+        );
+        assert!(
+            !engine
+                .evaluate_patch(true, &[], one_sided_ctx_not_finished, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
     }
 }
