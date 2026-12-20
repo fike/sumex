@@ -665,3 +665,417 @@ fn issue_165_red_fixed_histogram_snapshot_is_monotonic_and_preserves_sum_under_c
         "concurrent observe() dropped sum updates: got {sum}, expected {expected_sum}"
     );
 }
+
+#[tokio::test]
+async fn issue_217_k8s_max_concurrent_claims_throttles_without_expiring_claim_timeout() {
+    use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl, WorkerRegistryGrpcService};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("cas"))
+        .await
+        .expect("open cas");
+    let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+    let reg_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind reg");
+    let reg_addr = reg_listener.local_addr().expect("reg addr");
+    let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+        WorkerRegistryGrpcService::new(registry.clone()),
+    );
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(reg_svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).expect("l1 cas"));
+    let worker_svc = Arc::new(WorkerNodeServiceImpl::new(
+        "kata-pod-1".into(),
+        Arc::new(LocalIsolatedRunner),
+        l1,
+        4,
+    ));
+    let worker_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind worker");
+    let worker_port = worker_listener.local_addr().expect("worker addr").port();
+    let worker_srv = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(worker_svc);
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(worker_listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(worker_srv)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    #[derive(Clone, Default)]
+    struct ThrottleMockState {
+        active_claims: Arc<AtomicUsize>,
+        max_active_claims: Arc<AtomicUsize>,
+        total_created: Arc<AtomicUsize>,
+        total_deleted: Arc<AtomicUsize>,
+    }
+
+    let st = ThrottleMockState::default();
+    let app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims",
+            post(|State(s): State<ThrottleMockState>| async move {
+                let active = s.active_claims.fetch_add(1, Ordering::SeqCst) + 1;
+                s.max_active_claims.fetch_max(active, Ordering::SeqCst);
+                s.total_created.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::CREATED, Json(json!({})))
+            }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims/{name}",
+            get(|| async move {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": "kata-pod-1", "podIPs": ["127.0.0.1"] }
+                        }
+                    })),
+                )
+            })
+            .delete(|State(s): State<ThrottleMockState>| async move {
+                // Keep claim "alive" across DELETE latency to prove permit is held through cleanup.
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                s.active_claims.fetch_sub(1, Ordering::SeqCst);
+                s.total_deleted.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, Json(json!({ "status": "Success" })))
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind k8s");
+    let k8s_addr = listener.local_addr().expect("k8s addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let runner = Arc::new(
+        K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "sumex-system".into(),
+                warm_pool: "sumex-kata-pool".into(),
+                bearer_token: "throttle_tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port,
+                control_plane_advertise_url: format!("http://{reg_addr}"),
+                // Shorter than 3 waves of 180ms DELETE cleanup (540ms total), so queued steps
+                // would time out if claim_timeout started before permit acquisition.
+                claim_timeout: Duration::from_millis(300),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .expect("k8s runner")
+        .with_max_concurrent_claims(2),
+    );
+
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).expect("create ws");
+    let start = Instant::now();
+    let mut handles = Vec::new();
+    for i in 0..5 {
+        let runner = Arc::clone(&runner);
+        let ws = ws_dir.clone();
+        let step = basic_step(
+            &format!("throttle-{i}"),
+            vec!["echo".into(), "ok".into()],
+            5_000,
+        );
+        handles.push(tokio::spawn(async move {
+            runner.execute_step(&ws, &step).await
+        }));
+    }
+
+    for (i, h) in handles.into_iter().enumerate() {
+        let out = h
+            .await
+            .expect("task join")
+            .unwrap_or_else(|e| panic!("task {i} failed: {e}"));
+        assert_eq!(out.exit_code, 0, "task {i} unexpected exit code");
+    }
+
+    let elapsed = start.elapsed();
+    assert_eq!(
+        st.max_active_claims.load(Ordering::SeqCst),
+        2,
+        "at most 2 SandboxClaims must be active concurrently (including DELETE cleanup)"
+    );
+    assert_eq!(st.total_created.load(Ordering::SeqCst), 5);
+    assert_eq!(st.total_deleted.load(Ordering::SeqCst), 5);
+    assert_eq!(st.active_claims.load(Ordering::SeqCst), 0);
+    assert!(
+        elapsed >= Duration::from_millis(340),
+        "expected >= 3 wave serialization latency (got {elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn issue_217_k8s_cancelled_waiters_and_shutdown_do_not_leak_permits_or_claims() {
+    use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl, WorkerRegistryGrpcService};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("cas"))
+        .await
+        .expect("open cas");
+    let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+    let reg_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind reg");
+    let reg_addr = reg_listener.local_addr().expect("reg addr");
+    let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+        WorkerRegistryGrpcService::new(registry.clone()),
+    );
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(reg_svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).expect("l1 cas"));
+    let worker_svc = Arc::new(WorkerNodeServiceImpl::new(
+        "kata-pod-1".into(),
+        Arc::new(LocalIsolatedRunner),
+        l1,
+        2,
+    ));
+    let worker_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind worker");
+    let worker_port = worker_listener.local_addr().expect("worker addr").port();
+    let worker_srv = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(worker_svc);
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(worker_listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(worker_srv)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    #[derive(Clone)]
+    struct CancelMockState {
+        created: Arc<Notify>,
+        deleted: Arc<Notify>,
+        total_created: Arc<AtomicUsize>,
+        total_deleted: Arc<AtomicUsize>,
+        ready: Arc<AtomicBool>,
+        worker_ip: String,
+    }
+
+    let st = CancelMockState {
+        created: Arc::new(Notify::new()),
+        deleted: Arc::new(Notify::new()),
+        total_created: Arc::new(AtomicUsize::new(0)),
+        total_deleted: Arc::new(AtomicUsize::new(0)),
+        ready: Arc::new(AtomicBool::new(false)),
+        worker_ip: "127.0.0.1".into(),
+    };
+
+    let app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims",
+            post(|State(s): State<CancelMockState>| async move {
+                s.total_created.fetch_add(1, Ordering::SeqCst);
+                s.created.notify_waiters();
+                (StatusCode::CREATED, Json(json!({})))
+            }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims/{name}",
+            get(|State(s): State<CancelMockState>| async move {
+                if s.ready.load(Ordering::SeqCst) {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": {
+                                "conditions": [{ "type": "Ready", "status": "True" }],
+                                "sandbox": { "name": "kata-pod-1", "podIPs": [s.worker_ip] }
+                            }
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": { "conditions": [{ "type": "Ready", "status": "False" }] }
+                        })),
+                    )
+                }
+            })
+            .delete(|State(s): State<CancelMockState>| async move {
+                s.total_deleted.fetch_add(1, Ordering::SeqCst);
+                s.deleted.notify_waiters();
+                (StatusCode::OK, Json(json!({ "status": "Success" })))
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind k8s");
+    let k8s_addr = listener.local_addr().expect("k8s addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).expect("create ws");
+    let step = basic_step("cancel-waiter", vec!["echo".into(), "ok".into()], 5_000);
+
+    // Sub-case A: task cancellation while queued and while active must not leak permits or claims.
+    let runner_a = Arc::new(
+        K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "sumex-system".into(),
+                warm_pool: "sumex-kata-pool".into(),
+                bearer_token: "cancel_tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port,
+                control_plane_advertise_url: format!("http://{reg_addr}"),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry.clone(),
+        )
+        .expect("runner_a")
+        .with_max_concurrent_claims(1),
+    );
+
+    let created_1 = st.created.notified();
+    let deleted_1 = st.deleted.notified();
+    let h1 = tokio::spawn({
+        let r = Arc::clone(&runner_a);
+        let ws = ws_dir.clone();
+        let s = step.clone();
+        async move { r.execute_step(&ws, &s).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), created_1)
+        .await
+        .expect("claim 1 created");
+
+    let h2 = tokio::spawn({
+        let r = Arc::clone(&runner_a);
+        let ws = ws_dir.clone();
+        let s = step.clone();
+        async move { r.execute_step(&ws, &s).await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(st.total_created.load(Ordering::SeqCst), 1);
+    h2.abort();
+    let _ = h2.await;
+    assert_eq!(st.total_created.load(Ordering::SeqCst), 1);
+
+    h1.abort();
+    let _ = h1.await;
+    tokio::time::timeout(Duration::from_secs(3), deleted_1)
+        .await
+        .expect("claim 1 deleted after abort");
+    runner_a.drain_claim_cleanups(Duration::from_secs(3)).await;
+
+    st.ready.store(true, Ordering::SeqCst);
+    let out3 = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner_a.execute_step(&ws_dir, &step),
+    )
+    .await
+    .expect("task 3 must not block on leaked permit")
+    .expect("task 3 succeeds");
+    assert_eq!(out3.exit_code, 0);
+
+    // Sub-case B: shutdown watch signal promptly terminates queued and active waiters cleanly.
+    st.ready.store(false, Ordering::SeqCst);
+    st.total_created.store(0, Ordering::SeqCst);
+    st.total_deleted.store(0, Ordering::SeqCst);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let runner_b = Arc::new(
+        K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "sumex-system".into(),
+                warm_pool: "sumex-kata-pool".into(),
+                bearer_token: "shutdown_tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port,
+                control_plane_advertise_url: format!("http://{reg_addr}"),
+                claim_timeout: Duration::from_secs(10),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .expect("runner_b")
+        .with_max_concurrent_claims(1)
+        .with_shutdown(shutdown_rx),
+    );
+
+    let created_a = st.created.notified();
+    let ha = tokio::spawn({
+        let r = Arc::clone(&runner_b);
+        let ws = ws_dir.clone();
+        let s = step.clone();
+        async move { r.execute_step(&ws, &s).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), created_a)
+        .await
+        .expect("claim A created");
+
+    let hb = tokio::spawn({
+        let r = Arc::clone(&runner_b);
+        let ws = ws_dir.clone();
+        let s = step.clone();
+        async move { r.execute_step(&ws, &s).await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(st.total_created.load(Ordering::SeqCst), 1);
+
+    shutdown_tx.send(true).expect("send shutdown");
+
+    let err_b = tokio::time::timeout(Duration::from_secs(2), hb)
+        .await
+        .expect("queued task B exits promptly on shutdown")
+        .expect("join B")
+        .expect_err("task B returns shutdown error");
+    assert!(
+        err_b.to_string().contains("shutting down"),
+        "expected shutdown message for queued task B, got: {err_b}"
+    );
+    assert_eq!(
+        st.total_created.load(Ordering::SeqCst),
+        1,
+        "queued task B must never create a claim after shutdown"
+    );
+
+    let err_a = tokio::time::timeout(Duration::from_secs(2), ha)
+        .await
+        .expect("active task A exits promptly on shutdown")
+        .expect("join A")
+        .expect_err("task A returns shutdown error");
+    assert!(
+        err_a.to_string().contains("shutting down"),
+        "expected shutdown message for active task A, got: {err_a}"
+    );
+    assert_eq!(
+        st.total_deleted.load(Ordering::SeqCst),
+        1,
+        "active task A must clean up its claim on shutdown"
+    );
+
+    let err_after = tokio::time::timeout(
+        Duration::from_secs(1),
+        runner_b.execute_step(&ws_dir, &step),
+    )
+    .await
+    .expect("post-shutdown call returns immediately")
+    .expect_err("post-shutdown call errors");
+    assert!(
+        err_after.to_string().contains("shutting down"),
+        "expected shutdown error after shutdown=true, got: {err_after}"
+    );
+    assert_eq!(st.total_created.load(Ordering::SeqCst), 1);
+}

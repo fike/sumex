@@ -102,6 +102,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--k8s-ca-cert` | `SUMEX_K8S_CA_CERT` | `None` | Path to cluster CA certificate PEM for Kubernetes TLS verification |
 | `--k8s-worker-port` | `SUMEX_K8S_WORKER_PORT` | `50052` | gRPC `WorkerNodeService` port inside claimed Pool B Kata pods |
 | `--k8s-claim-timeout-secs` | `SUMEX_K8S_CLAIM_TIMEOUT_SECS` | `120` | Maximum seconds to wait for a Pool B Kubernetes `SandboxClaim` to become Ready with a pod IP (must be `>= 1`) |
+| `--k8s-max-concurrent-claims` | `SUMEX_K8S_MAX_CONCURRENT_CLAIMS` | `2` | Maximum concurrent Pool B `SandboxClaim`s in flight; excess steps wait in a FIFO queue before claim creation so `--k8s-claim-timeout-secs` only measures pod readiness (must be `>= 1`) |
 
 ### 2.4 Outbound GitHub Poller & LLM-as-a-Judge Evals
 

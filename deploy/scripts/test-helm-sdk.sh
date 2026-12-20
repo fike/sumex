@@ -196,6 +196,7 @@ assert "--cluster-pool=gpu-warm" in cp_args, f"expected controlPlane.clusterPool
 assert "--cluster-no-worker-timeout-secs=900" in cp_args, f"expected controlPlane.clusterNoWorkerTimeoutSecs wired in args: {cp_args}"
 assert "--cluster-queue-timeout-secs=3600" in cp_args, f"expected controlPlane.clusterQueueTimeoutSecs wired in args: {cp_args}"
 assert "--k8s-claim-timeout-secs=180" in cp_args, f"expected kataPool.claimTimeoutSecs wired in args: {cp_args}"
+assert "--k8s-max-concurrent-claims=2" in cp_args, f"expected default kataPool.maxConcurrentClaims=warmReplicas(2) in args: {cp_args}"
 assert "--gc-interval-secs=1200000" in cp_args, f"gc.intervalSecs rendered unexpectedly (scientific notation?): {cp_args}"
 assert "--gc-max-age-secs=6048000" in cp_args, f"gc.maxAgeSecs rendered unexpectedly (scientific notation?): {cp_args}"
 assert "--github-poll-secs=1200000" in cp_args, f"github.pollSecs rendered unexpectedly: {cp_args}"
@@ -369,12 +370,29 @@ grep -q -- "--runner=k8s-sandbox" <<< "$K8S_SANDBOX_YAML"
 for bad_timeout in \
   "controlPlane.clusterNoWorkerTimeoutSecs=0" \
   "controlPlane.clusterQueueTimeoutSecs=0" \
-  "kataPool.claimTimeoutSecs=0"; do
+  "kataPool.claimTimeoutSecs=0" \
+  "kataPool.maxConcurrentClaims=0"; do
   if run_helm template sumex "$CHART_REL" --namespace sumex-system --set "$bad_timeout" >/dev/null 2>&1; then
     echo "error: expected Helm validation failure for ${bad_timeout}" >&2
     exit 1
   fi
 done
+
+KATA_CLAIMS_WARM4_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set kataPool.enabled=true \
+  --set kataPool.warmReplicas=4)"
+grep -q -- "--k8s-max-concurrent-claims=4" <<< "$KATA_CLAIMS_WARM4_YAML"
+
+KATA_CLAIMS_WARM0_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set kataPool.enabled=true \
+  --set kataPool.warmReplicas=0)"
+grep -q -- "--k8s-max-concurrent-claims=1" <<< "$KATA_CLAIMS_WARM0_YAML"
+
+KATA_CLAIMS_OVERRIDE_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set kataPool.enabled=true \
+  --set kataPool.warmReplicas=2 \
+  --set kataPool.maxConcurrentClaims=5)"
+grep -q -- "--k8s-max-concurrent-claims=5" <<< "$KATA_CLAIMS_OVERRIDE_YAML"
 
 # Issue #89: Portable Pool B Kata offlineCache (PVC existingClaim & OCI imageVolume) + extension hooks
 KATA_PVC_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \

@@ -247,6 +247,8 @@ workerPool:
 kataPool:
   enabled: false
   warmReplicas: 2
+  # Maximum concurrent Pool B SandboxClaims dispatched by sumex-server (null defaults to max(warmReplicas, 1))
+  maxConcurrentClaims: null
   runtimeClassName: kata-clh-runtime-rs
   workerPort: 50052
   claimTimeoutSecs: 120

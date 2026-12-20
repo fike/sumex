@@ -12,11 +12,11 @@ mod worker_service;
 
 pub use endpoint::{
     DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS, DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS,
-    DEFAULT_K8S_CLAIM_TIMEOUT_SECS, MAX_GRPC_MESSAGE_BYTES, apply_grpc_endpoint_defaults,
-    apply_grpc_server_defaults, configure_grpc_endpoint, configure_grpc_endpoint_with_tls,
-    format_grpc_endpoint, format_http_endpoint, socket_addr_to_grpc_endpoint,
-    socket_addr_to_http_endpoint, validate_grpc_endpoint_url, validate_k8s_api_url,
-    validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+    DEFAULT_K8S_CLAIM_TIMEOUT_SECS, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_GRPC_MESSAGE_BYTES,
+    apply_grpc_endpoint_defaults, apply_grpc_server_defaults, configure_grpc_endpoint,
+    configure_grpc_endpoint_with_tls, format_grpc_endpoint, format_http_endpoint,
+    socket_addr_to_grpc_endpoint, socket_addr_to_http_endpoint, validate_grpc_endpoint_url,
+    validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
 pub use hash_ring::ConsistentHashRing;
 pub use hybrid::{HybridSpilloverConfig, HybridSpilloverRunner, TieredClusterRunner};
@@ -4682,6 +4682,217 @@ mod tests {
                 .mode()
                 & 0o777,
             0o755
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_217_k8s_max_concurrent_claims_defaults_clamps_and_enforces_fifo() {
+        assert_eq!(DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        #[derive(Clone)]
+        struct FifoMockState {
+            seq: Arc<std::sync::atomic::AtomicUsize>,
+            claim_nums: Arc<Mutex<HashMap<String, usize>>>,
+            created_1: Arc<tokio::sync::Notify>,
+            created_2: Arc<tokio::sync::Notify>,
+            release_1: Arc<tokio::sync::Notify>,
+            release_2: Arc<tokio::sync::Notify>,
+            release_3: Arc<tokio::sync::Notify>,
+        }
+
+        let state = FifoMockState {
+            seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            claim_nums: Arc::new(Mutex::new(HashMap::new())),
+            created_1: Arc::new(tokio::sync::Notify::new()),
+            created_2: Arc::new(tokio::sync::Notify::new()),
+            release_1: Arc::new(tokio::sync::Notify::new()),
+            release_2: Arc::new(tokio::sync::Notify::new()),
+            release_3: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-fifo/sandboxclaims",
+                post({
+                    let s = state.clone();
+                    move |Json(body): Json<Value>| {
+                        let s = s.clone();
+                        async move {
+                            let name = body["metadata"]["name"].as_str().unwrap().to_string();
+                            let idx = s.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            s.claim_nums.lock().unwrap().insert(name, idx);
+                            if idx == 1 {
+                                s.created_1.notify_waiters();
+                            } else if idx == 2 {
+                                s.created_2.notify_waiters();
+                            }
+                            (axum::http::StatusCode::CREATED, Json(json!({})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-fifo/sandboxclaims/{name}",
+                get({
+                    let s = state.clone();
+                    move |AxumPath(name): AxumPath<String>| {
+                        let s = s.clone();
+                        async move {
+                            let idx = s.claim_nums.lock().unwrap().get(&name).copied().unwrap_or(0);
+                            match idx {
+                                1 => s.release_1.notified().await,
+                                2 => s.release_2.notified().await,
+                                _ => s.release_3.notified().await,
+                            }
+                            (
+                                axum::http::StatusCode::NOT_FOUND,
+                                Json(json!({ "message": format!("claim-{idx}-done") })),
+                            )
+                        }
+                    }
+                })
+                .delete(|| async { (axum::http::StatusCode::OK, Json(json!({}))) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let default_runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "sumex-fifo".into(),
+                warm_pool: "kata-pool".into(),
+                bearer_token: "fifo-tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry.clone(),
+        )
+        .unwrap();
+        assert_eq!(default_runner.max_concurrent_claims(), 2);
+
+        let clamped_runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "sumex-fifo".into(),
+                warm_pool: "kata-pool".into(),
+                bearer_token: "fifo-tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry.clone(),
+        )
+        .unwrap()
+        .with_max_concurrent_claims(0);
+        assert_eq!(clamped_runner.max_concurrent_claims(), 1);
+
+        let runner = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: format!("http://{addr}"),
+                    namespace: "sumex-fifo".into(),
+                    warm_pool: "kata-pool".into(),
+                    bearer_token: "fifo-tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: 50052,
+                    control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                    claim_timeout: Duration::from_secs(5),
+                    worker_auth_token: None,
+                },
+                registry,
+            )
+            .unwrap()
+            .with_max_concurrent_claims(4),
+        );
+        assert_eq!(runner.max_concurrent_claims(), 4);
+
+        let fifo_runner = Arc::new(clamped_runner);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let step = mk_test_step("fifo", vec!["echo", "ok"]);
+
+        let c1 = state.created_1.notified();
+        let h1 = tokio::spawn({
+            let r = Arc::clone(&fifo_runner);
+            let w = ws.clone();
+            let s = step.clone();
+            async move { r.execute_step(&w, &s).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), c1)
+            .await
+            .expect("claim 1 created");
+
+        let h2 = tokio::spawn({
+            let r = Arc::clone(&fifo_runner);
+            let w = ws.clone();
+            let s = step.clone();
+            async move { r.execute_step(&w, &s).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let h3 = tokio::spawn({
+            let r = Arc::clone(&fifo_runner);
+            let w = ws.clone();
+            let s = step.clone();
+            async move { r.execute_step(&w, &s).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            state.seq.load(Ordering::SeqCst),
+            1,
+            "tasks 2 and 3 must queue behind task 1"
+        );
+
+        let c2 = state.created_2.notified();
+        state.release_1.notify_one();
+        let err1 = tokio::time::timeout(Duration::from_secs(2), h1)
+            .await
+            .expect("task 1 finished")
+            .unwrap()
+            .unwrap_err();
+        assert!(err1.to_string().contains("claim-1-done"));
+
+        tokio::time::timeout(Duration::from_secs(2), c2)
+            .await
+            .expect("claim 2 created");
+        state.release_2.notify_one();
+        // Only task 2 should complete here; if task 3 bypassed task 2 in the queue,
+        // task 2 would block on release_3 and this timeout would fail.
+        let err2 = tokio::time::timeout(Duration::from_secs(2), h2)
+            .await
+            .expect("task 2 must acquire claim 2 ahead of task 3 (FIFO)")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("claim-2-done"),
+            "expected task 2 to get claim-2-done, got: {err2}"
+        );
+
+        state.release_3.notify_one();
+        let err3 = tokio::time::timeout(Duration::from_secs(2), h3)
+            .await
+            .expect("task 3 finished")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err3.to_string().contains("claim-3-done"),
+            "expected task 3 to get claim-3-done, got: {err3}"
         );
     }
 }

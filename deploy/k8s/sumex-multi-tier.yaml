@@ -107,6 +107,7 @@ spec:
             - "--k8s-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token"
             - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
             - "--k8s-worker-port=50052"
+            - "--k8s-max-concurrent-claims=2"
           env:
             - name: TMPDIR
               value: /tmp

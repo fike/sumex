@@ -119,6 +119,8 @@ workerPool:
 kataPool:
   enabled: true
   warmReplicas: 2
+  # null defaults to max(warmReplicas, 1) so FIFO queueing prevents SandboxClaim contention
+  maxConcurrentClaims: null
   runtimeClassName: kata-clh-runtime-rs
   grpcTls:
     enabled: true
@@ -158,4 +160,5 @@ For environments that prefer declarative raw manifests or host-level service uni
 | **`helm install` fails schema/template validation** | Missing paired fields (e.g., `k8s-sandbox` without `kataPool.enabled=true`, `github.appId` without `github.existingSecret`, `grpcTls.enabled` without `existingSecret`/`certManager`, or `terminationGracePeriodSeconds < drainTimeoutSecs`) | Check the schema error message and ensure paired secrets/timeouts match the production example above |
 | **Queued steps time out waiting for workers** | Zero Pool A workers registered within `--cluster-no-worker-timeout-secs` (`600s`) or KEDA scale-from-zero ran with `queueForAutoscaler: false` | Set `controlPlane.hybrid.queueForAutoscaler: true`, inspect `GET /cluster/status`, and verify worker `--control-plane-url` (`https://` if gRPC TLS is enabled) |
 | **High-risk or `ephemeral_vm` steps run on Pool A instead of Kata** | `kataPool.enabled=false` (`--k8s-warm-pool` / `--k8s-api-url` unset) in `cluster`/`hybrid` mode | Set `controlPlane.runner: k8s-sandbox` (fails closed) or enable `kataPool.enabled=true` and verify `RuntimeClass: kata-clh-runtime-rs` on cluster nodes |
+| **Pool B `SandboxClaim` readiness timeouts during parallel waves** | `kataPool.maxConcurrentClaims` (`--k8s-max-concurrent-claims`) exceeds `kataPool.warmReplicas`, causing excess claims to contend for warm Kata capacity | Leave `kataPool.maxConcurrentClaims: null` (defaults to `max(kataPool.warmReplicas, 1)`) or match it to `warmReplicas`; FIFO permits are acquired before the `--k8s-claim-timeout-secs` timer starts and held through claim deletion |
 | **PVC upgrade stuck in `Multi-Attach`** | Overriding `controlPlane.replicas > 1` or bypassing chart `Recreate` strategy on `ReadWriteOnce` storage | Keep `controlPlane.replicas: 1` with `controlPlane.persistence.enabled=true` |

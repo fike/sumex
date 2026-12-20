@@ -341,6 +341,14 @@ struct Args {
     )]
     k8s_claim_timeout_secs: u64,
 
+    /// Maximum concurrent Pool B Kubernetes `SandboxClaim`s in flight (FIFO queued; must be >= 1)
+    #[arg(
+        long,
+        env = "SUMEX_K8S_MAX_CONCURRENT_CLAIMS",
+        default_value_t = sumex_server::cluster::DEFAULT_K8S_MAX_CONCURRENT_CLAIMS
+    )]
+    k8s_max_concurrent_claims: usize,
+
     /// Concurrent local execution slots before spilling over when `--runner hybrid`
     #[arg(long, env = "SUMEX_LOCAL_SLOTS", default_value_t = 4)]
     local_slots: usize,
@@ -452,6 +460,7 @@ fn build_optional_k8s_runner_with_tls(
     registry: &Arc<WorkerRegistry>,
     grpc_client_tls: Option<ClientTlsConfig>,
     redaction_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Option<Arc<K8sSandboxPoolRunner>>> {
     let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
         (Some(api_url), Some(warm_pool)) => {
@@ -483,6 +492,9 @@ fn build_optional_k8s_runner_with_tls(
     if args.k8s_claim_timeout_secs == 0 {
         anyhow::bail!("--k8s-claim-timeout-secs must be >= 1");
     }
+    if args.k8s_max_concurrent_claims == 0 {
+        anyhow::bail!("--k8s-max-concurrent-claims must be >= 1");
+    }
     let (bearer_token, token_file) = if let Some(tok) = &args.k8s_token {
         let trimmed = tok.trim();
         if trimmed.is_empty() {
@@ -506,7 +518,7 @@ fn build_optional_k8s_runner_with_tls(
         ),
         None => None,
     };
-    let k8s_runner = K8sSandboxPoolRunner::new(
+    let mut k8s_runner = K8sSandboxPoolRunner::new(
         K8sSandboxConfig {
             api_url,
             namespace: args.k8s_namespace.trim().to_string(),
@@ -521,7 +533,11 @@ fn build_optional_k8s_runner_with_tls(
         },
         registry.clone(),
     )?
-    .with_grpc_tls(grpc_client_tls);
+    .with_grpc_tls(grpc_client_tls)
+    .with_max_concurrent_claims(args.k8s_max_concurrent_claims);
+    if let Some(rx) = shutdown_rx {
+        k8s_runner = k8s_runner.with_shutdown(rx);
+    }
     if let Some(vault) = redaction_vault {
         k8s_runner.attach_redaction_vault(vault);
     }
@@ -535,7 +551,7 @@ fn build_optional_k8s_runner(
     registry: &Arc<WorkerRegistry>,
 ) -> Result<Option<Arc<dyn SandboxRunner>>> {
     Ok(
-        build_optional_k8s_runner_with_tls(args, advertise_url, registry, None, None)?
+        build_optional_k8s_runner_with_tls(args, advertise_url, registry, None, None, None)?
             .map(|r| r as Arc<dyn SandboxRunner>),
     )
 }
@@ -649,6 +665,9 @@ fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
     }
     if args.k8s_claim_timeout_secs == 0 {
         anyhow::bail!("--k8s-claim-timeout-secs must be >= 1");
+    }
+    if args.k8s_max_concurrent_claims == 0 {
+        anyhow::bail!("--k8s-max-concurrent-claims must be >= 1");
     }
     Ok(())
 }
@@ -802,6 +821,7 @@ async fn main() -> Result<()> {
         grpc_tls_enabled || grpc_client_tls.is_some(),
     )?;
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut k8s_runner_handle: Option<Arc<K8sSandboxPoolRunner>> = None;
     let runner: Arc<dyn SandboxRunner> = match args.runner {
         RunnerBackend::Local => Arc::new(LocalIsolatedRunner),
@@ -845,6 +865,7 @@ async fn main() -> Result<()> {
                 &worker_registry,
                 grpc_client_tls.clone(),
                 Some(runtime_secrets.clone()),
+                Some(shutdown_rx.clone()),
             )?;
             k8s_runner_handle = ephemeral_pool.clone();
             Arc::new(TieredClusterRunner::new(
@@ -886,6 +907,7 @@ async fn main() -> Result<()> {
                 &worker_registry,
                 grpc_client_tls.clone(),
                 Some(runtime_secrets.clone()),
+                Some(shutdown_rx.clone()),
             )?;
             k8s_runner_handle = ephemeral_pool_b.clone();
             Arc::new(HybridSpilloverRunner::new(
@@ -908,6 +930,7 @@ async fn main() -> Result<()> {
                 &worker_registry,
                 grpc_client_tls,
                 Some(runtime_secrets.clone()),
+                Some(shutdown_rx.clone()),
             )?
             .context("--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox")?;
             k8s_runner_handle = Some(k8s.clone());
@@ -930,8 +953,6 @@ async fn main() -> Result<()> {
             }
         }
     }
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let policy = build_policy_engine(&args);
     let mut engine_builder = SumexEngine::new(
@@ -1385,6 +1406,76 @@ mod cluster_timeout_tests {
         assert!(
             k8s_err.to_string().contains("--k8s-claim-timeout-secs"),
             "unexpected k8s zero timeout error: {k8s_err}"
+        );
+    }
+
+    #[test]
+    fn issue_217_parses_validates_and_wires_k8s_max_concurrent_claims() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert_eq!(defaults.k8s_max_concurrent_claims, 2);
+        validate_cluster_timeout_args(&defaults).unwrap();
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cas = rt.block_on(CasStore::open(cas_dir.path())).unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let custom = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-max-concurrent-claims",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(custom.k8s_max_concurrent_claims, 5);
+        validate_cluster_timeout_args(&custom).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let k8s = build_optional_k8s_runner_with_tls(
+            &custom,
+            "http://127.0.0.1:50051",
+            &registry,
+            None,
+            None,
+            Some(rx),
+        )
+        .unwrap()
+        .expect("expected k8s runner");
+        assert_eq!(k8s.max_concurrent_claims(), 5);
+
+        let zero = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-max-concurrent-claims",
+            "0",
+        ])
+        .unwrap();
+        let val_err = validate_cluster_timeout_args(&zero).unwrap_err();
+        assert!(
+            val_err.to_string().contains("--k8s-max-concurrent-claims"),
+            "unexpected validation error: {val_err}"
+        );
+        let build_err = match build_optional_k8s_runner_with_tls(
+            &zero,
+            "http://127.0.0.1:50051",
+            &registry,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected zero k8s max concurrent claims to fail"),
+            Err(e) => e,
+        };
+        assert!(
+            build_err
+                .to_string()
+                .contains("--k8s-max-concurrent-claims"),
+            "unexpected build error: {build_err}"
         );
     }
 }
