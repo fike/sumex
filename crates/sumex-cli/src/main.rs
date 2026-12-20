@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod agent_pack;
 mod import_gha;
 mod tui;
