@@ -19,6 +19,9 @@
 {{- if and .Values.kataPool.enabled (ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.kataPool.grpcTls.enabled))) -}}
 {{- fail "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true" -}}
 {{- end -}}
+{{- if and (not (kindIs "invalid" .Values.kataPool.maxConcurrentClaims)) (lt (int64 .Values.kataPool.maxConcurrentClaims) 1) -}}
+{{- fail "kataPool.maxConcurrentClaims must be >= 1 when set" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -89,6 +92,18 @@ spec:
             - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
             - "--k8s-worker-port={{ .Values.kataPool.workerPort | int64 }}"
             - "--k8s-claim-timeout-secs={{ .Values.kataPool.claimTimeoutSecs | int64 }}"
+            {{- $maxClaims := .Values.kataPool.maxConcurrentClaims -}}
+            {{- if kindIs "invalid" $maxClaims -}}
+            {{- $warm := int64 .Values.kataPool.warmReplicas -}}
+            {{- if gt $warm 0 -}}
+            {{- $maxClaims = $warm -}}
+            {{- else -}}
+            {{- $maxClaims = 1 -}}
+            {{- end -}}
+            {{- else -}}
+            {{- $maxClaims = int64 $maxClaims -}}
+            {{- end }}
+            - "--k8s-max-concurrent-claims={{ $maxClaims }}"
             {{- end }}
             {{- if .Values.controlPlane.github.repos }}
             - "--github-repo={{ join "," .Values.controlPlane.github.repos }}"
