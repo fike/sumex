@@ -14,15 +14,19 @@
     } catch {}
   </script>
   <title>404 — Route Not Found · Sumex</title>
-  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
-  <link rel="stylesheet" href="./styles/main.css">
-  <script type="module" src="./scripts/main.js"></script>
+  <meta name="description" content="Requested page not found on the Sumex documentation and landing site. Return to Sumex Home or browse the Diátaxis documentation hub.">
+  <meta name="robots" content="noindex">
+  <link rel="icon" type="image/svg+xml" href="/sumex/assets/favicon.svg">
+  <link rel="stylesheet" href="/sumex/styles/main.css">
+  <script type="module" src="/sumex/scripts/main.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
   <header class="site-header">
     <div class="header-inner">
-      <a class="site-logo" href="./">
-        <img src="./assets/favicon.svg" alt="" width="28" height="28">
+      <a class="site-logo" href="/sumex/">
+        <img src="/sumex/assets/favicon.svg" alt="" width="28" height="28">
         <span>Sumex</span>
         <span class="logo-version">v0.2.0</span>
       </a>
@@ -42,31 +46,32 @@
           </button>
 
           <ul id="site-menu" class="site-menu" popover="auto">
-            <li><a href="./">Home</a></li>
-            <li><a href="./docs/">Documentation</a></li>
+            <li><a href="/sumex/">Home</a></li>
+            <li><a href="/sumex/docs/">Documentation</a></li>
             <li><a href="https://github.com/fike/sumex">GitHub</a></li>
           </ul>
         </nav>
 
-        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color scheme">
-          <span class="icon-to-dark" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <button id="theme-toggle" class="theme-toggle" type="button">
+          <span class="icon-to-dark">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
             </svg>
+            <span class="visually-hidden">Switch to dark theme</span>
           </span>
-          <span class="icon-to-light" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <span class="icon-to-light">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4"/>
               <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
             </svg>
+            <span class="visually-hidden">Switch to light theme</span>
           </span>
-          <span class="visually-hidden">Toggle color scheme</span>
         </button>
       </div>
     </div>
   </header>
 
-  <main class="dossier-hero">
+  <main id="main-content" class="dossier-hero" tabindex="-1">
     <div class="container">
       <div class="calibration-plate">
         <div class="plate-header">
@@ -77,12 +82,27 @@
           <h1>Page not found in this pipeline documentation site.</h1>
           <p>The requested documentation route or static asset does not exist at this URL. Return to the Sumex home page or browse the Di&aacute;taxis documentation hub.</p>
           <div class="hero-actions">
-            <a class="btn-primary" href="./">Return to Sumex Home</a>
-            <a class="btn-secondary" href="./docs/">Open Documentation Hub</a>
+            <a class="btn-primary" href="/sumex/">Return to Sumex Home</a>
+            <a class="btn-secondary" href="/sumex/docs/">Open Documentation Hub</a>
           </div>
         </div>
       </div>
     </div>
   </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>Sumex — Agent-Native Speculative CI/CD Engine. Open-source under <a href="https://github.com/fike/sumex/blob/main/LICENSE">Apache License 2.0</a>.</p>
+      <ul class="footer-links">
+        <li><a href="/sumex/">Home</a></li>
+        <li><a href="/sumex/docs/">Docs</a></li>
+        <li><a href="/sumex/docs/tutorials/quickstart.html">Quickstart</a></li>
+        <li><a href="/sumex/docs/explanation/from-ci-to-sumex.html">Core Concepts</a></li>
+        <li><a href="/sumex/docs/reference/cli-server-api.html">CLI &amp; API</a></li>
+        <li><a href="/sumex/docs/BENCHMARK-CHARLESCD.html">Benchmarks</a></li>
+        <li><a href="https://github.com/fike/sumex">GitHub</a></li>
+      </ul>
+    </div>
+  </footer>
 </body>
 </html>

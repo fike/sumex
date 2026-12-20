@@ -16,14 +16,23 @@ BARE_REMOTE="${TMP_DIR}/pages-remote.git"
 
 "${ROOT_DIR}/deploy/scripts/build-site.sh" "$DIST_DIR"
 
-python3 - "$ROOT_DIR" "$DIST_DIR" <<'PY'
+RAW_BASE_URL="${SUMEX_SITE_BASE_URL:-/sumex/}"
+SITE_BASE_URL="/${RAW_BASE_URL#/}"
+if [[ "$SITE_BASE_URL" != */ ]]; then
+  SITE_BASE_URL="${SITE_BASE_URL}/"
+fi
+if [[ "$SITE_BASE_URL" == "//" ]]; then
+  SITE_BASE_URL="/"
+fi
+
+python3 - "$ROOT_DIR" "$DIST_DIR" "$SITE_BASE_URL" <<'PY'
 import glob
 from html.parser import HTMLParser
 import os
 import re
 import sys
 
-root_dir, dist_dir = sys.argv[1:3]
+root_dir, dist_dir, site_base_url = sys.argv[1:4]
 
 class LinkCollector(HTMLParser):
     IGNORED_TEXT_TAGS = {"script", "style", "code", "pre"}
@@ -59,10 +68,20 @@ for page in ("index.html", "404.html"):
     with open(page_path, "r", encoding="utf-8") as fh:
         html = fh.read()
 
-    if not re.search(r'\./styles/main\.css\?v=[0-9a-f]{12}"', html):
-        raise SystemExit(f"missing cache-busted main.css in {page}")
-    if not re.search(r'\./scripts/main\.js\?v=[0-9a-f]{12}"', html):
-        raise SystemExit(f"missing cache-busted main.js in {page}")
+    if page == "index.html":
+        if not re.search(r'\./styles/main\.css\?v=[0-9a-f]{12}"', html):
+            raise SystemExit(f"missing cache-busted main.css in {page}")
+        if not re.search(r'\./scripts/main\.js\?v=[0-9a-f]{12}"', html):
+            raise SystemExit(f"missing cache-busted main.js in {page}")
+    else:
+        esc_base = re.escape(site_base_url)
+        if not re.search(rf'{esc_base}styles/main\.css\?v=[0-9a-f]{{12}}"', html):
+            raise SystemExit(f"missing root-absolute cache-busted main.css in {page}")
+        if not re.search(rf'{esc_base}scripts/main\.js\?v=[0-9a-f]{{12}}"', html):
+            raise SystemExit(f"missing root-absolute cache-busted main.js in {page}")
+        for required_marker in ('class="skip-link"', 'id="main-content"', "<footer", 'name="description"'):
+            if required_marker not in html:
+                raise SystemExit(f"missing {required_marker!r} in {page}")
 
     parser = LinkCollector()
     parser.feed(html)
@@ -71,8 +90,17 @@ for page in ("index.html", "404.html"):
     for tag, attr, ref in parser.refs:
         if ref.startswith(("#", "http://", "https://", "mailto:")):
             continue
+        if page == "404.html" and ref.startswith("./"):
+            raise SystemExit(f"relative link {tag}[{attr}]={ref!r} breaks nested routes in 404.html")
         clean = ref.split("?", 1)[0].split("#", 1)[0]
-        if clean == "" or clean == "./":
+        if page == "404.html":
+            if not clean.startswith(site_base_url):
+                raise SystemExit(f"expected root-absolute {site_base_url} prefix for {tag}[{attr}]={ref!r} in 404.html")
+            rel = clean[len(site_base_url):]
+            target = os.path.join(dist_dir, "index.html") if rel == "" else os.path.normpath(os.path.join(dist_dir, rel))
+            if os.path.isdir(target):
+                target = os.path.join(target, "index.html")
+        elif clean == "" or clean == "./":
             target = os.path.join(dist_dir, "index.html")
         else:
             rel = clean[2:] if clean.startswith("./") else clean
@@ -82,7 +110,7 @@ for page in ("index.html", "404.html"):
             else:
                 target = candidate
         if not os.path.isfile(target):
-            raise SystemExit(f"broken relative {tag}[{attr}]={ref!r} in {page} -> {target}")
+            raise SystemExit(f"broken {tag}[{attr}]={ref!r} in {page} -> {target}")
 
 docs_css_matches = sorted(glob.glob(os.path.join(dist_dir, "docs", "theme", "sumex-book*.css")))
 if not docs_css_matches:
