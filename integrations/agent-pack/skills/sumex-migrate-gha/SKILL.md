@@ -14,9 +14,10 @@ Generate the initial TypeScript pipeline from an existing workflow:
 
 ```bash
 sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
+# Pass --force to overwrite an existing destination file (symlinks are always refused)
 ```
 
-`sumex import-gha` automatically extracts `run:` commands, `needs:` job dependencies (`depends_on`), `working-directory` (`workdir`), `on.schedule[].cron` (`schedule: { cron }`), and polyglot `distiller` presets (`cargo`, `tsc`, `pytest`, `go`), while skipping GHA-only `uses:` wrappers (`actions/checkout`, `actions/cache`, `actions/setup-*`) because Sumex materializes workspaces and caches action digests natively.
+`sumex import-gha` automatically extracts `run:` commands, `needs:` job dependencies (`depends_on`), `working-directory` (`workdir`), `timeout-minutes` (`resources.timeout_ms`), topologically ordered `env:` references, `on.schedule[].cron` (`schedule: { cron }`), and word-boundary polyglot `distiller` presets (`cargo`, `tsc`, `pytest`, `go`). It refuses symlink outputs and existing destination files without `--force`, and prints stderr warnings for skipped `uses:` wrappers (`actions/checkout`, `actions/cache`, `actions/setup-*`), `if:` conditions, `services:`, `continue-on-error`, extra cron entries, matrices truncated past `32` combinations, cyclic `env:` references, and non-POSIX shells (`python`, `pwsh`, `cmd`).
 
 ## 2. Refine the Imported `.sumex/pipeline.ts`
 

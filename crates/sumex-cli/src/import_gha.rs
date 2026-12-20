@@ -1,10 +1,20 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 const MAX_MATRIX_COMBINATIONS: usize = 32;
 const MAX_STEP_ID_LEN: usize = 48;
+const DEFAULT_TIMEOUT_MS: u64 = 600_000;
+const MIN_TIMEOUT_MS: u64 = 1_000;
+const MAX_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Summary returned after converting or writing a GitHub Actions workflow.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub step_count: usize,
+    pub warnings: Vec<String>,
+}
 
 #[derive(Debug)]
 struct ImportedStep {
@@ -15,6 +25,7 @@ struct ImportedStep {
     depends_on: Vec<String>,
     env_allowlist: Vec<String>,
     distiller: &'static str,
+    timeout_ms: u64,
     is_rust: bool,
     is_ts: bool,
 }
@@ -30,27 +41,44 @@ struct PreparedJob {
 /// Parses a GitHub Actions workflow YAML string and returns the rendered `.sumex/pipeline.ts`
 /// source together with the number of imported steps.
 pub fn convert_github_actions_yaml(raw: &str) -> Result<(String, usize)> {
+    let (ts, report) = convert_github_actions_yaml_report(raw)?;
+    Ok((ts, report.step_count))
+}
+
+/// Parses a GitHub Actions workflow YAML string and returns the rendered `.sumex/pipeline.ts`
+/// source together with the imported step count and compatibility warnings.
+pub fn convert_github_actions_yaml_report(raw: &str) -> Result<(String, ImportReport)> {
     convert_github_actions_yaml_with_label(raw, "<memory>")
 }
 
 /// Parses a GitHub Actions workflow YAML (`.github/workflows/ci.yml`) and generates
-/// a Sumex `.sumex/pipeline.ts` preserving job dependencies (`needs`), defaults, env,
-/// matrix expansions, fail-fast shell flags, and inferred `inputs`.
+/// a Sumex `.sumex/pipeline.ts`, refusing symlinks and existing files unless `force` is set.
 pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<usize> {
+    Ok(import_github_actions_with_options(workflow_path, out_path, false)?.step_count)
+}
+
+/// Parses a GitHub Actions workflow YAML and writes `.sumex/pipeline.ts` with explicit overwrite
+/// control and compatibility warnings for skipped or non-POSIX workflow features.
+pub fn import_github_actions_with_options(
+    workflow_path: &Path,
+    out_path: &Path,
+    force: bool,
+) -> Result<ImportReport> {
     let raw = std::fs::read_to_string(workflow_path)
         .with_context(|| format!("failed to read {}", workflow_path.display()))?;
     let label = workflow_path.display().to_string();
-    let (ts, count) = convert_github_actions_yaml_with_label(&raw, &label)?;
-    write_output_file(out_path, &ts)?;
-    Ok(count)
+    let (ts, report) = convert_github_actions_yaml_with_label(&raw, &label)?;
+    write_output_file(out_path, &ts, force)?;
+    Ok(report)
 }
 
 fn convert_github_actions_yaml_with_label(
     raw: &str,
     source_label: &str,
-) -> Result<(String, usize)> {
+) -> Result<(String, ImportReport)> {
     let doc: Value =
         serde_saphyr::from_str(raw).with_context(|| format!("invalid YAML in {source_label}"))?;
+    let mut warnings: Vec<String> = Vec::new();
 
     let wf_name = doc
         .get("name")
@@ -58,9 +86,18 @@ fn convert_github_actions_yaml_with_label(
         .unwrap_or("imported-gha-ci");
 
     let on_val = doc.get("on").or_else(|| doc.get("true"));
-    let cron_schedule = on_val
+    let schedule_entries = on_val
         .and_then(|o| o.get("schedule"))
-        .and_then(|s| s.as_array())
+        .and_then(|s| s.as_array());
+    if let Some(seq) = schedule_entries
+        && seq.len() > 1
+    {
+        warnings.push(format!(
+            "workflow defines {} cron schedule entries; only the first schedule was imported",
+            seq.len()
+        ));
+    }
+    let cron_schedule = schedule_entries
         .and_then(|seq| seq.first())
         .and_then(|first| first.get("cron"))
         .and_then(|c| c.as_str())
@@ -83,21 +120,63 @@ fn convert_github_actions_yaml_with_label(
 
     for (job_id, job_val) in jobs {
         let raw_needs = parse_needs(job_val.get("needs"));
+        if let Some(reusable) = job_val.get("uses").and_then(Value::as_str) {
+            warnings.push(format!(
+                "job '{job_id}' calls reusable workflow '{reusable}' (uses:); skipped"
+            ));
+        }
+        if job_val.get("if").is_some() {
+            warnings.push(format!(
+                "job '{job_id}' has an 'if:' condition that is not converted; review stage/triggers manually"
+            ));
+        }
+        if job_val
+            .get("services")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            warnings.push(format!(
+                "job '{job_id}' declares 'services:' containers that were not imported"
+            ));
+        }
+        if is_continue_on_error_enabled(job_val.get("continue-on-error")) {
+            warnings.push(format!(
+                "job '{job_id}' sets 'continue-on-error' which is not converted"
+            ));
+        }
+        let job_timeout_ms = parse_timeout_minutes(
+            job_val.get("timeout-minutes"),
+            &format!("job '{job_id}'"),
+            &mut warnings,
+        );
         let job_workdir =
             get_defaults_run_str(job_val, "working-directory").or_else(|| wf_workdir.clone());
         let job_shell = get_defaults_run_str(job_val, "shell").or_else(|| wf_shell.clone());
         let job_env = merge_env(&wf_env, extract_env_map(job_val.get("env")));
 
+        let mut skipped_uses: Vec<String> = Vec::new();
         let run_steps: Vec<&Value> = job_val
             .get("steps")
             .and_then(|s| s.as_array())
             .map(|steps| {
-                steps
-                    .iter()
-                    .filter(|s| s.get("run").and_then(|r| r.as_str()).is_some())
-                    .collect()
+                let mut kept = Vec::new();
+                for s in steps {
+                    if s.get("run").and_then(Value::as_str).is_some() {
+                        kept.push(s);
+                    } else if let Some(u) = s.get("uses").and_then(Value::as_str) {
+                        skipped_uses.push(u.to_string());
+                    }
+                }
+                kept
             })
             .unwrap_or_default();
+        if !skipped_uses.is_empty() {
+            warnings.push(format!(
+                "job '{job_id}' skipped {} 'uses:' step(s) ({}); Sumex handles workspaces and caching natively",
+                skipped_uses.len(),
+                skipped_uses.join(", ")
+            ));
+        }
 
         if run_steps.is_empty() {
             prepared_jobs.push(PreparedJob {
@@ -109,12 +188,17 @@ fn convert_github_actions_yaml_with_label(
             continue;
         }
 
-        let (has_matrix, matrix_rows) = expand_strategy_matrix(job_val);
+        let (has_matrix, matrix_rows, matrix_truncated) = expand_strategy_matrix(job_val);
+        if matrix_truncated {
+            warnings.push(format!(
+                "job '{job_id}' strategy.matrix exceeded {MAX_MATRIX_COMBINATIONS} combinations and was truncated"
+            ));
+        }
         let multi_matrix = matrix_rows.len() > 1;
         let mut branches = Vec::with_capacity(matrix_rows.len());
         let mut terminal_step_ids = Vec::with_capacity(matrix_rows.len());
 
-        for row in &matrix_rows {
+        for (branch_idx, row) in matrix_rows.iter().enumerate() {
             let mut branch = Vec::with_capacity(run_steps.len());
             let mut idx = 0usize;
             for s in &run_steps {
@@ -137,13 +221,37 @@ fn convert_github_actions_yaml_with_label(
                     .to_string();
 
                 let mut base_id = make_step_id(job_id, resolved_name.as_deref(), idx);
-                if multi_matrix && raw_name.is_none_or(|n| !n.contains("${{")) && !row.is_empty() {
+                if multi_matrix
+                    && raw_name.is_none_or(|n| !contains_matrix_expr(n))
+                    && !row.is_empty()
+                {
                     let suffix = slugify(&row.values().cloned().collect::<Vec<_>>().join("-"));
                     if !suffix.is_empty() {
                         base_id = format!("{base_id}-{suffix}");
                     }
                 }
                 let id = allocate_unique_step_id(&base_id, &mut used_ids);
+
+                if branch_idx == 0 {
+                    if s.get("if").is_some() {
+                        warnings.push(format!(
+                            "step '{id}' has an 'if:' condition that is not converted; review manually"
+                        ));
+                    }
+                    if is_continue_on_error_enabled(s.get("continue-on-error")) {
+                        warnings.push(format!(
+                            "step '{id}' sets 'continue-on-error' which is not converted"
+                        ));
+                    }
+                }
+
+                let step_timeout_ms = parse_timeout_minutes(
+                    s.get("timeout-minutes"),
+                    &format!("step '{id}'"),
+                    &mut warnings,
+                )
+                .or(job_timeout_ms)
+                .unwrap_or(DEFAULT_TIMEOUT_MS);
 
                 let resolved_run = substitute_matrix_exprs(run_raw, row, has_matrix, true)
                     .trim()
@@ -176,27 +284,16 @@ fn convert_github_actions_yaml_with_label(
                     step_env.insert(rk, rv);
                 }
 
-                let lower = resolved_run.to_lowercase();
-                let is_rust = lower.contains("cargo");
-                let is_ts = lower.contains("tsc")
-                    || lower.contains("npm")
-                    || lower.contains("bun")
-                    || lower.contains("pnpm")
-                    || lower.contains("yarn");
-                let distiller = if is_rust {
-                    "cargo"
-                } else if lower.contains("tsc") {
-                    "tsc"
-                } else if lower.contains("pytest") {
-                    "pytest"
-                } else if lower.contains("go test") || lower.contains("go build") {
-                    "go"
-                } else {
-                    "auto"
-                };
+                let (is_rust, is_ts, distiller) = detect_step_toolchain(&resolved_run);
 
-                let (command, env_allowlist) =
-                    build_shell_command(&resolved_run, shell.as_deref(), &step_env, is_rust);
+                let (command, env_allowlist) = build_shell_command(
+                    &id,
+                    &resolved_run,
+                    shell.as_deref(),
+                    &step_env,
+                    is_rust,
+                    &mut warnings,
+                );
 
                 branch.push(ImportedStep {
                     id,
@@ -206,6 +303,7 @@ fn convert_github_actions_yaml_with_label(
                     depends_on: Vec::new(),
                     env_allowlist,
                     distiller,
+                    timeout_ms: step_timeout_ms,
                     is_rust,
                     is_ts,
                 });
@@ -271,10 +369,105 @@ fn convert_github_actions_yaml_with_label(
     }
 
     let ts = render_pipeline_ts(wf_name, cron_schedule, &imported)?;
-    Ok((ts, imported.len()))
+    Ok((
+        ts,
+        ImportReport {
+            step_count: imported.len(),
+            warnings,
+        },
+    ))
 }
 
-fn write_output_file(out_path: &Path, contents: &str) -> Result<()> {
+fn check_relative_symlink_containment(out_path: &Path) -> Result<()> {
+    let cwd = std::env::current_dir().context("failed resolving current working directory")?;
+    check_relative_symlink_containment_in(&cwd, out_path)
+}
+
+fn check_relative_symlink_containment_in(base: &Path, out_path: &Path) -> Result<()> {
+    let canon_base = std::fs::canonicalize(base)
+        .with_context(|| format!("failed canonicalizing {}", base.display()))?;
+    let mut cur: PathBuf = base.to_path_buf();
+    let components: Vec<Component<'_>> = out_path.components().collect();
+    let last_idx = components.len().saturating_sub(1);
+    for (idx, comp) in components.iter().enumerate() {
+        let is_last = idx == last_idx;
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if is_last {
+                            anyhow::bail!("refusing symlink at output path {}", out_path.display());
+                        }
+                        let canon_cur = std::fs::canonicalize(&cur).with_context(|| {
+                            format!("refusing broken symlink at {}", cur.display())
+                        })?;
+                        if !canon_cur.starts_with(&canon_base) {
+                            anyhow::bail!(
+                                "refusing symlink escaping {}: {} -> {}",
+                                canon_base.display(),
+                                cur.display(),
+                                canon_cur.display()
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("failed inspecting {}", cur.display()));
+                    }
+                }
+            }
+            Component::ParentDir => {
+                cur.push(comp);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn write_output_file(out_path: &Path, contents: &str, force: bool) -> Result<()> {
+    if out_path.is_relative() {
+        check_relative_symlink_containment(out_path)?;
+    } else if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!("refusing symlinked parent directory {}", parent.display());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed inspecting {}", parent.display()));
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(out_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlink at output path {}", out_path.display());
+            }
+            if meta.is_dir() {
+                anyhow::bail!("output path {} is a directory", out_path.display());
+            }
+            if !force {
+                anyhow::bail!(
+                    "refusing to overwrite existing file {} (pass --force to overwrite)",
+                    out_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed inspecting {}", out_path.display()));
+        }
+    }
+
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -343,7 +536,10 @@ fn render_pipeline_ts(
             "      distiller: {},\n",
             serde_json::to_string(st.distiller)?
         ));
-        ts.push_str("      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },\n");
+        ts.push_str(&format!(
+            "      resources: {{ vcpus: 4, memory_mb: 4096, timeout_ms: {} }},\n",
+            st.timeout_ms
+        ));
         ts.push_str("    }),\n");
     }
 
@@ -434,13 +630,285 @@ fn merge_env(
     merged
 }
 
-fn expand_strategy_matrix(job_val: &Value) -> (bool, Vec<BTreeMap<String, String>>) {
+fn is_continue_on_error_enabled(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("false"),
+        _ => false,
+    }
+}
+
+fn parse_timeout_minutes(
+    val: Option<&Value>,
+    context_label: &str,
+    warnings: &mut Vec<String>,
+) -> Option<u64> {
+    let raw = match val? {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => match s.trim().parse::<f64>() {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                warnings.push(format!(
+                    "{context_label} has non-numeric timeout-minutes '{s}'; using default"
+                ));
+                return None;
+            }
+        },
+        _ => {
+            warnings.push(format!(
+                "{context_label} has unsupported timeout-minutes value; using default"
+            ));
+            return None;
+        }
+    };
+    if !raw.is_finite() || raw <= 0.0 {
+        warnings.push(format!(
+            "{context_label} has invalid timeout-minutes '{raw}'; using default"
+        ));
+        return None;
+    }
+    let ms = raw * 60_000.0;
+    if ms < MIN_TIMEOUT_MS as f64 {
+        warnings.push(format!(
+            "{context_label} timeout-minutes '{raw}' clamped to minimum {MIN_TIMEOUT_MS} ms"
+        ));
+        return Some(MIN_TIMEOUT_MS);
+    }
+    if ms > MAX_TIMEOUT_MS as f64 {
+        warnings.push(format!(
+            "{context_label} timeout-minutes '{raw}' clamped to maximum {MAX_TIMEOUT_MS} ms"
+        ));
+        return Some(MAX_TIMEOUT_MS);
+    }
+    Some(ms.round() as u64)
+}
+
+fn strip_shell_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            prev_ws = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => {
+                escaped = true;
+                prev_ws = false;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_ws = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_ws = false;
+            }
+            '#' if !in_single && !in_double && prev_ws => {
+                return line.get(..idx).unwrap_or(line);
+            }
+            c if c.is_ascii_whitespace() => {
+                prev_ws = true;
+            }
+            _ => {
+                prev_ws = false;
+            }
+        }
+    }
+    line
+}
+
+fn split_shell_commands(script: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    for raw_line in script.lines() {
+        let line = strip_shell_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if escaped {
+                cur.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' if !in_single => {
+                    cur.push(ch);
+                    escaped = true;
+                }
+                '\'' if !in_double => {
+                    in_single = !in_single;
+                    cur.push(ch);
+                }
+                '"' if !in_single => {
+                    in_double = !in_double;
+                    cur.push(ch);
+                }
+                ';' if !in_single && !in_double => {
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        segments.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                }
+                '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
+                    let _ = chars.next();
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        segments.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                }
+                '|' if !in_single && !in_double => {
+                    if chars.peek() == Some(&'|') {
+                        let _ = chars.next();
+                    }
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        segments.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            segments.push(trimmed.to_string());
+        }
+    }
+    segments
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    let Some((lhs, _)) = tok.split_once('=') else {
+        return false;
+    };
+    is_valid_env_ident(lhs)
+}
+
+fn command_basename_lower(tok: &str) -> String {
+    let stripped = tok.trim_matches(|c| c == '\'' || c == '"');
+    stripped
+        .rsplit('/')
+        .next()
+        .unwrap_or(stripped)
+        .to_ascii_lowercase()
+}
+
+fn detect_step_toolchain(script: &str) -> (bool, bool, &'static str) {
+    let mut is_rust = false;
+    let mut is_ts = false;
+    let mut distiller: &'static str = "auto";
+    let mut distiller_rank: u8 = 0;
+
+    let mut set_distiller = |name: &'static str, rank: u8| {
+        if rank > distiller_rank {
+            distiller = name;
+            distiller_rank = rank;
+        }
+    };
+
+    for seg in split_shell_commands(script) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let mut idx = 0usize;
+        while let Some(&tok) = tokens.get(idx) {
+            if is_env_assignment_token(tok) {
+                idx += 1;
+                continue;
+            }
+            let base = command_basename_lower(tok);
+            if matches!(base.as_str(), "env" | "sudo" | "time" | "command" | "exec") {
+                idx += 1;
+                while let Some(&flag) = tokens.get(idx) {
+                    if flag == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if base == "env" && matches!(flag, "-u" | "--unset" | "-C" | "--chdir") {
+                        idx += 1;
+                        if idx < tokens.len() {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    if flag.starts_with('-') || (base == "env" && is_env_assignment_token(flag)) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+
+        let Some(&cmd_tok) = tokens.get(idx) else {
+            continue;
+        };
+        let cmd = command_basename_lower(cmd_tok);
+        let next_arg = tokens.get(idx + 1).copied().map(command_basename_lower);
+        let next_next_arg = tokens.get(idx + 2).copied().map(command_basename_lower);
+
+        if cmd == "cargo" || cmd == "rustc" {
+            is_rust = true;
+            set_distiller("cargo", 4);
+        } else if cmd == "tsc"
+            || (matches!(cmd.as_str(), "npx" | "bunx" | "pnpm" | "yarn")
+                && next_arg.as_deref() == Some("tsc"))
+        {
+            is_ts = true;
+            set_distiller("tsc", 3);
+        } else if matches!(
+            cmd.as_str(),
+            "npm" | "bun" | "bunx" | "pnpm" | "yarn" | "vitest" | "jest"
+        ) || (cmd == "npx" && matches!(next_arg.as_deref(), Some("vitest" | "jest")))
+        {
+            is_ts = true;
+        } else if cmd == "pytest"
+            || (matches!(cmd.as_str(), "python" | "python3")
+                && next_arg.as_deref() == Some("-m")
+                && next_next_arg.as_deref() == Some("pytest"))
+        {
+            set_distiller("pytest", 2);
+        } else if cmd == "go" && matches!(next_arg.as_deref(), Some("test" | "build" | "vet")) {
+            set_distiller("go", 1);
+        }
+    }
+
+    (is_rust, is_ts, distiller)
+}
+
+fn contains_matrix_expr(input: &str) -> bool {
+    let mut rest = input;
+    while let Some((_, after_open)) = rest.split_once("${{") {
+        if let Some((expr, after_close)) = after_open.split_once("}}") {
+            if parse_matrix_key(expr).is_some() {
+                return true;
+            }
+            rest = after_close;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn expand_strategy_matrix(job_val: &Value) -> (bool, Vec<BTreeMap<String, String>>, bool) {
     let Some(matrix_obj) = job_val
         .get("strategy")
         .and_then(|s| s.get("matrix"))
         .and_then(|m| m.as_object())
     else {
-        return (false, vec![BTreeMap::new()]);
+        return (false, vec![BTreeMap::new()], false);
     };
 
     let mut axis_keys: Vec<&String> = matrix_obj
@@ -451,6 +919,7 @@ fn expand_strategy_matrix(job_val: &Value) -> (bool, Vec<BTreeMap<String, String
 
     let mut rows: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
     let mut has_axes = false;
+    let mut truncated = false;
     for key in &axis_keys {
         let Some(arr) = matrix_obj.get(key.as_str()).and_then(|v| v.as_array()) else {
             continue;
@@ -463,14 +932,18 @@ fn expand_strategy_matrix(job_val: &Value) -> (bool, Vec<BTreeMap<String, String
         let mut next_rows = Vec::new();
         for existing in &rows {
             for val in &vals {
+                if next_rows.len() >= MAX_MATRIX_COMBINATIONS {
+                    truncated = true;
+                    break;
+                }
                 let mut cloned = existing.clone();
                 cloned.insert((*key).clone(), val.clone());
                 next_rows.push(cloned);
-                if next_rows.len() >= MAX_MATRIX_COMBINATIONS {
-                    break;
-                }
             }
             if next_rows.len() >= MAX_MATRIX_COMBINATIONS {
+                if next_rows.len() < rows.len().saturating_mul(vals.len()) {
+                    truncated = true;
+                }
                 break;
             }
         }
@@ -524,8 +997,12 @@ fn expand_strategy_matrix(job_val: &Value) -> (bool, Vec<BTreeMap<String, String
                     }
                 }
             }
-            if !matched_existing && rows.len() < MAX_MATRIX_COMBINATIONS {
-                rows.push(inc_map);
+            if !matched_existing {
+                if rows.len() < MAX_MATRIX_COMBINATIONS {
+                    rows.push(inc_map);
+                } else {
+                    truncated = true;
+                }
             }
         }
     }
@@ -533,7 +1010,7 @@ fn expand_strategy_matrix(job_val: &Value) -> (bool, Vec<BTreeMap<String, String
     if rows.is_empty() {
         rows.push(BTreeMap::new());
     }
-    (true, rows)
+    (true, rows, truncated)
 }
 
 fn parse_matrix_key(expr: &str) -> Option<&str> {
@@ -620,12 +1097,6 @@ fn parse_allowlisted_expr_inner(expr: &str) -> Option<(&'static str, String)> {
     None
 }
 
-fn extract_allowlisted_expr(val: &str) -> Option<(&'static str, String)> {
-    let trimmed = val.trim();
-    let inner = trimmed.strip_prefix("${{")?.strip_suffix("}}")?.trim();
-    parse_allowlisted_expr_inner(inner)
-}
-
 fn rewrite_inline_gha_exprs(script: &str, allowlist: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(script.len());
     let mut rest = script;
@@ -658,53 +1129,233 @@ fn shell_single_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
 }
 
+fn shell_double_quote_escape(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+enum EnvChunk<'a> {
+    Literal(&'a str),
+    VarRef { kind: &'static str, ident: String },
+}
+
+fn parse_matrix_placeholder_prefix(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix("${")?;
+    let (ident, after) = rest.split_once(":-}")?;
+    if ident.starts_with("MATRIX_") && is_valid_env_ident(ident) {
+        Some((ident.to_string(), after))
+    } else {
+        None
+    }
+}
+
+fn parse_env_chunks(raw_val: &str) -> Vec<EnvChunk<'_>> {
+    let mut chunks = Vec::new();
+    let mut rest = raw_val;
+    while !rest.is_empty() {
+        let next_gha = rest.find("${{");
+        let next_mat = rest.find("${MATRIX_");
+        let (pos, is_gha) = match (next_gha, next_mat) {
+            (Some(a), Some(b)) if a <= b => (a, true),
+            (Some(_), Some(b)) => (b, false),
+            (Some(a), None) => (a, true),
+            (None, Some(b)) => (b, false),
+            (None, None) => {
+                chunks.push(EnvChunk::Literal(rest));
+                break;
+            }
+        };
+        if pos > 0
+            && let Some(prefix) = rest.get(..pos)
+        {
+            chunks.push(EnvChunk::Literal(prefix));
+        }
+        let Some(tail) = rest.get(pos..) else {
+            break;
+        };
+        if is_gha {
+            if let Some(after_open) = tail.strip_prefix("${{")
+                && let Some((raw_expr, after_close)) = after_open.split_once("}}")
+            {
+                if let Some((kind, ident)) = parse_allowlisted_expr_inner(raw_expr.trim()) {
+                    chunks.push(EnvChunk::VarRef { kind, ident });
+                } else {
+                    let consumed_len = tail.len().saturating_sub(after_close.len());
+                    if let Some(verbatim) = tail.get(..consumed_len) {
+                        chunks.push(EnvChunk::Literal(verbatim));
+                    }
+                }
+                rest = after_close;
+            } else {
+                chunks.push(EnvChunk::Literal(tail));
+                break;
+            }
+        } else if let Some((ident, after_close)) = parse_matrix_placeholder_prefix(tail) {
+            chunks.push(EnvChunk::VarRef {
+                kind: "matrix",
+                ident,
+            });
+            rest = after_close;
+        } else {
+            if let Some(prefix) = tail.get(..2) {
+                chunks.push(EnvChunk::Literal(prefix));
+            }
+            rest = tail.get(2..).unwrap_or("");
+        }
+    }
+    chunks
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.iter().any(|x| x == &item) {
+        list.push(item);
+    }
+}
+
+fn render_env_value_for_shell(
+    key: &str,
+    raw_val: &str,
+    allowlist: &mut Vec<String>,
+) -> Option<(String, Vec<String>)> {
+    let chunks = parse_env_chunks(raw_val);
+    let has_var_ref = chunks.iter().any(|c| matches!(c, EnvChunk::VarRef { .. }));
+    if !has_var_ref {
+        return Some((shell_single_quote(raw_val), Vec::new()));
+    }
+
+    let is_single_self_ref = chunks.len() == 1
+        && matches!(
+            chunks.first(),
+            Some(EnvChunk::VarRef { ident, .. }) if ident == key
+        );
+
+    let mut env_deps = Vec::new();
+    let mut rhs = String::from("\"");
+    for chunk in chunks {
+        match chunk {
+            EnvChunk::Literal(lit) => rhs.push_str(&shell_double_quote_escape(lit)),
+            EnvChunk::VarRef { kind, ident } => {
+                if kind == "env" {
+                    push_unique(&mut env_deps, ident.clone());
+                } else {
+                    push_unique(allowlist, ident.clone());
+                }
+                rhs.push_str(&format!("${{{ident}:-}}"));
+            }
+        }
+    }
+    rhs.push('"');
+
+    if is_single_self_ref {
+        None
+    } else {
+        Some((rhs, env_deps))
+    }
+}
+
+fn order_env_exports_topologically(
+    step_id: &str,
+    bindings: BTreeMap<String, (String, Vec<String>)>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let valid_keys: HashSet<String> = bindings.keys().cloned().collect();
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
+
+    for (k, (_, deps)) in &bindings {
+        let mut unique_deps = HashSet::new();
+        for dep in deps {
+            if dep != k && valid_keys.contains(dep) && unique_deps.insert(dep.clone()) {
+                dependents.entry(dep.clone()).or_default().push(k.clone());
+            }
+        }
+        in_degree.insert(k.clone(), unique_deps.len());
+    }
+
+    let mut ready: BTreeSet<String> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut ordered_keys: Vec<String> = Vec::with_capacity(bindings.len());
+
+    while let Some(next) = ready.pop_first() {
+        ordered_keys.push(next.clone());
+        if let Some(children) = dependents.get(&next) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if ordered_keys.len() < bindings.len() {
+        let remaining: Vec<String> = bindings
+            .keys()
+            .filter(|k| !ordered_keys.iter().any(|ok| ok == *k))
+            .cloned()
+            .collect();
+        warnings.push(format!(
+            "step '{step_id}' has cyclic env reference(s): {}",
+            remaining.join(", ")
+        ));
+        ordered_keys.extend(remaining);
+    }
+
+    ordered_keys
+        .into_iter()
+        .filter_map(|k| bindings.get(&k).map(|(rhs, _)| format!("export {k}={rhs}")))
+        .collect()
+}
+
 fn build_shell_command(
+    step_id: &str,
     run_cmd: &str,
     shell: Option<&str>,
     env: &BTreeMap<String, String>,
     is_rust: bool,
+    warnings: &mut Vec<String>,
 ) -> (Vec<String>, Vec<String>) {
     let mut allowlist = Vec::new();
     if is_rust {
         allowlist.push("CARGO_TARGET_DIR".to_string());
     }
 
-    let mut script_lines = Vec::new();
-    let mut deferred_env_lines = Vec::new();
+    let mut bindings: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for (k, v) in env {
         if !is_valid_env_ident(k) {
             continue;
         }
-        if let Some((kind, ref_name)) = extract_allowlisted_expr(v) {
-            if kind != "env" && !allowlist.iter().any(|x| x == &ref_name) {
-                allowlist.push(ref_name.clone());
-            }
-            if k != &ref_name {
-                let line = format!("export {k}=\"${{{ref_name}:-}}\"");
-                if kind == "env" {
-                    deferred_env_lines.push(line);
-                } else {
-                    script_lines.push(line);
-                }
-            }
-        } else {
-            script_lines.push(format!("export {k}={}", shell_single_quote(v)));
+        if let Some(rendered) = render_env_value_for_shell(k, v, &mut allowlist) {
+            bindings.insert(k.clone(), rendered);
         }
     }
-    script_lines.extend(deferred_env_lines);
+    let mut script_lines = order_env_exports_topologically(step_id, bindings, warnings);
     script_lines.push(rewrite_inline_gha_exprs(run_cmd, &mut allowlist));
     let final_script = script_lines.join("\n");
 
-    let use_bash = shell
-        .map(|s| {
-            let first = s
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            first == "bash" || first.ends_with("/bash")
-        })
-        .unwrap_or(false);
+    let mut use_bash = false;
+    if let Some(sh) = shell {
+        let first = sh.split_whitespace().next().unwrap_or("");
+        let base = command_basename_lower(first);
+        if base == "bash" {
+            use_bash = true;
+        } else if !matches!(base.as_str(), "sh" | "dash" | "ash") {
+            warnings.push(format!(
+                "step '{step_id}' uses non-POSIX shell '{sh}' — wrapped in sh -ec; review and migrate manually"
+            ));
+        }
+    }
 
     let command = if use_bash {
         vec![
@@ -1213,6 +1864,344 @@ jobs:
         // 4. Axis-less matrix.include still yields separate rows (`x86_64`, `aarch64`).
         assert!(ts.contains("matrix-include-only-step-1-x86-64"));
         assert!(ts.contains("matrix-include-only-step-1-aarch64"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_output_and_overwrite_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = dir.path().join("ci.yml");
+        let out = dir.path().join("pipeline.ts");
+        let real_target = dir.path().join("target.ts");
+        let symlink_out = dir.path().join("sym.ts");
+        let symlink_dir = dir.path().join("symdir");
+        let real_dir = dir.path().join("realdir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(&real_target, "old\n").unwrap();
+        std::os::unix::fs::symlink(&real_target, &symlink_out).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+        std::fs::write(
+            &wf,
+            "name: Guard\njobs:\n  build:\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+
+        assert!(import_github_actions(&wf, &symlink_out).is_err());
+        assert_eq!(std::fs::read_to_string(&real_target).unwrap(), "old\n");
+        assert!(
+            import_github_actions_with_options(&wf, &symlink_dir.join("out.ts"), true).is_err()
+        );
+
+        assert_eq!(import_github_actions(&wf, &out).unwrap(), 1);
+        std::fs::write(&out, "custom\n").unwrap();
+        let overwrite_err = import_github_actions(&wf, &out).unwrap_err();
+        assert!(overwrite_err.to_string().contains("--force"));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "custom\n");
+
+        let rep = import_github_actions_with_options(&wf, &out, true).unwrap();
+        assert_eq!(rep.step_count, 1);
+        assert!(
+            std::fs::read_to_string(&out)
+                .unwrap()
+                .contains("definePipeline(")
+        );
+    }
+
+    #[test]
+    fn issue_207_hardens_shells_env_quoting_chaining_toolchain_timeout_and_warnings() {
+        let mut crons = String::new();
+        crons.push_str("  schedule:\n    - cron: \"0 1 * * *\"\n    - cron: \"0 2 * * *\"\n");
+        let items: Vec<String> = (0..35).map(|i| format!("v{i}")).collect();
+        let wf = format!(
+            r#"
+name: Issue 207 Hardening
+on:
+{crons}
+env:
+  A_FINAL: "${{{{ env.B_MID }}}}/done"
+  B_MID: "${{{{ env.C_BASE }}}}/mid"
+  C_BASE: "https://example.com/$5"
+  AUTH_HDR: "Bearer ${{{{ secrets.API_TOKEN }}}}"
+jobs:
+  reusable_only:
+    uses: org/repo/.github/workflows/reuse.yml@main
+  poly:
+    if: github.event_name == 'push'
+    continue-on-error: true
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+    steps:
+      - uses: actions/checkout@v4
+      - name: Non-POSIX Python
+        shell: python3
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: print("hello")
+      - name: Comment cargo not rust
+        run: |
+          # cargo test should not trigger rust
+          echo ubuntu-latest
+      - name: Matrix placeholder env
+        env:
+          FOO: "${{{{ matrix.bar }}}}"
+          MATRIX_SELF: "${{{{ matrix.self }}}}"
+        run: echo "$FOO"
+      - name: Pytest module
+        run: python3 -m pytest -q
+      - name: Go build
+        run: go build ./...
+      - name: Excessive timeout
+        timeout-minutes: 2000
+        run: echo clamp
+  matrix_non_matrix_expr:
+    strategy:
+      matrix:
+        os: [ubuntu, macos]
+    steps:
+      - name: "Build ${{{{ github.ref_name }}}}"
+        run: echo "${{{{ matrix.os }}}}"
+  big_matrix:
+    strategy:
+      matrix:
+        item: [{}]
+    steps:
+      - run: echo "${{{{ matrix.item }}}}"
+"#,
+            items.join(", ")
+        );
+        let (ts, report) = convert_github_actions_yaml_report(&wf).unwrap();
+        let _ = report.step_count;
+
+        // Matrix placeholder without strategy.matrix is double-quoted and allowlisted.
+        assert!(
+            ts.contains("export FOO=\\\"${MATRIX_BAR:-}\\\""),
+            "expected double-quoted MATRIX_BAR in:\n{ts}"
+        );
+        assert!(
+            !ts.contains("export FOO='${MATRIX_BAR:-}'"),
+            "must not single-quote MATRIX_BAR in:\n{ts}"
+        );
+        assert!(ts.contains("\"MATRIX_BAR\""));
+        assert!(ts.contains("\"MATRIX_SELF\""));
+        assert!(!ts.contains("export MATRIX_SELF="));
+
+        // Partial inline env expressions & literal `$5` escaping.
+        assert!(ts.contains("export AUTH_HDR=\\\"Bearer ${API_TOKEN:-}\\\""));
+        assert!(ts.contains("export C_BASE='https://example.com/$5'"));
+        assert!(ts.contains("export B_MID=\\\"${C_BASE:-}/mid\\\""));
+        assert!(ts.contains("export A_FINAL=\\\"${B_MID:-}/done\\\""));
+
+        // Topological order across reverse-alphabetical 3-hop chain.
+        let p_c = ts.find("export C_BASE=").unwrap();
+        let p_b = ts.find("export B_MID=").unwrap();
+        let p_a = ts.find("export A_FINAL=").unwrap();
+        assert!(p_c < p_b && p_b < p_a, "wrong env order in:\n{ts}");
+
+        // Word-boundary toolchain detection.
+        let comment_block = ts
+            .split("poly-comment-cargo-not-rust")
+            .nth(1)
+            .unwrap()
+            .split("}),")
+            .next()
+            .unwrap();
+        assert!(comment_block.contains("distiller: \"auto\""));
+        assert!(!comment_block.contains("Cargo.toml"));
+        assert!(!comment_block.contains("tsconfig.json"));
+        assert!(ts.contains("distiller: \"pytest\""));
+        assert!(ts.contains("distiller: \"go\""));
+
+        // timeout-minutes mapped (step 5m overrides job 15m; 2000m clamped to 86_400_000 ms).
+        assert!(ts.contains("timeout_ms: 300000"));
+        assert!(ts.contains("timeout_ms: 900000"));
+        assert!(ts.contains("timeout_ms: 86400000"));
+
+        // Non-matrix expression in step name still appends matrix slug suffix.
+        assert!(ts.contains("matrix-non-matrix-expr-build-github-ref-name-ubuntu"));
+        assert!(ts.contains("matrix-non-matrix-expr-build-github-ref-name-macos"));
+
+        // Comprehensive warnings emitted.
+        let joined = report.warnings.join("\n");
+        for expected in [
+            "cron schedule",
+            "reusable workflow",
+            "if:",
+            "services:",
+            "continue-on-error",
+            "uses:",
+            "non-POSIX shell 'python3'",
+            "truncated",
+            "clamped to maximum",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "missing warning '{expected}' in:\n{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn warns_on_cyclic_env_references_and_pwsh_cmd_shells() {
+        let wf = r#"
+name: Cycles And Shells
+jobs:
+  j1:
+    env:
+      ENV_A: "${{ env.ENV_B }}"
+      ENV_B: "${{ env.ENV_A }}"
+    steps:
+      - name: Win pwsh
+        shell: pwsh
+        run: Write-Host hi
+      - name: Win cmd
+        shell: cmd
+        run: echo hi
+"#;
+        let (_ts, report) = convert_github_actions_yaml_report(wf).unwrap();
+        let joined = report.warnings.join("\n");
+        assert!(joined.contains("cyclic env reference(s)"), "{joined}");
+        assert!(joined.contains("non-POSIX shell 'pwsh'"), "{joined}");
+        assert!(joined.contains("non-POSIX shell 'cmd'"), "{joined}");
+    }
+
+    #[test]
+    fn covers_symlink_containment_timeouts_shell_wrappers_and_env_edge_cases() -> Result<()> {
+        let minimal_wf = r#"
+name: Minimal
+jobs:
+  check:
+    steps:
+      - name: Say ok
+        run: echo ok
+"#;
+        let (minimal_ts, minimal_count) = convert_github_actions_yaml(minimal_wf)?;
+        assert_eq!(minimal_count, 1);
+        assert!(minimal_ts.contains("definePipeline("), "{minimal_ts}");
+
+        let dir = tempfile::tempdir()?;
+        let dir_err = write_output_file(dir.path(), "ignored", true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(dir_err.contains("is a directory"), "{dir_err}");
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir()?;
+            let sub = dir.path().join("sub");
+            std::fs::create_dir_all(&sub)?;
+            check_relative_symlink_containment_in(dir.path(), Path::new("./sub/pipeline.ts"))?;
+
+            let file_target = dir.path().join("real.ts");
+            std::fs::write(&file_target, "// real\n")?;
+            std::os::unix::fs::symlink(&file_target, dir.path().join("link.ts"))?;
+            let link_err = check_relative_symlink_containment_in(dir.path(), Path::new("link.ts"))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                link_err.contains("refusing symlink at output path"),
+                "{link_err}"
+            );
+
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape"))?;
+            let escape_err =
+                check_relative_symlink_containment_in(dir.path(), Path::new("escape/pipeline.ts"))
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+            assert!(
+                escape_err.contains("refusing symlink escaping"),
+                "{escape_err}"
+            );
+
+            std::os::unix::fs::symlink(
+                dir.path().join("does-not-exist"),
+                dir.path().join("broken"),
+            )?;
+            let broken_err =
+                check_relative_symlink_containment_in(dir.path(), Path::new("broken/pipeline.ts"))
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+            assert!(
+                broken_err.contains("refusing broken symlink"),
+                "{broken_err}"
+            );
+        }
+
+        let wf = r#"
+name: Edge CI
+jobs:
+  edge:
+    strategy:
+      matrix:
+        ver: ["1.98"]
+    env:
+      MIXED: "sha=${{ github.sha }} key=${{ secrets.API_KEY }} ver=${MATRIX_VER:-} raw=${MATRIX_ bad=$`\"\\ tail=${{ unclosed"
+    steps:
+      - name: String timeout
+        timeout-minutes: "2.5"
+        run: echo ok
+      - name: Bad string timeout
+        timeout-minutes: "soon"
+        run: echo ok
+      - name: Zero timeout
+        timeout-minutes: 0
+        run: echo ok
+      - name: Min clamped timeout
+        timeout-minutes: 0.001
+        run: echo ok
+      - name: Bool timeout
+        timeout-minutes: true
+        run: echo ok
+      - name: Wrapped cargo
+        run: |
+          echo 'it # not comment' && echo "esc\"quoted\\ok" || echo fallback; printf x | cat # trailing comment
+          FOO=1 env -u BAR -- sudo time command exec cargo check
+      - name: Npx tsc
+        run: npx tsc --noEmit
+      - name: Pytest check
+        run: pytest -q
+"#;
+        let (ts, report) = convert_github_actions_yaml_report(wf)?;
+        let warnings = report.warnings.join("\n");
+        assert!(ts.contains("timeout_ms: 150000"), "{ts}");
+        assert!(ts.contains("timeout_ms: 600000"), "{ts}");
+        assert!(ts.contains("timeout_ms: 1000"), "{ts}");
+        assert!(
+            warnings.contains("non-numeric timeout-minutes 'soon'"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("invalid timeout-minutes '0'"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("clamped to minimum 1000 ms"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("unsupported timeout-minutes value"),
+            "{warnings}"
+        );
+        assert!(ts.contains("\"Cargo.toml\""), "{ts}");
+        assert!(ts.contains("distiller: \"cargo\""), "{ts}");
+        assert!(ts.contains("\"tsconfig.json\""), "{ts}");
+        assert!(ts.contains("distiller: \"pytest\""), "{ts}");
+        assert!(
+            ts.contains("env_allowlist: [\"API_KEY\",\"MATRIX_VER\"]"),
+            "{ts}"
+        );
+        assert!(ts.contains("${API_KEY:-}"), "{ts}");
+        assert!(ts.contains("${MATRIX_VER:-}"), "{ts}");
+        assert!(ts.contains("\\${{ github.sha }}"), "{ts}");
+        assert!(ts.contains("\\${{ unclosed"), "{ts}");
+        assert!(ts.contains("\\${MATRIX_ bad="), "{ts}");
+        Ok(())
     }
 
     mod proptest_import_gha {

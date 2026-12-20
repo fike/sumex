@@ -90,10 +90,15 @@ enum Commands {
     },
     /// Import a GitHub Actions workflow (.github/workflows/*.yml) into .sumex/pipeline.ts
     ImportGha {
+        /// Path to the GitHub Actions workflow YAML file
         #[arg(long, default_value = ".github/workflows/ci.yml")]
         workflow: PathBuf,
+        /// Destination path for the generated `.sumex/pipeline.ts`
         #[arg(long, default_value = ".sumex/pipeline.ts")]
         out: PathBuf,
+        /// Overwrite destination file if it already exists
+        #[arg(long)]
+        force: bool,
     },
     /// Watch uncommitted local git diff and trigger speculative remote runs automatically
     Watch {
@@ -150,31 +155,66 @@ async fn main() -> Result<()> {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
             let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
+            let use_tui = tui && tui::can_launch_interactive_tui();
+            if tui && !use_tui {
+                eprintln!(
+                    "sumex: stdout/stdin is not an interactive TTY; falling back to plain text summary."
+                );
+            }
             let patch = collect_workspace_patch(&repo_root)?;
 
             let mut client = connect_control_plane(&server_url, &tls_opts).await?;
 
-            let mut req = build_submit_patch_request(repo, patch, step, stage);
-            attach_auth(&mut req, auth_token.as_deref())?;
-
-            let resp = client.submit_patch(req).await?.into_inner();
-            if tui {
-                tui::render_run_tui(&resp)?;
+            if use_tui {
+                let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, false);
+                attach_auth(&mut req, auth_token.as_deref())?;
+                let initial = client.submit_patch(req).await?.into_inner();
+                let (tx, rx) = tokio::sync::mpsc::channel::<tui::LiveUpdate>(128);
+                let stream_task = if !tui::is_terminal_state(initial.state) {
+                    let stream_client = client.clone();
+                    let run_id = initial.run_id.clone();
+                    let token = auth_token.clone();
+                    Some(tokio::spawn(async move {
+                        stream_run_updates(stream_client, run_id, token, tx).await;
+                    }))
+                } else {
+                    None
+                };
+                let final_resp =
+                    tokio::task::spawn_blocking(move || tui::render_live_run_tui(initial, rx))
+                        .await
+                        .context("TUI task panicked or was cancelled")??;
+                if let Some(task) = stream_task {
+                    task.abort();
+                }
+                if final_resp.state != pb::RunState::Passed as i32 {
+                    std::process::exit(1);
+                }
             } else {
+                let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, true);
+                attach_auth(&mut req, auth_token.as_deref())?;
+                let resp = client.submit_patch(req).await?.into_inner();
                 print_run_summary(&resp);
-            }
-            if resp.state != pb::RunState::Passed as i32 {
-                std::process::exit(1);
+                if resp.state != pb::RunState::Passed as i32 {
+                    std::process::exit(1);
+                }
             }
         }
-        Commands::ImportGha { workflow, out } => {
-            let count = import_gha::import_github_actions(&workflow, &out)?;
+        Commands::ImportGha {
+            workflow,
+            out,
+            force,
+        } => {
+            let report = import_gha::import_github_actions_with_options(&workflow, &out, force)?;
             println!(
                 "Imported {} steps from {} -> {}",
-                count,
+                report.step_count,
                 workflow.display(),
                 out.display()
             );
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
         }
         Commands::Watch {
             repo_id,
@@ -488,11 +528,99 @@ where
     }
 }
 
+async fn stream_run_updates(
+    mut client: pb::control_plane_client::ControlPlaneClient<tonic::transport::Channel>,
+    run_id: String,
+    auth_token: Option<String>,
+    tx: tokio::sync::mpsc::Sender<tui::LiveUpdate>,
+) {
+    let mut completed = false;
+    let mut req = Request::new(pb::StreamRunEventsRequest {
+        run_id: run_id.clone(),
+        include_raw_logs: false,
+    });
+    if attach_auth(&mut req, auth_token.as_deref()).is_ok()
+        && let Ok(resp) = client.stream_run_events(req).await
+    {
+        let mut stream = resp.into_inner();
+        while let Ok(Some(ev)) = stream.message().await {
+            let is_done = matches!(ev.payload, Some(pb::run_event::Payload::RunCompleted(_)));
+            if tx.send(tui::LiveUpdate::Event(ev)).await.is_err() {
+                return;
+            }
+            if is_done {
+                completed = true;
+                break;
+            }
+        }
+    }
+
+    // Fetch authoritative status snapshot after stream close/error (and once after completion so
+    // full distilled diagnostics are guaranteed present).
+    for _ in 0..60 {
+        let mut status_req = Request::new(pb::GetRunStatusRequest {
+            run_id: run_id.clone(),
+        });
+        if attach_auth(&mut status_req, auth_token.as_deref()).is_err() {
+            let _ = tx
+                .send(tui::LiveUpdate::StreamClosed(Some(
+                    "stream auth error".into(),
+                )))
+                .await;
+            return;
+        }
+        match client.get_run_status(status_req).await {
+            Ok(resp) => {
+                let s = resp.into_inner();
+                let done = tui::is_terminal_state(s.state);
+                let snap = pb::SubmitPatchResponse {
+                    run_id: s.run_id,
+                    virtual_tree_hash: String::new(),
+                    state: s.state,
+                    policy: s.policy,
+                    accepted_at_unix_ms: 0,
+                    patch_to_feedback_ms: s.patch_to_feedback_ms,
+                    steps: s.steps,
+                    distilled_diagnostics_json: s.distilled_diagnostics_json,
+                };
+                if tx.send(tui::LiveUpdate::Snapshot(snap)).await.is_err() {
+                    return;
+                }
+                if done || completed {
+                    let _ = tx.send(tui::LiveUpdate::StreamClosed(None)).await;
+                    return;
+                }
+            }
+            Err(_) if completed => {
+                let _ = tx.send(tui::LiveUpdate::StreamClosed(None)).await;
+                return;
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let _ = tx
+        .send(tui::LiveUpdate::StreamClosed(Some(
+            "stream closed before terminal state".into(),
+        )))
+        .await;
+}
+
 fn build_submit_patch_request(
     repo_id: String,
     patch: LocalWorkspacePatch,
     target_steps: Vec<String>,
     stage: String,
+) -> Request<pb::SubmitPatchRequest> {
+    build_submit_patch_request_with_wait(repo_id, patch, target_steps, stage, true)
+}
+
+fn build_submit_patch_request_with_wait(
+    repo_id: String,
+    patch: LocalWorkspacePatch,
+    target_steps: Vec<String>,
+    stage: String,
+    wait_for_completion: bool,
 ) -> Request<pb::SubmitPatchRequest> {
     Request::new(pb::SubmitPatchRequest {
         repo_id,
@@ -510,7 +638,7 @@ fn build_submit_patch_request(
         target_steps,
         stage,
         speculative_queue: false,
-        wait_for_completion: true,
+        wait_for_completion,
     })
 }
 
