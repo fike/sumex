@@ -132,7 +132,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-0", {
       depends_on: ["test-unit"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "0/3", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "0/6", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -154,7 +154,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-1", {
       depends_on: ["test-unit"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "1/3", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "1/6", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -176,7 +176,73 @@ export default definePipeline({
     }),
     step("test-mutation-core-2", {
       depends_on: ["test-unit"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "2/3", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "2/6", "-j", "1", "--timeout", "60"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-diff/Cargo.toml",
+        "crates/sumex-diff/**/*.rs",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+      ],
+      interface_inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-diff/Cargo.toml",
+        "crates/sumex-diff/**/*.rs",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+      ],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+    }),
+    step("test-mutation-core-3", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "3/6", "-j", "1", "--timeout", "60"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-diff/Cargo.toml",
+        "crates/sumex-diff/**/*.rs",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+      ],
+      interface_inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-diff/Cargo.toml",
+        "crates/sumex-diff/**/*.rs",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+      ],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+    }),
+    step("test-mutation-core-4", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "4/6", "-j", "1", "--timeout", "60"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-diff/Cargo.toml",
+        "crates/sumex-diff/**/*.rs",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+      ],
+      interface_inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/sumex-diff/Cargo.toml",
+        "crates/sumex-diff/**/*.rs",
+        "crates/sumex-core/Cargo.toml",
+        "crates/sumex-core/**/*.rs",
+      ],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+    }),
+    step("test-mutation-core-5", {
+      depends_on: ["test-unit"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "5/6", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",

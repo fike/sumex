@@ -27,7 +27,7 @@ Run the gates relevant to your touched paths (or the full matrix before opening 
    `cargo test --workspace --tests`
 3. **Mutation Testing (`0` surviving mutants required when touching `sumex-policy` or `sumex-core`):**
    `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
-   `cargo mutants -p sumex-core --no-shuffle --shard 0/3 -j 4 --timeout 30` *(all 3 shards `0/3`, `1/3`, `2/3`)*
+   `cargo mutants -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30` *(all 6 shards `0/6`..`5/6`)*
    `./deploy/scripts/run-mutants-diff.sh && ./deploy/scripts/test-mutants-diff.sh`
 4. **Line Coverage (`>= 80%` workspace floor):**
    `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
