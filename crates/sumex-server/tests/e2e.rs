@@ -369,7 +369,8 @@ async fn server_mcp_and_control_plane_e2e() {
             String::from_utf8_lossy(&cli_run.stderr)
         );
         let cli_out = String::from_utf8_lossy(&cli_run.stdout);
-        assert!(cli_out.contains("Passed"));
+        assert!(cli_out.contains("PASSED"), "got: {cli_out}");
+        assert!(cli_out.contains("blast_radius="), "got: {cli_out}");
 
         let cli_status = Command::new(&sumex_cli_bin)
             .args(["--server", &grpc_url, "--token", token, "status", run_id])
@@ -403,9 +404,10 @@ async fn server_mcp_and_control_plane_e2e() {
         assert!(!cli_leak.status.success());
         let leak_out = String::from_utf8_lossy(&cli_leak.stdout);
         assert!(
-            leak_out.contains("BlockedByPolicy"),
-            "expected BlockedByPolicy for untracked secret, got: {leak_out}"
+            leak_out.contains("BLOCKED_BY_POLICY"),
+            "expected BLOCKED_BY_POLICY for untracked secret, got: {leak_out}"
         );
+        assert!(leak_out.contains("decision=BLOCK"), "got: {leak_out}");
         assert!(leak_out.contains("SECRET_LEAK_GITHUB_TOKEN"));
     }
 }

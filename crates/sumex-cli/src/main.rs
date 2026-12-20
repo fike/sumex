@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod agent_pack;
+mod output;
 mod tui;
 
 use sumex_cli::import_gha;
@@ -21,9 +22,11 @@ pub mod pb {
 #[derive(Parser, Debug)]
 #[command(name = "sumex", version, about = "Sumex Agent-Native CI/CD CLI & TUI")]
 struct Cli {
+    /// Control plane gRPC server URL (port 50051 by default; port 8080 serves HTTP/MCP)
     #[arg(long, env = "SUMEX_SERVER", default_value = "http://127.0.0.1:50051")]
     server: String,
 
+    /// Optional Bearer authentication token for protected `sumex-server` endpoints
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     token: Option<String>,
 
@@ -79,14 +82,21 @@ enum Commands {
     },
     /// Send uncommitted local git diff to remote sumex-server for speculative execution
     Run {
+        /// Repository identifier sent to `sumex-server` (defaults to the repository root path)
         #[arg(long)]
         repo_id: Option<String>,
+        /// Run only the specified pipeline step ID (repeatable)
         #[arg(long)]
         step: Vec<String>,
+        /// Pipeline stage filter (e.g. `pre_pr`, `post_merge`, `release`, `scheduled`, `eval`, or `all`)
         #[arg(long, default_value = "pre_pr")]
         stage: String,
+        /// Launch the interactive ratatui dashboard with live event streaming (falls back to text if non-TTY)
         #[arg(long)]
         tui: bool,
+        /// Emit structured JSON output matching the MCP `submit_patch` schema
+        #[arg(long, conflicts_with = "tui")]
+        json: bool,
     },
     /// Import a GitHub Actions workflow (.github/workflows/*.yml) into .sumex/pipeline.ts
     ImportGha {
@@ -102,17 +112,27 @@ enum Commands {
     },
     /// Watch uncommitted local git diff and trigger speculative remote runs automatically
     Watch {
+        /// Repository identifier sent to `sumex-server` (defaults to the repository root path)
         #[arg(long)]
         repo_id: Option<String>,
+        /// Run only the specified pipeline step ID (repeatable)
         #[arg(long)]
         step: Vec<String>,
+        /// Pipeline stage filter (e.g. `pre_pr`, `post_merge`, `release`, `scheduled`, `eval`, or `all`)
         #[arg(long, default_value = "pre_pr")]
         stage: String,
+        /// Workspace polling interval in milliseconds (minimum 200 ms)
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
     /// Inspect status and distilled diagnostics for a run
-    Status { run_id: String },
+    Status {
+        /// Run identifier returned by `sumex run` or MCP `submit_patch`
+        run_id: String,
+        /// Emit structured JSON output matching the MCP `get_run_status` schema
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -151,6 +171,7 @@ async fn main() -> Result<()> {
             step,
             stage,
             tui,
+            json,
         } => {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
@@ -161,6 +182,12 @@ async fn main() -> Result<()> {
                     "sumex: stdout/stdin is not an interactive TTY; falling back to plain text summary."
                 );
             }
+            if !repo_root.join(".sumex").join("pipeline.ts").exists() && !json {
+                eprintln!(
+                    "sumex: note: no .sumex/pipeline.ts found under {}; run `sumex init` if the server rejects the repo.",
+                    repo_root.display()
+                );
+            }
             let patch = collect_workspace_patch(&repo_root)?;
 
             let mut client = connect_control_plane(&server_url, &tls_opts).await?;
@@ -168,7 +195,13 @@ async fn main() -> Result<()> {
             if use_tui {
                 let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, false);
                 attach_auth(&mut req, auth_token.as_deref())?;
-                let initial = client.submit_patch(req).await?.into_inner();
+                let initial = client
+                    .submit_patch(req)
+                    .await
+                    .map_err(|status| {
+                        output::format_rpc_error("submit_patch", &server_url, status)
+                    })?
+                    .into_inner();
                 let (tx, rx) = tokio::sync::mpsc::channel::<tui::LiveUpdate>(128);
                 let stream_task = if !tui::is_terminal_state(initial.state) {
                     let stream_client = client.clone();
@@ -193,8 +226,18 @@ async fn main() -> Result<()> {
             } else {
                 let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, true);
                 attach_auth(&mut req, auth_token.as_deref())?;
-                let resp = client.submit_patch(req).await?.into_inner();
-                print_run_summary(&resp);
+                let resp = client
+                    .submit_patch(req)
+                    .await
+                    .map_err(|status| {
+                        output::format_rpc_error("submit_patch", &server_url, status)
+                    })?
+                    .into_inner();
+                if json {
+                    print!("{}", output::format_run_json(&resp)?);
+                } else {
+                    output::print_run_summary(&resp);
+                }
                 if resp.state != pb::RunState::Passed as i32 {
                     std::process::exit(1);
                 }
@@ -246,19 +289,27 @@ async fn main() -> Result<()> {
                     .await
                 {
                     match outcome {
-                        Ok(resp) => print_run_summary(&resp),
+                        Ok(resp) => output::print_run_summary(&resp),
                         Err(e) => eprintln!("sumex watch error (will retry): {e:#}"),
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(200))).await;
             }
         }
-        Commands::Status { run_id } => {
+        Commands::Status { run_id, json } => {
             let mut client = connect_control_plane(&server_url, &tls_opts).await?;
             let mut req = Request::new(pb::GetRunStatusRequest { run_id });
             attach_auth(&mut req, auth_token.as_deref())?;
-            let resp = client.get_run_status(req).await?.into_inner();
-            print!("{}", format_status_summary(&resp));
+            let resp = client
+                .get_run_status(req)
+                .await
+                .map_err(|status| output::format_rpc_error("get_run_status", &server_url, status))?
+                .into_inner();
+            if json {
+                print!("{}", output::format_status_json(&resp)?);
+            } else {
+                print!("{}", output::format_status_summary(&resp));
+            }
         }
     }
 
@@ -386,7 +437,8 @@ fn build_cli_endpoint(server: &str, tls_opts: &CliGrpcTlsOptions) -> Result<Endp
     }
 
     let mut endpoint = Endpoint::from_shared(server.to_string())
-        .with_context(|| format!("invalid server URL '{server}'"))?;
+        .with_context(|| format!("invalid server URL '{server}'"))?
+        .connect_timeout(std::time::Duration::from_secs(5));
     if is_https || has_tls_flags {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut tls = ClientTlsConfig::new();
@@ -418,7 +470,7 @@ async fn connect_control_plane(
     let channel = build_cli_endpoint(server, tls_opts)?
         .connect()
         .await
-        .with_context(|| format!("failed to connect to {server}"))?;
+        .map_err(|err| output::format_connect_error(server, tls_opts, &anyhow::Error::from(err)))?;
     Ok(pb::control_plane_client::ControlPlaneClient::new(channel))
 }
 
@@ -467,8 +519,12 @@ fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
                 .map(|s| s.trim() == "true")
                 .unwrap_or(false);
             if !in_tree {
-                return Err(head_err)
-                    .context("failed to resolve git HEAD (not inside a git working tree)");
+                return Err(head_err).with_context(|| {
+                    format!(
+                        "failed to resolve git HEAD (not inside a git working tree at {}); run `git init` or cd into a Git repository",
+                        repo_root.display()
+                    )
+                });
             }
             if git_output_in(repo_root, &["symbolic-ref", "-q", "HEAD"]).is_err() {
                 return Err(head_err).context("failed to verify git HEAD");
@@ -830,79 +886,6 @@ fn git_raw_output(args: &[&str]) -> Result<String> {
     git_raw_output_in(Path::new("."), args)
 }
 
-fn write_policy_summary(out: &mut String, policy: Option<&pb::PolicySummary>) {
-    use std::fmt::Write as _;
-    if let Some(pol) = policy {
-        let _ = writeln!(
-            out,
-            "Policy: risk={} decision={} violations={:?}",
-            pol.risk_level, pol.decision, pol.violations
-        );
-    }
-}
-
-fn write_distilled_diagnostics(out: &mut String, diagnostics: &[String]) {
-    use std::fmt::Write as _;
-    for dj in diagnostics {
-        let _ = writeln!(out, "\nDistilled Diagnostics:\n{dj}");
-    }
-}
-
-fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let state = pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified);
-    let _ = writeln!(
-        out,
-        "Sumex Run {} => {:?} ({} ms) | tree={}",
-        resp.run_id, state, resp.patch_to_feedback_ms, resp.virtual_tree_hash
-    );
-    write_policy_summary(&mut out, resp.policy.as_ref());
-    for s in &resp.steps {
-        let _ = writeln!(
-            out,
-            "  - {:<16} {:?} | cache={:?} | {} ms | exit={}",
-            s.step_id,
-            pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
-            pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
-            s.duration_ms,
-            s.exit_code
-        );
-    }
-    write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
-    out
-}
-
-fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Run: {} | State: {:?} | patch_to_feedback: {} ms",
-        resp.run_id,
-        pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified),
-        resp.patch_to_feedback_ms
-    );
-    write_policy_summary(&mut out, resp.policy.as_ref());
-    for s in &resp.steps {
-        let _ = writeln!(
-            out,
-            "  - {:<16} {:?} ({:?}, {} ms, exit={})",
-            s.step_id,
-            pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
-            pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
-            s.duration_ms,
-            s.exit_code
-        );
-    }
-    write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
-    out
-}
-
-fn print_run_summary(resp: &pb::SubmitPatchResponse) {
-    print!("{}", format_run_summary(resp));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,7 +934,7 @@ mod tests {
             }],
             distilled_diagnostics_json: vec!["{}".into()],
         };
-        print_run_summary(&resp);
+        output::print_run_summary(&resp);
 
         let ver = git_output(&["--version"]).unwrap();
         assert!(ver.contains("git"));
@@ -961,12 +944,14 @@ mod tests {
         assert!(raw_ver.contains("git") && raw_ver.ends_with('\n'));
         assert!(git_raw_output(&["unknown-subcommand-xyz"]).is_err());
 
-        let formatted = format_run_summary(&resp);
-        assert!(formatted.contains("Sumex Run r1 => Passed"));
+        let formatted = output::format_run_summary(&resp);
+        assert!(formatted.contains("Sumex Run r1 => PASSED"));
+        assert!(formatted.contains("blast_radius=0.00"));
+        assert!(formatted.contains("cache=NONE"));
         assert!(formatted.contains("AUTO_MERGE"));
         assert!(formatted.contains("Distilled Diagnostics"));
 
-        let st = format_status_summary(&pb::GetRunStatusResponse {
+        let st = output::format_status_summary(&pb::GetRunStatusResponse {
             run_id: "r1".into(),
             state: pb::RunState::Passed as i32,
             patch_to_feedback_ms: 15,
@@ -974,7 +959,9 @@ mod tests {
             policy: resp.policy.clone(),
             distilled_diagnostics_json: vec![r#"{"error":"E0308"}"#.into()],
         });
-        assert!(st.contains("Run: r1 | State: Passed | patch_to_feedback: 15 ms"));
+        assert!(st.contains("Run: r1 | State: PASSED | patch_to_feedback: 15 ms"));
+        assert!(st.contains("blast_radius=0.00"));
+        assert!(st.contains("cache=NONE"));
         assert!(st.contains("check"));
         assert!(st.contains("AUTO_MERGE"));
         assert!(st.contains("LOW"));
@@ -1207,14 +1194,19 @@ mod tests {
                 step,
                 stage,
                 tui,
+                json,
             } => {
                 assert_eq!(repo_id.as_deref(), Some("fike/sumex"));
                 assert_eq!(step, vec!["check"]);
                 assert_eq!(stage, "post_merge");
                 assert!(tui);
+                assert!(!json);
             }
             other => panic!("unexpected command {other:?}"),
         }
+
+        let conflict = Cli::try_parse_from(["sumex", "run", "--tui", "--json"]);
+        assert!(conflict.is_err());
 
         let c_watch = Cli::try_parse_from([
             "sumex",
@@ -1246,10 +1238,40 @@ mod tests {
         .unwrap();
         assert!(matches!(c_import.command, Commands::ImportGha { .. }));
 
-        let c_status = Cli::try_parse_from(["sumex", "status", "run_abc"]).unwrap();
+        let c_status = Cli::try_parse_from(["sumex", "status", "run_abc", "--json"]).unwrap();
         match c_status.command {
-            Commands::Status { run_id } => assert_eq!(run_id, "run_abc"),
+            Commands::Status { run_id, json } => {
+                assert_eq!(run_id, "run_abc");
+                assert!(json);
+            }
             other => panic!("unexpected command {other:?}"),
+        }
+
+        // Every flag/arg across root and all subcommands must define help text.
+        use clap::CommandFactory;
+        let root_cmd = Cli::command();
+        for arg in root_cmd.get_arguments() {
+            if matches!(arg.get_id().as_str(), "help" | "version") {
+                continue;
+            }
+            assert!(
+                arg.get_help().is_some(),
+                "missing help text for root arg '{}'",
+                arg.get_id()
+            );
+        }
+        for sub in root_cmd.get_subcommands() {
+            for arg in sub.get_arguments() {
+                if arg.get_id().as_str() == "help" {
+                    continue;
+                }
+                assert!(
+                    arg.get_help().is_some(),
+                    "missing help text for '{} {}'",
+                    sub.get_name(),
+                    arg.get_id()
+                );
+            }
         }
     }
 
