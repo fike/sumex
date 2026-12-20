@@ -2767,8 +2767,8 @@ mod tests {
             let h = public_api_hash(AstLanguage::TypeScript, cjs);
             assert!(h.starts_with("exact:"), "CommonJS `{cjs}` must force exact");
         }
-        let benign_ts_a = "const o = { exports: 1 }; o.exports = 2;\nObject.assign(o, { x: 1 });\nexport function ok(): number { return 1; }";
-        let benign_ts_b = "const o = { exports: 1 }; o.exports = 2;\nObject.assign(o, { x: 1 });\nexport function ok(): number { return 2; }";
+        let benign_ts_a = "const o = { exports: 1 }; o.exports = 2;\nmodule.other = 1;\nfoo[\"exports\"] = 1;\nmodule[\"other\"] = 1;\nObject.assign(o, { x: 1 });\nObject.keys(module.exports);\nfoo.assign(module.exports, {});\nexport function ok(): number { return 1; }";
+        let benign_ts_b = "const o = { exports: 1 }; o.exports = 2;\nmodule.other = 1;\nfoo[\"exports\"] = 1;\nmodule[\"other\"] = 1;\nObject.assign(o, { x: 1 });\nObject.keys(module.exports);\nfoo.assign(module.exports, {});\nexport function ok(): number { return 2; }";
         let h_bt = public_api_hash(AstLanguage::TypeScript, benign_ts_a);
         assert!(!h_bt.starts_with("exact:"), "benign obj.exports got {h_bt}");
         assert_eq!(h_bt, public_api_hash(AstLanguage::TypeScript, benign_ts_b));

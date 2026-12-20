@@ -152,15 +152,15 @@ fn read_grammar_confined(
             "grammar path '{filename}' is not a regular file"
         )));
     }
-    if meta.len() > (MAX_WASM_GRAMMAR_BYTES as u64) {
-        return Err(AstRegistryError::SizeLimitExceeded(format!(
-            "WASM grammar file '{filename}' exceeds {MAX_WASM_GRAMMAR_BYTES} bytes"
-        )));
-    }
     let file = grammars_dir.open(filename)?;
     let mut bytes = Vec::new();
     file.take((MAX_WASM_GRAMMAR_BYTES as u64) + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_WASM_GRAMMAR_BYTES {
+        return Err(AstRegistryError::SizeLimitExceeded(format!(
+            "WASM grammar file '{filename}' exceeds {MAX_WASM_GRAMMAR_BYTES} bytes"
+        )));
+    }
     Ok(Some(bytes))
 }
 
@@ -302,7 +302,7 @@ impl CasGrammarCache {
                     enclosing_symbol_scm: manifest.enclosing_symbol_scm.clone(),
                 },
             )?;
-            registry.push_wasm_store(store);
+            registry.wasm_stores.push(store);
             Ok(())
         }
 
@@ -327,8 +327,10 @@ mod tests {
 
     #[test]
     fn validates_language_ids_and_wasm_headers_strictly() {
+        assert_eq!(MAX_WASM_GRAMMAR_BYTES, 16 * 1024 * 1024);
         assert!(validate_language_id("python").is_ok());
         assert!(validate_language_id("tree_sitter-v2").is_ok());
+        assert!(validate_language_id(&"a".repeat(64)).is_ok());
         for bad in ["", "../rust", "Rust", "1go", "a/b", "a.b", &"a".repeat(65)] {
             assert!(
                 matches!(
@@ -340,6 +342,9 @@ mod tests {
         }
 
         assert!(validate_wasm_grammar_bytes(&synthetic_wasm()).is_ok());
+        let mut exact_wasm = synthetic_wasm();
+        exact_wasm.resize(MAX_WASM_GRAMMAR_BYTES, 0);
+        assert!(validate_wasm_grammar_bytes(&exact_wasm).is_ok());
         assert!(matches!(
             validate_wasm_grammar_bytes(b"\0asm"),
             Err(AstRegistryError::InvalidWasm(_))
@@ -375,10 +380,20 @@ mod tests {
             Err(AstRegistryError::NotFound { .. })
         ));
 
-        // 2. toolchains_dir-only store/load + dual cache backfill into a fresh CAS
+        // 2. toolchains_dir-only store/load (including overwrite & missing lookup) + dual cache backfill
         let tc_only = CasGrammarCache::with_toolchains_dir(toolchains.path().to_path_buf());
         let sha_tc = tc_only.store_wasm_grammar("ruby", &wasm).await.unwrap();
         assert_eq!(sha_tc, sha);
+        // Re-storing over an existing regular file must succeed cleanly.
+        assert_eq!(
+            tc_only.store_wasm_grammar("ruby", &wasm).await.unwrap(),
+            sha
+        );
+        // Missing grammar inside an existing `grammars/` dir returns NotFound.
+        assert!(matches!(
+            tc_only.load_wasm_grammar("missing_lang", &sha).await,
+            Err(AstRegistryError::NotFound { .. })
+        ));
         let fresh_cas_dir = tempfile::tempdir().unwrap();
         let fresh_cas = Arc::new(CasStore::open(fresh_cas_dir.path()).await.unwrap());
         let dual = CasGrammarCache::new(
@@ -390,6 +405,36 @@ mod tests {
             fresh_cas.get_blob(&format!("sha256:{sha}")).await.is_ok(),
             "expected CAS backfill from toolchains_dir"
         );
+
+        // 2b. Exact-max vs over-by-one file size in read_grammar_confined
+        let mut exact_max_wasm = synthetic_wasm();
+        exact_max_wasm.resize(MAX_WASM_GRAMMAR_BYTES, 0);
+        let max_sha = tc_only
+            .store_wasm_grammar("exactmax", &exact_max_wasm)
+            .await
+            .unwrap();
+        assert_eq!(
+            tc_only
+                .load_wasm_grammar("exactmax", &max_sha)
+                .await
+                .unwrap()
+                .len(),
+            MAX_WASM_GRAMMAR_BYTES
+        );
+        let mut over_max_wasm = exact_max_wasm;
+        over_max_wasm.push(0);
+        std::fs::write(
+            toolchains
+                .path()
+                .join(GRAMMARS_SUBDIR)
+                .join(format!("exactmax-{max_sha}.wasm")),
+            &over_max_wasm,
+        )
+        .unwrap();
+        assert!(matches!(
+            tc_only.load_wasm_grammar("exactmax", &max_sha).await,
+            Err(AstRegistryError::SizeLimitExceeded(_))
+        ));
 
         // 3. Tampered file on disk fails closed with DigestMismatch
         let tampered_path = toolchains
@@ -451,6 +496,49 @@ mod tests {
                 file_cache.load_wasm_grammar("zig", &sha).await,
                 Err(AstRegistryError::PathViolation(_))
             ));
+
+            // Non-NotFound I/O errors from symlink_metadata must propagate instead of being masked.
+            // Skip if running as root (uid 0 bypasses directory mode 0o400).
+            let is_root = std::env::var("EUID").ok().as_deref() == Some("0")
+                || std::fs::metadata("/proc/self")
+                    .map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.uid() == 0
+                    })
+                    .unwrap_or(false);
+            if !is_root {
+                use std::os::unix::fs::PermissionsExt;
+                // Mode 0o400 allows opening the directory handle while denying fstatat/lookup (PermissionDenied).
+                let locked_root = tempfile::tempdir().unwrap();
+                std::fs::set_permissions(
+                    locked_root.path(),
+                    std::fs::Permissions::from_mode(0o400),
+                )
+                .unwrap();
+                let locked_cache =
+                    CasGrammarCache::with_toolchains_dir(locked_root.path().to_path_buf());
+                let locked_load = locked_cache.load_wasm_grammar("zig", &sha).await;
+                std::fs::set_permissions(
+                    locked_root.path(),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+                assert!(matches!(locked_load, Err(AstRegistryError::Io(_))));
+
+                let locked_gram_root = tempfile::tempdir().unwrap();
+                let locked_gram = locked_gram_root.path().join(GRAMMARS_SUBDIR);
+                std::fs::create_dir_all(&locked_gram).unwrap();
+                std::fs::set_permissions(&locked_gram, std::fs::Permissions::from_mode(0o400))
+                    .unwrap();
+                let lg_cache =
+                    CasGrammarCache::with_toolchains_dir(locked_gram_root.path().to_path_buf());
+                let lg_write = lg_cache.store_wasm_grammar("zig", &wasm).await;
+                let lg_read = lg_cache.load_wasm_grammar("zig", &sha).await;
+                std::fs::set_permissions(&locked_gram, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                assert!(matches!(lg_write, Err(AstRegistryError::Io(_))));
+                assert!(matches!(lg_read, Err(AstRegistryError::Io(_))));
+            }
         }
     }
 }

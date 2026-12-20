@@ -92,7 +92,7 @@ pub struct LanguagePackRegistry {
     by_name: HashMap<String, usize>,
     by_ext: HashMap<String, usize>,
     #[cfg(feature = "wasm-grammars")]
-    wasm_stores: Vec<tree_sitter::WasmStore>,
+    pub(super) wasm_stores: Vec<tree_sitter::WasmStore>,
 }
 
 impl LanguagePackRegistry {
@@ -236,11 +236,6 @@ impl LanguagePackRegistry {
     pub fn language_ids(&self) -> Vec<&str> {
         self.packs.iter().map(|p| p.language_id.as_str()).collect()
     }
-
-    #[cfg(feature = "wasm-grammars")]
-    pub(super) fn push_wasm_store(&mut self, store: tree_sitter::WasmStore) {
-        self.wasm_stores.push(store);
-    }
 }
 
 fn compile_query(
@@ -286,11 +281,6 @@ fn read_confined_scm(dir: &Dir, name: &str) -> Result<String, AstRegistryError> 
     if !meta.is_file() {
         return Err(AstRegistryError::PathViolation(format!(
             "query path '{name}' is not a regular file"
-        )));
-    }
-    if meta.len() > MAX_SCM_FILE_BYTES {
-        return Err(AstRegistryError::SizeLimitExceeded(format!(
-            "query file '{name}' exceeds {MAX_SCM_FILE_BYTES} bytes"
         )));
     }
     let file = dir.open(name)?;
@@ -1370,7 +1360,27 @@ func TestCalc(t *testing.T) {
         assert!(!extracted.needs_exact);
         assert!(extracted.signatures.iter().any(|s| s.contains("func Hi()")));
 
-        // Oversize and non-file query rejections
+        // Oversize (exact boundary + over-by-one) and non-file query rejections
+        assert_eq!(MAX_SCM_FILE_BYTES, 256 * 1024);
+        let exact_dir = tempfile::tempdir().unwrap();
+        let exact_scm = format!(
+            "(source_file) @api.item\n; {}",
+            "x".repeat((MAX_SCM_FILE_BYTES as usize) - "(source_file) @api.item\n; ".len())
+        );
+        assert_eq!(exact_scm.len() as u64, MAX_SCM_FILE_BYTES);
+        std::fs::write(exact_dir.path().join("public_api.scm"), &exact_scm).unwrap();
+        std::fs::write(
+            exact_dir.path().join("test_integrity.scm"),
+            queries::GO_TEST_INTEGRITY_SCM,
+        )
+        .unwrap();
+        std::fs::write(
+            exact_dir.path().join("enclosing_symbol.scm"),
+            queries::GO_ENCLOSING_SYMBOL_SCM,
+        )
+        .unwrap();
+        assert!(load_pack_sources_from_dir(exact_dir.path(), "go", vec!["go".into()]).is_ok());
+
         let big_dir = tempfile::tempdir().unwrap();
         std::fs::write(
             big_dir.path().join("public_api.scm"),
@@ -1388,8 +1398,10 @@ func TestCalc(t *testing.T) {
             Err(AstRegistryError::PathViolation(_))
         ));
 
-        // Direct *_with_pack helpers + bounds (0, out-of-range, oversize) + nested class vs method
+        // Direct *_with_pack helpers + exact bounds (0, exact end_line, exact MAX_AST_SOURCE_BYTES, oversize)
         let py_nested = r#"class Outer:
+    version: str = "1"
+    _secret: int = 1
     def __init__(self, x: int):
         self.x = x
     def _priv(self) -> int:
@@ -1402,36 +1414,91 @@ func TestCalc(t *testing.T) {
 "#;
         let py_pack = reg.get_by_name("python").unwrap();
         assert_eq!(
-            find_enclosing_symbol_with_pack(py_pack, py_nested, 8)
+            find_enclosing_symbol_with_pack(py_pack, py_nested, 1)
+                .unwrap()
+                .name,
+            "Outer"
+        );
+        assert_eq!(
+            find_enclosing_symbol_with_pack(py_pack, py_nested, 11)
                 .unwrap()
                 .name,
             "inner"
         );
         assert_eq!(
-            find_enclosing_symbol_with_pack(py_pack, py_nested, 7)
+            find_enclosing_symbol_with_pack(py_pack, py_nested, 12)
                 .unwrap()
                 .name,
             "gen"
         );
         assert!(find_enclosing_symbol_with_pack(py_pack, py_nested, 0).is_none());
         assert!(find_enclosing_symbol_with_pack(py_pack, py_nested, 999).is_none());
+        let exact_ast = " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES);
+        assert!(count_test_integrity_with_pack(py_pack, &exact_ast).is_some());
+        let exact_ast_fn = format!(
+            "def top():\n    pass\n{}",
+            " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES - "def top():\n    pass\n".len())
+        );
+        assert_eq!(
+            find_enclosing_symbol_with_pack(py_pack, &exact_ast_fn, 1)
+                .unwrap()
+                .name,
+            "top"
+        );
         let oversized = " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES + 1);
         assert!(count_test_integrity_with_pack(py_pack, &oversized).is_none());
         assert!(find_enclosing_symbol_with_pack(py_pack, &oversized, 1).is_none());
 
-        // Python decorator, dunder kept vs _priv skipped, nested yield does NOT mark outer as <generator>,
-        // __getattr__, dynamic __all__, public vs _private constant
-        let py_dec_a = "@deco\ndef api(x: int) -> int:\n    def inner():\n        yield 1\n    return x\nPUB = 1\n_PRIV = 1\n";
-        let py_dec_b = "@deco\ndef api(x: int) -> int:\n    def inner():\n        yield 2\n    return x + 1\nPUB = 1\n_PRIV = 2\n";
+        // Tie-breaking in find_enclosing_symbol_in_tree (`<` keeps first match on identical byte span)
+        let mut tie_reg = LanguagePackRegistry::default();
+        tie_reg
+            .register_pack(
+                AstLanguage::Python.tree_sitter_language(),
+                LanguagePackSource {
+                    language_id: "py_tie".into(),
+                    extensions: vec!["pyt".into()],
+                    public_api_scm: queries::PYTHON_PUBLIC_API_SCM.into(),
+                    test_integrity_scm: queries::PYTHON_TEST_INTEGRITY_SCM.into(),
+                    enclosing_symbol_scm: "(function_definition name: (identifier) @symbol.name) @symbol.def\n(function_definition body: (block) @symbol.name) @symbol.def\n".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            find_enclosing_symbol_with_pack(
+                tie_reg.get_by_name("py_tie").unwrap(),
+                "def first():\n    pass\n",
+                1
+            )
+            .unwrap()
+            .name,
+            "first"
+        );
+
+        // Python imports, class headers, private class excluded, decorators, dunder vs _priv, public/private fields,
+        // nested yield does NOT mark outer as <generator>, __getattr__, dynamic __all__, public vs _private constant
+        let py_dec_a = "import os\n@cls_deco\nclass Svc:\n    version: str = \"1\"\n    _hidden_field = 1\n    def __init__(self):\n        pass\n    @staticmethod\n    def run(x: int) -> int:\n        return x\n    def _priv(self) -> int:\n        return 0\nclass _Secret:\n    pass\n@deco\ndef api(x: int) -> int:\n    def inner():\n        yield 1\n    return x\nPUB = 1\n_PRIV = 1\n";
+        let py_dec_b = py_dec_a
+            .replace("return x\n", "return x + 0\n")
+            .replace("yield 1", "yield 2")
+            .replace("_PRIV = 1", "_PRIV = 2")
+            .replace("_hidden_field = 1", "_hidden_field = 9");
         let py_dec_sigs =
             crate::ast::extract_public_signatures(AstLanguage::Python, py_dec_a).join("\n");
+        assert!(py_dec_sigs.contains("import os"));
+        assert!(py_dec_sigs.contains("@cls_deco class Svc:"));
+        assert!(py_dec_sigs.contains("version: str = \"1\""));
+        assert!(!py_dec_sigs.contains("_hidden_field"));
+        assert!(py_dec_sigs.contains("def __init__(self):"));
+        assert!(py_dec_sigs.contains("@staticmethod def run(x: int) -> int:"));
+        assert!(!py_dec_sigs.contains("def _priv("));
+        assert!(!py_dec_sigs.contains("_Secret"));
         assert!(py_dec_sigs.contains("@deco"));
         assert!(!py_dec_sigs.contains("<generator>"));
         assert!(py_dec_sigs.contains("PUB = 1"));
         assert!(!py_dec_sigs.contains("_PRIV"));
         assert_eq!(
             public_api_hash(AstLanguage::Python, py_dec_a),
-            public_api_hash(AstLanguage::Python, py_dec_b)
+            public_api_hash(AstLanguage::Python, &py_dec_b)
         );
         assert!(
             public_api_hash(AstLanguage::Python, "def __getattr__(n): return 1\n")
@@ -1440,7 +1507,7 @@ func TestCalc(t *testing.T) {
         assert!(public_api_hash(AstLanguage::Python, "__all__ = [DYN]\n").starts_with("exact:"));
         assert!(public_api_hash(AstLanguage::Python, "__all__ += ['x']\n").starts_with("exact:"));
 
-        // Go methods, const/var, transitive unexported chain, unused unexported type
+        // Go package, methods, const/var, transitive unexported chain, unused unexported type
         let go_chain_a = r#"package demo
 type leaf struct { V int }
 type mid struct { L leaf }
@@ -1451,6 +1518,12 @@ const hiddenConst = 1
 var ExportedVar = 2
 func (p Public) Run() int { return p.M.L.V }
 "#;
+        let go_sigs = crate::ast::extract_public_signatures(AstLanguage::Go, go_chain_a).join("\n");
+        assert!(go_sigs.contains("package demo"));
+        assert!(go_sigs.contains("func (p Public) Run() int"));
+        assert!(go_sigs.contains("const Exported = 1"));
+        assert!(go_sigs.contains("var ExportedVar = 2"));
+        assert!(!go_sigs.contains("hiddenConst"));
         let go_chain_b = go_chain_a
             .replace("U int", "U string")
             .replace("hiddenConst = 1", "hiddenConst = 2")
@@ -1465,7 +1538,7 @@ func (p Public) Run() int { return p.M.L.V }
             public_api_hash(AstLanguage::Go, &go_chain_leaf)
         );
 
-        // Java interface, enum, record, constructor, nested public vs private class
+        // Java package, record, compact constructor, nested public vs private class, enum
         let java_full_a = r#"package com.ex;
 public record Pair(int a, int b) {
     public Pair { if (a < 0) a = 0; }
@@ -1473,6 +1546,12 @@ public record Pair(int a, int b) {
     private static class Hidden { public int h() { return 1; } }
 }
 "#;
+        let java_sigs =
+            crate::ast::extract_public_signatures(AstLanguage::Java, java_full_a).join("\n");
+        assert!(java_sigs.contains("package com.ex;"));
+        assert!(java_sigs.contains("public Pair"));
+        assert!(java_sigs.contains("public static class Inner"));
+        assert!(!java_sigs.contains("Hidden"));
         let java_full_b = java_full_a
             .replace("if (a < 0) a = 0;", "if (a < 0) a = 1;")
             .replace("return 1; } }", "return 9; } }")
