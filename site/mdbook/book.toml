@@ -11,6 +11,7 @@ build-dir = "../../.site-dist/docs"
 create-missing = false
 
 [output.html]
+site-url = "/sumex/docs/"
 default-theme = "light"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/fike/sumex"

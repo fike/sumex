@@ -94,14 +94,14 @@
   --accent-ink-dark: #06131f;
   --accent-tint-light: #e0f2fe;
   --accent-tint-dark: #0c2438;
-  --signal-light: #b45309;
+  --signal-light: #92400e;
   --signal-dark: #fbbf24;
   --signal-tint-light: #fef3c7;
   --signal-tint-dark: #291d09;
   --scroll-track-light: #e2e8f0;
   --scroll-track-dark: #111827;
-  --scroll-thumb-light: #64748b;
-  --scroll-thumb-dark: #475569;
+  --scroll-thumb-light: #475569;
+  --scroll-thumb-dark: #64748b;
   --backdrop-light: rgb(15 23 42 / 0.74);
   --backdrop-dark: rgb(3 7 18 / 0.82);
 
@@ -197,6 +197,22 @@
 html {
   scroll-behavior: smooth;
   text-size-adjust: 100%;
+}
+
+@media (width < 48rem), (pointer: coarse) {
+  .copy-button,
+  .chart-zoom-btn {
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
+    padding: 0.45rem 0.8rem;
+  }
+
+  .footer-links a {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 2.75rem;
+    padding-inline: 0.25rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -356,8 +372,8 @@ kbd,
   align-items: center;
   justify-content: center;
   gap: 0.45rem;
-  min-block-size: 2.5rem;
-  min-inline-size: 2.5rem;
+  min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
   padding: 0.45rem 0.8rem;
   border: 1px solid var(--rule);
   background: var(--surface);
@@ -396,7 +412,9 @@ kbd,
 }
 
 .site-menu a {
-  display: block;
+  display: flex;
+  align-items: center;
+  min-block-size: 2.75rem;
   padding: 0.6rem 0.75rem;
   color: var(--ink);
   text-decoration: none;
@@ -580,6 +598,11 @@ kbd,
   color: var(--ink-muted);
 }
 
+.install-console-head span:last-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .install-row {
   display: flex;
   align-items: center;
@@ -588,21 +611,37 @@ kbd,
   padding: 0.65rem 0.85rem;
 }
 
-.install-row + .install-row {
+.install-row + .install-console-head span:last-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.install-row {
   border-block-start: 1px solid var(--rule);
 }
 
 .install-row pre {
   margin: 0;
   overflow-x: auto;
+  scrollbar-width: thin;
   font-size: 0.78rem;
   line-height: 1.45;
   color: var(--ink);
   flex: 1 1 auto;
 }
 
+pre[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 @media (width < 44rem) {
-  .install-row {
+  .install-console-head span:last-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.install-row {
     align-items: flex-start;
   }
 
@@ -616,8 +655,9 @@ kbd,
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
+  flex-wrap: balance;
   align-items: center;
-  gap: 0.85rem;
+  gap: 0.65rem;
 }
 
 .btn-primary,
@@ -627,7 +667,7 @@ kbd,
   justify-content: center;
   gap: 0.5rem;
   min-block-size: 2.75rem;
-  padding: 0.65rem 1.2rem;
+  padding: 0.6rem 1.05rem;
   font-family: var(--font-body);
   font-size: 0.94rem;
   font-weight: 600;
@@ -845,6 +885,11 @@ kbd,
 }
 
 /* Sections & Typographic Rhythm */
+.dossier-section[id],
+#main-content {
+  scroll-margin-top: 5rem;
+}
+
 .dossier-section {
   padding-block: clamp(3rem, 6vw, 4.75rem);
   border-block-end: 1px solid var(--rule);
@@ -877,6 +922,41 @@ kbd,
   background: var(--surface);
 }
 
+.tablist-wrap {
+  position: relative;
+}
+
+.tablist-cue {
+  position: absolute;
+  inset-block: 0 1px;
+  inline-size: 2.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  font-family: var(--font-mono);
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: var(--accent);
+  opacity: 0;
+  z-index: 2;
+}
+
+.tablist-cue-start {
+  inset-inline-start: 0;
+  background: linear-gradient(to right, var(--surface-alt) 55%, transparent);
+}
+
+.tablist-cue-end {
+  inset-inline-end: 0;
+  background: linear-gradient(to left, var(--surface-alt) 55%, transparent);
+}
+
+.tablist-wrap.has-more-start .tablist-cue-start,
+.tablist-wrap.has-more-end .tablist-cue-end {
+  opacity: 1;
+}
+
 .tablist {
   display: flex;
   overflow-x: auto;
@@ -885,8 +965,7 @@ kbd,
   border-block-end: 1px solid var(--rule);
   background: var(--surface-alt);
   scrollbar-width: none;
-  transition: --fade-start 0.2s, --fade-end 0.2s;
-  --fade-size: 2.5rem;
+  --fade-size: 3rem;
   --fade-dir: right;
   --fade-start-pos: 0;
   --fade-end-pos: 100%;
@@ -894,9 +973,19 @@ kbd,
     linear-gradient(black, black) no-clip subtract,
     linear-gradient(to var(--fade-dir), black, transparent) var(--fade-start-pos) 0 / var(--fade-start) 100% no-repeat no-clip,
     linear-gradient(to var(--fade-dir), transparent, black) var(--fade-end-pos) 0 / var(--fade-end) 100% no-repeat no-clip;
-  animation: reveal-fade-start linear both, hide-fade-end linear both;
-  animation-timeline: scroll(self inline);
-  animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tablist {
+    transition: --fade-start 0.2s, --fade-end 0.2s;
+    animation: reveal-fade-start linear both, hide-fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+  }
+
+  .tablist-cue {
+    transition: opacity 0.16s ease;
+  }
 }
 
 .tablist.more-start {
@@ -926,6 +1015,7 @@ kbd,
 .tablist button {
   position: relative;
   flex: none;
+  min-block-size: 2.75rem;
   scroll-snap-align: start;
   padding: 0.9rem 1.25rem;
   border: 0;
@@ -1034,6 +1124,7 @@ kbd,
   margin: 0;
   padding: 1rem;
   overflow-x: auto;
+  scrollbar-width: thin;
   font-size: 0.83rem;
   line-height: 1.55;
   color: var(--ink);
@@ -1215,7 +1306,7 @@ kbd,
   margin-block-end: 0;
 }
 
-@media (width < 56rem) {
+@media (width < 72rem) {
   .bench-charts-grid {
     grid-template-columns: 1fr;
   }
@@ -1225,6 +1316,7 @@ kbd,
   margin: 0;
   display: flex;
   flex-direction: column;
+  container: chart-plate / inline-size;
 }
 
 .chart-legend {
@@ -1289,7 +1381,7 @@ kbd,
   font-weight: 600;
 }
 
-@media (width < 38rem) {
+@container chart-plate (inline-size < 34rem) {
   .chart-row {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 0.35rem 0.75rem;
@@ -1593,6 +1685,42 @@ dialog::backdrop {
   background: var(--surface);
 }
 
+.mental-model-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (width < 44rem) {
+  .mental-model-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.bench-decoder-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (width < 56rem) {
+  .bench-decoder-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+#architecture .crate-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (width < 66rem) {
+  #architecture .crate-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (width < 42rem) {
+  #architecture .crate-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .crate-cell {
   padding: 1.15rem;
   border-inline-end: 1px solid var(--rule-strong);
@@ -1734,6 +1862,22 @@ dialog::backdrop {
 
   .tablist button[aria-selected="true"]::after {
     border-block-end-color: Highlight;
+  }
+}
+
+@media (width < 48rem), (pointer: coarse) {
+  .copy-button,
+  .chart-zoom-btn {
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
+    padding: 0.45rem 0.8rem;
+  }
+
+  .footer-links a {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 2.75rem;
+    padding-inline: 0.25rem;
   }
 }
 

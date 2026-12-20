@@ -55,6 +55,7 @@
 }
 
 :root {
+  --menu-bar-height: 54px;
   --sumex-font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --sumex-font-body: "Work Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --sumex-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -66,6 +67,7 @@ html.rust {
   --sumex-rule-strong: #0f172a;
   --sumex-backdrop: rgb(15 23 42 / 0.74);
   --sumex-code-bg: #e2e8f0;
+  --sumex-skip-fg: #ffffff;
   --bg: #f4f6f9;
   --fg: #0f172a;
   --sidebar-bg: #eaeef4;
@@ -73,11 +75,11 @@ html.rust {
   --sidebar-non-existant: #475569;
   --sidebar-active: #0369a1;
   --sidebar-spacer: #cbd5e1;
-  --scrollbar: #64748b;
+  --scrollbar: #475569;
   --icons: #334155;
   --icons-hover: #0369a1;
   --links: #0369a1;
-  --inline-code-color: #0369a1;
+  --inline-code-color: #075985;
   --theme-popup-bg: #ffffff;
   --theme-popup-border: #cbd5e1;
   --theme-hover: #e0f2fe;
@@ -103,14 +105,15 @@ html.ayu {
   --sumex-rule-strong: #cbd5e1;
   --sumex-backdrop: rgb(3 7 18 / 0.82);
   --sumex-code-bg: #172033;
+  --sumex-skip-fg: #06131f;
   --bg: #090d16;
   --fg: #e5edf8;
   --sidebar-bg: #111827;
   --sidebar-fg: #e5edf8;
-  --sidebar-non-existant: #64748b;
+  --sidebar-non-existant: #94a3b8;
   --sidebar-active: #38bdf8;
   --sidebar-spacer: #1e293b;
-  --scrollbar: #475569;
+  --scrollbar: #64748b;
   --icons: #94a3b8;
   --icons-hover: #38bdf8;
   --links: #38bdf8;
@@ -165,34 +168,150 @@ pre {
 p code,
 li code,
 td code,
-th code {
+th code,
+a code,
+h1 code,
+h2 code,
+h3 code,
+h4 code,
+blockquote code {
   background-color: var(--sumex-code-bg);
   color: var(--inline-code-color);
+  padding: 0.1em 0.3em;
+  border-radius: 2px;
 }
 
-.sumex-home-link {
+a:hover code {
+  text-decoration: underline;
+}
+
+.sumex-skip-link {
+  position: fixed;
+  inset-block-start: -12rem;
+  inset-inline-start: 1.2rem;
+  z-index: 1000;
+  padding: 0.9rem 1.4rem;
+  background: var(--links);
+  color: var(--sumex-skip-fg);
+  font-size: 1.4rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.sumex-skip-link:focus {
+  inset-block-start: 1rem;
+  outline: 2px solid var(--sumex-rule-strong);
+  outline-offset: 2px;
+}
+
+#mdbook-content main[id],
+#content main[id] {
+  scroll-margin-top: calc(var(--menu-bar-height) + 12px);
+}
+
+#mdbook-content main pre:focus-visible,
+#content main pre:focus-visible {
+  outline: 2px solid var(--links);
+  outline-offset: 2px;
+}
+
+.menu-title {
+  margin: 0;
+  font-family: var(--sumex-font-display);
+  font-weight: 700;
+  font-size: 2rem;
+}
+
+.sumex-title-short,
+.sumex-home-short {
+  display: none;
+}
+
+.left-buttons,
+.right-buttons {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+}
+
+.menu-bar .icon-button,
+.right-buttons a {
   display: inline-flex;
   align-items: center;
-  min-block-size: 2rem;
-  padding: 0.25rem 0.65rem;
+  justify-content: center;
+  min-inline-size: 4.4rem;
+  min-block-size: 4.4rem;
+  padding: 0 0.8rem;
+}
+
+.right-buttons .sumex-home-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 3.6rem;
+  padding: 0.4rem 1rem;
   margin-inline-end: 0.45rem;
   border: 1px solid var(--sidebar-spacer);
   font-family: var(--sumex-font-mono);
-  font-size: 0.78rem;
+  font-size: 1.3rem;
   font-weight: 600;
   color: var(--links);
   text-decoration: none;
   vertical-align: middle;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.sumex-home-link:hover {
+.right-buttons .sumex-home-link:hover {
   background: var(--theme-hover);
   border-color: var(--links);
 }
 
-.sumex-home-link:focus-visible {
+.right-buttons .sumex-home-link:focus-visible {
   outline: 2px solid var(--links);
   outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .left-buttons {
+    margin: 0 2px;
+  }
+
+  .right-buttons {
+    margin: 0 4px;
+  }
+
+  #mdbook-menu-bar a[href$="print.html"],
+  #mdbook-menu-bar a[rel="edit"] {
+    display: none;
+  }
+
+  .sumex-home-full {
+    display: none;
+  }
+
+  .sumex-home-short {
+    display: inline;
+  }
+
+  .right-buttons .sumex-home-link {
+    min-block-size: 4.4rem;
+    padding: 0 0.9rem;
+    margin-inline-end: 0.2rem;
+    font-size: 1.25rem;
+  }
+
+  .sumex-title-long {
+    display: none;
+  }
+
+  .sumex-title-short {
+    display: inline;
+  }
+
+  .menu-title {
+    font-size: 1.6rem;
+    min-inline-size: 0;
+  }
 }
 
 /* Click-to-zoom SVG Chart Lightbox (Native <dialog>) */
@@ -234,11 +353,11 @@ th code {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem 1rem;
-  padding: 0.55rem 0.85rem;
+  padding: 0.8rem 1.2rem;
   border-block-start: 1px solid var(--sidebar-spacer);
   background: var(--sidebar-bg);
   font-family: var(--sumex-font-mono);
-  font-size: 0.78rem;
+  font-size: 1.3rem;
   color: var(--icons);
 }
 
@@ -287,7 +406,7 @@ th code {
 .sumex-zoom-title {
   margin: 0;
   font-family: var(--sumex-font-mono);
-  font-size: 0.85rem;
+  font-size: 1.4rem;
   font-weight: 600;
   color: var(--fg);
 }
@@ -308,14 +427,14 @@ th code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-inline-size: 2rem;
-  min-block-size: 2rem;
-  padding: 0.3rem 0.65rem;
+  min-inline-size: 4.4rem;
+  min-block-size: 4.4rem;
+  padding: 0.6rem 1.1rem;
   border: 1px solid var(--sidebar-spacer);
   background: var(--bg);
   color: var(--fg);
   font-family: var(--sumex-font-mono);
-  font-size: 0.78rem;
+  font-size: 1.3rem;
   font-weight: 600;
   text-decoration: none;
   cursor: pointer;
