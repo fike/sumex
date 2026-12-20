@@ -145,7 +145,7 @@ export interface ScheduleSpec {
 
 export interface AstEarlyCutoffConfig {
   enabled: boolean;
-  languages?: Array<"rust" | "typescript">;
+  languages?: Array<"rust" | "typescript" | "tsx" | "python" | "go" | "java">;
 }
 
 export interface FlakinessConfig {
