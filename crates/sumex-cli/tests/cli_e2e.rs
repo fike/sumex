@@ -261,4 +261,83 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
     );
     assert!(!nested.join(".sumex/pipeline.ts").exists());
     assert!(!nested.join(".agents").exists());
+
+    // 7. `sumex import-gha` refuses overwrite without `--force`, overwrites with `--force`,
+    //    refuses symlinks, and emits compatibility warnings on stderr.
+    let warn_wf = repo.path().join(".github/workflows/warn.yml");
+    std::fs::write(
+        &warn_wf,
+        "name: Warn\njobs:\n  svc:\n    if: github.ref == 'refs/heads/main'\n    services:\n      redis:\n        image: redis:7\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo ok\n",
+    )
+    .unwrap();
+    let warn_out = repo.path().join(".sumex/warn.ts");
+    let first_imp = Command::new(bin)
+        .args([
+            "import-gha",
+            "--workflow",
+            warn_wf.to_str().unwrap(),
+            "--out",
+            warn_out.to_str().unwrap(),
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        first_imp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first_imp.stderr)
+    );
+    let warn_stderr = String::from_utf8_lossy(&first_imp.stderr);
+    assert!(warn_stderr.contains("warning:"), "{warn_stderr}");
+    assert!(warn_stderr.contains("services:"), "{warn_stderr}");
+    assert!(warn_stderr.contains("if:"), "{warn_stderr}");
+    assert!(warn_stderr.contains("uses:"), "{warn_stderr}");
+
+    let deny_overwrite = Command::new(bin)
+        .args([
+            "import-gha",
+            "--workflow",
+            warn_wf.to_str().unwrap(),
+            "--out",
+            warn_out.to_str().unwrap(),
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!deny_overwrite.status.success());
+    assert!(String::from_utf8_lossy(&deny_overwrite.stderr).contains("--force"));
+
+    let force_overwrite = Command::new(bin)
+        .args([
+            "import-gha",
+            "--workflow",
+            warn_wf.to_str().unwrap(),
+            "--out",
+            warn_out.to_str().unwrap(),
+            "--force",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(force_overwrite.status.success());
+
+    #[cfg(unix)]
+    {
+        let sym_out = repo.path().join(".sumex/sym-out.ts");
+        std::os::unix::fs::symlink(repo.path().join("README.md"), &sym_out).unwrap();
+        let sym_imp = Command::new(bin)
+            .args([
+                "import-gha",
+                "--workflow",
+                warn_wf.to_str().unwrap(),
+                "--out",
+                sym_out.to_str().unwrap(),
+                "--force",
+            ])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(!sym_imp.status.success());
+        assert!(String::from_utf8_lossy(&sym_imp.stderr).contains("symlink"));
+    }
 }

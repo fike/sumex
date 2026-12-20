@@ -90,10 +90,15 @@ enum Commands {
     },
     /// Import a GitHub Actions workflow (.github/workflows/*.yml) into .sumex/pipeline.ts
     ImportGha {
+        /// Path to the GitHub Actions workflow YAML file
         #[arg(long, default_value = ".github/workflows/ci.yml")]
         workflow: PathBuf,
+        /// Destination path for the generated `.sumex/pipeline.ts`
         #[arg(long, default_value = ".sumex/pipeline.ts")]
         out: PathBuf,
+        /// Overwrite destination file if it already exists
+        #[arg(long)]
+        force: bool,
     },
     /// Watch uncommitted local git diff and trigger speculative remote runs automatically
     Watch {
@@ -167,14 +172,21 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::ImportGha { workflow, out } => {
-            let count = import_gha::import_github_actions(&workflow, &out)?;
+        Commands::ImportGha {
+            workflow,
+            out,
+            force,
+        } => {
+            let report = import_gha::import_github_actions_with_options(&workflow, &out, force)?;
             println!(
                 "Imported {} steps from {} -> {}",
-                count,
+                report.step_count,
                 workflow.display(),
                 out.display()
             );
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
         }
         Commands::Watch {
             repo_id,
