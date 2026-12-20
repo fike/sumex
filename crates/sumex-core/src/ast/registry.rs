@@ -91,6 +91,8 @@ pub struct LanguagePackRegistry {
     packs: Vec<CompiledLanguagePack>,
     by_name: HashMap<String, usize>,
     by_ext: HashMap<String, usize>,
+    #[cfg(feature = "wasm-grammars")]
+    wasm_stores: Vec<tree_sitter::WasmStore>,
 }
 
 impl LanguagePackRegistry {
@@ -233,6 +235,11 @@ impl LanguagePackRegistry {
     /// Lists canonical IDs of all registered language packs in registration order.
     pub fn language_ids(&self) -> Vec<&str> {
         self.packs.iter().map(|p| p.language_id.as_str()).collect()
+    }
+
+    #[cfg(feature = "wasm-grammars")]
+    pub(super) fn push_wasm_store(&mut self, store: tree_sitter::WasmStore) {
+        self.wasm_stores.push(store);
     }
 }
 

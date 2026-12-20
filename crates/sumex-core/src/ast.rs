@@ -5,6 +5,7 @@ pub mod queries;
 pub mod registry;
 mod rust;
 mod typescript;
+pub mod wasm_cache;
 
 use crate::cas::sha256_hex;
 use rust::{RustCollector, collect_rust_local_names};
