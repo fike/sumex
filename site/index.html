@@ -63,19 +63,20 @@
           </ul>
         </nav>
 
-        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch color scheme">
-          <span class="icon-to-dark" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <button id="theme-toggle" class="theme-toggle" type="button">
+          <span class="icon-to-dark">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
             </svg>
+            <span class="visually-hidden">Switch to dark theme</span>
           </span>
-          <span class="icon-to-light" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <span class="icon-to-light">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4"/>
               <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
             </svg>
+            <span class="visually-hidden">Switch to light theme</span>
           </span>
-          <span class="visually-hidden">Toggle color scheme</span>
         </button>
       </div>
     </div>
@@ -103,7 +104,7 @@
               <span>APACHE-2.0</span>
             </div>
             <div class="install-row">
-              <pre><code id="cmd-install-sh">curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh &amp;&amp; bash install.sh --components all</code></pre>
+              <pre tabindex="0" role="region" aria-label="Shell installer command"><code id="cmd-install-sh">curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/fike/sumex/main/deploy/scripts/install.sh -o install.sh &amp;&amp; bash install.sh --components all</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="cmd-install-sh" aria-label="Copy shell installer command">
                   <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -119,7 +120,7 @@
               </span>
             </div>
             <div class="install-row">
-              <pre><code id="cmd-install-cargo">cargo binstall sumex-cli sumex-server</code></pre>
+              <pre tabindex="0" role="region" aria-label="Cargo binstall command"><code id="cmd-install-cargo">cargo binstall sumex-cli sumex-server</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="cmd-install-cargo" aria-label="Copy cargo-binstall command">
                   <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -151,10 +152,10 @@
           </div>
 
           <div class="plate-schematic">
-            <svg viewBox="0 0 520 156" role="img" aria-label="Sequential diagram showing unified diff or GitHub poller input flowing step-by-step through TypeScript DSL parsing, PolicyEngine guardrails, CAS and AST cache check, optional Overlay, Firecracker, or Kata runner execution on cache misses, and into Check Runs and MCP outputs">
+            <svg viewBox="0 0 544 156" role="img" aria-label="Sequential diagram showing unified diff or GitHub poller input flowing step-by-step through TypeScript DSL parsing, PolicyEngine guardrails, CAS and AST cache check, optional Overlay, Firecracker, or Kata runner execution on cache misses, and into Check Runs and MCP outputs">
               <rect x="8" y="42" width="118" height="72" fill="none" stroke="currentColor" stroke-width="1.5"/>
               <text x="67" y="72" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="currentColor">PATCH / POLL</text>
-              <text x="67" y="91" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">MCP · CLI · ETag</text>
+              <text x="67" y="91" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink-muted)">MCP · CLI · ETag</text>
 
               <path d="M126 78h22v-54h14" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
@@ -175,11 +176,11 @@
 
               <path d="M356 96h16V78h16M356 132h16V78" stroke="currentColor" stroke-width="1.4" fill="none"/>
 
-              <rect x="388" y="28" width="124" height="100" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
-              <text x="450" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="var(--accent)">CHECK RUNS</text>
-              <text x="450" y="76" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">MCP · gRPC · TUI</text>
-              <text x="450" y="96" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="currentColor" opacity="0.75">Distilled JSON</text>
-              <text x="450" y="114" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--signal)">SLSA v1.0 JSON + Audit</text>
+              <rect x="388" y="28" width="148" height="100" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+              <text x="462" y="56" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="var(--accent)">CHECK RUNS</text>
+              <text x="462" y="76" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="currentColor">MCP · gRPC · TUI</text>
+              <text x="462" y="96" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" fill="var(--ink-muted)">Distilled JSON</text>
+              <text x="462" y="114" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.5" fill="var(--signal)">SLSA v1.0 + Audit</text>
             </svg>
           </div>
 
@@ -294,11 +295,15 @@
         </div>
 
         <div class="tabs">
-          <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Sumex workflows">
-            <button type="button" role="tab" id="tab-speculative" aria-selected="true" focusgroupstart>Local Speculative TUI</button>
-            <button type="button" role="tab" id="tab-mcp" aria-selected="false">AI Agent MCP &amp; Distill</button>
-            <button type="button" role="tab" id="tab-github" aria-selected="false">Zero-Webhook GitHub CI/CD</button>
-            <button type="button" role="tab" id="tab-k8s" aria-selected="false">Docker &amp; Multi-Tier K8s</button>
+          <div class="tablist-wrap">
+            <span class="tablist-cue tablist-cue-start" aria-hidden="true">&#8249;</span>
+            <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Sumex workflows">
+              <button type="button" role="tab" id="tab-speculative" aria-selected="true" aria-controls="panel-speculative" focusgroupstart>Local Speculative TUI</button>
+              <button type="button" role="tab" id="tab-mcp" aria-selected="false" aria-controls="panel-mcp">AI Agent MCP &amp; Distill</button>
+              <button type="button" role="tab" id="tab-github" aria-selected="false" aria-controls="panel-github">Zero-Webhook GitHub CI/CD</button>
+              <button type="button" role="tab" id="tab-k8s" aria-selected="false" aria-controls="panel-k8s">Docker &amp; Multi-Tier K8s</button>
+            </div>
+            <span class="tablist-cue tablist-cue-end" aria-hidden="true">&#8250;</span>
           </div>
 
           <div role="tabpanel" id="panel-speculative" aria-labelledby="tab-speculative" tabindex="0">
@@ -330,7 +335,7 @@
                     <span class="tip" role="status"></span>
                   </span>
                 </div>
-                <pre><code id="code-speculative"><span class="code-comment"># Terminal 1 — Start control plane daemon (Copy-on-Write or auto fallback)</span>
+                <pre tabindex="0" role="region" aria-label="Speculative local CLI workflow commands"><code id="code-speculative"><span class="code-comment"># Terminal 1 — Start control plane daemon (Copy-on-Write or auto fallback)</span>
 sumex-server --repo-root . --runner overlay --data-dir .sumex-data
 
 <span class="code-comment"># Terminal 2 — Create starter .sumex/pipeline.ts and validate uncommitted diffs</span>
@@ -374,7 +379,7 @@ sumex run --tui
                     <span class="tip" role="status"></span>
                   </span>
                 </div>
-                <pre><code id="code-mcp">{
+                <pre tabindex="0" role="region" aria-label="MCP client configuration JSON"><code id="code-mcp">{
   "mcpServers": {
     "sumex": {
       "url": "http://127.0.0.1:8080/mcp"
@@ -414,7 +419,7 @@ sumex run --tui
                     <span class="tip" role="status"></span>
                   </span>
                 </div>
-                <pre><code id="code-github"><span class="code-comment"># Start outbound GitHub App ETag poller</span>
+                <pre tabindex="0" role="region" aria-label="GitHub App poller startup command"><code id="code-github"><span class="code-comment"># Start outbound GitHub App ETag poller</span>
 sumex-server \
   --repo-root /var/lib/sumex/repos \
   --runner overlay \
@@ -455,7 +460,7 @@ sumex-server \
                     <span class="tip" role="status"></span>
                   </span>
                 </div>
-                <pre><code id="code-k8s"><span class="code-comment"># From a cloned sumex repo — Distributed Docker Compose (hybrid + 2 workers)</span>
+                <pre tabindex="0" role="region" aria-label="Docker Compose and Helm commands"><code id="code-k8s"><span class="code-comment"># From a cloned sumex repo — Distributed Docker Compose (hybrid + 2 workers)</span>
 SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
   --profile distributed up -d --build --scale sumex-worker=2
 
@@ -669,7 +674,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-label">Legacy kubectl claim (opt)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-signal" fill="#b45309" x="0" y="0" width="100" height="18"/>
+                    <rect class="bar-fill-signal" fill="#92400e" x="0" y="0" width="100" height="18"/>
                   </svg>
                 </span>
                 <span class="chart-row-val delta-warn">337.1 ms</span>
