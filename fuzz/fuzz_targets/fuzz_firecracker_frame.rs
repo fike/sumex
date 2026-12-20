@@ -10,7 +10,7 @@ use sumex_runner::firecracker::{
 const MAX_FUZZ_TAR_BYTES: usize = 32 * 1024;
 
 fuzz_target!(|data: &[u8]| {
-    let markers = FramingMarkers::with_nonce("fuzz0000");
+    let markers = FramingMarkers::from_marker_tag("fuzz0000");
     let _ = parse_framed_output_with_outputs(data, &markers, false);
     let with_outs = parse_framed_output_with_outputs(data, &markers, true);
 

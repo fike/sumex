@@ -215,7 +215,7 @@ fn replay_patch_apply_corpus_smoke() {
 
 #[test]
 fn replay_firecracker_frame_corpus_smoke() {
-    let markers = FramingMarkers::with_nonce("fuzz0000");
+    let markers = FramingMarkers::from_marker_tag("fuzz0000");
     let matcher = OutputMatcher::new(&["**/*".to_string()]).expect("valid output matcher");
     for (name, bytes) in load_corpus("fuzz_firecracker_frame") {
         for input in mutations(&bytes) {

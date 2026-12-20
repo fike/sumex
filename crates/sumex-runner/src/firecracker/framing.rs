@@ -38,18 +38,18 @@ pub struct FramingMarkers {
 }
 
 impl FramingMarkers {
-    pub fn with_nonce(nonce: &str) -> Self {
+    pub fn from_marker_tag(tag: &str) -> Self {
         Self {
-            tar_eof: format!("__SUMEX_TAR_{nonce}__"),
-            out_start: format!("__SUMEX_OUT_{nonce}__"),
-            err_start: format!("__SUMEX_ERR_{nonce}__"),
-            outputs_start: format!("__SUMEX_OUTS_{nonce}__"),
-            exit_prefix: format!("__SUMEX_EXIT_{nonce}__:"),
+            tar_eof: format!("__SUMEX_TAR_{tag}__"),
+            out_start: format!("__SUMEX_OUT_{tag}__"),
+            err_start: format!("__SUMEX_ERR_{tag}__"),
+            outputs_start: format!("__SUMEX_OUTS_{tag}__"),
+            exit_prefix: format!("__SUMEX_EXIT_{tag}__:"),
         }
     }
 
     pub(super) fn random() -> Self {
-        Self::with_nonce(&generate_random_nonce_hex())
+        Self::from_marker_tag(&generate_random_nonce_hex())
     }
 }
 
