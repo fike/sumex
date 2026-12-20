@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod agent_pack;
-mod import_gha;
 mod tui;
+
+use sumex_cli::import_gha;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

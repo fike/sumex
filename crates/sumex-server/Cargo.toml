@@ -71,6 +71,7 @@ opentelemetry_sdk = { version = "0.33.1", features = ["metrics", "testing"] }
 proptest.workspace = true
 rcgen.workspace = true
 serde-saphyr.workspace = true
+sumex-cli = { path = "../sumex-cli" }
 tower.workspace = true
 
 [build-dependencies]

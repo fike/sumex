@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use sumex_core::patch::{
+    FileDelta, FileDeltaOp, OutputMatcher, VirtualWorkspace, contains_git_binary_patch,
+    extract_touched_paths_from_diff,
+};
 use sumex_core::{AstLanguage, DistillerKind, public_api_hash};
 use sumex_distill::{DistillRequest, distill_output};
 use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::{PolicyEngine, PolicyFileDelta};
+use sumex_runner::firecracker::{
+    FramingMarkers, extract_outputs_from_tar_b64, parse_framed_output_with_outputs,
+};
 
 fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus")
@@ -148,9 +156,90 @@ fn replay_gha_yaml_corpus_smoke() {
     for (name, bytes) in load_corpus("fuzz_gha_yaml") {
         for input in mutations(&bytes) {
             if let Ok(src) = std::str::from_utf8(&input) {
-                let res = serde_saphyr::from_str::<serde_json::Value>(src);
+                let res = sumex_cli::import_gha::convert_github_actions_yaml(src);
                 if name == "01_valid.yml" && input == bytes {
-                    assert!(res.is_ok(), "expected valid seed 01_valid.yml to parse");
+                    let (ts, count) =
+                        res.expect("expected valid seed 01_valid.yml to convert via import_gha");
+                    assert!(count >= 1, "expected at least one imported step");
+                    assert!(
+                        evaluate_pipeline_ts(&ts).is_ok(),
+                        "generated pipeline.ts from 01_valid.yml must evaluate cleanly: {ts}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_patch_apply_corpus_smoke() {
+    for (name, bytes) in load_corpus("fuzz_patch_apply") {
+        for input in mutations(&bytes) {
+            let diff_str = String::from_utf8_lossy(&input);
+            sumex_diff::visit_diff_header_lines(&diff_str, |line, _is_git| {
+                if let Some(rest) = line.strip_prefix("diff --git ") {
+                    let _ = sumex_diff::parse_diff_git_paths(rest);
+                } else if let Some(rest) = line.strip_prefix("@@ ") {
+                    let _ = sumex_diff::parse_hunk_header(rest);
+                } else {
+                    let _ = sumex_diff::parse_diff_header_path(line);
+                }
+                ControlFlow::Continue(())
+            });
+            let _ = extract_touched_paths_from_diff(&diff_str);
+            let is_binary = contains_git_binary_patch(&diff_str);
+            let res = VirtualWorkspace::materialize(
+                None,
+                "",
+                &diff_str,
+                &[FileDelta {
+                    path: "smoke.txt".to_string(),
+                    op: FileDeltaOp::Upsert,
+                    content: input.clone(),
+                    mode: None,
+                }],
+            );
+            if input == bytes {
+                if name == "01_valid_add.diff" {
+                    assert!(res.is_ok(), "expected valid add diff to materialize");
+                } else if name == "03_git_binary.diff" {
+                    assert!(is_binary, "expected 03_git_binary.diff detected as binary");
+                    assert!(res.is_err(), "GIT binary patch must be rejected");
+                } else if name == "02_traversal_escape.diff" {
+                    assert!(res.is_err(), "traversal diff must be rejected");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_firecracker_frame_corpus_smoke() {
+    let markers = FramingMarkers::with_nonce("fuzz0000");
+    let matcher = OutputMatcher::new(&["**/*".to_string()]).expect("valid output matcher");
+    for (name, bytes) in load_corpus("fuzz_firecracker_frame") {
+        for input in mutations(&bytes) {
+            let no_outs = parse_framed_output_with_outputs(&input, &markers, false);
+            let with_outs = parse_framed_output_with_outputs(&input, &markers, true);
+            let dir = tempfile::tempdir().expect("tempdir");
+            if let Ok(ref parsed) = with_outs
+                && let Some(ref raw_b64) = parsed.outputs_b64
+            {
+                let _ = extract_outputs_from_tar_b64(raw_b64, dir.path(), &matcher);
+            } else if input.len() <= 32 * 1024 {
+                let _ = extract_outputs_from_tar_b64(&input, dir.path(), &matcher);
+            }
+            if input == bytes {
+                if name == "01_valid_frame.txt" {
+                    let parsed = no_outs.expect("valid frame should parse");
+                    assert_eq!(parsed.exit_code, 0);
+                } else if name == "02_outputs_frame.txt" {
+                    let parsed = with_outs.expect("outputs frame should parse");
+                    assert_eq!(parsed.exit_code, 0);
+                    assert!(parsed.outputs_b64.is_some());
+                } else if name == "03_truncated_corrupt.bin" {
+                    assert!(no_outs.is_err());
+                    assert!(with_outs.is_err());
                 }
             }
         }

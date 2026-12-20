@@ -8,15 +8,17 @@ MODE="smoke"
 
 usage() {
   cat <<'EOF'
-Usage: run-fuzz.sh [--smoke | --scheduled]
+Usage: run-fuzz.sh [--smoke | --scheduled] [--require-libfuzzer]
 
 Options:
-  --smoke      Replay checked-in fuzz corpora + deterministic mutations (stable Rust)
-  --scheduled  Run cargo +nightly fuzz (if installed) or fallback to corpus smoke + 512 proptest cases
-  -h, --help   Show this help message
+  --smoke              Replay checked-in fuzz corpora + deterministic mutations (stable Rust)
+  --scheduled          Run cargo +nightly fuzz (if installed) or fallback to corpus smoke + 512 proptest cases
+  --require-libfuzzer  Fail closed in --scheduled mode if cargo-fuzz or nightly toolchain is unavailable
+  -h, --help           Show this help message
 EOF
 }
 
+REQUIRE_LIBFUZZER=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --smoke)
@@ -25,6 +27,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --scheduled)
       MODE="scheduled"
+      shift
+      ;;
+    --require-libfuzzer)
+      REQUIRE_LIBFUZZER=1
       shift
       ;;
     -h|--help)
@@ -47,10 +53,12 @@ TARGETS=(
   fuzz_ast_hash
   fuzz_distill
   fuzz_gha_yaml
+  fuzz_patch_apply
+  fuzz_firecracker_frame
 )
 
 run_smoke() {
-  echo "[fuzz] Replaying checked-in seed corpora across all 5 fuzz targets..."
+  echo "[fuzz] Replaying checked-in seed corpora across all ${#TARGETS[@]} fuzz targets..."
   cargo test --locked -p sumex-server --test fuzz_corpus_smoke
 }
 
@@ -81,6 +89,10 @@ if [[ "$HAS_CARGO_FUZZ" -eq 1 && "$HAS_NIGHTLY" -eq 1 ]]; then
     cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECS"
   done
 else
+  if [[ "$REQUIRE_LIBFUZZER" -eq 1 ]]; then
+    echo "error: --require-libfuzzer set, but cargo-fuzz or nightly toolchain is unavailable" >&2
+    exit 1
+  fi
   echo "[fuzz] cargo-fuzz or nightly toolchain unavailable; running smoke + expanded proptest suite..."
   run_smoke
   PROPTEST_CASES="${SUMEX_PROPTEST_CASES:-512}"
@@ -89,5 +101,5 @@ else
   cargo test --locked -p sumex-core --test proptest_core
   cargo test --locked -p sumex-distill --test proptest_distill
   cargo test --locked -p sumex-server --test proptest_scheduler
-  cargo test --locked -p sumex-cli --bin sumex proptest_import_gha
+  cargo test --locked -p sumex-cli --lib proptest_import_gha
 fi

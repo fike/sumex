@@ -19,15 +19,31 @@ fi
 
 OFFLINE_MODE=0
 SHOW_STATS=0
+HAS_MANIFEST_ARG=0
+PREV_IS_MANIFEST=0
 CHECK_ARGS=()
 
 for arg in "$@"; do
+  if [[ "$PREV_IS_MANIFEST" -eq 1 ]]; then
+    PREV_IS_MANIFEST=0
+    CHECK_ARGS+=("$arg")
+    continue
+  fi
   case "$arg" in
     --offline)
       OFFLINE_MODE=1
       ;;
     --show-stats|-s)
       SHOW_STATS=1
+      ;;
+    --manifest-path)
+      HAS_MANIFEST_ARG=1
+      PREV_IS_MANIFEST=1
+      CHECK_ARGS+=("$arg")
+      ;;
+    --manifest-path=*)
+      HAS_MANIFEST_ARG=1
+      CHECK_ARGS+=("$arg")
       ;;
     --help|-h)
       cat <<'EOF'
@@ -98,4 +114,8 @@ if [[ "$SHOW_STATS" -eq 1 ]]; then
 fi
 
 cd "$ROOT_DIR"
+if [[ "$HAS_MANIFEST_ARG" -eq 0 && -f "${ROOT_DIR}/fuzz/Cargo.toml" ]]; then
+  cargo deny "${DENY_GLOBAL_ARGS[@]}" check ${CHECK_FLAGS[@]+"${CHECK_FLAGS[@]}"} "${CHECK_ARGS[@]}"
+  exec cargo deny "${DENY_GLOBAL_ARGS[@]}" --manifest-path "${ROOT_DIR}/fuzz/Cargo.toml" --config "${ROOT_DIR}/deny.toml" check ${CHECK_FLAGS[@]+"${CHECK_FLAGS[@]}"} "${CHECK_ARGS[@]}"
+fi
 exec cargo deny "${DENY_GLOBAL_ARGS[@]}" check ${CHECK_FLAGS[@]+"${CHECK_FLAGS[@]}"} "${CHECK_ARGS[@]}"

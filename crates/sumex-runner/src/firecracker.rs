@@ -7,16 +7,17 @@ mod guest_script;
 mod slots;
 mod vsock;
 
+pub use framing::{
+    FramedGuestOutput, FramingMarkers, extract_outputs_from_tar_b64,
+    parse_framed_output_with_outputs,
+};
 pub use guards::{sweep_stale_snapshot_temps, sweep_stale_socket_dirs, sweep_stale_socket_dirs_in};
 pub use slots::{SlotGuard, SlotPool};
 
 use crate::{RunnerError, SandboxRunner, StepExecutionOutput};
 use api::{fc_api, spawn_firecracker, sync_dir, sync_file};
 use async_trait::async_trait;
-use framing::{
-    FramingMarkers, extract_outputs_from_tar_b64, generate_short_nonce_hex, pack_workspace_base64,
-    parse_framed_output_with_outputs,
-};
+use framing::{generate_short_nonce_hex, pack_workspace_base64};
 use guards::{FirecrackerVmGuard, TempFilesCleanupGuard, VmSocketDir};
 use guest_script::{build_guest_script_with_uid, validate_guest_workdir};
 use serde_json::json;

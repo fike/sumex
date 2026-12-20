@@ -18,15 +18,22 @@ ADVISORY_DB="${SUMEX_ADVISORY_DB_DIR:-${CARGO_HOME_DIR}/advisory-db}"
 OFFLINE_MODE=0
 NO_YANKED=0
 HAS_DENY_YANKED=0
+HAS_FILE_ARG=0
 PASS_ARGS=()
 SEEN_DOUBLE_DASH=0
 PREV_IS_DENY=0
+PREV_IS_FILE=0
 
 for arg in "$@"; do
   if [[ "$SEEN_DOUBLE_DASH" -eq 0 ]]; then
     if [[ "$PREV_IS_DENY" -eq 1 ]]; then
       [[ "$arg" == "yanked" ]] && HAS_DENY_YANKED=1
       PREV_IS_DENY=0
+      PASS_ARGS+=("$arg")
+      continue
+    fi
+    if [[ "$PREV_IS_FILE" -eq 1 ]]; then
+      PREV_IS_FILE=0
       PASS_ARGS+=("$arg")
       continue
     fi
@@ -48,6 +55,15 @@ for arg in "$@"; do
         ;;
       --deny=yanked|-Dyanked)
         HAS_DENY_YANKED=1
+        PASS_ARGS+=("$arg")
+        ;;
+      --file|-f)
+        HAS_FILE_ARG=1
+        PREV_IS_FILE=1
+        PASS_ARGS+=("$arg")
+        ;;
+      --file=*|-f?*)
+        HAS_FILE_ARG=1
         PASS_ARGS+=("$arg")
         ;;
       *)
@@ -131,8 +147,16 @@ if [[ "$OFFLINE_MODE" -eq 1 ]]; then
     exit 1
   fi
   command -v cargo >/dev/null 2>&1 || { echo "error: cargo binary not found on PATH" >&2; exit 1; }
+  if [[ "$HAS_FILE_ARG" -eq 0 && -f "fuzz/Cargo.lock" ]]; then
+    cargo audit --no-fetch --db "$ADVISORY_DB" ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
+    exec cargo audit --no-fetch --db "$ADVISORY_DB" ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} --file fuzz/Cargo.lock
+  fi
   exec cargo audit --no-fetch --db "$ADVISORY_DB" ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
 fi
 
 command -v cargo >/dev/null 2>&1 || { echo "error: cargo binary not found on PATH" >&2; exit 1; }
+if [[ "$HAS_FILE_ARG" -eq 0 && -f "fuzz/Cargo.lock" ]]; then
+  cargo audit ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
+  exec cargo audit ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} --file fuzz/Cargo.lock
+fi
 exec cargo audit ${YANKED_ARGS[@]+"${YANKED_ARGS[@]}"} ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}

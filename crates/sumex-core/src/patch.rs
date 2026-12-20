@@ -11,7 +11,7 @@ pub use cache::{
     BaseTreeCacheStats, CachedWorkspaceProvider, DEFAULT_BASE_TREE_CACHE_CAPACITY,
     MaterializedBaseTree, WorkspaceProvider, global_workspace_provider,
 };
-pub use diff_parse::contains_git_binary_patch;
+pub use diff_parse::{contains_git_binary_patch, extract_touched_paths_from_diff};
 pub use index::{
     ActionKeyInputs, WorkspaceFileIndex, default_action_platform, read_full_unix_mode,
 };
@@ -57,7 +57,6 @@ pub struct FileDelta {
 #[cfg(test)]
 mod tests {
     use super::cache::*;
-    use super::diff_parse::*;
     use super::git::*;
     use super::index::*;
     use super::outputs::*;
