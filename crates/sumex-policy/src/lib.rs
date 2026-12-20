@@ -5,6 +5,7 @@ pub mod audit;
 pub mod secrets;
 pub mod slsa;
 
+mod ast_integrity;
 mod diff;
 mod mask;
 mod signals;
@@ -13,6 +14,7 @@ pub use audit::{AuditActor, AuditEntry, AuditLog, AuditRecord};
 pub use secrets::{SecretString, SecretVault};
 pub use slsa::{SlsaProvenanceInput, SlsaStatement, build_slsa_provenance};
 
+use ast_integrity::evaluate_code_hunks_integrity;
 use diff::DiffHunk;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -110,12 +112,48 @@ impl Default for PolicyEngine {
                 "security/".into(),
                 "deploy/".into(),
                 "Cargo.toml".into(),
+                "package.json".into(),
+                "go.mod".into(),
+                "pom.xml".into(),
+                "build.gradle".into(),
+                "build.gradle.kts".into(),
+                "pyproject.toml".into(),
+                "Dockerfile".into(),
             ],
         }
     }
 }
 
 impl PolicyEngine {
+    /// Replaces `sensitive_path_prefixes` with trimmed, non-empty entries.
+    pub fn with_sensitive_path_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.sensitive_path_prefixes = prefixes
+            .into_iter()
+            .map(|s| s.into().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    /// Appends unique trimmed, non-empty entries to `sensitive_path_prefixes`.
+    pub fn with_extra_sensitive_path_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for raw in prefixes {
+            let trimmed = raw.into().trim().to_string();
+            if !trimmed.is_empty() && !self.sensitive_path_prefixes.iter().any(|p| p == &trimmed) {
+                self.sensitive_path_prefixes.push(trimmed);
+            }
+        }
+        self
+    }
+
     /// Two-stage Governance & Guardrails:
     /// - Stage 1 (Pre-PR): Secret leak blocking, Trust Separation (`.sumex/` edits), Test Integrity Delta.
     /// - Stage 2 (Post-PR): Blast Radius scoring -> `AUTO_MERGE` (low risk) vs `HUMAN_REVIEW_REQUIRED`.
@@ -200,56 +238,14 @@ impl PolicyEngine {
             .filter(|h| !h.is_doc_or_non_code())
             .collect();
 
-        // 3. Test Integrity Delta (anti-Reward Hacking)
+        let integrity_delta = (self.detect_reward_hacking
+            || (self.require_tests_on_src_change && signals.has_patch_changes))
+            .then(|| evaluate_code_hunks_integrity(&code_hunks))
+            .unwrap_or_default();
+
+        // 3. Test Integrity Delta (anti-Reward Hacking, polyglot AST net-delta + regex fallback)
         if self.detect_reward_hacking {
-            static ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                sumex_diff::compile_static_regex!(
-                    r"(?:\b(?:debug_)?assert\w*\s*!|\bassert(?:\.\w+\s*\(|\s+[^;\n]+|\s*\()|\bexpect\(|\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
-                )
-            });
-            static RUST_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                sumex_diff::compile_static_regex!(
-                    r"(?:\b(?:debug_)?assert\w*\s*!|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
-                )
-            });
-            static TRIVIAL_ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                sumex_diff::compile_static_regex!(
-                    r"(?:\b(?:debug_)?assert\s*!\s*\(\s*true\s*(?:,|\))|\b(?:debug_)?assert_eq\s*!\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|0\s*,\s*0|1\s*,\s*1)\s*(?:,|\))|\bassert\s+True\b|\bexpect\(\s*true\s*\)\s*\.to(?:Be|Equal)\(\s*true\s*\))",
-                )
-            });
-            static ATTR_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                sumex_diff::compile_static_regex!(
-                    r"(?:#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*!?\s*\[\s*cfg_attr\s*\([^\]\n]*\b(?:allow|expect|ignore)\b|#\s*\[\s*ignore\b)",
-                )
-            });
-            static COMMENT_SUPPRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-                sumex_diff::compile_static_regex!(
-                    r"(?:eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|#\s*(?:ruff:\s*)?noqa|#\s*type:\s*ignore|//\s*nolint)",
-                )
-            });
-
-            let assert_removed = signals.deleted_test_file
-                || code_hunks.iter().any(|h| {
-                    let old_re = if h.old_is_rust {
-                        &*RUST_ASSERT_RE
-                    } else {
-                        &*ASSERT_RE
-                    };
-                    let new_re = if h.new_is_rust {
-                        &*RUST_ASSERT_RE
-                    } else {
-                        &*ASSERT_RE
-                    };
-                    let rem = old_re.find_iter(&h.removed_code).count();
-                    let add = new_re.find_iter(&h.added_code).count();
-                    let rem_non_trivial =
-                        rem.saturating_sub(TRIVIAL_ASSERT_RE.find_iter(&h.removed_code).count());
-                    let add_non_trivial =
-                        add.saturating_sub(TRIVIAL_ASSERT_RE.find_iter(&h.added_code).count());
-                    rem > add || rem_non_trivial > add_non_trivial
-                });
-
-            if assert_removed {
+            if signals.deleted_test_file || integrity_delta.assertions_removed {
                 push_violation(&mut violations, "TEST_ASSERTIONS_REMOVED");
                 risk_level = RiskLevel::High;
                 if decision != PolicyDecision::Block {
@@ -257,14 +253,7 @@ impl PolicyEngine {
                 }
             }
 
-            let suppress_added = code_hunks.iter().any(|h| {
-                let add = ATTR_SUPPRESS_RE.find_iter(&h.added_code).count()
-                    + COMMENT_SUPPRESS_RE.find_iter(&h.added_comments).count();
-                let rem = ATTR_SUPPRESS_RE.find_iter(&h.removed_code).count()
-                    + COMMENT_SUPPRESS_RE.find_iter(&h.removed_comments).count();
-                add > rem
-            });
-            if suppress_added {
+            if integrity_delta.suppressions_added {
                 push_violation(&mut violations, "LINT_OR_TEST_SUPPRESSION_ADDED");
                 if risk_level == RiskLevel::Low {
                     risk_level = RiskLevel::Medium;
@@ -283,17 +272,8 @@ impl PolicyEngine {
                     && !is_doc_or_non_code_path(p)
             });
             let touches_test_file = signals.non_deleted_paths.iter().any(|p| is_test_path(p));
-            static INLINE_TEST_RE: LazyLock<Regex> = LazyLock::new(|| {
-                sumex_diff::compile_static_regex!(
-                    r"(?m)^\s*(#\[test\]|#\[tokio::test\]|func Test|def test_|it\(|test\()",
-                )
-            });
-            let adds_inline_test = code_hunks.iter().any(|h| {
-                INLINE_TEST_RE.find_iter(&h.added_code).count()
-                    > INLINE_TEST_RE.find_iter(&h.removed_code).count()
-            });
 
-            if touches_prod_src && !touches_test_file && !adds_inline_test {
+            if touches_prod_src && !touches_test_file && !integrity_delta.inline_test_added {
                 push_violation(&mut violations, "MISSING_TESTS_FOR_CODE_CHANGE");
                 if risk_level == RiskLevel::Low {
                     risk_level = RiskLevel::Medium;

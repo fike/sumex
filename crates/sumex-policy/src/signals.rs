@@ -68,10 +68,11 @@ pub(super) fn collect_patch_signals(
                         hunk_path,
                         &prev_text,
                         &new_text,
+                        true,
                     ));
                 } else {
                     added_lines.extend(new_text.lines().map(String::from));
-                    hunks.push(DiffHunk::from_texts(None, hunk_path, "", &new_text));
+                    hunks.push(DiffHunk::from_texts(None, hunk_path, "", &new_text, true));
                 }
             }
             PolicyFileOp::Delete => {
@@ -81,7 +82,7 @@ pub(super) fn collect_patch_signals(
                 let effective_deleted = delta.previous_content.as_deref().unwrap_or(&delta.content);
                 if !effective_deleted.is_empty() {
                     let del_text = String::from_utf8_lossy(effective_deleted);
-                    hunks.push(DiffHunk::from_texts(hunk_path, None, &del_text, ""));
+                    hunks.push(DiffHunk::from_texts(hunk_path, None, &del_text, "", true));
                 }
             }
         }
@@ -149,7 +150,7 @@ pub(super) fn is_doc_or_non_code_path(norm_path: &str) -> bool {
     }
     lower.starts_with("license")
         && ![
-            ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go",
+            ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java",
         ]
         .iter()
         .any(|ext| lower.ends_with(ext))
@@ -167,4 +168,6 @@ pub(super) fn is_test_path(norm_path: &str) -> bool {
         || file_name.contains("_test.")
         || file_name.contains(".test.")
         || file_name.contains(".spec.")
+        || file_name.ends_with("Test.java")
+        || file_name.ends_with("Tests.java")
 }
