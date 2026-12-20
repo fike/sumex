@@ -379,6 +379,95 @@ async fn server_mcp_and_control_plane_e2e() {
         assert!(cli_status.status.success());
         assert!(String::from_utf8_lossy(&cli_status.stdout).contains(run_id));
 
+        // 8b. `sumex run --json`, `status --json`, and `doctor --json` against live server
+        let cli_run_json = Command::new(&sumex_cli_bin)
+            .args([
+                "--server",
+                &grpc_url,
+                "--token",
+                token,
+                "run",
+                "--repo-id",
+                repo_id,
+                "--stage",
+                "pre_pr",
+                "--json",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run sumex cli --json");
+        assert!(
+            cli_run_json.status.success(),
+            "sumex run --json failed: {}",
+            String::from_utf8_lossy(&cli_run_json.stderr)
+        );
+        let run_val: serde_json::Value =
+            serde_json::from_slice(&cli_run_json.stdout).expect("parse run --json");
+        assert!(run_val["run_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(run_val["state"], "PASSED");
+        assert!(run_val["virtual_tree_hash"].is_string());
+        assert_eq!(run_val["policy"]["decision"], "AUTO_MERGE");
+        assert!(run_val["policy"]["blast_radius_score"].is_number());
+        let step_cache = run_val["steps"][0]["cache_hit"].as_str().unwrap_or("");
+        assert!(
+            matches!(step_cache, "EXACT_CAS" | "AST_EARLY_CUTOFF" | "NONE"),
+            "unexpected cache_hit: {step_cache}"
+        );
+        assert!(run_val["diagnostics_available"].is_boolean());
+        assert!(run_val["inline_diagnostics"].is_array());
+
+        let cli_status_json = Command::new(&sumex_cli_bin)
+            .args([
+                "--server", &grpc_url, "--token", token, "status", run_id, "--json",
+            ])
+            .output()
+            .expect("run sumex status --json");
+        assert!(cli_status_json.status.success());
+        let st_val: serde_json::Value =
+            serde_json::from_slice(&cli_status_json.stdout).expect("parse status --json");
+        assert_eq!(st_val["run_id"], run_id);
+        assert_eq!(st_val["state"], "PASSED");
+        assert!(st_val["policy"].is_object());
+        assert!(st_val["steps"].is_array());
+        assert!(st_val["diagnostics_available"].is_boolean());
+        assert!(st_val["inline_diagnostics"].is_array());
+
+        let http_url = format!("http://{http_addr}");
+        let cli_doctor = Command::new(&sumex_cli_bin)
+            .args([
+                "--server",
+                &grpc_url,
+                "--token",
+                token,
+                "doctor",
+                "--http-url",
+                &http_url,
+                "--json",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run sumex doctor --json");
+        assert!(
+            cli_doctor.status.success(),
+            "sumex doctor failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&cli_doctor.stdout),
+            String::from_utf8_lossy(&cli_doctor.stderr)
+        );
+        let doc_val: serde_json::Value =
+            serde_json::from_slice(&cli_doctor.stdout).expect("parse doctor --json");
+        assert_eq!(doc_val["ok"], true);
+        let doc_checks = doc_val["checks"].as_array().expect("doctor checks array");
+        assert!(
+            doc_checks
+                .iter()
+                .any(|c| c["id"] == "server_grpc" && c["status"] == "pass")
+        );
+        assert!(
+            doc_checks
+                .iter()
+                .any(|c| c["id"] == "server_http_healthz" && c["status"] == "pass")
+        );
+
         // 9. `sumex run` collects non-ignored untracked files and PolicyEngine blocks secrets inside them
         let fake_gh = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
         std::fs::write(

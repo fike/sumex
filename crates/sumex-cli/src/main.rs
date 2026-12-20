@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod agent_pack;
+mod doctor;
 mod output;
 mod tui;
 
@@ -140,6 +141,15 @@ enum Commands {
         /// Run identifier returned by `sumex run` or MCP `submit_patch`
         run_id: String,
         /// Emit structured JSON output matching the MCP `get_run_status` schema
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify local prerequisites, Git workspace, auth/TLS, runner backends, and server connectivity
+    Doctor {
+        /// Control plane HTTP/MCP base URL for `/healthz` checks (defaults to gRPC host on port 8080)
+        #[arg(long, env = "SUMEX_HTTP_URL")]
+        http_url: Option<String>,
+        /// Emit structured JSON diagnostics report
         #[arg(long)]
         json: bool,
     },
@@ -399,6 +409,25 @@ async fn main() -> Result<()> {
                 print!("{}", output::format_status_json(&resp)?);
             } else {
                 print!("{}", output::format_status_summary(&resp));
+            }
+        }
+        Commands::Doctor { http_url, json } => {
+            let cwd = std::env::current_dir()?;
+            let report = doctor::run_doctor(
+                &cwd,
+                &server_url,
+                http_url.as_deref(),
+                auth_token.as_deref(),
+                &tls_opts,
+            )
+            .await;
+            if json {
+                print!("{}", doctor::format_doctor_json(&report)?);
+            } else {
+                print!("{}", doctor::format_doctor_text(&report));
+            }
+            if !report.ok {
+                std::process::exit(1);
             }
         }
     }
