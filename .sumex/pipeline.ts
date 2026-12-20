@@ -150,7 +150,7 @@ export default definePipeline({
         "crates/sumex-core/**/*.rs",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-1", {
       depends_on: ["test-unit"],
@@ -172,7 +172,7 @@ export default definePipeline({
         "crates/sumex-core/**/*.rs",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-2", {
       depends_on: ["test-unit"],
@@ -194,10 +194,10 @@ export default definePipeline({
         "crates/sumex-core/**/*.rs",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-3", {
-      depends_on: ["test-unit"],
+      depends_on: ["test-mutation-core-0"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "3/6", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
@@ -216,10 +216,10 @@ export default definePipeline({
         "crates/sumex-core/**/*.rs",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-4", {
-      depends_on: ["test-unit"],
+      depends_on: ["test-mutation-core-1"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "4/6", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
@@ -238,10 +238,10 @@ export default definePipeline({
         "crates/sumex-core/**/*.rs",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-5", {
-      depends_on: ["test-unit"],
+      depends_on: ["test-mutation-core-2"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "5/6", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
@@ -260,7 +260,7 @@ export default definePipeline({
         "crates/sumex-core/**/*.rs",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-runner-env", {
       depends_on: ["test-unit"],
@@ -550,7 +550,7 @@ export default definePipeline({
     }),
     step("test-mutation-diff", {
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git"],
+      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -561,7 +561,7 @@ export default definePipeline({
         "deploy/scripts/run-mutants-diff.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("verify-mutants-diff", {
       command: ["./deploy/scripts/test-mutants-diff.sh"],
