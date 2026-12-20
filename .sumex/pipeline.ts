@@ -132,7 +132,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-0", {
       depends_on: ["test-unit"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "0/6", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "0/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -154,7 +154,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-1", {
       depends_on: ["test-unit"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "1/6", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "1/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -176,7 +176,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-2", {
       depends_on: ["test-unit"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "2/6", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "2/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -198,7 +198,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-3", {
       depends_on: ["test-mutation-core-0"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "3/6", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "3/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -220,7 +220,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-4", {
       depends_on: ["test-mutation-core-1"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "4/6", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "4/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -242,7 +242,7 @@ export default definePipeline({
     }),
     step("test-mutation-core-5", {
       depends_on: ["test-mutation-core-2"],
-      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "5/6", "-j", "1", "--timeout", "60"],
+      command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "5/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",

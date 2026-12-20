@@ -41,17 +41,19 @@ pub fn validate_language_id(language_id: &str) -> Result<(), AstRegistryError> {
     Ok(())
 }
 
-/// Validates that `bytes` is within `MAX_WASM_GRAMMAR_BYTES` and begins with the WASM magic header.
-pub fn validate_wasm_grammar_bytes(bytes: &[u8]) -> Result<(), AstRegistryError> {
+fn validate_wasm_grammar_bytes_with_limit(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), AstRegistryError> {
     if bytes.len() < 8 {
         return Err(AstRegistryError::InvalidWasm(format!(
             "binary too short ({} bytes; expected >= 8)",
             bytes.len()
         )));
     }
-    if bytes.len() > MAX_WASM_GRAMMAR_BYTES {
+    if bytes.len() > max_bytes {
         return Err(AstRegistryError::SizeLimitExceeded(format!(
-            "WASM grammar exceeds {MAX_WASM_GRAMMAR_BYTES} bytes ({} bytes)",
+            "WASM grammar exceeds {max_bytes} bytes ({} bytes)",
             bytes.len()
         )));
     }
@@ -61,6 +63,11 @@ pub fn validate_wasm_grammar_bytes(bytes: &[u8]) -> Result<(), AstRegistryError>
         ));
     }
     Ok(())
+}
+
+/// Validates that `bytes` is within `MAX_WASM_GRAMMAR_BYTES` and begins with the WASM magic header.
+pub fn validate_wasm_grammar_bytes(bytes: &[u8]) -> Result<(), AstRegistryError> {
+    validate_wasm_grammar_bytes_with_limit(bytes, MAX_WASM_GRAMMAR_BYTES)
 }
 
 fn grammar_filename(language_id: &str, digest: &Sha256Digest) -> String {
@@ -131,6 +138,14 @@ fn read_grammar_confined(
     toolchains_dir: &PathBuf,
     filename: &str,
 ) -> Result<Option<Vec<u8>>, AstRegistryError> {
+    read_grammar_confined_with_limit(toolchains_dir, filename, MAX_WASM_GRAMMAR_BYTES)
+}
+
+fn read_grammar_confined_with_limit(
+    toolchains_dir: &PathBuf,
+    filename: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, AstRegistryError> {
     let Some(grammars_dir) = open_grammars_dir(toolchains_dir, false)? else {
         return Ok(None);
     };
@@ -151,11 +166,10 @@ fn read_grammar_confined(
     }
     let file = grammars_dir.open(filename)?;
     let mut bytes = Vec::new();
-    file.take((MAX_WASM_GRAMMAR_BYTES as u64) + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_WASM_GRAMMAR_BYTES {
+    file.take((max_bytes as u64) + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
         return Err(AstRegistryError::SizeLimitExceeded(format!(
-            "WASM grammar file '{filename}' exceeds {MAX_WASM_GRAMMAR_BYTES} bytes"
+            "WASM grammar file '{filename}' exceeds {max_bytes} bytes"
         )));
     }
     Ok(Some(bytes))
@@ -340,8 +354,8 @@ mod tests {
 
         assert!(validate_wasm_grammar_bytes(&synthetic_wasm()).is_ok());
         let mut exact_wasm = synthetic_wasm();
-        exact_wasm.resize(MAX_WASM_GRAMMAR_BYTES, 0);
-        assert!(validate_wasm_grammar_bytes(&exact_wasm).is_ok());
+        exact_wasm.resize(32, 0);
+        assert!(validate_wasm_grammar_bytes_with_limit(&exact_wasm, 32).is_ok());
         assert!(matches!(
             validate_wasm_grammar_bytes(b"\0asm"),
             Err(AstRegistryError::InvalidWasm(_))
@@ -350,10 +364,10 @@ mod tests {
             validate_wasm_grammar_bytes(b"NOT_WASM_1234"),
             Err(AstRegistryError::InvalidWasm(_))
         ));
-        let mut oversized = synthetic_wasm();
-        oversized.resize(MAX_WASM_GRAMMAR_BYTES + 1, 0);
+        let mut oversized = exact_wasm;
+        oversized.push(0);
         assert!(matches!(
-            validate_wasm_grammar_bytes(&oversized),
+            validate_wasm_grammar_bytes_with_limit(&oversized, 32),
             Err(AstRegistryError::SizeLimitExceeded(_))
         ));
     }
@@ -403,33 +417,31 @@ mod tests {
             "expected CAS backfill from toolchains_dir"
         );
 
-        // 2b. Exact-max vs over-by-one file size in read_grammar_confined
+        // 2b. Exact-max vs over-by-one file size in read_grammar_confined_with_limit
+        // (avoids allocating/hashing 32 MiB on every unit-test/mutant run).
         let mut exact_max_wasm = synthetic_wasm();
-        exact_max_wasm.resize(MAX_WASM_GRAMMAR_BYTES, 0);
+        exact_max_wasm.resize(32, 0);
         let max_sha = tc_only
             .store_wasm_grammar("exactmax", &exact_max_wasm)
             .await
             .unwrap();
+        let max_filename = format!("exactmax-{max_sha}.wasm");
         assert_eq!(
-            tc_only
-                .load_wasm_grammar("exactmax", &max_sha)
-                .await
+            read_grammar_confined_with_limit(&toolchains.path().to_path_buf(), &max_filename, 32)
+                .unwrap()
                 .unwrap()
                 .len(),
-            MAX_WASM_GRAMMAR_BYTES
+            32
         );
         let mut over_max_wasm = exact_max_wasm;
         over_max_wasm.push(0);
         std::fs::write(
-            toolchains
-                .path()
-                .join(GRAMMARS_SUBDIR)
-                .join(format!("exactmax-{max_sha}.wasm")),
+            toolchains.path().join(GRAMMARS_SUBDIR).join(&max_filename),
             &over_max_wasm,
         )
         .unwrap();
         assert!(matches!(
-            tc_only.load_wasm_grammar("exactmax", &max_sha).await,
+            read_grammar_confined_with_limit(&toolchains.path().to_path_buf(), &max_filename, 32),
             Err(AstRegistryError::SizeLimitExceeded(_))
         ));
 

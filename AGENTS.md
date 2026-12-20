@@ -12,7 +12,7 @@ Sumex is an agent-native, speculative CI/CD control plane and execution engine w
   `cargo test --workspace --lib && cargo test --workspace --tests`
 - **Mutation testing gates (`0` surviving mutants required):**
   `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
-  `cargo mutants -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30` *(shards `0/6`..`5/6` in CI)*
+  `cargo mutants -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30 --cargo-test-arg=--lib` *(shards `0/6`..`5/6` in CI)*
   `./deploy/scripts/run-mutants-diff.sh`
 - **Line coverage gate (`>= 80%` required):**
   `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`

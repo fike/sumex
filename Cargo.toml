@@ -107,3 +107,26 @@ expect_used = "deny"
 undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
 todo = "deny"
+
+# Optimize hot CPU leaf crates in dev/test builds so SHA-256 and Tree-sitter parsing stay fast
+# without invalidating cached artifacts for the rest of the workspace.
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-rust]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-typescript]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-python]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-go]
+opt-level = 2
+
+[profile.dev.package.tree-sitter-java]
+opt-level = 2

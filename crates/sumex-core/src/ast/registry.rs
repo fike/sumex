@@ -272,6 +272,14 @@ pub fn load_pack_sources_from_dir(
 }
 
 fn read_confined_scm(dir: &Dir, name: &str) -> Result<String, AstRegistryError> {
+    read_confined_scm_with_limit(dir, name, MAX_SCM_FILE_BYTES)
+}
+
+fn read_confined_scm_with_limit(
+    dir: &Dir,
+    name: &str,
+    max_bytes: u64,
+) -> Result<String, AstRegistryError> {
     let meta = dir.symlink_metadata(name)?;
     if meta.file_type().is_symlink() {
         return Err(AstRegistryError::PathViolation(format!(
@@ -285,14 +293,17 @@ fn read_confined_scm(dir: &Dir, name: &str) -> Result<String, AstRegistryError> 
     }
     let file = dir.open(name)?;
     let mut contents = String::new();
-    file.take(MAX_SCM_FILE_BYTES + 1)
-        .read_to_string(&mut contents)?;
-    if (contents.len() as u64) > MAX_SCM_FILE_BYTES {
+    file.take(max_bytes + 1).read_to_string(&mut contents)?;
+    if (contents.len() as u64) > max_bytes {
         return Err(AstRegistryError::SizeLimitExceeded(format!(
-            "query file '{name}' exceeds {MAX_SCM_FILE_BYTES} bytes"
+            "query file '{name}' exceeds {max_bytes} bytes"
         )));
     }
     Ok(contents)
+}
+
+fn within_ast_source_limit(len: usize, max_bytes: usize) -> bool {
+    len <= max_bytes
 }
 
 /// Counts of test functions, assertions, and suppressions extracted via `test_integrity.scm`.
@@ -314,7 +325,7 @@ pub fn count_test_integrity_with_pack(
     pack: &CompiledLanguagePack,
     source: &str,
 ) -> Option<TestIntegrityCounts> {
-    if source.len() > super::MAX_AST_SOURCE_BYTES {
+    if !within_ast_source_limit(source.len(), super::MAX_AST_SOURCE_BYTES) {
         return None;
     }
     let mut parser = Parser::new();
@@ -391,7 +402,7 @@ pub fn find_enclosing_symbol_with_pack(
     source: &str,
     line_1based: usize,
 ) -> Option<EnclosingSymbol> {
-    if source.len() > super::MAX_AST_SOURCE_BYTES {
+    if !within_ast_source_limit(source.len(), super::MAX_AST_SOURCE_BYTES) {
         return None;
     }
     let mut parser = Parser::new();
@@ -1324,7 +1335,7 @@ func TestCalc(t *testing.T) {
         let dbg = format!("{go_pack:?}");
         assert!(dbg.contains("CompiledLanguagePack") && dbg.contains("go"));
 
-        let mut custom = LanguagePackRegistry::with_builtins();
+        let mut custom = LanguagePackRegistry::default();
         let bad_src = LanguagePackSource {
             language_id: "broken".into(),
             extensions: vec!["brk".into()],
@@ -1365,9 +1376,9 @@ func TestCalc(t *testing.T) {
         let exact_dir = tempfile::tempdir().unwrap();
         let exact_scm = format!(
             "(source_file) @api.item\n; {}",
-            "x".repeat((MAX_SCM_FILE_BYTES as usize) - "(source_file) @api.item\n; ".len())
+            "x".repeat(32 - "(source_file) @api.item\n; ".len())
         );
-        assert_eq!(exact_scm.len() as u64, MAX_SCM_FILE_BYTES);
+        assert_eq!(exact_scm.len() as u64, 32);
         std::fs::write(exact_dir.path().join("public_api.scm"), &exact_scm).unwrap();
         std::fs::write(
             exact_dir.path().join("test_integrity.scm"),
@@ -1379,16 +1390,15 @@ func TestCalc(t *testing.T) {
             queries::GO_ENCLOSING_SYMBOL_SCM,
         )
         .unwrap();
+        let exact_cap = Dir::open_ambient_dir(exact_dir.path(), ambient_authority()).unwrap();
+        assert!(read_confined_scm_with_limit(&exact_cap, "public_api.scm", 32).is_ok());
         assert!(load_pack_sources_from_dir(exact_dir.path(), "go", vec!["go".into()]).is_ok());
 
         let big_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            big_dir.path().join("public_api.scm"),
-            "a".repeat((MAX_SCM_FILE_BYTES + 1) as usize),
-        )
-        .unwrap();
+        std::fs::write(big_dir.path().join("public_api.scm"), "a".repeat(33)).unwrap();
+        let big_cap = Dir::open_ambient_dir(big_dir.path(), ambient_authority()).unwrap();
         assert!(matches!(
-            load_pack_sources_from_dir(big_dir.path(), "go", vec!["go".into()]),
+            read_confined_scm_with_limit(&big_cap, "public_api.scm", 32),
             Err(AstRegistryError::SizeLimitExceeded(_))
         ));
         let non_file_dir = tempfile::tempdir().unwrap();
@@ -1427,18 +1437,9 @@ func TestCalc(t *testing.T) {
         assert_eq!(gen_sym.end_line, 12);
         assert!(find_enclosing_symbol_with_pack(py_pack, py_nested, 0).is_none());
         assert!(find_enclosing_symbol_with_pack(py_pack, py_nested, 999).is_none());
-        let exact_ast = " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES);
-        assert!(count_test_integrity_with_pack(py_pack, &exact_ast).is_some());
-        let exact_ast_fn = format!(
-            "def top():\n    pass\n{}",
-            " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES - "def top():\n    pass\n".len())
-        );
-        assert_eq!(
-            find_enclosing_symbol_with_pack(py_pack, &exact_ast_fn, 1)
-                .unwrap()
-                .name,
-            "top"
-        );
+        assert!(within_ast_source_limit(9, 10));
+        assert!(within_ast_source_limit(10, 10));
+        assert!(!within_ast_source_limit(11, 10));
         let oversized = " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES + 1);
         assert!(count_test_integrity_with_pack(py_pack, &oversized).is_none());
         assert!(find_enclosing_symbol_with_pack(py_pack, &oversized, 1).is_none());
