@@ -23,13 +23,16 @@ proptest! {
 
     #[test]
     fn public_api_hash_never_panics_and_is_deterministic(
-        lang_idx in 0usize..3,
+        lang_idx in 0usize..6,
         src in ".*",
     ) {
         let lang = match lang_idx {
             0 => AstLanguage::Rust,
             1 => AstLanguage::TypeScript,
-            _ => AstLanguage::Tsx,
+            2 => AstLanguage::Tsx,
+            3 => AstLanguage::Python,
+            4 => AstLanguage::Go,
+            _ => AstLanguage::Java,
         };
         let h1 = public_api_hash(lang, &src);
         let h2 = public_api_hash(lang, &src);

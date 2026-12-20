@@ -109,7 +109,7 @@ fn replay_ast_hash_corpus_smoke() {
     for (_name, bytes) in load_corpus("fuzz_ast_hash") {
         for input in mutations(&bytes) {
             let src = String::from_utf8_lossy(&input);
-            for lang in [AstLanguage::Rust, AstLanguage::TypeScript, AstLanguage::Tsx] {
+            for lang in AstLanguage::all().iter().copied() {
                 let h = public_api_hash(lang, &src);
                 let hex_part = h.strip_prefix("exact:").unwrap_or(&h);
                 assert!(

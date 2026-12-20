@@ -7,6 +7,16 @@ pub mod dag;
 pub mod merge_queue;
 pub mod patch;
 
+pub use ast::registry::{
+    AstRegistryError, CompiledLanguagePack, EnclosingSymbol, LanguagePackRegistry,
+    LanguagePackSource, MAX_SCM_FILE_BYTES, TestIntegrityCounts, count_test_integrity,
+    count_test_integrity_with_pack, find_enclosing_symbol, find_enclosing_symbol_with_pack,
+    load_pack_sources_from_dir,
+};
+pub use ast::wasm_cache::{
+    CasGrammarCache, MAX_WASM_GRAMMAR_BYTES, WasmGrammarManifest, validate_language_id,
+    validate_wasm_grammar_bytes,
+};
 pub use ast::{AstLanguage, MAX_AST_SOURCE_BYTES, extract_public_signatures, public_api_hash};
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
 pub use cas::{

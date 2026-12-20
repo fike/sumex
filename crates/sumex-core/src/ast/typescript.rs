@@ -270,6 +270,9 @@ impl TsCollector<'_> {
                 continue;
             }
             if child.kind() != "export_statement" {
+                if contains_commonjs_export(child, src) {
+                    *self.needs_exact = true;
+                }
                 continue;
             }
             let export_decos: Vec<Node<'_>> = {
@@ -668,6 +671,93 @@ pub(super) fn has_token_child(node: Node<'_>, token_kind: &str) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .any(|c| !c.is_named() && c.kind() == token_kind)
+}
+
+pub(super) fn is_commonjs_target(raw: Node<'_>, src: &[u8]) -> bool {
+    let node = unwrap_parens(raw);
+    match node.kind() {
+        "identifier" => node_code(node, src) == "exports",
+        "member_expression" => {
+            let Some(obj) = node.child_by_field_name("object") else {
+                return false;
+            };
+            if is_commonjs_target(obj, src) {
+                return true;
+            }
+            let obj_unwrapped = unwrap_parens(obj);
+            obj_unwrapped.kind() == "identifier"
+                && node_code(obj_unwrapped, src) == "module"
+                && node
+                    .child_by_field_name("property")
+                    .is_some_and(|p| node_code(p, src) == "exports")
+        }
+        "subscript_expression" => {
+            let Some(obj) = node.child_by_field_name("object") else {
+                return false;
+            };
+            if is_commonjs_target(obj, src) {
+                return true;
+            }
+            let obj_unwrapped = unwrap_parens(obj);
+            obj_unwrapped.kind() == "identifier"
+                && node_code(obj_unwrapped, src) == "module"
+                && node.child_by_field_name("index").is_some_and(|idx| {
+                    let key = node_code(unwrap_parens(idx), src);
+                    key == "\"exports\"" || key == "'exports'"
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn is_object_mutation_fn(raw: Node<'_>, src: &[u8]) -> bool {
+    let node = unwrap_parens(raw);
+    if node.kind() != "member_expression" {
+        return false;
+    }
+    let obj_ok = node.child_by_field_name("object").is_some_and(|o| {
+        let ou = unwrap_parens(o);
+        ou.kind() == "identifier" && node_code(ou, src) == "Object"
+    });
+    let prop_ok = node.child_by_field_name("property").is_some_and(|p| {
+        matches!(
+            node_code(p, src).as_str(),
+            "assign" | "defineProperty" | "defineProperties"
+        )
+    });
+    obj_ok && prop_ok
+}
+
+pub(super) fn contains_commonjs_export(root: Node<'_>, src: &[u8]) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "assignment_expression" | "augmented_assignment_expression"
+                if node
+                    .child_by_field_name("left")
+                    .is_some_and(|left| is_commonjs_target(left, src)) =>
+            {
+                return true;
+            }
+            "call_expression"
+                if node
+                    .child_by_field_name("function")
+                    .is_some_and(|f| is_object_mutation_fn(f, src))
+                    && node
+                        .child_by_field_name("arguments")
+                        .and_then(|args| args.named_child(0))
+                        .is_some_and(|first| is_commonjs_target(first, src)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    false
 }
 
 pub(super) fn apply_ts_prefix(prefix: &str, item: &str) -> String {

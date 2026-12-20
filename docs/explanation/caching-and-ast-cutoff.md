@@ -7,7 +7,7 @@ Most developers coming from GitHub Actions, GitLab CI, or Jenkins think of "CI c
 Sumex separates **skipping unchanged or semantically equivalent pipeline steps (`0 ms`)** from **sharing dependency/compiler caches** across four distinct layers:
 
 1. **`EXACT_CAS` (Control Plane L2 Action Cache):** Skips running a step in `0 ms` when its inputs, command, and environment exactly match a prior passing run.
-2. **`AST_EARLY_CUTOFF` (Semantic Interface Pruning):** Skips downstream consumer steps in `0 ms` when upstream code changed only in comments, whitespace, or private bodies without altering public Rust/TypeScript API signatures.
+2. **`AST_EARLY_CUTOFF` (Semantic Interface Pruning):** Skips downstream consumer steps in `0 ms` when upstream code changed only in comments, whitespace, or private bodies without altering public Rust, TypeScript/TSX, Python, Go, or Java API signatures.
 3. **`L1 CAS` (`L1CasStore` Delta Sync):** Eliminates `git clone` and shared `ReadWriteMany` (RWX) network filesystems on remote workers by fetching only missing SHA-256 file blobs over gRPC.
 4. **Compiler & Offline Caches (`ToolchainCacheLayout` & `kataPool.offlineCache`):** Reuses warm incremental compiler directories across runs on persistent workers, or mounts read-only dependency stores into air-gapped microVMs.
 
@@ -60,22 +60,27 @@ When `ast_early_cutoff: { enabled: true }` is set on a downstream step (`depends
 
 ### Supported Languages & Extracted Public Constructs
 
-In `v0.2.0`, structural signature extraction is built into `sumex-core` for **Rust** (`.rs`) and **TypeScript / TSX** (`.ts`, `.tsx`):
+Structural signature extraction is built into `sumex-core` via a declarative `tree_sitter::Query` (`.scm`) language pack registry (`public_api.scm`, `test_integrity.scm`, `enclosing_symbol.scm`) covering **Rust** (`.rs`), **TypeScript / TSX** (`.ts`, `.tsx`), **Python** (`.py`, `.pyi`), **Go** (`.go`), and **Java** (`.java`). Additional grammars can be loaded on demand as SHA-256 verified WASM modules cached in `CasStore` / `toolchains-dir` (`CasGrammarCache`, enabled via `--features sumex-core/wasm-grammars`) without bloating `sumex-cli`:
 
-- **Rust (`tree-sitter-rust`):** `pub` (including `pub(crate)` / `pub(super)`) `fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `union`, `use` re-exports, `mod` (recursing into inline modules), `#[macro_export] macro_rules!`, inherent `impl` public methods/consts/types, `impl Trait for Type` blocks, plus transitive private `type`/`const`/`const fn`/`use` items referenced in public signatures (stripping function bodies and comments).
+- **Rust (`tree-sitter-rust`):** `pub` (including `pub(crate)` / `pub(super)`) `fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `union`, `use` re-exports, `mod` (recursing into inline modules), `#[macro_export] macro_rules!`, inherent `impl` public methods/consts/types, `impl Trait for Type` blocks, `#[no_mangle]`/`#[export_name]`/`#[used]`/`#[link_section]` items, plus transitive private `struct`/`enum`/`trait`/`union`/`type`/`const`/`const fn`/`use` items referenced in public signatures (stripping function bodies and comments).
 - **TypeScript & TSX (`tree-sitter-typescript` / `LANGUAGE_TSX`):** `export` and `export default` declarations, functions, classes and abstract classes (retaining public/protected member signatures while stripping method bodies and ignoring `private` / `#private` members), exported arrow-function and function-expression initializers, `export { ... } from ...` / `export * from ...` / `export * as ns from ...` re-exports, interfaces, type aliases, enums, and namespaces. Setting `languages: ["typescript"]` enables both `.ts` and `.tsx`.
+- **Python (`tree-sitter-python`):** Public top-level functions (stripping bodies while preserving decorators and `<generator>` tags when yielding), classes (public/dunder methods and class fields), imports, public assignments, and static literal `__all__` exports.
+- **Go (`tree-sitter-go`):** `package` clause, exported (`Uppercase`) functions, methods, types, consts, and vars, plus transitively referenced unexported types.
+- **Java (`tree-sitter-java`):** `package` / `import` declarations and non-`private` classes, interfaces, enums, records, annotation types, constructors (including compact record constructors), methods, fields, and enum constants.
 
 ### Soundness Fallbacks & Practical Gotchas
 
 Because false-green CI hits are unacceptable, `sumex-core` intentionally falls back to exact whole-file SHA-256 hashing whenever static local AST inspection cannot prove a file's external API boundary is unaffected:
 
 - **Automatic exact-file fallbacks (`needs_exact`):**
-  - **Rust:** Top-level macro invocations, `expression_statement`s, `foreign_mod_item`s, `pub extern crate`, `macro_invocation` inside `impl` blocks, `pub const fn` / trait `const fn` (whose body can affect compile-time evaluation), `pub use` referencing `self`/`super`/`*` or local/imported symbols, and nested `impl` or `#[macro_export]` inside bodies.
-  - **TypeScript / TSX:** Exported functions, methods, or arrow functions lacking explicit return type annotations, untyped exported variables or locally typed references, `export =`, local `export { ... }` re-exports without `from`, and non-identifier `export default` expressions.
+  - **Rust:** Top-level macro invocations, `expression_statement`s, `foreign_mod_item`s, `pub extern crate`, `macro_invocation` inside `impl` blocks, `pub const fn` / `pub async fn` / `-> impl Trait` (compile-time evaluation and opaque auto-trait leakage), `pub use` referencing `self`/`super`/`*` or local/imported symbols, and nested `impl`, `#[macro_export]`, or export-symbol attributes (`#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`) inside bodies.
+  - **TypeScript / TSX:** Exported functions, methods, or arrow functions lacking explicit return type annotations, untyped exported variables or locally typed references, `export =`, local `export { ... }` re-exports without `from`, non-identifier `export default` expressions, and CommonJS exports (`module.exports`, `exports.*`, `module["exports"]`, `Object.{assign,defineProperty,defineProperties}`).
+  - **Python:** Top-level `if`/`try`/`for`/`while`/`with`, `import *`, `exec`/`eval`/`setattr`/`delattr`/`__import__`, `__getattr__`, and non-literal or mutated `__all__`.
+  - **Go:** `func init()`, `import "C"`, and `//go:linkname`, `//go:embed`, or `//export ` directives.
 - **Default `inputs: ["**/*"]` trap:** If you enable `ast_early_cutoff` and `interface_inputs` on a downstream step without narrowing its own `inputs`, default `["**/*"]` matches every file in the repo as a self-step input, leaving zero upstream-only files and silently disabling `AST_EARLY_CUTOFF`.
 - **Targeted runs (`--step` / `target_steps`):** If you invoke `sumex run --step app-test` directly without its upstream `core-test` dependency, upstream dependencies did not pass in the current run, so `AST_EARLY_CUTOFF` is skipped for safety.
-- **Other languages (Go, Python, Java, Kotlin):** Fall back cleanly to exact byte hashing (`EXACT_CAS`) until declarative `.scm` query packs ship in `v0.3.0` (tracked in [`#68`](https://github.com/fike/sumex/issues/68)).
-- **Note on `exec_mode`:** Upstream files hashed via AST ignore Unix executable permission bit changes (unlike self-step exact keys) and are decoded as UTF-8.
+- **Other languages (Kotlin, C++, etc.):** Fall back cleanly to exact byte hashing (`EXACT_CAS`) unless loaded via `CasGrammarCache` with `--features sumex-core/wasm-grammars` ([`#68`](https://github.com/fike/sumex/issues/68)).
+- **Note on `exec_mode`:** Upstream files hashed via AST still include Unix executable permission bits in the action key (`<ast_hash>:<exec_mode>`) and are decoded as UTF-8.
 
 ### Worked Example (`core-lib` -> `app-service`)
 

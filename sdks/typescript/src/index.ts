@@ -21,7 +21,7 @@ export interface ScheduleSpec {
 /** Sound upstream-interface AST early cutoff configuration (`depends_on` / `interface_inputs`). */
 export interface AstEarlyCutoffConfig {
   enabled: boolean;
-  languages?: Array<"rust" | "typescript">;
+  languages?: Array<"rust" | "typescript" | "tsx" | "python" | "go" | "java">;
 }
 
 /** Deterministic flake detection and retry policy. */

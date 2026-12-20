@@ -14,7 +14,7 @@ Sumex is an agent-native, speculative CI/CD control plane and execution engine w
   `cargo test --workspace --lib && cargo test --workspace --tests`
 - **Mutation testing gates (`0` surviving mutants required):**
   `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
-  `cargo mutants -p sumex-core --no-shuffle --shard 0/3 -j 4 --timeout 30` *(shards `0/3`, `1/3`, `2/3` in CI)*
+  `cargo mutants -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30 --cargo-test-arg=--lib` *(shards `0/6`..`5/6` in CI)*
   `./deploy/scripts/run-mutants-diff.sh`
 - **Line coverage gate (`>= 80%` required):**
   `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
@@ -30,7 +30,7 @@ Sumex is an agent-native, speculative CI/CD control plane and execution engine w
 
 ## 2. Workspace Architecture & Boundaries
 
-- `crates/sumex-core`: Content-Addressed Storage (`CasStore`), single-pass `WorkspaceFileIndex`, `tree-sitter` AST hashing (`AST_EARLY_CUTOFF` for Rust and TypeScript), multi-stage DAG planner (`pre_pr`, `post_merge`/`post_pr`, `release`, `scheduled`, `eval`), `VirtualWorkspace` materialization, and OCC `SpeculativeMergeQueue`.
+- `crates/sumex-core`: Content-Addressed Storage (`CasStore`), single-pass `WorkspaceFileIndex`, `tree-sitter` AST hashing (`AST_EARLY_CUTOFF` via declarative `.scm` query registry for Rust, TypeScript/TSX, Python, Go, and Java, plus optional CAS-cached WASM grammars under `wasm-grammars`), multi-stage DAG planner (`pre_pr`, `post_merge`/`post_pr`, `release`, `scheduled`, `eval`), `VirtualWorkspace` materialization, and OCC `SpeculativeMergeQueue`.
 - `crates/sumex-dsl`: In-memory TypeScript-to-JavaScript transpilation via `oxc` (`0.163.0`) and deterministic sandboxed evaluation in `rquickjs` (`16 MiB` heap, `512 KiB` stack, `200 ms` wall-clock cap, `Math.random() -> 0`, `Date.now() -> 0`).
 - `crates/sumex-runner`: Step execution isolation backends (`LocalIsolatedRunner`, rootless `fuse-overlayfs` `OverlayIsolatedRunner`, and KVM `AF_VSOCK` `FirecrackerRunner`).
 - `crates/sumex-distill`: Polyglot compiler/test failure distillers (`cargo`/JSON `rustc`, TypeScript `tsc`, Python `pytest`/`ruff`/`mypy`, Go `go build`/`go test`, `sarif`, plus `auto`/`generic` modes) and OpenAI-compatible `EvalClient` (`evalStep`).

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod normalize;
+pub mod queries;
+pub mod registry;
 mod rust;
 mod typescript;
+pub mod wasm_cache;
 
 use crate::cas::sha256_hex;
 use rust::{RustCollector, collect_rust_local_names};
@@ -23,14 +26,55 @@ pub enum AstLanguage {
     Rust,
     TypeScript,
     Tsx,
+    Python,
+    Go,
+    Java,
 }
 
 impl AstLanguage {
+    pub const ALL: [Self; 6] = [
+        Self::Rust,
+        Self::TypeScript,
+        Self::Tsx,
+        Self::Python,
+        Self::Go,
+        Self::Java,
+    ];
+
+    pub fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Java => "java",
+        }
+    }
+
+    pub fn tree_sitter_language(self) -> tree_sitter::Language {
+        match self {
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::Java => tree_sitter_java::LANGUAGE.into(),
+        }
+    }
+
     pub fn from_path(path: &Path) -> Option<Self> {
         match path.extension().and_then(|e| e.to_str()) {
             Some("rs") => Some(Self::Rust),
             Some("ts") => Some(Self::TypeScript),
             Some("tsx") => Some(Self::Tsx),
+            Some("py" | "pyi") => Some(Self::Python),
+            Some("go") => Some(Self::Go),
+            Some("java") => Some(Self::Java),
             _ => None,
         }
     }
@@ -40,6 +84,9 @@ impl AstLanguage {
             "rust" | "rs" => Some(Self::Rust),
             "typescript" | "ts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
+            "python" | "py" => Some(Self::Python),
+            "go" | "golang" => Some(Self::Go),
+            "java" => Some(Self::Java),
             _ => None,
         }
     }
@@ -51,6 +98,9 @@ impl AstLanguage {
             "rust" | "rs" => &[Self::Rust],
             "typescript" | "ts" => &[Self::TypeScript, Self::Tsx],
             "tsx" => &[Self::Tsx],
+            "python" | "py" => &[Self::Python],
+            "go" | "golang" => &[Self::Go],
+            "java" => &[Self::Java],
             _ => &[],
         }
     }
@@ -74,11 +124,7 @@ fn parse_ast_with_limits(
         return None;
     }
     let mut parser = Parser::new();
-    let ts_lang = match lang {
-        AstLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
-        AstLanguage::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        AstLanguage::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-    };
+    let ts_lang = lang.tree_sitter_language();
     parser.set_language(&ts_lang).ok()?;
     let bytes = source.as_bytes();
     let start = Instant::now();
@@ -128,6 +174,14 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
                 needs_exact: &mut needs_exact,
             };
             collector.collect_public(root, "", &scope, 0);
+        }
+        AstLanguage::Python | AstLanguage::Go | AstLanguage::Java => {
+            if let Some(pack) =
+                registry::LanguagePackRegistry::builtin().get_by_name(lang.canonical_name())
+            {
+                return registry::extract_public_api_with_pack(pack, root, bytes);
+            }
+            needs_exact = true;
         }
     }
     ExtractedApi {
@@ -255,14 +309,22 @@ mod tests {
         );
         assert_eq!(AstLanguage::from_name("ts"), Some(AstLanguage::TypeScript));
         assert_eq!(AstLanguage::from_name("tsx"), Some(AstLanguage::Tsx));
-        assert_eq!(AstLanguage::from_name("python"), None);
+        assert_eq!(AstLanguage::from_name("python"), Some(AstLanguage::Python));
+        assert_eq!(AstLanguage::from_name("py"), Some(AstLanguage::Python));
+        assert_eq!(AstLanguage::from_name("go"), Some(AstLanguage::Go));
+        assert_eq!(AstLanguage::from_name("golang"), Some(AstLanguage::Go));
+        assert_eq!(AstLanguage::from_name("java"), Some(AstLanguage::Java));
+        assert_eq!(AstLanguage::from_name("cobol"), None);
         assert_eq!(
             AstLanguage::enabled_for("typescript"),
             &[AstLanguage::TypeScript, AstLanguage::Tsx]
         );
         assert_eq!(AstLanguage::enabled_for("tsx"), &[AstLanguage::Tsx]);
         assert_eq!(AstLanguage::enabled_for("rust"), &[AstLanguage::Rust]);
-        assert!(AstLanguage::enabled_for("python").is_empty());
+        assert_eq!(AstLanguage::enabled_for("python"), &[AstLanguage::Python]);
+        assert_eq!(AstLanguage::enabled_for("go"), &[AstLanguage::Go]);
+        assert_eq!(AstLanguage::enabled_for("java"), &[AstLanguage::Java]);
+        assert!(AstLanguage::enabled_for("cobol").is_empty());
 
         let rust_src = r#"
             pub struct PublicCfg { pub port: u16 }
@@ -964,8 +1026,7 @@ mod tests {
         "#;
         assert!(public_api_hash(AstLanguage::Rust, impl_const_nested).starts_with("exact:"));
 
-        // Non-const function modifiers (async / unsafe) and local non-exported macro_rules! inside fn body
-        // must NOT trigger exact fallback.
+        // `pub async fn` leaks Send/Sync auto-traits via its opaque future -> exact fallback (#68).
         let async_unsafe_v1 = r#"
             pub async unsafe fn run_async() -> u32 {
                 macro_rules! local_only { () => { 1 }; }
@@ -978,10 +1039,30 @@ mod tests {
                 local_only!()
             }
         "#;
-        assert!(!public_api_hash(AstLanguage::Rust, async_unsafe_v1).starts_with("exact:"));
-        assert_eq!(
+        assert!(public_api_hash(AstLanguage::Rust, async_unsafe_v1).starts_with("exact:"));
+        assert_ne!(
             public_api_hash(AstLanguage::Rust, async_unsafe_v1),
             public_api_hash(AstLanguage::Rust, async_unsafe_v2)
+        );
+
+        // Non-const, non-async `unsafe` modifier and local non-exported macro_rules! inside fn body
+        // must NOT trigger exact fallback.
+        let sync_unsafe_v1 = r#"
+            pub unsafe fn run_sync() -> u32 {
+                macro_rules! local_only { () => { 1 }; }
+                local_only!()
+            }
+        "#;
+        let sync_unsafe_v2 = r#"
+            pub unsafe fn run_sync() -> u32 {
+                macro_rules! local_only { () => { 999 }; }
+                local_only!()
+            }
+        "#;
+        assert!(!public_api_hash(AstLanguage::Rust, sync_unsafe_v1).starts_with("exact:"));
+        assert_eq!(
+            public_api_hash(AstLanguage::Rust, sync_unsafe_v1),
+            public_api_hash(AstLanguage::Rust, sync_unsafe_v2)
         );
 
         // 6. pub use re-exports from local/private modules or items
@@ -2545,5 +2626,151 @@ mod tests {
             public_api_hash(AstLanguage::Rust, &chain_v1),
             public_api_hash(AstLanguage::Rust, &chain_v3)
         );
+    }
+
+    #[test]
+    fn issue_68_closes_five_ast_early_cutoff_soundness_holes() {
+        // 1a. `pub async fn` (free and inherent impl) leaks Send/Sync auto-traits -> exact:
+        let async_a = "pub async fn fetch(x: u32) -> u32 { x }";
+        let async_b = "pub async fn fetch(x: u32) -> u32 { let rc = std::rc::Rc::new(x); *rc }";
+        assert!(public_api_hash(AstLanguage::Rust, async_a).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, async_a),
+            public_api_hash(AstLanguage::Rust, async_b)
+        );
+
+        let impl_async_a = "pub struct S;\nimpl S { pub async fn run(&self) -> u32 { 1 } }";
+        let impl_async_b = "pub struct S;\nimpl S { pub async fn run(&self) -> u32 { 2 } }";
+        assert!(public_api_hash(AstLanguage::Rust, impl_async_a).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, impl_async_a),
+            public_api_hash(AstLanguage::Rust, impl_async_b)
+        );
+
+        // Private async fn and sync pub fn still allow AST cutoff.
+        let priv_async_a = "pub fn ok(x: u32) -> u32 { x }\nasync fn internal() -> u32 { 1 }";
+        let priv_async_b = "pub fn ok(x: u32) -> u32 { x + 0 }\nasync fn internal() -> u32 { 2 }";
+        let h_pa = public_api_hash(AstLanguage::Rust, priv_async_a);
+        assert!(!h_pa.starts_with("exact:"));
+        assert_eq!(h_pa, public_api_hash(AstLanguage::Rust, priv_async_b));
+
+        // 1b. `-> impl Trait` (direct and nested inside Option<impl Debug> and impl blocks) -> exact:
+        let rpit_a = "pub fn iter() -> impl Iterator<Item = u32> { std::iter::once(1) }";
+        let rpit_b = "pub fn iter() -> impl Iterator<Item = u32> { std::iter::once(2) }";
+        assert!(public_api_hash(AstLanguage::Rust, rpit_a).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, rpit_a),
+            public_api_hash(AstLanguage::Rust, rpit_b)
+        );
+        let rpit_nested = "pub fn maybe() -> Option<impl core::fmt::Debug> { Some(1u8) }";
+        assert!(public_api_hash(AstLanguage::Rust, rpit_nested).starts_with("exact:"));
+        let impl_rpit = "pub struct S;\nimpl S { pub fn f(&self) -> impl core::fmt::Debug { 1 } }";
+        assert!(public_api_hash(AstLanguage::Rust, impl_rpit).starts_with("exact:"));
+
+        // 2. Nested #[no_mangle], #[export_name], #[used], and #[link_section] force exact:
+        for attr in [
+            "#[no_mangle]",
+            "#[export_name = \"sym\"]",
+            "#[unsafe(no_mangle)]",
+            "#[cfg_attr(unix, export_name = \"sym\")]",
+        ] {
+            let nested_fn = format!("pub fn outer() {{ {attr} fn hidden_sym() {{}} }}");
+            assert!(
+                public_api_hash(AstLanguage::Rust, &nested_fn).starts_with("exact:"),
+                "nested fn attr {attr} must force exact"
+            );
+        }
+        let nested_const_static =
+            "pub const X: usize = { #[used] #[link_section = \".init\"] static S: u8 = 1; 0 };";
+        assert!(public_api_hash(AstLanguage::Rust, nested_const_static).starts_with("exact:"));
+        let nested_benign_static = "pub fn outer() { #[allow(unused)] static LOCAL: u8 = 1; }";
+        assert!(!public_api_hash(AstLanguage::Rust, nested_benign_static).starts_with("exact:"));
+
+        // 3. Top-level / private-mod #[used] and #[link_section] are tracked as export symbols.
+        let used_a = "mod inner { #[used] static KEEP: u8 = 1; }";
+        let used_b = "mod inner { #[used] static KEEP: u8 = 2; }";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, used_a),
+            public_api_hash(AstLanguage::Rust, used_b)
+        );
+        let used_linker_a = "#[used(linker)] static KEEP: u8 = 1;";
+        let used_linker_b = "#[used(linker)] static KEEP: u8 = 2;";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, used_linker_a),
+            public_api_hash(AstLanguage::Rust, used_linker_b)
+        );
+        let ls_a = "#[link_section = \".sec\"] static S: u8 = 1;";
+        let ls_b = "#[link_section = \".sec\"] static S: u8 = 2;";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, ls_a),
+            public_api_hash(AstLanguage::Rust, ls_b)
+        );
+        let unsafe_ls_a = "#[unsafe(link_section = \".sec\")] static S: u8 = 1;";
+        let unsafe_ls_b = "#[unsafe(link_section = \".other\")] static S: u8 = 1;";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, unsafe_ls_a),
+            public_api_hash(AstLanguage::Rust, unsafe_ls_b)
+        );
+        let cfg_used_a = "#[cfg_attr(unix, used)] static S: u8 = 1;";
+        let cfg_used_b = "#[cfg_attr(unix, used)] static S: u8 = 2;";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, cfg_used_a),
+            public_api_hash(AstLanguage::Rust, cfg_used_b)
+        );
+
+        // 4. Private/sealed struct, enum, trait, and union exposed in public signatures.
+        let wrap_a = "struct Inner { a: u32 }\npub struct Wrap(Inner);";
+        let wrap_b = "struct Inner { a: u64 }\npub struct Wrap(Inner);";
+        assert!(!public_api_hash(AstLanguage::Rust, wrap_a).starts_with("exact:"));
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, wrap_a),
+            public_api_hash(AstLanguage::Rust, wrap_b)
+        );
+        let sealed_a = "trait Sealed { fn a(&self); }\npub trait Api: Sealed {}";
+        let sealed_b = "trait Sealed { fn a(&self, x: u8); }\npub trait Api: Sealed {}";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, sealed_a),
+            public_api_hash(AstLanguage::Rust, sealed_b)
+        );
+        let hidden_a = "mod detail { pub struct Hidden { pub x: u32 } }\npub fn get() -> detail::Hidden { todo!() }";
+        let hidden_b = "mod detail { pub struct Hidden { pub x: i64 } }\npub fn get() -> detail::Hidden { todo!() }";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, hidden_a),
+            public_api_hash(AstLanguage::Rust, hidden_b)
+        );
+        let chain_enum_a = "enum Leaf { A }\nstruct Mid(Leaf);\npub fn make(m: Mid) -> usize { 1 }";
+        let chain_enum_b =
+            "enum Leaf { A, B }\nstruct Mid(Leaf);\npub fn make(m: Mid) -> usize { 1 }";
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, chain_enum_a),
+            public_api_hash(AstLanguage::Rust, chain_enum_b)
+        );
+        let unused_priv_a = "struct Unused { a: u32 }\npub fn ping() -> u32 { 1 }";
+        let unused_priv_b = "struct Unused { a: u64 }\npub fn ping() -> u32 { 2 }";
+        assert_eq!(
+            public_api_hash(AstLanguage::Rust, unused_priv_a),
+            public_api_hash(AstLanguage::Rust, unused_priv_b)
+        );
+
+        // 5. CommonJS exports in TypeScript/JavaScript force exact: while benign `.exports` stays AST.
+        for cjs in [
+            "module.exports = { a: 1 };",
+            "module.exports.foo = () => 1;",
+            "exports.bar = 42;",
+            "module[\"exports\"] = {};",
+            "module['exports'].nested = 1;",
+            "Object.defineProperty(exports, \"x\", { value: 1 });",
+            "Object.defineProperties(module.exports, { x: { value: 1 } });",
+            "Object.assign(module.exports, { a: 1 });",
+            "exports.count += 1;",
+        ] {
+            let h = public_api_hash(AstLanguage::TypeScript, cjs);
+            assert!(h.starts_with("exact:"), "CommonJS `{cjs}` must force exact");
+        }
+        let benign_ts_a = "const o = { exports: 1 }; o.exports = 2;\nmodule.other = 1;\nfoo[\"exports\"] = 1;\nmodule[\"other\"] = 1;\nObject.assign(o, { x: 1 });\nObject.keys(module.exports);\nfoo.assign(module.exports, {});\nexport function ok(): number { return 1; }";
+        let benign_ts_b = "const o = { exports: 1 }; o.exports = 2;\nmodule.other = 1;\nfoo[\"exports\"] = 1;\nmodule[\"other\"] = 1;\nObject.assign(o, { x: 1 });\nObject.keys(module.exports);\nfoo.assign(module.exports, {});\nexport function ok(): number { return 2; }";
+        let h_bt = public_api_hash(AstLanguage::TypeScript, benign_ts_a);
+        assert!(!h_bt.starts_with("exact:"), "benign obj.exports got {h_bt}");
+        assert_eq!(h_bt, public_api_hash(AstLanguage::TypeScript, benign_ts_b));
     }
 }

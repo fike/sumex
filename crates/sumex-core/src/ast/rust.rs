@@ -285,8 +285,9 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
                     let is_visible = (in_public_scope && has_pub_visibility(child, self.src))
                         || has_export_symbol_attr(&attrs, self.src);
                     let const_fn = is_const_fn(child, self.src);
+                    let opaque_leak = const_fn || has_opaque_body_leak(child, self.src);
                     if is_visible {
-                        let sig = if const_fn {
+                        let sig = if opaque_leak {
                             self.needs_exact = true;
                             collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
                             node_code(child, self.src)
@@ -313,12 +314,15 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
                     }
                 }
                 "struct_item" | "enum_item" | "trait_item" | "union_item" => {
+                    let sig = qualify_rust(
+                        mod_path,
+                        &with_attrs(&attrs, &node_code(child, self.src), self.src),
+                    );
                     if in_public_scope && has_pub_visibility(child, self.src) {
                         collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
-                        self.out.push(qualify_rust(
-                            mod_path,
-                            &with_attrs(&attrs, &node_code(child, self.src), self.src),
-                        ));
+                        self.out.push(sig);
+                    } else {
+                        self.record_private_named(child, sig);
                     }
                 }
                 "type_item" => {
@@ -461,8 +465,9 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
                         || has_pub_visibility(item, self.src)
                         || has_export_symbol_attr(&mattrs, self.src);
                     let const_fn = is_const_fn(item, self.src);
+                    let opaque_leak = const_fn || has_opaque_body_leak(item, self.src);
                     if visible {
-                        let sig = if const_fn {
+                        let sig = if opaque_leak {
                             self.needs_exact = true;
                             collect_rust_refs(item, self.src, usize::MAX, &mut self.public_refs);
                             node_code(item, self.src)
@@ -608,6 +613,7 @@ pub(super) fn contains_unsound_nested_item(root: Node<'_>, src: &[u8]) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let mut pending_macro_export = false;
+        let mut pending_export_symbol = false;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if is_comment_kind(child.kind()) {
@@ -617,12 +623,17 @@ pub(super) fn contains_unsound_nested_item(root: Node<'_>, src: &[u8]) -> bool {
                 if is_macro_export_attr(child, src) {
                     pending_macro_export = true;
                 }
+                if attr_item_matches(child, src, AttrTarget::ExportSymbol) {
+                    pending_export_symbol = true;
+                }
                 continue;
             }
             let is_macro_export = std::mem::take(&mut pending_macro_export);
+            let is_export_symbol = std::mem::take(&mut pending_export_symbol);
             match child.kind() {
                 "impl_item" | "foreign_mod_item" => return true,
                 "macro_definition" if is_macro_export => return true,
+                "function_item" | "static_item" if is_export_symbol => return true,
                 _ => stack.push(child),
             }
         }
@@ -630,20 +641,49 @@ pub(super) fn contains_unsound_nested_item(root: Node<'_>, src: &[u8]) -> bool {
     false
 }
 
-pub(super) fn is_const_fn(func: Node<'_>, src: &[u8]) -> bool {
+pub(super) fn has_fn_modifier(func: Node<'_>, src: &[u8], modifier: &str) -> bool {
     let mut cursor = func.walk();
     for child in func.children(&mut cursor) {
         if child.kind() == "function_modifiers" {
             let mut mcursor = child.walk();
             if child
                 .children(&mut mcursor)
-                .any(|m| !m.is_named() && node_code(m, src) == "const")
+                .any(|m| !m.is_named() && node_code(m, src) == modifier)
             {
                 return true;
             }
         }
     }
     false
+}
+
+pub(super) fn is_const_fn(func: Node<'_>, src: &[u8]) -> bool {
+    has_fn_modifier(func, src, "const")
+}
+
+pub(super) fn is_async_fn(func: Node<'_>, src: &[u8]) -> bool {
+    has_fn_modifier(func, src, "async")
+}
+
+pub(super) fn has_impl_trait_return(func: Node<'_>) -> bool {
+    let Some(ret) = func.child_by_field_name("return_type") else {
+        return false;
+    };
+    let mut stack = vec![ret];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "abstract_type" {
+            return true;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn has_opaque_body_leak(func: Node<'_>, src: &[u8]) -> bool {
+    is_async_fn(func, src) || has_impl_trait_return(func)
 }
 
 pub(super) fn qualify_rust(mod_path: &[String], sig: &str) -> String {
@@ -696,6 +736,10 @@ pub(super) fn path_matches_attr_target(path: &str, has_value: bool, target: Attr
                 || path.ends_with("::no_mangle")
                 || path == "export_name"
                 || path.ends_with("::export_name")
+                || path == "used"
+                || path.ends_with("::used")
+                || path == "link_section"
+                || path.ends_with("::link_section")
         }
     }
 }
