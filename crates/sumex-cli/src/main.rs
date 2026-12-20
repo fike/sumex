@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod agent_pack;
+mod doctor;
+mod output;
 mod tui;
 
 use sumex_cli::import_gha;
@@ -21,9 +23,11 @@ pub mod pb {
 #[derive(Parser, Debug)]
 #[command(name = "sumex", version, about = "Sumex Agent-Native CI/CD CLI & TUI")]
 struct Cli {
+    /// Control plane gRPC server URL (port 50051 by default; port 8080 serves HTTP/MCP)
     #[arg(long, env = "SUMEX_SERVER", default_value = "http://127.0.0.1:50051")]
     server: String,
 
+    /// Optional Bearer authentication token for protected `sumex-server` endpoints
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     token: Option<String>,
 
@@ -73,20 +77,34 @@ enum Commands {
         /// Also install the Sumex AI Agent Pack (skills, sumex-ci-architect subagent, and MCP configs)
         #[arg(long)]
         agents: bool,
+        /// Streamable HTTP MCP endpoint written into agent configs when `--agents` is set
+        #[arg(
+            long,
+            env = "SUMEX_MCP_URL",
+            default_value = agent_pack::DEFAULT_MCP_URL
+        )]
+        mcp_url: String,
         /// Overwrite existing pipeline and agent pack files when already present
         #[arg(long)]
         force: bool,
     },
     /// Send uncommitted local git diff to remote sumex-server for speculative execution
     Run {
+        /// Repository identifier sent to `sumex-server` (defaults to the repository root path)
         #[arg(long)]
         repo_id: Option<String>,
+        /// Run only the specified pipeline step ID (repeatable)
         #[arg(long)]
         step: Vec<String>,
+        /// Pipeline stage filter (e.g. `pre_pr`, `post_merge`, `release`, `scheduled`, `eval`, or `all`)
         #[arg(long, default_value = "pre_pr")]
         stage: String,
+        /// Launch the interactive ratatui dashboard with live event streaming (falls back to text if non-TTY)
         #[arg(long)]
         tui: bool,
+        /// Emit structured JSON output matching the MCP `submit_patch` schema
+        #[arg(long, conflicts_with = "tui")]
+        json: bool,
     },
     /// Import a GitHub Actions workflow (.github/workflows/*.yml) into .sumex/pipeline.ts
     ImportGha {
@@ -102,17 +120,39 @@ enum Commands {
     },
     /// Watch uncommitted local git diff and trigger speculative remote runs automatically
     Watch {
+        /// Repository identifier sent to `sumex-server` (defaults to the repository root path)
         #[arg(long)]
         repo_id: Option<String>,
+        /// Run only the specified pipeline step ID (repeatable)
         #[arg(long)]
         step: Vec<String>,
+        /// Pipeline stage filter (e.g. `pre_pr`, `post_merge`, `release`, `scheduled`, `eval`, or `all`)
         #[arg(long, default_value = "pre_pr")]
         stage: String,
+        /// Workspace polling interval in milliseconds (minimum 200 ms)
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
+        /// Debounce quiet window in milliseconds before submitting changed files
+        #[arg(long, default_value_t = 300)]
+        debounce_ms: u64,
     },
     /// Inspect status and distilled diagnostics for a run
-    Status { run_id: String },
+    Status {
+        /// Run identifier returned by `sumex run` or MCP `submit_patch`
+        run_id: String,
+        /// Emit structured JSON output matching the MCP `get_run_status` schema
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify local prerequisites, Git workspace, auth/TLS, runner backends, and server connectivity
+    Doctor {
+        /// Control plane HTTP/MCP base URL for `/healthz` checks (defaults to gRPC host on port 8080)
+        #[arg(long, env = "SUMEX_HTTP_URL")]
+        http_url: Option<String>,
+        /// Emit structured JSON diagnostics report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -123,34 +163,68 @@ async fn main() -> Result<()> {
     let auth_token = cli.token.clone();
 
     match cli.command {
-        Commands::Init { agents, force } => {
+        Commands::Init {
+            agents,
+            mcp_url,
+            force,
+        } => {
+            let validated_mcp_url = validate_mcp_url(&mcp_url)?;
             let cwd = std::env::current_dir()?;
+            let is_git_repo = git_output_in(&cwd, &["rev-parse", "--show-toplevel"]).is_ok();
+            if !is_git_repo {
+                eprintln!(
+                    "warning: {} is not inside a Git repository; initialize Git before running `sumex run` or `sumex watch`.",
+                    cwd.display()
+                );
+            }
+            if validated_mcp_url != agent_pack::DEFAULT_MCP_URL && !agents {
+                eprintln!("note: --mcp-url only applies when --agents is also passed.");
+            }
             let root = resolve_git_repo_root(&cwd);
             let path = root.join(".sumex").join("pipeline.ts");
-            let created = if force {
-                init_pipeline_with_options(&root, true)?
-            } else {
-                init_pipeline_in_dir(&root)?
-            };
+            let stacks = detect_project_stacks(&root);
+            let created = init_pipeline_with_options(&root, force)?;
             if created {
                 println!("Created {}", path.display());
+                if stacks.is_empty() {
+                    println!(
+                        "Detected project stack: generic (no Cargo.toml, package.json, go.mod, or Python manifest found)"
+                    );
+                } else {
+                    let labels: Vec<&str> = stacks.iter().map(|s| s.label()).collect();
+                    println!("Detected project stack: {}", labels.join(", "));
+                }
             } else {
-                println!(".sumex/pipeline.ts already exists");
+                println!(".sumex/pipeline.ts already exists (pass --force to overwrite)");
             }
             if agents {
-                let report =
-                    agent_pack::install_agent_pack(&root, agent_pack::DEFAULT_MCP_URL, force)?;
+                let report = agent_pack::install_agent_pack(&root, &validated_mcp_url, force)?;
                 println!(
                     "Installed Sumex Agent Pack ({} file(s) written, {} unchanged)",
                     report.written, report.skipped
                 );
+                if report.written > 0 {
+                    println!(
+                        "Heads-up: .sumex/pipeline.ts plus the newly written untracked Agent Pack files trigger PolicyEngine MEDIUM / HUMAN_REVIEW_REQUIRED (Blast Radius >= 0.5) on your first speculative run until committed to Git."
+                    );
+                }
             }
+            println!("\nNext steps:");
+            println!(
+                "  1. Add `.sumex-data/` to `.gitignore` if running `sumex-server` in this repo."
+            );
+            println!(
+                "  2. Start the control plane: `sumex-server --repo-root . --runner overlay --data-dir .sumex-data`"
+            );
+            println!("  3. Verify prerequisites and connectivity: `sumex doctor`");
+            println!("  4. Run a speculative check: `sumex run`");
         }
         Commands::Run {
             repo_id,
             step,
             stage,
             tui,
+            json,
         } => {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
@@ -161,6 +235,12 @@ async fn main() -> Result<()> {
                     "sumex: stdout/stdin is not an interactive TTY; falling back to plain text summary."
                 );
             }
+            if !repo_root.join(".sumex").join("pipeline.ts").exists() && !json {
+                eprintln!(
+                    "sumex: note: no .sumex/pipeline.ts found under {}; run `sumex init` if the server rejects the repo.",
+                    repo_root.display()
+                );
+            }
             let patch = collect_workspace_patch(&repo_root)?;
 
             let mut client = connect_control_plane(&server_url, &tls_opts).await?;
@@ -168,7 +248,13 @@ async fn main() -> Result<()> {
             if use_tui {
                 let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, false);
                 attach_auth(&mut req, auth_token.as_deref())?;
-                let initial = client.submit_patch(req).await?.into_inner();
+                let initial = client
+                    .submit_patch(req)
+                    .await
+                    .map_err(|status| {
+                        output::format_rpc_error("submit_patch", &server_url, status)
+                    })?
+                    .into_inner();
                 let (tx, rx) = tokio::sync::mpsc::channel::<tui::LiveUpdate>(128);
                 let stream_task = if !tui::is_terminal_state(initial.state) {
                     let stream_client = client.clone();
@@ -193,8 +279,18 @@ async fn main() -> Result<()> {
             } else {
                 let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, true);
                 attach_auth(&mut req, auth_token.as_deref())?;
-                let resp = client.submit_patch(req).await?.into_inner();
-                print_run_summary(&resp);
+                let resp = client
+                    .submit_patch(req)
+                    .await
+                    .map_err(|status| {
+                        output::format_rpc_error("submit_patch", &server_url, status)
+                    })?
+                    .into_inner();
+                if json {
+                    print!("{}", output::format_run_json(&resp)?);
+                } else {
+                    output::print_run_summary(&resp);
+                }
                 if resp.state != pb::RunState::Passed as i32 {
                     std::process::exit(1);
                 }
@@ -221,50 +317,125 @@ async fn main() -> Result<()> {
             step,
             stage,
             interval_ms,
+            debounce_ms,
         } => {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
+            ensure_git_repo(&repo_root)?;
             let repo = repo_id.unwrap_or_else(|| repo_root.to_string_lossy().to_string());
             // Validate static auth token and TLS config upfront before entering the watch loop.
             attach_auth(&mut Request::new(()), auth_token.as_deref())?;
             let _ = build_cli_endpoint(&server_url, &tls_opts)?;
-            println!("Watching {} (polling every {}ms)...", repo, interval_ms);
+            let (effective_ms, clamp_notice) = effective_watch_interval(interval_ms);
+            if let Some(notice) = clamp_notice {
+                eprintln!("{notice}");
+            }
+            println!(
+                "Watching {} (polling every {}ms, debounce {}ms; press Ctrl+C to stop)...",
+                repo, effective_ms, debounce_ms
+            );
             let mut last_sig = String::new();
+            let mut debounce = WatchDebounce::new(debounce_ms);
+            let mut backoff = WatchBackoff::new(effective_ms);
+            let mut cached_client = None;
             loop {
-                if let Some(outcome) =
-                    watch_once(&repo_root, &repo, &step, &stage, &mut last_sig, |raw_req| {
-                        let server = server_url.clone();
-                        let token = auth_token.clone();
-                        let tls_opts = tls_opts.clone();
-                        async move {
-                            let mut client = connect_control_plane(&server, &tls_opts).await?;
-                            let mut req = Request::new(raw_req);
-                            attach_auth(&mut req, token.as_deref())?;
-                            Ok(client.submit_patch(req).await?.into_inner())
+                let sleep_dur = match collect_workspace_patch(&repo_root) {
+                    Ok(patch) => {
+                        let sig = compute_watch_signature(
+                            &patch.base_commit,
+                            &patch.unified_diff,
+                            &patch.extra_files,
+                        );
+                        if debounce.check(&sig, &last_sig, tokio::time::Instant::now()) {
+                            let req = build_submit_patch_request(
+                                repo.clone(),
+                                patch,
+                                step.clone(),
+                                stage.clone(),
+                            )
+                            .into_inner();
+                            match submit_watch_with_reused_client(
+                                &mut cached_client,
+                                &server_url,
+                                &tls_opts,
+                                auth_token.as_deref(),
+                                req,
+                            )
+                            .await
+                            {
+                                Ok(resp) => {
+                                    last_sig = sig;
+                                    output::print_run_summary(&resp);
+                                    backoff.on_success()
+                                }
+                                Err(e) => {
+                                    let wait = backoff.on_failure();
+                                    eprintln!(
+                                        "sumex watch error (retry in {}ms): {e:#}",
+                                        wait.as_millis()
+                                    );
+                                    wait
+                                }
+                            }
+                        } else {
+                            std::time::Duration::from_millis(effective_ms)
                         }
-                    })
-                    .await
-                {
-                    match outcome {
-                        Ok(resp) => print_run_summary(&resp),
-                        Err(e) => eprintln!("sumex watch error (will retry): {e:#}"),
                     }
+                    Err(e) => {
+                        let wait = backoff.on_failure();
+                        eprintln!("sumex watch error (retry in {}ms): {e:#}", wait.as_millis());
+                        wait
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        eprintln!("\nsumex watch: stopped by Ctrl+C.");
+                        break;
+                    }
+                    () = tokio::time::sleep(sleep_dur) => {}
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(200))).await;
             }
         }
-        Commands::Status { run_id } => {
+        Commands::Status { run_id, json } => {
             let mut client = connect_control_plane(&server_url, &tls_opts).await?;
             let mut req = Request::new(pb::GetRunStatusRequest { run_id });
             attach_auth(&mut req, auth_token.as_deref())?;
-            let resp = client.get_run_status(req).await?.into_inner();
-            print!("{}", format_status_summary(&resp));
+            let resp = client
+                .get_run_status(req)
+                .await
+                .map_err(|status| output::format_rpc_error("get_run_status", &server_url, status))?
+                .into_inner();
+            if json {
+                print!("{}", output::format_status_json(&resp)?);
+            } else {
+                print!("{}", output::format_status_summary(&resp));
+            }
+        }
+        Commands::Doctor { http_url, json } => {
+            let cwd = std::env::current_dir()?;
+            let report = doctor::run_doctor(
+                &cwd,
+                &server_url,
+                http_url.as_deref(),
+                auth_token.as_deref(),
+                &tls_opts,
+            )
+            .await;
+            if json {
+                print!("{}", doctor::format_doctor_json(&report)?);
+            } else {
+                print!("{}", doctor::format_doctor_text(&report));
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
         }
     }
 
     Ok(())
 }
 
+#[cfg(test)]
 fn init_pipeline_in_dir(base_dir: &std::path::Path) -> Result<bool> {
     init_pipeline_with_options(base_dir, false)
 }
@@ -320,27 +491,177 @@ fn ensure_contained_pipeline_path(base_dir: &Path) -> Result<(PathBuf, bool)> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectStack {
+    Rust,
+    TypeScript,
+    JavaScript,
+    Go,
+    Python,
+}
+
+impl ProjectStack {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::JavaScript => "javascript",
+            Self::Go => "go",
+            Self::Python => "python",
+        }
+    }
+}
+
+fn validate_mcp_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--mcp-url must not be empty");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("--mcp-url must not contain whitespace or control characters");
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| anyhow::anyhow!("--mcp-url must start with http:// or https://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        anyhow::bail!("--mcp-url is missing a valid host");
+    }
+    if authority.starts_with('[') && !authority.contains(']') {
+        anyhow::bail!("--mcp-url has an unclosed IPv6 host bracket");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn detect_project_stacks(base_dir: &Path) -> Vec<ProjectStack> {
+    let mut stacks = Vec::new();
+    if base_dir.join("Cargo.toml").exists() {
+        stacks.push(ProjectStack::Rust);
+    }
+    if base_dir.join("package.json").exists() {
+        if base_dir.join("tsconfig.json").exists() {
+            stacks.push(ProjectStack::TypeScript);
+        } else {
+            stacks.push(ProjectStack::JavaScript);
+        }
+    }
+    if base_dir.join("go.mod").exists() {
+        stacks.push(ProjectStack::Go);
+    }
+    if base_dir.join("pyproject.toml").exists()
+        || base_dir.join("pytest.ini").exists()
+        || base_dir.join("requirements.txt").exists()
+    {
+        stacks.push(ProjectStack::Python);
+    }
+    stacks
+}
+
+fn render_stack_step(id: &str, command: &[&str], inputs: &[&str], distiller: &str) -> String {
+    let cmd = serde_json::to_string(command).unwrap_or_else(|_| "[]".to_string());
+    let ins = serde_json::to_string(inputs).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "    step(\"{id}\", {{\n      command: {cmd},\n      inputs: {ins},\n      distiller: \"{distiller}\",\n    }}),\n"
+    )
+}
+
+fn render_starter_pipeline(stacks: &[ProjectStack]) -> String {
+    let mut body = String::from(
+        "import { definePipeline, step } from \"@sumex/sdk\";\n\nexport default definePipeline({\n  name: \"default-ci\",\n  steps: [\n",
+    );
+    let multi = stacks.len() > 1;
+    if stacks.is_empty() {
+        body.push_str(&render_stack_step(
+            "check",
+            &[
+                "echo",
+                "hello from sumex — edit .sumex/pipeline.ts for your stack",
+            ],
+            &["README.md"],
+            "auto",
+        ));
+    } else {
+        for stack in stacks {
+            match stack {
+                ProjectStack::Rust => {
+                    let id = if multi { "rust-check" } else { "check" };
+                    body.push_str(&render_stack_step(
+                        id,
+                        &["cargo", "check", "--workspace", "--message-format=json"],
+                        &["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/*.rs"],
+                        "cargo",
+                    ));
+                }
+                ProjectStack::TypeScript => {
+                    let id = if multi { "ts-check" } else { "check" };
+                    body.push_str(&render_stack_step(
+                        id,
+                        &["npx", "tsc", "--noEmit"],
+                        &[
+                            "package.json",
+                            "tsconfig.json",
+                            "**/tsconfig.json",
+                            "**/*.ts",
+                            "**/*.tsx",
+                        ],
+                        "tsc",
+                    ));
+                }
+                ProjectStack::JavaScript => {
+                    let id = if multi { "js-test" } else { "test" };
+                    body.push_str(&render_stack_step(
+                        id,
+                        &["npm", "test"],
+                        &["package.json", "**/*.js", "**/*.mjs", "**/*.cjs"],
+                        "auto",
+                    ));
+                }
+                ProjectStack::Go => {
+                    let id = if multi { "go-test" } else { "test" };
+                    body.push_str(&render_stack_step(
+                        id,
+                        &["go", "test", "./..."],
+                        &["go.mod", "go.sum", "**/*.go"],
+                        "go",
+                    ));
+                }
+                ProjectStack::Python => {
+                    let id = if multi { "python-test" } else { "test" };
+                    body.push_str(&render_stack_step(
+                        id,
+                        &["pytest", "-q"],
+                        &["pyproject.toml", "requirements.txt", "**/*.py"],
+                        "pytest",
+                    ));
+                }
+            }
+        }
+    }
+    body.push_str("  ],\n});\n");
+    body
+}
+
+fn ensure_git_repo(dir: &Path) -> Result<()> {
+    let inside = git_output_in(dir, &["rev-parse", "--is-inside-work-tree"])
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false);
+    if !inside {
+        anyhow::bail!(
+            "{} is not inside a Git working tree; run `git init` or cd into a Git repository.",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn init_pipeline_with_options(base_dir: &std::path::Path, force: bool) -> Result<bool> {
     let (path, exists) = ensure_contained_pipeline_path(base_dir)?;
     if exists && !force {
         return Ok(false);
     }
-    std::fs::write(
-        &path,
-        r#"import { definePipeline, step } from "@sumex/sdk";
-
-export default definePipeline({
-  name: "default-ci",
-  steps: [
-    step("check", {
-      command: ["cargo", "check", "--workspace", "--message-format=json"],
-      inputs: ["Cargo.toml", "Cargo.lock", "**/*.rs"],
-      distiller: "cargo",
-    }),
-  ],
-});
-"#,
-    )?;
+    let stacks = detect_project_stacks(base_dir);
+    std::fs::write(&path, render_starter_pipeline(&stacks))?;
     Ok(true)
 }
 
@@ -386,7 +707,8 @@ fn build_cli_endpoint(server: &str, tls_opts: &CliGrpcTlsOptions) -> Result<Endp
     }
 
     let mut endpoint = Endpoint::from_shared(server.to_string())
-        .with_context(|| format!("invalid server URL '{server}'"))?;
+        .with_context(|| format!("invalid server URL '{server}'"))?
+        .connect_timeout(std::time::Duration::from_secs(5));
     if is_https || has_tls_flags {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut tls = ClientTlsConfig::new();
@@ -418,7 +740,7 @@ async fn connect_control_plane(
     let channel = build_cli_endpoint(server, tls_opts)?
         .connect()
         .await
-        .with_context(|| format!("failed to connect to {server}"))?;
+        .map_err(|err| output::format_connect_error(server, tls_opts, &anyhow::Error::from(err)))?;
     Ok(pb::control_plane_client::ControlPlaneClient::new(channel))
 }
 
@@ -467,8 +789,12 @@ fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
                 .map(|s| s.trim() == "true")
                 .unwrap_or(false);
             if !in_tree {
-                return Err(head_err)
-                    .context("failed to resolve git HEAD (not inside a git working tree)");
+                return Err(head_err).with_context(|| {
+                    format!(
+                        "failed to resolve git HEAD (not inside a git working tree at {}); run `git init` or cd into a Git repository",
+                        repo_root.display()
+                    )
+                });
             }
             if git_output_in(repo_root, &["symbolic-ref", "-q", "HEAD"]).is_err() {
                 return Err(head_err).context("failed to verify git HEAD");
@@ -495,7 +821,125 @@ fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
     }
 }
 
+const MIN_WATCH_INTERVAL_MS: u64 = 200;
+const MAX_WATCH_BACKOFF_MS: u64 = 30_000;
+
+fn effective_watch_interval(requested_ms: u64) -> (u64, Option<String>) {
+    if requested_ms < MIN_WATCH_INTERVAL_MS {
+        (
+            MIN_WATCH_INTERVAL_MS,
+            Some(format!(
+                "sumex watch: clamping --interval-ms from {requested_ms}ms to minimum {MIN_WATCH_INTERVAL_MS}ms."
+            )),
+        )
+    } else {
+        (requested_ms, None)
+    }
+}
+
+struct WatchDebounce {
+    window: std::time::Duration,
+    pending: Option<(String, tokio::time::Instant)>,
+}
+
+impl WatchDebounce {
+    fn new(debounce_ms: u64) -> Self {
+        Self {
+            window: std::time::Duration::from_millis(debounce_ms),
+            pending: None,
+        }
+    }
+
+    fn check(
+        &mut self,
+        current_sig: &str,
+        last_submitted_sig: &str,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if current_sig == last_submitted_sig {
+            self.pending = None;
+            return false;
+        }
+        if self.window.is_zero() {
+            self.pending = None;
+            return true;
+        }
+        match &self.pending {
+            Some((pending_sig, since)) if pending_sig == current_sig => {
+                if now.saturating_duration_since(*since) >= self.window {
+                    self.pending = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.pending = Some((current_sig.to_string(), now));
+                false
+            }
+        }
+    }
+}
+
+struct WatchBackoff {
+    base_ms: u64,
+    consecutive_failures: u32,
+}
+
+impl WatchBackoff {
+    fn new(base_ms: u64) -> Self {
+        Self {
+            base_ms: base_ms.max(MIN_WATCH_INTERVAL_MS),
+            consecutive_failures: 0,
+        }
+    }
+
+    fn on_success(&mut self) -> std::time::Duration {
+        self.consecutive_failures = 0;
+        std::time::Duration::from_millis(self.base_ms)
+    }
+
+    fn on_failure(&mut self) -> std::time::Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = self.consecutive_failures.saturating_sub(1).min(6);
+        let scaled = self.base_ms.saturating_mul(1u64 << shift);
+        std::time::Duration::from_millis(scaled.min(MAX_WATCH_BACKOFF_MS))
+    }
+}
+
+async fn submit_watch_with_reused_client(
+    cached_client: &mut Option<
+        pb::control_plane_client::ControlPlaneClient<tonic::transport::Channel>,
+    >,
+    server: &str,
+    tls_opts: &CliGrpcTlsOptions,
+    token: Option<&str>,
+    raw_req: pb::SubmitPatchRequest,
+) -> Result<pb::SubmitPatchResponse> {
+    if cached_client.is_none() {
+        *cached_client = Some(connect_control_plane(server, tls_opts).await?);
+    }
+    let Some(mut client) = cached_client.clone() else {
+        anyhow::bail!("failed to initialize gRPC control plane client");
+    };
+    let mut req = Request::new(raw_req);
+    attach_auth(&mut req, token)?;
+    match client.submit_patch(req).await {
+        Ok(resp) => Ok(resp.into_inner()),
+        Err(status) => {
+            if matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::Unknown
+            ) {
+                *cached_client = None;
+            }
+            Err(output::format_rpc_error("submit_patch", server, status))
+        }
+    }
+}
+
 /// Runs a single watch polling cycle and updates `last_sig` only when submission succeeds.
+#[cfg(test)]
 async fn watch_once<F, Fut>(
     repo_root: &Path,
     repo_id: &str,
@@ -830,79 +1274,6 @@ fn git_raw_output(args: &[&str]) -> Result<String> {
     git_raw_output_in(Path::new("."), args)
 }
 
-fn write_policy_summary(out: &mut String, policy: Option<&pb::PolicySummary>) {
-    use std::fmt::Write as _;
-    if let Some(pol) = policy {
-        let _ = writeln!(
-            out,
-            "Policy: risk={} decision={} violations={:?}",
-            pol.risk_level, pol.decision, pol.violations
-        );
-    }
-}
-
-fn write_distilled_diagnostics(out: &mut String, diagnostics: &[String]) {
-    use std::fmt::Write as _;
-    for dj in diagnostics {
-        let _ = writeln!(out, "\nDistilled Diagnostics:\n{dj}");
-    }
-}
-
-fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let state = pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified);
-    let _ = writeln!(
-        out,
-        "Sumex Run {} => {:?} ({} ms) | tree={}",
-        resp.run_id, state, resp.patch_to_feedback_ms, resp.virtual_tree_hash
-    );
-    write_policy_summary(&mut out, resp.policy.as_ref());
-    for s in &resp.steps {
-        let _ = writeln!(
-            out,
-            "  - {:<16} {:?} | cache={:?} | {} ms | exit={}",
-            s.step_id,
-            pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
-            pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
-            s.duration_ms,
-            s.exit_code
-        );
-    }
-    write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
-    out
-}
-
-fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Run: {} | State: {:?} | patch_to_feedback: {} ms",
-        resp.run_id,
-        pb::RunState::try_from(resp.state).unwrap_or(pb::RunState::Unspecified),
-        resp.patch_to_feedback_ms
-    );
-    write_policy_summary(&mut out, resp.policy.as_ref());
-    for s in &resp.steps {
-        let _ = writeln!(
-            out,
-            "  - {:<16} {:?} ({:?}, {} ms, exit={})",
-            s.step_id,
-            pb::RunState::try_from(s.state).unwrap_or(pb::RunState::Unspecified),
-            pb::CacheHitKind::try_from(s.cache_hit).unwrap_or(pb::CacheHitKind::CacheHitNone),
-            s.duration_ms,
-            s.exit_code
-        );
-    }
-    write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
-    out
-}
-
-fn print_run_summary(resp: &pb::SubmitPatchResponse) {
-    print!("{}", format_run_summary(resp));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,7 +1322,7 @@ mod tests {
             }],
             distilled_diagnostics_json: vec!["{}".into()],
         };
-        print_run_summary(&resp);
+        output::print_run_summary(&resp);
 
         let ver = git_output(&["--version"]).unwrap();
         assert!(ver.contains("git"));
@@ -961,12 +1332,14 @@ mod tests {
         assert!(raw_ver.contains("git") && raw_ver.ends_with('\n'));
         assert!(git_raw_output(&["unknown-subcommand-xyz"]).is_err());
 
-        let formatted = format_run_summary(&resp);
-        assert!(formatted.contains("Sumex Run r1 => Passed"));
+        let formatted = output::format_run_summary(&resp);
+        assert!(formatted.contains("Sumex Run r1 => PASSED"));
+        assert!(formatted.contains("blast_radius=0.00"));
+        assert!(formatted.contains("cache=NONE"));
         assert!(formatted.contains("AUTO_MERGE"));
         assert!(formatted.contains("Distilled Diagnostics"));
 
-        let st = format_status_summary(&pb::GetRunStatusResponse {
+        let st = output::format_status_summary(&pb::GetRunStatusResponse {
             run_id: "r1".into(),
             state: pb::RunState::Passed as i32,
             patch_to_feedback_ms: 15,
@@ -974,7 +1347,9 @@ mod tests {
             policy: resp.policy.clone(),
             distilled_diagnostics_json: vec![r#"{"error":"E0308"}"#.into()],
         });
-        assert!(st.contains("Run: r1 | State: Passed | patch_to_feedback: 15 ms"));
+        assert!(st.contains("Run: r1 | State: PASSED | patch_to_feedback: 15 ms"));
+        assert!(st.contains("blast_radius=0.00"));
+        assert!(st.contains("cache=NONE"));
         assert!(st.contains("check"));
         assert!(st.contains("AUTO_MERGE"));
         assert!(st.contains("LOW"));
@@ -1172,16 +1547,26 @@ mod tests {
             c_init.command,
             Commands::Init {
                 agents: false,
-                force: false
-            }
+                force: false,
+                ref mcp_url,
+            } if mcp_url == agent_pack::DEFAULT_MCP_URL
         ));
-        let c_init_agents = Cli::try_parse_from(["sumex", "init", "--agents", "--force"]).unwrap();
+        let c_init_agents = Cli::try_parse_from([
+            "sumex",
+            "init",
+            "--agents",
+            "--mcp-url",
+            "http://127.0.0.1:9090/mcp",
+            "--force",
+        ])
+        .unwrap();
         assert!(matches!(
             c_init_agents.command,
             Commands::Init {
                 agents: true,
-                force: true
-            }
+                force: true,
+                ref mcp_url,
+            } if mcp_url == "http://127.0.0.1:9090/mcp"
         ));
         assert!(init_pipeline_with_options(dir.path(), true).unwrap());
 
@@ -1207,14 +1592,19 @@ mod tests {
                 step,
                 stage,
                 tui,
+                json,
             } => {
                 assert_eq!(repo_id.as_deref(), Some("fike/sumex"));
                 assert_eq!(step, vec!["check"]);
                 assert_eq!(stage, "post_merge");
                 assert!(tui);
+                assert!(!json);
             }
             other => panic!("unexpected command {other:?}"),
         }
+
+        let conflict = Cli::try_parse_from(["sumex", "run", "--tui", "--json"]);
+        assert!(conflict.is_err());
 
         let c_watch = Cli::try_parse_from([
             "sumex",
@@ -1223,14 +1613,20 @@ mod tests {
             "release",
             "--interval-ms",
             "500",
+            "--debounce-ms",
+            "150",
         ])
         .unwrap();
         match c_watch.command {
             Commands::Watch {
-                stage, interval_ms, ..
+                stage,
+                interval_ms,
+                debounce_ms,
+                ..
             } => {
                 assert_eq!(stage, "release");
                 assert_eq!(interval_ms, 500);
+                assert_eq!(debounce_ms, 150);
             }
             other => panic!("unexpected command {other:?}"),
         }
@@ -1246,10 +1642,40 @@ mod tests {
         .unwrap();
         assert!(matches!(c_import.command, Commands::ImportGha { .. }));
 
-        let c_status = Cli::try_parse_from(["sumex", "status", "run_abc"]).unwrap();
+        let c_status = Cli::try_parse_from(["sumex", "status", "run_abc", "--json"]).unwrap();
         match c_status.command {
-            Commands::Status { run_id } => assert_eq!(run_id, "run_abc"),
+            Commands::Status { run_id, json } => {
+                assert_eq!(run_id, "run_abc");
+                assert!(json);
+            }
             other => panic!("unexpected command {other:?}"),
+        }
+
+        // Every flag/arg across root and all subcommands must define help text.
+        use clap::CommandFactory;
+        let root_cmd = Cli::command();
+        for arg in root_cmd.get_arguments() {
+            if matches!(arg.get_id().as_str(), "help" | "version") {
+                continue;
+            }
+            assert!(
+                arg.get_help().is_some(),
+                "missing help text for root arg '{}'",
+                arg.get_id()
+            );
+        }
+        for sub in root_cmd.get_subcommands() {
+            for arg in sub.get_arguments() {
+                if arg.get_id().as_str() == "help" {
+                    continue;
+                }
+                assert!(
+                    arg.get_help().is_some(),
+                    "missing help text for '{} {}'",
+                    sub.get_name(),
+                    arg.get_id()
+                );
+            }
         }
     }
 
@@ -1583,5 +2009,113 @@ mod tests {
             assert!(init_pipeline_with_options(base_file_broken.path(), false).is_err());
             assert!(!broken_outside.exists());
         }
+    }
+
+    #[test]
+    fn detects_project_stacks_renders_starters_and_validates_mcp_url() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(detect_project_stacks(empty.path()).is_empty());
+        let generic = render_starter_pipeline(&[]);
+        assert!(generic.contains("\"echo\""));
+        assert!(generic.contains("distiller: \"auto\""));
+
+        let rust_dir = tempfile::tempdir().unwrap();
+        std::fs::write(rust_dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let rust_stacks = detect_project_stacks(rust_dir.path());
+        assert_eq!(rust_stacks, vec![ProjectStack::Rust]);
+        let rust_ts = render_starter_pipeline(&rust_stacks);
+        assert!(rust_ts.contains("\"cargo\""));
+        assert!(rust_ts.contains("distiller: \"cargo\""));
+
+        let ts_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ts_dir.path().join("package.json"), "{}\n").unwrap();
+        std::fs::write(ts_dir.path().join("tsconfig.json"), "{}\n").unwrap();
+        let ts_stacks = detect_project_stacks(ts_dir.path());
+        assert_eq!(ts_stacks, vec![ProjectStack::TypeScript]);
+        let ts_pipe = render_starter_pipeline(&ts_stacks);
+        assert!(ts_pipe.contains("\"npx\",\"tsc\",\"--noEmit\""));
+        assert!(ts_pipe.contains("distiller: \"tsc\""));
+
+        let js_dir = tempfile::tempdir().unwrap();
+        std::fs::write(js_dir.path().join("package.json"), "{}\n").unwrap();
+        let js_stacks = detect_project_stacks(js_dir.path());
+        assert_eq!(js_stacks, vec![ProjectStack::JavaScript]);
+        assert!(render_starter_pipeline(&js_stacks).contains("\"npm\",\"test\""));
+
+        let go_dir = tempfile::tempdir().unwrap();
+        std::fs::write(go_dir.path().join("go.mod"), "module ex\n").unwrap();
+        let go_stacks = detect_project_stacks(go_dir.path());
+        assert_eq!(go_stacks, vec![ProjectStack::Go]);
+        assert!(render_starter_pipeline(&go_stacks).contains("distiller: \"go\""));
+
+        let py_dir = tempfile::tempdir().unwrap();
+        std::fs::write(py_dir.path().join("pyproject.toml"), "[project]\n").unwrap();
+        let py_stacks = detect_project_stacks(py_dir.path());
+        assert_eq!(py_stacks, vec![ProjectStack::Python]);
+        assert!(render_starter_pipeline(&py_stacks).contains("distiller: \"pytest\""));
+
+        // Polyglot repo generates distinct step IDs per stack.
+        let poly = tempfile::tempdir().unwrap();
+        std::fs::write(poly.path().join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(poly.path().join("go.mod"), "module ex\n").unwrap();
+        std::fs::write(poly.path().join("package.json"), "{}\n").unwrap();
+        std::fs::write(poly.path().join("tsconfig.json"), "{}\n").unwrap();
+        std::fs::write(poly.path().join("requirements.txt"), "pytest\n").unwrap();
+        let poly_pipe = render_starter_pipeline(&detect_project_stacks(poly.path()));
+        for id in ["rust-check", "ts-check", "go-test", "python-test"] {
+            assert!(poly_pipe.contains(id), "missing {id} in {poly_pipe}");
+        }
+
+        assert_eq!(
+            validate_mcp_url("  https://ci.example/mcp ").unwrap(),
+            "https://ci.example/mcp"
+        );
+        assert!(validate_mcp_url("").is_err());
+        assert!(validate_mcp_url("ftp://ci.example/mcp").is_err());
+        assert!(validate_mcp_url("http://ci.example/bad url").is_err());
+        assert!(validate_mcp_url("http://:8080/mcp").is_err());
+        assert!(validate_mcp_url("http://[::1/mcp").is_err());
+        assert!(ensure_git_repo(empty.path()).is_err());
+    }
+
+    #[test]
+    fn watch_interval_debounce_and_backoff_behave_deterministically() {
+        let (clamped, notice) = effective_watch_interval(50);
+        assert_eq!(clamped, MIN_WATCH_INTERVAL_MS);
+        assert!(notice.unwrap().contains("200ms"));
+
+        let (ok_ms, no_notice) = effective_watch_interval(1000);
+        assert_eq!(ok_ms, 1000);
+        assert!(no_notice.is_none());
+
+        let base = tokio::time::Instant::now();
+        let mut deb = WatchDebounce::new(300);
+        assert!(!deb.check("s1", "s1", base));
+        assert!(!deb.check("s2", "s1", base));
+        assert!(!deb.check("s2", "s1", base + std::time::Duration::from_millis(200)));
+        // Change coalesces and resets the quiet window timer.
+        assert!(!deb.check("s3", "s1", base + std::time::Duration::from_millis(250)));
+        assert!(!deb.check("s3", "s1", base + std::time::Duration::from_millis(500)));
+        assert!(deb.check("s3", "s1", base + std::time::Duration::from_millis(560)));
+        // Revert clears pending debounce state.
+        assert!(!deb.check("s4", "s3", base + std::time::Duration::from_millis(600)));
+        assert!(!deb.check("s3", "s3", base + std::time::Duration::from_millis(650)));
+
+        let mut immediate = WatchDebounce::new(0);
+        assert!(immediate.check("s2", "s1", base));
+
+        let mut bo = WatchBackoff::new(1000);
+        assert_eq!(bo.on_failure(), std::time::Duration::from_millis(1000));
+        assert_eq!(bo.on_failure(), std::time::Duration::from_millis(2000));
+        assert_eq!(bo.on_failure(), std::time::Duration::from_millis(4000));
+        for _ in 0..8 {
+            let d = bo.on_failure();
+            assert!(d <= std::time::Duration::from_millis(MAX_WATCH_BACKOFF_MS));
+        }
+        assert_eq!(
+            bo.on_failure(),
+            std::time::Duration::from_millis(MAX_WATCH_BACKOFF_MS)
+        );
+        assert_eq!(bo.on_success(), std::time::Duration::from_millis(1000));
     }
 }

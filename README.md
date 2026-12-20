@@ -70,16 +70,17 @@ Sumex keeps a warm **`sumex-server`** daemon (holding CAS cache, policy guardrai
 ```
 
 > [!TIP]
-> Add `.sumex-data/` to `.gitignore` before starting the server inside a repository, and note that `sumex init` generates a starter **Rust/Cargo** `.sumex/pipeline.ts` (edit `command`/`inputs` for TypeScript, Go, or Python, or import workflows with `sumex import-gha`).
+> Add `.sumex-data/` to `.gitignore` before starting the server inside a repository. `sumex init` auto-detects project manifests (`Cargo.toml`, `package.json`/`tsconfig.json`, `go.mod`, `pyproject.toml`/`requirements.txt`/`pytest.ini`) and falls back to a safe generic smoke step if none match.
 
 ```bash
 # Terminal 1 — Start persistent Control Plane (uses copy-on-write on Linux, copy fallback on macOS; press Ctrl+C to stop)
 sumex-server --repo-root . --runner overlay --data-dir .sumex-data
 
-# Terminal 2 — Generate starter .sumex/pipeline.ts (add --agents to also install MCP & AI skills)
+# Terminal 2 — Generate manifest-aware .sumex/pipeline.ts (add --agents to also install MCP & AI skills)
 sumex init                 # Or migrate GitHub Actions: sumex import-gha --workflow .github/workflows/ci.yml
-sumex run --tui            # Speculative run on current workspace + uncommitted edits (even on a clean repo)
-sumex watch                # Continuous <1 s re-runs on file save
+sumex doctor               # Verify Git, auth/TLS, runner backends, and server reachability
+sumex run --tui            # Speculative run on current workspace + uncommitted edits (or --json for scripts)
+sumex watch                # Continuous <1 s re-runs on file save (debounce + backoff + Ctrl+C)
 ```
 
 ---

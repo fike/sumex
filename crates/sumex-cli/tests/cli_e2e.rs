@@ -356,4 +356,146 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
     );
     assert!(!tui_out.contains("\x1b[?1049h"));
     assert!(!tui_err.contains("\x1b[?1049h"));
+
+    // 9. `--help` exposes non-empty descriptions across root and all subcommands.
+    let help_checks: &[(&[&str], &[&str])] = &[
+        (&["--help"], &["--server", "--token", "doctor"]),
+        (&["init", "--help"], &["--agents", "--mcp-url", "--force"]),
+        (
+            &["run", "--help"],
+            &["--repo-id", "--step", "--stage", "--tui", "--json"],
+        ),
+        (
+            &["watch", "--help"],
+            &[
+                "--repo-id",
+                "--step",
+                "--stage",
+                "--interval-ms",
+                "--debounce-ms",
+            ],
+        ),
+        (&["status", "--help"], &["<RUN_ID>", "--json"]),
+        (&["doctor", "--help"], &["--http-url", "--json"]),
+    ];
+    for (args, flags) in help_checks {
+        let out = Command::new(bin).args(*args).output().unwrap();
+        assert!(out.status.success(), "help failed for {args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for flag in *flags {
+            assert!(
+                stdout.contains(flag),
+                "expected '{flag}' in `sumex {args:?}` output:\n{stdout}"
+            );
+        }
+    }
+
+    // 10. Manifest-aware `sumex init`, non-Git warning, `--force` hint, `--mcp-url`, and Blast Radius note.
+    let go_repo = tempfile::tempdir().unwrap();
+    std::fs::write(go_repo.path().join("go.mod"), "module example.com/demo\n").unwrap();
+    let go_init = Command::new(bin)
+        .arg("init")
+        .current_dir(go_repo.path())
+        .output()
+        .unwrap();
+    assert!(go_init.status.success());
+    assert!(String::from_utf8_lossy(&go_init.stderr).contains("not inside a Git repository"));
+    let go_pipe = std::fs::read_to_string(go_repo.path().join(".sumex/pipeline.ts")).unwrap();
+    assert!(go_pipe.contains("distiller: \"go\""));
+    let go_repeat = Command::new(bin)
+        .arg("init")
+        .current_dir(go_repo.path())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&go_repeat.stdout).contains("--force"));
+
+    let ts_repo = tempfile::tempdir().unwrap();
+    std::fs::write(ts_repo.path().join("package.json"), "{}\n").unwrap();
+    std::fs::write(ts_repo.path().join("tsconfig.json"), "{}\n").unwrap();
+    assert!(
+        Command::new(bin)
+            .arg("init")
+            .current_dir(ts_repo.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ts_pipe = std::fs::read_to_string(ts_repo.path().join(".sumex/pipeline.ts")).unwrap();
+    assert!(ts_pipe.contains("distiller: \"tsc\""));
+
+    let rust_repo = tempfile::tempdir().unwrap();
+    std::fs::write(rust_repo.path().join("Cargo.toml"), "[package]\n").unwrap();
+    assert!(
+        Command::new(bin)
+            .arg("init")
+            .current_dir(rust_repo.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rust_pipe = std::fs::read_to_string(rust_repo.path().join(".sumex/pipeline.ts")).unwrap();
+    assert!(rust_pipe.contains("distiller: \"cargo\""));
+
+    let empty_dir = tempfile::tempdir().unwrap();
+    let custom_mcp = "http://127.0.0.1:9090/mcp";
+    let empty_init = Command::new(bin)
+        .args(["init", "--agents", "--mcp-url", custom_mcp])
+        .current_dir(empty_dir.path())
+        .output()
+        .unwrap();
+    assert!(empty_init.status.success());
+    let empty_stdout = String::from_utf8_lossy(&empty_init.stdout);
+    assert!(empty_stdout.contains("HUMAN_REVIEW_REQUIRED"));
+    let empty_pipe = std::fs::read_to_string(empty_dir.path().join(".sumex/pipeline.ts")).unwrap();
+    assert!(empty_pipe.contains("distiller: \"auto\""));
+    for cfg in [
+        ".agents/mcp_config.json",
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+    ] {
+        let txt = std::fs::read_to_string(empty_dir.path().join(cfg)).unwrap();
+        assert!(txt.contains(custom_mcp), "missing {custom_mcp} in {cfg}");
+    }
+
+    // 11. `sumex run` validates Git repo before connecting, and connect errors include hints.
+    let non_git_run = Command::new(bin)
+        .args(["--server", &dead_url, "run"])
+        .current_dir(empty_dir.path())
+        .output()
+        .unwrap();
+    assert!(!non_git_run.status.success());
+    let ng_err = String::from_utf8_lossy(&non_git_run.stderr);
+    assert!(ng_err.contains("git init"), "got: {ng_err}");
+    assert!(!ng_err.contains("failed to connect"), "got: {ng_err}");
+
+    let hint_err = String::from_utf8_lossy(&bad_run.stderr);
+    assert!(hint_err.contains("sumex-server"), "got: {hint_err}");
+    assert!(hint_err.contains("sumex doctor"), "got: {hint_err}");
+
+    // 12. `sumex doctor --json` reports structured diagnostics against an unreachable server.
+    let doc_out = Command::new(bin)
+        .args([
+            "--server",
+            &dead_url,
+            "doctor",
+            "--http-url",
+            &dead_url,
+            "--json",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["ok"], false);
+    let checks = doc_json["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "git_binary" && c["status"] == "pass")
+    );
+    assert!(checks.iter().any(|c| c["id"] == "server_grpc"
+        && c["status"] == "fail"
+        && c["hint"].as_str().is_some_and(|h| !h.is_empty())));
 }

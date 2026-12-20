@@ -28,10 +28,10 @@ Prefer the **Sumex MCP** (`http://127.0.0.1:8080/mcp`) when connected:
    - `stage`: `"pre_pr"` (default), or `"post_merge"`, `"release"`, `"scheduled"`, `"eval"`, `"all"`;
    - `target_steps`: optional step subset (e.g. `["check", "test-unit"]`) during rapid iteration, followed by a full unfiltered `"pre_pr"` run before committing.
 2. If MCP is not configured in the current client, run:
-   `sumex run` (or `sumex run --step <step_id>` / `sumex run --stage pre_pr`).
+   `sumex run` (or `sumex run --json`, `sumex run --step <step_id>`, `sumex run --stage pre_pr`).
 
 ## 3. Interpret Cache Hits, Policy & Verdict
 
-1. **Exact CAS (`0 ms`):** MCP returns `cache_hit: "EXACT_CAS"` (CLI prints `CacheHitExactCas`) when step `inputs` matched an existing content-addressed action digest—no compute was needed.
-2. **AST Early Cutoff (`0 ms`):** MCP returns `cache_hit: "AST_EARLY_CUTOFF"` (CLI prints `CacheHitAstEarlyCutoff`) when comments or formatting changed, but upstream `tree-sitter` structural AST hashes (`rust` / `typescript`) remained identical, skipping downstream waves safely.
-3. **Failures or Policy Blocks:** If MCP `state` is not `"PASSED"` (CLI `Passed`) or `policy.decision` is `"BLOCK"`, invoke `get_distilled_diagnostics` (or activate the `sumex-triage-diagnostics` skill) to fix the root cause before committing.
+1. **Exact CAS (`0 ms`):** Both MCP and CLI (`--json` and text) return `EXACT_CAS` when step `inputs` matched an existing content-addressed action digest—no compute was needed.
+2. **AST Early Cutoff (`0 ms`):** Both MCP and CLI return `AST_EARLY_CUTOFF` when comments or formatting changed, but upstream `tree-sitter` structural AST hashes (`rust` / `typescript`) remained identical, skipping downstream waves safely.
+3. **Failures or Policy Blocks:** If `state` is not `"PASSED"` or `policy.decision` is `"BLOCK"`, invoke `get_distilled_diagnostics` (or activate the `sumex-triage-diagnostics` skill) to fix the root cause before committing.

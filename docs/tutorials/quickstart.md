@@ -83,7 +83,7 @@ sumex init
 
 *(Building an AI-agent workflow too? Add `--agents` later when you want Sumex to install its 5 CI/CD skills and MCP configs—see [Next Steps](#next-steps) and the warning in [Sumex Agent Pack](https://github.com/fike/sumex/blob/main/integrations/agent-pack/README.md).)*
 
-`sumex init` creates `.sumex/pipeline.ts` with a default **Rust/Cargo** step:
+`sumex init` auto-detects project manifests (`Cargo.toml`, `package.json`/`tsconfig.json`, `go.mod`, `pyproject.toml`/`pytest.ini`/`requirements.txt`, or falls back to a safe generic smoke step) and writes `.sumex/pipeline.ts` (for example, a **Rust/Cargo** repo produces):
 
 ```ts
 import { definePipeline, step } from "@sumex/sdk";
@@ -114,7 +114,7 @@ export default definePipeline({
   ```
 
 > [!IMPORTANT]
-> If this is **not** a Rust repository, update `.sumex/pipeline.ts` (for example with the language-agnostic `smoke` step above) **before** running `sumex run` so `cargo check` does not fail looking for `Cargo.toml`.
+> If you customize the stack or add a new language later, update `.sumex/pipeline.ts` (or run `sumex import-gha`) before calling `sumex run`. You can also run `sumex doctor` anytime to verify Git, auth/TLS, runners, and server connectivity.
 
 Now run your pipeline speculatively (without committing or pushing anything):
 
@@ -125,35 +125,35 @@ sumex run
 Example output on the first cold run:
 
 ```text
-Sumex Run run_01J... => Passed (1420 ms) | tree=8f2a9c...
-Policy: risk=LOW decision=AUTO_MERGE violations=[]
-  - check            Passed | cache=CacheHitNone | 1395 ms | exit=0
+Sumex Run run_01J... => PASSED (1420 ms) | tree=8f2a9c...
+Policy: risk=LOW decision=AUTO_MERGE blast_radius=0.00 violations=none
+  - check            PASSED | cache=NONE | 1395 ms | exit=0
 ```
 
 How to read that summary:
 - **`tree=8f2a9c...`**: Content-addressed digest of the materialized virtual workspace (`HEAD` + uncommitted diff + untracked files, excluding `.git`, `target`, `node_modules`, and `.sumex-data`).
-- **`Policy: risk=LOW decision=AUTO_MERGE`**: Pre-execution guardrail verdict meaning low risk with no human review escalation required—**Sumex `v0.2.0` never automatically runs `git merge` or merges PRs for you**. Creating `.sumex/pipeline.ts` manually or with `sumex init` stays `LOW / AUTO_MERGE`, whereas touching `>= 2` sensitive paths raises Blast Radius to `MEDIUM / HUMAN_REVIEW_REQUIRED`.
-- **`cache=CacheHitNone`**: Cold execution inside an isolated workspace (`OverlayIsolatedRunner`); `CLI` prints `CacheHitExactCas` / `CacheHitAstEarlyCutoff` for the two cache layers (`EXACT_CAS` and `AST_EARLY_CUTOFF` in docs/MCP JSON).
+- **`Policy: risk=LOW decision=AUTO_MERGE blast_radius=0.00`**: Pre-execution guardrail verdict meaning low risk with no human review escalation required—**Sumex `v0.2.0` never automatically runs `git merge` or merges PRs for you**. Creating `.sumex/pipeline.ts` manually or with `sumex init` stays `LOW / AUTO_MERGE`, whereas touching `>= 2` sensitive paths raises Blast Radius to `MEDIUM / HUMAN_REVIEW_REQUIRED`.
+- **`cache=NONE`**: Cold execution inside an isolated workspace (`OverlayIsolatedRunner`); cached runs emit canonical `EXACT_CAS` / `AST_EARLY_CUTOFF` labels matching the `/mcp` JSON schema (also available via `sumex run --json` and `sumex status <RUN_ID> --json`).
 
 ---
 
 ## Step 4 — Witness `0 ms` Exact CAS and AST Early Cutoff
 
-1. **Observe `CacheHitExactCas` (`0 ms`):** Run `sumex run` again immediately without modifying files:
+1. **Observe `EXACT_CAS` (`0 ms`):** Run `sumex run` again immediately without modifying files:
 
    ```bash
    sumex run
    ```
 
    ```text
-   Sumex Run run_01J... => Passed (12 ms) | tree=8f2a9c...
-   Policy: risk=LOW decision=AUTO_MERGE violations=[]
-     - check            Passed | cache=CacheHitExactCas | 0 ms | exit=0
+   Sumex Run run_01J... => PASSED (12 ms) | tree=8f2a9c...
+   Policy: risk=LOW decision=AUTO_MERGE blast_radius=0.00 violations=none
+     - check            PASSED | cache=EXACT_CAS | 0 ms | exit=0
    ```
 
    Because `workdir`, `command`, and every SHA-256 matching `inputs` matched the previous run, Sumex skipped spawning the step completely (`0 ms`).
 
-2. **Observe `CacheHitAstEarlyCutoff` (`0 ms`):** Create two tiny TypeScript scratch files in your repo to act as a minimal upstream library (`src/core/math.ts`) and downstream consumer (`src/app/index.ts`). Notice the explicit `: number` return type—TypeScript requires explicit return types on exported functions for AST early cutoff to prove safety:
+2. **Observe `AST_EARLY_CUTOFF` (`0 ms`):** Create two tiny TypeScript scratch files in your repo to act as a minimal upstream library (`src/core/math.ts`) and downstream consumer (`src/app/index.ts`). Notice the explicit `: number` return type—TypeScript requires explicit return types on exported functions for AST early cutoff to prove safety:
 
    ```bash
    mkdir -p src/core src/app
@@ -207,10 +207,10 @@ How to read that summary:
    ```
 
    ```text
-   Sumex Run run_01J... => Passed (18 ms) | tree=3c41e0...
-   Policy: risk=LOW decision=AUTO_MERGE violations=[]
-     - core-test        Passed | cache=CacheHitNone | 14 ms | exit=0
-     - app-test         Passed | cache=CacheHitAstEarlyCutoff | 0 ms | exit=0
+   Sumex Run run_01J... => PASSED (18 ms) | tree=3c41e0...
+   Policy: risk=LOW decision=AUTO_MERGE blast_radius=0.00 violations=none
+     - core-test        PASSED | cache=NONE | 14 ms | exit=0
+     - app-test         PASSED | cache=AST_EARLY_CUTOFF | 0 ms | exit=0
    ```
 
    Upstream bytes changed (`core-test` re-ran to verify the private body edit), yet `sumex-core` confirmed via `tree-sitter` that the sorted upstream `export` surface matched the last passing run—skipping `app-test` in `0 ms`.
@@ -219,9 +219,11 @@ How to read that summary:
 
    ```bash
    sumex run --tui            # Interactive Terminal User Interface (press q, Esc, or Ctrl+C to quit)
+   sumex run --json           # Machine-readable JSON output matching MCP `submit_patch`
    sumex watch                # Auto-rerun whenever uncommitted files change (Ctrl+C to stop)
    sumex run --stage post_merge  # Runs steps declaring stage: "post_merge"
-   sumex status <RUN_ID>      # Re-inspect any run_01J... ID printed by `sumex run`
+   sumex status <RUN_ID> --json  # Re-inspect any run_01J... ID printed by `sumex run`
+   sumex doctor               # Verify local prerequisites, auth/TLS, runners & server health
    ```
 
 ---
