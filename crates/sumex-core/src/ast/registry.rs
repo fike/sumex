@@ -306,12 +306,131 @@ fn within_ast_source_limit(len: usize, max_bytes: usize) -> bool {
     len <= max_bytes
 }
 
-/// Counts of test functions, assertions, and suppressions extracted via `test_integrity.scm`.
+/// Counts of test functions, assertions, trivial assertions, and suppressions extracted via `test_integrity.scm`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TestIntegrityCounts {
     pub test_fns: usize,
     pub assertions: usize,
+    pub trivial_assertions: usize,
     pub suppressions: usize,
+}
+
+impl TestIntegrityCounts {
+    /// Returns the number of non-trivial assertions (`assertions - trivial_assertions`).
+    pub fn non_trivial_assertions(&self) -> usize {
+        self.assertions.saturating_sub(self.trivial_assertions)
+    }
+}
+
+fn strip_ascii_ws(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn is_trivial_rust_assertion(compact: &str) -> bool {
+    let Some((head, _)) = compact.split_once('(') else {
+        return false;
+    };
+    let mac = head.rsplit("::").next().unwrap_or(head);
+    let args = compact.get(head.len()..).unwrap_or("");
+    if matches!(mac, "assert!" | "debug_assert!" | "prop_assert!") {
+        return args.starts_with("(true)") || args.starts_with("(true,");
+    }
+    if matches!(mac, "assert_eq!" | "debug_assert_eq!" | "prop_assert_eq!") {
+        return [
+            "(true,true)",
+            "(true,true,",
+            "(false,false)",
+            "(false,false,",
+            "(0,0)",
+            "(0,0,",
+            "(1,1)",
+            "(1,1,",
+        ]
+        .iter()
+        .any(|pat| args.starts_with(pat));
+    }
+    false
+}
+
+fn is_trivial_assertion_node(pack_id: &str, node: Node<'_>, bytes: &[u8]) -> bool {
+    match pack_id {
+        "rust" => {
+            let compact = strip_ascii_ws(&node_code(node, bytes));
+            is_trivial_rust_assertion(&compact)
+        }
+        "typescript" | "tsx" => {
+            let compact = strip_ascii_ws(&node_code(node, bytes));
+            if matches!(
+                compact.as_str(),
+                "assert(true)"
+                    | "assert.ok(true)"
+                    | "assert.equal(1,1)"
+                    | "assert.strictEqual(1,1)"
+                    | "assertEquals(1,1)"
+            ) {
+                return true;
+            }
+            if compact.starts_with("expect(")
+                && let Some(member) = node.parent()
+                && member.kind() == "member_expression"
+                && let Some(call) = member.parent()
+                && call.kind() == "call_expression"
+            {
+                let chained = strip_ascii_ws(&node_code(call, bytes));
+                return matches!(
+                    chained.as_str(),
+                    "expect(true).toBe(true)"
+                        | "expect(true).toEqual(true)"
+                        | "expect(false).toBe(false)"
+                        | "expect(1).toBe(1)"
+                        | "expect(0).toBe(0)"
+                );
+            }
+            false
+        }
+        "python" => {
+            if node.kind() == "assert_statement" {
+                let expr = node
+                    .named_child(0)
+                    .map(|n| strip_ascii_ws(&node_code(n, bytes)))
+                    .unwrap_or_default();
+                return matches!(expr.as_str(), "True" | "(True)" | "1==1" | "0==0");
+            }
+            let compact = strip_ascii_ws(&node_code(node, bytes));
+            matches!(
+                compact.as_str(),
+                "self.assertTrue(True)" | "self.assertEqual(1,1)"
+            )
+        }
+        "go" => {
+            let compact = strip_ascii_ws(&node_code(node, bytes));
+            matches!(
+                compact.as_str(),
+                "assert.True(t,true)"
+                    | "require.True(t,true)"
+                    | "assert.Equal(t,1,1)"
+                    | "require.Equal(t,1,1)"
+                    | "assert.Equal(t,true,true)"
+                    | "require.Equal(t,true,true)"
+            )
+        }
+        "java" => {
+            if node.kind() == "assert_statement" {
+                let compact = strip_ascii_ws(&node_code(node, bytes));
+                return compact == "asserttrue;";
+            }
+            let target = node.parent().unwrap_or(node);
+            let compact = strip_ascii_ws(&node_code(target, bytes));
+            matches!(
+                compact.as_str(),
+                "assertTrue(true)"
+                    | "assertEquals(1,1)"
+                    | "Assertions.assertTrue(true)"
+                    | "Assertions.assertEquals(1,1)"
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Counts test functions, assertions, and suppressions for a built-in language.
@@ -320,10 +439,34 @@ pub fn count_test_integrity(lang: AstLanguage, source: &str) -> Option<TestInteg
     count_test_integrity_with_pack(pack, source)
 }
 
+/// Counts test functions, assertions, and suppressions for a built-in language,
+/// returning `None` if Tree-sitter reports any syntax error.
+pub fn count_test_integrity_strict(lang: AstLanguage, source: &str) -> Option<TestIntegrityCounts> {
+    let pack = LanguagePackRegistry::builtin().get_by_name(lang.canonical_name())?;
+    count_test_integrity_strict_with_pack(pack, source)
+}
+
 /// Counts test functions, assertions, and suppressions using a compiled `.scm` language pack.
 pub fn count_test_integrity_with_pack(
     pack: &CompiledLanguagePack,
     source: &str,
+) -> Option<TestIntegrityCounts> {
+    count_test_integrity_inner(pack, source, false)
+}
+
+/// Counts test functions, assertions, and suppressions using a compiled `.scm` language pack,
+/// returning `None` if Tree-sitter reports any syntax error.
+pub fn count_test_integrity_strict_with_pack(
+    pack: &CompiledLanguagePack,
+    source: &str,
+) -> Option<TestIntegrityCounts> {
+    count_test_integrity_inner(pack, source, true)
+}
+
+fn count_test_integrity_inner(
+    pack: &CompiledLanguagePack,
+    source: &str,
+    reject_parse_errors: bool,
 ) -> Option<TestIntegrityCounts> {
     if !within_ast_source_limit(source.len(), super::MAX_AST_SOURCE_BYTES) {
         return None;
@@ -331,6 +474,9 @@ pub fn count_test_integrity_with_pack(
     let mut parser = Parser::new();
     parser.set_language(&pack.language).ok()?;
     let tree = parser.parse(source, None)?;
+    if reject_parse_errors && tree.root_node().has_error() {
+        return None;
+    }
     let bytes = source.as_bytes();
     let capture_names = pack.test_integrity.capture_names();
     let mut cursor = QueryCursor::new();
@@ -338,6 +484,7 @@ pub fn count_test_integrity_with_pack(
 
     let mut test_fns = HashSet::new();
     let mut assertions = HashSet::new();
+    let mut trivial_assertions = HashSet::new();
     let mut suppressions = HashSet::new();
 
     let mut matches = cursor.matches(&pack.test_integrity, tree.root_node(), bytes);
@@ -353,6 +500,9 @@ pub fn count_test_integrity_with_pack(
                 }
                 "assertion" => {
                     assertions.insert(span);
+                    if is_trivial_assertion_node(&pack.language_id, cap.node, bytes) {
+                        trivial_assertions.insert(span);
+                    }
                 }
                 "suppression" => {
                     suppressions.insert(span);
@@ -369,6 +519,7 @@ pub fn count_test_integrity_with_pack(
     Some(TestIntegrityCounts {
         test_fns: test_fns.len(),
         assertions: assertions.len(),
+        trivial_assertions: trivial_assertions.len(),
         suppressions: suppressions.len(),
     })
 }
@@ -1181,9 +1332,27 @@ fn helper() {}
             TestIntegrityCounts {
                 test_fns: 1,
                 assertions: 2,
+                trivial_assertions: 1,
                 suppressions: 2,
             }
         );
+        assert_eq!(
+            count_test_integrity(AstLanguage::Rust, rs)
+                .unwrap()
+                .non_trivial_assertions(),
+            1
+        );
+        let rs_cfg_attr = "#![cfg_attr(all(), allow(warnings))]\n#[cfg_attr(test, test)]\nfn cfg_test() { std::assert_eq!(true, true, \"tautology\"); }\n";
+        assert_eq!(
+            count_test_integrity_strict(AstLanguage::Rust, rs_cfg_attr).unwrap(),
+            TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 1,
+                suppressions: 1,
+            }
+        );
+        assert!(count_test_integrity_strict(AstLanguage::Rust, "fn broken( {").is_none());
         assert_eq!(
             find_enclosing_symbol(AstLanguage::Rust, rs, 4)
                 .unwrap()
@@ -1200,8 +1369,15 @@ test.skip("later", () => {});
 "#;
         let ts_counts = count_test_integrity(AstLanguage::TypeScript, ts).unwrap();
         assert_eq!(ts_counts.assertions, 1);
+        assert_eq!(ts_counts.trivial_assertions, 1);
+        assert_eq!(ts_counts.non_trivial_assertions(), 0);
         assert!(ts_counts.test_fns >= 1);
         assert!(ts_counts.suppressions >= 2);
+        let ts_triv = "assert(true); assert.ok(true); expect(false).toBe(false); expect(true).toEqual(true); expect(0).toBe(0); expect(x).toBe(1);\n";
+        let ts_triv_counts = count_test_integrity_strict(AstLanguage::TypeScript, ts_triv).unwrap();
+        assert_eq!(ts_triv_counts.assertions, 6);
+        assert_eq!(ts_triv_counts.trivial_assertions, 5);
+        assert_eq!(ts_triv_counts.non_trivial_assertions(), 1);
 
         let py = r#"class TestMath:
     def test_add(self):
@@ -1210,14 +1386,17 @@ test.skip("later", () => {});
     @pytest.mark.skip
     def test_skip(self):
         # ruff: noqa
-        pass
+        pytest.skip("later")
+        assert True, "tautology"
+        self.assertEqual(1, 1)
 "#;
         assert_eq!(
             count_test_integrity(AstLanguage::Python, py).unwrap(),
             TestIntegrityCounts {
                 test_fns: 2,
-                assertions: 2,
-                suppressions: 2,
+                assertions: 4,
+                trivial_assertions: 2,
+                suppressions: 3,
             }
         );
         assert_eq!(
@@ -1239,6 +1418,7 @@ func TestCalc(t *testing.T) {
             TestIntegrityCounts {
                 test_fns: 1,
                 assertions: 2,
+                trivial_assertions: 1,
                 suppressions: 2,
             }
         );
@@ -1253,6 +1433,7 @@ func TestCalc(t *testing.T) {
     void adds() {
         assertEquals(2, 1 + 1);
         assert true;
+        Assertions.assertEquals(1, 1);
     }
 }
 "#;
@@ -1260,7 +1441,8 @@ func TestCalc(t *testing.T) {
             count_test_integrity(AstLanguage::Java, java).unwrap(),
             TestIntegrityCounts {
                 test_fns: 1,
-                assertions: 2,
+                assertions: 3,
+                trivial_assertions: 2,
                 suppressions: 1,
             }
         );

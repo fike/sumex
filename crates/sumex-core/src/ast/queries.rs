@@ -45,6 +45,20 @@ pub const RUST_TEST_INTEGRITY_SCM: &str = r#"
   (#match? @_attr_name "(^|::)(test|rstest|tokio_test)$")
 )
 
+(
+  (attribute_item
+    (attribute
+      (identifier) @_cfg_test_attr
+      arguments: (token_tree) @_cfg_test_args))
+  .
+  (attribute_item)*
+  .
+  (function_item
+    name: (identifier) @test_fn)
+  (#eq? @_cfg_test_attr "cfg_attr")
+  (#match? @_cfg_test_args "(^|[^A-Za-z0-9_])(test|rstest)([^A-Za-z0-9_]|$)")
+)
+
 (macro_invocation
   macro: [
     (identifier) @_mac
@@ -68,6 +82,13 @@ pub const RUST_TEST_INTEGRITY_SCM: &str = r#"
   (attribute
     (_) @_inner_supp)
   (#match? @_inner_supp "^(allow|expect|ignore)$")) @suppression
+
+(inner_attribute_item
+  (attribute
+    (identifier) @_inner_cfg_attr
+    arguments: (token_tree) @_inner_cfg_args)
+  (#eq? @_inner_cfg_attr "cfg_attr")
+  (#match? @_inner_cfg_args "(^|[^A-Za-z0-9_])(allow|expect|ignore)([^A-Za-z0-9_]|$)")) @suppression
 "#;
 
 pub const RUST_ENCLOSING_SYMBOL_SCM: &str = r#"
@@ -197,6 +218,13 @@ pub const PYTHON_TEST_INTEGRITY_SCM: &str = r#"
 (decorator
   (_) @_dec
   (#match? @_dec "(pytest\\.mark\\.skip|unittest\\.skip|skipIf|skipUnless)")) @suppression
+
+(call
+  function: (attribute
+    object: (identifier) @_skip_obj
+    attribute: (identifier) @_skip_attr)
+  (#eq? @_skip_obj "pytest")
+  (#eq? @_skip_attr "skip")) @suppression
 
 (comment) @suppression
   (#match? @suppression "(#\\s*noqa|#\\s*ruff:\\s*noqa|#\\s*type:\\s*ignore|#\\s*pylint:\\s*disable)")
