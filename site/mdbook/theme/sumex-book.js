@@ -10,10 +10,40 @@
   const link = document.createElement("a");
   link.className = "sumex-home-link";
   link.href = `${rootPrefix}../`;
-  link.textContent = "← Sumex Home";
   link.setAttribute("title", "Return to Sumex landing page");
+
+  const fullLabel = document.createElement("span");
+  fullLabel.className = "sumex-home-full";
+  fullLabel.textContent = "← Sumex Home";
+
+  const shortLabel = document.createElement("span");
+  shortLabel.className = "sumex-home-short";
+  shortLabel.textContent = "← Home";
+
+  link.append(fullLabel, shortLabel);
   rightButtons.prepend(link);
 })();
+
+(function initScrollablePreBlocks() {
+  for (const pre of document.querySelectorAll("#content main pre")) {
+    if (pre.hasAttribute("tabindex")) continue;
+    pre.tabIndex = 0;
+    pre.setAttribute("role", "region");
+    pre.setAttribute("aria-label", "Code example");
+  }
+})();
+
+function summarizeCaption(text) {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= 92) return cleaned;
+  const firstSentence = cleaned.split(/[.!?](?:\s|$)/)[0];
+  if (firstSentence.length > 0 && firstSentence.length <= 92) {
+    return firstSentence;
+  }
+  const clipped = cleaned.slice(0, 91);
+  const lastSpace = clipped.lastIndexOf(" ");
+  return `${(lastSpace > 48 ? clipped.slice(0, lastSpace) : clipped).trimEnd()}…`;
+}
 
 (function initDocChartZoom() {
   const images = document.querySelectorAll('#content main img[src$=".svg"]');
@@ -27,7 +57,7 @@
   const header = document.createElement("div");
   header.className = "sumex-zoom-header";
 
-  const titleEl = document.createElement("h1");
+  const titleEl = document.createElement("h2");
   titleEl.id = "sumex-zoom-title";
   titleEl.className = "sumex-zoom-title";
   titleEl.textContent = "Diagram";
@@ -121,7 +151,7 @@
     caption.className = "sumex-chart-bar";
 
     const capText = document.createElement("span");
-    capText.textContent = label;
+    capText.textContent = summarizeCaption(label);
 
     const hint = document.createElement("span");
     hint.className = "sumex-chart-hint";
@@ -142,7 +172,10 @@
     setMagnified(stage.getAttribute("data-magnified") !== "true");
   });
 
-  stage.addEventListener("click", () => {
+  stage.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest("a, button")) return;
+    const selection = window.getSelection();
+    if (selection && selection.toString().trim().length > 0) return;
     setMagnified(stage.getAttribute("data-magnified") !== "true");
   });
 
