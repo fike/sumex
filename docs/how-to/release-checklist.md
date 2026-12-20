@@ -135,9 +135,9 @@ Sumex executes Linux CI/CD inside self-hosted Linux containers and Kata microVMs
 - **Checks Executed on `macos-15`:**
   1. macOS `/bin/bash` (Bash 3.2) syntax validation (`/bin/bash -n deploy/scripts/install.sh`, `deploy/scripts/package-release.sh`, and `deploy/scripts/test-install.sh`).
   2. Rust `>= 1.98` verification via `rustup` (plus `protoc` and checksum tooling readiness).
-  3. `GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli`.
+  3. `GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli --lib` and `GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli -p sumex-server --bins`.
   4. Full `./deploy/scripts/test-install.sh` packaging + `file://` checksum verification suite.
-  5. Release smoke build (`cargo build --release --locked -p sumex-cli --bin sumex` and `./target/release/sumex --help`).
+  5. Release smoke builds (`cargo build --release --locked -p sumex-cli --bin sumex -p sumex-server --bin sumex-server --bin sumex-worker` and `--help` checks on all 3 binaries).
 
 ---
 

@@ -856,17 +856,22 @@ assert_mock_cargo_args() {
   fi
 }
 
+EMPTY_AUDIT_CWD="${TMP_DIR}/audit-empty-cwd"
+mkdir -p "$EMPTY_AUDIT_CWD"
 run_mock_audit() {
   local cargo_home="$1"
   local offline_env="$2"
   shift 2
   rm -f "$MOCK_LOG"
-  PATH="${MOCK_BIN}:${PATH}" \
-    CARGO_HOME="$cargo_home" \
-    CARGO_NET_OFFLINE="$offline_env" \
-    SUMEX_ADVISORY_DB_DIR="" \
-    MOCK_CARGO_LOG="$MOCK_LOG" \
-    "$AUDIT_SCRIPT" "$@"
+  (
+    cd "$EMPTY_AUDIT_CWD"
+    PATH="${MOCK_BIN}:${PATH}" \
+      CARGO_HOME="$cargo_home" \
+      CARGO_NET_OFFLINE="$offline_env" \
+      SUMEX_ADVISORY_DB_DIR="" \
+      MOCK_CARGO_LOG="$MOCK_LOG" \
+      "$AUDIT_SCRIPT" "$@"
+  )
 }
 
 # 1. Online passthrough (automatically enforces --deny yanked unless --no-yanked is passed)
@@ -973,6 +978,47 @@ if PATH="${MOCK_BIN}:${PATH}" CARGO_HOME="$AUDIT_EMPTY_HOME" CARGO_NET_OFFLINE="
 fi
 test ! -e "$MOCK_LOG"
 grep -q "hydrate-cargo-cache.sh --with-advisory-db" "$ERR_LOG"
+
+# 9. Issue #206: auto-audit fuzz/Cargo.lock when present and no explicit --file is passed
+FUZZ_AUDIT_CWD="${TMP_DIR}/audit-fuzz-cwd"
+mkdir -p "${FUZZ_AUDIT_CWD}/fuzz"
+printf 'version = 4\n' > "${FUZZ_AUDIT_CWD}/Cargo.lock"
+printf 'version = 4\n' > "${FUZZ_AUDIT_CWD}/fuzz/Cargo.lock"
+MOCK_MULTI_BIN="${TMP_DIR}/mock-multi-bin"
+MOCK_MULTI_LOG="${TMP_DIR}/mock-cargo-multi.args"
+mkdir -p "$MOCK_MULTI_BIN"
+cat > "${MOCK_MULTI_BIN}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'CALL:%s\n' "$*" >> "${MOCK_CARGO_LOG:?}"
+EOF
+chmod 0755 "${MOCK_MULTI_BIN}/cargo"
+rm -f "$MOCK_MULTI_LOG"
+(
+  cd "$FUZZ_AUDIT_CWD"
+  PATH="${MOCK_MULTI_BIN}:${PATH}" \
+    CARGO_HOME="$AUDIT_ONLINE_HOME" \
+    CARGO_NET_OFFLINE="" \
+    SUMEX_ADVISORY_DB_DIR="" \
+    MOCK_CARGO_LOG="$MOCK_MULTI_LOG" \
+    "$AUDIT_SCRIPT"
+)
+test "$(wc -l < "$MOCK_MULTI_LOG")" -eq 2
+grep -qx "CALL:audit --deny yanked" "$MOCK_MULTI_LOG"
+grep -qx "CALL:audit --deny yanked --file fuzz/Cargo.lock" "$MOCK_MULTI_LOG"
+
+rm -f "$MOCK_MULTI_LOG"
+(
+  cd "$FUZZ_AUDIT_CWD"
+  PATH="${MOCK_MULTI_BIN}:${PATH}" \
+    CARGO_HOME="$AUDIT_ONLINE_HOME" \
+    CARGO_NET_OFFLINE="" \
+    SUMEX_ADVISORY_DB_DIR="" \
+    MOCK_CARGO_LOG="$MOCK_MULTI_LOG" \
+    "$AUDIT_SCRIPT" --file custom.lock
+)
+test "$(wc -l < "$MOCK_MULTI_LOG")" -eq 1
+grep -qx "CALL:audit --deny yanked --file custom.lock" "$MOCK_MULTI_LOG"
 }
 
 suite_raw_k8s_manifests() {

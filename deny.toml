@@ -29,6 +29,8 @@ allow = [
     "CDLA-Permissive-2.0",
     "Unlicense",
     "BSL-1.0",
+    # LLVM/libFuzzer license for fuzz/ dev-only libfuzzer-sys
+    "NCSA",
 ]
 
 [bans]

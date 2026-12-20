@@ -2,6 +2,7 @@
 name = "sumex-fuzz"
 version = "0.0.0"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 
 [package.metadata]
@@ -13,10 +14,14 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 serde_json = "1.0"
+sumex-cli = { path = "../crates/sumex-cli" }
 sumex-core = { path = "../crates/sumex-core" }
+sumex-diff = { path = "../crates/sumex-diff" }
 sumex-distill = { path = "../crates/sumex-distill" }
 sumex-dsl = { path = "../crates/sumex-dsl" }
 sumex-policy = { path = "../crates/sumex-policy" }
+sumex-runner = { path = "../crates/sumex-runner" }
+tempfile = "3.20"
 
 [[bin]]
 name = "fuzz_dsl_eval"
@@ -49,6 +54,20 @@ bench = false
 [[bin]]
 name = "fuzz_gha_yaml"
 path = "fuzz_targets/fuzz_gha_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_patch_apply"
+path = "fuzz_targets/fuzz_patch_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_firecracker_frame"
+path = "fuzz_targets/fuzz_firecracker_frame.rs"
 test = false
 doc = false
 bench = false

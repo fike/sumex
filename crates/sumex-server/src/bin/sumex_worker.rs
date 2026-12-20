@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use std::collections::BTreeMap;
@@ -509,6 +511,13 @@ async fn main() -> Result<()> {
         );
     }
     let args = Args::parse();
+    run_worker_with_shutdown(args, None).await
+}
+
+async fn run_worker_with_shutdown(
+    args: Args,
+    external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
     let tls_opts = worker_grpc_tls_options(&args);
     let grpc_server_tls = tls_opts.build_server_tls_config()?;
@@ -522,9 +531,16 @@ async fn main() -> Result<()> {
         args.allow_unauthenticated,
     )?;
 
+    let listener = tokio::net::TcpListener::bind(args.listen_addr)
+        .await
+        .with_context(|| format!("failed to bind worker gRPC listener {}", args.listen_addr))?;
+    let bound_addr = listener
+        .local_addr()
+        .context("resolve bound worker gRPC listener address")?;
+
     let worker_id = resolve_worker_id(args.worker_id);
     let advertise_endpoint =
-        resolve_advertise_endpoint(args.advertise_endpoint, args.listen_addr, tls_enabled);
+        resolve_advertise_endpoint(args.advertise_endpoint, bound_addr, tls_enabled);
     sumex_server::tls::enforce_tls_endpoint_scheme(
         &advertise_endpoint,
         tls_enabled || grpc_client_tls.is_some(),
@@ -609,7 +625,7 @@ async fn main() -> Result<()> {
 
     info!(
         worker_id = %worker_id,
-        listen_addr = %args.listen_addr,
+        listen_addr = %bound_addr,
         advertise_endpoint = %advertise_endpoint,
         grpc_tls_enabled = tls_enabled,
         pool = %args.pool,
@@ -719,10 +735,15 @@ async fn main() -> Result<()> {
             .tls_config(tls)
             .context("configure gRPC TLS on sumex-worker")?;
     }
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     builder
         .add_service(grpc_svc)
-        .serve_with_shutdown(args.listen_addr, async move {
-            shutdown_signal().await;
+        .serve_with_incoming_shutdown(incoming, async move {
+            if let Some(mut ext_rx) = external_shutdown {
+                let _ = ext_rx.wait_for(|&s| s).await;
+            } else {
+                shutdown_signal().await;
+            }
             let _ = shutdown_tx.send(true);
             node_down
                 .graceful_drain(cp_down.as_deref(), drain_timeout)
@@ -1109,5 +1130,119 @@ mod tests {
         let argv = vec!["sumex-worker".to_string(), "--auth-token=val".to_string()];
         assert_eq!(detect_worker_cli_secret_flags(&argv), vec!["--auth-token"]);
         assert!(detect_worker_cli_secret_flags(&["sumex-worker".to_string()]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue_206_worker_registers_heartbeats_and_drains_gracefully_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let registry = Arc::new(sumex_server::cluster::WorkerRegistry::new(cas, 30_000));
+        let reg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+            sumex_server::cluster::WorkerRegistryGrpcService::new(registry.clone()),
+        );
+        tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+            let _ = Server::builder()
+                .add_service(reg_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let cp_url = format!("http://{reg_addr}");
+        let mut args = Args::parse_from([
+            "sumex-worker",
+            "--worker-id",
+            "cov-worker-1",
+            "--listen-addr",
+            "127.0.0.1:0",
+            "--control-plane-url",
+            &cp_url,
+            "--heartbeat-secs",
+            "1",
+            "--drain-timeout-secs",
+            "2",
+            "--runner",
+            "local",
+        ]);
+        args.data_dir = dir.path().join("worker-data");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(run_worker_with_shutdown(args, Some(rx)));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if registry.snapshot().total_workers == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker failed to register within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            registry.snapshot().total_workers,
+            0,
+            "worker must deregister during graceful drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_206_worker_register_retry_exits_on_shutdown_and_helpers_cover_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        let node =
+            WorkerNodeServiceImpl::new("w-retry".into(), Arc::new(LocalIsolatedRunner), l1, 2);
+        let req = pb::RegisterWorkerRequest::default();
+
+        // Pre-triggered shutdown returns None immediately without connecting.
+        let (_tx1, rx1) = tokio::sync::watch::channel(true);
+        let mut opt_rx1 = Some(rx1);
+        assert!(
+            register_with_retry("http://127.0.0.1:1", &req, &node, None, None, &mut opt_rx1)
+                .await
+                .is_none()
+        );
+
+        // Shutdown triggered during retry sleep exits promptly.
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let mut opt_rx2 = Some(rx2);
+        let tx_bg = tx2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx_bg.send(true);
+        });
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                register_with_retry("http://127.0.0.1:1", &req, &node, None, None, &mut opt_rx2)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // build_worker_extra_env covers disabled and enabled modes.
+        let disabled = build_worker_extra_env(dir.path(), None, true, false).unwrap();
+        assert!(disabled.is_empty());
+        let enabled = build_worker_extra_env(dir.path(), None, false, false).unwrap();
+        assert!(!enabled.is_empty());
+
+        // detect_worker_capacities returns positive values.
+        let (vcpus, mem_mb) = detect_worker_capacities(Some(3), Some(768), 2);
+        assert_eq!((vcpus, mem_mb), (3, 768));
+        let (auto_vcpus, auto_mem) = detect_worker_capacities(None, None, 2);
+        assert!(auto_vcpus >= 1);
+        assert!(auto_mem >= 256);
     }
 }

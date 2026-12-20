@@ -27,14 +27,30 @@ struct PreparedJob {
     terminal_step_ids: Vec<String>,
 }
 
+/// Parses a GitHub Actions workflow YAML string and returns the rendered `.sumex/pipeline.ts`
+/// source together with the number of imported steps.
+pub fn convert_github_actions_yaml(raw: &str) -> Result<(String, usize)> {
+    convert_github_actions_yaml_with_label(raw, "<memory>")
+}
+
 /// Parses a GitHub Actions workflow YAML (`.github/workflows/ci.yml`) and generates
 /// a Sumex `.sumex/pipeline.ts` preserving job dependencies (`needs`), defaults, env,
 /// matrix expansions, fail-fast shell flags, and inferred `inputs`.
 pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<usize> {
     let raw = std::fs::read_to_string(workflow_path)
         .with_context(|| format!("failed to read {}", workflow_path.display()))?;
-    let doc: Value = serde_saphyr::from_str(&raw)
-        .with_context(|| format!("invalid YAML in {}", workflow_path.display()))?;
+    let label = workflow_path.display().to_string();
+    let (ts, count) = convert_github_actions_yaml_with_label(&raw, &label)?;
+    write_output_file(out_path, &ts)?;
+    Ok(count)
+}
+
+fn convert_github_actions_yaml_with_label(
+    raw: &str,
+    source_label: &str,
+) -> Result<(String, usize)> {
+    let doc: Value =
+        serde_saphyr::from_str(raw).with_context(|| format!("invalid YAML in {source_label}"))?;
 
     let wf_name = doc
         .get("name")
@@ -251,15 +267,11 @@ pub fn import_github_actions(workflow_path: &Path, out_path: &Path) -> Result<us
     }
 
     if imported.is_empty() {
-        anyhow::bail!(
-            "no executable `run:` steps found in {}",
-            workflow_path.display()
-        );
+        anyhow::bail!("no executable `run:` steps found in {source_label}");
     }
 
     let ts = render_pipeline_ts(wf_name, cron_schedule, &imported)?;
-    write_output_file(out_path, &ts)?;
-    Ok(imported.len())
+    Ok((ts, imported.len()))
 }
 
 fn write_output_file(out_path: &Path, contents: &str) -> Result<()> {

@@ -4,3 +4,4 @@
 # `deploy/scripts/test-helm-sdk.sh`). Verified by `check-image-digests.sh`.
 FROM ghcr.io/ossf/scorecard@sha256:70b14bcf41b0a1dda48742257a95bf284f81a6dca866e5c96e3f533bb102666f AS scorecard
 FROM alpine/helm@sha256:7a67b35df96f2ebc295072d4748a82853224c8ea70eed5aaddc107482d0589ba AS helm
+USER 65532:65532

@@ -30,31 +30,35 @@ pub(super) enum RangeSpan {
 }
 
 pub(super) fn collect_special_ranges(
-    node: Node<'_>,
+    root: Node<'_>,
     start: usize,
     end: usize,
     ranges: &mut Vec<RangeSpan>,
 ) {
-    if node.end_byte() <= start || node.start_byte() >= end {
-        return;
-    }
-    if is_comment_kind(node.kind()) {
-        ranges.push(RangeSpan::Comment(
-            node.start_byte().max(start),
-            node.end_byte().min(end),
-        ));
-        return;
-    }
-    if node.kind() == "string" {
-        ranges.push(RangeSpan::Verbatim(
-            node.start_byte().max(start),
-            node.end_byte().min(end),
-        ));
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_special_ranges(child, start, end, ranges);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.end_byte() <= start || node.start_byte() >= end {
+            continue;
+        }
+        if is_comment_kind(node.kind()) {
+            ranges.push(RangeSpan::Comment(
+                node.start_byte().max(start),
+                node.end_byte().min(end),
+            ));
+            continue;
+        }
+        if node.kind() == "string" {
+            ranges.push(RangeSpan::Verbatim(
+                node.start_byte().max(start),
+                node.end_byte().min(end),
+            ));
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
     }
 }
 

@@ -40,24 +40,27 @@ pub(super) fn cap_diagnostic_fields(diag: &mut DistilledDiagnostic) {
 /// Request parameters for distilling raw step output into structured diagnostics.
 pub(super) const MAX_SNIPPET_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+pub(super) fn is_valid_snippet_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.contains('\0')
+        && Path::new(rel).components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
 pub(super) fn extract_snippet(
     workspace_root: Option<&Path>,
     file: Option<&str>,
     line: Option<usize>,
 ) -> Option<AstContext> {
     let (root, rel, line_no) = (workspace_root?, file?, line?);
-    if rel.is_empty() || rel.contains('\0') {
+    if !is_valid_snippet_rel_path(rel) {
         return None;
     }
     let rel_path = Path::new(rel);
-    if !rel_path.components().all(|c| {
-        matches!(
-            c,
-            std::path::Component::Normal(_) | std::path::Component::CurDir
-        )
-    }) {
-        return None;
-    }
     let canon_root = std::fs::canonicalize(root).ok()?;
     let canon_file = std::fs::canonicalize(root.join(rel_path)).ok()?;
     if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {

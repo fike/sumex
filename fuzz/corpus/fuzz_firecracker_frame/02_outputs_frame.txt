@@ -1,0 +1,5 @@
+__SUMEX_OUT_fuzz0000__
+ok
+__SUMEX_ERR_fuzz0000__
+__SUMEX_OUTS_fuzz0000__
+__SUMEX_EXIT_fuzz0000__:0

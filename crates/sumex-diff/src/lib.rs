@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared zero-dependency unified-diff header parser and Windows drive-prefix check.
+#![forbid(unsafe_code)]
 
 use std::ops::ControlFlow;
 

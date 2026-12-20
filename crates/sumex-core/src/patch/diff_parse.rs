@@ -17,7 +17,7 @@ pub fn contains_git_binary_patch(diff: &str) -> bool {
     found
 }
 
-pub(super) fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
+pub fn extract_touched_paths_from_diff(unified_diff: &str) -> Vec<String> {
     let mut paths = Vec::new();
     let mut expect_plus_plus_plus = false;
     let mut pending_minus_path: Option<String> = None;

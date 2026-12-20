@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use oxc_allocator::Allocator;
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;

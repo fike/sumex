@@ -29,24 +29,27 @@ pub(super) fn generate_short_nonce_hex() -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct FramingMarkers {
-    pub(super) tar_eof: String,
-    pub(super) out_start: String,
-    pub(super) err_start: String,
-    pub(super) outputs_start: String,
-    pub(super) exit_prefix: String,
+pub struct FramingMarkers {
+    pub tar_eof: String,
+    pub out_start: String,
+    pub err_start: String,
+    pub outputs_start: String,
+    pub exit_prefix: String,
 }
 
 impl FramingMarkers {
-    pub(super) fn random() -> Self {
-        let nonce = generate_random_nonce_hex();
+    pub fn from_marker_tag(tag: &str) -> Self {
         Self {
-            tar_eof: format!("__SUMEX_TAR_{nonce}__"),
-            out_start: format!("__SUMEX_OUT_{nonce}__"),
-            err_start: format!("__SUMEX_ERR_{nonce}__"),
-            outputs_start: format!("__SUMEX_OUTS_{nonce}__"),
-            exit_prefix: format!("__SUMEX_EXIT_{nonce}__:"),
+            tar_eof: format!("__SUMEX_TAR_{tag}__"),
+            out_start: format!("__SUMEX_OUT_{tag}__"),
+            err_start: format!("__SUMEX_ERR_{tag}__"),
+            outputs_start: format!("__SUMEX_OUTS_{tag}__"),
+            exit_prefix: format!("__SUMEX_EXIT_{tag}__:"),
         }
+    }
+
+    pub(super) fn random() -> Self {
+        Self::from_marker_tag(&generate_random_nonce_hex())
     }
 }
 
@@ -107,11 +110,11 @@ pub(super) fn pack_workspace_base64_with_limit(
     Ok(base64::engine::general_purpose::STANDARD.encode(&writer.buf))
 }
 
-pub(super) struct FramedGuestOutput {
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
-    pub(super) outputs_b64: Option<Vec<u8>>,
-    pub(super) exit_code: i32,
+pub struct FramedGuestOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub outputs_b64: Option<Vec<u8>>,
+    pub exit_code: i32,
 }
 
 #[cfg(test)]
@@ -135,7 +138,7 @@ pub(super) fn split_once_bytes<'a>(
     Ok((head, tail))
 }
 
-pub(super) fn parse_framed_output_with_outputs(
+pub fn parse_framed_output_with_outputs(
     raw: &[u8],
     markers: &FramingMarkers,
     expect_outputs: bool,
@@ -196,7 +199,7 @@ pub(super) fn parse_framed_output_with_outputs(
     })
 }
 
-pub(super) fn extract_outputs_from_tar_b64(
+pub fn extract_outputs_from_tar_b64(
     raw_b64: &[u8],
     ws_root: &Path,
     matcher: &sumex_core::patch::OutputMatcher,

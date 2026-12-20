@@ -18,6 +18,10 @@ pkg-url = "{ repo }/releases/download/v{ version }/sumex-v{ version }-{ target }
 bin-dir = "sumex-v{ version }-{ target }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
+[lib]
+name = "sumex_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "sumex"
 path = "src/main.rs"

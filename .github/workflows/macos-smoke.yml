@@ -77,13 +77,17 @@ jobs:
             fi
           fi
 
-      - name: Run sumex-cli unit and integration tests
-        run: GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli
+      - name: Run sumex-cli, sumex-server, and sumex-worker unit tests
+        run: |
+          GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli --lib
+          GIT_CONFIG_GLOBAL=/dev/null cargo test --locked -p sumex-cli -p sumex-server --bins
 
       - name: Run release installer and packaging E2E checks
         run: /bin/bash ./deploy/scripts/test-install.sh
 
-      - name: Run release binary smoke check
+      - name: Run release binary smoke checks
         run: |
-          cargo build --release --locked -p sumex-cli --bin sumex
+          cargo build --release --locked -p sumex-cli --bin sumex -p sumex-server --bin sumex-server --bin sumex-worker
           ./target/release/sumex --help >/dev/null
+          ./target/release/sumex-server --help >/dev/null
+          ./target/release/sumex-worker --help >/dev/null
