@@ -25,7 +25,7 @@
 })();
 
 (function initScrollablePreBlocks() {
-  for (const pre of document.querySelectorAll("#content main pre")) {
+  for (const pre of document.querySelectorAll("#mdbook-content main pre, #content main pre")) {
     if (pre.hasAttribute("tabindex")) continue;
     pre.tabIndex = 0;
     pre.setAttribute("role", "region");
@@ -46,7 +46,7 @@ function summarizeCaption(text) {
 }
 
 (function initDocChartZoom() {
-  const images = document.querySelectorAll('#content main img[src$=".svg"]');
+  const images = document.querySelectorAll('#mdbook-content main img[src$=".svg"], #content main img[src$=".svg"]');
   if (images.length === 0) return;
 
   const dialog = document.createElement("dialog");

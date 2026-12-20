@@ -84,7 +84,7 @@ SUMEX_THEME_LIST = """<ul id="mdbook-theme-list" class="theme-popup" aria-label=
                             <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
                             <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Dark</button></li>
                         </ul>"""
-CONTENT_MAIN_RE = re.compile(r'(<div\s+id="content"[^>]*>\s*)<main>')
+CONTENT_MAIN_RE = re.compile(r'(<div\s+id="(?:mdbook-)?content"[^>]*>\s*)<main>')
 SVG_OPEN_TAG_RE = re.compile(r"<svg\b[^>]*>", re.I)
 
 main_css_v = short_sha256(os.path.join(site_dir, "styles", "main.css"))

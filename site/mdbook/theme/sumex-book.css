@@ -204,10 +204,12 @@ a:hover code {
   outline-offset: 2px;
 }
 
+#mdbook-content main[id],
 #content main[id] {
   scroll-margin-top: calc(var(--menu-bar-height) + 12px);
 }
 
+#mdbook-content main pre:focus-visible,
 #content main pre:focus-visible {
   outline: 2px solid var(--links);
   outline-offset: 2px;

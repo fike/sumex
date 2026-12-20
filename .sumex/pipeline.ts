@@ -373,6 +373,7 @@ export default definePipeline({
         "deploy/scripts/build-site.sh",
         "deploy/scripts/publish-gh-pages.sh",
         "deploy/scripts/test-site-build.sh",
+        "deploy/scripts/verify-site-a11y.py",
       ],
       resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 120000 },
     }),
