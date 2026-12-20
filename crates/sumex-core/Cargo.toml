@@ -13,6 +13,10 @@ keywords.workspace = true
 categories.workspace = true
 description = "Core DAG planner, content-addressed storage, AST early cutoff, and speculative merge queue for Sumex"
 
+[features]
+default = []
+wasm-grammars = ["tree-sitter/wasm"]
+
 [dependencies]
 anyhow.workspace = true
 cap-std.workspace = true
@@ -27,6 +31,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tree-sitter.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-java.workspace = true
+tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 walkdir.workspace = true

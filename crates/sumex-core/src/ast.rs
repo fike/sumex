@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod normalize;
+pub mod queries;
+pub mod registry;
 mod rust;
 mod typescript;
 
@@ -23,14 +25,55 @@ pub enum AstLanguage {
     Rust,
     TypeScript,
     Tsx,
+    Python,
+    Go,
+    Java,
 }
 
 impl AstLanguage {
+    pub const ALL: [Self; 6] = [
+        Self::Rust,
+        Self::TypeScript,
+        Self::Tsx,
+        Self::Python,
+        Self::Go,
+        Self::Java,
+    ];
+
+    pub fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Java => "java",
+        }
+    }
+
+    pub fn tree_sitter_language(self) -> tree_sitter::Language {
+        match self {
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::Java => tree_sitter_java::LANGUAGE.into(),
+        }
+    }
+
     pub fn from_path(path: &Path) -> Option<Self> {
         match path.extension().and_then(|e| e.to_str()) {
             Some("rs") => Some(Self::Rust),
             Some("ts") => Some(Self::TypeScript),
             Some("tsx") => Some(Self::Tsx),
+            Some("py" | "pyi") => Some(Self::Python),
+            Some("go") => Some(Self::Go),
+            Some("java") => Some(Self::Java),
             _ => None,
         }
     }
@@ -40,6 +83,9 @@ impl AstLanguage {
             "rust" | "rs" => Some(Self::Rust),
             "typescript" | "ts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
+            "python" | "py" => Some(Self::Python),
+            "go" | "golang" => Some(Self::Go),
+            "java" => Some(Self::Java),
             _ => None,
         }
     }
@@ -51,6 +97,9 @@ impl AstLanguage {
             "rust" | "rs" => &[Self::Rust],
             "typescript" | "ts" => &[Self::TypeScript, Self::Tsx],
             "tsx" => &[Self::Tsx],
+            "python" | "py" => &[Self::Python],
+            "go" | "golang" => &[Self::Go],
+            "java" => &[Self::Java],
             _ => &[],
         }
     }
@@ -74,11 +123,7 @@ fn parse_ast_with_limits(
         return None;
     }
     let mut parser = Parser::new();
-    let ts_lang = match lang {
-        AstLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
-        AstLanguage::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        AstLanguage::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-    };
+    let ts_lang = lang.tree_sitter_language();
     parser.set_language(&ts_lang).ok()?;
     let bytes = source.as_bytes();
     let start = Instant::now();
@@ -128,6 +173,14 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
                 needs_exact: &mut needs_exact,
             };
             collector.collect_public(root, "", &scope, 0);
+        }
+        AstLanguage::Python | AstLanguage::Go | AstLanguage::Java => {
+            if let Some(pack) =
+                registry::LanguagePackRegistry::builtin().get_by_name(lang.canonical_name())
+            {
+                return registry::extract_public_api_with_pack(pack, root, bytes);
+            }
+            needs_exact = true;
         }
     }
     ExtractedApi {
@@ -255,14 +308,22 @@ mod tests {
         );
         assert_eq!(AstLanguage::from_name("ts"), Some(AstLanguage::TypeScript));
         assert_eq!(AstLanguage::from_name("tsx"), Some(AstLanguage::Tsx));
-        assert_eq!(AstLanguage::from_name("python"), None);
+        assert_eq!(AstLanguage::from_name("python"), Some(AstLanguage::Python));
+        assert_eq!(AstLanguage::from_name("py"), Some(AstLanguage::Python));
+        assert_eq!(AstLanguage::from_name("go"), Some(AstLanguage::Go));
+        assert_eq!(AstLanguage::from_name("golang"), Some(AstLanguage::Go));
+        assert_eq!(AstLanguage::from_name("java"), Some(AstLanguage::Java));
+        assert_eq!(AstLanguage::from_name("cobol"), None);
         assert_eq!(
             AstLanguage::enabled_for("typescript"),
             &[AstLanguage::TypeScript, AstLanguage::Tsx]
         );
         assert_eq!(AstLanguage::enabled_for("tsx"), &[AstLanguage::Tsx]);
         assert_eq!(AstLanguage::enabled_for("rust"), &[AstLanguage::Rust]);
-        assert!(AstLanguage::enabled_for("python").is_empty());
+        assert_eq!(AstLanguage::enabled_for("python"), &[AstLanguage::Python]);
+        assert_eq!(AstLanguage::enabled_for("go"), &[AstLanguage::Go]);
+        assert_eq!(AstLanguage::enabled_for("java"), &[AstLanguage::Java]);
+        assert!(AstLanguage::enabled_for("cobol").is_empty());
 
         let rust_src = r#"
             pub struct PublicCfg { pub port: u16 }

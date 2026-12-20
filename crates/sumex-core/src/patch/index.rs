@@ -591,11 +591,7 @@ pub(super) fn resolve_allowed_languages(
     enabled_languages: &[String],
 ) -> Vec<crate::ast::AstLanguage> {
     if enabled_languages.is_empty() {
-        vec![
-            crate::ast::AstLanguage::Rust,
-            crate::ast::AstLanguage::TypeScript,
-            crate::ast::AstLanguage::Tsx,
-        ]
+        crate::ast::AstLanguage::all().to_vec()
     } else {
         enabled_languages
             .iter()
