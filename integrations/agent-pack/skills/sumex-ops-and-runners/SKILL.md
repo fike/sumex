@@ -23,11 +23,12 @@ Use this runbook when starting, configuring, or diagnosing a Sumex control plane
 
 Query the HTTP control plane (`--http-addr`, default `http://127.0.0.1:8080`):
 
-1. **Liveness & Prometheus Metrics:** `GET /healthz` (unauthenticated version JSON) and `GET /metrics` (Prometheus `0.0.4` metrics, plus optional OTLP export via `--otlp-endpoint`).
-2. **Runs, Live SSE & FinOps:** `GET /runs/{run_id}`, `GET /runs/{run_id}/events`, and `GET /finops` (`?repo_id=...&since_ms=...`, also exposed via MCP `get_finops`).
-3. **Cluster & Worker Pools:** `GET /cluster/status` (online workers, available vCPUs/RAM, active leases, pool distribution; tune `--cluster-no-worker-timeout-secs`, `--cluster-queue-timeout-secs`, `--k8s-claim-timeout-secs`, and `--k8s-max-concurrent-claims`). For air-gapped Pool B Kata sandboxes, configure `kataPool.offlineCache` and verify advisories offline via `./deploy/scripts/audit-rustsec.sh`.
-4. **Outbound GitHub Poller (`304` ETag):** `GET /github/status` (monitored repos, poll cadence, `304 Not Modified` quota-free hit rate, tracked PR/branch/tag heads; publishes both `Sumex CI` and decoupled `Sumex Policy` Check Runs). Webhooks stay disabled on the GitHub App (`Checks: Read & write`, `Commit statuses: Read & write`, `Pull requests: Read & write`, `Contents: Read-only`).
-5. **Cron Scheduler, Audit Chain, Queue & GC:** `GET /scheduler/status`, `GET /audit/verify` (SHA-256 hash chain across `audit.jsonl`), `GET /queue` (`SpeculativeMergeQueue`), and `POST /admin/gc`.
+1. **Quick CLI Check:** Run `sumex doctor` (or `sumex doctor --json` / `--http-url <URL>`) to verify `git`, `.sumex/pipeline.ts`, auth/TLS flags, gRPC `ControlPlane` reachability, HTTP `/healthz`, and optional runner tools (`fuse-overlayfs`, `/dev/fuse`, `firecracker`, `/dev/kvm`, `docker`, `kubectl`) in one step.
+2. **Liveness & Prometheus Metrics:** `GET /healthz` (unauthenticated version JSON) and `GET /metrics` (Prometheus `0.0.4` metrics, plus optional OTLP export via `--otlp-endpoint`).
+3. **Runs, Live SSE & FinOps:** `GET /runs/{run_id}`, `GET /runs/{run_id}/events`, and `GET /finops` (`?repo_id=...&since_ms=...`, also exposed via MCP `get_finops`).
+4. **Cluster & Worker Pools:** `GET /cluster/status` (online workers, available vCPUs/RAM, active leases, pool distribution; tune `--cluster-no-worker-timeout-secs`, `--cluster-queue-timeout-secs`, `--k8s-claim-timeout-secs`, and `--k8s-max-concurrent-claims`). For air-gapped Pool B Kata sandboxes, configure `kataPool.offlineCache` and verify advisories offline via `./deploy/scripts/audit-rustsec.sh`.
+5. **Outbound GitHub Poller (`304` ETag):** `GET /github/status` (monitored repos, poll cadence, `304 Not Modified` quota-free hit rate, tracked PR/branch/tag heads; publishes both `Sumex CI` and decoupled `Sumex Policy` Check Runs). Webhooks stay disabled on the GitHub App (`Checks: Read & write`, `Commit statuses: Read & write`, `Pull requests: Read & write`, `Contents: Read-only`).
+6. **Cron Scheduler, Audit Chain, Queue & GC:** `GET /scheduler/status`, `GET /audit/verify` (SHA-256 hash chain across `audit.jsonl`), `GET /queue` (`SpeculativeMergeQueue`), and `POST /admin/gc`.
 
 ## 3. Authentication, gRPC TLS/mTLS & Secret Redaction
 
