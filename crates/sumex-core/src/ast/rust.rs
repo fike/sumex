@@ -1,77 +1,83 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::normalize::{has_pub_visibility, is_comment_kind, node_code, signature_without_body};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use tree_sitter::Node;
 
-pub(super) fn collect_rust_local_names(node: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "mod_item" => {
-                if let Some(name) = child.child_by_field_name("name") {
-                    out.insert(node_code(name, src));
+pub(super) fn collect_rust_local_names(root: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "mod_item" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        out.insert(node_code(name, src));
+                    }
+                    if let Some(body) = child.child_by_field_name("body") {
+                        stack.push(body);
+                    }
                 }
-                if let Some(body) = child.child_by_field_name("body") {
-                    collect_rust_local_names(body, src, out);
+                "struct_item" | "enum_item" | "trait_item" | "type_item" | "function_item"
+                | "const_item" | "static_item" | "union_item" | "macro_definition" => {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        out.insert(node_code(name, src));
+                    }
                 }
+                "extern_crate_declaration" => {
+                    if let Some(target) = child
+                        .child_by_field_name("alias")
+                        .or_else(|| child.child_by_field_name("name"))
+                    {
+                        out.insert(node_code(target, src));
+                    }
+                }
+                "use_declaration" if !has_pub_visibility(child, src) => {
+                    if let Some(arg) = child.child_by_field_name("argument") {
+                        collect_rust_use_bound_names(arg, src, out);
+                    }
+                }
+                _ => {}
             }
-            "struct_item" | "enum_item" | "trait_item" | "type_item" | "function_item"
-            | "const_item" | "static_item" | "union_item" | "macro_definition" => {
-                if let Some(name) = child.child_by_field_name("name") {
-                    out.insert(node_code(name, src));
-                }
-            }
-            "extern_crate_declaration" => {
-                if let Some(target) = child
-                    .child_by_field_name("alias")
-                    .or_else(|| child.child_by_field_name("name"))
-                {
-                    out.insert(node_code(target, src));
-                }
-            }
-            "use_declaration" if !has_pub_visibility(child, src) => {
-                if let Some(arg) = child.child_by_field_name("argument") {
-                    collect_rust_use_bound_names(arg, src, out);
-                }
-            }
-            _ => {}
         }
     }
 }
 
-pub(super) fn collect_rust_use_bound_names(node: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
-    match node.kind() {
-        "identifier" => {
-            out.insert(node_code(node, src));
-        }
-        "scoped_identifier" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                out.insert(node_code(name, src));
+pub(super) fn collect_rust_use_bound_names(root: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" => {
+                out.insert(node_code(node, src));
             }
-        }
-        "use_as_clause" => {
-            if let Some(alias) = node.child_by_field_name("alias") {
-                out.insert(node_code(alias, src));
-            }
-        }
-        "scoped_use_list" => {
-            if let Some(list) = node.child_by_field_name("list") {
-                if use_list_has_self(list)
-                    && let Some(path) = node.child_by_field_name("path")
-                {
-                    collect_rust_use_bound_names(path, src, out);
+            "scoped_identifier" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    out.insert(node_code(name, src));
                 }
-                collect_rust_use_bound_names(list, src, out);
             }
-        }
-        "use_list" => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_rust_use_bound_names(child, src, out);
+            "use_as_clause" => {
+                if let Some(alias) = node.child_by_field_name("alias") {
+                    out.insert(node_code(alias, src));
+                }
             }
+            "scoped_use_list" => {
+                if let Some(list) = node.child_by_field_name("list") {
+                    if use_list_has_self(list)
+                        && let Some(path) = node.child_by_field_name("path")
+                    {
+                        stack.push(path);
+                    }
+                    stack.push(list);
+                }
+            }
+            "use_list" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -95,22 +101,33 @@ pub(super) fn is_unsound_rust_pub_use(
 }
 
 pub(super) fn use_clause_has_local_or_dynamic_ref(
-    node: Node<'_>,
+    root: Node<'_>,
     src: &[u8],
     local_names: &HashSet<String>,
 ) -> bool {
-    match node.kind() {
-        "self" | "super" | "use_wildcard" => true,
-        "identifier" => local_names.contains(&node_code(node, src)),
-        "use_as_clause" => node
-            .child_by_field_name("path")
-            .is_some_and(|p| use_clause_has_local_or_dynamic_ref(p, src, local_names)),
-        _ => {
-            let mut cursor = node.walk();
-            node.children(&mut cursor)
-                .any(|c| use_clause_has_local_or_dynamic_ref(c, src, local_names))
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "self" | "super" | "use_wildcard" => return true,
+            "identifier" => {
+                if local_names.contains(&node_code(node, src)) {
+                    return true;
+                }
+            }
+            "use_as_clause" => {
+                if let Some(path) = node.child_by_field_name("path") {
+                    stack.push(path);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
         }
     }
+    false
 }
 
 pub(super) fn use_list_has_self(list: Node<'_>) -> bool {
@@ -118,44 +135,53 @@ pub(super) fn use_list_has_self(list: Node<'_>) -> bool {
     list.children(&mut cursor).any(|c| c.kind() == "self")
 }
 
-pub(super) fn is_use_wildcard(node: Node<'_>) -> bool {
-    if node.kind() == "use_wildcard" {
-        return true;
+pub(super) fn is_use_wildcard(root: Node<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "use_wildcard" {
+            return true;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
     }
-    let mut cursor = node.walk();
-    node.children(&mut cursor).any(is_use_wildcard)
+    false
 }
 
 pub(super) fn collect_rust_refs(
-    node: Node<'_>,
+    root: Node<'_>,
     src: &[u8],
     stop_byte: usize,
     out: &mut HashSet<String>,
 ) {
-    if node.start_byte() >= stop_byte || is_comment_kind(node.kind()) {
-        return;
-    }
-    if matches!(node.kind(), "identifier" | "type_identifier") {
-        out.insert(node_code(node, src));
-        return;
-    }
-    let skip_field = match node.kind() {
-        "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item"
-        | "union_item" | "const_item" | "static_item" | "mod_item" | "enum_variant"
-        | "associated_type" | "type_parameter" | "const_parameter" => Some("name"),
-        "parameter" | "let_declaration" => Some("pattern"),
-        "use_as_clause" => Some("alias"),
-        _ => None,
-    };
-    let skip_id = skip_field
-        .and_then(|f| node.child_by_field_name(f))
-        .map(|n| n.id());
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if skip_id == Some(child.id()) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_byte() >= stop_byte || is_comment_kind(node.kind()) {
             continue;
         }
-        collect_rust_refs(child, src, stop_byte, out);
+        if matches!(node.kind(), "identifier" | "type_identifier") {
+            out.insert(node_code(node, src));
+            continue;
+        }
+        let skip_field = match node.kind() {
+            "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item"
+            | "union_item" | "const_item" | "static_item" | "mod_item" | "enum_variant"
+            | "associated_type" | "type_parameter" | "const_parameter" => Some("name"),
+            "parameter" | "let_declaration" => Some("pattern"),
+            "use_as_clause" => Some("alias"),
+            _ => None,
+        };
+        let skip_id = skip_field
+            .and_then(|f| node.child_by_field_name(f))
+            .map(|n| n.id());
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if skip_id == Some(child.id()) {
+                continue;
+            }
+            stack.push(child);
+        }
     }
 }
 
@@ -208,7 +234,12 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
         node: Node<'tree>,
         in_public_scope: bool,
         mod_path: &mut Vec<String>,
+        depth: usize,
     ) {
+        if depth > super::MAX_AST_WALK_DEPTH {
+            self.needs_exact = true;
+            return;
+        }
         let mut pending_attrs = Vec::new();
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -361,7 +392,7 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
                             ));
                         }
                         mod_path.push(mod_name);
-                        self.collect_module(body, is_pub, mod_path);
+                        self.collect_module(body, is_pub, mod_path, depth + 1);
                         mod_path.pop();
                     } else if is_pub {
                         self.out.push(qualify_rust(
@@ -493,29 +524,78 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
     }
 
     pub(super) fn resolve_referenced_private_items(&mut self) {
-        let mut refs = std::mem::take(&mut self.public_refs);
-        let mut included = vec![false; self.private_items.len()];
-        for _ in 0..self.private_items.len() {
-            let mut changed = false;
-            for (idx, item) in self.private_items.iter().enumerate() {
-                if *included.get(idx).unwrap_or(&true) {
-                    continue;
-                }
-                let matches_name = item.bound_names.iter().any(|n| refs.contains(n));
-                let matches_wildcard =
-                    item.is_wildcard_use && refs.iter().any(|r| !self.local_names.contains(r));
-                if matches_name || matches_wildcard {
-                    if let Some(slot) = included.get_mut(idx) {
-                        *slot = true;
-                    }
-                    collect_rust_refs(item.node, self.src, usize::MAX, &mut refs);
-                    changed = true;
-                }
+        let mut name_to_items: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut wildcard_items: Vec<usize> = Vec::new();
+        for (idx, item) in self.private_items.iter().enumerate() {
+            if item.is_wildcard_use {
+                wildcard_items.push(idx);
             }
-            if !changed {
-                break;
+            for name in &item.bound_names {
+                name_to_items.entry(name.as_str()).or_default().push(idx);
             }
         }
+
+        let mut seen_refs = std::mem::take(&mut self.public_refs);
+        let mut worklist: VecDeque<String> = seen_refs.iter().cloned().collect();
+        let mut included = vec![false; self.private_items.len()];
+        let mut wildcards_triggered = false;
+        let mut scratch_refs = HashSet::new();
+
+        let enqueue_item = |idx: usize,
+                            private_items: &[RustPrivateItem<'tree>],
+                            src: &[u8],
+                            included: &mut [bool],
+                            seen_refs: &mut HashSet<String>,
+                            worklist: &mut VecDeque<String>,
+                            scratch_refs: &mut HashSet<String>| {
+            let Some(slot) = included.get_mut(idx) else {
+                return;
+            };
+            if *slot {
+                return;
+            }
+            *slot = true;
+            if let Some(item) = private_items.get(idx) {
+                scratch_refs.clear();
+                collect_rust_refs(item.node, src, usize::MAX, scratch_refs);
+                for r in scratch_refs.drain() {
+                    if seen_refs.insert(r.clone()) {
+                        worklist.push_back(r);
+                    }
+                }
+            }
+        };
+
+        while let Some(name) = worklist.pop_front() {
+            if !wildcards_triggered && !self.local_names.contains(&name) {
+                wildcards_triggered = true;
+                for &idx in &wildcard_items {
+                    enqueue_item(
+                        idx,
+                        &self.private_items,
+                        self.src,
+                        &mut included,
+                        &mut seen_refs,
+                        &mut worklist,
+                        &mut scratch_refs,
+                    );
+                }
+            }
+            if let Some(indices) = name_to_items.get(name.as_str()) {
+                for &idx in indices {
+                    enqueue_item(
+                        idx,
+                        &self.private_items,
+                        self.src,
+                        &mut included,
+                        &mut seen_refs,
+                        &mut worklist,
+                        &mut scratch_refs,
+                    );
+                }
+            }
+        }
+
         for (item, keep) in self.private_items.iter().zip(included) {
             if keep {
                 self.out.push(item.sig.clone());
@@ -524,27 +604,26 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
     }
 }
 
-pub(super) fn contains_unsound_nested_item(node: Node<'_>, src: &[u8]) -> bool {
-    let mut pending_macro_export = false;
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if is_comment_kind(child.kind()) {
-            continue;
-        }
-        if child.kind() == "attribute_item" {
-            if is_macro_export_attr(child, src) {
-                pending_macro_export = true;
+pub(super) fn contains_unsound_nested_item(root: Node<'_>, src: &[u8]) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut pending_macro_export = false;
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if is_comment_kind(child.kind()) {
+                continue;
             }
-            continue;
-        }
-        let is_macro_export = std::mem::take(&mut pending_macro_export);
-        match child.kind() {
-            "impl_item" | "foreign_mod_item" => return true,
-            "macro_definition" if is_macro_export => return true,
-            _ => {
-                if contains_unsound_nested_item(child, src) {
-                    return true;
+            if child.kind() == "attribute_item" {
+                if is_macro_export_attr(child, src) {
+                    pending_macro_export = true;
                 }
+                continue;
+            }
+            let is_macro_export = std::mem::take(&mut pending_macro_export);
+            match child.kind() {
+                "impl_item" | "foreign_mod_item" => return true,
+                "macro_definition" if is_macro_export => return true,
+                _ => stack.push(child),
             }
         }
     }
@@ -622,28 +701,37 @@ pub(super) fn path_matches_attr_target(path: &str, has_value: bool, target: Attr
 }
 
 pub(super) fn token_tree_matches_attr(
-    tt: Node<'_>,
+    root_tt: Node<'_>,
     src: &[u8],
     target: AttrTarget,
-    skip_first_arg: bool,
+    root_skip_first_arg: bool,
 ) -> bool {
-    let mut children = Vec::new();
-    let mut cursor = tt.walk();
-    for c in tt.children(&mut cursor) {
-        if !is_comment_kind(c.kind()) && !matches!(c.kind(), "(" | ")") {
-            children.push(c);
+    let mut worklist = vec![(root_tt, root_skip_first_arg)];
+    while let Some((tt, skip_first_arg)) = worklist.pop() {
+        let mut children = Vec::new();
+        let mut cursor = tt.walk();
+        for c in tt.children(&mut cursor) {
+            if !is_comment_kind(c.kind()) && !matches!(c.kind(), "(" | ")") {
+                children.push(c);
+            }
+        }
+        for tokens in children
+            .split(|n| n.kind() == ",")
+            .skip(usize::from(skip_first_arg))
+        {
+            if token_slice_matches_attr(tokens, src, target, &mut worklist) {
+                return true;
+            }
         }
     }
-    children
-        .split(|n| n.kind() == ",")
-        .skip(usize::from(skip_first_arg))
-        .any(|tokens| token_slice_matches_attr(tokens, src, target))
+    false
 }
 
-pub(super) fn token_slice_matches_attr(
-    tokens: &[Node<'_>],
+pub(super) fn token_slice_matches_attr<'tree>(
+    tokens: &[Node<'tree>],
     src: &[u8],
     target: AttrTarget,
+    worklist: &mut Vec<(Node<'tree>, bool)>,
 ) -> bool {
     let split_at = tokens
         .iter()
@@ -660,10 +748,12 @@ pub(super) fn token_slice_matches_attr(
         && tt.kind() == "token_tree"
     {
         if path == "unsafe" {
-            return token_tree_matches_attr(*tt, src, target, false);
+            worklist.push((*tt, false));
+            return false;
         }
         if path == "cfg_attr" {
-            return token_tree_matches_attr(*tt, src, target, true);
+            worklist.push((*tt, true));
+            return false;
         }
     }
     let has_value = rest.first().is_some_and(|n| n.kind() == "=");

@@ -7,9 +7,16 @@ mod typescript;
 use crate::cas::sha256_hex;
 use rust::{RustCollector, collect_rust_local_names};
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::Path;
-use tree_sitter::{Node, Parser, Tree};
+use std::time::{Duration, Instant};
+use tree_sitter::{Node, ParseOptions, Parser, Tree};
 use typescript::{TsCollector, TsScope};
+
+/// Maximum source file size in bytes parsed via `tree-sitter` before falling back to `exact:` hash.
+pub const MAX_AST_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_AST_PARSE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(super) const MAX_AST_WALK_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AstLanguage {
@@ -53,7 +60,19 @@ fn exact_hash(source: &str) -> String {
     format!("exact:{}", sha256_hex(source.as_bytes()))
 }
 
-fn parse_ast(lang: AstLanguage, source: &str) -> Option<Tree> {
+fn is_ast_parse_timed_out(elapsed: Duration, timeout: Duration) -> bool {
+    elapsed >= timeout
+}
+
+fn parse_ast_with_limits(
+    lang: AstLanguage,
+    source: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<Tree> {
+    if source.len() > max_bytes {
+        return None;
+    }
     let mut parser = Parser::new();
     let ts_lang = match lang {
         AstLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -61,7 +80,25 @@ fn parse_ast(lang: AstLanguage, source: &str) -> Option<Tree> {
         AstLanguage::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
     };
     parser.set_language(&ts_lang).ok()?;
-    parser.parse(source, None)
+    let bytes = source.as_bytes();
+    let start = Instant::now();
+    let mut progress = |_state: &tree_sitter::ParseState| {
+        if is_ast_parse_timed_out(start.elapsed(), timeout) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let options = ParseOptions::new().progress_callback(&mut progress);
+    parser.parse_with_options(
+        &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+        None,
+        Some(options),
+    )
+}
+
+fn parse_ast(lang: AstLanguage, source: &str) -> Option<Tree> {
+    parse_ast_with_limits(lang, source, MAX_AST_SOURCE_BYTES, MAX_AST_PARSE_TIMEOUT)
 }
 
 struct ExtractedApi {
@@ -78,7 +115,7 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
             collect_rust_local_names(root, bytes, &mut local_names);
             let mut mod_path = Vec::new();
             let mut collector = RustCollector::new(bytes, &local_names);
-            collector.collect_module(root, true, &mut mod_path);
+            collector.collect_module(root, true, &mut mod_path, 0);
             collector.resolve_referenced_private_items();
             signatures = collector.out;
             needs_exact = collector.needs_exact;
@@ -90,7 +127,7 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
                 out: &mut signatures,
                 needs_exact: &mut needs_exact,
             };
-            collector.collect_public(root, "", &scope);
+            collector.collect_public(root, "", &scope, 0);
         }
     }
     ExtractedApi {
@@ -2362,6 +2399,151 @@ mod tests {
         assert_ne!(
             public_api_hash(AstLanguage::Rust, mac_raw_a),
             public_api_hash(AstLanguage::Rust, mac_raw_b)
+        );
+    }
+
+    #[test]
+    fn issue_206_ast_enforces_size_timeout_depth_caps_and_linear_worklist() {
+        // 1. Exact parse timeout boundary helper
+        let limit = Duration::from_millis(500);
+        assert!(!is_ast_parse_timed_out(Duration::from_millis(499), limit));
+        assert!(is_ast_parse_timed_out(Duration::from_millis(500), limit));
+        assert!(is_ast_parse_timed_out(Duration::from_millis(501), limit));
+
+        // 2. Exact byte & zero-timeout parse boundaries
+        let sample = "pub fn ok() {}";
+        assert!(
+            parse_ast_with_limits(
+                AstLanguage::Rust,
+                sample,
+                sample.len(),
+                MAX_AST_PARSE_TIMEOUT
+            )
+            .is_some()
+        );
+        assert!(
+            parse_ast_with_limits(
+                AstLanguage::Rust,
+                sample,
+                sample.len() - 1,
+                MAX_AST_PARSE_TIMEOUT
+            )
+            .is_none()
+        );
+        let big_for_timeout = "pub fn ok() {}\n".repeat(2_000);
+        assert!(
+            parse_ast_with_limits(
+                AstLanguage::Rust,
+                &big_for_timeout,
+                MAX_AST_SOURCE_BYTES,
+                Duration::ZERO
+            )
+            .is_none()
+        );
+
+        // 3. MAX_AST_SOURCE_BYTES boundary on public_api_hash
+        assert_eq!(MAX_AST_SOURCE_BYTES, 2_097_152);
+        let mut exact_cap_src = sample.to_string();
+        exact_cap_src.push_str(&" ".repeat(MAX_AST_SOURCE_BYTES - sample.len()));
+        assert_eq!(exact_cap_src.len(), MAX_AST_SOURCE_BYTES);
+        assert!(
+            !public_api_hash(AstLanguage::Rust, &exact_cap_src).starts_with("exact:"),
+            "source at exact MAX_AST_SOURCE_BYTES should still use AST hash"
+        );
+        let mut over_cap_src = exact_cap_src;
+        over_cap_src.push(' ');
+        assert_eq!(over_cap_src.len(), MAX_AST_SOURCE_BYTES + 1);
+        assert!(
+            public_api_hash(AstLanguage::Rust, &over_cap_src).starts_with("exact:"),
+            "source exceeding MAX_AST_SOURCE_BYTES must fall back to exact hash"
+        );
+
+        // 4. Nested Rust mod depth cap: MAX_AST_WALK_DEPTH allowed, +1 falls back to exact:
+        let build_nested_rust = |depth: usize| {
+            let mut s = String::new();
+            for i in 0..depth {
+                s.push_str(&format!("pub mod m{i} {{"));
+            }
+            s.push_str("pub fn leaf() {}");
+            for _ in 0..depth {
+                s.push('}');
+            }
+            s
+        };
+        assert!(
+            !public_api_hash(AstLanguage::Rust, &build_nested_rust(MAX_AST_WALK_DEPTH))
+                .starts_with("exact:")
+        );
+        assert!(
+            public_api_hash(
+                AstLanguage::Rust,
+                &build_nested_rust(MAX_AST_WALK_DEPTH + 1)
+            )
+            .starts_with("exact:")
+        );
+
+        // 5. Nested TypeScript namespace depth cap: MAX_AST_WALK_DEPTH allowed, +1 falls back to exact:
+        let build_nested_ts = |depth: usize| {
+            let mut s = String::new();
+            for i in 0..depth {
+                s.push_str(&format!("export namespace n{i} {{"));
+            }
+            s.push_str("export function leaf(): void {}");
+            for _ in 0..depth {
+                s.push('}');
+            }
+            s
+        };
+        assert!(
+            !public_api_hash(
+                AstLanguage::TypeScript,
+                &build_nested_ts(MAX_AST_WALK_DEPTH)
+            )
+            .starts_with("exact:")
+        );
+        assert!(
+            public_api_hash(
+                AstLanguage::TypeScript,
+                &build_nested_ts(MAX_AST_WALK_DEPTH + 1)
+            )
+            .starts_with("exact:")
+        );
+
+        // 6. Deeply nested Rust expression must not stack-overflow iterative walkers
+        let deep_expr = format!(
+            "pub const DEEP: i32 = {}1{};",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        let deep_h = public_api_hash(AstLanguage::Rust, &deep_expr);
+        assert!(!deep_h.starts_with("exact:"));
+
+        // 7. Transitive private dependency chain + wildcard use resolved via O(N) worklist
+        let mut chain_v1 = String::from("use ext_prelude::*;\n");
+        let mut chain_v2 = String::from("use ext_prelude::*;\n");
+        for i in 0..50 {
+            let line = if i == 49 {
+                format!("type T{i} = ExternalExt;\n")
+            } else {
+                format!("type T{i} = T{};\n", i + 1)
+            };
+            chain_v1.push_str(&line);
+            chain_v2.push_str(&line);
+        }
+        chain_v1.push_str("pub fn api(x: T0) -> u32 { 1 }\n");
+        chain_v2.push_str("pub fn api(x: T0) -> u32 { 2 }\n");
+        let sigs = extract_public_signatures(AstLanguage::Rust, &chain_v1).join("\n");
+        assert!(sigs.contains("type T0 = T1;"));
+        assert!(sigs.contains("type T49 = ExternalExt;"));
+        assert!(sigs.contains("use ext_prelude::*;"));
+        assert_eq!(
+            public_api_hash(AstLanguage::Rust, &chain_v1),
+            public_api_hash(AstLanguage::Rust, &chain_v2)
+        );
+        let chain_v3 = chain_v1.replace("type T49 = ExternalExt;", "type T49 = OtherExt;");
+        assert_ne!(
+            public_api_hash(AstLanguage::Rust, &chain_v1),
+            public_api_hash(AstLanguage::Rust, &chain_v3)
         );
     }
 }

@@ -85,118 +85,156 @@ impl TsScope {
     }
 }
 
-pub(super) fn leftmost_identifier(node: Node<'_>, src: &[u8]) -> Option<String> {
-    if node.kind() == "identifier" {
-        return Some(node_code(node, src));
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = leftmost_identifier(child, src) {
-            return Some(found);
+pub(super) fn leftmost_identifier(root: Node<'_>, src: &[u8]) -> Option<String> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" {
+            return Some(node_code(node, src));
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
     None
 }
 
-pub(super) fn collect_ts_pattern_names(node: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
-    match node.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => {
-            out.insert(node_code(node, src));
-        }
-        "pair_pattern" => {
-            if let Some(val) = node.child_by_field_name("value") {
-                collect_ts_pattern_names(val, src, out);
+pub(super) fn collect_ts_pattern_names(root: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                out.insert(node_code(node, src));
             }
-        }
-        "assignment_pattern" | "object_assignment_pattern" => {
-            if let Some(left) = node.child_by_field_name("left") {
-                collect_ts_pattern_names(left, src, out);
+            "pair_pattern" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    stack.push(val);
+                }
             }
-        }
-        "object_pattern" | "array_pattern" | "rest_pattern" => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_ts_pattern_names(child, src, out);
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    stack.push(left);
+                }
             }
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
-pub(super) fn collect_ts_import_names(node: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
-    match node.kind() {
-        "import_specifier" => {
-            if let Some(target) = node
-                .child_by_field_name("alias")
-                .or_else(|| node.child_by_field_name("name"))
-                && target.kind() == "identifier"
-            {
-                out.insert(node_code(target, src));
+pub(super) fn collect_ts_import_names(root: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "import_specifier" => {
+                if let Some(target) = node
+                    .child_by_field_name("alias")
+                    .or_else(|| node.child_by_field_name("name"))
+                    && target.kind() == "identifier"
+                {
+                    out.insert(node_code(target, src));
+                }
             }
-        }
-        "identifier" => {
-            out.insert(node_code(node, src));
-        }
-        "import_statement"
-        | "import_clause"
-        | "named_imports"
-        | "namespace_import"
-        | "import_require_clause" => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                collect_ts_import_names(child, src, out);
+            "identifier" => {
+                out.insert(node_code(node, src));
             }
+            "import_statement"
+            | "import_clause"
+            | "named_imports"
+            | "namespace_import"
+            | "import_require_clause" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
 pub(super) fn has_ts_local_ref_before(
-    node: Node<'_>,
+    root: Node<'_>,
     src: &[u8],
     scope: &TsScope,
     stop_byte: usize,
 ) -> bool {
-    if scope.all_names.is_empty() || node.start_byte() >= stop_byte {
+    if scope.all_names.is_empty() {
         return false;
     }
-    match node.kind() {
-        "type_identifier" => scope.type_names.contains(&node_code(node, src)),
-        "nested_type_identifier" => node
-            .child_by_field_name("module")
-            .and_then(|m| leftmost_identifier(m, src))
-            .is_some_and(|id| scope.all_names.contains(&id)),
-        "extends_clause" | "type_query" => contains_any_identifier_in(node, src, &scope.all_names),
-        "required_parameter" | "optional_parameter" => {
-            if node.child_by_field_name("type").is_none()
-                && let Some(val) = node.child_by_field_name("value")
-                && contains_any_identifier_in(val, src, &scope.all_names)
-            {
-                return true;
-            }
-            let mut cursor = node.walk();
-            node.children(&mut cursor)
-                .any(|c| has_ts_local_ref_before(c, src, scope, stop_byte))
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_byte() >= stop_byte {
+            continue;
         }
-        _ => {
-            let mut cursor = node.walk();
-            node.children(&mut cursor)
-                .any(|c| has_ts_local_ref_before(c, src, scope, stop_byte))
+        match node.kind() {
+            "type_identifier" => {
+                if scope.type_names.contains(&node_code(node, src)) {
+                    return true;
+                }
+            }
+            "nested_type_identifier" => {
+                if node
+                    .child_by_field_name("module")
+                    .and_then(|m| leftmost_identifier(m, src))
+                    .is_some_and(|id| scope.all_names.contains(&id))
+                {
+                    return true;
+                }
+            }
+            "extends_clause" | "type_query" => {
+                if contains_any_identifier_in(node, src, &scope.all_names) {
+                    return true;
+                }
+            }
+            "required_parameter" | "optional_parameter" => {
+                if node.child_by_field_name("type").is_none()
+                    && let Some(val) = node.child_by_field_name("value")
+                    && contains_any_identifier_in(val, src, &scope.all_names)
+                {
+                    return true;
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
         }
     }
+    false
 }
 
 pub(super) fn contains_any_identifier_in(
-    node: Node<'_>,
+    root: Node<'_>,
     src: &[u8],
     names: &HashSet<String>,
 ) -> bool {
-    if node.kind() == "identifier" {
-        return names.contains(&node_code(node, src));
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" {
+            if names.contains(&node_code(node, src)) {
+                return true;
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
     }
-    let mut cursor = node.walk();
-    node.children(&mut cursor)
-        .any(|c| contains_any_identifier_in(c, src, names))
+    false
 }
 
 pub(super) struct TsCollector<'a> {
@@ -206,7 +244,17 @@ pub(super) struct TsCollector<'a> {
 }
 
 impl TsCollector<'_> {
-    pub(super) fn collect_public(&mut self, node: Node<'_>, prefix: &str, outer_scope: &TsScope) {
+    pub(super) fn collect_public(
+        &mut self,
+        node: Node<'_>,
+        prefix: &str,
+        outer_scope: &TsScope,
+        depth: usize,
+    ) {
+        if depth > super::MAX_AST_WALK_DEPTH {
+            *self.needs_exact = true;
+            return;
+        }
         let src = self.src;
         let scope = outer_scope.extend_from_block(node, src);
         let mut cursor = node.walk();
@@ -245,7 +293,7 @@ impl TsCollector<'_> {
                     &strip_trailing_semi(&node_code(child, src)),
                 ));
             } else if let Some(decl) = child.child_by_field_name("declaration") {
-                self.collect_exported_decl(decl, prefix, export_kw, &export_decos, &scope);
+                self.collect_exported_decl(decl, prefix, export_kw, &export_decos, &scope, depth);
             } else if let Some(val) = child.child_by_field_name("value") {
                 let inner = unwrap_parens(val);
                 match inner.kind() {
@@ -303,6 +351,7 @@ impl TsCollector<'_> {
         export_kw: &str,
         export_decos: &[Node<'_>],
         scope: &TsScope,
+        depth: usize,
     ) {
         let src = self.src;
         match decl.kind() {
@@ -394,7 +443,7 @@ impl TsCollector<'_> {
                     let header = signature_without_body(decl, src, "statement_block");
                     let full_header = apply_ts_prefix(prefix, &format!("{export_kw} {header}"));
                     self.out.push(full_header.clone());
-                    self.collect_public(body, &full_header, scope);
+                    self.collect_public(body, &full_header, scope, depth + 1);
                 } else {
                     let sig = strip_trailing_semi(&node_code(decl, src));
                     self.out

@@ -5,7 +5,7 @@ pub mod dag;
 pub mod merge_queue;
 pub mod patch;
 
-pub use ast::{AstLanguage, extract_public_signatures, public_api_hash};
+pub use ast::{AstLanguage, MAX_AST_SOURCE_BYTES, extract_public_signatures, public_api_hash};
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
 pub use cas::{
     ActionCacheEntry, AgentFinOpsSummary, CasStore, DEFAULT_GC_MIN_BLOB_AGE_SECS,
