@@ -3,7 +3,8 @@
 use proptest::prelude::*;
 use sumex_core::DistillerKind;
 use sumex_distill::{
-    MAX_DIAG_HINT_BYTES, MAX_DIAG_MESSAGE_BYTES, MAX_DIAG_SNIPPET_BYTES, distill_output,
+    DistillRequest, MAX_DIAG_HINT_BYTES, MAX_DIAG_MESSAGE_BYTES, MAX_DIAG_SNIPPET_BYTES,
+    distill_output,
 };
 
 fn proptest_cfg() -> ProptestConfig {
@@ -38,16 +39,16 @@ proptest! {
             5 => DistillerKind::Sarif,
             _ => DistillerKind::Generic,
         };
-        let distilled = distill_output(
-            "run_prop",
-            "step_prop",
-            &kind,
-            &stdout,
-            &stderr,
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-            None,
+        let distilled = distill_output(&DistillRequest {
+            run_id: "run_prop",
+            step_id: "step_prop",
+            kind: &kind,
+            raw_stdout: &stdout,
+            raw_stderr: &stderr,
+            raw_log_cas_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            workspace_root: None,
             max_diagnostics,
-        );
+        });
         prop_assert!(distilled.diagnostics.len() <= max_diagnostics);
         for d in &distilled.diagnostics {
             prop_assert!(d.message.len() <= MAX_DIAG_MESSAGE_BYTES);

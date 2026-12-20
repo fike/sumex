@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::PatchError;
+use super::outputs::build_globset;
+use crate::cas::sha256_hex;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+/// Returns the canonical host platform identifier (`<os>/<arch>`) used in CAS action keys.
+pub fn default_action_platform() -> String {
+    format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Scoped step input globs and execution environment inputs separating self-step inputs
+/// (always exact-byte hashed) from upstream dependency interface inputs (eligible for `AST_EARLY_CUTOFF`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ActionKeyInputs<'a> {
+    pub repo_id: &'a str,
+    pub step_id: &'a str,
+    pub command: &'a [String],
+    pub commands: &'a [Vec<String>],
+    pub workdir: &'a str,
+    pub self_inputs: &'a [String],
+    pub upstream_inputs: &'a [String],
+    pub outputs: &'a [String],
+    pub env_vars: &'a [(String, Option<String>)],
+    pub static_env: &'a [(String, String)],
+    pub distiller: &'a str,
+    pub isolation: &'a str,
+    pub runner_backend: &'a str,
+    pub platform: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct IndexedFileMeta {
+    sha256: String,
+    exec_mode: u32,
+}
+/// Pre-scanned SHA-256 index of workspace regular files and relative symlinks for fast action/AST key computation.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceFileIndex {
+    pub(super) files: BTreeMap<String, String>,
+    symlinks: BTreeMap<String, String>,
+    path_files: BTreeMap<PathBuf, IndexedFileMeta>,
+    path_symlinks: BTreeMap<PathBuf, OsString>,
+    ast_cache: BTreeMap<PathBuf, String>,
+}
+
+impl WorkspaceFileIndex {
+    /// Walks `root` once (pruning only depth-1 `.git`, `target`, and `node_modules` directories)
+    /// and indexes regular files (including Unix executable bits) and symlinks.
+    pub fn scan(root: &Path) -> Result<Self, std::io::Error> {
+        let mut files = BTreeMap::new();
+        let mut symlinks = BTreeMap::new();
+        let mut path_files = BTreeMap::new();
+        let mut path_symlinks = BTreeMap::new();
+        for entry_res in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| should_descend_workspace_entry(e, None))
+        {
+            let entry = entry_res.map_err(std::io::Error::from)?;
+            let Ok(rel) = entry.path().strip_prefix(root) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            if entry.file_type().is_symlink() {
+                let target = std::fs::read_link(entry.path())?;
+                symlinks.insert(
+                    rel.to_string_lossy().to_string(),
+                    target.to_string_lossy().to_string(),
+                );
+                path_symlinks.insert(rel.to_path_buf(), target.into_os_string());
+            } else if entry.file_type().is_file() {
+                let meta = std::fs::symlink_metadata(entry.path())?;
+                let bytes = std::fs::read(entry.path())?;
+                let digest = sha256_hex(&bytes);
+                let exec_mode = read_exec_bits(&meta);
+                files.insert(rel.to_string_lossy().to_string(), digest.clone());
+                path_files.insert(
+                    rel.to_path_buf(),
+                    IndexedFileMeta {
+                        sha256: digest,
+                        exec_mode,
+                    },
+                );
+            }
+        }
+        Ok(Self {
+            files,
+            symlinks,
+            path_files,
+            path_symlinks,
+            ast_cache: BTreeMap::new(),
+        })
+    }
+
+    /// Returns the indexed mapping of relative file paths to SHA-256 hex digests.
+    pub fn files(&self) -> &BTreeMap<String, String> {
+        &self.files
+    }
+
+    /// Returns the indexed mapping of relative symlink paths to their raw link targets.
+    pub fn symlinks(&self) -> &BTreeMap<String, String> {
+        &self.symlinks
+    }
+
+    /// Computes a canonical SHA-256 digest of the indexed tree (including executable bits and raw OS paths).
+    pub fn tree_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        for (p, meta) in &self.path_files {
+            hash_len_bytes(&mut hasher, p.as_os_str().as_encoded_bytes());
+            hasher.update(b":");
+            hasher.update(meta.sha256.as_bytes());
+            hasher.update(meta.exec_mode.to_le_bytes());
+            hasher.update(b"\n");
+        }
+        for (p, target) in &self.path_symlinks {
+            hasher.update(b"symlink:");
+            hash_len_bytes(&mut hasher, p.as_os_str().as_encoded_bytes());
+            hasher.update(b"->");
+            hash_len_bytes(&mut hasher, target.as_encoded_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Computes a deterministic exact action cache key in memory from pre-hashed file entries.
+    pub fn compute_action_key(
+        &self,
+        step_id: &str,
+        command: &[String],
+        workdir: &str,
+        input_globs: &[String],
+    ) -> Result<String, PatchError> {
+        self.compute_scoped_action_key(&ActionKeyInputs {
+            repo_id: "",
+            step_id,
+            command,
+            commands: &[],
+            workdir,
+            self_inputs: input_globs,
+            upstream_inputs: &[],
+            outputs: &[],
+            env_vars: &[],
+            static_env: &[],
+            distiller: "",
+            isolation: "",
+            runner_backend: "",
+            platform: "",
+        })
+    }
+
+    /// Computes a deterministic exact action cache key over self-step inputs and any
+    /// upstream dependency interface inputs (both hashed by exact file bytes, exec mode, / symlink target).
+    pub fn compute_scoped_action_key(
+        &self,
+        inputs: &ActionKeyInputs<'_>,
+    ) -> Result<String, PatchError> {
+        let self_globset = build_globset(inputs.self_inputs)?;
+        let upstream_globset = build_globset(inputs.upstream_inputs)?;
+        let mut hasher = init_action_hasher(None, inputs);
+        let mut upstream_entries: Vec<(&Path, Vec<u8>)> = Vec::new();
+        for (path, meta) in &self.path_files {
+            let val = format!("{}:{:03o}", meta.sha256, meta.exec_mode);
+            partition_scoped_entry(
+                &mut hasher,
+                &mut upstream_entries,
+                inputs,
+                &self_globset,
+                &upstream_globset,
+                path,
+                val.as_bytes(),
+            );
+        }
+        for (path, target) in &self.path_symlinks {
+            let mut val = b"symlink:".to_vec();
+            val.extend_from_slice(target.as_encoded_bytes());
+            partition_scoped_entry(
+                &mut hasher,
+                &mut upstream_entries,
+                inputs,
+                &self_globset,
+                &upstream_globset,
+                path,
+                &val,
+            );
+        }
+        if !upstream_entries.is_empty() {
+            hasher.update(b"\0upstream\0");
+            for (path, val) in upstream_entries {
+                hash_len_bytes(&mut hasher, path.as_os_str().as_encoded_bytes());
+                hasher.update(b"=");
+                hash_len_bytes(&mut hasher, &val);
+            }
+        }
+        Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    }
+
+    /// Computes a sound AST Early Cutoff action key separating self-step inputs
+    /// (always hashed by exact file bytes and exec bits) from upstream dependency interface inputs
+    /// (hashed by `public_api_hash` when `enabled_languages` matches).
+    /// Returns `Ok(None)` when no upstream-only AST-eligible interface files exist.
+    pub fn compute_ast_action_key(
+        &mut self,
+        root: &Path,
+        inputs: &ActionKeyInputs<'_>,
+        enabled_languages: &[String],
+    ) -> Result<Option<String>, PatchError> {
+        let self_globset = build_globset(inputs.self_inputs)?;
+        let upstream_globset = build_globset(inputs.upstream_inputs)?;
+        if inputs.upstream_inputs.is_empty() {
+            return Ok(None);
+        }
+        let allowed_langs = resolve_allowed_languages(enabled_languages);
+
+        let mut hasher = init_action_hasher(Some(b"ast_v3\0"), inputs);
+        let mut upstream_entries: Vec<(&Path, Vec<u8>)> = Vec::new();
+        let mut has_ast_upstream = false;
+
+        for (rel_path, meta) in &self.path_files {
+            if inputs.self_inputs.is_empty() || self_globset.is_match(rel_path) {
+                let exact_val = format!("{}:{:03o}", meta.sha256, meta.exec_mode);
+                hash_len_bytes(&mut hasher, rel_path.as_os_str().as_encoded_bytes());
+                hasher.update(b"=");
+                hash_len_bytes(&mut hasher, exact_val.as_bytes());
+            } else if upstream_globset.is_match(rel_path) {
+                let fhash = match crate::ast::AstLanguage::from_path(rel_path) {
+                    Some(lang) if allowed_langs.contains(&lang) => {
+                        has_ast_upstream = true;
+                        format!(
+                            "{}:{:03o}",
+                            cached_or_compute_ast_hash(&mut self.ast_cache, root, rel_path, lang)?,
+                            meta.exec_mode
+                        )
+                    }
+                    _ => format!("{}:{:03o}", meta.sha256, meta.exec_mode),
+                };
+                upstream_entries.push((rel_path.as_path(), fhash.into_bytes()));
+            }
+        }
+
+        if !has_ast_upstream {
+            return Ok(None);
+        }
+
+        for (path, target) in &self.path_symlinks {
+            let mut val = b"symlink:".to_vec();
+            val.extend_from_slice(target.as_encoded_bytes());
+            if inputs.self_inputs.is_empty() || self_globset.is_match(path) {
+                hash_len_bytes(&mut hasher, path.as_os_str().as_encoded_bytes());
+                hasher.update(b"=");
+                hash_len_bytes(&mut hasher, &val);
+            } else if upstream_globset.is_match(path) {
+                upstream_entries.push((path.as_path(), val));
+            }
+        }
+
+        hasher.update(b"\0upstream\0");
+        for (rel_path, fhash) in upstream_entries {
+            hash_len_bytes(&mut hasher, rel_path.as_os_str().as_encoded_bytes());
+            hasher.update(b"=");
+            hash_len_bytes(&mut hasher, &fhash);
+        }
+        Ok(Some(format!(
+            "ast_sha256:{}",
+            hex::encode(hasher.finalize())
+        )))
+    }
+
+    /// Incrementally refreshes only `rel_paths` in this index without re-scanning untouched files.
+    /// Preserves `WorkspaceFileIndex::scan` pruning rules (depth-1 `.git`, `target`, `node_modules`)
+    /// and invalidates `ast_cache` entries for refreshed paths.
+    pub fn refresh_paths(
+        &mut self,
+        root: &Path,
+        rel_paths: &[String],
+    ) -> Result<(), std::io::Error> {
+        let root_meta = std::fs::symlink_metadata(root)?;
+        if !root_meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("workspace root '{}' is not a directory", root.display()),
+            ));
+        }
+
+        for raw in rel_paths {
+            let clean_rel = normalize_refresh_rel_path(raw)?;
+            if clean_rel.as_os_str().is_empty() {
+                continue;
+            }
+            self.ast_cache.remove(&clean_rel);
+
+            if is_pruned_workspace_rel_path(&clean_rel) {
+                self.remove_exact_entry(&clean_rel);
+                continue;
+            }
+
+            if has_blocked_ancestor(root, &clean_rel)? {
+                self.remove_self_and_descendants(&clean_rel);
+                continue;
+            }
+
+            let abs = root.join(&clean_rel);
+            match std::fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = std::fs::read_link(&abs)?;
+                    let key_str = clean_rel.to_string_lossy().to_string();
+                    self.remove_self_and_descendants(&clean_rel);
+                    self.symlinks
+                        .insert(key_str, target.to_string_lossy().to_string());
+                    self.path_symlinks
+                        .insert(clean_rel, target.into_os_string());
+                }
+                Ok(meta) if meta.file_type().is_file() => {
+                    let bytes = std::fs::read(&abs)?;
+                    let digest = sha256_hex(&bytes);
+                    let exec_mode = read_exec_bits(&meta);
+                    let key_str = clean_rel.to_string_lossy().to_string();
+                    self.remove_self_and_descendants(&clean_rel);
+                    self.files.insert(key_str, digest.clone());
+                    self.path_files.insert(
+                        clean_rel,
+                        IndexedFileMeta {
+                            sha256: digest,
+                            exec_mode,
+                        },
+                    );
+                }
+                Ok(meta) if meta.file_type().is_dir() => {
+                    self.remove_exact_entry(&clean_rel);
+                }
+                Ok(_) => {
+                    self.remove_self_and_descendants(&clean_rel);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.remove_self_and_descendants(&clean_rel);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_exact_entry(&mut self, clean_rel: &Path) {
+        self.ast_cache.remove(clean_rel);
+        let key_str = clean_rel.to_string_lossy().to_string();
+        self.files.remove(&key_str);
+        self.symlinks.remove(&key_str);
+        self.path_files.remove(clean_rel);
+        self.path_symlinks.remove(clean_rel);
+    }
+
+    fn remove_self_and_descendants(&mut self, clean_rel: &Path) {
+        let dead_files: Vec<PathBuf> = self
+            .path_files
+            .keys()
+            .filter(|p| p.starts_with(clean_rel))
+            .cloned()
+            .collect();
+        for p in dead_files {
+            self.path_files.remove(&p);
+            self.ast_cache.remove(&p);
+            self.files.remove(&p.to_string_lossy().to_string());
+        }
+        let dead_symlinks: Vec<PathBuf> = self
+            .path_symlinks
+            .keys()
+            .filter(|p| p.starts_with(clean_rel))
+            .cloned()
+            .collect();
+        for p in dead_symlinks {
+            self.path_symlinks.remove(&p);
+            self.ast_cache.remove(&p);
+            self.symlinks.remove(&p.to_string_lossy().to_string());
+        }
+    }
+}
+
+pub(super) fn normalize_refresh_rel_path(raw: &str) -> Result<PathBuf, std::io::Error> {
+    if raw.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("NUL byte in relative path: {raw}"),
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsafe relative path in refresh_paths: {raw}"),
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+pub(super) fn is_pruned_workspace_rel_path(clean_rel: &Path) -> bool {
+    let mut comps = clean_rel.components();
+    let Some(std::path::Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    comps.next().is_some() && (first == ".git" || first == "target" || first == "node_modules")
+}
+
+pub(super) fn has_blocked_ancestor(root: &Path, clean_rel: &Path) -> Result<bool, std::io::Error> {
+    let Some(parent) = clean_rel.parent() else {
+        return Ok(false);
+    };
+    let mut cur = root.to_path_buf();
+    for comp in parent.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn should_descend_workspace_entry(
+    entry: &walkdir::DirEntry,
+    extra_root_dir: Option<&str>,
+) -> bool {
+    if entry.depth() == 1 && entry.file_type().is_dir() {
+        let name = entry.file_name();
+        if name == ".git" || name == "target" || name == "node_modules" {
+            return false;
+        }
+        if let Some(extra) = extra_root_dir
+            && name == extra
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn read_exec_bits(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// Returns Unix file mode permission bits (e.g. `0o755`), or `0o644` on non-Unix hosts.
+pub fn read_full_unix_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
+    }
+}
+
+pub(super) fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+pub(super) fn partition_scoped_entry<'a>(
+    hasher: &mut Sha256,
+    upstream_entries: &mut Vec<(&'a Path, Vec<u8>)>,
+    inputs: &ActionKeyInputs<'_>,
+    self_globset: &globset::GlobSet,
+    upstream_globset: &globset::GlobSet,
+    path: &'a Path,
+    digest: &[u8],
+) {
+    if inputs.self_inputs.is_empty() || self_globset.is_match(path) {
+        hash_len_bytes(hasher, path.as_os_str().as_encoded_bytes());
+        hasher.update(b"=");
+        hash_len_bytes(hasher, digest);
+    } else if !inputs.upstream_inputs.is_empty() && upstream_globset.is_match(path) {
+        upstream_entries.push((path, digest.to_vec()));
+    }
+}
+
+pub(super) fn cached_or_compute_ast_hash(
+    ast_cache: &mut BTreeMap<PathBuf, String>,
+    root: &Path,
+    rel_path: &Path,
+    lang: crate::ast::AstLanguage,
+) -> Result<String, PatchError> {
+    if let Some(cached) = ast_cache.get(rel_path) {
+        return Ok(cached.clone());
+    }
+    let bytes = std::fs::read(root.join(rel_path))?;
+    let src = String::from_utf8_lossy(&bytes);
+    let computed = format!("ast:{}", crate::ast::public_api_hash(lang, &src));
+    ast_cache.insert(rel_path.to_path_buf(), computed.clone());
+    Ok(computed)
+}
+
+pub(super) fn init_action_hasher(
+    domain_tag: Option<&[u8]>,
+    inputs: &ActionKeyInputs<'_>,
+) -> Sha256 {
+    let mut hasher = Sha256::new();
+    if let Some(tag) = domain_tag {
+        hasher.update(tag);
+    }
+    hash_len_bytes(&mut hasher, inputs.repo_id.as_bytes());
+    hash_len_bytes(&mut hasher, inputs.step_id.as_bytes());
+    hash_len_bytes(&mut hasher, inputs.workdir.as_bytes());
+    if !inputs.commands.is_empty() {
+        hasher.update([1]);
+        hasher.update((inputs.commands.len() as u64).to_le_bytes());
+        for subcmd in inputs.commands {
+            hasher.update((subcmd.len() as u64).to_le_bytes());
+            for arg in subcmd {
+                hash_len_bytes(&mut hasher, arg.as_bytes());
+            }
+        }
+    } else {
+        hasher.update([0]);
+        hasher.update((inputs.command.len() as u64).to_le_bytes());
+        for arg in inputs.command {
+            hash_len_bytes(&mut hasher, arg.as_bytes());
+        }
+    }
+    hasher.update((inputs.outputs.len() as u64).to_le_bytes());
+    for out in inputs.outputs {
+        hash_len_bytes(&mut hasher, out.as_bytes());
+    }
+    hasher.update([0]);
+    let sorted_env: BTreeMap<&str, Option<&str>> = inputs
+        .env_vars
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect();
+    hasher.update((sorted_env.len() as u64).to_le_bytes());
+    for (key, val) in sorted_env {
+        hash_len_bytes(&mut hasher, key.as_bytes());
+        match val {
+            Some(v) => {
+                hasher.update([1]);
+                hash_len_bytes(&mut hasher, v.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+    }
+    hasher.update([1]);
+    let sorted_static: BTreeMap<&str, &str> = inputs
+        .static_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    hasher.update((sorted_static.len() as u64).to_le_bytes());
+    for (key, val) in sorted_static {
+        hash_len_bytes(&mut hasher, key.as_bytes());
+        hash_len_bytes(&mut hasher, val.as_bytes());
+    }
+    hash_len_bytes(&mut hasher, inputs.distiller.as_bytes());
+    hash_len_bytes(&mut hasher, inputs.isolation.as_bytes());
+    hash_len_bytes(&mut hasher, inputs.runner_backend.as_bytes());
+    if inputs.platform.is_empty() {
+        hash_len_bytes(&mut hasher, default_action_platform().as_bytes());
+    } else {
+        hash_len_bytes(&mut hasher, inputs.platform.as_bytes());
+    }
+    hasher
+}
+
+pub(super) fn resolve_allowed_languages(
+    enabled_languages: &[String],
+) -> Vec<crate::ast::AstLanguage> {
+    if enabled_languages.is_empty() {
+        vec![
+            crate::ast::AstLanguage::Rust,
+            crate::ast::AstLanguage::TypeScript,
+            crate::ast::AstLanguage::Tsx,
+        ]
+    } else {
+        enabled_languages
+            .iter()
+            .flat_map(|n| crate::ast::AstLanguage::enabled_for(n).iter().copied())
+            .collect()
+    }
+}

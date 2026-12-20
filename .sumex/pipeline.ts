@@ -424,6 +424,7 @@ export default definePipeline({
         "deploy/k8s/**/*",
         "deploy/docker/**/*",
         "deploy/scripts/test-helm-sdk.sh",
+        "deploy/scripts/lib/sumex_yaml.py",
         "deploy/scripts/hydrate-cargo-cache.sh",
         "deploy/scripts/audit-rustsec.sh",
         "deploy/scripts/check-image-digests.sh",

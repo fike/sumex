@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use sumex_core::{AstLanguage, DistillerKind, public_api_hash};
-use sumex_distill::distill_output;
+use sumex_distill::{DistillRequest, distill_output};
 use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::{PolicyEngine, PolicyFileDelta};
 
@@ -127,16 +127,16 @@ fn replay_distill_corpus_smoke() {
                 DistillerKind::Sarif,
                 DistillerKind::Generic,
             ] {
-                let out = distill_output(
-                    "fuzz-smoke",
-                    "step",
-                    &kind,
-                    stdout,
-                    stderr,
-                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                    None,
-                    50,
-                );
+                let out = distill_output(&DistillRequest {
+                    run_id: "fuzz-smoke",
+                    step_id: "step",
+                    kind: &kind,
+                    raw_stdout: stdout,
+                    raw_stderr: stderr,
+                    raw_log_cas_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    workspace_root: None,
+                    max_diagnostics: 50,
+                });
                 assert!(out.diagnostics.len() <= 50);
             }
         }

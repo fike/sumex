@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::cache_layout::{force_maven_flag, split_quoted_flags};
+use std::collections::BTreeMap;
+use sumex_core::StepSpec;
+
+pub(super) const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
+    // Control Plane & cloud credentials / sockets
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "SUMEX_AUTH_TOKEN",
+    "SUMEX_EVAL_API_KEY",
+    "SUMEX_K8S_TOKEN",
+    "SUMEX_K8S_TOKEN_FILE",
+    "SUMEX_SECRETS_FILE",
+    "SUMEX_GITHUB_TOKEN",
+    "SUMEX_GITHUB_APP_PRIVATE_KEY",
+    "SUMEX_GITHUB_APP_ID",
+    "SUMEX_GITHUB_APP_INSTALLATION_ID",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "GCP_SERVICE_ACCOUNT_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "PYPI_TOKEN",
+    "TWINE_PASSWORD",
+    "NUGET_API_KEY",
+    "DOCKER_AUTH_CONFIG",
+    "VAULT_TOKEN",
+    "DATABASE_URL",
+    "SSH_AUTH_SOCK",
+    // Dynamic linker, libc & shell startup injection
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "CDPATH",
+    "ZDOTDIR",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
+    "HOSTALIASES",
+    "LOCPATH",
+    "NLSPATH",
+    "RES_OPTIONS",
+    // Language runtime / interpreter hijack
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "JVM_OPTS",
+    // Rust / Cargo build-wrapper hijack
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC",
+    // Git command / exec injection
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_ASKPASS",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PROXY_COMMAND",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "GIT_EXTERNAL_DIFF",
+];
+
+pub(super) const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
+    "SUMEX_SECRET_",
+    "SUMEX_GITHUB_",
+    "SUMEX_K8S_",
+    "SUMEX_EVAL_",
+    "SUMEX_GRPC_",
+    "DYLD_",
+    "LD_",
+    "GIT_CONFIG_",
+    "BASH_FUNC_",
+    "CARGO_REGISTRIES_",
+];
+
+pub(super) const PROTECTED_RUNNER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "TMPDIR",
+    "CARGO_TARGET_DIR",
+    "GOCACHE",
+    "GOMODCACHE",
+    "NPM_CONFIG_CACHE",
+    "BUN_INSTALL_CACHE_DIR",
+    "UV_CACHE_DIR",
+    "PIP_CACHE_DIR",
+    "PLAYWRIGHT_BROWSERS_PATH",
+];
+
+/// Returns `true` if `key` is a sensitive Control Plane secret, credential, or dynamic-linker
+/// variable that must never be exposed via `step.env_allowlist` or static `step.env`.
+pub fn is_denied_allowlist_env_var(key: &str) -> bool {
+    let normalized = key.trim().to_ascii_uppercase();
+    if normalized.is_empty() || normalized.contains('=') || normalized.contains('\0') {
+        return true;
+    }
+    if normalized.starts_with("CARGO_TARGET_")
+        && (normalized.ends_with("_RUNNER")
+            || normalized.ends_with("_LINKER")
+            || normalized.ends_with("_RUSTFLAGS"))
+    {
+        return true;
+    }
+    DENIED_ALLOWLIST_ENV_VARS
+        .iter()
+        .any(|denied| normalized == *denied)
+        || DENIED_ALLOWLIST_ENV_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+}
+
+pub(crate) fn is_protected_runner_env_var(key: &str) -> bool {
+    let normalized = key.trim().to_ascii_uppercase();
+    PROTECTED_RUNNER_ENV_VARS
+        .iter()
+        .any(|protected| normalized == *protected)
+}
+
+pub(crate) fn is_denied_static_env_var(key: &str) -> bool {
+    is_denied_allowlist_env_var(key) || key.chars().any(char::is_whitespace)
+}
+
+/// Resolved `(env_allowlist, static_env)` pairs ready for collision-free action-key hashing.
+pub type ResolvedActionEnv = (Vec<(String, Option<String>)>, Vec<(String, String)>);
+
+/// Resolves declared `step.env_allowlist` keys against the host environment and returns
+/// `(allowlisted_env, static_env)` separately without key-prefix collisions.
+pub fn resolve_action_env(step: &StepSpec) -> ResolvedActionEnv {
+    let allowlisted: Vec<(String, Option<String>)> = step
+        .env_allowlist
+        .iter()
+        .map(|key| {
+            let val = (!is_denied_allowlist_env_var(key))
+                .then(|| std::env::var(key).ok())
+                .flatten();
+            (key.clone(), val)
+        })
+        .collect();
+    let static_env: Vec<(String, String)> = step
+        .env
+        .iter()
+        .filter(|(key, val)| !is_denied_static_env_var(key) && !val.contains('\0'))
+        .map(|(key, val)| (key.clone(), val.clone()))
+        .collect();
+    (allowlisted, static_env)
+}
+
+/// Resolves declared `step.env_allowlist` keys against the host environment for action-key hashing,
+/// plus deterministic sorted static `step.env` entries when present.
+/// Denied variables resolve to `None` (allowlist) or are skipped (static) so secrets never leak into cache keys.
+pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)> {
+    let (mut resolved, static_env) = resolve_action_env(step);
+    for (key, val) in static_env {
+        resolved.push((format!("static:{key}"), Some(val)));
+    }
+    resolved
+}
+
+pub(super) fn insert_step_env_var(
+    env: &mut BTreeMap<String, String>,
+    key: &str,
+    val: String,
+    extra_env: &BTreeMap<String, String>,
+) {
+    if key.eq_ignore_ascii_case("MAVEN_OPTS")
+        && let Some(extra_maven) = extra_env.get("MAVEN_OPTS")
+    {
+        let mut merged = val;
+        for tok in split_quoted_flags(extra_maven) {
+            if tok.unquoted.starts_with("-Dmaven.repo.local=")
+                || tok
+                    .unquoted
+                    .starts_with("-Daether.syncContext.named.factory=")
+            {
+                merged = force_maven_flag(Some(&merged), &tok.raw);
+            }
+        }
+        env.insert("MAVEN_OPTS".to_string(), merged);
+    } else if !is_protected_runner_env_var(key)
+        && !extra_env.keys().any(|k| k.eq_ignore_ascii_case(key))
+    {
+        env.insert(key.to_string(), val);
+    }
+}
+
+pub(super) fn build_step_env(
+    step: &StepSpec,
+    extra_env: &BTreeMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "TMPDIR",
+    ] {
+        if let Some(val) = lookup(key) {
+            env.insert(key.to_string(), val);
+        }
+    }
+    for (k, v) in extra_env {
+        env.insert(k.clone(), v.clone());
+    }
+    for (key, val) in &step.env {
+        if is_denied_static_env_var(key) || val.contains('\0') {
+            continue;
+        }
+        insert_step_env_var(&mut env, key, val.clone(), extra_env);
+    }
+    for key in &step.env_allowlist {
+        if is_denied_allowlist_env_var(key) {
+            continue;
+        }
+        if let Some(val) = lookup(key) {
+            insert_step_env_var(&mut env, key, val, extra_env);
+        }
+    }
+    env
+}

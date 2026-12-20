@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::registry::WorkerRegistry;
+use async_trait::async_trait;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use sumex_core::{IsolationTier, Stage, StepSpec};
+use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
+use tokio::sync::Notify;
+
+pub(super) fn step_prefers_ephemeral_vm(step: &StepSpec, risk_level: &str) -> bool {
+    match step.isolation {
+        IsolationTier::EphemeralVm => true,
+        IsolationTier::Warm => false,
+        IsolationTier::Auto => {
+            risk_level.eq_ignore_ascii_case("HIGH") || step.stage == Stage::Release
+        }
+    }
+}
+
+/// Multi-tier router combining Pool A (warm workers) and Pool B (ephemeral Kata/gVisor pods).
+pub struct TieredClusterRunner {
+    pub warm_pool: Arc<dyn SandboxRunner>,
+    pub ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
+}
+
+impl TieredClusterRunner {
+    pub fn new(
+        warm_pool: Arc<dyn SandboxRunner>,
+        ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
+    ) -> Self {
+        Self {
+            warm_pool,
+            ephemeral_pool,
+        }
+    }
+
+    pub fn select_tier(&self, step: &StepSpec, risk_level: &str) -> &Arc<dyn SandboxRunner> {
+        if step_prefers_ephemeral_vm(step, risk_level)
+            && let Some(ref eph) = self.ephemeral_pool
+        {
+            return eph;
+        }
+        &self.warm_pool
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for TieredClusterRunner {
+    fn backend_name(&self) -> &'static str {
+        if self.ephemeral_pool.is_some() {
+            "tiered_cluster_multi_pool"
+        } else {
+            self.warm_pool.backend_name()
+        }
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let target = self.select_tier(step, &ctx.risk_level);
+        target
+            .execute_step_with_context(workspace_root, step, ctx)
+            .await
+    }
+}
+
+/// Configuration for `HybridSpilloverRunner` (`--runner hybrid`).
+#[derive(Debug, Clone)]
+pub struct HybridSpilloverConfig {
+    pub local_slots: usize,
+    pub local_vcpus: u32,
+    pub pool: String,
+    pub queue_for_autoscaler: bool,
+}
+
+pub(super) struct LocalSchedulerState {
+    pub(super) used_slots: usize,
+    pub(super) used_vcpus: u32,
+    pub(super) max_slots: usize,
+    pub(super) max_vcpus: u32,
+    pub(super) wait_queue: VecDeque<u64>,
+    pub(super) next_ticket: u64,
+}
+
+pub(super) struct LocalScheduler {
+    pub(super) state: Mutex<LocalSchedulerState>,
+    pub(super) notify: Notify,
+}
+
+impl LocalScheduler {
+    pub(super) fn new(max_slots: usize, max_vcpus: u32) -> Self {
+        Self {
+            state: Mutex::new(LocalSchedulerState {
+                used_slots: 0,
+                used_vcpus: 0,
+                max_slots: max_slots.max(1),
+                max_vcpus: max_vcpus.max(1),
+                wait_queue: VecDeque::new(),
+                next_ticket: 1,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(super) fn try_acquire_fast(self: &Arc<Self>, req_vcpus: u32) -> Option<LocalPermitGuard> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !st.wait_queue.is_empty() {
+            return None;
+        }
+        if st.used_slots < st.max_slots && st.used_vcpus.saturating_add(req_vcpus) <= st.max_vcpus {
+            st.used_slots += 1;
+            st.used_vcpus = st.used_vcpus.saturating_add(req_vcpus);
+            return Some(LocalPermitGuard {
+                scheduler: self.clone(),
+                vcpus: req_vcpus,
+            });
+        }
+        None
+    }
+
+    pub(super) async fn acquire_queued(self: &Arc<Self>, req_vcpus: u32) -> LocalPermitGuard {
+        let waiter = LocalWaiterGuard::enter(self);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let acquired = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if st.wait_queue.front() == Some(&waiter.ticket_id)
+                    && st.used_slots < st.max_slots
+                    && st.used_vcpus.saturating_add(req_vcpus) <= st.max_vcpus
+                {
+                    st.wait_queue.pop_front();
+                    st.used_slots += 1;
+                    st.used_vcpus = st.used_vcpus.saturating_add(req_vcpus);
+                    let more_waiters = !st.wait_queue.is_empty();
+                    drop(st);
+                    if more_waiters {
+                        self.notify.notify_waiters();
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if acquired {
+                drop(waiter);
+                return LocalPermitGuard {
+                    scheduler: self.clone(),
+                    vcpus: req_vcpus,
+                };
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) struct LocalWaiterGuard<'a> {
+    pub(super) scheduler: &'a LocalScheduler,
+    pub(super) ticket_id: u64,
+}
+
+impl<'a> LocalWaiterGuard<'a> {
+    pub(super) fn enter(scheduler: &'a LocalScheduler) -> Self {
+        let mut st = scheduler
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ticket_id = st.next_ticket;
+        st.next_ticket = st.next_ticket.saturating_add(1);
+        st.wait_queue.push_back(ticket_id);
+        Self {
+            scheduler,
+            ticket_id,
+        }
+    }
+}
+
+impl Drop for LocalWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut st = self
+                .scheduler
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = st.wait_queue.iter().position(|id| *id == self.ticket_id) {
+                st.wait_queue.remove(pos);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.scheduler.notify.notify_waiters();
+        }
+    }
+}
+
+pub(super) struct LocalPermitGuard {
+    pub(super) scheduler: Arc<LocalScheduler>,
+    pub(super) vcpus: u32,
+}
+
+impl Drop for LocalPermitGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self
+                .scheduler
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.used_slots = st.used_slots.saturating_sub(1);
+            st.used_vcpus = st.used_vcpus.saturating_sub(self.vcpus);
+        }
+        self.scheduler.notify.notify_waiters();
+    }
+}
+
+/// Three-tier hybrid runner combining Tier-0 local execution with remote Pool A spillover
+/// and Zero-Trust Pool B ephemeral Kata isolation.
+pub struct HybridSpilloverRunner {
+    pub local_runner: Arc<dyn SandboxRunner>,
+    pub remote_pool_a: Arc<dyn SandboxRunner>,
+    pub ephemeral_pool_b: Option<Arc<dyn SandboxRunner>>,
+    pub registry: Arc<WorkerRegistry>,
+    pub pool: String,
+    pub(super) local_scheduler: Arc<LocalScheduler>,
+    pub(super) local_vcpu_capacity: u32,
+    pub queue_for_autoscaler: bool,
+}
+
+impl HybridSpilloverRunner {
+    pub fn new(
+        local_runner: Arc<dyn SandboxRunner>,
+        remote_pool_a: Arc<dyn SandboxRunner>,
+        ephemeral_pool_b: Option<Arc<dyn SandboxRunner>>,
+        registry: Arc<WorkerRegistry>,
+        cfg: HybridSpilloverConfig,
+    ) -> Self {
+        let slots = cfg.local_slots.max(1);
+        let vcpus = cfg.local_vcpus.max(1);
+        Self {
+            local_runner,
+            remote_pool_a,
+            ephemeral_pool_b,
+            registry,
+            pool: cfg.pool,
+            local_scheduler: Arc::new(LocalScheduler::new(slots, vcpus)),
+            local_vcpu_capacity: vcpus,
+            queue_for_autoscaler: cfg.queue_for_autoscaler,
+        }
+    }
+
+    pub(super) fn has_remote_capacity_path(&self) -> bool {
+        self.queue_for_autoscaler || self.registry.active_worker_count(&self.pool) > 0
+    }
+
+    pub(super) async fn run_local_with_permit(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+        permit: LocalPermitGuard,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let res = if self.local_runner.backend_name() == "local_isolated"
+            && self.has_remote_capacity_path()
+        {
+            let overlay = sumex_runner::OverlayMount::mount_or_copy(workspace_root)?;
+            let out = self
+                .local_runner
+                .execute_step_with_context(&overlay.merged_dir, step, ctx)
+                .await?;
+            let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
+                sumex_core::patch::collect_declared_output_files(
+                    &overlay.merged_dir,
+                    &step.outputs,
+                )?
+            } else {
+                Vec::new()
+            };
+            drop(overlay);
+            if !collected.is_empty() {
+                sumex_core::patch::write_declared_outputs(workspace_root, &collected)?;
+            }
+            Ok(out)
+        } else {
+            self.local_runner
+                .execute_step_with_context(workspace_root, step, ctx)
+                .await
+        };
+        drop(permit);
+        res
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for HybridSpilloverRunner {
+    fn backend_name(&self) -> &'static str {
+        "hybrid_local_spillover"
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        if step_prefers_ephemeral_vm(step, &ctx.risk_level) {
+            if let Some(ref eph) = self.ephemeral_pool_b {
+                return eph
+                    .execute_step_with_context(workspace_root, step, ctx)
+                    .await;
+            }
+            if self.has_remote_capacity_path() {
+                return self
+                    .remote_pool_a
+                    .execute_step_with_context(workspace_root, step, ctx)
+                    .await;
+            }
+        }
+
+        let req_vcpus = u32::from(step.resources.vcpus)
+            .max(1)
+            .min(self.local_vcpu_capacity);
+
+        if let Some(permit) = self.local_scheduler.try_acquire_fast(req_vcpus) {
+            return self
+                .run_local_with_permit(workspace_root, step, ctx, permit)
+                .await;
+        }
+
+        if self.has_remote_capacity_path() {
+            return self
+                .remote_pool_a
+                .execute_step_with_context(workspace_root, step, ctx)
+                .await;
+        }
+
+        let permit = self.local_scheduler.acquire_queued(req_vcpus).await;
+        self.run_local_with_permit(workspace_root, step, ctx, permit)
+            .await
+    }
+}
