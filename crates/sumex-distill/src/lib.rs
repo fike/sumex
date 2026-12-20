@@ -1554,4 +1554,58 @@ pkg/other.go:7:3: syntax error\n";
         let bad_osc = format!("head\x1b]{}TAIL", "a".repeat(600));
         assert!(strip_ansi(&bad_osc).ends_with("TAIL"));
     }
+
+    #[test]
+    fn issue_206_snippet_and_cap_utf8_bytes_cover_all_boundaries() {
+        use crate::snippet::{cap_utf8_bytes, is_valid_snippet_rel_path};
+        assert_eq!(cap_utf8_bytes("abcdef", 5), "ab...");
+        assert_eq!(cap_utf8_bytes("abcdef", 3), "abc");
+        assert!(!is_valid_snippet_rel_path(""));
+        assert!(!is_valid_snippet_rel_path("a\0b"));
+        assert!(!is_valid_snippet_rel_path("../etc/passwd"));
+        assert!(!is_valid_snippet_rel_path("/etc/passwd"));
+        assert!(is_valid_snippet_rel_path("src/lib.rs"));
+        assert!(is_valid_snippet_rel_path("./src/lib.rs"));
+
+        let ws = tempfile::tempdir().unwrap();
+        let sample = ws.path().join("sample.txt");
+        std::fs::write(&sample, "line1\nline2\nline3\nline4\n").unwrap();
+
+        assert!(extract_snippet(Some(ws.path()), Some(""), Some(1)).is_none());
+        assert!(extract_snippet(Some(ws.path()), Some("a\0b"), Some(1)).is_none());
+        assert!(extract_snippet(Some(ws.path()), Some("sample.txt"), Some(0)).is_none());
+        assert!(extract_snippet(Some(ws.path()), Some("sample.txt"), Some(99)).is_none());
+
+        let ctx = extract_snippet(Some(ws.path()), Some("sample.txt"), Some(2)).unwrap();
+        assert_eq!(ctx.snippet, "   1 | line1\n   2 | line2\n   3 | line3");
+
+        for (file, body, expected_sym) in [
+            (
+                "a.rs",
+                "pub async fn serve() {\n  let x = 1;\n}\n",
+                "pub async fn serve()",
+            ),
+            (
+                "b.js",
+                "function run() {\n  return 1;\n}\n",
+                "function run()",
+            ),
+            (
+                "c.ts",
+                "export function go() {\n  return 1;\n}\n",
+                "export function go()",
+            ),
+            ("d.py", "async def task():\n  pass\n", "async def task()"),
+            ("e.py", "class Box:\n  pass\n", "class Box"),
+            ("f.go", "func main() {\n  return\n}\n", "func main()"),
+        ] {
+            std::fs::write(ws.path().join(file), body).unwrap();
+            let found = extract_snippet(Some(ws.path()), Some(file), Some(2)).unwrap();
+            assert_eq!(
+                found.enclosing_symbol.as_deref(),
+                Some(expected_sym),
+                "file={file}"
+            );
+        }
+    }
 }

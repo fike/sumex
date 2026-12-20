@@ -138,10 +138,10 @@ TRIVY_ARGS=(config --skip-check-update --skip-version-check --disable-telemetry 
 if [[ -n "$TRIVY_CACHE" ]]; then
   TRIVY_ARGS+=(--cache-dir "$TRIVY_CACHE")
 fi
-trivy "${TRIVY_ARGS[@]}" --skip-files deploy/docker/Dockerfile.tools deploy
+trivy "${TRIVY_ARGS[@]}" deploy
 trivy "${TRIVY_ARGS[@]}" "$RENDERED_DIR"
 
 echo "[7/7] Linting Dockerfiles with hadolint..."
-hadolint deploy/docker/Dockerfile.server deploy/docker/Dockerfile.worker
+hadolint deploy/docker/Dockerfile.server deploy/docker/Dockerfile.worker deploy/docker/Dockerfile.tools
 
 echo "All infrastructure, Helm, OPA/Rego, Trivy, and Hadolint gates passed."
