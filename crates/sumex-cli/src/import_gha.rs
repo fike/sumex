@@ -380,9 +380,13 @@ fn convert_github_actions_yaml_with_label(
 
 fn check_relative_symlink_containment(out_path: &Path) -> Result<()> {
     let cwd = std::env::current_dir().context("failed resolving current working directory")?;
-    let canon_cwd = std::fs::canonicalize(&cwd)
-        .with_context(|| format!("failed canonicalizing {}", cwd.display()))?;
-    let mut cur: PathBuf = cwd;
+    check_relative_symlink_containment_in(&cwd, out_path)
+}
+
+fn check_relative_symlink_containment_in(base: &Path, out_path: &Path) -> Result<()> {
+    let canon_base = std::fs::canonicalize(base)
+        .with_context(|| format!("failed canonicalizing {}", base.display()))?;
+    let mut cur: PathBuf = base.to_path_buf();
     let components: Vec<Component<'_>> = out_path.components().collect();
     let last_idx = components.len().saturating_sub(1);
     for (idx, comp) in components.iter().enumerate() {
@@ -399,10 +403,10 @@ fn check_relative_symlink_containment(out_path: &Path) -> Result<()> {
                         let canon_cur = std::fs::canonicalize(&cur).with_context(|| {
                             format!("refusing broken symlink at {}", cur.display())
                         })?;
-                        if !canon_cur.starts_with(&canon_cwd) {
+                        if !canon_cur.starts_with(&canon_base) {
                             anyhow::bail!(
                                 "refusing symlink escaping {}: {} -> {}",
-                                canon_cwd.display(),
+                                canon_base.display(),
                                 cur.display(),
                                 canon_cur.display()
                             );
@@ -828,6 +832,13 @@ fn detect_step_toolchain(script: &str) -> (bool, bool, &'static str) {
                     if flag == "--" {
                         idx += 1;
                         break;
+                    }
+                    if base == "env" && matches!(flag, "-u" | "--unset" | "-C" | "--chdir") {
+                        idx += 1;
+                        if idx < tokens.len() {
+                            idx += 1;
+                        }
+                        continue;
                     }
                     if flag.starts_with('-') || (base == "env" && is_env_assignment_token(flag)) {
                         idx += 1;
@@ -2054,6 +2065,143 @@ jobs:
         assert!(joined.contains("cyclic env reference(s)"), "{joined}");
         assert!(joined.contains("non-POSIX shell 'pwsh'"), "{joined}");
         assert!(joined.contains("non-POSIX shell 'cmd'"), "{joined}");
+    }
+
+    #[test]
+    fn covers_symlink_containment_timeouts_shell_wrappers_and_env_edge_cases() -> Result<()> {
+        let minimal_wf = r#"
+name: Minimal
+jobs:
+  check:
+    steps:
+      - name: Say ok
+        run: echo ok
+"#;
+        let (minimal_ts, minimal_count) = convert_github_actions_yaml(minimal_wf)?;
+        assert_eq!(minimal_count, 1);
+        assert!(minimal_ts.contains("definePipeline("), "{minimal_ts}");
+
+        let dir = tempfile::tempdir()?;
+        let dir_err = write_output_file(dir.path(), "ignored", true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(dir_err.contains("is a directory"), "{dir_err}");
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir()?;
+            let sub = dir.path().join("sub");
+            std::fs::create_dir_all(&sub)?;
+            check_relative_symlink_containment_in(dir.path(), Path::new("./sub/pipeline.ts"))?;
+
+            let file_target = dir.path().join("real.ts");
+            std::fs::write(&file_target, "// real\n")?;
+            std::os::unix::fs::symlink(&file_target, dir.path().join("link.ts"))?;
+            let link_err = check_relative_symlink_containment_in(dir.path(), Path::new("link.ts"))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                link_err.contains("refusing symlink at output path"),
+                "{link_err}"
+            );
+
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape"))?;
+            let escape_err =
+                check_relative_symlink_containment_in(dir.path(), Path::new("escape/pipeline.ts"))
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+            assert!(
+                escape_err.contains("refusing symlink escaping"),
+                "{escape_err}"
+            );
+
+            std::os::unix::fs::symlink(
+                dir.path().join("does-not-exist"),
+                dir.path().join("broken"),
+            )?;
+            let broken_err =
+                check_relative_symlink_containment_in(dir.path(), Path::new("broken/pipeline.ts"))
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+            assert!(
+                broken_err.contains("refusing broken symlink"),
+                "{broken_err}"
+            );
+        }
+
+        let wf = r#"
+name: Edge CI
+jobs:
+  edge:
+    strategy:
+      matrix:
+        ver: ["1.98"]
+    env:
+      MIXED: "sha=${{ github.sha }} key=${{ secrets.API_KEY }} ver=${MATRIX_VER:-} raw=${MATRIX_ bad=$`\"\\ tail=${{ unclosed"
+    steps:
+      - name: String timeout
+        timeout-minutes: "2.5"
+        run: echo ok
+      - name: Bad string timeout
+        timeout-minutes: "soon"
+        run: echo ok
+      - name: Zero timeout
+        timeout-minutes: 0
+        run: echo ok
+      - name: Min clamped timeout
+        timeout-minutes: 0.001
+        run: echo ok
+      - name: Bool timeout
+        timeout-minutes: true
+        run: echo ok
+      - name: Wrapped cargo
+        run: |
+          echo 'it # not comment' && echo "esc\"quoted\\ok" || echo fallback; printf x | cat # trailing comment
+          FOO=1 env -u BAR -- sudo time command exec cargo check
+      - name: Npx tsc
+        run: npx tsc --noEmit
+      - name: Pytest check
+        run: pytest -q
+"#;
+        let (ts, report) = convert_github_actions_yaml_report(wf)?;
+        let warnings = report.warnings.join("\n");
+        assert!(ts.contains("timeout_ms: 150000"), "{ts}");
+        assert!(ts.contains("timeout_ms: 600000"), "{ts}");
+        assert!(ts.contains("timeout_ms: 1000"), "{ts}");
+        assert!(
+            warnings.contains("non-numeric timeout-minutes 'soon'"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("invalid timeout-minutes '0'"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("clamped to minimum 1000 ms"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("unsupported timeout-minutes value"),
+            "{warnings}"
+        );
+        assert!(ts.contains("\"Cargo.toml\""), "{ts}");
+        assert!(ts.contains("distiller: \"cargo\""), "{ts}");
+        assert!(ts.contains("\"tsconfig.json\""), "{ts}");
+        assert!(ts.contains("distiller: \"pytest\""), "{ts}");
+        assert!(
+            ts.contains("env_allowlist: [\"API_KEY\",\"MATRIX_VER\"]"),
+            "{ts}"
+        );
+        assert!(ts.contains("${API_KEY:-}"), "{ts}");
+        assert!(ts.contains("${MATRIX_VER:-}"), "{ts}");
+        assert!(ts.contains("\\${{ github.sha }}"), "{ts}");
+        assert!(ts.contains("\\${{ unclosed"), "{ts}");
+        assert!(ts.contains("\\${MATRIX_ bad="), "{ts}");
+        Ok(())
     }
 
     mod proptest_import_gha {
