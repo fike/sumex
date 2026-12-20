@@ -25,7 +25,7 @@ fn comment_suppress_re() -> &'static Regex {
 fn fallback_assert_re() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(
-            r"(?:\b(?:debug_)?assert\w*\s*!|\bassert(?:\.\w+\s*\(|\s+[^;\n]+|\s*\()|\bexpect\(|\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
+            r"(?:\b(?:debug_)?assert\w*\s*!|\bassert(?:\.\w+\s*\(|\s+[^;\n]+|\s*\()|\bexpect\(|\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b|@(?:Test|ParameterizedTest|RepeatedTest)\b)",
         )
     });
     &RE
@@ -112,14 +112,8 @@ pub(super) fn count_ast_for_snippet(lang: AstLanguage, text: &str) -> Option<Tes
     if trimmed.is_empty() {
         return Some(TestIntegrityCounts::default());
     }
-    if lang == AstLanguage::Rust && trimmed.starts_with('#') && trimmed.ends_with(']') {
+    if lang == AstLanguage::Rust {
         let wrapped = format!("{text}\nfn __sumex_attr_target() {{}}\n");
-        if let Some(counts) = count_test_integrity_strict(lang, &wrapped) {
-            return Some(counts);
-        }
-    }
-    if lang == AstLanguage::Java && trimmed.starts_with('@') {
-        let wrapped = format!("class __SumexHunk {{\n{text}\nvoid __m() {{}}\n}}\n");
         if let Some(counts) = count_test_integrity_strict(lang, &wrapped) {
             return Some(counts);
         }
@@ -141,14 +135,16 @@ pub(super) fn count_ast_for_snippet(lang: AstLanguage, text: &str) -> Option<Tes
             if let Some(counts) = count_test_integrity_strict(lang, &as_class) {
                 return Some(counts);
             }
+            let as_attr = format!("class __SumexHunk {{\n{text}\nvoid __m() {{}}\n}}\n");
+            if let Some(counts) = count_test_integrity_strict(lang, &as_attr) {
+                return Some(counts);
+            }
             let as_method = format!("class __SumexHunk {{ void __m() {{\n{text}\n}} }}\n");
             count_test_integrity_strict(lang, &as_method)
         }
         AstLanguage::Python => {
             let dedented = dedent_python(text);
-            if dedented != text
-                && let Some(counts) = count_test_integrity_strict(lang, &dedented)
-            {
+            if let Some(counts) = count_test_integrity_strict(lang, &dedented) {
                 return Some(counts);
             }
             if dedented.trim_start().starts_with('@') {

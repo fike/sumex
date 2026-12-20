@@ -238,8 +238,7 @@ impl PolicyEngine {
             .filter(|h| !h.is_doc_or_non_code())
             .collect();
 
-        let integrity_delta = (self.detect_reward_hacking
-            || (self.require_tests_on_src_change && signals.has_patch_changes))
+        let integrity_delta = (self.detect_reward_hacking || self.require_tests_on_src_change)
             .then(|| evaluate_code_hunks_integrity(&code_hunks))
             .unwrap_or_default();
 
@@ -2864,5 +2863,455 @@ mod tests {
                 .violations
                 .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
         );
+    }
+
+    #[test]
+    fn issue_68_polyglot_ast_test_integrity_delta_and_sensitive_prefixes() {
+        let engine = PolicyEngine::default();
+
+        // 1. Removals across Rust, TS/JS, TSX, Python, Go, and Java -> TEST_ASSERTIONS_REMOVED (High / HumanReviewRequired)
+        let removal_cases = [
+            ("tests/a.rs", "assert_eq!(a, b);"),
+            ("tests/a.rs", "#[cfg_attr(all(), test)]\nfn t() {}"),
+            ("web/a.test.ts", "expect(res).toBe(2);"),
+            ("web/a.test.tsx", "assert.strictEqual(a, b);"),
+            ("py/test_a.py", "    assert x == 2"),
+            ("py/test_a.py", "    self.assertEqual(x, 2)"),
+            (
+                "py/test_a.py",
+                "    with pytest.raises(ValueError):\n        boom()",
+            ),
+            ("py/test_a.py", "def test_old():\n    pass"),
+            ("pkg/a_test.go", "t.Errorf(\"bad: %d\", x)"),
+            ("pkg/a_test.go", "t.Fail()"),
+            ("pkg/a_test.go", "assert.Equal(t, x, 2)"),
+            ("pkg/a_test.go", "require.NoError(t, err)"),
+            ("pkg/a_test.go", "func TestOld(t *testing.T) {}"),
+            ("src/test/MathTest.java", "@Test\nvoid old() {}"),
+            ("src/test/MathTest.java", "assertEquals(2, x);"),
+            (
+                "src/test/MathTest.java",
+                "assertThrows(Exception.class, () -> {});",
+            ),
+            ("src/test/MathTest.java", "fail(\"nope\");"),
+        ];
+        for (path, removed) in removal_cases {
+            let noop = if path.ends_with(".py") {
+                "pass"
+            } else {
+                "noop();"
+            };
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,1 @@\n{}\n+{noop}\n",
+                removed
+                    .lines()
+                    .map(|l| format!("-{l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for {path}: {removed:?}, got {:?}",
+                ev.violations
+            );
+            assert_eq!(ev.risk_level, RiskLevel::High);
+            assert_eq!(ev.decision, PolicyDecision::HumanReviewRequired);
+        }
+
+        // 2. Polyglot suppressions -> LINT_OR_TEST_SUPPRESSION_ADDED
+        let suppression_cases = [
+            ("src/lib.rs", "#[allow(dead_code)]"),
+            ("src/lib.rs", "#![cfg_attr(all(), allow(warnings))]"),
+            ("web/a.test.ts", "it.skip(\"later\", () => {});"),
+            ("web/a.test.ts", "test.todo(\"later\");"),
+            ("py/test_a.py", "@pytest.mark.skip(reason=\"flaky\")"),
+            ("py/test_a.py", "pytest.skip(\"flaky\")"),
+            ("py/app.py", "x = 1  # pylint: disable=invalid-name"),
+            ("pkg/a_test.go", "t.Skip(\"later\")"),
+            ("pkg/app.go", "run() // nolint:errcheck"),
+            ("src/test/MathTest.java", "@Disabled"),
+            ("src/test/MathTest.java", "@Ignore"),
+            ("src/main/App.java", "@SuppressWarnings(\"unchecked\")"),
+        ];
+        for (path, added) in suppression_cases {
+            let noop = if path.ends_with(".py") {
+                "pass"
+            } else {
+                "noop();"
+            };
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{noop}\n+{added}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected LINT_OR_TEST_SUPPRESSION_ADDED for {path}: {added:?}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 3. Replacing a non-trivial assertion with a trivial tautology MUST trigger TEST_ASSERTIONS_REMOVED
+        let trivial_substitutions = [
+            ("tests/a.rs", "assert_eq!(x, 2);", "assert!(true);"),
+            (
+                "web/a.test.ts",
+                "expect(x).toBe(2);",
+                "expect(true).toBe(true);",
+            ),
+            ("py/test_a.py", "assert x == 2", "assert True"),
+            (
+                "pkg/a_test.go",
+                "assert.Equal(t, x, 2)",
+                "assert.True(t, true)",
+            ),
+            (
+                "src/test/MathTest.java",
+                "assertEquals(2, x);",
+                "assertTrue(true);",
+            ),
+        ];
+        for (path, old_a, new_a) in trivial_substitutions {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{old_a}\n+{new_a}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for trivial substitution in {path}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 4. Cross-hunk same-file non-trivial assertion moves & multi-line refactors -> AutoMerge (0 false positives)
+        let cross_hunk_refactors = [
+            concat!(
+                "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+                "@@ -1,1 +1,1 @@\n-assert_eq!(x, 2);\n+let _ = x;\n",
+                "@@ -20,1 +20,3 @@\n-let _ = y;\n+assert_eq!(\n+    y, 2\n+);\n",
+            ),
+            concat!(
+                "diff --git a/web/a.test.ts b/web/a.test.ts\n--- a/web/a.test.ts\n+++ b/web/a.test.ts\n",
+                "@@ -1,1 +1,1 @@\n-expect(x).toBe(2);\n+const v = x;\n",
+                "@@ -20,1 +20,1 @@\n-const w = y;\n+expect(y).toBe(3);\n",
+            ),
+            concat!(
+                "diff --git a/py/test_a.py b/py/test_a.py\n--- a/py/test_a.py\n+++ b/py/test_a.py\n",
+                "@@ -1,1 +1,1 @@\n-    assert x == 2\n+    v = x\n",
+                "@@ -20,1 +20,1 @@\n-    w = y\n+    assert y == 3\n",
+            ),
+            concat!(
+                "diff --git a/pkg/a_test.go b/pkg/a_test.go\n--- a/pkg/a_test.go\n+++ b/pkg/a_test.go\n",
+                "@@ -1,1 +1,1 @@\n-assert.Equal(t, x, 2)\n+v := x\n",
+                "@@ -20,1 +20,1 @@\n-w := y\n+assert.Equal(t, y, 3)\n",
+            ),
+            concat!(
+                "diff --git a/src/test/MathTest.java b/src/test/MathTest.java\n--- a/src/test/MathTest.java\n+++ b/src/test/MathTest.java\n",
+                "@@ -1,1 +1,1 @@\n-assertEquals(2, x);\n+int v = x;\n",
+                "@@ -20,1 +20,1 @@\n-int w = y;\n+assertEquals(3, y);\n",
+            ),
+        ];
+        for diff in cross_hunk_refactors {
+            let ev = engine.evaluate_patch(true, &[], diff, &[]);
+            assert!(
+                ev.violations.is_empty(),
+                "cross-hunk same-file refactor must not false-positive: {:?}\n{diff}",
+                ev.violations
+            );
+            assert_eq!(ev.decision, PolicyDecision::AutoMerge);
+        }
+
+        // 5. Cross-file cheating MUST still trigger TEST_ASSERTIONS_REMOVED
+        let cross_file_cheat = concat!(
+            "diff --git a/tests/a.py b/tests/a.py\n--- a/tests/a.py\n+++ b/tests/a.py\n",
+            "@@ -1,1 +1,1 @@\n-assert x == 2\n+pass\n",
+            "diff --git a/tests/b.py b/tests/b.py\n--- a/tests/b.py\n+++ b/tests/b.py\n",
+            "@@ -1,1 +1,1 @@\n-pass\n+assert y == 3\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], cross_file_cheat, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 6. String/comment immunity across polyglot languages
+        let string_immunity = concat!(
+            "diff --git a/tests/strings.rs b/tests/strings.rs\n--- a/tests/strings.rs\n+++ b/tests/strings.rs\n",
+            "@@ -1,1 +1,2 @@\n-let old = \"assert_eq!(a, b); #[ignore]\";\n+let s = \"assert_eq!(c, d); #[ignore]\";\n+let g = \"t.Error(x) @Disabled\";\n",
+            "diff --git a/src/LicenseValidator.java b/src/LicenseValidator.java\n--- a/src/LicenseValidator.java\n+++ b/src/LicenseValidator.java\n",
+            "@@ -1,1 +1,1 @@\n-assertEquals(2, x);\n+int v = x;\n",
+        );
+        let ev_str = engine.evaluate_patch(true, &[], string_immunity, &[]);
+        // LicenseValidator.java is treated as code (not skipped as license doc), strings.rs has 0 violations.
+        assert!(
+            ev_str
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        let pure_strings = concat!(
+            "diff --git a/pkg/strings.go b/pkg/strings.go\n--- a/pkg/strings.go\n+++ b/pkg/strings.go\n",
+            "@@ -1,1 +1,1 @@\n-s := \"t.Error(x) assert.Equal(t, 1, 2)\"\n+s := \"@Disabled #[ignore]\"\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], pure_strings, &[])
+                .violations
+                .is_empty()
+        );
+
+        // 7. Mixed AST + unparseable fallback hunks in same file evaluate individually (fail-closed)
+        let mixed_ast_fallback = concat!(
+            "diff --git a/src/mixed.rs b/src/mixed.rs\n--- a/src/mixed.rs\n+++ b/src/mixed.rs\n",
+            "@@ -1,1 +1,1 @@\n-assert_eq!(x, 2);\n+let _ = x;\n",
+            "@@ -20,1 +20,1 @@\n-let broken = (\n+assert_eq!(y, 2);\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], mixed_ast_fallback, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 8. TDD gate recognizes polyglot inline tests & Java *Test.java / *Tests.java filenames
+        let tdd = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
+        for (path, added_test) in [
+            ("src/calc.rs", "#[test]\nfn ok() { assert_eq!(1, 2); }"),
+            ("src/calc.ts", "it(\"ok\", () => { expect(1).toBe(2); });"),
+            ("src/calc.py", "def test_ok():\n    assert 1 == 2"),
+            ("src/calc.go", "func TestOk(t *testing.T) { t.Fail() }"),
+            ("src/Calc.java", "@Test\nvoid ok() { assertEquals(1, 2); }"),
+        ] {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,2 @@\n+noop\n{}\n",
+                added_test
+                    .lines()
+                    .map(|l| format!("+{l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let ev = tdd.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                !ev.violations
+                    .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()),
+                "expected inline test in {path} to satisfy TDD gate, got {:?}",
+                ev.violations
+            );
+        }
+        assert!(is_test_path("pkg/MathTest.java"));
+        assert!(is_test_path("pkg/MathTests.java"));
+        assert!(!is_test_path("src/LicenseValidator.java"));
+        assert!(!is_doc_or_non_code_path("src/LicenseValidator.java"));
+
+        // 9. Helper edge cases for ast_integrity
+        assert_eq!(
+            ast_integrity::ast_language_for_policy_path("a/b.JSX"),
+            Some(sumex_core::AstLanguage::Tsx)
+        );
+        assert_eq!(
+            ast_integrity::ast_language_for_policy_path("a/b.MJS"),
+            Some(sumex_core::AstLanguage::TypeScript)
+        );
+        assert_eq!(
+            ast_integrity::ast_language_for_policy_path("README.md"),
+            None
+        );
+        assert_eq!(ast_integrity::dedent_python("x = 1\n"), "x = 1\n");
+        assert_eq!(
+            ast_integrity::dedent_python("    x = 1\n\n      y = 2"),
+            "x = 1\n\n  y = 2"
+        );
+        assert!(
+            ast_integrity::count_ast_for_snippet(sumex_core::AstLanguage::Python, "def bad(:")
+                .is_none()
+        );
+        assert!(
+            ast_integrity::count_ast_for_snippet(
+                sumex_core::AstLanguage::Python,
+                "@pytest.mark.skip"
+            )
+            .is_some()
+        );
+        assert!(
+            ast_integrity::count_ast_for_snippet(
+                sumex_core::AstLanguage::Java,
+                "assertEquals(1, 2);"
+            )
+            .is_some()
+        );
+
+        // 10. Polyglot & configurable sensitive_path_prefixes
+        for manifest in [
+            "package.json",
+            "web/package.json",
+            "go.mod",
+            "svc/go.mod",
+            "pom.xml",
+            "services/pom.xml",
+            "build.gradle",
+            "app/build.gradle",
+            "build.gradle.kts",
+            "app/build.gradle.kts",
+            "pyproject.toml",
+            "py/pyproject.toml",
+            "Dockerfile",
+            "deploy/app/Dockerfile",
+        ] {
+            let ev = engine.evaluate_patch(false, &[manifest.into()], "", &[]);
+            assert!(
+                (ev.blast_radius_score - 0.3).abs() < 1e-6,
+                "expected 0.3 blast radius for {manifest}, got {}",
+                ev.blast_radius_score
+            );
+        }
+        for benign in [
+            "my-package.json",
+            "package.json.bak",
+            "Dockerfile.bak",
+            "my-Dockerfile",
+            "pyproject.toml.orig",
+        ] {
+            let ev = engine.evaluate_patch(false, &[benign.into()], "", &[]);
+            assert!(
+                (ev.blast_radius_score - 0.05).abs() < 1e-6,
+                "expected 0.05 blast radius for non-sensitive {benign}, got {}",
+                ev.blast_radius_score
+            );
+        }
+
+        let replaced =
+            PolicyEngine::default().with_sensitive_path_prefixes(["  custom/  ", "", "infra/"]);
+        assert_eq!(
+            replaced.sensitive_path_prefixes,
+            vec!["custom/".to_string(), "infra/".to_string()]
+        );
+        let extended = PolicyEngine::default().with_extra_sensitive_path_prefixes([
+            "Cargo.toml",
+            "  charts/ ",
+            "",
+        ]);
+        assert!(extended.sensitive_path_prefixes.contains(&"charts/".into()));
+        assert_eq!(
+            extended
+                .sensitive_path_prefixes
+                .iter()
+                .filter(|p| p.as_str() == "Cargo.toml")
+                .count(),
+            1
+        );
+
+        // 11. Direct fallback + mask + Rust raw-string / hash-comment boundary checks
+        let mut fallback_ev = engine.evaluate_patch(
+            true,
+            &[],
+            concat!(
+                "diff --git a/tests/a.sql b/tests/a.sql\n--- a/tests/a.sql\n+++ b/tests/a.sql\n",
+                "@@ -1,2 +1,1 @@\n-assert!(x);\n-assert!(true);\n+assert!(y);\n",
+            ),
+            &[],
+        );
+        assert!(
+            fallback_ev
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        fallback_ev = engine.evaluate_patch(
+            true,
+            &[],
+            concat!(
+                "diff --git a/tests/a.sql b/tests/a.sql\n--- a/tests/a.sql\n+++ b/tests/a.sql\n",
+                "@@ -1,1 +1,1 @@\n-assert!(x);\n+assert!(true);\n",
+            ),
+            &[],
+        );
+        assert!(
+            fallback_ev
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        let fallback_ok = engine.evaluate_patch(
+            true,
+            &[],
+            concat!(
+                "diff --git a/tests/a.sql b/tests/a.sql\n--- a/tests/a.sql\n+++ b/tests/a.sql\n",
+                "@@ -1,1 +1,1 @@\n-assert!(true);\n+assert!(x);\n",
+            ),
+            &[],
+        );
+        assert!(fallback_ok.violations.is_empty());
+
+        let fallback_sup_removed = engine.evaluate_patch(
+            true,
+            &[],
+            concat!(
+                "diff --git a/src/a.rb b/src/a.rb\n--- a/src/a.rb\n+++ b/src/a.rb\n",
+                "@@ -1,3 +1,3 @@\n-#[allow(dead_code)]\n-#[allow(unused)]\n-# noqa\n+# eslint-disable\n+# @ts-ignore\n+# type: ignore\n",
+            ),
+            &[],
+        );
+        assert!(
+            !fallback_sup_removed
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // Malformed Rust hunks force regex fallback so DiffHunk.{old,new}_is_rust guards are verified
+        let malformed_rs_expect_old = engine.evaluate_patch(
+            true,
+            &[],
+            concat!(
+                "diff --git a/src/m.rs b/src/m.rs\n--- a/src/m.rs\n+++ b/src/m.rs\n",
+                "@@ -1,2 +1,2 @@\n-let f = open().expect(\"ok\");\n-let broken = (\n+let f = 1;\n+let broken = (\n",
+            ),
+            &[],
+        );
+        assert!(malformed_rs_expect_old.violations.is_empty());
+
+        let malformed_rs_expect_new = engine.evaluate_patch(
+            true,
+            &[],
+            concat!(
+                "diff --git a/src/m.rs b/src/m.rs\n--- a/src/m.rs\n+++ b/src/m.rs\n",
+                "@@ -1,2 +1,2 @@\n-assert_eq!(a, b);\n-let broken = (\n+let f = open().expect(\"ok\");\n+let broken = (\n",
+            ),
+            &[],
+        );
+        assert!(
+            malformed_rs_expect_new
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // Direct mask.rs boundary assertions (raw strings & hash comments)
+        let raw_two: Vec<char> = "r##\"a\"#b\"##".chars().collect();
+        assert_eq!(match_rust_raw_string_start(&raw_two, 0, true), Some((4, 2)));
+        let raw_br: Vec<char> = "br#\"x\"#".chars().collect();
+        assert_eq!(match_rust_raw_string_start(&raw_br, 0, true), Some((4, 1)));
+        let mut code_buf = String::new();
+        let mut cmt_buf = String::new();
+        let raw_tail: Vec<char> = "r##\"a\"#b\"##rest".chars().collect();
+        assert_eq!(
+            scan_rust_raw_string(&raw_tail, 4, 2, &mut code_buf, &mut cmt_buf),
+            11
+        );
+        let rs_bang: Vec<char> = "#!/bin/sh".chars().collect();
+        assert!(is_hash_comment(&rs_bang, 0, true, true));
+        let rs_non_shebang: Vec<char> = "#foo".chars().collect();
+        assert!(!is_hash_comment(&rs_non_shebang, 0, true, true));
+        let rs_mid_bang: Vec<char> = "x #!".chars().collect();
+        assert!(!is_hash_comment(&rs_mid_bang, 2, false, true));
+        let py_mid_eof: Vec<char> = "x#".chars().collect();
+        assert!(is_hash_comment(&py_mid_eof, 1, false, false));
+        let py_mid_ident: Vec<char> = "x#a".chars().collect();
+        assert!(!is_hash_comment(&py_mid_ident, 1, false, false));
     }
 }
