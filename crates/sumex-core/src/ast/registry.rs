@@ -391,7 +391,7 @@ pub fn find_enclosing_symbol_with_pack(
     source: &str,
     line_1based: usize,
 ) -> Option<EnclosingSymbol> {
-    if line_1based == 0 || source.len() > super::MAX_AST_SOURCE_BYTES {
+    if source.len() > super::MAX_AST_SOURCE_BYTES {
         return None;
     }
     let mut parser = Parser::new();
@@ -1413,24 +1413,18 @@ func TestCalc(t *testing.T) {
         return inner()
 "#;
         let py_pack = reg.get_by_name("python").unwrap();
-        assert_eq!(
-            find_enclosing_symbol_with_pack(py_pack, py_nested, 1)
-                .unwrap()
-                .name,
-            "Outer"
-        );
-        assert_eq!(
-            find_enclosing_symbol_with_pack(py_pack, py_nested, 11)
-                .unwrap()
-                .name,
-            "inner"
-        );
-        assert_eq!(
-            find_enclosing_symbol_with_pack(py_pack, py_nested, 12)
-                .unwrap()
-                .name,
-            "gen"
-        );
+        let outer_sym = find_enclosing_symbol_with_pack(py_pack, py_nested, 1).unwrap();
+        assert_eq!(outer_sym.name, "Outer");
+        assert_eq!(outer_sym.start_line, 1);
+        assert_eq!(outer_sym.end_line, 12);
+        let inner_sym = find_enclosing_symbol_with_pack(py_pack, py_nested, 11).unwrap();
+        assert_eq!(inner_sym.name, "inner");
+        assert_eq!(inner_sym.start_line, 10);
+        assert_eq!(inner_sym.end_line, 11);
+        let gen_sym = find_enclosing_symbol_with_pack(py_pack, py_nested, 12).unwrap();
+        assert_eq!(gen_sym.name, "gen");
+        assert_eq!(gen_sym.start_line, 9);
+        assert_eq!(gen_sym.end_line, 12);
         assert!(find_enclosing_symbol_with_pack(py_pack, py_nested, 0).is_none());
         assert!(find_enclosing_symbol_with_pack(py_pack, py_nested, 999).is_none());
         let exact_ast = " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES);
@@ -1476,7 +1470,7 @@ func TestCalc(t *testing.T) {
 
         // Python imports, class headers, private class excluded, decorators, dunder vs _priv, public/private fields,
         // nested yield does NOT mark outer as <generator>, __getattr__, dynamic __all__, public vs _private constant
-        let py_dec_a = "import os\n@cls_deco\nclass Svc:\n    version: str = \"1\"\n    _hidden_field = 1\n    def __init__(self):\n        pass\n    @staticmethod\n    def run(x: int) -> int:\n        return x\n    def _priv(self) -> int:\n        return 0\nclass _Secret:\n    pass\n@deco\ndef api(x: int) -> int:\n    def inner():\n        yield 1\n    return x\nPUB = 1\n_PRIV = 1\n";
+        let py_dec_a = "import os\n@cls_deco\nclass Svc:\n    version: str = \"1\"\n    _hidden_field = 1\n    def __init__(self):\n        pass\n    @staticmethod\n    def run(x: int) -> int:\n        return x\n    def _priv(self) -> int:\n        return 0\n    def __mangled(self) -> int:\n        return 0\n    def _trailing__(self) -> int:\n        return 0\nclass _Secret:\n    pass\n@deco\ndef api(x: int) -> int:\n    def inner():\n        yield 1\n    return x\nPUB = 1\n_PRIV = 1\n";
         let py_dec_b = py_dec_a
             .replace("return x\n", "return x + 0\n")
             .replace("yield 1", "yield 2")
@@ -1491,6 +1485,8 @@ func TestCalc(t *testing.T) {
         assert!(py_dec_sigs.contains("def __init__(self):"));
         assert!(py_dec_sigs.contains("@staticmethod def run(x: int) -> int:"));
         assert!(!py_dec_sigs.contains("def _priv("));
+        assert!(!py_dec_sigs.contains("def __mangled("));
+        assert!(!py_dec_sigs.contains("def _trailing__("));
         assert!(!py_dec_sigs.contains("_Secret"));
         assert!(py_dec_sigs.contains("@deco"));
         assert!(!py_dec_sigs.contains("<generator>"));

@@ -109,15 +109,12 @@ fn write_grammar_atomic(
     let Some(grammars_dir) = open_grammars_dir(toolchains_dir, true)? else {
         return Ok(());
     };
-    match grammars_dir.symlink_metadata(filename) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(AstRegistryError::PathViolation(format!(
-                "refusing symlink at grammar path '{filename}'"
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(AstRegistryError::Io(e)),
+    if let Ok(meta) = grammars_dir.symlink_metadata(filename)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AstRegistryError::PathViolation(format!(
+            "refusing symlink at grammar path '{filename}'"
+        )));
     }
     let tmp_name = format!("{filename}.{}.tmp", std::process::id());
     let mut opts = OpenOptions::new();
