@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::endpoint::{
-    DEFAULT_EXECUTE_RPC_OVERHEAD, MAX_GRPC_MESSAGE_BYTES, compute_execute_rpc_timeout,
-    configure_grpc_endpoint_with_tls, format_grpc_endpoint, validate_k8s_api_url,
-    validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+    DEFAULT_EXECUTE_RPC_OVERHEAD, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_GRPC_MESSAGE_BYTES,
+    compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls, format_grpc_endpoint,
+    validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
 use super::manifest::{build_workspace_manifest, write_back_outputs};
 use super::registry::WorkerRegistry;
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use sumex_core::StepSpec;
 use sumex_core::cas::unix_now_ms;
 use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::transport::{Channel, ClientTlsConfig};
 use tracing::{debug, warn};
 use ulid::Ulid;
@@ -351,6 +352,7 @@ pub(super) struct SandboxClaimGuard {
     pub(super) claim_name: String,
     pub(super) armed: bool,
     pub(super) cleanup_tasks: Option<ClaimCleanupTaskList>,
+    pub(super) permit: Option<OwnedSemaphorePermit>,
 }
 
 impl SandboxClaimGuard {
@@ -367,11 +369,17 @@ impl SandboxClaimGuard {
             claim_name,
             armed: true,
             cleanup_tasks: None,
+            permit: None,
         }
     }
 
     pub(super) fn with_cleanup_tasks(mut self, tasks: ClaimCleanupTaskList) -> Self {
         self.cleanup_tasks = Some(tasks);
+        self
+    }
+
+    pub(super) fn with_permit(mut self, permit: OwnedSemaphorePermit) -> Self {
+        self.permit = Some(permit);
         self
     }
 
@@ -385,6 +393,7 @@ impl SandboxClaimGuard {
         }
         // Keep armed=true while the awaited DELETE runs so if cleanup itself is cancelled
         // mid-flight, Drop still spawns a best-effort detached DELETE task.
+        // self.permit also remains held until DELETE completes (or moves into the Drop task).
         let _ = delete_claim_request(&self.client, &self.url, &self.tokens, &self.claim_name).await;
         self.armed = false;
     }
@@ -400,9 +409,11 @@ impl Drop for SandboxClaimGuard {
         let url = self.url.clone();
         let tokens = self.tokens.clone();
         let claim_name = self.claim_name.clone();
+        let permit = self.permit.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let join = handle.spawn(async move {
+                    let _permit = permit;
                     let _ = delete_claim_request(&client, &url, &tokens, &claim_name).await;
                 });
                 if let Some(tasks) = self.cleanup_tasks.clone() {
@@ -439,6 +450,9 @@ pub struct K8sSandboxPoolRunner {
     pub(super) owner_id: String,
     pub(super) claim_ttl_secs: u64,
     pub(super) cleanup_tasks: ClaimCleanupTaskList,
+    pub(super) max_concurrent_claims: usize,
+    pub(super) claim_semaphore: Arc<Semaphore>,
+    pub(super) shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl K8sSandboxPoolRunner {
@@ -472,7 +486,48 @@ impl K8sSandboxPoolRunner {
             owner_id,
             claim_ttl_secs: DEFAULT_K8S_CLAIM_TTL_SECS,
             cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            max_concurrent_claims: DEFAULT_K8S_MAX_CONCURRENT_CLAIMS,
+            claim_semaphore: Arc::new(Semaphore::new(DEFAULT_K8S_MAX_CONCURRENT_CLAIMS)),
+            shutdown_rx: None,
         })
+    }
+
+    pub fn with_max_concurrent_claims(mut self, max_claims: usize) -> Self {
+        let cap = max_claims.max(1);
+        self.max_concurrent_claims = cap;
+        self.claim_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    pub fn max_concurrent_claims(&self) -> usize {
+        self.max_concurrent_claims
+    }
+
+    pub fn with_shutdown(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown_rx = Some(shutdown_rx);
+        self
+    }
+
+    pub(super) async fn acquire_claim_permit(&self) -> Result<OwnedSemaphorePermit, RunnerError> {
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(RunnerError::Remote(
+                "server shutting down before acquiring Kubernetes SandboxClaim slot".into(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
+                Err(RunnerError::Remote(
+                    "server shutting down while waiting for Kubernetes SandboxClaim slot".into(),
+                ))
+            }
+            permit = Arc::clone(&self.claim_semaphore).acquire_owned() => {
+                permit.map_err(|_| {
+                    RunnerError::Remote("Kubernetes SandboxClaim concurrency limiter closed".into())
+                })
+            }
+        }
     }
 
     pub fn with_owner_id(mut self, owner_id: impl Into<String>) -> Result<Self> {
@@ -703,9 +758,15 @@ impl K8sSandboxPoolRunner {
         &self,
         claim_name: &str,
     ) -> Result<(String, String), RunnerError> {
+        let mut shutdown_rx = self.shutdown_rx.clone();
         let deadline = Instant::now() + self.cfg.claim_timeout;
         let mut backoff = CLAIM_POLL_INITIAL_BACKOFF;
         loop {
+            if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(RunnerError::Remote(format!(
+                    "server shutting down while polling SandboxClaim {claim_name}"
+                )));
+            }
             let url = self.claim_item_url(claim_name);
             let resp = send_k8s_auth_request(&self.tokens, claim_name, |tok| {
                 self.client.get(&url).bearer_auth(tok)
@@ -798,7 +859,15 @@ impl K8sSandboxPoolRunner {
                 )));
             }
             let sleep_for = retry_after.unwrap_or(backoff).min(deadline - now);
-            tokio::time::sleep(sleep_for).await;
+            tokio::select! {
+                biased;
+                () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
+                    return Err(RunnerError::Remote(format!(
+                        "server shutting down while polling SandboxClaim {claim_name}"
+                    )));
+                }
+                () = tokio::time::sleep(sleep_for) => {}
+            }
             backoff = backoff.saturating_mul(2).min(CLAIM_POLL_MAX_BACKOFF);
         }
     }
@@ -878,10 +947,16 @@ impl K8sSandboxPoolRunner {
             self.cfg.worker_port,
             self.grpc_client_tls.is_some(),
         );
+        let mut shutdown_rx = self.shutdown_rx.clone();
         let deadline = Instant::now() + self.cfg.claim_timeout;
         let mut backoff = Duration::from_millis(25);
         let mut last_err;
         loop {
+            if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(RunnerError::Remote(format!(
+                    "server shutting down while connecting ephemeral Kata pod worker {endpoint}"
+                )));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let connect_timeout =
                 Duration::from_secs(3).min(remaining.max(Duration::from_millis(100)));
@@ -909,7 +984,15 @@ impl K8sSandboxPoolRunner {
                         break;
                     }
                     let sleep_for = backoff.min(deadline.saturating_duration_since(now));
-                    tokio::time::sleep(sleep_for).await;
+                    tokio::select! {
+                        biased;
+                        () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
+                            return Err(RunnerError::Remote(format!(
+                                "server shutting down while connecting ephemeral Kata pod worker {endpoint}"
+                            )));
+                        }
+                        () = tokio::time::sleep(sleep_for) => {}
+                    }
                     backoff = backoff.saturating_mul(2).min(Duration::from_secs(1));
                 }
             }
@@ -941,6 +1024,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        let claim_permit = self.acquire_claim_permit().await?;
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard =
@@ -958,7 +1042,8 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             self.tokens.clone(),
             claim_name.clone(),
         )
-        .with_cleanup_tasks(self.cleanup_tasks.clone());
+        .with_cleanup_tasks(self.cleanup_tasks.clone())
+        .with_permit(claim_permit);
         if let Err(err) = self
             .create_claim_guarded(&claim_name, &mut claim_guard)
             .await
