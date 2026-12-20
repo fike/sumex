@@ -238,9 +238,11 @@ impl PolicyEngine {
             .filter(|h| !h.is_doc_or_non_code())
             .collect();
 
-        let integrity_delta = (self.detect_reward_hacking || self.require_tests_on_src_change)
-            .then(|| evaluate_code_hunks_integrity(&code_hunks))
-            .unwrap_or_default();
+        let integrity_delta = if self.detect_reward_hacking || self.require_tests_on_src_change {
+            evaluate_code_hunks_integrity(&code_hunks)
+        } else {
+            Default::default()
+        };
 
         // 3. Test Integrity Delta (anti-Reward Hacking, polyglot AST net-delta + regex fallback)
         if self.detect_reward_hacking {
