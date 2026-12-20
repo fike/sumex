@@ -770,6 +770,13 @@ async fn main() -> Result<()> {
         );
     }
     let args = Args::parse();
+    run_server_with_shutdown(args, None).await
+}
+
+async fn run_server_with_shutdown(
+    args: Args,
+    external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
     let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
     let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
@@ -1072,7 +1079,11 @@ async fn main() -> Result<()> {
     let mut grpc_shutdown = shutdown_rx.clone();
     let mut http_shutdown = shutdown_rx;
     tokio::spawn(async move {
-        shutdown_signal().await;
+        if let Some(mut ext_rx) = external_shutdown {
+            let _ = ext_rx.wait_for(|&s| s).await;
+        } else {
+            shutdown_signal().await;
+        }
         info!("shutdown signal received; stopping gRPC and HTTP listeners gracefully");
         let _ = shutdown_tx.send(true);
     });
@@ -1817,5 +1828,192 @@ mod tests {
 
         let empty_args = Args::parse_from(["sumex-server"]);
         assert!(build_optional_eval_client(&empty_args).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_206_main_startup_and_graceful_shutdown_across_local_cluster_and_hybrid_runners()
+    {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        let reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reaped_route = Arc::clone(&reaped);
+        let k8s_app = Router::new().route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/default/sandboxclaims",
+            get(move || {
+                reaped_route.store(true, std::sync::atomic::Ordering::SeqCst);
+                async move { Json(json!({ "items": [] })) }
+            }),
+        );
+        let k8s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+
+        // 1. --runner local
+        let local_dir = tempfile::tempdir().unwrap();
+        let mut local_args = Args::parse_from([
+            "sumex-server",
+            "--grpc-addr",
+            "127.0.0.1:0",
+            "--http-addr",
+            "127.0.0.1:0",
+            "--runner",
+            "local",
+            "--gc-interval-secs",
+            "0",
+            "--scheduler-tick-secs",
+            "0",
+        ]);
+        local_args.data_dir = local_dir.path().to_path_buf();
+        local_args.repo_root = Some(local_dir.path().to_path_buf());
+        let (tx1, rx1) = tokio::sync::watch::channel(false);
+        let h1 = tokio::spawn(run_server_with_shutdown(local_args, Some(rx1)));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tx1.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), h1)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // 2. --runner hybrid --hybrid-local-backend local
+        let hybrid_dir = tempfile::tempdir().unwrap();
+        let mut hybrid_args = Args::parse_from([
+            "sumex-server",
+            "--grpc-addr",
+            "127.0.0.1:0",
+            "--http-addr",
+            "127.0.0.1:0",
+            "--runner",
+            "hybrid",
+            "--hybrid-local-backend",
+            "local",
+            "--gc-interval-secs",
+            "0",
+            "--scheduler-tick-secs",
+            "0",
+        ]);
+        hybrid_args.data_dir = hybrid_dir.path().to_path_buf();
+        hybrid_args.repo_root = Some(hybrid_dir.path().to_path_buf());
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let h2 = tokio::spawn(run_server_with_shutdown(hybrid_args, Some(rx2)));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tx2.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), h2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // 3. --runner cluster with mock K8s reap server
+        let cluster_dir = tempfile::tempdir().unwrap();
+        let k8s_url = format!("http://{k8s_addr}");
+        let mut cluster_args = Args::parse_from([
+            "sumex-server",
+            "--grpc-addr",
+            "127.0.0.1:0",
+            "--http-addr",
+            "127.0.0.1:0",
+            "--runner",
+            "cluster",
+            "--k8s-api-url",
+            &k8s_url,
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-token",
+            "dummy-k8s-token",
+            "--gc-interval-secs",
+            "0",
+            "--scheduler-tick-secs",
+            "0",
+        ]);
+        cluster_args.data_dir = cluster_dir.path().to_path_buf();
+        cluster_args.repo_root = Some(cluster_dir.path().to_path_buf());
+        let (tx3, rx3) = tokio::sync::watch::channel(false);
+        let h3 = tokio::spawn(run_server_with_shutdown(cluster_args, Some(rx3)));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tx3.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), h3)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            reaped.load(std::sync::atomic::Ordering::SeqCst),
+            "expected startup K8s orphaned claim reaper to run"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_206_load_github_app_auth_and_optional_eval_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("app.pem");
+        std::fs::write(&key_path, "dummy-pem-bytes").unwrap();
+
+        let none_args = Args::parse_from(["sumex-server"]);
+        assert!(load_github_app_auth(&none_args).unwrap().is_none());
+
+        let valid_args = Args::parse_from([
+            "sumex-server",
+            "--github-app-id",
+            "42",
+            "--github-app-private-key",
+            key_path.to_str().unwrap(),
+            "--github-app-installation-id",
+            "99",
+        ]);
+        let app = load_github_app_auth(&valid_args).unwrap().unwrap();
+        assert_eq!(app.app_id, "42");
+        assert_eq!(app.installation_id, Some(99));
+        assert_eq!(app.private_key_pem, b"dummy-pem-bytes");
+
+        let missing_args = Args::parse_from([
+            "sumex-server",
+            "--github-app-id",
+            "42",
+            "--github-app-private-key",
+            dir.path().join("missing.pem").to_str().unwrap(),
+        ]);
+        assert!(load_github_app_auth(&missing_args).is_err());
+
+        let policy_args = Args::parse_from([
+            "sumex-server",
+            "--policy-sensitive-path-prefix",
+            "infra/, secrets/",
+        ]);
+        let policy = build_policy_engine(&policy_args);
+        assert_eq!(policy.sensitive_path_prefixes, vec!["infra/", "secrets/"]);
+
+        let eval_none = Args::parse_from(["sumex-server"]);
+        assert!(build_optional_eval_client(&eval_none).unwrap().is_none());
+        let eval_ok = Args::parse_from([
+            "sumex-server",
+            "--eval-endpoint",
+            "https://judge.example.com/v1",
+        ]);
+        assert!(build_optional_eval_client(&eval_ok).unwrap().is_some());
+        let eval_bad = Args::parse_from(["sumex-server", "--eval-endpoint", "ftp://invalid"]);
+        assert!(build_optional_eval_client(&eval_bad).is_err());
+
+        // Fail-fast: --runner k8s-sandbox without --k8s-api-url / --k8s-warm-pool
+        let mut bad_k8s = Args::parse_from([
+            "sumex-server",
+            "--grpc-addr",
+            "127.0.0.1:0",
+            "--http-addr",
+            "127.0.0.1:0",
+            "--runner",
+            "k8s-sandbox",
+        ]);
+        bad_k8s.data_dir = dir.path().join("bad-k8s");
+        bad_k8s.repo_root = Some(dir.path().to_path_buf());
+        let err = run_server_with_shutdown(bad_k8s, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("--k8s-api-url"),
+            "unexpected k8s-sandbox missing args error: {err}"
+        );
     }
 }
