@@ -340,4 +340,20 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
         assert!(!sym_imp.status.success());
         assert!(String::from_utf8_lossy(&sym_imp.stderr).contains("symlink"));
     }
+
+    // 8. `sumex run --tui` with piped stdio (non-TTY) falls back cleanly with zero alt-screen ANSI.
+    let tui_piped = Command::new(bin)
+        .args(["--server", &dead_url, "run", "--tui"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!tui_piped.status.success());
+    let tui_out = String::from_utf8_lossy(&tui_piped.stdout);
+    let tui_err = String::from_utf8_lossy(&tui_piped.stderr);
+    assert!(
+        tui_err.contains("not an interactive TTY"),
+        "expected non-TTY fallback notice in stderr, got: {tui_err}"
+    );
+    assert!(!tui_out.contains("\x1b[?1049h"));
+    assert!(!tui_err.contains("\x1b[?1049h"));
 }

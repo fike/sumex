@@ -10,13 +10,97 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::{Frame, Terminal};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::panic::PanicHookInfo;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 use crate::pb;
+
+/// Returns true only when both stdout and stdin are attached to interactive terminals.
+pub fn should_use_tui(stdout_is_tty: bool, stdin_is_tty: bool) -> bool {
+    stdout_is_tty && stdin_is_tty
+}
+
+/// Checks whether the current process can safely enter raw mode / alternate screen.
+pub fn can_launch_interactive_tui() -> bool {
+    should_use_tui(io::stdout().is_terminal(), io::stdin().is_terminal())
+}
+
+/// Returns true for terminal `RunState` values that will not emit further transitions.
+pub fn is_terminal_state(state: i32) -> bool {
+    matches!(
+        pb::RunState::try_from(state),
+        Ok(pb::RunState::Passed
+            | pb::RunState::Failed
+            | pb::RunState::BlockedByPolicy
+            | pb::RunState::Cancelled)
+    )
+}
+
+/// Color theme obeying the `NO_COLOR` specification and accessible contrast defaults.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TuiTheme {
+    pub no_color: bool,
+}
+
+impl TuiTheme {
+    pub fn from_env() -> Self {
+        Self {
+            no_color: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
+        }
+    }
+
+    fn badge_style(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn tone_style(&self, tone: StatusTone) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            let fg = match tone {
+                StatusTone::Ok => Color::Green,
+                StatusTone::Info => Color::Cyan,
+                StatusTone::Warn => Color::Yellow,
+                StatusTone::Danger => Color::Red,
+            };
+            Style::default().fg(fg).add_modifier(Modifier::BOLD)
+        }
+    }
+
+    fn footer_style(&self) -> Style {
+        // Default terminal foreground avoids low-contrast DarkGray across light/dark palettes.
+        Style::default()
+    }
+}
+
+/// Mutable UI state tracked across redraws (scroll offset, color mode, and streaming badge).
+#[derive(Debug, Clone, Default)]
+pub struct TuiState {
+    pub diag_scroll: u16,
+    pub diag_max_scroll: u16,
+    pub theme: TuiTheme,
+    pub live_streaming: bool,
+    pub status_note: Option<String>,
+}
+
+/// Incremental update delivered to the live TUI loop from background gRPC tasks.
+#[derive(Debug)]
+pub enum LiveUpdate {
+    Event(pb::RunEvent),
+    Snapshot(pb::SubmitPatchResponse),
+    StreamClosed(Option<String>),
+}
 
 trait TerminalLifecycle: Send + Sync + 'static {
     fn enable_raw(&self) -> io::Result<()>;
@@ -141,14 +225,99 @@ fn is_exit_key(key: &KeyEvent) -> bool {
             && key.modifiers.contains(KeyModifiers::CONTROL))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PolicyTone {
-    Clean,
-    Review,
-    Blocked,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusTone {
+    Ok,
+    Info,
+    Warn,
+    Danger,
 }
 
-fn classify_policy(resp: &pb::SubmitPatchResponse) -> (PolicyTone, String) {
+fn format_step_state_label(state: i32, compact: bool) -> &'static str {
+    match pb::RunState::try_from(state) {
+        Ok(pb::RunState::Passed) => {
+            if compact {
+                "Pass"
+            } else {
+                "Passed"
+            }
+        }
+        Ok(pb::RunState::Failed) => {
+            if compact {
+                "Fail"
+            } else {
+                "Failed"
+            }
+        }
+        Ok(pb::RunState::Running) => {
+            if compact {
+                "Run"
+            } else {
+                "Running"
+            }
+        }
+        Ok(pb::RunState::Queued) => {
+            if compact {
+                "Queue"
+            } else {
+                "Queued"
+            }
+        }
+        Ok(pb::RunState::BlockedByPolicy) => {
+            if compact {
+                "Block"
+            } else {
+                "Blocked"
+            }
+        }
+        Ok(pb::RunState::Cancelled) => {
+            if compact {
+                "Cncl"
+            } else {
+                "Cancelled"
+            }
+        }
+        _ => "Unknown",
+    }
+}
+
+fn format_cache_hit_label(cache_hit: i32, compact: bool) -> &'static str {
+    match pb::CacheHitKind::try_from(cache_hit) {
+        Ok(pb::CacheHitKind::CacheHitExactCas) => {
+            if compact {
+                "EXACT"
+            } else {
+                "EXACT_CAS"
+            }
+        }
+        Ok(pb::CacheHitKind::CacheHitAstEarlyCutoff) => {
+            if compact {
+                "AST"
+            } else {
+                "AST_CUTOFF"
+            }
+        }
+        _ => {
+            if compact {
+                "MISS"
+            } else {
+                "NONE"
+            }
+        }
+    }
+}
+
+fn classify_policy_decision(pol: &pb::PolicySummary) -> StatusTone {
+    let decision = pol.decision.trim().to_ascii_uppercase();
+    match decision.as_str() {
+        "BLOCK" => StatusTone::Danger,
+        "HUMAN_REVIEW_REQUIRED" | "HUMANREVIEWREQUIRED" => StatusTone::Warn,
+        "AUTO_MERGE" | "AUTOMERGE" | "ALLOW" | "PASS" => StatusTone::Ok,
+        _ => StatusTone::Info,
+    }
+}
+
+fn classify_run_status(resp: &pb::SubmitPatchResponse) -> (StatusTone, String) {
     let decision = resp
         .policy
         .as_ref()
@@ -156,43 +325,45 @@ fn classify_policy(resp: &pb::SubmitPatchResponse) -> (PolicyTone, String) {
         .unwrap_or_default();
     let is_blocked = resp.state == pb::RunState::BlockedByPolicy as i32 || decision == "BLOCK";
     let is_review = decision == "HUMAN_REVIEW_REQUIRED" || decision == "HUMANREVIEWREQUIRED";
-    let is_failed =
-        resp.state == pb::RunState::Failed as i32 || resp.state == pb::RunState::Cancelled as i32;
 
     if is_blocked {
-        (PolicyTone::Blocked, "BLOCKED_BY_POLICY".into())
-    } else if is_failed {
-        let st = pb::RunState::try_from(resp.state)
-            .map(|s| format!("{s:?}").to_ascii_uppercase())
-            .unwrap_or_else(|_| "FAILED".into());
-        (PolicyTone::Blocked, st)
+        (StatusTone::Danger, "BLOCKED_BY_POLICY".into())
+    } else if resp.state == pb::RunState::Failed as i32 {
+        (StatusTone::Danger, "FAILED".into())
+    } else if resp.state == pb::RunState::Cancelled as i32 {
+        (StatusTone::Danger, "CANCELLED".into())
+    } else if resp.state == pb::RunState::Queued as i32 {
+        (StatusTone::Warn, "QUEUED".into())
+    } else if resp.state == pb::RunState::Running as i32 {
+        (StatusTone::Info, "RUNNING".into())
     } else if is_review {
-        (PolicyTone::Review, "HUMAN_REVIEW_REQUIRED".into())
+        (StatusTone::Warn, "HUMAN_REVIEW_REQUIRED".into())
     } else if resp.state == pb::RunState::Passed as i32 {
-        (PolicyTone::Clean, "Passed".into())
+        (StatusTone::Ok, "Passed".into())
     } else {
         let st = pb::RunState::try_from(resp.state)
             .map(|s| format!("{s:?}"))
             .unwrap_or_else(|_| "UNKNOWN".into());
-        (PolicyTone::Review, st)
+        (StatusTone::Warn, st)
     }
 }
 
-fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: PolicyTone) -> String {
+fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: StatusTone) -> String {
     if !resp.distilled_diagnostics_json.is_empty() {
         return resp.distilled_diagnostics_json.join("\n---\n");
     }
     match tone {
-        PolicyTone::Blocked if resp.state == pb::RunState::BlockedByPolicy as i32 => {
+        StatusTone::Danger if resp.state == pb::RunState::BlockedByPolicy as i32 => {
             "Run BLOCKED_BY_POLICY — resolve policy violations above.".into()
         }
-        PolicyTone::Blocked if resp.state == pb::RunState::Cancelled as i32 => {
+        StatusTone::Danger if resp.state == pb::RunState::Cancelled as i32 => {
             "Run CANCELLED before completion.".into()
         }
-        PolicyTone::Blocked => {
+        StatusTone::Danger => {
             "Run FAILED — inspect step exit codes and server logs (no distilled diagnostics emitted).".into()
         }
-        PolicyTone::Review => {
+        StatusTone::Info => "Run in progress — waiting for live step events…".into(),
+        StatusTone::Warn => {
             let decision = resp
                 .policy
                 .as_ref()
@@ -206,7 +377,7 @@ fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: PolicyTone)
                 "Run has not passed yet (queued, running, or unspecified state).".into()
             }
         }
-        PolicyTone::Clean => {
+        StatusTone::Ok => {
             let any_step_failed = resp
                 .steps
                 .iter()
@@ -220,80 +391,227 @@ fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: PolicyTone)
     }
 }
 
-pub fn draw_run_ui(f: &mut Frame, resp: &pb::SubmitPatchResponse) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(5),
-            Constraint::Min(7),
-            Constraint::Min(6),
-            Constraint::Length(1),
-        ])
-        .split(f.area());
+fn count_wrapped_lines(text: &str, width: u16) -> u16 {
+    let cols = usize::from(width.max(1));
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        let len = line.chars().count();
+        let wrapped = if len == 0 { 1 } else { len.div_ceil(cols) };
+        total = total.saturating_add(wrapped);
+    }
+    u16::try_from(total).unwrap_or(u16::MAX)
+}
 
-    let (tone, header_status) = classify_policy(resp);
-    let state_color = match tone {
-        PolicyTone::Clean => Color::Green,
-        PolicyTone::Review => Color::Yellow,
-        PolicyTone::Blocked => Color::Red,
+fn handle_scroll_key(state: &mut TuiState, key: &KeyEvent, page_step: u16) -> bool {
+    if key.kind == KeyEventKind::Release {
+        return false;
+    }
+    let page = page_step.max(1);
+    let max_s = state.diag_max_scroll;
+    let next = match key.code {
+        KeyCode::Up | KeyCode::Char('k') => state.diag_scroll.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => state.diag_scroll.saturating_add(1).min(max_s),
+        KeyCode::PageUp => state.diag_scroll.saturating_sub(page),
+        KeyCode::PageDown => state.diag_scroll.saturating_add(page).min(max_s),
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.diag_scroll.saturating_sub(page)
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.diag_scroll.saturating_add(page).min(max_s)
+        }
+        KeyCode::Home | KeyCode::Char('g') => 0,
+        KeyCode::End | KeyCode::Char('G') => max_s,
+        _ => return false,
     };
+    state.diag_scroll = next;
+    true
+}
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " SUMEX ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!(" Run: {}  |  Status: ", resp.run_id)),
-        Span::styled(
-            header_status,
-            Style::default()
-                .fg(state_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!(
-            "  |  patch_to_feedback: {} ms",
-            resp.patch_to_feedback_ms
-        )),
-    ]))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Speculative Run"),
-    );
-    let [header_area, policy_area, table_area, diag_area, footer_area] = *chunks else {
-        return;
+/// Applies one streamed `RunEvent` to the live response snapshot.
+/// Returns `true` when `RunCompleted` is observed.
+pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) -> bool {
+    let Some(payload) = event.payload else {
+        return false;
     };
-    f.render_widget(header, header_area);
+    match payload {
+        pb::run_event::Payload::PolicyEvaluated(pe) => {
+            if let Some(pol) = pe.policy {
+                resp.policy = Some(pol);
+            }
+            false
+        }
+        pb::run_event::Payload::StepStarted(started) => {
+            if let Some(existing) = resp.steps.iter_mut().find(|s| s.step_id == started.step_id) {
+                existing.state = pb::RunState::Running as i32;
+                if !started.runner_backend.is_empty() {
+                    existing.runner_backend = started.runner_backend;
+                }
+                existing.vm_boot_ms = started.vm_boot_ms;
+            } else {
+                resp.steps.push(pb::StepSummary {
+                    step_id: started.step_id,
+                    state: pb::RunState::Running as i32,
+                    cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                    duration_ms: 0,
+                    exit_code: 0,
+                    flaky_detected: false,
+                    raw_log_cas_hash: String::new(),
+                    runner_backend: started.runner_backend,
+                    vm_boot_ms: started.vm_boot_ms,
+                    worker_id: String::new(),
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                });
+            }
+            if resp.state == pb::RunState::Queued as i32
+                || resp.state == pb::RunState::Unspecified as i32
+            {
+                resp.state = pb::RunState::Running as i32;
+            }
+            false
+        }
+        pb::run_event::Payload::StepFinished(finished) => {
+            if let Some(summary) = finished.summary {
+                if let Some(existing) = resp.steps.iter_mut().find(|s| s.step_id == summary.step_id)
+                {
+                    *existing = summary;
+                } else {
+                    resp.steps.push(summary);
+                }
+            }
+            false
+        }
+        pb::run_event::Payload::DiagnosticsReady(diag) => {
+            if !diag.distilled_json.is_empty()
+                && !resp
+                    .distilled_diagnostics_json
+                    .iter()
+                    .any(|existing| existing == &diag.distilled_json)
+            {
+                resp.distilled_diagnostics_json.push(diag.distilled_json);
+            }
+            false
+        }
+        pb::run_event::Payload::RunCompleted(done) => {
+            resp.state = done.final_state;
+            resp.patch_to_feedback_ms = done.patch_to_feedback_ms;
+            if !done.steps.is_empty() {
+                resp.steps = done.steps;
+            }
+            if done.policy.is_some() {
+                resp.policy = done.policy;
+            }
+            true
+        }
+        pb::run_event::Payload::LogChunk(_) => false,
+    }
+}
 
+pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, state: &mut TuiState) {
+    let area = f.area();
+    let compact = area.width < 80;
+    let short = area.height < 24;
+    let inner_width = area.width.saturating_sub(2).max(1);
+
+    let (status_tone, header_status) = classify_run_status(resp);
     let policy_lines = if let Some(pol) = &resp.policy {
         let violations = if pol.violations.is_empty() {
             "none".to_string()
         } else {
             pol.violations.join("; ")
         };
-        vec![
+        let decision_style = state.theme.tone_style(classify_policy_decision(pol));
+        let line1 = if compact {
+            Line::from(vec![
+                Span::raw("Dec: "),
+                Span::styled(pol.decision.clone(), decision_style),
+                Span::raw(format!(
+                    " | Risk: {} | BR: {:.2}",
+                    pol.risk_level, pol.blast_radius_score
+                )),
+            ])
+        } else {
             Line::from(vec![
                 Span::raw("Decision: "),
-                Span::styled(
-                    pol.decision.clone(),
-                    Style::default()
-                        .fg(state_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(pol.decision.clone(), decision_style),
                 Span::raw(format!(
                     "  |  Risk: {}  |  Blast Radius: {:.2}",
                     pol.risk_level, pol.blast_radius_score
                 )),
-            ]),
-            Line::from(format!("Violations: {violations}")),
-        ]
+            ])
+        };
+        vec![line1, Line::from(format!("Violations: {violations}"))]
     } else {
         vec![Line::from("Policy: (none)")]
     };
+
+    let policy_text_lines = policy_lines
+        .iter()
+        .map(|l| {
+            let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            count_wrapped_lines(&s, inner_width)
+        })
+        .fold(0u16, u16::saturating_add);
+    let max_policy_h = if short { 5 } else { 6 };
+    let policy_height = policy_text_lines.saturating_add(2).clamp(3, max_policy_h);
+    let header_height = if compact { 4 } else { 3 };
+    let min_table_h = if short { 4 } else { 6 };
+    let min_diag_h = if short { 4 } else { 5 };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_height),
+            Constraint::Length(policy_height),
+            Constraint::Min(min_table_h),
+            Constraint::Min(min_diag_h),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let [header_area, policy_area, table_area, diag_area, footer_area] = *chunks else {
+        return;
+    };
+
+    let badge = if state.live_streaming {
+        " SUMEX [LIVE] "
+    } else {
+        " SUMEX "
+    };
+    let status_style = state.theme.tone_style(status_tone);
+    let header_lines = if compact {
+        vec![
+            Line::from(vec![
+                Span::styled(badge, state.theme.badge_style()),
+                Span::raw(" "),
+                Span::styled(header_status, status_style),
+                Span::raw(format!(" ({} ms)", resp.patch_to_feedback_ms)),
+            ]),
+            Line::from(format!("Run: {}", resp.run_id)),
+        ]
+    } else {
+        let mut spans = vec![
+            Span::styled(badge, state.theme.badge_style()),
+            Span::raw(format!(" Run: {}  |  Status: ", resp.run_id)),
+            Span::styled(header_status, status_style),
+            Span::raw(format!(
+                "  |  patch_to_feedback: {} ms",
+                resp.patch_to_feedback_ms
+            )),
+        ];
+        if let Some(note) = &state.status_note {
+            spans.push(Span::raw(format!("  |  {note}")));
+        }
+        vec![Line::from(spans)]
+    };
+
+    let header = Paragraph::new(header_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Speculative Run"),
+    );
+    f.render_widget(header, header_area);
+
     let policy_widget = Paragraph::new(policy_lines)
         .wrap(Wrap { trim: false })
         .block(
@@ -304,53 +622,91 @@ pub fn draw_run_ui(f: &mut Frame, resp: &pb::SubmitPatchResponse) {
     f.render_widget(policy_widget, policy_area);
 
     let rows = resp.steps.iter().map(|s| {
-        let st = pb::RunState::try_from(s.state)
-            .map(|x| format!("{x:?}"))
-            .unwrap_or_default();
-        let ch = pb::CacheHitKind::try_from(s.cache_hit)
-            .map(|x| format!("{x:?}"))
-            .unwrap_or_default();
+        let st = format_step_state_label(s.state, compact);
+        let ch = format_cache_hit_label(s.cache_hit, compact);
+        let dur = if compact {
+            format!("{}ms", s.duration_ms)
+        } else {
+            format!("{} ms", s.duration_ms)
+        };
         Row::new(vec![
             Cell::from(s.step_id.clone()),
             Cell::from(st),
             Cell::from(ch),
-            Cell::from(format!("{} ms", s.duration_ms)),
+            Cell::from(dur),
             Cell::from(s.exit_code.to_string()),
         ])
     });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(25),
-            Constraint::Percentage(20),
-            Constraint::Percentage(25),
-            Constraint::Percentage(15),
-            Constraint::Percentage(15),
-        ],
-    )
-    .header(
-        Row::new(["Step", "State", "Cache", "Duration", "Exit"])
-            .style(Style::default().add_modifier(Modifier::BOLD)),
-    )
-    .block(Block::default().borders(Borders::ALL).title("DAG Steps"));
+    let (headers, widths) = if compact {
+        (
+            ["Step", "State", "Cache", "Time", "Ex"],
+            [
+                Constraint::Min(12),
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(7),
+                Constraint::Length(4),
+            ],
+        )
+    } else {
+        (
+            ["Step", "State", "Cache", "Duration", "Exit"],
+            [
+                Constraint::Percentage(25),
+                Constraint::Percentage(20),
+                Constraint::Percentage(25),
+                Constraint::Percentage(15),
+                Constraint::Percentage(15),
+            ],
+        )
+    };
+    let table = Table::new(rows, widths)
+        .header(Row::new(headers).style(Style::default().add_modifier(Modifier::BOLD)))
+        .block(Block::default().borders(Borders::ALL).title("DAG Steps"));
     f.render_widget(table, table_area);
 
-    let diag_text = format_diagnostics_fallback(resp, tone);
-    let diag = Paragraph::new(diag_text).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Distilled Diagnostics"),
-    );
+    let diag_text = format_diagnostics_fallback(resp, status_tone);
+    let diag_inner_w = diag_area.width.saturating_sub(2).max(1);
+    let diag_inner_h = diag_area.height.saturating_sub(2).max(1);
+    let diag_lines = count_wrapped_lines(&diag_text, diag_inner_w);
+    state.diag_max_scroll = diag_lines.saturating_sub(diag_inner_h);
+    state.diag_scroll = state.diag_scroll.min(state.diag_max_scroll);
+
+    let diag_title = if state.diag_max_scroll > 0 {
+        format!(
+            "Distilled Diagnostics [{}/{} ↑/↓]",
+            state.diag_scroll.saturating_add(1),
+            state.diag_max_scroll.saturating_add(1)
+        )
+    } else {
+        "Distilled Diagnostics".to_string()
+    };
+    let diag = Paragraph::new(diag_text)
+        .wrap(Wrap { trim: false })
+        .scroll((state.diag_scroll, 0))
+        .block(Block::default().borders(Borders::ALL).title(diag_title));
     f.render_widget(diag, diag_area);
 
-    let footer = Paragraph::new("Press 'q', Esc, or Ctrl+C to exit TUI")
-        .style(Style::default().fg(Color::DarkGray));
+    let footer_text = if compact {
+        "j/k/↑/↓ scroll | q/Esc exit"
+    } else {
+        "↑/↓/j/k/PgUp/PgDn scroll diagnostics | q, Esc, or Ctrl+C to exit"
+    };
+    let footer = Paragraph::new(footer_text).style(state.theme.footer_style());
     f.render_widget(footer, footer_area);
 }
 
-fn run_tui_loop<B: Backend, P>(
+#[cfg(test)]
+pub fn draw_run_ui(f: &mut Frame, resp: &pb::SubmitPatchResponse) {
+    let mut state = TuiState::default();
+    draw_run_ui_with_state(f, resp, &mut state);
+}
+
+#[cfg(test)]
+fn run_tui_loop_with_state<B: Backend, P>(
     terminal: &mut Terminal<B>,
     resp: &pb::SubmitPatchResponse,
+    state: &mut TuiState,
     mut poll_event: P,
 ) -> Result<()>
 where
@@ -358,23 +714,90 @@ where
     P: FnMut() -> io::Result<Option<Event>>,
 {
     loop {
-        terminal.draw(|f| draw_run_ui(f, resp))?;
-        if let Some(Event::Key(k)) = poll_event()?
-            && is_exit_key(&k)
-        {
-            break;
+        terminal.draw(|f| draw_run_ui_with_state(f, resp, state))?;
+        if let Some(Event::Key(k)) = poll_event()? {
+            if is_exit_key(&k) {
+                break;
+            }
+            let _ = handle_scroll_key(state, &k, 5);
         }
     }
     Ok(())
 }
 
-pub fn render_run_tui(resp: &pb::SubmitPatchResponse) -> Result<()> {
+#[cfg(test)]
+fn run_tui_loop<B: Backend, P>(
+    terminal: &mut Terminal<B>,
+    resp: &pb::SubmitPatchResponse,
+    poll_event: P,
+) -> Result<()>
+where
+    <B as Backend>::Error: Send + Sync + 'static,
+    P: FnMut() -> io::Result<Option<Event>>,
+{
+    let mut state = TuiState::default();
+    run_tui_loop_with_state(terminal, resp, &mut state, poll_event)
+}
+
+fn run_live_tui_loop<B: Backend, P>(
+    terminal: &mut Terminal<B>,
+    resp: &mut pb::SubmitPatchResponse,
+    state: &mut TuiState,
+    rx: &mut mpsc::Receiver<LiveUpdate>,
+    mut poll_event: P,
+) -> Result<()>
+where
+    <B as Backend>::Error: Send + Sync + 'static,
+    P: FnMut() -> io::Result<Option<Event>>,
+{
+    loop {
+        while let Ok(update) = rx.try_recv() {
+            match update {
+                LiveUpdate::Event(ev) => {
+                    if apply_run_event(resp, ev) {
+                        state.live_streaming = false;
+                    }
+                }
+                LiveUpdate::Snapshot(snap) => {
+                    let done = is_terminal_state(snap.state);
+                    *resp = snap;
+                    if done {
+                        state.live_streaming = false;
+                    }
+                }
+                LiveUpdate::StreamClosed(note) => {
+                    state.live_streaming = false;
+                    state.status_note = note;
+                }
+            }
+        }
+        terminal.draw(|f| draw_run_ui_with_state(f, resp, state))?;
+        if let Some(Event::Key(k)) = poll_event()? {
+            if is_exit_key(&k) {
+                break;
+            }
+            let _ = handle_scroll_key(state, &k, 5);
+        }
+    }
+    Ok(())
+}
+
+/// Renders an interactive live TUI that consumes `StreamRunEvents` updates until exit.
+pub fn render_live_run_tui(
+    mut initial: pb::SubmitPatchResponse,
+    mut rx: mpsc::Receiver<LiveUpdate>,
+) -> Result<pb::SubmitPatchResponse> {
     let mut guard = TerminalGuard::enter(Arc::new(CrosstermLifecycle))?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
+    let mut state = TuiState {
+        theme: TuiTheme::from_env(),
+        live_streaming: !is_terminal_state(initial.state),
+        ..TuiState::default()
+    };
 
-    run_tui_loop(&mut terminal, resp, || {
-        if event::poll(Duration::from_millis(100))? {
+    run_live_tui_loop(&mut terminal, &mut initial, &mut state, &mut rx, || {
+        if event::poll(Duration::from_millis(50))? {
             Ok(Some(event::read()?))
         } else {
             Ok(None)
@@ -382,7 +805,7 @@ pub fn render_run_tui(resp: &pb::SubmitPatchResponse) -> Result<()> {
     })?;
 
     guard.restore()?;
-    Ok(())
+    Ok(initial)
 }
 
 #[cfg(test)]
@@ -677,5 +1100,252 @@ mod tests {
         // Restore original test runner hook
         let _ = std::panic::take_hook();
         std::panic::set_hook(prev_orig);
+    }
+
+    #[test]
+    fn issue_207_tty_policy_color_no_color_compact_scroll_and_live_stream() {
+        // 1. TTY detection matrix
+        assert!(should_use_tui(true, true));
+        assert!(!should_use_tui(false, true));
+        assert!(!should_use_tui(true, false));
+        assert!(!should_use_tui(false, false));
+
+        // 2. AUTO_MERGE stays Green even when a build/test step fails; footer never uses DarkGray
+        let auto_merge_failed = pb::SubmitPatchResponse {
+            run_id: "run_am_fail".into(),
+            virtual_tree_hash: "sha256:am".into(),
+            state: pb::RunState::Failed as i32,
+            policy: Some(pb::PolicySummary {
+                risk_level: "LOW".into(),
+                decision: "AUTO_MERGE".into(),
+                violations: vec![],
+                blast_radius_score: 0.12,
+            }),
+            accepted_at_unix_ms: 0,
+            patch_to_feedback_ms: 55,
+            steps: vec![pb::StepSummary {
+                step_id: "unit-tests".into(),
+                state: pb::RunState::Failed as i32,
+                cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                duration_ms: 42,
+                exit_code: 101,
+                flaky_detected: false,
+                raw_log_cas_hash: String::new(),
+                runner_backend: "overlay".into(),
+                vm_boot_ms: 0,
+                worker_id: String::new(),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+            }],
+            distilled_diagnostics_json: (1..=18)
+                .map(|i| format!("diag-line-{i}: compiler error sample"))
+                .collect(),
+        };
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut color_state = TuiState {
+            theme: TuiTheme { no_color: false },
+            ..TuiState::default()
+        };
+        term.draw(|f| draw_run_ui_with_state(f, &auto_merge_failed, &mut color_state))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut found_auto_merge_green = false;
+        let mut found_dark_gray_footer = false;
+        for y in 0..buf.area.height {
+            let row_str: String = (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect();
+            if let Some(col) = row_str.find("AUTO_MERGE")
+                && buf[(col as u16, y)].fg == Color::Green
+            {
+                found_auto_merge_green = true;
+            }
+            if y == buf.area.height - 1 {
+                for x in 0..buf.area.width {
+                    if buf[(x, y)].fg == Color::DarkGray {
+                        found_dark_gray_footer = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            found_auto_merge_green,
+            "AUTO_MERGE policy decision must remain Green on step failure"
+        );
+        assert!(
+            !found_dark_gray_footer,
+            "footer must not use low-contrast Color::DarkGray"
+        );
+
+        // 3. NO_COLOR emits zero non-Reset colors
+        let mut no_color_state = TuiState {
+            theme: TuiTheme { no_color: true },
+            ..TuiState::default()
+        };
+        term.draw(|f| draw_run_ui_with_state(f, &auto_merge_failed, &mut no_color_state))
+            .unwrap();
+        let nc_buf = term.backend().buffer();
+        for y in 0..nc_buf.area.height {
+            for x in 0..nc_buf.area.width {
+                assert_eq!(
+                    nc_buf[(x, y)].fg,
+                    Color::Reset,
+                    "NO_COLOR fg leak at ({x},{y})"
+                );
+                assert_eq!(
+                    nc_buf[(x, y)].bg,
+                    Color::Reset,
+                    "NO_COLOR bg leak at ({x},{y})"
+                );
+            }
+        }
+
+        // 4. 60x20 compact layout + diagnostics scrolling (Down/j/PgDn/End/Up/k/Home)
+        let mut small_term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut small_state = TuiState {
+            theme: TuiTheme { no_color: false },
+            ..TuiState::default()
+        };
+        small_term
+            .draw(|f| draw_run_ui_with_state(f, &auto_merge_failed, &mut small_state))
+            .unwrap();
+        let top_txt = buffer_text(&small_term);
+        assert!(top_txt.contains("run_am_fail"), "\n{top_txt}");
+        assert!(top_txt.contains("AUTO_MERGE"), "\n{top_txt}");
+        assert!(top_txt.contains("unit-tests"), "\n{top_txt}");
+        assert!(top_txt.contains("diag-line-1"), "\n{top_txt}");
+        assert!(small_state.diag_max_scroll > 0);
+
+        assert!(handle_scroll_key(
+            &mut small_state,
+            &KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            5
+        ));
+        assert_eq!(small_state.diag_scroll, small_state.diag_max_scroll);
+        small_term
+            .draw(|f| draw_run_ui_with_state(f, &auto_merge_failed, &mut small_state))
+            .unwrap();
+        let bot_txt = buffer_text(&small_term);
+        assert!(bot_txt.contains("diag-line-18"), "\n{bot_txt}");
+
+        assert!(handle_scroll_key(
+            &mut small_state,
+            &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            5
+        ));
+        assert_eq!(small_state.diag_scroll, small_state.diag_max_scroll - 1);
+        assert!(handle_scroll_key(
+            &mut small_state,
+            &KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            5
+        ));
+        assert_eq!(small_state.diag_scroll, 0);
+
+        // 5. Live StreamRunEvents reducer and loop transition
+        let mut live_resp = pb::SubmitPatchResponse {
+            run_id: "run_live".into(),
+            virtual_tree_hash: String::new(),
+            state: pb::RunState::Queued as i32,
+            policy: None,
+            accepted_at_unix_ms: 0,
+            patch_to_feedback_ms: 0,
+            steps: vec![],
+            distilled_diagnostics_json: vec![],
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send(LiveUpdate::Event(pb::RunEvent {
+            run_id: "run_live".into(),
+            timestamp_unix_ms: 1,
+            payload: Some(pb::run_event::Payload::PolicyEvaluated(
+                pb::PolicyEvaluatedEvent {
+                    policy: Some(pb::PolicySummary {
+                        risk_level: "LOW".into(),
+                        decision: "AUTO_MERGE".into(),
+                        violations: vec![],
+                        blast_radius_score: 0.05,
+                    }),
+                },
+            )),
+        }))
+        .unwrap();
+        tx.try_send(LiveUpdate::Event(pb::RunEvent {
+            run_id: "run_live".into(),
+            timestamp_unix_ms: 2,
+            payload: Some(pb::run_event::Payload::StepStarted(pb::StepStartedEvent {
+                step_id: "check".into(),
+                runner_backend: "overlay".into(),
+                vm_boot_ms: 3,
+            })),
+        }))
+        .unwrap();
+        tx.try_send(LiveUpdate::Event(pb::RunEvent {
+            run_id: "run_live".into(),
+            timestamp_unix_ms: 3,
+            payload: Some(pb::run_event::Payload::StepFinished(
+                pb::StepFinishedEvent {
+                    summary: Some(pb::StepSummary {
+                        step_id: "check".into(),
+                        state: pb::RunState::Passed as i32,
+                        cache_hit: pb::CacheHitKind::CacheHitExactCas as i32,
+                        duration_ms: 0,
+                        exit_code: 0,
+                        flaky_detected: false,
+                        raw_log_cas_hash: String::new(),
+                        runner_backend: "overlay".into(),
+                        vm_boot_ms: 0,
+                        worker_id: String::new(),
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                    }),
+                },
+            )),
+        }))
+        .unwrap();
+        tx.try_send(LiveUpdate::Event(pb::RunEvent {
+            run_id: "run_live".into(),
+            timestamp_unix_ms: 4,
+            payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                pb::DiagnosticsReadyEvent {
+                    step_id: "check".into(),
+                    distilled_json: "{\"ok\":true}".into(),
+                    compression_ratio: 0.9,
+                },
+            )),
+        }))
+        .unwrap();
+        tx.try_send(LiveUpdate::Event(pb::RunEvent {
+            run_id: "run_live".into(),
+            timestamp_unix_ms: 5,
+            payload: Some(pb::run_event::Payload::RunCompleted(
+                pb::RunCompletedEvent {
+                    final_state: pb::RunState::Passed as i32,
+                    patch_to_feedback_ms: 19,
+                    steps: vec![],
+                    policy: None,
+                    provenance_cas_hash: String::new(),
+                },
+            )),
+        }))
+        .unwrap();
+
+        let mut live_state = TuiState {
+            live_streaming: true,
+            ..TuiState::default()
+        };
+        let mut key_seq = vec![Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+        )))]
+        .into_iter();
+        run_live_tui_loop(&mut term, &mut live_resp, &mut live_state, &mut rx, || {
+            Ok(key_seq.next().flatten())
+        })
+        .unwrap();
+        assert_eq!(live_resp.state, pb::RunState::Passed as i32);
+        assert_eq!(live_resp.patch_to_feedback_ms, 19);
+        assert_eq!(live_resp.steps.len(), 1);
+        assert_eq!(live_resp.distilled_diagnostics_json, vec!["{\"ok\":true}"]);
+        assert!(!live_state.live_streaming);
     }
 }
