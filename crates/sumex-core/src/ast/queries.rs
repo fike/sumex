@@ -131,7 +131,10 @@ pub const TYPESCRIPT_TEST_INTEGRITY_SCM: &str = r#"
   (#match? @_prop "^(only|concurrent|each)$")) @test_fn
 
 (call_expression
-  function: (identifier) @_assert_fn
+  function: [
+    (identifier) @_assert_fn
+    (non_null_expression (identifier) @_assert_fn)
+  ]
   (#match? @_assert_fn "^(expect|assert|assertEquals|assertStrictEqual|assertDeepEqual|assertThrows|assertRejects)$")) @assertion
 
 (call_expression

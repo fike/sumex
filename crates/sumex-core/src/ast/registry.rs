@@ -1373,11 +1373,11 @@ test.skip("later", () => {});
         assert_eq!(ts_counts.non_trivial_assertions(), 0);
         assert!(ts_counts.test_fns >= 1);
         assert!(ts_counts.suppressions >= 2);
-        let ts_triv = "assert(true); assert.ok(true); expect(false).toBe(false); expect(true).toEqual(true); expect(0).toBe(0); expect(x).toBe(1);\n";
+        let ts_triv = "assert(true); assert!(ok); assert.ok(true); expect(false).toBe(false); expect(true).toEqual(true); expect(0).toBe(0); expect(x).toBe(1);\n";
         let ts_triv_counts = count_test_integrity_strict(AstLanguage::TypeScript, ts_triv).unwrap();
-        assert_eq!(ts_triv_counts.assertions, 6);
+        assert_eq!(ts_triv_counts.assertions, 7);
         assert_eq!(ts_triv_counts.trivial_assertions, 5);
-        assert_eq!(ts_triv_counts.non_trivial_assertions(), 1);
+        assert_eq!(ts_triv_counts.non_trivial_assertions(), 2);
 
         let py = r#"class TestMath:
     def test_add(self):
