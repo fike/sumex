@@ -811,7 +811,7 @@ mod tests {
         std::fs::set_permissions(&mock_fc, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let api_sock = dir.path().join("hang.sock");
-        let err = spawn_firecracker_with_timeout(&mock_fc, &api_sock, Duration::from_millis(80))
+        let err = spawn_firecracker_with_timeout(&mock_fc, &api_sock, Duration::from_millis(150))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("did not appear"));
@@ -851,18 +851,23 @@ mod tests {
         std::fs::write(&api_sock_2, b"sock").unwrap();
         std::fs::write(&vsock_2, b"sock").unwrap();
 
-        let child_2 = Command::new(&mock_fc_2).kill_on_drop(true).spawn().unwrap();
-        for _ in 0..30 {
-            if pid_file_2.exists() {
-                break;
+        let mut cmd_2 = Command::new(&mock_fc_2);
+        cmd_2.kill_on_drop(true);
+        let child_2 = crate::spawn_command_retrying_etxtbsy(&mut cmd_2)
+            .await
+            .unwrap();
+        let mut pid_2_raw = String::new();
+        for _ in 0..50 {
+            if let Ok(content) = std::fs::read_to_string(&pid_file_2) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    pid_2_raw = trimmed.to_string();
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let pid_2: u32 = std::fs::read_to_string(&pid_file_2)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let pid_2: u32 = pid_2_raw.parse().unwrap();
         let guard = FirecrackerVmGuard::new(child_2, api_sock_2.clone(), vsock_2.clone());
         drop(guard);
         assert!(
