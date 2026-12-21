@@ -379,6 +379,12 @@ impl SumexEngine {
         }))
     }
 
+    pub async fn seed_metrics_from_cas(&self) -> Result<()> {
+        let finops = self.cas.finops_summary(None, None).await?;
+        self.metrics.seed_from_finops(&finops);
+        Ok(())
+    }
+
     pub async fn finops_summary(
         &self,
         repo_id: Option<&str>,
@@ -2675,6 +2681,100 @@ export default definePipeline({
         let prom = engine2.render_prometheus_metrics().await.unwrap();
         assert!(prom.contains("sumex_runs_total{state=\"PASSED\"} 3"));
         assert!(prom.contains("sumex_finops_abandonment_rate"));
+    }
+
+    #[tokio::test]
+    async fn issue_233_restart_seeds_counters_and_exports_pr_trigger_and_step_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let audit_path = dir.path().join("audit.jsonl");
+        let pipe_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "metrics-persist",
+  steps: [step("ok", { command: ["true"], cache_policy: "disabled" })]
+});"#;
+        let mk_engine = |cas: CasStore| {
+            let audit = AuditLog::open(&audit_path).unwrap();
+            Arc::new(SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            ))
+        };
+        let run_sub = |engine: Arc<SumexEngine>, session_id: &str| {
+            let sub = PatchSubmission {
+                repo_id: "fike/sumex".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipe_ts.as_bytes().to_vec(),
+                    mode: None,
+                }],
+                actor: AuditActor {
+                    kind: "HUMAN".into(),
+                    identity: "u1".into(),
+                    model_name: None,
+                    model_version: None,
+                    session_id: Some(session_id.into()),
+                    origin_ref: None,
+                },
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+                preapplied_diff: true,
+            };
+            async move { engine.execute_patch(sub).await }
+        };
+
+        let cas1 = CasStore::open(&cas_dir).await.unwrap();
+        let eng1 = mk_engine(cas1);
+        assert_eq!(
+            run_sub(eng1.clone(), "gh-pr-fike/sumex#12")
+                .await
+                .unwrap()
+                .state,
+            "PASSED"
+        );
+        assert_eq!(
+            run_sub(eng1.clone(), "gh-pr-fike/sumex#12")
+                .await
+                .unwrap()
+                .state,
+            "PASSED"
+        );
+        drop(eng1);
+
+        // Simulated restart: fresh MetricsRegistry seeded from persisted SQLite runs.
+        let cas2 = CasStore::open(&cas_dir).await.unwrap();
+        let eng2 = mk_engine(cas2);
+        eng2.seed_metrics_from_cas().await.unwrap();
+        assert_eq!(
+            run_sub(eng2.clone(), "gh-pr-fike/sumex#13")
+                .await
+                .unwrap()
+                .state,
+            "PASSED"
+        );
+
+        let prom = eng2.render_prometheus_metrics().await.unwrap();
+        for expected in [
+            r#"sumex_finops_github_prs_distinct{repo="fike/sumex"} 2"#,
+            r#"sumex_finops_github_pr_runs{repo="fike/sumex",state="PASSED"} 3"#,
+            r#"sumex_finops_runs_by_trigger{trigger="github_pr",state="PASSED"} 3"#,
+            "sumex_steps_executed_total 3",
+            "sumex_finops_steps_total 3",
+        ] {
+            assert!(
+                prom.contains(expected),
+                "missing '{expected}' in restarted Prometheus output:\n{prom}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -1342,6 +1342,11 @@ impl SumexEngine {
 
         self.patch_to_feedback_hist
             .record(result.patch_to_feedback_ms as f64, &[]);
+        let steps_executed = (result.steps.len() as u64).max(
+            cache_hits_exact
+                .saturating_add(cache_hits_ast)
+                .saturating_add(cache_misses),
+        );
         self.metrics.record_run(&crate::metrics::RunMetricsRecord {
             state: &result.state,
             patch_to_feedback_ms: result.patch_to_feedback_ms,
@@ -1350,6 +1355,7 @@ impl SumexEngine {
             exact_hits: cache_hits_exact,
             ast_hits: cache_hits_ast,
             misses: cache_misses,
+            steps_executed,
         });
         for diag in &result.diagnostics {
             self.metrics

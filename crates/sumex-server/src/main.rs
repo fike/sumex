@@ -1078,6 +1078,9 @@ async fn run_server_with_shutdown(
         engine_builder = engine_builder.with_k8s_pool_b(k8s.clone());
     }
     let engine = Arc::new(engine_builder);
+    if let Err(err) = engine.seed_metrics_from_cas().await {
+        tracing::warn!(error = %err, "failed seeding Prometheus counters from persisted SQLite runs on startup");
+    }
 
     // Bind gRPC and HTTP listeners before spawning background GC, scheduler, or poller loops.
     let grpc_listener = tokio::net::TcpListener::bind(args.grpc_addr)
