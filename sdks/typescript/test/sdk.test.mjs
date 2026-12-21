@@ -24,6 +24,8 @@ test("ESM exports build a valid v1.0 pipeline DAG", () => {
     interface_inputs: ["crates/core/**/*.rs"],
     ast_early_cutoff: { enabled: true, languages: ["rust"] },
   });
+  const s3 = step("jest-test", { command: ["bun", "test"], distiller: "jest" });
+  const s4 = step("junit-test", { command: ["mvn", "test"], distiller: "junit" });
   const e1 = evalStep("judge", {
     depends_on: ["lint", "test"],
     rubric: "Verify policy invariants",
@@ -45,6 +47,8 @@ test("ESM exports build a valid v1.0 pipeline DAG", () => {
   );
   assert.deepEqual(pipeline.steps[1].interface_inputs, ["crates/core/**/*.rs"]);
   assert.equal(pipeline.steps[1].distiller, "sarif");
+  assert.equal(s3.distiller, "jest");
+  assert.equal(s4.distiller, "junit");
   assert.equal(pipeline.evals?.length, 1);
   assert.equal(pipeline.evals?.[0].id, "judge");
   assert.equal(pipeline.evals?.[0].blocking, true);
@@ -76,6 +80,12 @@ test("generated TypeScript declaration files export all SDK symbols", () => {
       "Stage",
       "CachePolicy",
       "DistillerKind",
+      "\"jest\"",
+      "\"vitest\"",
+      "\"junit\"",
+      "\"maven\"",
+      "\"gradle\"",
+      "\"javac\"",
       "\"sarif\"",
       "IsolationTier",
       "StepInput",

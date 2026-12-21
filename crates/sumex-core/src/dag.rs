@@ -140,8 +140,12 @@ pub enum DistillerKind {
     Auto,
     Cargo,
     Tsc,
+    #[serde(alias = "vitest")]
+    Jest,
     Pytest,
     Go,
+    #[serde(alias = "maven", alias = "gradle", alias = "javac")]
+    Junit,
     #[serde(rename = "sarif")]
     Sarif,
     Generic,
@@ -154,8 +158,10 @@ impl DistillerKind {
             Self::Auto => "auto",
             Self::Cargo => "cargo",
             Self::Tsc => "tsc",
+            Self::Jest => "jest",
             Self::Pytest => "pytest",
             Self::Go => "go",
+            Self::Junit => "junit",
             Self::Sarif => "sarif",
             Self::Generic => "generic",
         }
@@ -1689,10 +1695,24 @@ mod tests {
         assert_eq!(DistillerKind::Auto.as_str(), "auto");
         assert_eq!(DistillerKind::Cargo.as_str(), "cargo");
         assert_eq!(DistillerKind::Tsc.as_str(), "tsc");
+        assert_eq!(DistillerKind::Jest.as_str(), "jest");
         assert_eq!(DistillerKind::Pytest.as_str(), "pytest");
         assert_eq!(DistillerKind::Go.as_str(), "go");
+        assert_eq!(DistillerKind::Junit.as_str(), "junit");
         assert_eq!(DistillerKind::Sarif.as_str(), "sarif");
         assert_eq!(DistillerKind::Generic.as_str(), "generic");
+
+        for (raw, expected) in [
+            ("\"jest\"", DistillerKind::Jest),
+            ("\"vitest\"", DistillerKind::Jest),
+            ("\"junit\"", DistillerKind::Junit),
+            ("\"maven\"", DistillerKind::Junit),
+            ("\"gradle\"", DistillerKind::Junit),
+            ("\"javac\"", DistillerKind::Junit),
+        ] {
+            let parsed: DistillerKind = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected, "raw={raw}");
+        }
 
         assert_eq!(IsolationTier::Auto.as_str(), "auto");
         assert_eq!(IsolationTier::Warm.as_str(), "warm");

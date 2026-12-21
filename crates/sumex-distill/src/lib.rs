@@ -4,28 +4,29 @@
 pub mod evals;
 
 mod ansi;
+mod budget;
 mod cargo;
 mod generic;
 mod go;
+mod jest;
+mod junit;
 mod pytest;
+mod registry;
 mod sarif;
 mod snippet;
 mod tsc;
 
 pub use ansi::strip_ansi;
+pub use budget::{apply_token_budget, apply_token_budget_to_reports, estimate_tokens};
 pub use evals::{EvalClient, EvalConfig, EvalVerdict, validate_eval_config};
+pub use registry::{DiagnosticParser, DiagnosticParserRegistry, ParseOutcome, ParserInput};
 pub use sarif::{is_sarif_payload, parse_sarif_json};
 
-use cargo::{parse_cargo_json, parse_rustc_text};
-use generic::parse_generic;
-use go::parse_go_text;
-use pytest::parse_pytest_text;
-use sarif::parse_sarif_json_in_workspace;
+use budget::refresh_compression_stats;
 use serde::{Deserialize, Serialize};
 use snippet::cap_diagnostic_fields;
 use std::path::Path;
 use sumex_core::DistillerKind;
-use tsc::parse_tsc_text;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlakinessReport {
@@ -100,10 +101,20 @@ pub struct DistillRequest<'a> {
     pub raw_log_cas_hash: &'a str,
     pub workspace_root: Option<&'a Path>,
     pub max_diagnostics: usize,
+    pub max_tokens: Option<usize>,
 }
 
-/// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics.
+/// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics
+/// using the built-in [`DiagnosticParserRegistry`].
 pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
+    distill_output_with_registry(req, DiagnosticParserRegistry::builtin())
+}
+
+/// Distills raw stdout/stderr using a caller-supplied [`DiagnosticParserRegistry`].
+pub fn distill_output_with_registry(
+    req: &DistillRequest<'_>,
+    registry: &DiagnosticParserRegistry,
+) -> DistilledDiagnostics {
     let DistillRequest {
         run_id,
         step_id,
@@ -113,6 +124,7 @@ pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
         raw_log_cas_hash,
         workspace_root,
         max_diagnostics,
+        max_tokens,
     } = *req;
     let raw_bytes = raw_stdout.len() + raw_stderr.len();
     let stdout_str = strip_ansi(&String::from_utf8_lossy(raw_stdout));
@@ -125,68 +137,16 @@ pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
         format!("{stdout_str}\n{stderr_str}")
     };
 
-    let mut recognized_sarif = false;
-    let mut all_diags = match kind {
-        DistillerKind::Cargo => {
-            let mut d = parse_cargo_json(&stdout_str, workspace_root);
-            if d.is_empty() {
-                d = parse_rustc_text(&combined, workspace_root);
-            }
-            d
-        }
-        DistillerKind::Tsc => parse_tsc_text(&combined, workspace_root),
-        DistillerKind::Sarif => {
-            if let Some(d) = parse_sarif_json_in_workspace(&stdout_str, workspace_root)
-                .or_else(|| parse_sarif_json_in_workspace(&stderr_str, workspace_root))
-                .or_else(|| parse_sarif_json_in_workspace(&combined, workspace_root))
-            {
-                recognized_sarif = true;
-                d
-            } else {
-                vec![]
-            }
-        }
-        DistillerKind::Auto => {
-            if let Some(sarif_diags) = parse_sarif_json_in_workspace(&stdout_str, workspace_root)
-                .or_else(|| parse_sarif_json_in_workspace(&stderr_str, workspace_root))
-            {
-                recognized_sarif = true;
-                sarif_diags
-            } else {
-                let cargo = parse_cargo_json(&stdout_str, workspace_root);
-                if !cargo.is_empty() {
-                    cargo
-                } else {
-                    let rustc = parse_rustc_text(&combined, workspace_root);
-                    // Only let rustc text pre-empt tsc/pytest/go/generic when it matched
-                    // an unmistakable rustc error code (`E0308`) or `--> file:line:col` span.
-                    if rustc.iter().any(|d| d.code.is_some() || d.file.is_some()) {
-                        rustc
-                    } else {
-                        let mut d = parse_tsc_text(&combined, workspace_root);
-                        if d.is_empty() {
-                            d = parse_pytest_text(&combined, workspace_root);
-                        }
-                        if d.is_empty() {
-                            d = parse_go_text(&combined, workspace_root);
-                        }
-                        if d.is_empty() {
-                            d = parse_generic(&combined, workspace_root);
-                        }
-                        if d.is_empty() {
-                            d = rustc;
-                        }
-                        d
-                    }
-                }
-            }
-        }
-        DistillerKind::Pytest => parse_pytest_text(&combined, workspace_root),
-        DistillerKind::Go => parse_go_text(&combined, workspace_root),
-        DistillerKind::Generic => parse_generic(&combined, workspace_root),
+    let input = ParserInput {
+        stdout: &stdout_str,
+        stderr: &stderr_str,
+        combined: &combined,
+        workspace_root,
     };
+    let outcome = registry.parse_for_kind(kind, &input);
+    let mut all_diags = outcome.diagnostics;
 
-    if !recognized_sarif && all_diags.is_empty() && !combined.trim().is_empty() {
+    if !outcome.suppress_tail_fallback && all_diags.is_empty() && !combined.trim().is_empty() {
         let tail: Vec<&str> = combined
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -240,19 +200,10 @@ pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
         workdir: None,
     };
 
-    let serialized_len = serde_json::to_string(&report).map(|s| s.len()).unwrap_or(0);
-    let ratio = if raw_bytes > 0 {
-        (1.0 - (serialized_len as f64 / raw_bytes as f64)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let tokens_saved = raw_bytes.saturating_sub(serialized_len) / 4;
-    report.compression = CompressionStats {
-        raw_bytes,
-        distilled_bytes: serialized_len,
-        compression_ratio: (ratio * 1000.0).round() / 1000.0,
-        estimated_tokens_saved: tokens_saved,
-    };
+    refresh_compression_stats(&mut report);
+    if let Some(budget) = max_tokens {
+        apply_token_budget(&mut report, budget);
+    }
     report
 }
 
@@ -284,6 +235,7 @@ mod tests {
             raw_log_cas_hash: "sha256:abc",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
@@ -329,6 +281,7 @@ mod tests {
             raw_log_cas_hash: "sha256:111",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
@@ -344,6 +297,7 @@ mod tests {
             raw_log_cas_hash: "sha256:222",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(generic_rep.diagnostics.len(), 1);
         assert_eq!(
@@ -361,6 +315,7 @@ mod tests {
             raw_log_cas_hash: "sha256:333",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(fallback.diagnostics.len(), 1);
         assert!(fallback.diagnostics[0].message.contains("unexpected crash"));
@@ -379,6 +334,7 @@ mod tests {
             raw_log_cas_hash: "sha256:def",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("TS2322"));
@@ -425,6 +381,7 @@ mod tests {
             raw_log_cas_hash: "sha256:py",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(py_rep.diagnostics.len(), 2);
         assert_eq!(
@@ -457,6 +414,7 @@ mod tests {
             raw_log_cas_hash: "sha256:go",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 2);
         assert_eq!(go_rep.diagnostics[0].category, "test_failure");
@@ -481,6 +439,7 @@ mod tests {
             raw_log_cas_hash: "sha256:ago",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(auto_go.diagnostics.len(), 1);
         assert_eq!(auto_go.diagnostics[0].category, "compile_error");
@@ -553,6 +512,7 @@ mod tests {
                 raw_log_cas_hash: "sha256:000",
                 workspace_root: Some(&ws),
                 max_diagnostics: 10,
+                max_tokens: None,
             });
             assert_eq!(rep.diagnostics.len(), 1);
             assert!(rep.diagnostics[0].ast_context.is_none());
@@ -583,6 +543,7 @@ mod tests {
             raw_log_cas_hash: "sha256:u",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_utf8.diagnostics.len(), 1);
         assert_eq!(rep_utf8.diagnostics[0].code.as_deref(), Some("E0308"));
@@ -604,6 +565,7 @@ error[E0425]: cannot find value `x`\n\
             raw_log_cas_hash: "sha256:s",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_scoped.diagnostics.len(), 2);
         assert_eq!(rep_scoped.diagnostics[0].file, None);
@@ -658,6 +620,7 @@ error[E0425]: cannot find value `x`\n\
             raw_log_cas_hash: "sha256:jn",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_json.diagnostics.len(), 1);
         assert_eq!(rep_json.diagnostics[0].code.as_deref(), Some("E0425"));
@@ -677,6 +640,7 @@ error: Command failed with exit code 2\n";
             raw_log_cas_hash: "sha256:atsc",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_tsc.diagnostics.len(), 1);
         assert_eq!(rep_tsc.diagnostics[0].code.as_deref(), Some("TS2322"));
@@ -696,6 +660,7 @@ error: Command failed with exit code 1\n";
             raw_log_cas_hash: "sha256:apy",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_py.diagnostics.len(), 1);
         assert_eq!(
@@ -719,6 +684,7 @@ error: Command failed with exit code 2\n";
             raw_log_cas_hash: "sha256:ago2",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_go.diagnostics.len(), 1);
         assert_eq!(rep_go.diagnostics[0].file.as_deref(), Some("pkg/main.go"));
@@ -750,6 +716,7 @@ error: Command failed with exit code 2\n";
             raw_log_cas_hash: "sha256:pyf",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         // Should NOT contain DeprecationWarning or UserWarning, nor echoed source / `~~^~~`.
         assert!(
@@ -808,6 +775,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:gof",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep.diagnostics.len(), 3, "got: {:?}", rep.diagnostics);
         assert_eq!(rep.diagnostics[0].file.as_deref(), Some("fail_test.go"));
@@ -841,6 +809,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:tm",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(tsc_rep.diagnostics.len(), 2);
         assert_eq!(tsc_rep.diagnostics[0].code.as_deref(), Some("TS1005"));
@@ -866,6 +835,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:tr",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(tb_rep.diagnostics.len(), 1);
         assert_eq!(tb_rep.diagnostics[0].message, "Traceback failure");
@@ -892,6 +862,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:gp",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 1);
         assert_eq!(go_rep.diagnostics[0].id, "diag_1");
@@ -918,6 +889,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:ansi",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep.diagnostics.len(), 1);
         assert_eq!(rep.diagnostics[0].code.as_deref(), Some("TS2322"));
@@ -1078,6 +1050,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:sarif",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep.workdir, None);
         let serialized = serde_json::to_string(&rep).unwrap();
@@ -1150,6 +1123,7 @@ pkg/other.go:7:3: syntax error\n";
                 raw_log_cas_hash: "sha256:empty",
                 workspace_root: None,
                 max_diagnostics: 10,
+                max_tokens: None,
             });
             assert!(
                 rep.diagnostics.is_empty(),
@@ -1168,6 +1142,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:crash",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(crash.diagnostics.len(), 1);
         assert_eq!(crash.diagnostics[0].category, "runtime_error");
@@ -1218,6 +1193,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:baduri",
             workspace_root: Some(ws.path()),
             max_diagnostics: 20,
+            max_tokens: None,
         });
         assert_eq!(bad_rep.diagnostics.len(), unsafe_uris.len());
         for d in &bad_rep.diagnostics {
@@ -1331,6 +1307,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:gosub",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 1, "got: {:?}", go_rep.diagnostics);
         assert_eq!(
@@ -1352,6 +1329,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:goeq",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_eq_rep.diagnostics.len(), 1);
         assert_eq!(
@@ -1427,6 +1405,7 @@ pkg/other.go:7:3: syntax error\n";
                 raw_log_cas_hash: "sha256:cap",
                 workspace_root: None,
                 max_diagnostics: 10,
+                max_tokens: None,
             });
             assert!(!rep.diagnostics.is_empty(), "kind={kind:?}");
             for d in &rep.diagnostics {
@@ -1505,6 +1484,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:goname",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 2, "got: {:?}", go_rep.diagnostics);
         assert_eq!(go_rep.diagnostics[0].file.as_deref(), Some("one_test.go"));
@@ -1607,5 +1587,1112 @@ pkg/other.go:7:3: syntax error\n";
                 "file={file}"
             );
         }
+    }
+
+    #[test]
+    fn issue_68_cargo_test_panics_backtraces_result_err_and_summary_fallback() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(
+            ws.path().join("src/math.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    assert_eq!(a, b);\n    a + b\n}\n",
+        )
+        .unwrap();
+
+        let modern = concat!(
+            "running 3 tests\n",
+            "test math::tests::adds ... FAILED\n",
+            "test math::tests::legacy ... FAILED\n",
+            "test math::tests::err_ret ... FAILED\n",
+            "test math::tests::no_block ... FAILED\n",
+            "failures:\n",
+            "\n",
+            "---- math::tests::adds stdout ----\n",
+            "thread 'math::tests::adds' (42) panicked at src/math.rs:2:5:\n",
+            "assertion `left == right` failed\n",
+            "  left: 1\n",
+            " right: 2\n",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            "stack backtrace:\n",
+            "   0: core::panicking::assert_failed\n",
+            "             at /rustc/abc/library/core/src/panicking.rs:10:5\n",
+            "   1: demo::math::add\n",
+            "             at ./src/math.rs:2:5\n",
+            "\n",
+            "---- math::tests::legacy stdout ----\n",
+            "thread 'math::tests::legacy' panicked at 'boom legacy', src/math.rs:3:5\n",
+            "\n",
+            "---- math::tests::err_ret stdout ----\n",
+            "Error: bad config\n",
+            "\n",
+            "failures:\n",
+            "    math::tests::adds\n",
+            "test result: FAILED. 0 passed; 4 failed; 0 ignored\n",
+        );
+
+        let rep = distill_output(&DistillRequest {
+            run_id: "run_ct",
+            step_id: "test",
+            kind: &DistillerKind::Auto,
+            raw_stdout: modern.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:ct",
+            workspace_root: Some(ws.path()),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(rep.diagnostics.len(), 4, "got: {:?}", rep.diagnostics);
+
+        let d0 = &rep.diagnostics[0];
+        assert_eq!(d0.category, "test_failure");
+        assert_eq!(d0.code.as_deref(), Some("panic"));
+        assert_eq!(d0.file.as_deref(), Some("src/math.rs"));
+        assert_eq!(d0.line, Some(2));
+        assert_eq!(d0.column, Some(5));
+        assert_eq!(d0.symbol_signature.as_deref(), Some("math::tests::adds"));
+        assert!(d0.message.contains("assertion `left == right` failed"));
+        assert!(!d0.message.starts_with(" | "));
+        assert!(d0.message.contains("left: 1"));
+        assert_eq!(
+            d0.clean_stack_trace,
+            vec!["src/math.rs:2:5 (demo::math::add)"]
+        );
+        assert_eq!(
+            d0.ast_context
+                .as_ref()
+                .and_then(|c| c.enclosing_symbol.as_deref()),
+            Some("pub fn add(a: i32, b: i32) -> i32")
+        );
+
+        assert_eq!(rep.diagnostics[1].message, "boom legacy");
+        assert_eq!(rep.diagnostics[1].line, Some(3));
+        assert_eq!(rep.diagnostics[2].code.as_deref(), Some("test_error"));
+        assert_eq!(rep.diagnostics[2].message, "Error: bad config");
+        assert_eq!(rep.diagnostics[3].code.as_deref(), Some("test_failed"));
+        assert_eq!(
+            rep.diagnostics[3].symbol_signature.as_deref(),
+            Some("math::tests::no_block")
+        );
+    }
+
+    #[test]
+    fn issue_68_jest_vitest_suite_errors_and_node_modules_filtering() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(
+            ws.path().join("src/sum.ts"),
+            "export const sum = (a: number, b: number) => {\n  return a + b;\n};\n",
+        )
+        .unwrap();
+
+        let jest_log = concat!(
+            "FAIL src/sum.test.ts\n",
+            "  ● math › adds numbers\n",
+            "\n",
+            "    Expected: 5\n",
+            "    Received: 4\n",
+            "\n",
+            "      at Object.<anonymous> (node_modules/expect/build/index.js:12:3)\n",
+            "      at sum (src/sum.ts:2:3)\n",
+            "      at ../../etc/passwd:1:1\n",
+            "\n",
+            "  ● Test suite failed to run\n",
+            "\n",
+            "    SyntaxError: Unexpected token\n",
+            "\n",
+            "      at src/sum.ts:1:1\n",
+            "\n",
+            "Test Suites: 1 failed, 1 total\n",
+        );
+        let j_rep = distill_output(&DistillRequest {
+            run_id: "run_jest",
+            step_id: "unit",
+            kind: &DistillerKind::Auto,
+            raw_stdout: b"",
+            raw_stderr: jest_log.as_bytes(),
+            raw_log_cas_hash: "sha256:jest",
+            workspace_root: Some(ws.path()),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(j_rep.diagnostics.len(), 2, "got: {:?}", j_rep.diagnostics);
+        assert_eq!(j_rep.diagnostics[0].file.as_deref(), Some("src/sum.ts"));
+        assert_eq!(j_rep.diagnostics[0].line, Some(2));
+        assert_eq!(j_rep.diagnostics[0].column, Some(3));
+        assert_eq!(
+            j_rep.diagnostics[0].clean_stack_trace,
+            vec!["src/sum.ts:2:3 (sum)"]
+        );
+        assert!(j_rep.diagnostics[0].message.contains("Expected: 5"));
+        assert_eq!(
+            j_rep.diagnostics[0]
+                .ast_context
+                .as_ref()
+                .and_then(|c| c.enclosing_symbol.as_deref()),
+            Some("export const sum = (a: number, b: number) =>")
+        );
+        assert_eq!(j_rep.diagnostics[1].category, "compile_error");
+        assert_eq!(j_rep.diagnostics[1].code.as_deref(), Some("SyntaxError"));
+
+        let vitest_log = concat!(
+            " FAIL  src/sum.test.ts > math > adds\n",
+            "AssertionError: expected 4 to be 5\n",
+            "- Expected\n",
+            "+ Received\n",
+            " ❯ sum src/sum.ts:2:3\n",
+            "Test Files  1 failed (1)\n",
+        );
+        let v_rep = distill_output(&DistillRequest {
+            run_id: "run_vitest",
+            step_id: "unit",
+            kind: &DistillerKind::Jest,
+            raw_stdout: vitest_log.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:vitest",
+            workspace_root: Some(ws.path()),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(v_rep.diagnostics.len(), 1);
+        assert_eq!(v_rep.diagnostics[0].code.as_deref(), Some("AssertionError"));
+        assert_eq!(v_rep.diagnostics[0].file.as_deref(), Some("src/sum.ts"));
+        assert_eq!(v_rep.diagnostics[0].line, Some(2));
+        assert_eq!(
+            v_rep.diagnostics[0].symbol_signature.as_deref(),
+            Some("math > adds")
+        );
+        assert!(DiagnosticParserRegistry::builtin().get("vitest").is_some());
+    }
+
+    #[test]
+    fn issue_68_junit_xml_xxe_safety_maven_gradle_and_javac() {
+        let ws = tempfile::tempdir().unwrap();
+        let java_dir = ws.path().join("src/test/java/com/acme");
+        std::fs::create_dir_all(&java_dir).unwrap();
+        std::fs::write(
+            java_dir.join("CalcTest.java"),
+            "package com.acme;\npublic class CalcTest {\n  @Test\n  @Override\n  public void adds() {\n    assertEquals(5, 2 + 2);\n  }\n}\n",
+        )
+        .unwrap();
+
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!-- comment -->\n",
+            "<!DOCTYPE testsuites [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>\n",
+            "<testsuites>\n",
+            "  <testsuite name=\"com.acme.CalcTest\" tests=\"2\" failures=\"1\" errors=\"1\">\n",
+            "    <testcase classname=\"com.acme.CalcTest\" name=\"adds\">\n",
+            "      <failure type=\"org.opentest4j.AssertionFailedError\" message=\"expected &lt;5&gt; but got &quot;4&quot;\">\n",
+            "<![CDATA[AssertionFailedError: &xxe; literal\n",
+            "\tat org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:100)\n",
+            "\tat com.acme.CalcTest.adds(CalcTest.java:6)\n",
+            "]]>\n",
+            "      </failure>\n",
+            "    </testcase>\n",
+            "    <testcase classname=\"com.acme.CalcTest\" name=\"boom\">\n",
+            "      <error type=\"java.lang.IllegalStateException\" message=\"boom &#x21;\"/>\n",
+            "    </testcase>\n",
+            "    <testcase classname=\"com.acme.CalcTest\" name=\"ok\"/>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        );
+        let xml_rep = distill_output(&DistillRequest {
+            run_id: "run_junit",
+            step_id: "test",
+            kind: &DistillerKind::Auto,
+            raw_stdout: xml.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:junit",
+            workspace_root: Some(ws.path()),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(
+            xml_rep.diagnostics.len(),
+            2,
+            "got: {:?}",
+            xml_rep.diagnostics
+        );
+        let d0 = &xml_rep.diagnostics[0];
+        assert_eq!(d0.code.as_deref(), Some("AssertionFailedError"));
+        assert_eq!(d0.symbol_signature.as_deref(), Some("CalcTest#adds"));
+        assert_eq!(d0.message, "expected <5> but got \"4\"");
+        assert_eq!(
+            d0.file.as_deref(),
+            Some("src/test/java/com/acme/CalcTest.java")
+        );
+        assert_eq!(d0.line, Some(6));
+        assert_eq!(
+            d0.clean_stack_trace,
+            vec!["src/test/java/com/acme/CalcTest.java:6 (com.acme.CalcTest.adds)"]
+        );
+        assert_eq!(
+            d0.ast_context
+                .as_ref()
+                .and_then(|c| c.enclosing_symbol.as_deref()),
+            Some("public void adds()")
+        );
+        assert_eq!(
+            xml_rep.diagnostics[1].code.as_deref(),
+            Some("IllegalStateException")
+        );
+        assert_eq!(xml_rep.diagnostics[1].message, "boom !");
+
+        // Clean 0-failure JUnit XML suppresses fallback under Junit preset, not non-XML errors.
+        let clean_xml = "<testsuite name=\"ok\" tests=\"1\" failures=\"0\"><testcase classname=\"A\" name=\"b\"/></testsuite>";
+        let clean_rep = distill_output(&DistillRequest {
+            run_id: "run_clean_junit",
+            step_id: "test",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:cj",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert!(clean_rep.diagnostics.is_empty());
+
+        let auto_clean_plus_err = format!("{clean_xml}\nfatal: JVM crashed\n");
+        let auto_rep = distill_output(&DistillRequest {
+            run_id: "run_clean_auto",
+            step_id: "test",
+            kind: &DistillerKind::Auto,
+            raw_stdout: auto_clean_plus_err.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:ca",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(auto_rep.diagnostics.len(), 1);
+        assert!(auto_rep.diagnostics[0].message.contains("JVM crashed"));
+
+        let mvn_gradle = concat!(
+            "[ERROR] src/test/java/com/acme/CalcTest.java:[6,5] cannot find symbol\n",
+            "src/test/java/com/acme/CalcTest.java:6: error: incompatible types\n",
+            "[ERROR] com.acme.CalcTest.adds -- Time elapsed: 0.01 s <<< FAILURE!\n",
+            "java.lang.AssertionError: bad sum\n",
+            "\tat com.acme.CalcTest.adds(CalcTest.java:6)\n",
+            "\n",
+            "[ERROR] fails(com.acme.CalcTest)  Time elapsed: 0.02 s  <<< ERROR!\n",
+            "java.lang.NullPointerException: null\n",
+            "\tat com.acme.CalcTest.adds(CalcTest.java:6)\n",
+            "\n",
+            "com.acme.CalcTest > gradleCase() FAILED\n",
+            "    java.lang.AssertionError: wrong\n",
+            "        at com.acme.CalcTest.adds(CalcTest.java:6)\n",
+        );
+        let mg_rep = distill_output(&DistillRequest {
+            run_id: "run_mg",
+            step_id: "java",
+            kind: &DistillerKind::Junit,
+            raw_stdout: mvn_gradle.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:mg",
+            workspace_root: Some(ws.path()),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(mg_rep.diagnostics.len(), 5, "got: {:?}", mg_rep.diagnostics);
+        assert_eq!(mg_rep.diagnostics[0].category, "compile_error");
+        assert_eq!(mg_rep.diagnostics[1].category, "compile_error");
+        assert_eq!(
+            mg_rep.diagnostics[2].symbol_signature.as_deref(),
+            Some("CalcTest#adds")
+        );
+        assert_eq!(
+            mg_rep.diagnostics[3].symbol_signature.as_deref(),
+            Some("CalcTest#fails")
+        );
+        assert_eq!(
+            mg_rep.diagnostics[4].symbol_signature.as_deref(),
+            Some("CalcTest#gradleCase")
+        );
+        assert!(DiagnosticParserRegistry::builtin().get("maven").is_some());
+        assert!(DiagnosticParserRegistry::builtin().get("gradle").is_some());
+        assert!(DiagnosticParserRegistry::builtin().get("javac").is_some());
+    }
+
+    #[test]
+    fn issue_68_custom_registry_ast_context_edges_and_max_tokens_budget() {
+        use crate::snippet::{
+            ast_language_for_snippet_path, extract_enclosing_symbol_with_ast_limit,
+            normalize_workspace_rel_path,
+        };
+        use sumex_core::AstLanguage;
+
+        struct CustomParser;
+        impl DiagnosticParser for CustomParser {
+            fn id(&self) -> &'static str {
+                "custom-demo"
+            }
+            fn matches_alias(&self, name: &str) -> bool {
+                name.eq_ignore_ascii_case("cdemo")
+            }
+            fn auto_priority(&self) -> u16 {
+                1
+            }
+            fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+                if input.combined.contains("CUSTOM_BOOM") {
+                    ParseOutcome {
+                        diagnostics: vec![DistilledDiagnostic {
+                            id: "diag_1".into(),
+                            severity: "error".into(),
+                            category: "custom".into(),
+                            code: Some("C001".into()),
+                            file: None,
+                            line: None,
+                            column: None,
+                            end_line: None,
+                            symbol_signature: None,
+                            ast_context: None,
+                            message: "custom hit".into(),
+                            clean_stack_trace: vec![],
+                            hint: None,
+                        }],
+                        suppress_tail_fallback: false,
+                    }
+                } else {
+                    ParseOutcome::default()
+                }
+            }
+        }
+
+        let mut reg = DiagnosticParserRegistry::with_builtins();
+        reg.register(Box::new(CustomParser));
+        assert_eq!(reg.parser_ids().first().copied(), Some("custom-demo"));
+        assert!(reg.get("cdemo").is_some());
+        let custom_rep = distill_output_with_registry(
+            &DistillRequest {
+                run_id: "r_custom",
+                step_id: "s",
+                kind: &DistillerKind::Auto,
+                raw_stdout: b"CUSTOM_BOOM",
+                raw_stderr: b"",
+                raw_log_cas_hash: "sha256:c",
+                workspace_root: None,
+                max_diagnostics: 10,
+                max_tokens: None,
+            },
+            &reg,
+        );
+        assert_eq!(custom_rep.diagnostics.len(), 1);
+        assert_eq!(custom_rep.diagnostics[0].code.as_deref(), Some("C001"));
+
+        // Sibling nested function must NOT steal enclosing function; AST byte limit & non-AST fallback work.
+        let rust_nested = "pub(crate) fn outer() {\n    fn inner() {}\n    let y = 1;\n}\n";
+        let rust_lines: Vec<&str> = rust_nested.lines().collect();
+        assert_eq!(
+            extract_enclosing_symbol_with_ast_limit(
+                Path::new("src/lib.rs"),
+                rust_nested,
+                &rust_lines,
+                3,
+                1024
+            )
+            .as_deref(),
+            Some("pub(crate) fn outer()")
+        );
+        assert_eq!(
+            extract_enclosing_symbol_with_ast_limit(
+                Path::new("src/lib.rs"),
+                rust_nested,
+                &rust_lines,
+                3,
+                rust_nested.len() - 1
+            ),
+            None
+        );
+        assert_eq!(
+            extract_enclosing_symbol_with_ast_limit(
+                Path::new("src/lib.rs"),
+                rust_nested,
+                &rust_lines,
+                3,
+                rust_nested.len()
+            )
+            .as_deref(),
+            Some("pub(crate) fn outer()")
+        );
+
+        for (ext_file, src, expected) in [
+            (
+                "a.mjs",
+                "function helper() {\n  return 1;\n}\n",
+                "function helper()",
+            ),
+            (
+                "b.cjs",
+                "const run = () => {\n  return 2;\n};\n",
+                "const run = () =>",
+            ),
+            (
+                "c.jsx",
+                "function App() {\n  return <div />;\n}\n",
+                "function App()",
+            ),
+            (
+                "d.rb",
+                "class Widget\n  def draw\n    x = 1\n  end\nend\n",
+                "def draw",
+            ),
+            (
+                "e.php",
+                "function greet() {\n  return 1;\n}\n",
+                "function greet()",
+            ),
+            ("f.kt", "class Box {\n  val x = 1\n}\n", "class Box"),
+        ] {
+            let lns: Vec<&str> = src.lines().collect();
+            let line_idx = lns.len().saturating_sub(1);
+            assert_eq!(
+                extract_enclosing_symbol_with_ast_limit(
+                    Path::new(ext_file),
+                    src,
+                    &lns,
+                    line_idx,
+                    1024
+                )
+                .as_deref(),
+                Some(expected),
+                "file={ext_file}"
+            );
+        }
+
+        assert_eq!(
+            ast_language_for_snippet_path(Path::new("c.jsx")),
+            Some(AstLanguage::Tsx)
+        );
+        // Verify MAX_SNIPPET_AST_BYTES allows > 1.5 KiB files through extract_snippet.
+        let medium_rs = format!(
+            "pub fn medium() {{\n{}\n    let z = 1;\n}}\n",
+            "    // pad line\n".repeat(120)
+        );
+        assert!(medium_rs.len() > 1500);
+        let med_dir = tempfile::tempdir().unwrap();
+        std::fs::write(med_dir.path().join("med.rs"), &medium_rs).unwrap();
+        let med_ctx = extract_snippet(Some(med_dir.path()), Some("med.rs"), Some(122)).unwrap();
+        assert_eq!(med_ctx.enclosing_symbol.as_deref(), Some("pub fn medium()"));
+
+        // normalize_workspace_rel_path containment checks
+        let ws = tempfile::tempdir().unwrap();
+        assert_eq!(normalize_workspace_rel_path("", Some(ws.path())), None);
+        assert_eq!(
+            normalize_workspace_rel_path("a\0b.rs", Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_workspace_rel_path("https://example.com/a.rs", Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_workspace_rel_path("../secret.rs", Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_workspace_rel_path("C:/Windows/a.rs", Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_workspace_rel_path("/etc/passwd", Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_workspace_rel_path("./src\\lib.rs", Some(ws.path())).as_deref(),
+            Some("src/lib.rs")
+        );
+        let abs_inside = format!("{}/src/lib.rs", ws.path().display());
+        assert_eq!(
+            normalize_workspace_rel_path(&abs_inside, Some(ws.path())).as_deref(),
+            Some("src/lib.rs")
+        );
+
+        // max_tokens progressive degradation
+        assert_eq!(estimate_tokens(0), 0);
+        assert_eq!(estimate_tokens(1), 1);
+        assert_eq!(estimate_tokens(4), 1);
+        assert_eq!(estimate_tokens(5), 2);
+
+        let make_rich_report = |step_id: &str| DistilledDiagnostics {
+            schema_version: "1.0".into(),
+            run_id: "r_tok".into(),
+            step_id: step_id.into(),
+            flakiness: FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: CompressionStats {
+                raw_bytes: 5000,
+                distilled_bytes: 0,
+                compression_ratio: 0.0,
+                estimated_tokens_saved: 0,
+            },
+            raw_log_cas_hash: "sha256:tok".into(),
+            diagnostics: vec![
+                DistilledDiagnostic {
+                    id: "diag_1".into(),
+                    severity: "error".into(),
+                    category: "compile_error".into(),
+                    code: Some("E0308".into()),
+                    file: Some("src/lib.rs".into()),
+                    line: Some(10),
+                    column: Some(5),
+                    end_line: Some(10),
+                    symbol_signature: Some("fn a()".into()),
+                    ast_context: Some(AstContext {
+                        enclosing_symbol: Some("fn a()".into()),
+                        snippet: "x".repeat(300),
+                    }),
+                    message: format!("{}🦀", "m".repeat(300)),
+                    clean_stack_trace: vec!["src/lib.rs:10".into(), "src/main.rs:2".into()],
+                    hint: Some("h".repeat(200)),
+                },
+                DistilledDiagnostic {
+                    id: "diag_2".into(),
+                    severity: "error".into(),
+                    category: "compile_error".into(),
+                    code: Some("E0425".into()),
+                    file: None,
+                    line: None,
+                    column: None,
+                    end_line: None,
+                    symbol_signature: None,
+                    ast_context: None,
+                    message: "second error".into(),
+                    clean_stack_trace: vec![],
+                    hint: None,
+                },
+            ],
+            truncated_count: 0,
+            workdir: None,
+        };
+
+        let mut zero_rep = make_rich_report("zero");
+        apply_token_budget(&mut zero_rep, 0);
+        assert!(zero_rep.diagnostics.is_empty());
+        assert_eq!(zero_rep.truncated_count, 2);
+
+        let mut med_rep = make_rich_report("med");
+        apply_token_budget(&mut med_rep, 180);
+        assert_eq!(med_rep.diagnostics.len(), 1);
+        assert!(med_rep.truncated_count >= 1);
+        assert!(estimate_tokens(med_rep.compression.distilled_bytes) <= 180);
+        assert!(med_rep.diagnostics[0].clean_stack_trace.is_empty());
+        assert!(med_rep.diagnostics[0].ast_context.is_none());
+        assert!(med_rep.diagnostics[0].hint.is_none());
+
+        let mut tiny_rep = make_rich_report("tiny");
+        apply_token_budget(&mut tiny_rep, 10);
+        assert!(tiny_rep.diagnostics.is_empty());
+        assert_eq!(tiny_rep.truncated_count, 2);
+
+        let mut multi = vec![make_rich_report("s1"), make_rich_report("s2")];
+        apply_token_budget_to_reports(&mut multi, 220);
+        let multi_bytes = serde_json::to_string(&multi).unwrap().len();
+        assert!(
+            estimate_tokens(multi_bytes) <= 220,
+            "multi_bytes={multi_bytes}"
+        );
+
+        let mut multi_zero = vec![make_rich_report("s1")];
+        apply_token_budget_to_reports(&mut multi_zero, 0);
+        assert!(multi_zero.is_empty());
+    }
+
+    #[test]
+    fn issue_68_kills_budget_registry_cargo_jest_and_junit_mutants() {
+        use crate::budget::refresh_compression_stats;
+        use crate::registry::DiagnosticParserRegistry;
+
+        let mk_diag = |id: &str, msg: &str| DistilledDiagnostic {
+            id: id.into(),
+            severity: "error".into(),
+            category: "compile_error".into(),
+            code: Some("E0001".into()),
+            file: None,
+            line: None,
+            column: None,
+            end_line: None,
+            symbol_signature: None,
+            ast_context: None,
+            message: msg.into(),
+            clean_stack_trace: vec![],
+            hint: None,
+        };
+        let mk_rep = |step_id: &str, raw_bytes: usize, diags: Vec<DistilledDiagnostic>| {
+            DistilledDiagnostics {
+                schema_version: "1.0".into(),
+                run_id: "r".into(),
+                step_id: step_id.into(),
+                flakiness: FlakinessReport {
+                    verified_deterministic: true,
+                    reexecutions: 0,
+                    flaky_detected: false,
+                },
+                compression: CompressionStats {
+                    raw_bytes,
+                    distilled_bytes: 0,
+                    compression_ratio: 0.0,
+                    estimated_tokens_saved: 0,
+                },
+                raw_log_cas_hash: "sha256:b".into(),
+                diagnostics: diags,
+                truncated_count: 0,
+                workdir: None,
+            }
+        };
+
+        // 1. budget.rs: refresh_compression_stats exact math and raw_bytes == 0.
+        let mut r_zero = mk_rep("z", 0, vec![]);
+        refresh_compression_stats(&mut r_zero);
+        assert!(!r_zero.compression.compression_ratio.is_nan());
+        assert_eq!(r_zero.compression.compression_ratio, 0.0);
+        assert_eq!(r_zero.compression.estimated_tokens_saved, 0);
+
+        let mut r_known = mk_rep("k", 1000, vec![mk_diag("diag_1", "short")]);
+        refresh_compression_stats(&mut r_known);
+        let d_len = r_known.compression.distilled_bytes;
+        assert!(d_len > 0 && d_len < 1000);
+        let expected_ratio =
+            (((1.0 - (d_len as f64 / 1000.0)).clamp(0.0, 1.0)) * 1000.0).round() / 1000.0;
+        assert_eq!(r_known.compression.compression_ratio, expected_ratio);
+        assert_eq!(
+            r_known.compression.estimated_tokens_saved,
+            (1000 - d_len) / 4
+        );
+
+        // Exact-fit 2-diag, 1-diag, 2-report, and 1-report boundaries + empty-message shrink break.
+        let pad_to_mult4 = |mut rep: DistilledDiagnostics| -> (DistilledDiagnostics, usize) {
+            for _ in 0..8 {
+                refresh_compression_stats(&mut rep);
+                let cur = serde_json::to_string(&rep).unwrap().len();
+                let rem = (4 - (cur % 4)) % 4;
+                if rem == 0 {
+                    break;
+                }
+                rep.diagnostics[0].message.push_str(&"p".repeat(rem));
+            }
+            refresh_compression_stats(&mut rep);
+            let len = serde_json::to_string(&rep).unwrap().len();
+            assert_eq!(len % 4, 0);
+            (rep, len / 4)
+        };
+        let (mut two_fit, two_tok) = pad_to_mult4(mk_rep(
+            "t2",
+            2000,
+            vec![mk_diag("diag_1", "aaa"), mk_diag("diag_2", "bbb")],
+        ));
+        let two_orig_msg = two_fit.diagnostics[0].message.clone();
+        apply_token_budget(&mut two_fit, two_tok);
+        assert_eq!(two_fit.diagnostics.len(), 2);
+        assert_eq!(two_fit.truncated_count, 0);
+        assert_eq!(two_fit.diagnostics[0].message, two_orig_msg);
+
+        let (mut one_fit, one_tok) =
+            pad_to_mult4(mk_rep("t1", 2000, vec![mk_diag("diag_1", "exact")]));
+        let one_orig_msg = one_fit.diagnostics[0].message.clone();
+        apply_token_budget(&mut one_fit, one_tok);
+        assert_eq!(one_fit.diagnostics.len(), 1);
+        assert_eq!(one_fit.truncated_count, 0);
+        assert_eq!(one_fit.diagnostics[0].message, one_orig_msg);
+
+        let mut empty_msg_tiny = mk_rep("em", 500, vec![mk_diag("diag_1", "")]);
+        apply_token_budget(&mut empty_msg_tiny, 10);
+        assert!(empty_msg_tiny.diagnostics.is_empty());
+        assert_eq!(empty_msg_tiny.truncated_count, 1);
+
+        let mut two_reps = vec![
+            mk_rep("s1", 500, vec![mk_diag("diag_1", "a")]),
+            mk_rep("s2", 500, vec![mk_diag("diag_1", "b")]),
+        ];
+        for r in &mut two_reps {
+            refresh_compression_stats(r);
+        }
+        for _ in 0..8 {
+            refresh_compression_stats(&mut two_reps[0]);
+            let cur = serde_json::to_string(&two_reps).unwrap().len();
+            let rem_arr = (4 - (cur % 4)) % 4;
+            if rem_arr == 0 {
+                break;
+            }
+            two_reps[0].diagnostics[0]
+                .message
+                .push_str(&"q".repeat(rem_arr));
+        }
+        refresh_compression_stats(&mut two_reps[0]);
+        let exact_arr_len = serde_json::to_string(&two_reps).unwrap().len();
+        assert_eq!(exact_arr_len % 4, 0);
+        apply_token_budget_to_reports(&mut two_reps, exact_arr_len / 4);
+        assert_eq!(two_reps.len(), 2);
+        assert_eq!(two_reps[0].truncated_count, 0);
+        assert_eq!(two_reps[1].truncated_count, 0);
+
+        // Single report fitting cleanly vs exceeding max_bytes by 1 byte.
+        let mut one_rep_vec = vec![mk_rep("only", 500, vec![mk_diag("diag_1", "abcd")])];
+        refresh_compression_stats(&mut one_rep_vec[0]);
+        for _ in 0..8 {
+            refresh_compression_stats(&mut one_rep_vec[0]);
+            let cur = serde_json::to_string(&one_rep_vec).unwrap().len();
+            let rem_one = (4 - (cur % 4)) % 4;
+            if rem_one == 0 {
+                break;
+            }
+            one_rep_vec[0].diagnostics[0]
+                .message
+                .push_str(&"z".repeat(rem_one));
+        }
+        refresh_compression_stats(&mut one_rep_vec[0]);
+        let exact_one_len = serde_json::to_string(&one_rep_vec).unwrap().len();
+        assert_eq!(exact_one_len % 4, 0);
+        let exact_one_tok = exact_one_len / 4;
+        let orig_one_msg = one_rep_vec[0].diagnostics[0].message.clone();
+        apply_token_budget_to_reports(&mut one_rep_vec, exact_one_tok);
+        assert_eq!(one_rep_vec[0].diagnostics[0].message, orig_one_msg);
+        assert_eq!(one_rep_vec[0].truncated_count, 0);
+
+        one_rep_vec[0].diagnostics[0].message.push('!');
+        apply_token_budget_to_reports(&mut one_rep_vec, exact_one_tok);
+        assert_eq!(one_rep_vec.len(), 1);
+        assert_eq!(one_rep_vec[0].diagnostics.len(), 1);
+        let after_over = serde_json::to_string(&one_rep_vec).unwrap().len();
+        assert!(after_over <= exact_one_len);
+
+        // 2. registry.rs: default trait methods, singleton pointer, exact IDs/priorities, low-conf tie-break, confident matches.
+        struct DefaultParser;
+        impl DiagnosticParser for DefaultParser {
+            fn id(&self) -> &'static str {
+                "def-p"
+            }
+            fn parse(&self, _input: &ParserInput<'_>) -> ParseOutcome {
+                ParseOutcome::default()
+            }
+        }
+        let dp = DefaultParser;
+        assert!(!dp.matches_alias("other"));
+        assert_eq!(dp.auto_priority(), 100);
+        assert!(std::ptr::eq(
+            DiagnosticParserRegistry::builtin(),
+            DiagnosticParserRegistry::builtin()
+        ));
+        let builtin = DiagnosticParserRegistry::builtin();
+        let expected_order = [
+            ("sarif", 10u16),
+            ("junit", 20),
+            ("cargo", 30),
+            ("tsc", 40),
+            ("jest", 50),
+            ("pytest", 60),
+            ("go", 70),
+            ("generic", 90),
+        ];
+        assert_eq!(
+            builtin.parser_ids(),
+            expected_order.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+        for (id, prio) in expected_order {
+            assert_eq!(builtin.get(id).unwrap().auto_priority(), prio, "id={id}");
+        }
+
+        struct EmptyP;
+        impl DiagnosticParser for EmptyP {
+            fn id(&self) -> &'static str {
+                "a-empty"
+            }
+            fn auto_priority(&self) -> u16 {
+                1
+            }
+            fn parse(&self, _input: &ParserInput<'_>) -> ParseOutcome {
+                ParseOutcome::default()
+            }
+        }
+        struct LowP(&'static str, u16, &'static str);
+        impl DiagnosticParser for LowP {
+            fn id(&self) -> &'static str {
+                self.0
+            }
+            fn auto_priority(&self) -> u16 {
+                self.1
+            }
+            fn parse(&self, _input: &ParserInput<'_>) -> ParseOutcome {
+                ParseOutcome {
+                    diagnostics: vec![DistilledDiagnostic {
+                        id: "diag_1".into(),
+                        severity: "error".into(),
+                        category: "custom".into(),
+                        code: None,
+                        file: None,
+                        line: None,
+                        column: None,
+                        end_line: None,
+                        symbol_signature: None,
+                        ast_context: None,
+                        message: self.2.into(),
+                        clean_stack_trace: vec![],
+                        hint: None,
+                    }],
+                    suppress_tail_fallback: false,
+                }
+            }
+            fn is_confident_auto_match(&self, _outcome: &ParseOutcome) -> bool {
+                false
+            }
+        }
+        let mut low_reg = DiagnosticParserRegistry::default();
+        low_reg.register(Box::new(EmptyP));
+        low_reg.register(Box::new(LowP("b-first", 2, "first")));
+        low_reg.register(Box::new(LowP("c-second", 3, "second")));
+        let low_out = low_reg.parse_auto(&ParserInput {
+            stdout: "",
+            stderr: "",
+            combined: "",
+            workspace_root: None,
+        });
+        assert_eq!(low_out.diagnostics[0].message, "first");
+
+        // Auto: JUnit beats trailing generic error; Cargo beats tsc with code-only OR file-only.
+        let junit_plus_generic = concat!(
+            "<testsuite name=\"A\" failures=\"1\"><testcase classname=\"A\" name=\"t\">",
+            "<failure type=\"AssertionError\" message=\"boom\"/></testcase></testsuite>\n",
+            "foo.txt:1: error: later\n",
+        );
+        let jg = distill_output(&DistillRequest {
+            run_id: "r_jg",
+            step_id: "s",
+            kind: &DistillerKind::Auto,
+            raw_stdout: junit_plus_generic.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:jg",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(jg.diagnostics[0].category, "test_failure");
+
+        let cargo_code_only = "error[E0308]: bad type\nsrc/a.ts(1,1): error TS2322: nope\n";
+        let cc = distill_output(&DistillRequest {
+            run_id: "r_cc",
+            step_id: "s",
+            kind: &DistillerKind::Auto,
+            raw_stdout: cargo_code_only.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:cc",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(cc.diagnostics[0].code.as_deref(), Some("E0308"));
+
+        let cargo_file_only =
+            "error: custom fail\n  --> src/lib.rs:5:1\nsrc/a.ts(1,1): error TS2322: nope\n";
+        let cf = distill_output(&DistillRequest {
+            run_id: "r_cf",
+            step_id: "s",
+            kind: &DistillerKind::Auto,
+            raw_stdout: cargo_file_only.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:cf",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(cf.diagnostics[0].file.as_deref(), Some("src/lib.rs"));
+
+        // 3. cargo.rs: stdlib-only backtrace, inline+5 continuation cap, test result: break, standalone modern & legacy panics.
+        let cargo_edges = concat!(
+            "---- t_cap stdout ----\n",
+            "thread 't_cap' panicked at src/a.rs:1:1: inline\n",
+            "line1\nline2\nline3\nline4\nline5\n",
+            "note: run with `RUST_BACKTRACE=1`\n",
+            "at ./src/wrong.rs:99:1\n",
+            "stack backtrace:\n",
+            "   0: core::panicking::panic\n",
+            "             at /rustc/dead/library/core/src/panicking.rs:5:1\n",
+            "---- t_blank stdout ----\n",
+            "thread 't_blank' panicked at src/b.rs:1:1: bmsg\n",
+            "\n",
+            "after_blank\n",
+            "test result: FAILED. 0 passed; 1 failed\n",
+            "thread 'standalone_mod' panicked at src/b.rs:2:3:\n",
+            "m1\n",
+            "m2\n",
+            "m3\n",
+            "m4\n",
+            "m5\n",
+            "\n",
+            "thread 'standalone_bt' panicked at src/b.rs:3:1:\n",
+            "stack backtrace:\n",
+            "thread 'standalone_blk' panicked at src/b.rs:4:1:\n",
+            "---- next_blk stdout ----\n",
+            "test result: FAILED. 0 passed; 1 failed\n",
+            "thread 'standalone_sum' panicked at src/b.rs:5:1:\n",
+            "test next_sum ... FAILED\n",
+            "thread 'standalone_leg' panicked at 'old msg', src/c.rs:4:5\n",
+        );
+        let ce = distill_output(&DistillRequest {
+            run_id: "r_ce",
+            step_id: "t",
+            kind: &DistillerKind::Cargo,
+            raw_stdout: cargo_edges.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:ce",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(ce.diagnostics.len(), 8, "got: {:?}", ce.diagnostics);
+        assert!(ce.diagnostics[0].message.starts_with("inline | "));
+        assert_eq!(ce.diagnostics[0].message.split(" | ").count(), 4);
+        assert_eq!(ce.diagnostics[0].clean_stack_trace.len(), 1);
+        assert!(ce.diagnostics[0].clean_stack_trace[0].contains("/rustc/dead/"));
+        assert_eq!(ce.diagnostics[1].message, "bmsg");
+        assert_eq!(
+            ce.diagnostics[2].symbol_signature.as_deref(),
+            Some("standalone_mod")
+        );
+        assert_eq!(ce.diagnostics[2].message.split(" | ").count(), 4);
+        assert_eq!(ce.diagnostics[3].message, "test panicked");
+        assert_eq!(ce.diagnostics[4].message, "test panicked");
+        assert_eq!(ce.diagnostics[5].message, "test panicked");
+        assert_eq!(
+            ce.diagnostics[6].symbol_signature.as_deref(),
+            Some("standalone_leg")
+        );
+        assert_eq!(ce.diagnostics[6].message, "old msg");
+        assert_eq!(
+            ce.diagnostics[7].symbol_signature.as_deref(),
+            Some("next_sum")
+        );
+
+        // 4. jest.rs: bare frame, node_modules-only frame, divider, 4-part message cap, non-suite TypeError, summary breaks.
+        let jest_edges = concat!(
+            "FAIL src/e.test.ts\n",
+            "  ● my test\n",
+            "    TypeError: boom\n",
+            "    ⎯\n",
+            "    p2\n",
+            "    p3\n",
+            "    p4\n",
+            "    p5\n",
+            "      at src/e.ts:9:2\n",
+            "      at node_modules/pkg/index.js:1:1\n",
+            "Tests: 1 failed, 1 total\n",
+            "noise_after_tests\n",
+            "  ● second test\n",
+            "    err2\n",
+            "      at node_modules/only/index.js:4:5\n",
+            "Test Files 1 failed\n",
+            "noise_after_files\n",
+            "  ● third test\n",
+            "    err3\n",
+            "⎯⎯⎯\n",
+            "noise_after_divider\n",
+            "  ● fourth test\n",
+            "    err4\n",
+            "Test Suites: 1 failed\n",
+            "noise_after_suites\n",
+        );
+        let je = distill_output(&DistillRequest {
+            run_id: "r_je",
+            step_id: "j",
+            kind: &DistillerKind::Jest,
+            raw_stdout: jest_edges.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:je",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(je.diagnostics.len(), 4, "got: {:?}", je.diagnostics);
+        assert_eq!(je.diagnostics[0].category, "test_failure");
+        assert_eq!(je.diagnostics[0].code.as_deref(), Some("TypeError"));
+        assert_eq!(je.diagnostics[0].message, "TypeError: boom | p2 | p3 | p4");
+        assert_eq!(je.diagnostics[0].clean_stack_trace, vec!["src/e.ts:9:2"]);
+        assert_eq!(
+            je.diagnostics[1].clean_stack_trace,
+            vec!["node_modules/only/index.js:4:5"]
+        );
+        assert!(!je.diagnostics[1].message.contains("noise_after_files"));
+        assert!(!je.diagnostics[2].message.contains("noise_after_divider"));
+        assert!(!je.diagnostics[3].message.contains("noise_after_suites"));
+
+        // 5. junit.rs: single-quoted attrs, DOCTYPE without subset, testcaseExtra, bare <failure>, self-closing <failure/>, framework-only stack, adjacent Maven/Gradle blocks.
+        let junit_edges = concat!(
+            "<!DOCTYPE testsuites SYSTEM \"junit.dtd\">\n",
+            "<testsuites>\n",
+            "  <testsuite name='S'>\n",
+            "    <testcaseExtra name='ignored'><failure type='Bad' message='nope'/></testcaseExtra>\n",
+            "    <testcase classname='com.ex.Foo' name='bare'>\n",
+            "      <failureExtra type='Bad' message='nope'/>\n",
+            "      <failure>\n",
+            "        at org.junit.Assert.fail(Assert.java:10)\n",
+            "        real error line\n",
+            "      </failure>\n",
+            "    </testcase>\n",
+            "    <testcase classname='com.ex.Foo' name='empty'>\n",
+            "      <failure/>\n",
+            "    </testcase>\n",
+            "    <testcase classname='com.ex.Foo' name='onlyAt'>\n",
+            "      <error>at org.junit.Assert.fail(Assert.java:12)</error>\n",
+            "    </testcase>\n",
+            "  </testsuite>\n",
+            "</testsuites>\n",
+        );
+        let jue = distill_output(&DistillRequest {
+            run_id: "r_jue",
+            step_id: "ju",
+            kind: &DistillerKind::Junit,
+            raw_stdout: junit_edges.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:jue",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(jue.diagnostics.len(), 3, "got: {:?}", jue.diagnostics);
+        assert_eq!(
+            jue.diagnostics[0].symbol_signature.as_deref(),
+            Some("Foo#bare")
+        );
+        assert_eq!(jue.diagnostics[0].message, "real error line");
+        assert_eq!(jue.diagnostics[0].clean_stack_trace.len(), 1);
+        assert!(jue.diagnostics[0].clean_stack_trace[0].contains("org.junit.Assert.fail"));
+        assert_eq!(jue.diagnostics[1].message, "JUnit test failed");
+        assert_eq!(jue.diagnostics[2].message, "JUnit test failed");
+
+        let adj_mg = concat!(
+            "[ERROR] com.ex.Foo.one -- Time elapsed: 0.01 s <<< FAILURE!\n",
+            "  at com.ex.Foo.one(Foo.java:5)\n",
+            "[INFO] separator\n",
+            "[ERROR] two(com.ex.Foo)  Time elapsed: 0.02 s  <<< ERROR!\n",
+            "  at com.ex.Foo.two(Foo.java:6)\n",
+            "> Task :test FAILED\n",
+            "com.ex.Foo > three() FAILED\n",
+            "    java.lang.IllegalStateException: bad3\n",
+            "[ERROR] end\n",
+        );
+        let amg = distill_output(&DistillRequest {
+            run_id: "r_amg",
+            step_id: "mg",
+            kind: &DistillerKind::Junit,
+            raw_stdout: adj_mg.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:amg",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(amg.diagnostics.len(), 3, "got: {:?}", amg.diagnostics);
+        assert_eq!(amg.diagnostics[0].message, "test failed");
+        assert_eq!(amg.diagnostics[1].message, "test failed");
+        assert_eq!(
+            amg.diagnostics[2].code.as_deref(),
+            Some("IllegalStateException")
+        );
+        assert_eq!(
+            amg.diagnostics[2].message,
+            "java.lang.IllegalStateException: bad3"
+        );
     }
 }

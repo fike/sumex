@@ -18,6 +18,9 @@ pub(super) fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<Di
         let line: Option<usize> = cap[2].parse().ok();
         let col: Option<usize> = cap.get(3).and_then(|m| m.as_str().parse().ok());
         let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
+        let symbol_signature = ast_context
+            .as_ref()
+            .and_then(|c| c.enclosing_symbol.clone());
         diags.push(DistilledDiagnostic {
             id: format!("diag_{}", diags.len() + 1),
             severity: "error".to_string(),
@@ -27,7 +30,7 @@ pub(super) fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<Di
             line,
             column: col,
             end_line: line,
-            symbol_signature: None,
+            symbol_signature,
             ast_context,
             message: cap[4].trim().to_string(),
             clean_stack_trace: vec![],

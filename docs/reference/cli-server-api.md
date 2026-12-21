@@ -135,7 +135,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--policy-block-pipeline-edits-by-agent` | `SUMEX_POLICY_BLOCK_PIPELINE_EDITS_BY_AGENT` | `true` | Enforce `.sumex/` trust separation when patches are authored by `AGENT` actors (`true` \| `false`) |
 | `--policy-detect-reward-hacking` | `SUMEX_POLICY_DETECT_REWARD_HACKING` | `true` | Detect removed test assertions and added lint/test suppressions (`true` \| `false`) |
 | `--policy-block-secrets` | `SUMEX_POLICY_BLOCK_SECRETS` | `true` | Hard-block patches adding credential/secret patterns (`true` \| `false`) |
-| `--policy-sensitive-path-prefix` | `SUMEX_POLICY_SENSITIVE_PATH_PREFIXES` | `.sumex/,auth/,security/,deploy/,Cargo.toml` | Repeatable or comma-separated Blast Radius sensitive path prefixes |
+| `--policy-sensitive-path-prefix` | `SUMEX_POLICY_SENSITIVE_PATH_PREFIXES` | `.sumex/,auth/,security/,deploy/,Cargo.toml,package.json,go.mod,pom.xml,build.gradle,build.gradle.kts,pyproject.toml,Dockerfile` | Repeatable or comma-separated Blast Radius sensitive path prefixes |
 
 ## 3. `sumex-worker` CLI Flags & Environment Variables
 
@@ -205,8 +205,8 @@ Tools are advertised via MCP `tools/list` and invoked via `tools/call`:
   - **Input:** `required: ["run_id"]` (`string`).
   - **Response:** Returns `run_id`, `state`, `patch_to_feedback_ms`, `policy`, `steps`, and `diagnostics_available`.
 - **`get_distilled_diagnostics`**:
-  - **Input:** `required: ["run_id"]` (`string`), optional `step_id` (`string`), and optional `max_diagnostics` (`integer >= 0`, default `10`).
-  - **Behavior:** Filters stored diagnostics by optional `step_id`, enforces `max_diagnostics` across returned steps, increments `truncated_count` for dropped entries, and returns `{ run_id, diagnostics }`.
+  - **Input:** `required: ["run_id"]` (`string`), optional `step_id` (`string`), optional `max_diagnostics` (`integer >= 0`, default `10`; `SumexEngine` stores up to `50` diagnostics per failed step so values `> 10` up to `50`/step are honored), and optional `max_tokens` (`integer >= 0`, approximate 4-byte/token budget).
+  - **Behavior:** Filters stored diagnostics by optional `step_id`, enforces `max_diagnostics` across returned steps, applies greedy `max_tokens` truncation when specified (returning empty diagnostics for `0` and JSON-RPC `-32602` on negative/non-integer values), increments `truncated_count` for dropped entries, and returns `{ run_id, diagnostics }`.
 - **`get_finops`**:
   - **Input:** Optional `repo_id` (`string`) and `since_ms` (`integer >= 0`).
   - **Response:** Returns persistent `FinOpsSummary` JSON (`total_runs`, `passed_runs`, `failed_runs`, `blocked_runs`, `total_sessions`, `converged_sessions`, `abandoned_sessions`, `abandonment_rate`, `avg_convergence_loops`, `total_tokens_saved`, `total_compute_vcpu_ms`, `avg_patch_to_feedback_ms`, `cache_hits_exact`, `cache_hits_ast`, `cache_misses`, `by_repo`, `by_agent`).

@@ -135,7 +135,7 @@ module.exports = {
 const dtsSource = `// SPDX-License-Identifier: Apache-2.0
 export type Stage = "pre_pr" | "post_merge" | "post_pr" | "release" | "scheduled" | "eval";
 export type CachePolicy = "read_write" | "read_only" | "disabled";
-export type DistillerKind = "auto" | "cargo" | "tsc" | "pytest" | "go" | "sarif" | "generic";
+export type DistillerKind = "auto" | "cargo" | "tsc" | "jest" | "vitest" | "pytest" | "go" | "junit" | "maven" | "gradle" | "javac" | "sarif" | "generic";
 export type IsolationTier = "auto" | "warm" | "ephemeral_vm";
 
 export interface ScheduleSpec {

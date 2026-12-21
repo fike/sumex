@@ -130,8 +130,10 @@ fn replay_distill_corpus_smoke() {
                 DistillerKind::Auto,
                 DistillerKind::Cargo,
                 DistillerKind::Tsc,
+                DistillerKind::Jest,
                 DistillerKind::Pytest,
                 DistillerKind::Go,
+                DistillerKind::Junit,
                 DistillerKind::Sarif,
                 DistillerKind::Generic,
             ] {
@@ -144,6 +146,7 @@ fn replay_distill_corpus_smoke() {
                     raw_log_cas_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
                     workspace_root: None,
                     max_diagnostics: 50,
+                    max_tokens: None,
                 });
                 assert!(out.diagnostics.len() <= 50);
             }
