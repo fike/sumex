@@ -81,7 +81,7 @@ pub struct WorkerPressureSnapshot {
 
 impl WorkerPressureSnapshot {
     pub fn from_proto(raw: &pb::WorkerPressureTelemetry) -> Self {
-        let disk_used_ratio = if raw.disk_total_bytes > 0 {
+        let disk_used_ratio = if raw.disk_total_bytes != 0 {
             let used = raw
                 .disk_total_bytes
                 .saturating_sub(raw.disk_available_bytes);
@@ -118,12 +118,12 @@ pub fn compute_effective_slots(
         return 1;
     }
 
-    let load_ratio = if capacity_vcpus > 0 {
+    let load_ratio = if capacity_vcpus != 0 {
         p.load_avg_1m / f64::from(capacity_vcpus)
     } else {
         0.0
     };
-    let mem_avail_ratio = if p.mem_total_bytes > 0 {
+    let mem_avail_ratio = if p.mem_total_bytes != 0 {
         Some((p.mem_available_bytes as f64 / p.mem_total_bytes as f64).clamp(0.0, 1.0))
     } else {
         None
@@ -134,7 +134,7 @@ pub fn compute_effective_slots(
         || p.psi_memory_some_avg10 >= PSI_MEM_SEVERE
         || load_ratio >= LOAD_RATIO_SEVERE
         || mem_avail_ratio.is_some_and(|r| r <= MEM_AVAIL_RATIO_SEVERE)
-        || (p.disk_total_bytes > 0 && p.disk_used_ratio >= DISK_USED_RATIO_SEVERE);
+        || (p.disk_total_bytes != 0 && p.disk_used_ratio >= DISK_USED_RATIO_SEVERE);
     if severe {
         return 1;
     }
@@ -144,7 +144,7 @@ pub fn compute_effective_slots(
         || p.psi_memory_some_avg10 >= PSI_MEM_MODERATE
         || load_ratio >= LOAD_RATIO_MODERATE
         || mem_avail_ratio.is_some_and(|r| r <= MEM_AVAIL_RATIO_MODERATE)
-        || (p.disk_total_bytes > 0 && p.disk_used_ratio >= DISK_USED_RATIO_MODERATE);
+        || (p.disk_total_bytes != 0 && p.disk_used_ratio >= DISK_USED_RATIO_MODERATE);
     if moderate {
         return (cap / 2).max(1);
     }
@@ -402,7 +402,7 @@ impl WorkerRegistry {
     pub fn heartbeat(&self, req: &pb::HeartbeatRequest) -> bool {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
-        let (found, slots_increased) = {
+        let found = {
             let mut state = self
                 .state
                 .lock()
@@ -411,7 +411,6 @@ impl WorkerRegistry {
                 self.topology_version.fetch_add(1, Ordering::Release);
             }
             if let Some(w) = state.workers.get_mut(&req.worker_id) {
-                let prev_effective = w.effective_slots;
                 w.l1_cached_blobs = req.l1_cached_blobs;
                 w.last_seen_unix_ms = now;
                 if let Some(ref raw_pressure) = req.pressure {
@@ -419,16 +418,15 @@ impl WorkerRegistry {
                 }
                 w.effective_slots =
                     compute_effective_slots(w.max_slots, w.capacity_vcpus, w.pressure.as_ref());
-                let increased = w.effective_slots > prev_effective;
                 if let Some(gen_state) = state.worker_generations.get_mut(&req.worker_id) {
                     gen_state.l1_cached_blobs = req.l1_cached_blobs;
                 }
-                (true, increased)
+                true
             } else {
-                (false, false)
+                false
             }
         };
-        if slots_increased {
+        if found {
             self.slot_notify.notify_waiters();
         }
         found

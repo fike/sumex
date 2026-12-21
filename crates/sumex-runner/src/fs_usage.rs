@@ -9,46 +9,58 @@ pub struct FilesystemSpace {
     pub available_bytes: u64,
 }
 
-/// Returns filesystem capacity statistics for `path` using `statvfs` on Unix.
-///
-/// Returns `None` when the path does not exist, contains an interior NUL byte,
-/// or the platform does not support `statvfs`.
-#[cfg(unix)]
-pub fn filesystem_space_bytes(path: &Path) -> Option<FilesystemSpace> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: `c_path` is a valid NUL-terminated string living for the duration of
-    // the call, and `stats` points to properly aligned writable memory for `statvfs`.
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: `statvfs` returned 0, guaranteeing `stats` is fully initialized.
-    let stats = unsafe { stats.assume_init() };
-    // Helper accepts both u32 (macOS/32-bit) and u64 (Linux x86_64) statvfs fields cleanly.
-    fn statvfs_u64<T: Into<u64>>(v: T) -> u64 {
-        v.into()
-    }
-    let frsize = statvfs_u64(stats.f_frsize);
-    let bsize = statvfs_u64(stats.f_bsize);
-    let block_size = if frsize > 0 { frsize } else { bsize };
+fn space_from_statvfs_fields(
+    blocks: u64,
+    bavail: u64,
+    frsize: u64,
+    bsize: u64,
+) -> Option<FilesystemSpace> {
+    let block_size = if frsize != 0 { frsize } else { bsize };
     if block_size == 0 {
         return None;
     }
-    let blocks = statvfs_u64(stats.f_blocks);
-    let bavail = statvfs_u64(stats.f_bavail);
     Some(FilesystemSpace {
         total_bytes: blocks.saturating_mul(block_size),
         available_bytes: bavail.saturating_mul(block_size),
     })
 }
 
-#[cfg(not(unix))]
-pub fn filesystem_space_bytes(_path: &Path) -> Option<FilesystemSpace> {
-    None
+/// Returns filesystem capacity statistics for `path` using `statvfs` on Unix.
+///
+/// Returns `None` when the path does not exist, contains an interior NUL byte,
+/// or the platform does not support `statvfs`.
+pub fn filesystem_space_bytes(path: &Path) -> Option<FilesystemSpace> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: `c_path` is a valid NUL-terminated string living for the duration of
+        // the call, and `stats` points to properly aligned writable memory for `statvfs`.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: `statvfs` returned 0, guaranteeing `stats` is fully initialized.
+        let stats = unsafe { stats.assume_init() };
+        // Helper accepts both u32 (macOS/32-bit) and u64 (Linux x86_64) statvfs fields cleanly.
+        fn statvfs_u64<T: Into<u64>>(v: T) -> u64 {
+            v.into()
+        }
+        space_from_statvfs_fields(
+            statvfs_u64(stats.f_blocks),
+            statvfs_u64(stats.f_bavail),
+            statvfs_u64(stats.f_frsize),
+            statvfs_u64(stats.f_bsize),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 #[cfg(test)]
@@ -57,9 +69,25 @@ mod tests {
 
     #[test]
     fn filesystem_space_reports_valid_bounds_and_none_for_missing() {
+        assert_eq!(
+            space_from_statvfs_fields(100, 50, 4096, 512),
+            Some(FilesystemSpace {
+                total_bytes: 409_600,
+                available_bytes: 204_800,
+            })
+        );
+        assert_eq!(
+            space_from_statvfs_fields(100, 50, 0, 512),
+            Some(FilesystemSpace {
+                total_bytes: 51_200,
+                available_bytes: 25_600,
+            })
+        );
+        assert_eq!(space_from_statvfs_fields(100, 50, 0, 0), None);
+
         let dir = tempfile::tempdir().unwrap();
         let space = filesystem_space_bytes(dir.path()).expect("statvfs must succeed on tempdir");
-        assert!(space.total_bytes > 0);
+        assert!(space.total_bytes >= 1024 * 1024);
         assert!(space.available_bytes <= space.total_bytes);
 
         let missing = dir.path().join("does-not-exist-sumex");

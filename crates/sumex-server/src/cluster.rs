@@ -330,11 +330,11 @@ mod tests {
         std::fs::write(ws_dir.path().join("a.txt"), "alpha\n").unwrap();
         std::fs::write(ws_dir.path().join("b.txt"), "beta\n").unwrap();
         let cp_url = format!("http://{reg_addr}");
-        let warm_runner = Arc::new(RemoteWorkerPoolRunner::new(
-            registry.clone(),
-            "warm",
-            cp_url.clone(),
-        ));
+        let warm_runner = Arc::new(
+            RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
+                .with_no_worker_timeout(Duration::from_secs(2))
+                .with_queue_timeout(Duration::from_secs(5)),
+        );
 
         let mut slow_step = mk_test_step("s1", vec!["sh", "-c", "sleep 0.15 && cat a.txt"]);
         slow_step.outputs = vec!["out.txt".into()];
@@ -608,7 +608,9 @@ mod tests {
         });
 
         let dead_runner =
-            RemoteWorkerPoolRunner::new(registry.clone(), "dead-test", cp_url.clone());
+            RemoteWorkerPoolRunner::new(registry.clone(), "dead-test", cp_url.clone())
+                .with_no_worker_timeout(Duration::from_secs(2))
+                .with_queue_timeout(Duration::from_secs(5));
         let ok_after_dead = dead_runner
             .execute_step_with_context(
                 ws_dir.path(),
@@ -702,7 +704,9 @@ mod tests {
         let ping_resp = ping_client.ping(pb::WorkerPingRequest {}).await.unwrap();
         assert!(!ping_resp.get_ref().ready);
 
-        let warm_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone());
+        let warm_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let failover_out = warm_runner
             .execute_step_with_context(
                 ws_dir.path(),
@@ -1026,11 +1030,11 @@ mod tests {
             boot_nonce: String::new(),
         });
 
-        let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(RemoteWorkerPoolRunner::new(
-            registry.clone(),
-            "warm",
-            cp_url,
-        ));
+        let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(
+            RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
+                .with_no_worker_timeout(Duration::from_secs(2))
+                .with_queue_timeout(Duration::from_secs(5)),
+        );
         let hybrid = HybridSpilloverRunner::new(
             Arc::new(LocalIsolatedRunner),
             remote_pool_a,
@@ -1729,7 +1733,9 @@ mod tests {
         );
 
         // RemoteWorkerPoolRunner without token fails with Unauthenticated; with token succeeds including FetchBlobs
-        let unauth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone());
+        let unauth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let err = unauth_runner
             .execute_step(
                 ws_dir.path(),
@@ -1743,7 +1749,9 @@ mod tests {
         );
 
         let auth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
-            .with_auth_token(Some(token.into()));
+            .with_auth_token(Some(token.into()))
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let out = auth_runner
             .execute_step(
                 ws_dir.path(),
@@ -3313,7 +3321,9 @@ mod tests {
             boot_nonce: String::new(),
         });
 
-        let runner = RemoteWorkerPoolRunner::new(registry, "warm", cp_url);
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", cp_url)
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let step = mk_test_step(
             "check-72mib",
             vec!["sh", "-c", "wc -c blob_0.bin blob_5.bin"],
@@ -6967,6 +6977,42 @@ mod issue_112_k8s_token_tests {
         assert_eq!(bad.disk_used_ratio, 0.0);
         assert_eq!(bad.cargo_target_bytes, 123);
         assert_eq!(compute_effective_slots(4, 0, Some(&bad)), 4);
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                0,
+                Some(&WorkerPressureSnapshot {
+                    load_avg_1m: 10.0,
+                    ..Default::default()
+                })
+            ),
+            4
+        );
+        let disk_sample = WorkerPressureSnapshot::from_proto(&pb::WorkerPressureTelemetry {
+            disk_available_bytes: 100,
+            disk_total_bytes: 1000,
+            ..Default::default()
+        });
+        assert_eq!(disk_sample.disk_used_ratio, 0.9);
+        assert_eq!(
+            WorkerRegistry::worker_load_milli(&WorkerInfo {
+                worker_id: "w-load".into(),
+                endpoint: "http://127.0.0.1:50052".into(),
+                pool: "warm".into(),
+                backend: "local".into(),
+                max_slots: 4,
+                effective_slots: 2,
+                in_flight: 1,
+                capacity_vcpus: 4,
+                used_vcpus: 0,
+                capacity_memory_mb: 4096,
+                used_memory_mb: 0,
+                l1_cached_blobs: 0,
+                pressure: None,
+                last_seen_unix_ms: 0,
+            }),
+            512
+        );
 
         // Moderate thresholds (just below vs exact).
         assert_eq!(
@@ -7130,16 +7176,22 @@ mod issue_112_k8s_token_tests {
         let reg_c = registry.clone();
         let waiter = tokio::spawn(async move {
             reg_c
-                .acquire_worker_resources_queued(
+                .acquire_worker_resources_queued_bounded(
                     "warm",
                     "org/b",
                     StepResourceDemand::default(),
-                    Duration::from_secs(5),
+                    Duration::from_millis(500),
+                    Some(Duration::from_secs(2)),
                 )
                 .await
                 .unwrap()
         });
-        super::tests::wait_for_queued_steps(&registry, 1).await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::tests::wait_for_queued_steps(&registry, 1),
+        )
+        .await
+        .expect("waiter must enter queue while throttled");
 
         // Recover pressure: queued waiter wakes immediately even while lease1 is still held.
         assert!(registry.heartbeat(&pb::HeartbeatRequest {
@@ -7214,6 +7266,8 @@ mod issue_112_k8s_token_tests {
         assert!(cb.record_failure(t_cb));
         let (f1, rem1) = cb.check_open(t_cb).unwrap_err();
         assert_eq!((f1, rem1), (2, Duration::from_secs(10)));
+        assert!(cb.check_open(t_cb + Duration::from_secs(10)).is_ok());
+        assert!(!cb.snapshot(t_cb + Duration::from_secs(10)).0);
         assert!(cb.record_failure(t_cb));
         let (f2, rem2) = cb.check_open(t_cb).unwrap_err();
         assert_eq!((f2, rem2), (3, Duration::from_secs(20)));
@@ -7224,12 +7278,23 @@ mod issue_112_k8s_token_tests {
         assert!(!cb.snapshot(t_cb).0);
         assert_eq!(cb.snapshot(t_cb).1, 0);
 
+        // Disabled breaker (threshold == 0) never opens.
+        let disabled_cb = super::k8s_sandbox::PoolBCircuitBreaker::new(
+            0,
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+        );
+        assert!(!disabled_cb.record_failure(t_cb));
+        assert!(disabled_cb.check_open(t_cb).is_ok());
+
         // 2. Unreconciled claim fast-fails well before claim_timeout and opens breaker after 2 failures.
         let posts = Arc::new(AtomicUsize::new(0));
         let deletes = Arc::new(AtomicUsize::new(0));
+        let pending_gets = Arc::new(AtomicUsize::new(0));
         let mode = Arc::new(std::sync::Mutex::new("unreconciled"));
         let posts_c = posts.clone();
         let deletes_c = deletes.clone();
+        let pending_gets_c = pending_gets.clone();
         let mode_c = mode.clone();
 
         let app = Router::new()
@@ -7247,15 +7312,19 @@ mod issue_112_k8s_token_tests {
                 "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
                 get(move || {
                     let mode_c = mode_c.clone();
+                    let pending_gets_c = pending_gets_c.clone();
                     async move {
                         let m = *mode_c.lock().unwrap();
                         match m {
                             "unreconciled" => Json(json!({ "status": {} })),
-                            "pending" => Json(json!({
-                                "status": {
-                                    "conditions": [{ "type": "Ready", "status": "False" }]
-                                }
-                            })),
+                            "pending" => {
+                                pending_gets_c.fetch_add(1, Ordering::SeqCst);
+                                Json(json!({
+                                    "status": {
+                                        "conditions": [{ "type": "Ready", "status": "False" }]
+                                    }
+                                }))
+                            }
                             _ => Json(json!({
                                 "status": {
                                     "conditions": [{ "type": "Ready", "status": "True" }],
@@ -7280,6 +7349,7 @@ mod issue_112_k8s_token_tests {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
         let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let metrics = Arc::new(crate::metrics::MetricsRegistry::new());
         let runner = K8sSandboxPoolRunner::new(
             K8sSandboxConfig {
                 api_url: format!("http://{addr}"),
@@ -7298,6 +7368,8 @@ mod issue_112_k8s_token_tests {
         .unwrap()
         .with_unreconciled_grace_timeout(Duration::from_millis(80))
         .with_circuit_breaker(2, Duration::from_millis(120), Duration::from_secs(5));
+        runner.attach_metrics(metrics.clone());
+        runner.record_claim_ready_ms(42);
 
         let step = mk_step("s1", vec!["true"]);
         let t0 = std::time::Instant::now();
@@ -7353,6 +7425,7 @@ mod issue_112_k8s_token_tests {
         )
         .unwrap()
         .with_unreconciled_grace_timeout(Duration::from_millis(40));
+        pending_runner.attach_metrics(metrics.clone());
         *mode.lock().unwrap() = "pending";
         let perr = pending_runner
             .execute_step(dir.path(), &step)
@@ -7360,6 +7433,29 @@ mod issue_112_k8s_token_tests {
             .unwrap_err()
             .to_string();
         assert!(perr.contains("did not become Ready"), "got: {perr}");
+        let p_gets = pending_gets.load(Ordering::SeqCst);
+        assert!(
+            p_gets <= 10,
+            "reconciled pending claim must not tight-spin after unreconciled grace (got {p_gets} GETs)"
+        );
+
+        let prom = metrics.render_prometheus(&sumex_core::FinOpsSummary::default());
+        assert!(
+            prom.contains(r#"sumex_pool_b_claim_errors_total{reason="unreconciled"} 2"#),
+            "missing unreconciled metric in:\n{prom}"
+        );
+        assert!(
+            prom.contains(r#"sumex_pool_b_claim_errors_total{reason="circuit_open"} 1"#),
+            "missing circuit_open metric in:\n{prom}"
+        );
+        assert!(
+            prom.contains(r#"sumex_pool_b_claim_errors_total{reason="timeout"} 1"#),
+            "missing timeout metric in:\n{prom}"
+        );
+        assert!(
+            prom.contains("sumex_pool_b_claim_ready_ms_sum 42"),
+            "missing claim_ready_ms_sum metric in:\n{prom}"
+        );
 
         // Half-open probe succeeds after backoff and closes circuit breaker.
         tokio::time::sleep(Duration::from_millis(140)).await;

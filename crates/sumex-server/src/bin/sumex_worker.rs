@@ -21,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 use ulid::Ulid;
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const BYTES_PER_GIB: u64 = 1_073_741_824;
 
 #[derive(Debug, Clone, ValueEnum)]
 enum WorkerRunnerBackend {
@@ -505,9 +506,7 @@ fn compute_memory_headroom_bytes(
     if let Some(info) = meminfo {
         let total = parse_meminfo_kb(info, "MemTotal:").unwrap_or(0);
         let avail = parse_meminfo_kb(info, "MemAvailable:").unwrap_or(0);
-        if total > 0 {
-            return (avail.min(total), total);
-        }
+        return (avail.min(total), total);
     }
     (0, 0)
 }
@@ -576,6 +575,20 @@ fn is_scoped_cargo_dir(name: &str) -> bool {
     name.starts_with("repo-") || name.starts_with("ws-") || name == "default"
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn classify_try_lock_error(err: std::fs::TryLockError) -> SlotLockStatus {
+    match err {
+        std::fs::TryLockError::WouldBlock => SlotLockStatus::Active,
+        std::fs::TryLockError::Error(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            SlotLockStatus::Unlocked(None)
+        }
+        std::fs::TryLockError::Error(_) => SlotLockStatus::Active,
+    }
+}
+
 fn acquire_idle_slot_lock(lock_path: &Path) -> SlotLockStatus {
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -590,11 +603,7 @@ fn acquire_idle_slot_lock(lock_path: &Path) -> SlotLockStatus {
     };
     match file.try_lock() {
         Ok(()) => SlotLockStatus::Unlocked(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => SlotLockStatus::Active,
-        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
-            SlotLockStatus::Unlocked(None)
-        }
-        Err(_) => SlotLockStatus::Active,
+        Err(err) => classify_try_lock_error(err),
     }
 }
 
@@ -616,10 +625,8 @@ fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
         }
         if meta.file_type().is_file() {
             total = total.saturating_add(meta.len());
-            if let Ok(modified) = meta.modified()
-                && modified > newest
-            {
-                newest = modified;
+            if let Ok(modified) = meta.modified() {
+                newest = newest.max(modified);
             }
         }
     }
@@ -642,8 +649,7 @@ fn remove_gc_candidate(candidate: &GcCandidate) -> Option<u64> {
     } else {
         None
     };
-    let meta = std::fs::symlink_metadata(&candidate.path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if !is_real_dir(&candidate.path) {
         if let Some(ref f) = lock_guard {
             let _ = f.unlock();
         }
@@ -663,32 +669,24 @@ fn sweep_cargo_target_dir(
     idle_max_age: Duration,
     now: SystemTime,
 ) -> CargoTargetGcReport {
-    let Ok(root_meta) = std::fs::symlink_metadata(cargo_root) else {
-        return CargoTargetGcReport::default();
-    };
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+    if !is_real_dir(cargo_root) {
         return CargoTargetGcReport::default();
     }
+    let Ok(entries) = std::fs::read_dir(cargo_root) else {
+        return CargoTargetGcReport::default();
+    };
 
     let bytes_before = dir_size_and_mtime(cargo_root).0;
     let mut report = CargoTargetGcReport {
         bytes_before,
-        bytes_after: bytes_before,
         ..CargoTargetGcReport::default()
-    };
-
-    let Ok(entries) = std::fs::read_dir(cargo_root) else {
-        return report;
     };
     let mut candidates = Vec::new();
     let mut scope_dirs = Vec::new();
 
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        if !is_real_dir(&path) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -699,10 +697,7 @@ fn sweep_cargo_target_dir(
             };
             for child in children.filter_map(Result::ok) {
                 let child_path = child.path();
-                let Ok(child_meta) = std::fs::symlink_metadata(&child_path) else {
-                    continue;
-                };
-                if child_meta.file_type().is_symlink() || !child_meta.file_type().is_dir() {
+                if !is_real_dir(&child_path) {
                     continue;
                 }
                 let child_name = child.file_name().to_string_lossy().into_owned();
@@ -725,9 +720,7 @@ fn sweep_cargo_target_dir(
                     }
                 }
                 let cov_path = child_path.join("llvm-cov-target");
-                if std::fs::symlink_metadata(&cov_path)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-                {
+                if is_real_dir(&cov_path) {
                     let (_, mtime) = dir_size_and_mtime(&cov_path);
                     candidates.push(GcCandidate {
                         path: cov_path,
@@ -781,7 +774,7 @@ fn sweep_cargo_target_dir(
     }
 
     // Pass 2: LRU quota pruning (llvm-cov-target first, then oldest mtime).
-    if max_bytes > 0 && current_bytes > max_bytes {
+    if max_bytes != 0 {
         candidates.sort_by(|a, b| {
             a.priority
                 .cmp(&b.priority)
@@ -900,6 +893,26 @@ fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
     found
 }
 
+fn resolve_cargo_target_gc_config(args: &Args) -> Option<(PathBuf, u64, Duration, Duration)> {
+    if !args.share_cargo_target || args.no_toolchain_cache {
+        return None;
+    }
+    let cargo_target_root = args
+        .toolchains_dir
+        .clone()
+        .unwrap_or_else(|| args.data_dir.join("toolchains"))
+        .join("cargo-target");
+    let max_cargo_target_bytes = args.max_cargo_target_gb.saturating_mul(BYTES_PER_GIB);
+    let cargo_idle_max_age = Duration::from_secs(args.cargo_target_idle_max_age_secs);
+    let cargo_gc_interval = Duration::from_secs(args.cargo_target_gc_interval_secs.max(10));
+    Some((
+        cargo_target_root,
+        max_cargo_target_bytes,
+        cargo_idle_max_age,
+        cargo_gc_interval,
+    ))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -924,6 +937,7 @@ async fn run_worker_with_shutdown(
     external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
+    let gc_config = resolve_cargo_target_gc_config(&args);
     let tls_opts = worker_grpc_tls_options(&args);
     let grpc_server_tls = tls_opts.build_server_tls_config()?;
     let grpc_client_tls = tls_opts.build_client_tls_config()?;
@@ -1055,18 +1069,15 @@ async fn run_worker_with_shutdown(
     };
 
     let cargo_target_bytes = Arc::new(AtomicU64::new(0));
-    let cargo_target_root = args
-        .toolchains_dir
-        .clone()
-        .unwrap_or_else(|| args.data_dir.join("toolchains"))
-        .join("cargo-target");
-    let max_cargo_target_bytes = args.max_cargo_target_gb.saturating_mul(1024 * 1024 * 1024);
-    let cargo_idle_max_age = Duration::from_secs(args.cargo_target_idle_max_age_secs);
-    let cargo_gc_interval = Duration::from_secs(args.cargo_target_gc_interval_secs.max(10));
-
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let gc_handle = if args.share_cargo_target && !args.no_toolchain_cache {
+    let gc_handle = if let Some((
+        cargo_target_root,
+        max_cargo_target_bytes,
+        cargo_idle_max_age,
+        cargo_gc_interval,
+    )) = gc_config
+    {
         let root_init = cargo_target_root.clone();
         let bytes_init = cargo_target_bytes.clone();
         if let Ok(report) = tokio::task::spawn_blocking(move || {
@@ -1080,16 +1091,14 @@ async fn run_worker_with_shutdown(
         .await
         {
             bytes_init.store(report.bytes_after, Ordering::Relaxed);
-            if report.entries_removed > 0 || report.active_skipped > 0 {
-                info!(
-                    bytes_before = report.bytes_before,
-                    bytes_after = report.bytes_after,
-                    bytes_reclaimed = report.bytes_reclaimed,
-                    entries_removed = report.entries_removed,
-                    active_skipped = report.active_skipped,
-                    "completed initial shared CARGO_TARGET_DIR GC sweep"
-                );
-            }
+            tracing::debug!(
+                bytes_before = report.bytes_before,
+                bytes_after = report.bytes_after,
+                bytes_reclaimed = report.bytes_reclaimed,
+                entries_removed = report.entries_removed,
+                active_skipped = report.active_skipped,
+                "completed initial shared CARGO_TARGET_DIR GC sweep"
+            );
         }
         let root_bg = cargo_target_root.clone();
         let bytes_bg = cargo_target_bytes.clone();
@@ -1115,16 +1124,14 @@ async fn run_worker_with_shutdown(
                 .await
                 {
                     bytes_bg.store(report.bytes_after, Ordering::Relaxed);
-                    if report.entries_removed > 0 {
-                        info!(
-                            bytes_before = report.bytes_before,
-                            bytes_after = report.bytes_after,
-                            bytes_reclaimed = report.bytes_reclaimed,
-                            entries_removed = report.entries_removed,
-                            active_skipped = report.active_skipped,
-                            "pruned idle shared CARGO_TARGET_DIR directories"
-                        );
-                    }
+                    tracing::debug!(
+                        bytes_before = report.bytes_before,
+                        bytes_after = report.bytes_after,
+                        bytes_reclaimed = report.bytes_reclaimed,
+                        entries_removed = report.entries_removed,
+                        active_skipped = report.active_skipped,
+                        "completed periodic shared CARGO_TARGET_DIR GC sweep"
+                    );
                 }
             }
         }))
@@ -1760,6 +1767,15 @@ mod tests {
             compute_memory_headroom_bytes(Some("max\n"), Some("1024\n"), Some(meminfo)),
             (3000 * 1024, 8000 * 1024)
         );
+        assert_eq!(
+            compute_memory_headroom_bytes(Some("0\n"), Some("0\n"), Some(meminfo)),
+            (3000 * 1024, 8000 * 1024)
+        );
+        let cgroup_cap = format!("{}\n", 1u64 << 50);
+        assert_eq!(
+            compute_memory_headroom_bytes(Some(&cgroup_cap), Some("0\n"), Some(meminfo)),
+            (3000 * 1024, 8000 * 1024)
+        );
         assert_eq!(compute_memory_headroom_bytes(None, None, None), (0, 0));
 
         let dir = tempfile::tempdir().unwrap();
@@ -1767,6 +1783,78 @@ mod tests {
         assert_eq!(sample.cargo_target_bytes, 4096);
         assert!(sample.disk_total_bytes > 0);
         assert!(sample.disk_available_bytes <= sample.disk_total_bytes);
+    }
+
+    #[test]
+    fn issue_226_gc_helpers_classify_locks_dirs_mtimes_and_config() {
+        assert!(matches!(
+            classify_try_lock_error(std::fs::TryLockError::WouldBlock),
+            SlotLockStatus::Active
+        ));
+        assert!(matches!(
+            classify_try_lock_error(std::fs::TryLockError::Error(std::io::Error::from(
+                std::io::ErrorKind::Unsupported
+            ))),
+            SlotLockStatus::Unlocked(None)
+        ));
+        assert!(matches!(
+            classify_try_lock_error(std::fs::TryLockError::Error(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            ))),
+            SlotLockStatus::Active
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_real_dir(dir.path()));
+        let reg_file = dir.path().join("file.txt");
+        std::fs::write(&reg_file, b"hi").unwrap();
+        assert!(!is_real_dir(&reg_file));
+        assert!(!is_real_dir(&dir.path().join("missing")));
+        assert!(matches!(
+            acquire_idle_slot_lock(&dir.path().join("missing.lock")),
+            SlotLockStatus::Unlocked(None)
+        ));
+        // Passing a directory path yields EISDIR on write open -> Active (not NotFound).
+        assert!(matches!(
+            acquire_idle_slot_lock(dir.path()),
+            SlotLockStatus::Active
+        ));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("dir-link");
+            std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+            assert!(!is_real_dir(&link));
+        }
+
+        let mtime_dir = dir.path().join("mtimes");
+        std::fs::create_dir_all(&mtime_dir).unwrap();
+        let base_t = SystemTime::now();
+        let t_old = base_t - Duration::from_secs(500);
+        let t_new = base_t + Duration::from_secs(60);
+        let t_mid = base_t + Duration::from_secs(10);
+        for (name, ts) in [("old", t_old), ("new", t_new), ("mid", t_mid)] {
+            let f = std::fs::File::create(mtime_dir.join(name)).unwrap();
+            f.set_modified(ts).unwrap();
+        }
+        let (_, newest) = dir_size_and_mtime(&mtime_dir);
+        assert_eq!(newest, t_new);
+
+        let args_disabled = Args::parse_from(["sumex-worker"]);
+        assert!(resolve_cargo_target_gc_config(&args_disabled).is_none());
+        let args_no_cache = Args::parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--no-toolchain-cache",
+        ]);
+        assert!(resolve_cargo_target_gc_config(&args_no_cache).is_none());
+        let args_enabled = Args::parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--max-cargo-target-gb",
+            "2",
+        ]);
+        let (_, max_bytes, _, _) = resolve_cargo_target_gc_config(&args_enabled).unwrap();
+        assert_eq!(max_bytes, 2 * BYTES_PER_GIB);
     }
 
     #[test]
@@ -1815,6 +1903,23 @@ mod tests {
         std::fs::write(cov_dir.join("cov.bin"), vec![b'c'; 600]).unwrap();
         std::fs::write(idle_slot.join("build.bin"), vec![b'b'; 500]).unwrap();
 
+        // Non-numeric slot-abc directory must be ignored by slot scanner.
+        let non_numeric_slot = idle_scope.join("slot-abc");
+        std::fs::create_dir_all(&non_numeric_slot).unwrap();
+        std::fs::write(non_numeric_slot.join("ignore.bin"), vec![b'z'; 10]).unwrap();
+
+        // Dedicated scope for lock/notes cleanup (no slot-abc left behind).
+        let cleanup_scope = cargo_root.join("ws-cleanup");
+        let cleanup_slot = cleanup_scope.join("slot-0");
+        std::fs::create_dir_all(&cleanup_slot).unwrap();
+        std::fs::write(cleanup_slot.join("clean.bin"), vec![b'k'; 100]).unwrap();
+        let cleanup_lock = cleanup_scope.join(".slot-0.lock");
+        std::fs::write(&cleanup_lock, b"").unwrap();
+        let slot_notes = cleanup_scope.join(".slot-notes");
+        std::fs::write(&slot_notes, b"keep").unwrap();
+        let keep_lock = cleanup_scope.join("keep.lock");
+        std::fs::write(&keep_lock, b"keep").unwrap();
+
         // Legacy top-level directory.
         let legacy_dir = cargo_root.join("debug");
         std::fs::create_dir_all(&legacy_dir).unwrap();
@@ -1824,29 +1929,71 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside_dir, cargo_root.join("escape-link")).unwrap();
 
-        // Quota forces pruning llvm-cov-target first, leaving active slot (1000) + build (500) + legacy (400) = 1900.
         let now = SystemTime::now();
-        let rep = sweep_cargo_target_dir(&cargo_root, 1950, Duration::from_secs(0), now);
+        // Zero quota + zero age, and exact-fit quota + zero age must prune nothing.
+        let noop_zero = sweep_cargo_target_dir(&cargo_root, 0, Duration::from_secs(0), now);
+        assert_eq!(noop_zero.entries_removed, 0);
+        assert_eq!(noop_zero.bytes_before, 2618);
+        let noop_exact = sweep_cargo_target_dir(&cargo_root, 2618, Duration::from_secs(0), now);
+        assert_eq!(noop_exact.entries_removed, 0);
+        assert_eq!(noop_exact.bytes_after, 2618);
+
+        // Quota forces pruning llvm-cov-target first, leaving active (1000) + build (500) + slot-abc (10) + clean (100) + notes/keep (8) + legacy (400) = 2018.
+        let rep = sweep_cargo_target_dir(&cargo_root, 2060, Duration::from_secs(0), now);
         assert_eq!(rep.active_skipped, 1);
-        assert_eq!(rep.bytes_before, 2500);
+        assert_eq!(rep.bytes_before, 2618);
         assert!(!cov_dir.exists(), "llvm-cov-target must be pruned first");
         assert!(idle_slot.exists());
+        assert!(non_numeric_slot.exists());
+        assert!(cleanup_slot.exists());
         assert!(legacy_dir.exists());
         assert!(active_slot.join("active.bin").exists());
         assert!(outside_file.exists());
-        assert_eq!(rep.bytes_after, 1900);
+        assert_eq!(rep.bytes_after, 2018);
         assert_eq!(rep.bytes_reclaimed, 600);
         assert_eq!(rep.entries_removed, 1);
 
-        // Age-based pruning removes idle entries older than cutoff while keeping locked active slot.
-        let future = now + Duration::from_secs(7200);
-        let age_rep = sweep_cargo_target_dir(&cargo_root, 0, Duration::from_secs(3600), future);
+        // Exact cutoff boundary: mtime == cutoff must NOT be pruned; cutoff - 1s MUST be pruned.
+        let legacy_mtime = dir_size_and_mtime(&legacy_dir).1;
+        let idle_mtime = dir_size_and_mtime(&idle_slot).1;
+        let cleanup_mtime = dir_size_and_mtime(&cleanup_slot).1;
+        let non_numeric_mtime = dir_size_and_mtime(&non_numeric_slot).1;
+        let min_idle_mtime = legacy_mtime.min(idle_mtime).min(cleanup_mtime);
+        let max_idle_mtime = legacy_mtime
+            .max(idle_mtime)
+            .max(cleanup_mtime)
+            .max(non_numeric_mtime);
+        let at_cutoff = sweep_cargo_target_dir(
+            &cargo_root,
+            0,
+            Duration::from_secs(3600),
+            min_idle_mtime + Duration::from_secs(3600),
+        );
+        assert_eq!(at_cutoff.entries_removed, 0);
+        assert!(legacy_dir.exists());
+        assert!(idle_slot.exists());
+        assert!(cleanup_slot.exists());
+
+        let age_rep = sweep_cargo_target_dir(
+            &cargo_root,
+            0,
+            Duration::from_secs(3600),
+            max_idle_mtime + Duration::from_secs(3601),
+        );
         assert_eq!(age_rep.active_skipped, 1);
-        assert!(!idle_scope.exists(), "empty idle scope dir must be cleaned");
+        assert!(!idle_slot.exists());
+        assert!(
+            non_numeric_slot.exists(),
+            "non-numeric slot-abc must remain untouched"
+        );
+        assert!(!cleanup_slot.exists());
+        assert!(!cleanup_lock.exists(), ".slot-0.lock must be cleaned up");
+        assert!(slot_notes.exists(), ".slot-notes must be kept");
+        assert!(keep_lock.exists(), "keep.lock must be kept");
         assert!(!legacy_dir.exists());
         assert!(active_slot.join("active.bin").exists());
         assert!(outside_file.exists());
-        assert_eq!(age_rep.bytes_after, 1000);
+        assert_eq!(age_rep.bytes_after, 1018);
 
         let _ = lock_file.unlock();
     }
