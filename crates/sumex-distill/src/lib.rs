@@ -4,28 +4,27 @@
 pub mod evals;
 
 mod ansi;
+mod budget;
 mod cargo;
 mod generic;
 mod go;
 mod pytest;
+mod registry;
 mod sarif;
 mod snippet;
 mod tsc;
 
 pub use ansi::strip_ansi;
+pub use budget::{apply_token_budget, apply_token_budget_to_reports, estimate_tokens};
 pub use evals::{EvalClient, EvalConfig, EvalVerdict, validate_eval_config};
+pub use registry::{DiagnosticParser, DiagnosticParserRegistry, ParseOutcome, ParserInput};
 pub use sarif::{is_sarif_payload, parse_sarif_json};
 
-use cargo::{parse_cargo_json, parse_rustc_text};
-use generic::parse_generic;
-use go::parse_go_text;
-use pytest::parse_pytest_text;
-use sarif::parse_sarif_json_in_workspace;
+use budget::refresh_compression_stats;
 use serde::{Deserialize, Serialize};
 use snippet::cap_diagnostic_fields;
 use std::path::Path;
 use sumex_core::DistillerKind;
-use tsc::parse_tsc_text;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlakinessReport {
@@ -100,10 +99,20 @@ pub struct DistillRequest<'a> {
     pub raw_log_cas_hash: &'a str,
     pub workspace_root: Option<&'a Path>,
     pub max_diagnostics: usize,
+    pub max_tokens: Option<usize>,
 }
 
-/// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics.
+/// Distills raw stdout/stderr into compact, structured LLM-ready JSON diagnostics
+/// using the built-in [`DiagnosticParserRegistry`].
 pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
+    distill_output_with_registry(req, DiagnosticParserRegistry::builtin())
+}
+
+/// Distills raw stdout/stderr using a caller-supplied [`DiagnosticParserRegistry`].
+pub fn distill_output_with_registry(
+    req: &DistillRequest<'_>,
+    registry: &DiagnosticParserRegistry,
+) -> DistilledDiagnostics {
     let DistillRequest {
         run_id,
         step_id,
@@ -113,6 +122,7 @@ pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
         raw_log_cas_hash,
         workspace_root,
         max_diagnostics,
+        max_tokens,
     } = *req;
     let raw_bytes = raw_stdout.len() + raw_stderr.len();
     let stdout_str = strip_ansi(&String::from_utf8_lossy(raw_stdout));
@@ -125,68 +135,16 @@ pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
         format!("{stdout_str}\n{stderr_str}")
     };
 
-    let mut recognized_sarif = false;
-    let mut all_diags = match kind {
-        DistillerKind::Cargo => {
-            let mut d = parse_cargo_json(&stdout_str, workspace_root);
-            if d.is_empty() {
-                d = parse_rustc_text(&combined, workspace_root);
-            }
-            d
-        }
-        DistillerKind::Tsc => parse_tsc_text(&combined, workspace_root),
-        DistillerKind::Sarif => {
-            if let Some(d) = parse_sarif_json_in_workspace(&stdout_str, workspace_root)
-                .or_else(|| parse_sarif_json_in_workspace(&stderr_str, workspace_root))
-                .or_else(|| parse_sarif_json_in_workspace(&combined, workspace_root))
-            {
-                recognized_sarif = true;
-                d
-            } else {
-                vec![]
-            }
-        }
-        DistillerKind::Auto => {
-            if let Some(sarif_diags) = parse_sarif_json_in_workspace(&stdout_str, workspace_root)
-                .or_else(|| parse_sarif_json_in_workspace(&stderr_str, workspace_root))
-            {
-                recognized_sarif = true;
-                sarif_diags
-            } else {
-                let cargo = parse_cargo_json(&stdout_str, workspace_root);
-                if !cargo.is_empty() {
-                    cargo
-                } else {
-                    let rustc = parse_rustc_text(&combined, workspace_root);
-                    // Only let rustc text pre-empt tsc/pytest/go/generic when it matched
-                    // an unmistakable rustc error code (`E0308`) or `--> file:line:col` span.
-                    if rustc.iter().any(|d| d.code.is_some() || d.file.is_some()) {
-                        rustc
-                    } else {
-                        let mut d = parse_tsc_text(&combined, workspace_root);
-                        if d.is_empty() {
-                            d = parse_pytest_text(&combined, workspace_root);
-                        }
-                        if d.is_empty() {
-                            d = parse_go_text(&combined, workspace_root);
-                        }
-                        if d.is_empty() {
-                            d = parse_generic(&combined, workspace_root);
-                        }
-                        if d.is_empty() {
-                            d = rustc;
-                        }
-                        d
-                    }
-                }
-            }
-        }
-        DistillerKind::Pytest => parse_pytest_text(&combined, workspace_root),
-        DistillerKind::Go => parse_go_text(&combined, workspace_root),
-        DistillerKind::Generic => parse_generic(&combined, workspace_root),
+    let input = ParserInput {
+        stdout: &stdout_str,
+        stderr: &stderr_str,
+        combined: &combined,
+        workspace_root,
     };
+    let outcome = registry.parse_for_kind(kind, &input);
+    let mut all_diags = outcome.diagnostics;
 
-    if !recognized_sarif && all_diags.is_empty() && !combined.trim().is_empty() {
+    if !outcome.suppress_tail_fallback && all_diags.is_empty() && !combined.trim().is_empty() {
         let tail: Vec<&str> = combined
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -240,19 +198,10 @@ pub fn distill_output(req: &DistillRequest<'_>) -> DistilledDiagnostics {
         workdir: None,
     };
 
-    let serialized_len = serde_json::to_string(&report).map(|s| s.len()).unwrap_or(0);
-    let ratio = if raw_bytes > 0 {
-        (1.0 - (serialized_len as f64 / raw_bytes as f64)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let tokens_saved = raw_bytes.saturating_sub(serialized_len) / 4;
-    report.compression = CompressionStats {
-        raw_bytes,
-        distilled_bytes: serialized_len,
-        compression_ratio: (ratio * 1000.0).round() / 1000.0,
-        estimated_tokens_saved: tokens_saved,
-    };
+    refresh_compression_stats(&mut report);
+    if let Some(budget) = max_tokens {
+        apply_token_budget(&mut report, budget);
+    }
     report
 }
 
@@ -284,6 +233,7 @@ mod tests {
             raw_log_cas_hash: "sha256:abc",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
@@ -329,6 +279,7 @@ mod tests {
             raw_log_cas_hash: "sha256:111",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
@@ -344,6 +295,7 @@ mod tests {
             raw_log_cas_hash: "sha256:222",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(generic_rep.diagnostics.len(), 1);
         assert_eq!(
@@ -361,6 +313,7 @@ mod tests {
             raw_log_cas_hash: "sha256:333",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(fallback.diagnostics.len(), 1);
         assert!(fallback.diagnostics[0].message.contains("unexpected crash"));
@@ -379,6 +332,7 @@ mod tests {
             raw_log_cas_hash: "sha256:def",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(report.diagnostics[0].code.as_deref(), Some("TS2322"));
@@ -425,6 +379,7 @@ mod tests {
             raw_log_cas_hash: "sha256:py",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(py_rep.diagnostics.len(), 2);
         assert_eq!(
@@ -457,6 +412,7 @@ mod tests {
             raw_log_cas_hash: "sha256:go",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 2);
         assert_eq!(go_rep.diagnostics[0].category, "test_failure");
@@ -481,6 +437,7 @@ mod tests {
             raw_log_cas_hash: "sha256:ago",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(auto_go.diagnostics.len(), 1);
         assert_eq!(auto_go.diagnostics[0].category, "compile_error");
@@ -553,6 +510,7 @@ mod tests {
                 raw_log_cas_hash: "sha256:000",
                 workspace_root: Some(&ws),
                 max_diagnostics: 10,
+                max_tokens: None,
             });
             assert_eq!(rep.diagnostics.len(), 1);
             assert!(rep.diagnostics[0].ast_context.is_none());
@@ -583,6 +541,7 @@ mod tests {
             raw_log_cas_hash: "sha256:u",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_utf8.diagnostics.len(), 1);
         assert_eq!(rep_utf8.diagnostics[0].code.as_deref(), Some("E0308"));
@@ -604,6 +563,7 @@ error[E0425]: cannot find value `x`\n\
             raw_log_cas_hash: "sha256:s",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_scoped.diagnostics.len(), 2);
         assert_eq!(rep_scoped.diagnostics[0].file, None);
@@ -658,6 +618,7 @@ error[E0425]: cannot find value `x`\n\
             raw_log_cas_hash: "sha256:jn",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_json.diagnostics.len(), 1);
         assert_eq!(rep_json.diagnostics[0].code.as_deref(), Some("E0425"));
@@ -677,6 +638,7 @@ error: Command failed with exit code 2\n";
             raw_log_cas_hash: "sha256:atsc",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_tsc.diagnostics.len(), 1);
         assert_eq!(rep_tsc.diagnostics[0].code.as_deref(), Some("TS2322"));
@@ -696,6 +658,7 @@ error: Command failed with exit code 1\n";
             raw_log_cas_hash: "sha256:apy",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_py.diagnostics.len(), 1);
         assert_eq!(
@@ -719,6 +682,7 @@ error: Command failed with exit code 2\n";
             raw_log_cas_hash: "sha256:ago2",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep_go.diagnostics.len(), 1);
         assert_eq!(rep_go.diagnostics[0].file.as_deref(), Some("pkg/main.go"));
@@ -750,6 +714,7 @@ error: Command failed with exit code 2\n";
             raw_log_cas_hash: "sha256:pyf",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         // Should NOT contain DeprecationWarning or UserWarning, nor echoed source / `~~^~~`.
         assert!(
@@ -808,6 +773,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:gof",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep.diagnostics.len(), 3, "got: {:?}", rep.diagnostics);
         assert_eq!(rep.diagnostics[0].file.as_deref(), Some("fail_test.go"));
@@ -841,6 +807,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:tm",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(tsc_rep.diagnostics.len(), 2);
         assert_eq!(tsc_rep.diagnostics[0].code.as_deref(), Some("TS1005"));
@@ -866,6 +833,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:tr",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(tb_rep.diagnostics.len(), 1);
         assert_eq!(tb_rep.diagnostics[0].message, "Traceback failure");
@@ -892,6 +860,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:gp",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 1);
         assert_eq!(go_rep.diagnostics[0].id, "diag_1");
@@ -918,6 +887,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:ansi",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep.diagnostics.len(), 1);
         assert_eq!(rep.diagnostics[0].code.as_deref(), Some("TS2322"));
@@ -1078,6 +1048,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:sarif",
             workspace_root: Some(dir.path()),
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(rep.workdir, None);
         let serialized = serde_json::to_string(&rep).unwrap();
@@ -1150,6 +1121,7 @@ pkg/other.go:7:3: syntax error\n";
                 raw_log_cas_hash: "sha256:empty",
                 workspace_root: None,
                 max_diagnostics: 10,
+                max_tokens: None,
             });
             assert!(
                 rep.diagnostics.is_empty(),
@@ -1168,6 +1140,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:crash",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(crash.diagnostics.len(), 1);
         assert_eq!(crash.diagnostics[0].category, "runtime_error");
@@ -1218,6 +1191,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:baduri",
             workspace_root: Some(ws.path()),
             max_diagnostics: 20,
+            max_tokens: None,
         });
         assert_eq!(bad_rep.diagnostics.len(), unsafe_uris.len());
         for d in &bad_rep.diagnostics {
@@ -1331,6 +1305,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:gosub",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 1, "got: {:?}", go_rep.diagnostics);
         assert_eq!(
@@ -1352,6 +1327,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:goeq",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_eq_rep.diagnostics.len(), 1);
         assert_eq!(
@@ -1427,6 +1403,7 @@ pkg/other.go:7:3: syntax error\n";
                 raw_log_cas_hash: "sha256:cap",
                 workspace_root: None,
                 max_diagnostics: 10,
+                max_tokens: None,
             });
             assert!(!rep.diagnostics.is_empty(), "kind={kind:?}");
             for d in &rep.diagnostics {
@@ -1505,6 +1482,7 @@ pkg/other.go:7:3: syntax error\n";
             raw_log_cas_hash: "sha256:goname",
             workspace_root: None,
             max_diagnostics: 10,
+            max_tokens: None,
         });
         assert_eq!(go_rep.diagnostics.len(), 2, "got: {:?}", go_rep.diagnostics);
         assert_eq!(go_rep.diagnostics[0].file.as_deref(), Some("one_test.go"));

@@ -695,6 +695,7 @@ impl SumexEngine {
                             raw_log_cas_hash: &raw_log_hash,
                             workspace_root: Some(&diag_ws),
                             max_diagnostics: 10,
+                            max_tokens: None,
                         });
                         let trimmed_wd = step.workdir.trim();
                         diag.workdir =

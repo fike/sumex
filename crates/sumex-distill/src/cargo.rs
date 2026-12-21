@@ -76,6 +76,9 @@ pub(super) fn parse_cargo_json(
             .map(String::from);
 
         let ast_context = extract_snippet(workspace_root, file.as_deref(), line_num);
+        let symbol_signature = ast_context
+            .as_ref()
+            .and_then(|c| c.enclosing_symbol.clone());
         let id = format!("diag_{}", diags.len() + 1);
         diags.push(DistilledDiagnostic {
             id,
@@ -86,7 +89,7 @@ pub(super) fn parse_cargo_json(
             line: line_num,
             column: col,
             end_line,
-            symbol_signature: None,
+            symbol_signature,
             ast_context,
             message: text,
             clean_stack_trace: vec![],
@@ -136,6 +139,9 @@ pub(super) fn parse_rustc_text(
                 (None, None, None)
             };
         let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
+        let symbol_signature = ast_context
+            .as_ref()
+            .and_then(|c| c.enclosing_symbol.clone());
         let id = format!("diag_{}", diags.len() + 1);
         diags.push(DistilledDiagnostic {
             id,
@@ -146,7 +152,7 @@ pub(super) fn parse_rustc_text(
             line,
             column: col,
             end_line: line,
-            symbol_signature: None,
+            symbol_signature,
             ast_context,
             message,
             clean_stack_trace: vec![],

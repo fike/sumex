@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::DistilledDiagnostic;
+use super::cargo::{parse_cargo_json, parse_rustc_text};
+use super::generic::parse_generic;
+use super::go::parse_go_text;
+use super::pytest::parse_pytest_text;
+use super::sarif::parse_sarif_json_in_workspace;
+use super::tsc::parse_tsc_text;
+use std::path::Path;
+use std::sync::LazyLock;
+use sumex_core::DistillerKind;
+
+/// Borrowed inputs handed to every [`DiagnosticParser`] implementation.
+#[derive(Debug, Clone, Copy)]
+pub struct ParserInput<'a> {
+    pub stdout: &'a str,
+    pub stderr: &'a str,
+    pub combined: &'a str,
+    pub workspace_root: Option<&'a Path>,
+}
+
+/// Structured output returned by a [`DiagnosticParser`].
+#[derive(Debug, Clone, Default)]
+pub struct ParseOutcome {
+    pub diagnostics: Vec<DistilledDiagnostic>,
+    /// When `true`, an empty `diagnostics` vector represents a valid zero-finding payload
+    /// (such as clean SARIF 2.1.0 or clean JUnit XML) and suppresses the generic tail fallback.
+    pub suppress_tail_fallback: bool,
+}
+
+/// Pluggable parser turning raw step stdout/stderr into structured diagnostics.
+pub trait DiagnosticParser: Send + Sync {
+    /// Canonical lowercase parser identifier (matches [`DistillerKind::as_str`] for built-ins).
+    fn id(&self) -> &'static str;
+
+    /// Optional alternate identifiers accepted by [`DiagnosticParserRegistry::get`].
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Lower values are probed earlier during `"auto"` detection.
+    fn auto_priority(&self) -> u16 {
+        100
+    }
+
+    /// Parses raw stdout/stderr into structured diagnostics.
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome;
+
+    /// Returns `true` when `outcome` is confident enough to stop `"auto"` probing immediately.
+    fn is_confident_auto_match(&self, outcome: &ParseOutcome) -> bool {
+        outcome.suppress_tail_fallback || !outcome.diagnostics.is_empty()
+    }
+}
+
+/// Ordered registry of [`DiagnosticParser`] implementations supporting explicit lookup and auto-detection.
+pub struct DiagnosticParserRegistry {
+    parsers: Vec<Box<dyn DiagnosticParser>>,
+}
+
+impl Default for DiagnosticParserRegistry {
+    fn default() -> Self {
+        Self::with_builtins()
+    }
+}
+
+impl DiagnosticParserRegistry {
+    /// Returns the shared process-wide registry pre-loaded with all built-in parsers.
+    pub fn builtin() -> &'static Self {
+        static BUILTIN: LazyLock<DiagnosticParserRegistry> =
+            LazyLock::new(DiagnosticParserRegistry::with_builtins);
+        &BUILTIN
+    }
+
+    /// Constructs a mutable registry pre-loaded with all built-in parsers.
+    pub fn with_builtins() -> Self {
+        let mut reg = Self {
+            parsers: Vec::new(),
+        };
+        reg.register(Box::new(SarifParser));
+        reg.register(Box::new(CargoParser));
+        reg.register(Box::new(TscParser));
+        reg.register(Box::new(PytestParser));
+        reg.register(Box::new(GoParser));
+        reg.register(Box::new(GenericParser));
+        reg
+    }
+
+    /// Registers a parser, replacing any existing parser with the same canonical `id()`.
+    pub fn register(&mut self, parser: Box<dyn DiagnosticParser>) {
+        let id = parser.id();
+        self.parsers.retain(|p| !p.id().eq_ignore_ascii_case(id));
+        self.parsers.push(parser);
+        self.parsers
+            .sort_by_key(|p| (p.auto_priority(), p.id().to_ascii_lowercase()));
+    }
+
+    /// Looks up a registered parser by canonical ID or alias (case-insensitive).
+    pub fn get(&self, name: &str) -> Option<&dyn DiagnosticParser> {
+        self.parsers
+            .iter()
+            .find(|p| {
+                p.id().eq_ignore_ascii_case(name)
+                    || p.aliases().iter().any(|a| a.eq_ignore_ascii_case(name))
+            })
+            .map(|p| p.as_ref())
+    }
+
+    /// Lists canonical IDs of all registered parsers in auto-detection priority order.
+    pub fn parser_ids(&self) -> Vec<&'static str> {
+        self.parsers.iter().map(|p| p.id()).collect()
+    }
+
+    /// Probes registered parsers in priority order, returning the first confident match
+    /// (or the first non-empty lower-confidence fallback when no confident parser matches).
+    pub fn parse_auto(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        let mut low_confidence: Option<ParseOutcome> = None;
+        for parser in &self.parsers {
+            let outcome = parser.parse(input);
+            if parser.is_confident_auto_match(&outcome) {
+                return outcome;
+            }
+            if low_confidence.is_none() && !outcome.diagnostics.is_empty() {
+                low_confidence = Some(outcome);
+            }
+        }
+        low_confidence.unwrap_or_default()
+    }
+
+    /// Dispatches parsing for a typed [`DistillerKind`].
+    pub fn parse_for_kind(&self, kind: &DistillerKind, input: &ParserInput<'_>) -> ParseOutcome {
+        if *kind == DistillerKind::Auto {
+            return self.parse_auto(input);
+        }
+        self.parse_by_name(kind.as_str(), input)
+    }
+
+    /// Dispatches parsing by parser name, alias, or `"auto"`.
+    pub fn parse_by_name(&self, name: &str, input: &ParserInput<'_>) -> ParseOutcome {
+        if name.eq_ignore_ascii_case("auto") {
+            return self.parse_auto(input);
+        }
+        self.get(name).map(|p| p.parse(input)).unwrap_or_default()
+    }
+}
+
+struct SarifParser;
+
+impl DiagnosticParser for SarifParser {
+    fn id(&self) -> &'static str {
+        "sarif"
+    }
+
+    fn auto_priority(&self) -> u16 {
+        10
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        if let Some(diagnostics) = parse_sarif_json_in_workspace(input.stdout, input.workspace_root)
+            .or_else(|| parse_sarif_json_in_workspace(input.stderr, input.workspace_root))
+            .or_else(|| parse_sarif_json_in_workspace(input.combined, input.workspace_root))
+        {
+            ParseOutcome {
+                diagnostics,
+                suppress_tail_fallback: true,
+            }
+        } else {
+            ParseOutcome::default()
+        }
+    }
+}
+
+struct CargoParser;
+
+impl DiagnosticParser for CargoParser {
+    fn id(&self) -> &'static str {
+        "cargo"
+    }
+
+    fn auto_priority(&self) -> u16 {
+        30
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        let mut diagnostics = parse_cargo_json(input.stdout, input.workspace_root);
+        if diagnostics.is_empty() {
+            diagnostics = parse_rustc_text(input.combined, input.workspace_root);
+        }
+        ParseOutcome {
+            diagnostics,
+            suppress_tail_fallback: false,
+        }
+    }
+
+    fn is_confident_auto_match(&self, outcome: &ParseOutcome) -> bool {
+        outcome
+            .diagnostics
+            .iter()
+            .any(|d| d.code.is_some() || d.file.is_some() || d.category == "test_failure")
+    }
+}
+
+struct TscParser;
+
+impl DiagnosticParser for TscParser {
+    fn id(&self) -> &'static str {
+        "tsc"
+    }
+
+    fn auto_priority(&self) -> u16 {
+        40
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        ParseOutcome {
+            diagnostics: parse_tsc_text(input.combined, input.workspace_root),
+            suppress_tail_fallback: false,
+        }
+    }
+}
+
+struct PytestParser;
+
+impl DiagnosticParser for PytestParser {
+    fn id(&self) -> &'static str {
+        "pytest"
+    }
+
+    fn auto_priority(&self) -> u16 {
+        60
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        ParseOutcome {
+            diagnostics: parse_pytest_text(input.combined, input.workspace_root),
+            suppress_tail_fallback: false,
+        }
+    }
+}
+
+struct GoParser;
+
+impl DiagnosticParser for GoParser {
+    fn id(&self) -> &'static str {
+        "go"
+    }
+
+    fn auto_priority(&self) -> u16 {
+        70
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        ParseOutcome {
+            diagnostics: parse_go_text(input.combined, input.workspace_root),
+            suppress_tail_fallback: false,
+        }
+    }
+}
+
+struct GenericParser;
+
+impl DiagnosticParser for GenericParser {
+    fn id(&self) -> &'static str {
+        "generic"
+    }
+
+    fn auto_priority(&self) -> u16 {
+        90
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        ParseOutcome {
+            diagnostics: parse_generic(input.combined, input.workspace_root),
+            suppress_tail_fallback: false,
+        }
+    }
+}

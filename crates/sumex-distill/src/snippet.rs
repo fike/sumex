@@ -5,6 +5,7 @@ use super::{
     MAX_DIAG_SNIPPET_BYTES, MAX_DIAG_STACK_FRAME_BYTES, MAX_DIAG_SYMBOL_BYTES,
 };
 use std::path::Path;
+use sumex_core::{AstLanguage, find_enclosing_symbol};
 
 pub(super) fn cap_utf8_bytes(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
@@ -37,8 +38,10 @@ pub(super) fn cap_diagnostic_fields(diag: &mut DistilledDiagnostic) {
     }
 }
 
-/// Request parameters for distilling raw step output into structured diagnostics.
+/// Maximum source file size in bytes read for snippet extraction.
 pub(super) const MAX_SNIPPET_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum source file size in bytes parsed via Tree-sitter for enclosing-symbol lookup.
+pub(super) const MAX_SNIPPET_AST_BYTES: usize = 256 * 1024;
 
 pub(super) fn is_valid_snippet_rel_path(rel: &str) -> bool {
     !rel.is_empty()
@@ -49,6 +52,59 @@ pub(super) fn is_valid_snippet_rel_path(rel: &str) -> bool {
                 std::path::Component::Normal(_) | std::path::Component::CurDir
             )
         })
+}
+
+pub(super) fn ast_language_for_snippet_path(path: &Path) -> Option<AstLanguage> {
+    AstLanguage::from_path(path).or_else(|| match path.extension().and_then(|e| e.to_str()) {
+        Some("js" | "mjs" | "cjs") => Some(AstLanguage::TypeScript),
+        Some("jsx") => Some(AstLanguage::Tsx),
+        _ => None,
+    })
+}
+
+pub(super) fn extract_enclosing_symbol_with_ast_limit(
+    rel_path: &Path,
+    content: &str,
+    lines: &[&str],
+    line_no: usize,
+    max_ast_bytes: usize,
+) -> Option<String> {
+    if let Some(lang) = ast_language_for_snippet_path(rel_path) {
+        if content.len() > max_ast_bytes {
+            return None;
+        }
+        let sym = find_enclosing_symbol(lang, content, line_no)?;
+        let start = sym.start_line.saturating_sub(1);
+        let end = sym.end_line.min(lines.len());
+        return lines.get(start..end)?.iter().find_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('@') {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .trim_end_matches('{')
+                        .trim_end_matches(':')
+                        .trim()
+                        .to_string(),
+                )
+            }
+        });
+    }
+
+    (0..line_no).rev().find_map(|idx| {
+        let l = lines.get(idx)?.trim();
+        if l.starts_with("def ") || l.starts_with("function ") || l.starts_with("class ") {
+            Some(
+                l.trim_end_matches('{')
+                    .trim_end_matches(':')
+                    .trim()
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn extract_snippet(
@@ -82,29 +138,13 @@ pub(super) fn extract_snippet(
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Simple heuristic for enclosing function/struct signature in Phase 1 (tree-sitter in Phase 2)
-    let enclosing = (0..line_no).rev().find_map(|idx| {
-        let l = lines.get(idx)?.trim();
-        if l.starts_with("pub fn ")
-            || l.starts_with("fn ")
-            || l.starts_with("pub async fn ")
-            || l.starts_with("function ")
-            || l.starts_with("export function ")
-            || l.starts_with("def ")
-            || l.starts_with("async def ")
-            || l.starts_with("class ")
-            || l.starts_with("func ")
-        {
-            Some(
-                l.trim_end_matches('{')
-                    .trim_end_matches(':')
-                    .trim()
-                    .to_string(),
-            )
-        } else {
-            None
-        }
-    });
+    let enclosing = extract_enclosing_symbol_with_ast_limit(
+        rel_path,
+        &content,
+        &lines,
+        line_no,
+        MAX_SNIPPET_AST_BYTES,
+    );
 
     Some(AstContext {
         enclosing_symbol: enclosing,
