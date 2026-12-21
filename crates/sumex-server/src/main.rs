@@ -1077,7 +1077,8 @@ async fn run_server_with_shutdown(
     );
 
     let mut grpc_shutdown = shutdown_rx.clone();
-    let mut http_shutdown = shutdown_rx;
+    let mut http_shutdown = shutdown_rx.clone();
+    let listener_shutdown = shutdown_rx;
     tokio::spawn(async move {
         if let Some(mut ext_rx) = external_shutdown {
             let _ = ext_rx.wait_for(|&s| s).await;
@@ -1106,21 +1107,13 @@ async fn run_server_with_shutdown(
         let _ = http_shutdown.wait_for(|&s| s).await;
     });
 
-    match tokio::time::timeout(Duration::from_secs(15), async {
-        tokio::try_join!(
-            async { grpc_fut.await.map_err(anyhow::Error::from) },
-            async { http_fut.await.map_err(anyhow::Error::from) }
-        )
-    })
-    .await
-    {
-        Ok(res) => {
-            let _ = res?;
-        }
-        Err(_) => {
-            tracing::warn!("timed out waiting 15s for gRPC/HTTP listeners to drain");
-        }
-    }
+    serve_listeners_until_shutdown(
+        grpc_fut,
+        async { http_fut.await },
+        listener_shutdown,
+        Duration::from_secs(15),
+    )
+    .await?;
 
     let _ = tokio::time::timeout(Duration::from_secs(15), async {
         for handle in [gc_handle, scheduler_handle, poller_handle]
@@ -1142,6 +1135,46 @@ async fn run_server_with_shutdown(
         tracing::warn!(error = %e, "failed to flush OpenTelemetry metrics on shutdown");
     }
 
+    Ok(())
+}
+
+async fn serve_listeners_until_shutdown<G, H, GE, HE>(
+    grpc_fut: G,
+    http_fut: H,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> Result<()>
+where
+    G: std::future::Future<Output = std::result::Result<(), GE>>,
+    H: std::future::Future<Output = std::result::Result<(), HE>>,
+    GE: Into<anyhow::Error>,
+    HE: Into<anyhow::Error>,
+{
+    let serve_fut = async move {
+        tokio::try_join!(async { grpc_fut.await.map_err(Into::into) }, async {
+            http_fut.await.map_err(Into::into)
+        })?;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::pin!(serve_fut);
+    tokio::select! {
+        res = &mut serve_fut => {
+            res?;
+        }
+        () = async {
+            let _ = shutdown_rx.wait_for(|&s| s).await;
+        } => {
+            match tokio::time::timeout(drain_timeout, &mut serve_fut).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_secs = drain_timeout.as_secs(),
+                        "timed out waiting for gRPC/HTTP listeners to drain"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2028,5 +2061,70 @@ mod tests {
             err.to_string().contains("--k8s-api-url"),
             "unexpected k8s-sandbox missing args error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_229_listeners_run_past_drain_timeout_until_shutdown_and_propagate_errors() {
+        // 1. Active listeners must keep running well past drain_timeout until shutdown fires.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut g_rx = rx.clone();
+        let mut h_rx = rx.clone();
+        let grpc_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let http_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g_flag = grpc_finished.clone();
+        let h_flag = http_finished.clone();
+        let waiter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx.send(true);
+        });
+        serve_listeners_until_shutdown(
+            async move {
+                let _ = g_rx.wait_for(|&s| s).await;
+                g_flag.store(true, std::sync::atomic::Ordering::Release);
+                Ok::<(), std::io::Error>(())
+            },
+            async move {
+                let _ = h_rx.wait_for(|&s| s).await;
+                h_flag.store(true, std::sync::atomic::Ordering::Release);
+                Ok::<(), std::io::Error>(())
+            },
+            rx,
+            Duration::from_millis(30),
+        )
+        .await
+        .expect("listeners should exit cleanly after shutdown signal");
+        waiter.await.expect("waiter join");
+        assert!(grpc_finished.load(std::sync::atomic::Ordering::Acquire));
+        assert!(http_finished.load(std::sync::atomic::Ordering::Acquire));
+
+        // 2. An early listener error before shutdown must propagate immediately.
+        let (_tx2, rx2) = tokio::sync::watch::channel(false);
+        let err = serve_listeners_until_shutdown(
+            async { Err::<(), anyhow::Error>(anyhow::anyhow!("bind lost")) },
+            async {
+                std::future::pending::<()>().await;
+                Ok::<(), std::io::Error>(())
+            },
+            rx2,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("early listener failure must propagate");
+        assert!(err.to_string().contains("bind lost"));
+
+        // 3. A hung listener after shutdown signal times out cleanly and returns Ok(()).
+        let (tx3, rx3) = tokio::sync::watch::channel(false);
+        let _ = tx3.send(true);
+        serve_listeners_until_shutdown(
+            async {
+                std::future::pending::<()>().await;
+                Ok::<(), std::io::Error>(())
+            },
+            async { Ok::<(), std::io::Error>(()) },
+            rx3,
+            Duration::from_millis(25),
+        )
+        .await
+        .expect("hung listener after shutdown must drain-timeout cleanly");
     }
 }
