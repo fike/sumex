@@ -47,6 +47,111 @@ impl StepResourceDemand {
     }
 }
 
+pub const PSI_CPU_SEVERE: f64 = 40.0;
+pub const PSI_CPU_MODERATE: f64 = 20.0;
+pub const PSI_IO_SEVERE: f64 = 30.0;
+pub const PSI_IO_MODERATE: f64 = 15.0;
+pub const PSI_MEM_SEVERE: f64 = 25.0;
+pub const PSI_MEM_MODERATE: f64 = 10.0;
+pub const LOAD_RATIO_SEVERE: f64 = 1.5;
+pub const LOAD_RATIO_MODERATE: f64 = 1.0;
+pub const MEM_AVAIL_RATIO_SEVERE: f64 = 0.10;
+pub const MEM_AVAIL_RATIO_MODERATE: f64 = 0.20;
+pub const DISK_USED_RATIO_SEVERE: f64 = 0.90;
+pub const DISK_USED_RATIO_MODERATE: f64 = 0.85;
+
+fn sanitize_non_negative(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+}
+
+/// Sanitized host/container pressure telemetry reported by a remote worker heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerPressureSnapshot {
+    pub psi_cpu_some_avg10: f64,
+    pub psi_io_some_avg10: f64,
+    pub psi_memory_some_avg10: f64,
+    pub load_avg_1m: f64,
+    pub mem_available_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub disk_available_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub disk_used_ratio: f64,
+    pub cargo_target_bytes: u64,
+}
+
+impl WorkerPressureSnapshot {
+    pub fn from_proto(raw: &pb::WorkerPressureTelemetry) -> Self {
+        let disk_used_ratio = if raw.disk_total_bytes > 0 {
+            let used = raw
+                .disk_total_bytes
+                .saturating_sub(raw.disk_available_bytes);
+            (used as f64 / raw.disk_total_bytes as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            psi_cpu_some_avg10: sanitize_non_negative(raw.psi_cpu_some_avg10),
+            psi_io_some_avg10: sanitize_non_negative(raw.psi_io_some_avg10),
+            psi_memory_some_avg10: sanitize_non_negative(raw.psi_memory_some_avg10),
+            load_avg_1m: sanitize_non_negative(raw.load_avg_1m),
+            mem_available_bytes: raw.mem_available_bytes,
+            mem_total_bytes: raw.mem_total_bytes,
+            disk_available_bytes: raw.disk_available_bytes,
+            disk_total_bytes: raw.disk_total_bytes,
+            disk_used_ratio,
+            cargo_target_bytes: raw.cargo_target_bytes,
+        }
+    }
+}
+
+/// Computes dynamic admission slots for a worker in `1..=max_slots.max(1)` based on pressure telemetry.
+pub fn compute_effective_slots(
+    max_slots: u32,
+    capacity_vcpus: u32,
+    pressure: Option<&WorkerPressureSnapshot>,
+) -> u32 {
+    let cap = max_slots.max(1);
+    let Some(p) = pressure else {
+        return cap;
+    };
+    if cap <= 1 {
+        return 1;
+    }
+
+    let load_ratio = if capacity_vcpus > 0 {
+        p.load_avg_1m / f64::from(capacity_vcpus)
+    } else {
+        0.0
+    };
+    let mem_avail_ratio = if p.mem_total_bytes > 0 {
+        Some((p.mem_available_bytes as f64 / p.mem_total_bytes as f64).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+
+    let severe = p.psi_cpu_some_avg10 >= PSI_CPU_SEVERE
+        || p.psi_io_some_avg10 >= PSI_IO_SEVERE
+        || p.psi_memory_some_avg10 >= PSI_MEM_SEVERE
+        || load_ratio >= LOAD_RATIO_SEVERE
+        || mem_avail_ratio.is_some_and(|r| r <= MEM_AVAIL_RATIO_SEVERE)
+        || (p.disk_total_bytes > 0 && p.disk_used_ratio >= DISK_USED_RATIO_SEVERE);
+    if severe {
+        return 1;
+    }
+
+    let moderate = p.psi_cpu_some_avg10 >= PSI_CPU_MODERATE
+        || p.psi_io_some_avg10 >= PSI_IO_MODERATE
+        || p.psi_memory_some_avg10 >= PSI_MEM_MODERATE
+        || load_ratio >= LOAD_RATIO_MODERATE
+        || mem_avail_ratio.is_some_and(|r| r <= MEM_AVAIL_RATIO_MODERATE)
+        || (p.disk_total_bytes > 0 && p.disk_used_ratio >= DISK_USED_RATIO_MODERATE);
+    if moderate {
+        return (cap / 2).max(1);
+    }
+
+    cap
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerInfo {
     pub worker_id: String,
@@ -54,12 +159,14 @@ pub struct WorkerInfo {
     pub pool: String,
     pub backend: String,
     pub max_slots: u32,
+    pub effective_slots: u32,
     pub in_flight: u32,
     pub capacity_vcpus: u32,
     pub used_vcpus: u32,
     pub capacity_memory_mb: u32,
     pub used_memory_mb: u32,
     pub l1_cached_blobs: u64,
+    pub pressure: Option<WorkerPressureSnapshot>,
     pub last_seen_unix_ms: u64,
 }
 
@@ -70,12 +177,14 @@ pub struct WorkerStatusDto {
     pub pool: String,
     pub backend: String,
     pub max_slots: u32,
+    pub effective_slots: u32,
     pub in_flight: u32,
     pub capacity_vcpus: u32,
     pub used_vcpus: u32,
     pub capacity_memory_mb: u32,
     pub used_memory_mb: u32,
     pub l1_cached_blobs: u64,
+    pub pressure: Option<WorkerPressureSnapshot>,
     pub age_ms: u64,
 }
 
@@ -84,6 +193,7 @@ pub struct ClusterStatusSnapshot {
     pub queued_steps: u64,
     pub total_workers: usize,
     pub total_slots: u32,
+    pub effective_slots: u32,
     pub in_flight_slots: u32,
     pub total_vcpus: u32,
     pub used_vcpus: u32,
@@ -262,12 +372,14 @@ impl WorkerRegistry {
                 pool,
                 backend: req.backend.clone(),
                 max_slots,
+                effective_slots: max_slots,
                 in_flight,
                 capacity_vcpus,
                 used_vcpus,
                 capacity_memory_mb,
                 used_memory_mb,
                 l1_cached_blobs: preserved_l1,
+                pressure: None,
                 last_seen_unix_ms: now,
             };
             state.workers.insert(req.worker_id.clone(), info);
@@ -290,22 +402,36 @@ impl WorkerRegistry {
     pub fn heartbeat(&self, req: &pb::HeartbeatRequest) -> bool {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.prune_expired(now, ttl) {
-            self.topology_version.fetch_add(1, Ordering::Release);
-        }
-        if let Some(w) = state.workers.get_mut(&req.worker_id) {
-            w.l1_cached_blobs = req.l1_cached_blobs;
-            w.last_seen_unix_ms = now;
-            if let Some(gen_state) = state.worker_generations.get_mut(&req.worker_id) {
-                gen_state.l1_cached_blobs = req.l1_cached_blobs;
+        let (found, slots_increased) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.prune_expired(now, ttl) {
+                self.topology_version.fetch_add(1, Ordering::Release);
             }
-            return true;
+            if let Some(w) = state.workers.get_mut(&req.worker_id) {
+                let prev_effective = w.effective_slots;
+                w.l1_cached_blobs = req.l1_cached_blobs;
+                w.last_seen_unix_ms = now;
+                if let Some(ref raw_pressure) = req.pressure {
+                    w.pressure = Some(WorkerPressureSnapshot::from_proto(raw_pressure));
+                }
+                w.effective_slots =
+                    compute_effective_slots(w.max_slots, w.capacity_vcpus, w.pressure.as_ref());
+                let increased = w.effective_slots > prev_effective;
+                if let Some(gen_state) = state.worker_generations.get_mut(&req.worker_id) {
+                    gen_state.l1_cached_blobs = req.l1_cached_blobs;
+                }
+                (true, increased)
+            } else {
+                (false, false)
+            }
+        };
+        if slots_increased {
+            self.slot_notify.notify_waiters();
         }
-        false
+        found
     }
 
     pub fn deregister_worker(&self, worker_id: &str) -> bool {
@@ -500,7 +626,7 @@ impl WorkerRegistry {
     }
 
     pub(super) fn worker_load_milli(w: &WorkerInfo) -> u64 {
-        let slot_load = (u64::from(w.in_flight) * 1024) / u64::from(w.max_slots.max(1));
+        let slot_load = (u64::from(w.in_flight) * 1024) / u64::from(w.effective_slots.max(1));
         let cpu_load = (u64::from(w.used_vcpus) * 1024) / u64::from(w.capacity_vcpus.max(1));
         let mem_load =
             (u64::from(w.used_memory_mb) * 1024) / u64::from(w.capacity_memory_mb.max(1));
@@ -554,7 +680,7 @@ impl WorkerRegistry {
             .enumerate()
             .filter_map(|(rank, wid)| {
                 let w = state.workers.get(&wid)?;
-                if w.in_flight >= w.max_slots {
+                if w.in_flight >= w.effective_slots.max(1) {
                     return None;
                 }
                 let fits_vcpu = w.used_vcpus.saturating_add(req_vcpus) <= w.capacity_vcpus;
@@ -908,6 +1034,7 @@ impl WorkerRegistry {
         let ttl = self.heartbeat_ttl_ms;
         let mut workers = Vec::new();
         let mut total_slots = 0u32;
+        let mut effective_slots = 0u32;
         let mut in_flight_slots = 0u32;
         let mut total_vcpus = 0u32;
         let mut used_vcpus = 0u32;
@@ -924,6 +1051,7 @@ impl WorkerRegistry {
             }
             for w in state.workers.values() {
                 total_slots = total_slots.saturating_add(w.max_slots);
+                effective_slots = effective_slots.saturating_add(w.effective_slots);
                 in_flight_slots = in_flight_slots.saturating_add(w.in_flight);
                 total_vcpus = total_vcpus.saturating_add(w.capacity_vcpus);
                 used_vcpus = used_vcpus.saturating_add(w.used_vcpus);
@@ -935,12 +1063,14 @@ impl WorkerRegistry {
                     pool: w.pool.clone(),
                     backend: w.backend.clone(),
                     max_slots: w.max_slots,
+                    effective_slots: w.effective_slots,
                     in_flight: w.in_flight,
                     capacity_vcpus: w.capacity_vcpus,
                     used_vcpus: w.used_vcpus,
                     capacity_memory_mb: w.capacity_memory_mb,
                     used_memory_mb: w.used_memory_mb,
                     l1_cached_blobs: w.l1_cached_blobs,
+                    pressure: w.pressure.clone(),
                     age_ms: now.saturating_sub(w.last_seen_unix_ms),
                 });
             }
@@ -951,6 +1081,7 @@ impl WorkerRegistry {
             queued_steps: self.queued_steps.load(Ordering::Acquire),
             total_workers: workers.len(),
             total_slots,
+            effective_slots,
             in_flight_slots,
             total_vcpus,
             used_vcpus,

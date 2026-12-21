@@ -429,6 +429,114 @@ fn detect_worker_capacities(
     )
 }
 
+fn parse_psi_some_avg10(raw: &str) -> Option<f64> {
+    for line in raw.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("some") {
+            continue;
+        }
+        for tok in fields {
+            if let Some(val) = tok.strip_prefix("avg10=")
+                && let Ok(parsed) = val.parse::<f64>()
+                && parsed.is_finite()
+                && parsed >= 0.0
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_loadavg_1m(raw: &str) -> Option<f64> {
+    let tok = raw.split_whitespace().next()?;
+    let val = tok.parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
+fn parse_meminfo_kb(meminfo: &str, key: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix(key)
+            && let Some(tok) = rest.split_whitespace().next()
+            && let Ok(kb) = tok.parse::<u64>()
+        {
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn compute_memory_headroom_bytes(
+    cgroup_max: Option<&str>,
+    cgroup_current: Option<&str>,
+    meminfo: Option<&str>,
+) -> (u64, u64) {
+    if let Some(raw_max) = cgroup_max.map(str::trim)
+        && raw_max != "max"
+        && let Ok(max_bytes) = raw_max.parse::<u64>()
+        && max_bytes > 0
+        && max_bytes < (1u64 << 50)
+        && let Some(raw_cur) = cgroup_current.map(str::trim)
+        && let Ok(cur_bytes) = raw_cur.parse::<u64>()
+    {
+        return (max_bytes.saturating_sub(cur_bytes), max_bytes);
+    }
+    if let Some(info) = meminfo {
+        let total = parse_meminfo_kb(info, "MemTotal:").unwrap_or(0);
+        let avail = parse_meminfo_kb(info, "MemAvailable:").unwrap_or(0);
+        if total > 0 {
+            return (avail.min(total), total);
+        }
+    }
+    (0, 0)
+}
+
+fn sample_worker_pressure(
+    disk_probe_path: &Path,
+    cargo_target_bytes: u64,
+) -> pb::WorkerPressureTelemetry {
+    let psi_cpu = std::fs::read_to_string("/proc/pressure/cpu")
+        .ok()
+        .and_then(|s| parse_psi_some_avg10(&s))
+        .unwrap_or(0.0);
+    let psi_io = std::fs::read_to_string("/proc/pressure/io")
+        .ok()
+        .and_then(|s| parse_psi_some_avg10(&s))
+        .unwrap_or(0.0);
+    let psi_mem = std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|s| parse_psi_some_avg10(&s))
+        .unwrap_or(0.0);
+    let load_avg_1m = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| parse_loadavg_1m(&s))
+        .unwrap_or(0.0);
+    let cgroup_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .ok();
+    let cgroup_current = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+        .ok();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    let (mem_available_bytes, mem_total_bytes) = compute_memory_headroom_bytes(
+        cgroup_max.as_deref(),
+        cgroup_current.as_deref(),
+        meminfo.as_deref(),
+    );
+    let fs_space = sumex_runner::filesystem_space_bytes(disk_probe_path);
+    pb::WorkerPressureTelemetry {
+        psi_cpu_some_avg10: psi_cpu,
+        psi_io_some_avg10: psi_io,
+        psi_memory_some_avg10: psi_mem,
+        load_avg_1m,
+        mem_available_bytes,
+        mem_total_bytes,
+        disk_available_bytes: fs_space.map_or(0, |s| s.available_bytes),
+        disk_total_bytes: fs_space.map_or(0, |s| s.total_bytes),
+        cargo_target_bytes,
+    }
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -659,6 +767,7 @@ async fn run_worker_with_shutdown(
         let reg_req = register_req.clone();
         let auth_tok = args.auth_token.clone();
         let client_tls = grpc_client_tls.clone();
+        let disk_probe_path = args.data_dir.clone();
         let mut hb_shutdown = Some(shutdown_rx.clone());
 
         Some(tokio::spawn(async move {
@@ -693,6 +802,7 @@ async fn run_worker_with_shutdown(
                     worker_id: wid.clone(),
                     active_slots: node.active_slots_count(),
                     l1_cached_blobs: l1.blob_count(),
+                    pressure: Some(sample_worker_pressure(&disk_probe_path, 0)),
                 };
                 let hb_res =
                     match sumex_server::cluster::with_bearer_auth(hb_req, auth_tok.as_deref()) {
@@ -1245,5 +1355,37 @@ mod tests {
         let (auto_vcpus, auto_mem) = detect_worker_capacities(None, None, 2);
         assert!(auto_vcpus >= 1);
         assert!(auto_mem >= 256);
+    }
+
+    #[test]
+    fn issue_226_parses_psi_loadavg_and_memory_headroom() {
+        let psi = "some avg10=12.34 avg60=5.00 avg300=1.00 total=99\nfull avg10=4.56 avg60=1.00\n";
+        assert_eq!(parse_psi_some_avg10(psi), Some(12.34));
+        assert_eq!(parse_psi_some_avg10("full avg10=4.56\n"), None);
+        assert_eq!(parse_psi_some_avg10("some avg10=-1.0\n"), None);
+        assert_eq!(parse_psi_some_avg10("some avg10=NaN\n"), None);
+        assert_eq!(parse_psi_some_avg10(""), None);
+
+        assert_eq!(parse_loadavg_1m("3.25 2.10 1.00 1/200 1234\n"), Some(3.25));
+        assert_eq!(parse_loadavg_1m("-0.5 0.0 0.0"), None);
+        assert_eq!(parse_loadavg_1m("inf 0.0 0.0"), None);
+        assert_eq!(parse_loadavg_1m(""), None);
+
+        assert_eq!(
+            compute_memory_headroom_bytes(Some("4096\n"), Some("1024\n"), None),
+            (3072, 4096)
+        );
+        let meminfo = "MemTotal:       8000 kB\nMemFree:        1000 kB\nMemAvailable:   3000 kB\n";
+        assert_eq!(
+            compute_memory_headroom_bytes(Some("max\n"), Some("1024\n"), Some(meminfo)),
+            (3000 * 1024, 8000 * 1024)
+        );
+        assert_eq!(compute_memory_headroom_bytes(None, None, None), (0, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sample = sample_worker_pressure(dir.path(), 4096);
+        assert_eq!(sample.cargo_target_bytes, 4096);
+        assert!(sample.disk_total_bytes > 0);
+        assert!(sample.disk_available_bytes <= sample.disk_total_bytes);
     }
 }

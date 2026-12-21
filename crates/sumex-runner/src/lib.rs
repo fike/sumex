@@ -3,6 +3,7 @@
 mod cache_layout;
 mod cargo_slots;
 mod env;
+mod fs_usage;
 mod local;
 mod process;
 
@@ -15,6 +16,7 @@ pub use env::{
 };
 pub(crate) use env::{is_denied_static_env_var, is_protected_runner_env_var};
 pub use firecracker::{FirecrackerConfig, FirecrackerRunner};
+pub use fs_usage::{FilesystemSpace, filesystem_space_bytes};
 pub use local::{
     EnvLocalRunner, EnvOverlayRunner, LocalIsolatedRunner, OverlayIsolatedRunner,
     resolve_contained_workdir,

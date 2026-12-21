@@ -25,8 +25,9 @@ pub use l1_cas::{
     L1CasStore, sanitize_rel_path, sanitize_symlink_target, validate_workspace_symlink_graph,
 };
 pub use registry::{
-    ClusterStatusSnapshot, StepResourceDemand, WorkerInfo, WorkerRegistry,
+    ClusterStatusSnapshot, StepResourceDemand, WorkerInfo, WorkerPressureSnapshot, WorkerRegistry,
     WorkerRegistryGrpcService, WorkerSlotLease, WorkerStatusDto, WorkspaceGuard,
+    compute_effective_slots,
 };
 pub use remote_runner::RemoteWorkerPoolRunner;
 pub use worker_service::{MaterializeStrategy, WorkerNodeServiceImpl, materialize_blob_file};
@@ -312,11 +313,13 @@ mod tests {
             worker_id: w1_id.clone(),
             active_slots: 0,
             l1_cached_blobs: 0,
+            pressure: None,
         }));
         assert!(!registry.heartbeat(&pb::HeartbeatRequest {
             worker_id: "missing".into(),
             active_slots: 0,
             l1_cached_blobs: 0,
+            pressure: None,
         }));
 
         // Populate a 2-file workspace and verify parallel spillover + L1 incremental sync
@@ -1626,6 +1629,7 @@ mod tests {
             worker_id: "auth-w1".into(),
             active_slots: 0,
             l1_cached_blobs: 0,
+            pressure: None,
         };
         assert_eq!(
             reg_client
@@ -6509,6 +6513,7 @@ mod issue_112_k8s_token_tests {
             worker_id: "w-restart".into(),
             active_slots: 0,
             l1_cached_blobs: 42,
+            pressure: None,
         }));
         let stale_lease = registry
             .acquire_worker_resources(
@@ -6910,5 +6915,251 @@ mod issue_112_k8s_token_tests {
             .expect("oversized head waiter must acquire reserved worker once idle")
             .unwrap();
         assert_eq!(head_lease.worker_id, "worker-a");
+    }
+
+    #[test]
+    fn issue_226_compute_effective_slots_covers_all_pressure_boundaries() {
+        assert_eq!(compute_effective_slots(0, 4, None), 1);
+        assert_eq!(compute_effective_slots(4, 4, None), 4);
+        assert_eq!(
+            compute_effective_slots(
+                1,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 99.0,
+                    ..Default::default()
+                })
+            ),
+            1
+        );
+
+        let base = WorkerPressureSnapshot {
+            mem_available_bytes: 500,
+            mem_total_bytes: 1000,
+            disk_available_bytes: 500,
+            disk_total_bytes: 1000,
+            disk_used_ratio: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(compute_effective_slots(4, 4, Some(&base)), 4);
+
+        // NaN/negative/infinite floats sanitize to 0.0.
+        let bad = WorkerPressureSnapshot::from_proto(&pb::WorkerPressureTelemetry {
+            psi_cpu_some_avg10: f64::NAN,
+            psi_io_some_avg10: -5.0,
+            psi_memory_some_avg10: f64::INFINITY,
+            load_avg_1m: f64::NEG_INFINITY,
+            mem_available_bytes: 0,
+            mem_total_bytes: 0,
+            disk_available_bytes: 0,
+            disk_total_bytes: 0,
+            cargo_target_bytes: 123,
+        });
+        assert_eq!(bad.psi_cpu_some_avg10, 0.0);
+        assert_eq!(bad.psi_io_some_avg10, 0.0);
+        assert_eq!(bad.psi_memory_some_avg10, 0.0);
+        assert_eq!(bad.load_avg_1m, 0.0);
+        assert_eq!(bad.disk_used_ratio, 0.0);
+        assert_eq!(bad.cargo_target_bytes, 123);
+        assert_eq!(compute_effective_slots(4, 0, Some(&bad)), 4);
+
+        // Moderate thresholds (just below vs exact).
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 19.9,
+                    ..base.clone()
+                })
+            ),
+            4
+        );
+        for moderate in [
+            WorkerPressureSnapshot {
+                psi_cpu_some_avg10: 20.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_io_some_avg10: 15.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_memory_some_avg10: 10.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                load_avg_1m: 4.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                mem_available_bytes: 200,
+                mem_total_bytes: 1000,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                disk_available_bytes: 150,
+                disk_total_bytes: 1000,
+                disk_used_ratio: 0.85,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                compute_effective_slots(6, 4, Some(&moderate)),
+                3,
+                "expected moderate throttle on {moderate:?}"
+            );
+        }
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    mem_available_bytes: 201,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                })
+            ),
+            4
+        );
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    disk_used_ratio: 0.84,
+                    ..base.clone()
+                })
+            ),
+            4
+        );
+
+        // Severe thresholds (exact).
+        for severe in [
+            WorkerPressureSnapshot {
+                psi_cpu_some_avg10: 40.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_io_some_avg10: 30.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_memory_some_avg10: 25.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                load_avg_1m: 6.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                mem_available_bytes: 100,
+                mem_total_bytes: 1000,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                disk_available_bytes: 100,
+                disk_total_bytes: 1000,
+                disk_used_ratio: 0.90,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                compute_effective_slots(6, 4, Some(&severe)),
+                1,
+                "expected severe throttle on {severe:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_226_worker_heartbeat_pressure_throttles_and_wakes_waiter_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-psi".into(),
+            endpoint: "http://127.0.0.1:55222".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 4,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 8192,
+            boot_nonce: "n1".into(),
+        });
+        assert_eq!(registry.snapshot().effective_slots, 4);
+
+        let lease1 = registry
+            .acquire_worker_slot("warm", "org/a", Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-psi".into(),
+            active_slots: 1,
+            l1_cached_blobs: 7,
+            pressure: Some(pb::WorkerPressureTelemetry {
+                psi_cpu_some_avg10: 45.0,
+                psi_io_some_avg10: 5.0,
+                psi_memory_some_avg10: 2.0,
+                load_avg_1m: 1.0,
+                mem_available_bytes: 4096,
+                mem_total_bytes: 8192,
+                disk_available_bytes: 500,
+                disk_total_bytes: 1000,
+                cargo_target_bytes: 2048,
+            }),
+        }));
+        let snap = registry.snapshot();
+        assert_eq!(snap.effective_slots, 1);
+        assert_eq!(snap.workers[0].effective_slots, 1);
+        assert_eq!(
+            snap.workers[0]
+                .pressure
+                .as_ref()
+                .unwrap()
+                .cargo_target_bytes,
+            2048
+        );
+
+        // Second slot must stay queued while pressure throttles effective_slots to 1.
+        let reg_c = registry.clone();
+        let waiter = tokio::spawn(async move {
+            reg_c
+                .acquire_worker_resources_queued(
+                    "warm",
+                    "org/b",
+                    StepResourceDemand::default(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap()
+        });
+        super::tests::wait_for_queued_steps(&registry, 1).await;
+
+        // Recover pressure: queued waiter wakes immediately even while lease1 is still held.
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-psi".into(),
+            active_slots: 1,
+            l1_cached_blobs: 7,
+            pressure: Some(pb::WorkerPressureTelemetry {
+                psi_cpu_some_avg10: 1.0,
+                psi_io_some_avg10: 0.5,
+                psi_memory_some_avg10: 0.0,
+                load_avg_1m: 0.5,
+                mem_available_bytes: 6000,
+                mem_total_bytes: 8192,
+                disk_available_bytes: 700,
+                disk_total_bytes: 1000,
+                cargo_target_bytes: 1024,
+            }),
+        }));
+        let lease2 = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must wake immediately when pressure eases")
+            .unwrap();
+        assert_eq!(lease2.worker_id, "w-psi");
+        assert_eq!(registry.snapshot().effective_slots, 4);
+        drop(lease2);
+        drop(lease1);
     }
 }
