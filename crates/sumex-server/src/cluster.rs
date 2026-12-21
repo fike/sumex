@@ -20,7 +20,11 @@ pub use endpoint::{
 };
 pub use hash_ring::ConsistentHashRing;
 pub use hybrid::{HybridSpilloverConfig, HybridSpilloverRunner, TieredClusterRunner};
-pub use k8s_sandbox::{K8sSandboxConfig, K8sSandboxPoolRunner};
+pub use k8s_sandbox::{
+    DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS, DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS,
+    DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD, DEFAULT_K8S_UNRECONCILED_GRACE_SECS, K8sSandboxConfig,
+    K8sSandboxPoolRunner, PoolBHealthSnapshot,
+};
 pub use l1_cas::{
     L1CasStore, sanitize_rel_path, sanitize_symlink_target, validate_workspace_symlink_graph,
 };
@@ -2974,7 +2978,8 @@ mod tests {
             },
             registry.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_circuit_breaker(0, Duration::ZERO, Duration::ZERO);
 
         let step = mk_test_step("ff", vec!["echo", "hi"]);
         for (mode, expected_substr) in [(401, "401"), (403, "403"), (404, "404"), (201, "403")] {
@@ -7161,5 +7166,210 @@ mod issue_112_k8s_token_tests {
         assert_eq!(registry.snapshot().effective_slots, 4);
         drop(lease2);
         drop(lease1);
+    }
+
+    #[tokio::test]
+    async fn issue_226_pool_b_unreconciled_fast_fail_and_circuit_breaker() {
+        use super::k8s_sandbox::is_claim_status_reconciled;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. is_claim_status_reconciled matrix.
+        for empty in [
+            json!({}),
+            json!({ "status": null }),
+            json!({ "status": {} }),
+            json!({ "status": { "conditions": [] } }),
+            json!({ "status": { "sandbox": { "name": "   ", "podIPs": [] } } }),
+        ] {
+            assert!(
+                !is_claim_status_reconciled(&empty),
+                "expected unreconciled for {empty}"
+            );
+        }
+        for reconciled in [
+            json!({ "status": { "conditions": [{ "type": "Ready", "status": "False" }] } }),
+            json!({ "status": { "sandbox": { "name": "sb-1" } } }),
+            json!({ "status": { "phase": "Pending" } }),
+            json!({ "status": { "ready": false } }),
+            json!({ "status": { "generation": 1 } }),
+        ] {
+            assert!(
+                is_claim_status_reconciled(&reconciled),
+                "expected reconciled for {reconciled}"
+            );
+        }
+
+        // Verify exponential backoff doubling and max_backoff clamping.
+        let cb = super::k8s_sandbox::PoolBCircuitBreaker::new(
+            2,
+            Duration::from_secs(10),
+            Duration::from_secs(25),
+        );
+        let t_cb = std::time::Instant::now();
+        assert!(!cb.record_failure(t_cb));
+        assert!(cb.check_open(t_cb).is_ok());
+        assert!(cb.record_failure(t_cb));
+        let (f1, rem1) = cb.check_open(t_cb).unwrap_err();
+        assert_eq!((f1, rem1), (2, Duration::from_secs(10)));
+        assert!(cb.record_failure(t_cb));
+        let (f2, rem2) = cb.check_open(t_cb).unwrap_err();
+        assert_eq!((f2, rem2), (3, Duration::from_secs(20)));
+        assert!(cb.record_failure(t_cb));
+        let (f3, rem3) = cb.check_open(t_cb).unwrap_err();
+        assert_eq!((f3, rem3), (4, Duration::from_secs(25)));
+        cb.record_success();
+        assert!(!cb.snapshot(t_cb).0);
+        assert_eq!(cb.snapshot(t_cb).1, 0);
+
+        // 2. Unreconciled claim fast-fails well before claim_timeout and opens breaker after 2 failures.
+        let posts = Arc::new(AtomicUsize::new(0));
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(std::sync::Mutex::new("unreconciled"));
+        let posts_c = posts.clone();
+        let deletes_c = deletes.clone();
+        let mode_c = mode.clone();
+
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(move || {
+                    let posts_c = posts_c.clone();
+                    async move {
+                        posts_c.fetch_add(1, Ordering::SeqCst);
+                        (axum::http::StatusCode::CREATED, Json(json!({})))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(move || {
+                    let mode_c = mode_c.clone();
+                    async move {
+                        let m = *mode_c.lock().unwrap();
+                        match m {
+                            "unreconciled" => Json(json!({ "status": {} })),
+                            "pending" => Json(json!({
+                                "status": {
+                                    "conditions": [{ "type": "Ready", "status": "False" }]
+                                }
+                            })),
+                            _ => Json(json!({
+                                "status": {
+                                    "conditions": [{ "type": "Ready", "status": "True" }],
+                                    "sandbox": { "name": "sb-ok", "podIPs": ["127.0.0.1"] }
+                                }
+                            })),
+                        }
+                    }
+                })
+                .delete(move || {
+                    let deletes_c = deletes_c.clone();
+                    async move {
+                        deletes_c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ns".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_unreconciled_grace_timeout(Duration::from_millis(80))
+        .with_circuit_breaker(2, Duration::from_millis(120), Duration::from_secs(5));
+
+        let step = mk_step("s1", vec!["true"]);
+        let t0 = std::time::Instant::now();
+        let err1 = runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("unreconciled"), "got: {err1}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(runner.pool_b_snapshot().claims_in_flight, 0);
+        assert!(!runner.pool_b_snapshot().circuit_breaker_open);
+        assert_eq!(runner.pool_b_snapshot().consecutive_failures, 1);
+
+        let err2 = runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("unreconciled"), "got: {err2}");
+        assert!(runner.pool_b_snapshot().circuit_breaker_open);
+        assert_eq!(runner.pool_b_snapshot().consecutive_failures, 2);
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert_eq!(deletes.load(Ordering::SeqCst), 2);
+
+        // 3rd call must short-circuit with zero additional K8s API calls.
+        let err3 = runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("circuit breaker open"), "got: {err3}");
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+
+        // Reconciled-but-pending claim does NOT trip unreconciled fast-fail; respects claim_timeout.
+        let pending_runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ns".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_millis(200),
+                worker_auth_token: None,
+            },
+            Arc::new(WorkerRegistry::new(
+                CasStore::open(dir.path().join("cas2")).await.unwrap(),
+                30_000,
+            )),
+        )
+        .unwrap()
+        .with_unreconciled_grace_timeout(Duration::from_millis(40));
+        *mode.lock().unwrap() = "pending";
+        let perr = pending_runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(perr.contains("did not become Ready"), "got: {perr}");
+
+        // Half-open probe succeeds after backoff and closes circuit breaker.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        *mode.lock().unwrap() = "ready";
+        let (sb_name, ip) = runner.wait_for_claim_pod_ip("c-ok").await.unwrap();
+        assert_eq!((sb_name.as_str(), ip.as_str()), ("sb-ok", "127.0.0.1"));
+        runner.circuit_breaker.record_success();
+        assert!(!runner.pool_b_snapshot().circuit_breaker_open);
+        assert_eq!(runner.pool_b_snapshot().consecutive_failures, 0);
+
+        srv.abort();
     }
 }

@@ -439,6 +439,117 @@ impl Drop for SandboxClaimGuard {
     }
 }
 
+pub const DEFAULT_K8S_UNRECONCILED_GRACE_SECS: u64 = 30;
+pub const DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+pub const DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS: u64 = 30;
+pub const DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS: u64 = 300;
+
+/// Point-in-time Pool B (`K8sSandboxPoolRunner`) health and circuit-breaker snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolBHealthSnapshot {
+    pub claims_in_flight: u64,
+    pub circuit_breaker_open: bool,
+    pub consecutive_failures: u32,
+}
+
+fn is_non_empty_json_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => m.values().any(is_non_empty_json_value),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+pub(super) fn is_claim_status_reconciled(doc: &Value) -> bool {
+    doc.get("status").is_some_and(is_non_empty_json_value)
+}
+
+#[derive(Debug)]
+struct PoolBCircuitBreakerState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+    threshold: u32,
+    base_backoff: Duration,
+    max_backoff: Duration,
+}
+
+#[derive(Debug)]
+pub(super) struct PoolBCircuitBreaker {
+    state: std::sync::Mutex<PoolBCircuitBreakerState>,
+}
+
+impl PoolBCircuitBreaker {
+    pub(super) fn new(threshold: u32, base_backoff: Duration, max_backoff: Duration) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PoolBCircuitBreakerState {
+                consecutive_failures: 0,
+                open_until: None,
+                threshold,
+                base_backoff,
+                max_backoff: max_backoff.max(base_backoff),
+            }),
+        }
+    }
+
+    pub(super) fn check_open(&self, now: Instant) -> Result<(), (u32, Duration)> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(until) = st.open_until
+            && now < until
+        {
+            return Err((
+                st.consecutive_failures,
+                until.saturating_duration_since(now),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_success(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.consecutive_failures = 0;
+        st.open_until = None;
+    }
+
+    pub(super) fn record_failure(&self, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        if st.threshold > 0 && st.consecutive_failures >= st.threshold {
+            let shift = st.consecutive_failures.saturating_sub(st.threshold).min(4);
+            let backoff = st
+                .base_backoff
+                .saturating_mul(1u32 << shift)
+                .min(st.max_backoff);
+            st.open_until = Some(now + backoff);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn snapshot(&self, now: Instant) -> (bool, u32) {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let open = st.open_until.is_some_and(|until| now < until);
+        (open, st.consecutive_failures)
+    }
+}
+
+struct ClaimsInFlightGuard(Arc<AtomicU64>);
+
+impl ClaimsInFlightGuard {
+    fn enter(counter: Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ClaimsInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Claims an ephemeral hardware-isolated Pod (`SandboxClaim`) per step and deletes it right after.
 pub struct K8sSandboxPoolRunner {
     pub(super) client: reqwest::Client,
@@ -452,6 +563,9 @@ pub struct K8sSandboxPoolRunner {
     pub(super) cleanup_tasks: ClaimCleanupTaskList,
     pub(super) max_concurrent_claims: usize,
     pub(super) claim_semaphore: Arc<Semaphore>,
+    pub(super) unreconciled_grace_timeout: Duration,
+    pub(super) claims_in_flight: Arc<AtomicU64>,
+    pub(super) circuit_breaker: Arc<PoolBCircuitBreaker>,
     pub(super) shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -488,8 +602,44 @@ impl K8sSandboxPoolRunner {
             cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             max_concurrent_claims: DEFAULT_K8S_MAX_CONCURRENT_CLAIMS,
             claim_semaphore: Arc::new(Semaphore::new(DEFAULT_K8S_MAX_CONCURRENT_CLAIMS)),
+            unreconciled_grace_timeout: Duration::from_secs(DEFAULT_K8S_UNRECONCILED_GRACE_SECS),
+            claims_in_flight: Arc::new(AtomicU64::new(0)),
+            circuit_breaker: Arc::new(PoolBCircuitBreaker::new(
+                DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD,
+                Duration::from_secs(DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS),
+                Duration::from_secs(DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS),
+            )),
             shutdown_rx: None,
         })
+    }
+
+    pub fn with_unreconciled_grace_timeout(mut self, timeout: Duration) -> Self {
+        self.unreconciled_grace_timeout = timeout;
+        self
+    }
+
+    pub fn with_circuit_breaker(
+        mut self,
+        threshold: u32,
+        base_backoff: Duration,
+        max_backoff: Duration,
+    ) -> Self {
+        self.circuit_breaker = Arc::new(PoolBCircuitBreaker::new(
+            threshold,
+            base_backoff,
+            max_backoff,
+        ));
+        self
+    }
+
+    pub fn pool_b_snapshot(&self) -> PoolBHealthSnapshot {
+        let (circuit_breaker_open, consecutive_failures) =
+            self.circuit_breaker.snapshot(Instant::now());
+        PoolBHealthSnapshot {
+            claims_in_flight: self.claims_in_flight.load(Ordering::Acquire),
+            circuit_breaker_open,
+            consecutive_failures,
+        }
     }
 
     pub fn with_max_concurrent_claims(mut self, max_claims: usize) -> Self {
@@ -759,7 +909,11 @@ impl K8sSandboxPoolRunner {
         claim_name: &str,
     ) -> Result<(String, String), RunnerError> {
         let mut shutdown_rx = self.shutdown_rx.clone();
-        let deadline = Instant::now() + self.cfg.claim_timeout;
+        let started_at = Instant::now();
+        let deadline = started_at + self.cfg.claim_timeout;
+        let unreconciled_deadline = (!self.unreconciled_grace_timeout.is_zero())
+            .then_some(started_at + self.unreconciled_grace_timeout);
+        let mut ever_reconciled = false;
         let mut backoff = CLAIM_POLL_INITIAL_BACKOFF;
         loop {
             if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -792,6 +946,9 @@ impl K8sSandboxPoolRunner {
                         self.tokens.redact(&e.to_string())
                     ))
                 })?;
+                if !ever_reconciled && is_claim_status_reconciled(&doc) {
+                    ever_reconciled = true;
+                }
                 let is_ready = doc
                     .pointer("/status/conditions")
                     .and_then(|v| v.as_array())
@@ -852,13 +1009,30 @@ impl K8sSandboxPoolRunner {
             }
 
             let now = Instant::now();
+            if !ever_reconciled
+                && let Some(grace_deadline) = unreconciled_deadline
+                && now >= grace_deadline
+            {
+                return Err(RunnerError::Remote(format!(
+                    "Pool B SandboxClaim {claim_name} remained unreconciled (empty status) after {}ms — agent-sandbox-controller may be unavailable",
+                    self.unreconciled_grace_timeout.as_millis()
+                )));
+            }
             if now >= deadline {
                 return Err(RunnerError::Remote(format!(
                     "SandboxClaim {claim_name} did not become Ready with podIP within {}ms",
                     self.cfg.claim_timeout.as_millis()
                 )));
             }
-            let sleep_for = retry_after.unwrap_or(backoff).min(deadline - now);
+            let effective_deadline =
+                if !ever_reconciled && let Some(grace_deadline) = unreconciled_deadline {
+                    deadline.min(grace_deadline)
+                } else {
+                    deadline
+                };
+            let sleep_for = retry_after
+                .unwrap_or(backoff)
+                .min(effective_deadline.saturating_duration_since(now));
             tokio::select! {
                 biased;
                 () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
@@ -1024,6 +1198,12 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now()) {
+            return Err(RunnerError::Remote(format!(
+                "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
+                remaining.as_millis()
+            )));
+        }
         let claim_permit = self.acquire_claim_permit().await?;
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
@@ -1036,6 +1216,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             Ulid::generate().to_string().to_lowercase()
         );
         let t_boot = Instant::now();
+        let _in_flight_guard = ClaimsInFlightGuard::enter(self.claims_in_flight.clone());
         let mut claim_guard = SandboxClaimGuard::new(
             self.client.clone(),
             self.claim_item_url(&claim_name),
@@ -1048,6 +1229,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             .create_claim_guarded(&claim_name, &mut claim_guard)
             .await
         {
+            self.circuit_breaker.record_failure(Instant::now());
             if !claim_guard.armed {
                 return Err(err);
             }
@@ -1056,7 +1238,16 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         }
 
         let exec_res = async {
-            let (sandbox_name, pod_ip) = self.wait_for_claim_pod_ip(&claim_name).await?;
+            let (sandbox_name, pod_ip) = match self.wait_for_claim_pod_ip(&claim_name).await {
+                Ok(pair) => {
+                    self.circuit_breaker.record_success();
+                    pair
+                }
+                Err(err) => {
+                    self.circuit_breaker.record_failure(Instant::now());
+                    return Err(err);
+                }
+            };
             let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
 
             let step_json = serde_json::to_string(step)
@@ -1064,9 +1255,16 @@ impl SandboxRunner for K8sSandboxPoolRunner {
 
             let execute_timeout =
                 compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
-            let mut client = self
+            let mut client = match self
                 .connect_ephemeral_worker(&pod_ip, execute_timeout)
-                .await?;
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    self.circuit_breaker.record_failure(Instant::now());
+                    return Err(err);
+                }
+            };
             let mut rpc_req = with_bearer_auth(
                 pb::ExecuteRemoteStepRequest {
                     run_id: ws_token.clone(),
