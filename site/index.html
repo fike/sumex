@@ -357,7 +357,7 @@ sumex run --tui
                 <ul class="panel-facts">
                   <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
                   <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code></strong></li>
-                  <li><span>Built-in distillers</span><strong><code>auto</code>, <code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code></strong></li>
+                  <li><span>Built-in distillers</span><strong><code>auto</code>, <code>cargo</code>, <code>tsc</code>, <code>jest</code>, <code>pytest</code>, <code>go</code>, <code>junit</code>, <code>sarif</code>, <code>generic</code></strong></li>
                   <li><span>Attestation</span><strong>Unsigned SLSA v1.0 JSON + hash-chained <code>audit.jsonl</code></strong></li>
                   <li><span>Secret scrubbing</span><strong><code>SecretVault</code> before CAS storage</strong></li>
                 </ul>
@@ -778,7 +778,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>Diagnostic Distillation &amp; Evals (<code>sumex-distill</code>)</h3>
-            <p>Compact structured diagnostics (<code>cargo</code>, <code>tsc</code>, <code>pytest</code>, <code>go</code>, <code>sarif</code>, <code>generic</code> fallback) plus OpenAI-compatible <code>evalStep</code> judges.</p>
+            <p>Compact structured diagnostics (<code>cargo</code>, <code>tsc</code>, <code>jest</code>, <code>pytest</code>, <code>go</code>, <code>junit</code>, <code>sarif</code>, <code>generic</code> fallback) with <code>tree-sitter</code> AST context, <code>max_tokens</code> budgets, and OpenAI-compatible <code>evalStep</code> judges.</p>
           </article>
           <article class="crate-cell">
             <h3>Policy, Secrets &amp; Provenance (<code>sumex-policy</code>)</h3>

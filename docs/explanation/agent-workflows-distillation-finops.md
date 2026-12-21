@@ -20,7 +20,7 @@ Instead of instructing an agent to run arbitrary shell commands, the agent invok
 
 1. **`submit_patch`:** Submits a candidate `unified_diff` plus untracked/deleted `extra_files` (`upsert` / `delete`, preserving POSIX executable `mode`) over `base_commit`. Sumex materializes a virtual workspace, enforces `PolicyEngine` (always tagging MCP calls with `actor.kind = "AGENT"` so `.sumex/` trust separation applies), runs the pipeline DAG, and returns structured step summaries, `provenance_cas_hash`, `eval_verdicts`, and inline diagnostics.
 2. **`get_run_status`:** Polls step states, cache hits (`EXACT_CAS`, `AST_EARLY_CUTOFF`), `patch_to_feedback_ms`, and policy decisions for a `run_id`.
-3. **`get_distilled_diagnostics`:** Fetches compact failure diagnostics filtered by optional `step_id` and bounded globally by `max_diagnostics` (default `10`, tracking dropped items via `truncated_count`).
+3. **`get_distilled_diagnostics`:** Fetches compact failure diagnostics filtered by optional `step_id`, bounded globally by `max_diagnostics` (default `10`, per-step stored cap `50`), and optionally trimmed to an approximate `max_tokens` budget (tracking dropped items via `truncated_count`).
 4. **`get_finops`:** Queries persistent SQLite agent convergence, abandonment, token-savings, and compute cost metrics (`?repo_id`, `?since_ms`).
 
 ### Zero-Friction Client Setup (`sumex init --agents`)
@@ -38,22 +38,24 @@ Running `sumex init --agents` installs the open-source **Sumex Agent Pack** alon
 - Full secret-scrubbed stdout and stderr are always saved in L2 CAS and published to GitHub Check Runs (`Sumex CI / <step>`).
 - In parallel, `sumex-distill` strips ANSI CSI/OSC terminal color/cursor escape codes and parses build/test failures into compact JSON objects (`file`, `line`, `col`, `code`, `message`, `hint`, `ast_context`, `clean_stack_trace`), shrinking diagnostic payloads by **>80%–98%**.
 
-### Built-In Distillers (`v0.2.0` Behavior & Limits)
+### Built-In Distillers (`DiagnosticParserRegistry`)
 
-Every step selects a preset via `distiller` (or `"auto"`, which probes structured formats from most specific to most generic):
+Every step selects a preset via `distiller` (or `"auto"`, which probes `DiagnosticParserRegistry` implementations implementing `trait DiagnosticParser` in priority order from most specific to most generic):
 
-| Preset | What `v0.2.0` Actually Parses | Current Scope / Fallback Behavior |
+| Preset | What `sumex-distill` Parses | Scope / Fallback Behavior |
 | :--- | :--- | :--- |
-| **`cargo`** | `cargo --message-format=json` compiler errors on **stdout** (extracting code, primary span, and first `help` hint), plus regex fallback for `rustc` text errors | Emits errors only (`warnings`/`notes` skipped in JSON mode); **`cargo test` panics** are not yet parsed natively and fall back to the 8-line tail (`#68`) |
+| **`cargo`** | `cargo --message-format=json` compiler errors on **stdout** (extracting code, primary span, and first `help` hint), regex fallback for `rustc` text errors, and native **`cargo test` panic/failure blocks** (Rust 1.73+ & legacy panics, `Result::Err`, `should_panic`, filtered `clean_stack_trace`, deduplicated `test ... FAILED` summaries) | Emits compiler errors only (`warnings`/`notes` skipped in JSON mode); falls back to the 8-line tail if no error or failure matches |
 | **`tsc`** | Single-line classic `file(line,col): error TS####:` and `--pretty` `file:line:col - error TS####:` diagnostics | Indented multi-line TypeScript type mismatch details are omitted |
+| **`jest`** *(alias **`vitest`**)* | Jest and Vitest test failures and suite errors with `node_modules`-filtered `clean_stack_trace` | Strips noisy dependency stack frames to preserve agent context |
 | **`pytest`** | Pytest short tracebacks (`file.py:line: *Error` + up to 12 preceding `E   ` lines), `ruff`/`flake8`/`mypy` lints, and standard Python tracebacks | Standard tracebacks emit one entry per stack frame without populating `clean_stack_trace` |
 | **`go`** | Stateful `go test` output (`=== RUN`, `--- PASS/SKIP/FAIL` + buffered `file.go:line:` lines) and Go compiler errors | Non-failing test logs are discarded cleanly |
-| **`sarif`** | Embedded OASIS **SARIF 2.1.0** JSON (rules, `{0}` message templates, suppressions, URI traversal safety, CWE/reachability/EPSS/KEV/CVSS—standard security severity and exploitability—metadata, `logicalLocations`, and `codeFlows` up to 5 stack hops) | **Only** distiller that populates `clean_stack_trace`; valid 0-finding SARIF suppresses the tail fallback |
+| **`junit`** *(aliases **`maven`**, **`gradle`**, **`javac`**)* | Zero-dependency XXE-safe JUnit XML (`<testsuites>`/`<testsuite>`, `<failure>`/`<error>`, CDATA, entity decoding, `DOCTYPE`/`ENTITY` ignored), Maven Surefire 2.x/3.x, and Maven/Gradle/`javac` compiler and test failures | Valid 0-failure JUnit XML suppresses the tail fallback under explicit `junit` without hijacking `auto` |
+| **`sarif`** | Embedded OASIS **SARIF 2.1.0** JSON (rules, `{0}` message templates, suppressions, URI traversal safety, CWE/reachability/EPSS/KEV/CVSS—standard security severity and exploitability—metadata, `logicalLocations`, and `codeFlows` up to 5 stack hops) | Populates `clean_stack_trace` alongside `cargo` test panics and `jest`/`vitest`; valid 0-finding SARIF suppresses the tail fallback |
 | **`generic` / Tail** | Generic `file:line(:col)?: (error\|ERROR\|FAILED): msg`; if no parser matches, joins the last 8 non-empty lines (`" \| "`) | Guarantees agents always see concise failure context instead of silent empty errors |
 
-**Two important `v0.2.0` implementation notes:**
-- **Line-prefix enclosing symbol heuristic:** `extract_snippet` enforces workspace path containment (`canonicalize`), caps file reads at `2 MiB`, extracts a 4-line source window (`line - 2 ..= line + 1`), and identifies `ast_context.enclosing_symbol` by scanning backwards for 9 literal prefixes (`pub fn `, `fn `, `pub async fn `, `function `, `export function `, `def `, `async def `, `class `, `func `)—not full `tree-sitter` AST resolution yet (tracked in [`#68`](https://github.com/fike/sumex/issues/68)).
-- **Per-step cap & compression accounting:** `SumexEngine` caps stored diagnostics at `10` per failed step by default (further capped across steps by MCP `max_diagnostics`), and estimates `estimated_tokens_saved = raw_bytes.saturating_sub(distilled_bytes) / 4` (a 4-byte/token heuristic measured against pre-redaction report JSON).
+**Two important implementation notes:**
+- **Tree-sitter `AstContext` enclosing symbol:** `extract_snippet` enforces workspace path containment (`canonicalize`), caps file reads at `2 MiB`, extracts a 4-line source window (`line - 2 ..= line + 1`), and resolves `ast_context.enclosing_symbol` (and `symbol_signature`) via `sumex-core`'s declarative `tree-sitter` `.scm` queries across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java (`256 KiB` AST parse cap, skipping leading `@` annotations, with a lightweight line-prefix fallback for unsupported languages).
+- **Per-step cap, `max_tokens` & compression accounting:** `SumexEngine` stores up to `50` diagnostics per failed step (`DEFAULT_STEP_STORED_MAX_DIAGNOSTICS`), bounded across steps by MCP `max_diagnostics` (default `10`) and optional `max_tokens` (4-byte/token greedy truncation that updates `truncated_count`), and estimates `estimated_tokens_saved = raw_bytes.saturating_sub(distilled_bytes) / 4` (a 4-byte/token heuristic measured against pre-redaction report JSON).
 
 ---
 

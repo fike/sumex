@@ -12,9 +12,9 @@ Use this procedure whenever a Sumex run (`submit_patch`, `sumex run`, or a GitHu
 
 Never dump thousands of lines of raw compiler output into context when `sumex-distill` diagnostics are available:
 
-1. Call MCP **`get_distilled_diagnostics`** with `{"run_id": "<run_id>", "step_id": "<failed_step>", "max_diagnostics": 10}` (or run `sumex status <run_id>`).
+1. Call MCP **`get_distilled_diagnostics`** with `{"run_id": "<run_id>", "step_id": "<failed_step>", "max_diagnostics": 10, "max_tokens": 1000}` (optional `max_tokens` enforces an approximate 4-byte/token budget; `sumex-server` stores up to `50` diagnostics per step, or run `sumex status <run_id>`).
 2. Read each `DistilledDiagnostic` entry:
-   - `file`, `line`, `column`, `severity`, `code`, `message`, and `ast_context` (`{ enclosing_symbol, snippet }`, extracted automatically for `cargo`/`rustc`, `tsc`, `pytest`/`ruff`/`mypy`, `go`, `sarif`, and `generic` outputs);
+   - `file`, `line`, `column`, `severity`, `code`, `message`, and `ast_context` (`{ enclosing_symbol, snippet }`, extracted via `tree-sitter` `.scm` queries across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java for `cargo`/`rustc`/`cargo test`, `tsc`, `jest`/`vitest`, `pytest`/`ruff`/`mypy`, `go`, `junit`/`maven`/`gradle`/`javac`, `sarif`, and `generic` outputs);
    - Check `flakiness` telemetry (`reexecutions`, `flaky_detected`) to distinguish transient test failures from deterministic regressions.
 3. Only inspect the `raw_log_cas_hash` blob via `/runs/<run_id>` if `truncated_count > 0` or a non-compiler runtime panic occurred outside structured output.
 
