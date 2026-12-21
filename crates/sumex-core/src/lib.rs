@@ -31,7 +31,10 @@ pub use dag::{
     IsolationTier, MAX_CONCURRENCY_GROUP_LEN, MAX_CONCURRENCY_LIMIT, MIN_CONCURRENCY_LIMIT,
     ResourceLimits, ScheduleSpec, Stage, StepSpec, validate_concurrency_group_name,
 };
-pub use merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue};
+pub use merge_queue::{
+    MergeOutcomeReport, PatchStackPlan, QueueItemStatus, QueuedPatch, SpeculativeBatch,
+    SpeculativeMergeQueue,
+};
 pub use patch::{
     ActionKeyInputs, BaseTreeCacheStats, CachedWorkspaceProvider, DEFAULT_MAX_OUTPUT_FILE_BYTES,
     DEFAULT_MAX_TOTAL_OUTPUT_BYTES, FileDelta, FileDeltaOp, MaterializedBaseTree, PatchError,
