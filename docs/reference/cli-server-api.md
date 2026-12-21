@@ -108,6 +108,9 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--k8s-worker-port` | `SUMEX_K8S_WORKER_PORT` | `50052` | gRPC `WorkerNodeService` port inside claimed Pool B Kata pods |
 | `--k8s-claim-timeout-secs` | `SUMEX_K8S_CLAIM_TIMEOUT_SECS` | `120` | Maximum seconds to wait for a Pool B Kubernetes `SandboxClaim` to become Ready with a pod IP (must be `>= 1`) |
 | `--k8s-max-concurrent-claims` | `SUMEX_K8S_MAX_CONCURRENT_CLAIMS` | `2` | Maximum concurrent Pool B `SandboxClaim`s in flight; excess steps wait in a FIFO queue before claim creation so `--k8s-claim-timeout-secs` only measures pod readiness (must be `>= 1`) |
+| `--k8s-unreconciled-grace-secs` | `SUMEX_K8S_UNRECONCILED_GRACE_SECS` | `30` | Seconds a Pool B `SandboxClaim` may remain unreconciled (empty `status`) before fast-failing (`0` disables) |
+| `--k8s-circuit-breaker-threshold` | `SUMEX_K8S_CIRCUIT_BREAKER_THRESHOLD` | `3` | Consecutive Pool B availability failures before opening the circuit breaker (`0` disables) |
+| `--k8s-circuit-breaker-backoff-secs` | `SUMEX_K8S_CIRCUIT_BREAKER_BACKOFF_SECS` | `30` | Base exponential backoff seconds while the Pool B circuit breaker is open (capped at `300s`) |
 
 ### 2.4 Outbound GitHub Poller & LLM-as-a-Judge Evals
 
@@ -165,7 +168,10 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 | `--toolchains-dir` | `SUMEX_WORKER_TOOLCHAINS_DIR` | `<data_dir>/toolchains` | Persistent toolchain cache root directory (`ToolchainCacheLayout`) |
 | `--no-toolchain-cache` | `SUMEX_WORKER_NO_TOOLCHAIN_CACHE` | `false` | Disable automatic `ToolchainCacheLayout` env injection (`GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH`) |
 | `--share-cargo-target` | `SUMEX_WORKER_SHARE_CARGO_TARGET` | `false` | Opt-in sharing of `CARGO_TARGET_DIR` across steps executed on this worker |
-| `--heartbeat-secs` | `SUMEX_WORKER_HEARTBEAT_SECS` | `5` | Control Plane heartbeat interval in seconds |
+| `--max-cargo-target-gb` | `SUMEX_WORKER_MAX_CARGO_TARGET_GB` | `0` | Maximum shared `CARGO_TARGET_DIR` disk quota in GiB before idle slots are pruned in LRU order (`llvm-cov-target` first; `0` = unlimited) |
+| `--cargo-target-gc-interval-secs` | `SUMEX_WORKER_CARGO_TARGET_GC_INTERVAL_SECS` | `300` | Interval in seconds between shared `CARGO_TARGET_DIR` GC sweeps (minimum `10s`) |
+| `--cargo-target-idle-max-age-secs` | `SUMEX_WORKER_CARGO_TARGET_IDLE_MAX_AGE_SECS` | `21600` | Maximum idle age in seconds for cached `CARGO_TARGET_DIR` slots before age-based pruning (`0` disables) |
+| `--heartbeat-secs` | `SUMEX_WORKER_HEARTBEAT_SECS` | `5` | Control Plane heartbeat interval in seconds (reports Linux PSI CPU/IO/memory, load average, available memory, disk usage ratio, and `CARGO_TARGET_DIR` bytes for dynamic `effective_slots` throttling) |
 | `--drain-timeout-secs` | `SUMEX_WORKER_DRAIN_TIMEOUT_SECS` | `30` | Maximum seconds to wait for in-flight steps on `SIGTERM` drain |
 | `--runner` | `SUMEX_RUNNER` | `local` | Worker local isolation backend: `local`, `overlay`, or `firecracker` |
 | `--fc-bin` | `SUMEX_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker binary path inside worker |
@@ -189,8 +195,8 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/queue` | `GET` | Yes | Merge queue state snapshot (`active`, `merged`, `rejected`; `merge_queue.rs` also tracks internal `passed_ready` cascades, while `v0.2.0` evaluates `pre_pr` patches individually against their own `base_commit`, with stacked `[P1+P2]` batch execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
 | `/github/status` | `GET` | Yes | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
 | `/scheduler/status` | `GET` | Yes | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
-| `/cluster/status` | `GET` | Yes | Distributed worker & Pool A queue telemetry (`queued_steps` used by KEDA `ScaledObject`, `total_workers`, `total_slots`, `in_flight_slots`) |
-| `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/token/vCPU/latency/compression/convergence metrics and persistent SQLite FinOps gauges *(does not expose `queued_steps`; use `/cluster/status` for KEDA)* |
+| `/cluster/status` | `GET` | Yes | Distributed worker & Pool A queue telemetry (`queued_steps` used by KEDA `ScaledObject`, `total_workers`, `total_slots`, `effective_slots`, `in_flight_slots`, and per-worker `pressure` snapshots) |
+| `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/token/vCPU/latency/compression/convergence metrics, persistent SQLite FinOps gauges, Pool A/step queue gauges & `sumex_queue_wait_ms`, worker pressure (`sumex_worker_effective_slots`, `sumex_worker_psi_{cpu,io}_some10`, `sumex_worker_mem_available_bytes`, `sumex_worker_disk_used_ratio`, `sumex_worker_cargo_target_bytes`), Pool B health (`sumex_pool_b_claims_in_flight`, `sumex_pool_b_claim_ready_ms`, `sumex_pool_b_claim_errors_total`, `sumex_pool_b_circuit_breaker_open`), and `sumex_runner_errors_total` *(also mirrored to OTLP when `--otlp-endpoint` is set)* |
 | `/finops` | `GET` | Yes | Persistent Agentic FinOps JSON summary (`?repo_id=<REPO_ID>&since_ms=<UNIX_MS>`): convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups |
 | `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, and `provenance_cas_hash` JSON |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events (`step_queued`, `step_started`, `step_finished`, `diagnostics_ready`, `policy_evaluated`, `run_completed`, `log_chunk`) |

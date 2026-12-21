@@ -351,6 +351,30 @@ struct Args {
     )]
     k8s_max_concurrent_claims: usize,
 
+    /// Seconds a Pool B `SandboxClaim` may remain unreconciled (empty status) before fast-failing (0 = disabled)
+    #[arg(
+        long,
+        env = "SUMEX_K8S_UNRECONCILED_GRACE_SECS",
+        default_value_t = sumex_server::cluster::DEFAULT_K8S_UNRECONCILED_GRACE_SECS
+    )]
+    k8s_unreconciled_grace_secs: u64,
+
+    /// Consecutive Pool B availability failures before opening the circuit breaker (0 = disabled)
+    #[arg(
+        long,
+        env = "SUMEX_K8S_CIRCUIT_BREAKER_THRESHOLD",
+        default_value_t = sumex_server::cluster::DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD
+    )]
+    k8s_circuit_breaker_threshold: u32,
+
+    /// Base backoff seconds while the Pool B availability circuit breaker is open
+    #[arg(
+        long,
+        env = "SUMEX_K8S_CIRCUIT_BREAKER_BACKOFF_SECS",
+        default_value_t = sumex_server::cluster::DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS
+    )]
+    k8s_circuit_breaker_backoff_secs: u64,
+
     /// Optional per-group concurrency caps formatted as `GROUP=LIMIT` (repeatable or comma-separated)
     #[arg(
         long = "concurrency-group-limit",
@@ -560,7 +584,13 @@ fn build_optional_k8s_runner_with_tls(
         registry.clone(),
     )?
     .with_grpc_tls(grpc_client_tls)
-    .with_max_concurrent_claims(args.k8s_max_concurrent_claims);
+    .with_max_concurrent_claims(args.k8s_max_concurrent_claims)
+    .with_unreconciled_grace_timeout(Duration::from_secs(args.k8s_unreconciled_grace_secs))
+    .with_circuit_breaker(
+        args.k8s_circuit_breaker_threshold,
+        Duration::from_secs(args.k8s_circuit_breaker_backoff_secs),
+        Duration::from_secs(sumex_server::cluster::DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS),
+    );
     if let Some(rx) = shutdown_rx {
         k8s_runner = k8s_runner.with_shutdown(rx);
     }
@@ -1043,6 +1073,9 @@ async fn run_server_with_shutdown(
     });
     if cluster_enabled {
         engine_builder = engine_builder.with_worker_registry(worker_registry.clone());
+    }
+    if let Some(ref k8s) = k8s_runner_handle {
+        engine_builder = engine_builder.with_k8s_pool_b(k8s.clone());
     }
     let engine = Arc::new(engine_builder);
 

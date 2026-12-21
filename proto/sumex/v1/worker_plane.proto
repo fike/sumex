@@ -40,10 +40,23 @@ message RegisterWorkerResponse {
   uint64 heartbeat_ttl_ms = 2;
 }
 
+message WorkerPressureTelemetry {
+  double psi_cpu_some_avg10 = 1;
+  double psi_io_some_avg10 = 2;
+  double psi_memory_some_avg10 = 3;
+  double load_avg_1m = 4;
+  uint64 mem_available_bytes = 5;
+  uint64 mem_total_bytes = 6;
+  uint64 disk_available_bytes = 7;
+  uint64 disk_total_bytes = 8;
+  uint64 cargo_target_bytes = 9;
+}
+
 message HeartbeatRequest {
   string worker_id = 1;
   uint32 active_slots = 2;
   uint64 l1_cached_blobs = 3;
+  WorkerPressureTelemetry pressure = 4;
 }
 
 message HeartbeatResponse {

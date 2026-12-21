@@ -3,6 +3,7 @@ import { definePipeline, step } from "@sumex/sdk";
 export default definePipeline({
   name: "sumex-self-ci",
   schedule: { cron: "35 14 * * 0" },
+  concurrency_limits: { mutation: 2, coverage: 1, fuzz: 1 },
   steps: [
     step("fmt", {
       command: ["cargo", "fmt", "--all", "--", "--check"],
@@ -71,6 +72,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
     }),
     step("test-mutation-diff-crate", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: ["cargo", "mutants", "-p", "sumex-diff", "--no-shuffle", "-j", "1", "--timeout", "60"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/sumex-diff/Cargo.toml", "crates/sumex-diff/**/*.rs"],
@@ -79,6 +81,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
     step("test-mutation-dsl", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: ["cargo", "mutants", "-p", "sumex-dsl", "--no-shuffle", "-j", "1", "--timeout", "60"],
       inputs: [
@@ -109,6 +112,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
     }),
     step("test-mutation", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: ["cargo", "mutants", "-p", "sumex-policy", "--no-shuffle", "-j", "1", "--timeout", "60"],
       inputs: [
@@ -135,6 +139,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
     }),
     step("test-mutation-core-0", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "0/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
@@ -157,6 +162,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-1", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "1/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
@@ -179,6 +185,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-2", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "2/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
@@ -201,6 +208,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-3", {
+      concurrency_group: "mutation",
       depends_on: ["test-mutation-core-0"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "3/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
@@ -223,6 +231,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-4", {
+      concurrency_group: "mutation",
       depends_on: ["test-mutation-core-1"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "4/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
@@ -245,6 +254,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-5", {
+      concurrency_group: "mutation",
       depends_on: ["test-mutation-core-2"],
       command: ["cargo", "mutants", "-p", "sumex-core", "--no-shuffle", "--shard", "5/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
       inputs: [
@@ -267,6 +277,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-runner-env", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: [
         "cargo",
@@ -305,6 +316,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("test-mutation-distill-core", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: [
         "cargo",
@@ -364,6 +376,7 @@ export default definePipeline({
       resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
     }),
     step("test-coverage", {
+      concurrency_group: "coverage",
       depends_on: ["test-unit"],
       command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
       inputs: [
@@ -518,6 +531,7 @@ export default definePipeline({
       resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 120000 },
     }),
     step("fuzz-smoke", {
+      concurrency_group: "fuzz",
       depends_on: ["check"],
       command: ["./deploy/scripts/run-fuzz.sh", "--smoke"],
       inputs: [
@@ -535,6 +549,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
     }),
     step("fuzz-scheduled", {
+      concurrency_group: "fuzz",
       stage: "scheduled",
       depends_on: ["check"],
       command: ["./deploy/scripts/run-fuzz.sh", "--scheduled"],
@@ -553,6 +568,7 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("test-mutation-diff", {
+      concurrency_group: "mutation",
       depends_on: ["test-unit"],
       command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "-j", "1", "--timeout", "60"],
       inputs: [

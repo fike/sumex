@@ -515,6 +515,7 @@ async fn grpc_services_default_deny_auth_matrix() {
                     worker_id: "w1".into(),
                     active_slots: 0,
                     l1_cached_blobs: 0,
+                    pressure: None,
                 }),
                 hdr,
             ))
@@ -529,6 +530,7 @@ async fn grpc_services_default_deny_auth_matrix() {
                     worker_id: "w1".into(),
                     active_slots: 0,
                     l1_cached_blobs: 0,
+                    pressure: None,
                 },
                 Some(grpc_token),
             )
@@ -753,6 +755,7 @@ async fn issue_165_red_empty_and_whitespace_auth_tokens_fail_closed_across_http_
                     worker_id: "w1".into(),
                     active_slots: 0,
                     l1_cached_blobs: 0,
+                    pressure: None,
                 }),
                 Some(&matching_hdr),
             ))

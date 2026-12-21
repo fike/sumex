@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{Context, Result};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -13,8 +15,23 @@ use sumex_core::FinOpsSummary;
 const PATCH_TO_FEEDBACK_BOUNDS: &[f64] = &[
     10.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0,
 ];
+const QUEUE_WAIT_MS_BOUNDS: &[f64] = &[
+    10.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 300000.0,
+    1800000.0,
+];
+const POOL_B_CLAIM_READY_MS_BOUNDS: &[f64] = &[
+    50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0,
+];
 const COMPRESSION_RATIO_BOUNDS: &[f64] = &[0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0];
 const CONVERGENCE_LOOPS_BOUNDS: &[f64] = &[1.0, 2.0, 3.0, 5.0, 8.0, 13.0];
+
+/// Live cluster, queue, and Pool B health snapshots exported alongside persistent FinOps metrics.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeMetricsSnapshot {
+    pub cluster: Option<crate::cluster::ClusterStatusSnapshot>,
+    pub step_queue: Option<crate::engine::StepQueueSnapshot>,
+    pub pool_b: Option<crate::cluster::PoolBHealthSnapshot>,
+}
 
 /// Metrics fields recorded for a single completed pipeline run.
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +211,14 @@ pub struct MetricsRegistry {
     pub patch_to_feedback_ms: FixedHistogram,
     pub distillation_compression_ratio: FixedHistogram,
     pub agent_convergence_loops: FixedHistogram,
+    pub queue_wait_ms: FixedHistogram,
+    pub pool_b_claim_ready_ms: FixedHistogram,
+    pool_b_claim_errors: Mutex<BTreeMap<String, u64>>,
+    runner_errors: Mutex<BTreeMap<(String, String), u64>>,
+    otel_queue_wait_ms: Histogram<f64>,
+    otel_pool_b_claim_ready_ms: Histogram<f64>,
+    otel_pool_b_claim_errors: Counter<u64>,
+    otel_runner_errors: Counter<u64>,
 }
 
 impl Default for MetricsRegistry {
@@ -204,6 +229,23 @@ impl Default for MetricsRegistry {
 
 impl MetricsRegistry {
     pub fn new() -> Self {
+        let meter = opentelemetry::global::meter("sumex-server");
+        let otel_queue_wait_ms = meter
+            .f64_histogram("sumex.queue_wait_ms")
+            .with_description("Time spent waiting in concurrency_group step queues (ms)")
+            .build();
+        let otel_pool_b_claim_ready_ms = meter
+            .f64_histogram("sumex.pool_b.claim_ready_ms")
+            .with_description("Latency until Pool B SandboxClaim becomes Ready with podIP (ms)")
+            .build();
+        let otel_pool_b_claim_errors = meter
+            .u64_counter("sumex.pool_b.claim_errors_total")
+            .with_description("Total Pool B SandboxClaim failures partitioned by reason")
+            .build();
+        let otel_runner_errors = meter
+            .u64_counter("sumex.runner_errors_total")
+            .with_description("Total RUNNER_ERROR failures partitioned by pool and reason")
+            .build();
         Self {
             runs_passed: AtomicU64::new(0),
             runs_failed: AtomicU64::new(0),
@@ -217,6 +259,14 @@ impl MetricsRegistry {
             patch_to_feedback_ms: FixedHistogram::new(PATCH_TO_FEEDBACK_BOUNDS),
             distillation_compression_ratio: FixedHistogram::new(COMPRESSION_RATIO_BOUNDS),
             agent_convergence_loops: FixedHistogram::new(CONVERGENCE_LOOPS_BOUNDS),
+            queue_wait_ms: FixedHistogram::new(QUEUE_WAIT_MS_BOUNDS),
+            pool_b_claim_ready_ms: FixedHistogram::new(POOL_B_CLAIM_READY_MS_BOUNDS),
+            pool_b_claim_errors: Mutex::new(BTreeMap::new()),
+            runner_errors: Mutex::new(BTreeMap::new()),
+            otel_queue_wait_ms,
+            otel_pool_b_claim_ready_ms,
+            otel_pool_b_claim_errors,
+            otel_runner_errors,
         }
     }
 
@@ -261,7 +311,56 @@ impl MetricsRegistry {
         self.agent_convergence_loops.observe(loops as f64);
     }
 
+    pub fn record_queue_wait_ms(&self, waited_ms: u64) {
+        let v = waited_ms as f64;
+        self.queue_wait_ms.observe(v);
+        self.otel_queue_wait_ms.record(v, &[]);
+    }
+
+    pub fn record_pool_b_claim_ready_ms(&self, ready_ms: u64) {
+        let v = ready_ms as f64;
+        self.pool_b_claim_ready_ms.observe(v);
+        self.otel_pool_b_claim_ready_ms.record(v, &[]);
+    }
+
+    pub fn record_pool_b_claim_error(&self, reason: &str) {
+        let mut guard = self
+            .pool_b_claim_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.entry(reason.to_string()).or_insert(0) += 1;
+        drop(guard);
+        self.otel_pool_b_claim_errors
+            .add(1, &[KeyValue::new("reason", reason.to_string())]);
+    }
+
+    pub fn record_runner_error(&self, pool: &str, reason: &str) {
+        let mut guard = self
+            .runner_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+            .entry((pool.to_string(), reason.to_string()))
+            .or_insert(0) += 1;
+        drop(guard);
+        self.otel_runner_errors.add(
+            1,
+            &[
+                KeyValue::new("pool", pool.to_string()),
+                KeyValue::new("reason", reason.to_string()),
+            ],
+        );
+    }
+
     pub fn render_prometheus(&self, finops: &FinOpsSummary) -> String {
+        self.render_prometheus_with_runtime(finops, &RuntimeMetricsSnapshot::default())
+    }
+
+    pub fn render_prometheus_with_runtime(
+        &self,
+        finops: &FinOpsSummary,
+        runtime: &RuntimeMetricsSnapshot,
+    ) -> String {
         let mut out = String::with_capacity(4096);
 
         let passed = self
@@ -536,6 +635,226 @@ impl MetricsRegistry {
                     out,
                     "sumex_finops_agent_compute_vcpu_seconds{{actor_id=\"{actor}\",model=\"{model}\"}} {}",
                     agent.compute_vcpu_seconds
+                )
+                .ok();
+            }
+        }
+
+        // Live Pool A, step concurrency queue, worker pressure, Pool B, and RUNNER_ERROR telemetry.
+        let (workers_total, slots_total, in_flight_slots, cluster_queued) = match &runtime.cluster {
+            Some(c) => (
+                c.total_workers as u64,
+                u64::from(c.total_slots),
+                u64::from(c.in_flight_slots),
+                c.queued_steps,
+            ),
+            None => (0, 0, 0, 0),
+        };
+        let step_queued = runtime
+            .step_queue
+            .as_ref()
+            .map_or(0, |q| q.total_queued as u64);
+        render_scalar_gauge(
+            &mut out,
+            "sumex_cluster_workers_total",
+            "Number of active remote workers registered in the control plane.",
+            workers_total,
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_cluster_slots_total",
+            "Total configured execution slots across active remote workers.",
+            slots_total,
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_cluster_in_flight_slots",
+            "Currently occupied execution slots across active remote workers.",
+            in_flight_slots,
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_cluster_queued_steps",
+            "Steps currently waiting in cluster pool and concurrency_group queues.",
+            cluster_queued.saturating_add(step_queued),
+        );
+        render_histogram(
+            &mut out,
+            "sumex_queue_wait_ms",
+            "Time spent waiting in concurrency_group step queues in milliseconds.",
+            &self.queue_wait_ms,
+        );
+
+        if let Some(ref c) = runtime.cluster
+            && !c.workers.is_empty()
+        {
+            writeln!(
+                out,
+                "# HELP sumex_worker_effective_slots Dynamic admission slot cap per worker after pressure throttling."
+            )
+            .ok();
+            writeln!(out, "# TYPE sumex_worker_effective_slots gauge").ok();
+            for w in &c.workers {
+                let wid = escape_prometheus_label_value(&w.worker_id);
+                writeln!(
+                    out,
+                    "sumex_worker_effective_slots{{worker_id=\"{wid}\"}} {}",
+                    w.effective_slots
+                )
+                .ok();
+            }
+
+            let with_pressure: Vec<_> = c
+                .workers
+                .iter()
+                .filter_map(|w| w.pressure.as_ref().map(|p| (&w.worker_id, p)))
+                .collect();
+            if !with_pressure.is_empty() {
+                writeln!(
+                    out,
+                    "# HELP sumex_worker_psi_cpu_some10 Worker Linux PSI CPU some avg10 percentage."
+                )
+                .ok();
+                writeln!(out, "# TYPE sumex_worker_psi_cpu_some10 gauge").ok();
+                for (wid_raw, p) in &with_pressure {
+                    let wid = escape_prometheus_label_value(wid_raw);
+                    writeln!(
+                        out,
+                        "sumex_worker_psi_cpu_some10{{worker_id=\"{wid}\"}} {}",
+                        p.psi_cpu_some_avg10
+                    )
+                    .ok();
+                }
+
+                writeln!(
+                    out,
+                    "# HELP sumex_worker_psi_io_some10 Worker Linux PSI IO some avg10 percentage."
+                )
+                .ok();
+                writeln!(out, "# TYPE sumex_worker_psi_io_some10 gauge").ok();
+                for (wid_raw, p) in &with_pressure {
+                    let wid = escape_prometheus_label_value(wid_raw);
+                    writeln!(
+                        out,
+                        "sumex_worker_psi_io_some10{{worker_id=\"{wid}\"}} {}",
+                        p.psi_io_some_avg10
+                    )
+                    .ok();
+                }
+
+                writeln!(
+                    out,
+                    "# HELP sumex_worker_mem_available_bytes Worker available memory in bytes."
+                )
+                .ok();
+                writeln!(out, "# TYPE sumex_worker_mem_available_bytes gauge").ok();
+                for (wid_raw, p) in &with_pressure {
+                    let wid = escape_prometheus_label_value(wid_raw);
+                    writeln!(
+                        out,
+                        "sumex_worker_mem_available_bytes{{worker_id=\"{wid}\"}} {}",
+                        p.mem_available_bytes
+                    )
+                    .ok();
+                }
+
+                writeln!(
+                    out,
+                    "# HELP sumex_worker_disk_used_ratio Worker filesystem used ratio (0.0..=1.0)."
+                )
+                .ok();
+                writeln!(out, "# TYPE sumex_worker_disk_used_ratio gauge").ok();
+                for (wid_raw, p) in &with_pressure {
+                    let wid = escape_prometheus_label_value(wid_raw);
+                    writeln!(
+                        out,
+                        "sumex_worker_disk_used_ratio{{worker_id=\"{wid}\"}} {}",
+                        p.disk_used_ratio
+                    )
+                    .ok();
+                }
+
+                writeln!(
+                    out,
+                    "# HELP sumex_worker_cargo_target_bytes Size of worker shared CARGO_TARGET_DIR in bytes."
+                )
+                .ok();
+                writeln!(out, "# TYPE sumex_worker_cargo_target_bytes gauge").ok();
+                for (wid_raw, p) in &with_pressure {
+                    let wid = escape_prometheus_label_value(wid_raw);
+                    writeln!(
+                        out,
+                        "sumex_worker_cargo_target_bytes{{worker_id=\"{wid}\"}} {}",
+                        p.cargo_target_bytes
+                    )
+                    .ok();
+                }
+            }
+        }
+
+        let (claims_in_flight, breaker_open) = match runtime.pool_b {
+            Some(pb) => (pb.claims_in_flight, u64::from(pb.circuit_breaker_open)),
+            None => (0, 0),
+        };
+        render_scalar_gauge(
+            &mut out,
+            "sumex_pool_b_claims_in_flight",
+            "Active Pool B Kubernetes SandboxClaims currently in flight.",
+            claims_in_flight,
+        );
+        render_histogram(
+            &mut out,
+            "sumex_pool_b_claim_ready_ms",
+            "Latency until Pool B SandboxClaim becomes Ready with a pod IP in milliseconds.",
+            &self.pool_b_claim_ready_ms,
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_pool_b_circuit_breaker_open",
+            "Whether the Pool B availability circuit breaker is currently open (1) or closed (0).",
+            breaker_open,
+        );
+
+        let pool_b_errs = self
+            .pool_b_claim_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !pool_b_errs.is_empty() {
+            writeln!(
+                out,
+                "# HELP sumex_pool_b_claim_errors_total Total Pool B SandboxClaim errors partitioned by reason."
+            )
+            .ok();
+            writeln!(out, "# TYPE sumex_pool_b_claim_errors_total counter").ok();
+            for (reason, count) in pool_b_errs {
+                let r = escape_prometheus_label_value(&reason);
+                writeln!(
+                    out,
+                    "sumex_pool_b_claim_errors_total{{reason=\"{r}\"}} {count}"
+                )
+                .ok();
+            }
+        }
+
+        let runner_errs = self
+            .runner_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !runner_errs.is_empty() {
+            writeln!(
+                out,
+                "# HELP sumex_runner_errors_total Total RUNNER_ERROR reports partitioned by pool and reason."
+            )
+            .ok();
+            writeln!(out, "# TYPE sumex_runner_errors_total counter").ok();
+            for ((pool, reason), count) in runner_errs {
+                let p = escape_prometheus_label_value(&pool);
+                let r = escape_prometheus_label_value(&reason);
+                writeln!(
+                    out,
+                    "sumex_runner_errors_total{{pool=\"{p}\",reason=\"{r}\"}} {count}"
                 )
                 .ok();
             }
@@ -972,6 +1291,127 @@ export default definePipeline({
             assert!(
                 init_otel_metrics(Some(bad)).is_err(),
                 "expected init_otel_metrics to reject: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_226_exports_cluster_pressure_pool_b_runner_error_and_otel_metrics() {
+        let _guard = OTEL_GLOBAL_LOCK.lock().await;
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        opentelemetry::global::set_meter_provider(provider.clone());
+
+        let reg = MetricsRegistry::new();
+        reg.record_queue_wait_ms(250);
+        reg.record_pool_b_claim_ready_ms(1200);
+        reg.record_pool_b_claim_error("unreconciled");
+        reg.record_pool_b_claim_error("timeout");
+        reg.record_runner_error("pool_b", "pool_b_unavailable");
+        reg.record_runner_error("pool_a", "worker_timeout_or_transport");
+
+        let runtime = RuntimeMetricsSnapshot {
+            cluster: Some(crate::cluster::ClusterStatusSnapshot {
+                queued_steps: 2,
+                total_workers: 1,
+                total_slots: 4,
+                effective_slots: 1,
+                in_flight_slots: 1,
+                total_vcpus: 4,
+                used_vcpus: 2,
+                total_memory_mb: 8192,
+                used_memory_mb: 4096,
+                workers: vec![crate::cluster::WorkerStatusDto {
+                    worker_id: "w-\"1\"".into(),
+                    endpoint: "http://127.0.0.1:50052".into(),
+                    pool: "warm".into(),
+                    backend: "local".into(),
+                    max_slots: 4,
+                    effective_slots: 1,
+                    in_flight: 1,
+                    capacity_vcpus: 4,
+                    used_vcpus: 2,
+                    capacity_memory_mb: 8192,
+                    used_memory_mb: 4096,
+                    l1_cached_blobs: 10,
+                    pressure: Some(crate::cluster::WorkerPressureSnapshot {
+                        psi_cpu_some_avg10: 42.5,
+                        psi_io_some_avg10: 12.25,
+                        psi_memory_some_avg10: 1.0,
+                        load_avg_1m: 3.5,
+                        mem_available_bytes: 2_000_000_000,
+                        mem_total_bytes: 8_000_000_000,
+                        disk_available_bytes: 10_000_000_000,
+                        disk_total_bytes: 100_000_000_000,
+                        disk_used_ratio: 0.9,
+                        cargo_target_bytes: 12_345_678,
+                    }),
+                    age_ms: 50,
+                }],
+            }),
+            step_queue: Some(crate::engine::StepQueueSnapshot {
+                total_queued: 3,
+                total_in_flight: 1,
+                groups: BTreeMap::new(),
+            }),
+            pool_b: Some(crate::cluster::PoolBHealthSnapshot {
+                claims_in_flight: 2,
+                circuit_breaker_open: true,
+                consecutive_failures: 3,
+            }),
+        };
+
+        let text = reg.render_prometheus_with_runtime(&FinOpsSummary::default(), &runtime);
+        for expected in [
+            "sumex_cluster_workers_total 1",
+            "sumex_cluster_slots_total 4",
+            "sumex_cluster_in_flight_slots 1",
+            "sumex_cluster_queued_steps 5",
+            "sumex_queue_wait_ms_bucket{le=\"+Inf\"} 1",
+            "sumex_queue_wait_ms_sum 250",
+            r#"sumex_worker_effective_slots{worker_id="w-\"1\""} 1"#,
+            r#"sumex_worker_psi_cpu_some10{worker_id="w-\"1\""} 42.5"#,
+            r#"sumex_worker_psi_io_some10{worker_id="w-\"1\""} 12.25"#,
+            r#"sumex_worker_mem_available_bytes{worker_id="w-\"1\""} 2000000000"#,
+            r#"sumex_worker_disk_used_ratio{worker_id="w-\"1\""} 0.9"#,
+            r#"sumex_worker_cargo_target_bytes{worker_id="w-\"1\""} 12345678"#,
+            "sumex_pool_b_claims_in_flight 2",
+            "sumex_pool_b_claim_ready_ms_bucket{le=\"+Inf\"} 1",
+            "sumex_pool_b_claim_ready_ms_sum 1200",
+            "sumex_pool_b_claim_errors_total{reason=\"unreconciled\"} 1",
+            "sumex_pool_b_claim_errors_total{reason=\"timeout\"} 1",
+            "sumex_pool_b_circuit_breaker_open 1",
+            "sumex_runner_errors_total{pool=\"pool_b\",reason=\"pool_b_unavailable\"} 1",
+            "sumex_runner_errors_total{pool=\"pool_a\",reason=\"worker_timeout_or_transport\"} 1",
+        ] {
+            assert!(
+                text.contains(expected),
+                "missing '{expected}' in runtime Prometheus output:\n{text}"
+            );
+        }
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let mut names = std::collections::HashSet::new();
+        for rm in &finished {
+            for sm in rm.scope_metrics() {
+                for m in sm.metrics() {
+                    names.insert(m.name().to_string());
+                }
+            }
+        }
+        let _ = provider.shutdown();
+        for expected in [
+            "sumex.queue_wait_ms",
+            "sumex.pool_b.claim_ready_ms",
+            "sumex.pool_b.claim_errors_total",
+            "sumex.runner_errors_total",
+        ] {
+            assert!(
+                names.contains(expected),
+                "missing OTel metric '{expected}' in {names:?}"
             );
         }
     }

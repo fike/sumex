@@ -20,13 +20,18 @@ pub use endpoint::{
 };
 pub use hash_ring::ConsistentHashRing;
 pub use hybrid::{HybridSpilloverConfig, HybridSpilloverRunner, TieredClusterRunner};
-pub use k8s_sandbox::{K8sSandboxConfig, K8sSandboxPoolRunner};
+pub use k8s_sandbox::{
+    DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS, DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS,
+    DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD, DEFAULT_K8S_UNRECONCILED_GRACE_SECS, K8sSandboxConfig,
+    K8sSandboxPoolRunner, PoolBHealthSnapshot,
+};
 pub use l1_cas::{
     L1CasStore, sanitize_rel_path, sanitize_symlink_target, validate_workspace_symlink_graph,
 };
 pub use registry::{
-    ClusterStatusSnapshot, StepResourceDemand, WorkerInfo, WorkerRegistry,
+    ClusterStatusSnapshot, StepResourceDemand, WorkerInfo, WorkerPressureSnapshot, WorkerRegistry,
     WorkerRegistryGrpcService, WorkerSlotLease, WorkerStatusDto, WorkspaceGuard,
+    compute_effective_slots,
 };
 pub use remote_runner::RemoteWorkerPoolRunner;
 pub use worker_service::{MaterializeStrategy, WorkerNodeServiceImpl, materialize_blob_file};
@@ -312,22 +317,24 @@ mod tests {
             worker_id: w1_id.clone(),
             active_slots: 0,
             l1_cached_blobs: 0,
+            pressure: None,
         }));
         assert!(!registry.heartbeat(&pb::HeartbeatRequest {
             worker_id: "missing".into(),
             active_slots: 0,
             l1_cached_blobs: 0,
+            pressure: None,
         }));
 
         // Populate a 2-file workspace and verify parallel spillover + L1 incremental sync
         std::fs::write(ws_dir.path().join("a.txt"), "alpha\n").unwrap();
         std::fs::write(ws_dir.path().join("b.txt"), "beta\n").unwrap();
         let cp_url = format!("http://{reg_addr}");
-        let warm_runner = Arc::new(RemoteWorkerPoolRunner::new(
-            registry.clone(),
-            "warm",
-            cp_url.clone(),
-        ));
+        let warm_runner = Arc::new(
+            RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
+                .with_no_worker_timeout(Duration::from_secs(2))
+                .with_queue_timeout(Duration::from_secs(5)),
+        );
 
         let mut slow_step = mk_test_step("s1", vec!["sh", "-c", "sleep 0.15 && cat a.txt"]);
         slow_step.outputs = vec!["out.txt".into()];
@@ -601,7 +608,9 @@ mod tests {
         });
 
         let dead_runner =
-            RemoteWorkerPoolRunner::new(registry.clone(), "dead-test", cp_url.clone());
+            RemoteWorkerPoolRunner::new(registry.clone(), "dead-test", cp_url.clone())
+                .with_no_worker_timeout(Duration::from_secs(2))
+                .with_queue_timeout(Duration::from_secs(5));
         let ok_after_dead = dead_runner
             .execute_step_with_context(
                 ws_dir.path(),
@@ -695,7 +704,9 @@ mod tests {
         let ping_resp = ping_client.ping(pb::WorkerPingRequest {}).await.unwrap();
         assert!(!ping_resp.get_ref().ready);
 
-        let warm_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone());
+        let warm_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let failover_out = warm_runner
             .execute_step_with_context(
                 ws_dir.path(),
@@ -1019,11 +1030,11 @@ mod tests {
             boot_nonce: String::new(),
         });
 
-        let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(RemoteWorkerPoolRunner::new(
-            registry.clone(),
-            "warm",
-            cp_url,
-        ));
+        let remote_pool_a: Arc<dyn SandboxRunner> = Arc::new(
+            RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
+                .with_no_worker_timeout(Duration::from_secs(2))
+                .with_queue_timeout(Duration::from_secs(5)),
+        );
         let hybrid = HybridSpilloverRunner::new(
             Arc::new(LocalIsolatedRunner),
             remote_pool_a,
@@ -1626,6 +1637,7 @@ mod tests {
             worker_id: "auth-w1".into(),
             active_slots: 0,
             l1_cached_blobs: 0,
+            pressure: None,
         };
         assert_eq!(
             reg_client
@@ -1721,7 +1733,9 @@ mod tests {
         );
 
         // RemoteWorkerPoolRunner without token fails with Unauthenticated; with token succeeds including FetchBlobs
-        let unauth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone());
+        let unauth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let err = unauth_runner
             .execute_step(
                 ws_dir.path(),
@@ -1735,7 +1749,9 @@ mod tests {
         );
 
         let auth_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url.clone())
-            .with_auth_token(Some(token.into()));
+            .with_auth_token(Some(token.into()))
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let out = auth_runner
             .execute_step(
                 ws_dir.path(),
@@ -2970,7 +2986,8 @@ mod tests {
             },
             registry.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_circuit_breaker(0, Duration::ZERO, Duration::ZERO);
 
         let step = mk_test_step("ff", vec!["echo", "hi"]);
         for (mode, expected_substr) in [(401, "401"), (403, "403"), (404, "404"), (201, "403")] {
@@ -3304,7 +3321,9 @@ mod tests {
             boot_nonce: String::new(),
         });
 
-        let runner = RemoteWorkerPoolRunner::new(registry, "warm", cp_url);
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", cp_url)
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
         let step = mk_test_step(
             "check-72mib",
             vec!["sh", "-c", "wc -c blob_0.bin blob_5.bin"],
@@ -6509,6 +6528,7 @@ mod issue_112_k8s_token_tests {
             worker_id: "w-restart".into(),
             active_slots: 0,
             l1_cached_blobs: 42,
+            pressure: None,
         }));
         let stale_lease = registry
             .acquire_worker_resources(
@@ -6910,5 +6930,542 @@ mod issue_112_k8s_token_tests {
             .expect("oversized head waiter must acquire reserved worker once idle")
             .unwrap();
         assert_eq!(head_lease.worker_id, "worker-a");
+    }
+
+    #[test]
+    fn issue_226_compute_effective_slots_covers_all_pressure_boundaries() {
+        assert_eq!(compute_effective_slots(0, 4, None), 1);
+        assert_eq!(compute_effective_slots(4, 4, None), 4);
+        assert_eq!(
+            compute_effective_slots(
+                1,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 99.0,
+                    ..Default::default()
+                })
+            ),
+            1
+        );
+
+        let base = WorkerPressureSnapshot {
+            mem_available_bytes: 500,
+            mem_total_bytes: 1000,
+            disk_available_bytes: 500,
+            disk_total_bytes: 1000,
+            disk_used_ratio: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(compute_effective_slots(4, 4, Some(&base)), 4);
+
+        // NaN/negative/infinite floats sanitize to 0.0.
+        let bad = WorkerPressureSnapshot::from_proto(&pb::WorkerPressureTelemetry {
+            psi_cpu_some_avg10: f64::NAN,
+            psi_io_some_avg10: -5.0,
+            psi_memory_some_avg10: f64::INFINITY,
+            load_avg_1m: f64::NEG_INFINITY,
+            mem_available_bytes: 0,
+            mem_total_bytes: 0,
+            disk_available_bytes: 0,
+            disk_total_bytes: 0,
+            cargo_target_bytes: 123,
+        });
+        assert_eq!(bad.psi_cpu_some_avg10, 0.0);
+        assert_eq!(bad.psi_io_some_avg10, 0.0);
+        assert_eq!(bad.psi_memory_some_avg10, 0.0);
+        assert_eq!(bad.load_avg_1m, 0.0);
+        assert_eq!(bad.disk_used_ratio, 0.0);
+        assert_eq!(bad.cargo_target_bytes, 123);
+        assert_eq!(compute_effective_slots(4, 0, Some(&bad)), 4);
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                0,
+                Some(&WorkerPressureSnapshot {
+                    load_avg_1m: 10.0,
+                    ..Default::default()
+                })
+            ),
+            4
+        );
+        let disk_sample = WorkerPressureSnapshot::from_proto(&pb::WorkerPressureTelemetry {
+            disk_available_bytes: 100,
+            disk_total_bytes: 1000,
+            ..Default::default()
+        });
+        assert_eq!(disk_sample.disk_used_ratio, 0.9);
+        assert_eq!(
+            WorkerRegistry::worker_load_milli(&WorkerInfo {
+                worker_id: "w-load".into(),
+                endpoint: "http://127.0.0.1:50052".into(),
+                pool: "warm".into(),
+                backend: "local".into(),
+                max_slots: 4,
+                effective_slots: 2,
+                in_flight: 1,
+                capacity_vcpus: 4,
+                used_vcpus: 0,
+                capacity_memory_mb: 4096,
+                used_memory_mb: 0,
+                l1_cached_blobs: 0,
+                pressure: None,
+                last_seen_unix_ms: 0,
+            }),
+            512
+        );
+
+        // Moderate thresholds (just below vs exact).
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 19.9,
+                    ..base.clone()
+                })
+            ),
+            4
+        );
+        for moderate in [
+            WorkerPressureSnapshot {
+                psi_cpu_some_avg10: 20.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_io_some_avg10: 15.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_memory_some_avg10: 10.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                load_avg_1m: 4.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                mem_available_bytes: 200,
+                mem_total_bytes: 1000,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                disk_available_bytes: 150,
+                disk_total_bytes: 1000,
+                disk_used_ratio: 0.85,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                compute_effective_slots(6, 4, Some(&moderate)),
+                3,
+                "expected moderate throttle on {moderate:?}"
+            );
+        }
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    mem_available_bytes: 201,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                })
+            ),
+            4
+        );
+        assert_eq!(
+            compute_effective_slots(
+                4,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    disk_used_ratio: 0.84,
+                    ..base.clone()
+                })
+            ),
+            4
+        );
+
+        // Severe thresholds (exact).
+        for severe in [
+            WorkerPressureSnapshot {
+                psi_cpu_some_avg10: 40.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_io_some_avg10: 30.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_memory_some_avg10: 25.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                load_avg_1m: 6.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                mem_available_bytes: 100,
+                mem_total_bytes: 1000,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                disk_available_bytes: 100,
+                disk_total_bytes: 1000,
+                disk_used_ratio: 0.90,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                compute_effective_slots(6, 4, Some(&severe)),
+                1,
+                "expected severe throttle on {severe:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_226_worker_heartbeat_pressure_throttles_and_wakes_waiter_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-psi".into(),
+            endpoint: "http://127.0.0.1:55222".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 4,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 8192,
+            boot_nonce: "n1".into(),
+        });
+        assert_eq!(registry.snapshot().effective_slots, 4);
+
+        let lease1 = registry
+            .acquire_worker_slot("warm", "org/a", Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-psi".into(),
+            active_slots: 1,
+            l1_cached_blobs: 7,
+            pressure: Some(pb::WorkerPressureTelemetry {
+                psi_cpu_some_avg10: 45.0,
+                psi_io_some_avg10: 5.0,
+                psi_memory_some_avg10: 2.0,
+                load_avg_1m: 1.0,
+                mem_available_bytes: 4096,
+                mem_total_bytes: 8192,
+                disk_available_bytes: 500,
+                disk_total_bytes: 1000,
+                cargo_target_bytes: 2048,
+            }),
+        }));
+        let snap = registry.snapshot();
+        assert_eq!(snap.effective_slots, 1);
+        assert_eq!(snap.workers[0].effective_slots, 1);
+        assert_eq!(
+            snap.workers[0]
+                .pressure
+                .as_ref()
+                .unwrap()
+                .cargo_target_bytes,
+            2048
+        );
+
+        // Second slot must stay queued while pressure throttles effective_slots to 1.
+        let reg_c = registry.clone();
+        let waiter = tokio::spawn(async move {
+            reg_c
+                .acquire_worker_resources_queued_bounded(
+                    "warm",
+                    "org/b",
+                    StepResourceDemand::default(),
+                    Duration::from_millis(500),
+                    Some(Duration::from_secs(2)),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::tests::wait_for_queued_steps(&registry, 1),
+        )
+        .await
+        .expect("waiter must enter queue while throttled");
+
+        // Recover pressure: queued waiter wakes immediately even while lease1 is still held.
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-psi".into(),
+            active_slots: 1,
+            l1_cached_blobs: 7,
+            pressure: Some(pb::WorkerPressureTelemetry {
+                psi_cpu_some_avg10: 1.0,
+                psi_io_some_avg10: 0.5,
+                psi_memory_some_avg10: 0.0,
+                load_avg_1m: 0.5,
+                mem_available_bytes: 6000,
+                mem_total_bytes: 8192,
+                disk_available_bytes: 700,
+                disk_total_bytes: 1000,
+                cargo_target_bytes: 1024,
+            }),
+        }));
+        let lease2 = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must wake immediately when pressure eases")
+            .unwrap();
+        assert_eq!(lease2.worker_id, "w-psi");
+        assert_eq!(registry.snapshot().effective_slots, 4);
+        drop(lease2);
+        drop(lease1);
+    }
+
+    #[tokio::test]
+    async fn issue_226_pool_b_unreconciled_fast_fail_and_circuit_breaker() {
+        use super::k8s_sandbox::is_claim_status_reconciled;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. is_claim_status_reconciled matrix.
+        for empty in [
+            json!({}),
+            json!({ "status": null }),
+            json!({ "status": {} }),
+            json!({ "status": { "conditions": [] } }),
+            json!({ "status": { "sandbox": { "name": "   ", "podIPs": [] } } }),
+        ] {
+            assert!(
+                !is_claim_status_reconciled(&empty),
+                "expected unreconciled for {empty}"
+            );
+        }
+        for reconciled in [
+            json!({ "status": { "conditions": [{ "type": "Ready", "status": "False" }] } }),
+            json!({ "status": { "sandbox": { "name": "sb-1" } } }),
+            json!({ "status": { "phase": "Pending" } }),
+            json!({ "status": { "ready": false } }),
+            json!({ "status": { "generation": 1 } }),
+        ] {
+            assert!(
+                is_claim_status_reconciled(&reconciled),
+                "expected reconciled for {reconciled}"
+            );
+        }
+
+        // Verify exponential backoff doubling and max_backoff clamping.
+        let cb = super::k8s_sandbox::PoolBCircuitBreaker::new(
+            2,
+            Duration::from_secs(10),
+            Duration::from_secs(25),
+        );
+        let t_cb = std::time::Instant::now();
+        assert!(!cb.record_failure(t_cb));
+        assert!(cb.check_open(t_cb).is_ok());
+        assert!(cb.record_failure(t_cb));
+        let (f1, rem1) = cb.check_open(t_cb).unwrap_err();
+        assert_eq!((f1, rem1), (2, Duration::from_secs(10)));
+        assert!(cb.check_open(t_cb + Duration::from_secs(10)).is_ok());
+        assert!(!cb.snapshot(t_cb + Duration::from_secs(10)).0);
+        assert!(cb.record_failure(t_cb));
+        let (f2, rem2) = cb.check_open(t_cb).unwrap_err();
+        assert_eq!((f2, rem2), (3, Duration::from_secs(20)));
+        assert!(cb.record_failure(t_cb));
+        let (f3, rem3) = cb.check_open(t_cb).unwrap_err();
+        assert_eq!((f3, rem3), (4, Duration::from_secs(25)));
+        cb.record_success();
+        assert!(!cb.snapshot(t_cb).0);
+        assert_eq!(cb.snapshot(t_cb).1, 0);
+
+        // Disabled breaker (threshold == 0) never opens.
+        let disabled_cb = super::k8s_sandbox::PoolBCircuitBreaker::new(
+            0,
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+        );
+        assert!(!disabled_cb.record_failure(t_cb));
+        assert!(disabled_cb.check_open(t_cb).is_ok());
+
+        // 2. Unreconciled claim fast-fails well before claim_timeout and opens breaker after 2 failures.
+        let posts = Arc::new(AtomicUsize::new(0));
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let pending_gets = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(std::sync::Mutex::new("unreconciled"));
+        let posts_c = posts.clone();
+        let deletes_c = deletes.clone();
+        let pending_gets_c = pending_gets.clone();
+        let mode_c = mode.clone();
+
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(move || {
+                    let posts_c = posts_c.clone();
+                    async move {
+                        posts_c.fetch_add(1, Ordering::SeqCst);
+                        (axum::http::StatusCode::CREATED, Json(json!({})))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(move || {
+                    let mode_c = mode_c.clone();
+                    let pending_gets_c = pending_gets_c.clone();
+                    async move {
+                        let m = *mode_c.lock().unwrap();
+                        match m {
+                            "unreconciled" => Json(json!({ "status": {} })),
+                            "pending" => {
+                                pending_gets_c.fetch_add(1, Ordering::SeqCst);
+                                Json(json!({
+                                    "status": {
+                                        "conditions": [{ "type": "Ready", "status": "False" }]
+                                    }
+                                }))
+                            }
+                            _ => Json(json!({
+                                "status": {
+                                    "conditions": [{ "type": "Ready", "status": "True" }],
+                                    "sandbox": { "name": "sb-ok", "podIPs": ["127.0.0.1"] }
+                                }
+                            })),
+                        }
+                    }
+                })
+                .delete(move || {
+                    let deletes_c = deletes_c.clone();
+                    async move {
+                        deletes_c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let metrics = Arc::new(crate::metrics::MetricsRegistry::new());
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ns".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_unreconciled_grace_timeout(Duration::from_millis(80))
+        .with_circuit_breaker(2, Duration::from_millis(120), Duration::from_secs(5));
+        runner.attach_metrics(metrics.clone());
+        runner.record_claim_ready_ms(42);
+
+        let step = mk_step("s1", vec!["true"]);
+        let t0 = std::time::Instant::now();
+        let err1 = runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("unreconciled"), "got: {err1}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(runner.pool_b_snapshot().claims_in_flight, 0);
+        assert!(!runner.pool_b_snapshot().circuit_breaker_open);
+        assert_eq!(runner.pool_b_snapshot().consecutive_failures, 1);
+
+        let err2 = runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("unreconciled"), "got: {err2}");
+        assert!(runner.pool_b_snapshot().circuit_breaker_open);
+        assert_eq!(runner.pool_b_snapshot().consecutive_failures, 2);
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert_eq!(deletes.load(Ordering::SeqCst), 2);
+
+        // 3rd call must short-circuit with zero additional K8s API calls.
+        let err3 = runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("circuit breaker open"), "got: {err3}");
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+
+        // Reconciled-but-pending claim does NOT trip unreconciled fast-fail; respects claim_timeout.
+        let pending_runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "ns".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_millis(200),
+                worker_auth_token: None,
+            },
+            Arc::new(WorkerRegistry::new(
+                CasStore::open(dir.path().join("cas2")).await.unwrap(),
+                30_000,
+            )),
+        )
+        .unwrap()
+        .with_unreconciled_grace_timeout(Duration::from_millis(40));
+        pending_runner.attach_metrics(metrics.clone());
+        *mode.lock().unwrap() = "pending";
+        let perr = pending_runner
+            .execute_step(dir.path(), &step)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(perr.contains("did not become Ready"), "got: {perr}");
+        let p_gets = pending_gets.load(Ordering::SeqCst);
+        assert!(
+            p_gets <= 10,
+            "reconciled pending claim must not tight-spin after unreconciled grace (got {p_gets} GETs)"
+        );
+
+        let prom = metrics.render_prometheus(&sumex_core::FinOpsSummary::default());
+        assert!(
+            prom.contains(r#"sumex_pool_b_claim_errors_total{reason="unreconciled"} 2"#),
+            "missing unreconciled metric in:\n{prom}"
+        );
+        assert!(
+            prom.contains(r#"sumex_pool_b_claim_errors_total{reason="circuit_open"} 1"#),
+            "missing circuit_open metric in:\n{prom}"
+        );
+        assert!(
+            prom.contains(r#"sumex_pool_b_claim_errors_total{reason="timeout"} 1"#),
+            "missing timeout metric in:\n{prom}"
+        );
+        assert!(
+            prom.contains("sumex_pool_b_claim_ready_ms_sum 42"),
+            "missing claim_ready_ms_sum metric in:\n{prom}"
+        );
+
+        // Half-open probe succeeds after backoff and closes circuit breaker.
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        *mode.lock().unwrap() = "ready";
+        let (sb_name, ip) = runner.wait_for_claim_pod_ip("c-ok").await.unwrap();
+        assert_eq!((sb_name.as_str(), ip.as_str()), ("sb-ok", "127.0.0.1"));
+        runner.circuit_breaker.record_success();
+        assert!(!runner.pool_b_snapshot().circuit_breaker_open);
+        assert_eq!(runner.pool_b_snapshot().consecutive_failures, 0);
+
+        srv.abort();
     }
 }
