@@ -3381,7 +3381,7 @@ export default definePipeline({
             )
             .with_step_queue_config(StepQueueConfig {
                 group_limits: std::collections::BTreeMap::from([("mutation".into(), 1)]),
-                queue_wait_timeout: Duration::from_secs(10),
+                queue_wait_timeout: Duration::from_secs(3),
                 ..StepQueueConfig::default()
             }),
         );

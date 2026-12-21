@@ -171,6 +171,10 @@ pub(super) fn classify_pr_actor(
     "HUMAN"
 }
 
+pub(super) fn is_pr_backoff_active(now_ms: u64, next_retry_ms: u64) -> bool {
+    now_ms < next_retry_ms
+}
+
 impl GitHubPoller {
     pub(super) async fn persist_cursors(&self) {
         let Some(path) = self.config.state_path.clone() else {
@@ -404,7 +408,7 @@ impl GitHubPoller {
                     if backoff.attempts >= self.max_pr_failure_attempts {
                         continue;
                     }
-                    if now_ms < backoff.next_retry_ms {
+                    if is_pr_backoff_active(now_ms, backoff.next_retry_ms) {
                         // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
                         all_succeeded = false;
                         continue;

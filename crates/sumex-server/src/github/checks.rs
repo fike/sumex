@@ -509,6 +509,14 @@ pub(super) fn runner_error_remediation_hint(category: RunnerErrorCategory) -> &'
     }
 }
 
+pub(super) fn should_ignore_step_queued(
+    started_steps: &HashSet<String>,
+    completed_steps: &HashSet<String>,
+    step_id: &str,
+) -> bool {
+    started_steps.contains(step_id) || completed_steps.contains(step_id)
+}
+
 pub(super) fn build_runner_error_markdown_with_attempts(
     pr_number: u64,
     sha: &str,
@@ -1438,9 +1446,11 @@ impl GitHubPoller {
                 }
                 match ev.payload {
                     Some(crate::engine::pb::run_event::Payload::StepQueued(queued)) => {
-                        if started_steps.contains(&queued.step_id)
-                            || completed_steps.contains(&queued.step_id)
-                        {
+                        if should_ignore_step_queued(
+                            &started_steps,
+                            &completed_steps,
+                            &queued.step_id,
+                        ) {
                             continue;
                         }
                         if let Some((check_id, _)) = step_checks.get(&queued.step_id) {

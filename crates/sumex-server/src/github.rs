@@ -8282,6 +8282,31 @@ export default definePipeline({
         assert!(
             pipe_md.contains("Verify that the repository contains a valid `.sumex/pipeline.ts`")
         );
+        assert!(pipe_md.contains("Attempt:"));
+        assert!(!pipe_md.contains("Circuit Breaker Open"));
+
+        for (att, max_att) in [(0u32, 0u32), (0, 3), (1, 0)] {
+            let md =
+                build_runner_error_markdown_with_attempts(1, "deadbeef1234", "err", att, max_att);
+            assert!(
+                !md.contains("Circuit Breaker Open"),
+                "unexpected circuit breaker note for ({att}, {max_att}): {md}"
+            );
+            assert!(
+                !md.contains("Attempt:"),
+                "unexpected attempt note for ({att}, {max_att}): {md}"
+            );
+        }
+
+        let started = HashSet::from(["s1".to_string()]);
+        let completed = HashSet::from(["s2".to_string()]);
+        assert!(should_ignore_step_queued(&started, &completed, "s1"));
+        assert!(should_ignore_step_queued(&started, &completed, "s2"));
+        assert!(!should_ignore_step_queued(&started, &completed, "s3"));
+
+        assert!(is_pr_backoff_active(99, 100));
+        assert!(!is_pr_backoff_active(100, 100));
+        assert!(!is_pr_backoff_active(101, 100));
     }
 
     #[tokio::test]
@@ -8419,13 +8444,14 @@ export default definePipeline({
         let comments: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let next_check_id = Arc::new(AtomicUsize::new(100));
         let head_sha_state = Arc::new(Mutex::new(sha1.clone()));
+        let pulls_sha_state = Arc::new(Mutex::new(sha1.clone()));
         let pr_get_calls = Arc::new(AtomicUsize::new(0));
         let patches_c = patches.clone();
         let comments_c = comments.clone();
         let next_id_c = next_check_id.clone();
         let head_sha_c = head_sha_state.clone();
+        let pulls_sha_c = pulls_sha_state.clone();
         let pr_get_c = pr_get_calls.clone();
-        let sha1_c = sha1.clone();
 
         let app = Router::new()
             .route(
@@ -8498,8 +8524,9 @@ export default definePipeline({
             .route(
                 "/repos/acme/app/pulls",
                 get(move || {
-                    let sha = sha1_c.clone();
+                    let pulls_sha_c = pulls_sha_c.clone();
                     async move {
+                        let sha = pulls_sha_c.lock().await.clone();
                         (
                             StatusCode::OK,
                             [("etag", "\"e1\"")],
@@ -8520,15 +8547,21 @@ export default definePipeline({
 
         let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
         let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
-        let engine = Arc::new(SumexEngine::new(
-            cas,
-            Arc::new(LocalIsolatedRunner),
-            None,
-            None,
-            audit,
-            None,
-            SecretVault::new(),
-        ));
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_step_queue_config(crate::engine::StepQueueConfig {
+                queue_wait_timeout: Duration::from_secs(3),
+                ..Default::default()
+            }),
+        );
         let poller = Arc::new(
             GitHubPoller::new(
                 GitHubConfig {
@@ -8548,7 +8581,7 @@ export default definePipeline({
             .with_per_step_checks(true)
             .with_max_pr_failure_attempts(3)
             .with_pr_failure_initial_backoff(Duration::from_millis(0))
-            .with_supersede_watch_interval(Some(Duration::from_millis(50))),
+            .with_supersede_watch_interval(Some(Duration::from_millis(25))),
         );
 
         // 1. Queued step Check Run keeps status="queued" with concurrency group metadata before transitioning to in_progress.
@@ -8573,7 +8606,41 @@ export default definePipeline({
             author_association: Some("OWNER".into()),
         };
         let pr1 = mk_pr(&sha1);
+        // Unit-test cancel_superseded_pr_run directly.
+        {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            poller.active_pr_runs.lock().unwrap().insert(
+                ("acme/app".into(), 7),
+                ActivePrRun {
+                    head_sha: "sha_old".into(),
+                    cancel_tx: tx,
+                },
+            );
+            assert!(!poller.cancel_superseded_pr_run("acme/app", 99, "sha_new"));
+            assert!(!poller.cancel_superseded_pr_run("acme/app", 7, "sha_old"));
+            assert!(!*rx.borrow());
+            assert!(poller.cancel_superseded_pr_run("acme/app", 7, "sha_new"));
+            assert!(*rx.borrow());
+            poller
+                .active_pr_runs
+                .lock()
+                .unwrap()
+                .remove(&("acme/app".into(), 7));
+        }
+
+        // Pre-insert obsolete active PR run for ("acme/app", 1) so process_pr supersedes it,
+        // cleans it up on drop, and aborts the watcher task.
+        let (old_tx, old_rx) = tokio::sync::watch::channel(false);
+        poller.active_pr_runs.lock().unwrap().insert(
+            ("acme/app".into(), 1),
+            ActivePrRun {
+                head_sha: "old_sha".into(),
+                cancel_tx: old_tx,
+            },
+        );
         poller.process_pr("acme/app", &pr1, 1).await.unwrap();
+        assert!(*old_rx.borrow());
+        assert!(poller.active_pr_runs.lock().unwrap().is_empty());
         let saw_queued_patch = patches.lock().await.iter().any(|(_, b)| {
             b["status"] == "queued"
                 && b["output"]["title"]
@@ -8584,6 +8651,24 @@ export default definePipeline({
             saw_queued_patch,
             "expected queued Check Run patch with group & position"
         );
+        // Confirm WatcherAbortGuard aborted the polling task on drop.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let settled_calls = pr_get_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(pr_get_calls.load(Ordering::SeqCst), settled_calls);
+
+        // Same-SHA active run must NOT be cancelled by process_pr.
+        let (same_tx, same_rx) = tokio::sync::watch::channel(false);
+        poller.active_pr_runs.lock().unwrap().insert(
+            ("acme/app".into(), 1),
+            ActivePrRun {
+                head_sha: sha1.clone(),
+                cancel_tx: same_tx,
+            },
+        );
+        poller.process_pr("acme/app", &pr1, 1).await.unwrap();
+        assert!(!*same_rx.borrow());
+        assert!(poller.active_pr_runs.lock().unwrap().is_empty());
 
         // 2. Push SHA2 and run superseding watcher test on a slow SHA1 step.
         std::fs::write(work_repo.join(".sumex/pipeline.ts"), r#"import { definePipeline, step } from "@sumex/sdk";
@@ -8628,6 +8713,7 @@ export default definePipeline({
         );
         *head_sha_state.lock().await = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
         patches.lock().await.clear();
+        comments.lock().await.clear();
         let pr_slow = mk_pr(&sha_slow);
         let cancel_err = poller
             .process_pr("acme/app", &pr_slow, 1)
@@ -8635,24 +8721,69 @@ export default definePipeline({
             .unwrap_err();
         assert!(crate::engine::is_run_cancelled_error(&cancel_err));
         assert!(pr_get_calls.load(Ordering::SeqCst) >= 1);
-        assert!(
-            patches
-                .lock()
-                .await
-                .iter()
-                .any(|(_, b)| b["conclusion"] == "cancelled"
+        {
+            let recorded = patches.lock().await;
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(_, b)| b["name"] == "Sumex CI (Checks API)"
+                        && b["conclusion"] == "cancelled"
+                        && b["output"]["title"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("Sumex CI — Superseded"))),
+                "expected cancelled parent Check Run, got: {recorded:?}"
+            );
+            assert!(
+                recorded.iter().any(|(_, b)| b["name"] == "Sumex CI / slow"
+                    && b["conclusion"] == "cancelled"
                     && b["output"]["title"]
                         .as_str()
-                        .is_some_and(|t| t.contains("Superseded"))),
-            "expected cancelled superseded Check Run"
-        );
+                        .is_some_and(|t| t.contains("Cancelled — Superseded by Newer Commit"))),
+                "expected cancelled step Check Run, got: {recorded:?}"
+            );
+        }
+        assert!(comments.lock().await.is_empty());
         assert_eq!(engine.step_queue.snapshot().total_in_flight, 0);
         assert!(poller.pr_failures.read().await.is_empty());
 
         // 3. Circuit breaker opens after 3 repeated RUNNER_ERROR failures and stops retrying.
         let pr_bad = mk_pr("0000000000000000000000000000000000000001");
-        for attempt in 1..=3 {
-            let _ = poller.process_pr("acme/app", &pr_bad, attempt).await;
+        patches.lock().await.clear();
+        let _ = poller.process_pr("acme/app", &pr_bad, 1).await.unwrap_err();
+        {
+            let recorded = patches.lock().await;
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(_, b)| b["name"] == "Sumex CI (Checks API)"
+                        && b["conclusion"] == "failure"
+                        && b["output"]["title"]
+                            .as_str()
+                            .is_some_and(|t| !t.contains("retries exhausted"))
+                        && b["output"]["summary"]
+                            .as_str()
+                            .is_some_and(|s| !s.contains("Circuit breaker open"))),
+                "attempt 1/3 must fail without exhaustion banner: {recorded:?}"
+            );
+        }
+        let _ = poller.process_pr("acme/app", &pr_bad, 2).await.unwrap_err();
+        patches.lock().await.clear();
+        let _ = poller.process_pr("acme/app", &pr_bad, 3).await.unwrap_err();
+        {
+            let recorded = patches.lock().await;
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(_, b)| b["name"] == "Sumex CI (Checks API)"
+                        && b["conclusion"] == "failure"
+                        && b["output"]["title"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("retries exhausted 3/3"))
+                        && b["output"]["summary"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("Circuit breaker open after 3/3"))),
+                "attempt 3/3 must report exhaustion banner: {recorded:?}"
+            );
         }
         assert!(
             comments
@@ -8662,7 +8793,172 @@ export default definePipeline({
                 .any(|body| body.contains("Circuit Breaker Open") && body.contains("3/3")),
             "expected circuit-breaker exhaustion comment"
         );
+        // Verify exact zero-max and zero-attempt boundaries on report_runner_error.
+        for (att, max_att) in [(0u32, 0u32), (0, 3), (1, 0)] {
+            patches.lock().await.clear();
+            let sample_err = anyhow::anyhow!("boom");
+            poller
+                .report_runner_error(RunnerErrorReport {
+                    repo: "acme/app",
+                    pr_number: 1,
+                    sha: "0000000000000000000000000000000000000001",
+                    check_run_id: Some(100),
+                    err: &sample_err,
+                    active_token: None,
+                    attempt: att,
+                    max_attempts: max_att,
+                })
+                .await;
+            let recorded = patches.lock().await;
+            assert!(
+                recorded.iter().any(|(_, b)| b["conclusion"] == "failure"
+                    && b["output"]["title"]
+                        .as_str()
+                        .is_some_and(|t| !t.contains("retries exhausted"))),
+                "unexpected exhaustion banner for ({att}, {max_att}): {recorded:?}"
+            );
+        }
+        // Verify non-cancelled runner error inside execute_with_live_step_checks labels step "Cancelled — Runner Error".
+        let missing_sha = "0000000000000000000000000000000000000002";
+        let mirror_path = dir.path().join("mirrors").join("acme__app.git");
+        let bad_pipe_commit = sha1.clone();
+        patches.lock().await.clear();
+        let (exec_err_res, _) = poller
+            .execute_with_live_step_checks(
+                "acme/app",
+                &bad_pipe_commit,
+                "Sumex CI",
+                &mirror_path,
+                crate::engine::PatchSubmission {
+                    repo_id: mirror_path.to_string_lossy().to_string(),
+                    base_commit: missing_sha.into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![],
+                    actor: sumex_policy::AuditActor {
+                        kind: "HUMAN".into(),
+                        identity: "t".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    target_steps: vec![],
+                    stages: vec![sumex_core::Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: true,
+                },
+                crate::engine::TrustedExecutionOptions {
+                    trusted_base_repo: Some(mirror_path.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(exec_err_res.is_err());
+        assert!(!crate::engine::is_run_cancelled_error(
+            &exec_err_res.unwrap_err()
+        ));
+        {
+            let recorded = patches.lock().await;
+            assert!(
+                recorded.iter().any(|(_, b)| b["conclusion"] == "cancelled"
+                    && b["output"]["title"]
+                        .as_str()
+                        .is_some_and(|t| t == "Cancelled — Runner Error")),
+                "expected Cancelled — Runner Error on non-cancel runner error, got: {recorded:?}"
+            );
+        }
+        // Commit a real commit with invalid pipeline.ts so prep_res succeeds and
+        // execute_with_live_step_checks returns a non-cancelled Err into process_pr's Err arm.
+        std::fs::write(work_repo.join(".sumex/pipeline.ts"), "export default 123;").unwrap();
+        assert!(
+            hermetic_git()
+                .args(["add", "."])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["commit", "-m", "broken-pipe"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha_broken_pipe = String::from_utf8(
+            hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work_repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert!(
+            hermetic_git()
+                .args(["push", "origin", "pr1"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        patches.lock().await.clear();
+        let broken_err = poller
+            .process_pr("acme/app", &mk_pr(&sha_broken_pipe), 1)
+            .await
+            .unwrap_err();
+        assert!(!crate::engine::is_run_cancelled_error(&broken_err));
+        {
+            let recorded = patches.lock().await;
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(_, b)| b["name"] == "Sumex CI (Checks API)"
+                        && b["conclusion"] == "failure"
+                        && b["output"]["title"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("Runner Error"))),
+                "expected failure Runner Error parent Check Run for broken pipeline, got: {recorded:?}"
+            );
+        }
+
+        // poll_open_prs cancelled path must not record pr_failures or cache ETag.
+        *pulls_sha_state.lock().await = sha_slow.clone();
+        *head_sha_state.lock().await = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
+        poller.etags.write().await.clear();
+        poller.pr_failures.write().await.clear();
+        poller.seen_shas.write().await.clear();
+        poller.cursors.write().await.seen_pr_keys.clear();
+        poller.poll_open_prs("acme/app", None).await.unwrap();
+        assert!(poller.pr_failures.read().await.is_empty());
+        assert!(!poller.etags.read().await.contains_key("pulls:acme/app"));
+
+        // poll_open_prs caches ETag only once attempts reach max_pr_failure_attempts (3).
+        *pulls_sha_state.lock().await = "0000000000000000000000000000000000000001".into();
+        poller.etags.write().await.clear();
+        poller.pr_failures.write().await.clear();
+        poller.poll_open_prs("acme/app", None).await.unwrap();
+        assert!(
+            !poller.etags.read().await.contains_key("pulls:acme/app"),
+            "attempt 1/3 must not cache ETag"
+        );
+        poller.poll_open_prs("acme/app", None).await.unwrap();
+        assert!(
+            !poller.etags.read().await.contains_key("pulls:acme/app"),
+            "attempt 2/3 must not cache ETag"
+        );
+        poller.poll_open_prs("acme/app", None).await.unwrap();
+        assert!(
+            poller.etags.read().await.contains_key("pulls:acme/app"),
+            "exhausted attempt 3/3 must cache ETag"
+        );
+
         // Simulate pr_failures populated and verify new SHA clears stale entries cleanly.
+        *pulls_sha_state.lock().await = sha1.clone();
+        poller.etags.write().await.clear();
         let stale_key = (
             "acme/app".to_string(),
             1u64,

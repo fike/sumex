@@ -372,16 +372,15 @@ impl StepConcurrencyQueue {
                 g.deficits.remove(&fair_key);
                 continue;
             }
+            skipped_rounds = skipped_rounds.saturating_add(1);
             let Some(front_limit) = queue.front().map(|t| t.effective_limit) else {
                 continue;
             };
             if g.in_flight >= front_limit {
                 g.active_order.push_back(fair_key);
-                skipped_rounds = skipped_rounds.saturating_add(1);
                 continue;
             }
 
-            skipped_rounds = 0;
             let mut deficit = g.deficits.remove(&fair_key).unwrap_or(0);
             if deficit == 0 {
                 deficit = quantum;
@@ -396,6 +395,7 @@ impl StepConcurrencyQueue {
                 let Some(ticket) = queue.pop_front() else {
                     break;
                 };
+                skipped_rounds = 0;
                 deficit = deficit.saturating_sub(1);
                 g.in_flight = g.in_flight.saturating_add(1);
                 state.total_in_flight = state.total_in_flight.saturating_add(1);
@@ -407,9 +407,7 @@ impl StepConcurrencyQueue {
                 g.queues.remove(&fair_key);
                 g.deficits.remove(&fair_key);
             } else {
-                if deficit > 0 {
-                    g.deficits.insert(fair_key.clone(), deficit);
-                }
+                g.deficits.insert(fair_key.clone(), deficit);
                 g.active_order.push_back(fair_key);
             }
         }
@@ -630,7 +628,7 @@ impl ConcurrencyScheduler for StepConcurrencyQueue {
             }
 
             let entry = g.queues.entry(fair_key.clone()).or_default();
-            if entry.is_empty() && !g.active_order.iter().any(|k| k == &fair_key) {
+            if !g.active_order.iter().any(|k| k == &fair_key) {
                 g.active_order.push_back(fair_key.clone());
             }
             entry.push_back(QueuedTicket {
@@ -820,6 +818,7 @@ mod tests {
             StepQueueConfig {
                 group_limits: BTreeMap::from([("mutation".into(), 1)]),
                 drr_quantum: 1,
+                queue_wait_timeout: Duration::from_secs(1),
                 ..StepQueueConfig::default()
             },
             store.clone(),
@@ -919,6 +918,9 @@ mod tests {
         };
         assert!(is_queue_error(&full_err));
         assert!(full_err.downcast_ref::<QueueFullError>().is_some());
+        assert_eq!(q.config().max_queue_depth, 1);
+        let full_msg = full_err.to_string();
+        assert!(full_msg.contains("mutation") && full_msg.contains("max depth 1"));
 
         let timeout_err = match wait_task.await.unwrap() {
             Ok(_) => panic!("expected QueueWaitTimeoutError"),
@@ -929,6 +931,13 @@ mod tests {
             timeout_err
                 .downcast_ref::<QueueWaitTimeoutError>()
                 .is_some()
+        );
+        let timeout_msg = timeout_err.to_string();
+        assert!(
+            timeout_msg.contains("mutation")
+                && timeout_msg.contains("timed out")
+                && timeout_msg.contains("1 active, 1 queued"),
+            "unexpected timeout Display: {timeout_msg}"
         );
 
         // Cancellation unblocks immediately without leaking slots.
@@ -953,6 +962,9 @@ mod tests {
             Err(e) => e,
         };
         assert!(is_run_cancelled_error(&cancel_err));
+        assert!(cancel_err.to_string().contains("run cancelled:"));
+        assert!(!is_queue_error(&anyhow::anyhow!("other")));
+        assert!(!is_queue_error(&cancel_err));
 
         // Pre-cancelled token fails immediately before touching slots.
         let p_pre = q
@@ -1001,9 +1013,277 @@ mod tests {
             cas.list_step_queue_entries().await.unwrap()[0].state,
             "RUNNING"
         );
+        store
+            .persist_enqueued(&StoredStepQueueEntry {
+                ticket_id: "sq_remove".into(),
+                run_id: "run_2".into(),
+                repo_id: "r".into(),
+                pr_key: "pr#2".into(),
+                step_id: "mut".into(),
+                concurrency_group: "mutation".into(),
+                weight: 1,
+                state: "QUEUED".into(),
+                enqueued_at_unix_ms: 150,
+                started_at_unix_ms: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cas.list_step_queue_entries().await.unwrap().len(), 2);
+        store.remove("sq_remove").await.unwrap();
+        let remaining = cas.list_step_queue_entries().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].ticket_id, "sq_stale");
 
         let q = StepConcurrencyQueue::new(StepQueueConfig::default(), store);
         assert_eq!(q.recover_stale().await.unwrap(), 1);
         assert!(cas.list_step_queue_entries().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_memory_step_queue_store_tracks_lifecycle_and_recovery() {
+        let store = InMemoryStepQueueStore::default();
+        for tid in ["t1", "t2"] {
+            store
+                .persist_enqueued(&StoredStepQueueEntry {
+                    ticket_id: tid.into(),
+                    run_id: "run_1".into(),
+                    repo_id: "r".into(),
+                    pr_key: "pr#1".into(),
+                    step_id: "s".into(),
+                    concurrency_group: "g".into(),
+                    weight: 1,
+                    state: "QUEUED".into(),
+                    enqueued_at_unix_ms: 100,
+                    started_at_unix_ms: None,
+                })
+                .await
+                .unwrap();
+        }
+        {
+            let guard = store.entries.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert_eq!(guard["t1"].state, "QUEUED");
+            assert_eq!(guard["t2"].state, "QUEUED");
+        }
+        store.mark_running("t1", 555).await.unwrap();
+        {
+            let guard = store.entries.lock().unwrap();
+            assert_eq!(guard["t1"].state, "RUNNING");
+            assert_eq!(guard["t1"].started_at_unix_ms, Some(555));
+            assert_eq!(guard["t2"].state, "QUEUED");
+        }
+        assert_eq!(store.recover_stale().await.unwrap(), 2);
+        assert!(store.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn drr_multi_slot_dispatch_group_counts_waited_ms_drop_and_cancel_isolation() {
+        // Multi-slot DRR across two simultaneous open slots + group_counts matrix.
+        let q = Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig {
+                group_limits: BTreeMap::from([("g".into(), 2)]),
+                drr_quantum: 1,
+                queue_wait_timeout: Duration::from_secs(1),
+                ..StepQueueConfig::default()
+            },
+            Arc::new(InMemoryStepQueueStore::default()),
+        ));
+        assert_eq!(q.group_counts("missing"), (0, 0));
+
+        let p0 = q
+            .acquire(
+                StepQueueRequest {
+                    pipeline_limit: Some(1),
+                    ..mk_req("repo-0", "pr#0", "hold", "g")
+                },
+                None,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        let barrier = Arc::new(Notify::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, u64)>();
+        let mut tasks = Vec::new();
+        for (repo, step, plim) in [
+            ("repo-a", "a1", 1),
+            ("repo-a", "a2", 2),
+            ("repo-b", "b1", 2),
+        ] {
+            let q_c = q.clone();
+            let b_c = barrier.clone();
+            let tx_c = tx.clone();
+            tasks.push(tokio::spawn(async move {
+                let permit = q_c
+                    .acquire(
+                        StepQueueRequest {
+                            pipeline_limit: Some(plim),
+                            ..mk_req(repo, "pr#1", step, "g")
+                        },
+                        None,
+                        &|_| {},
+                    )
+                    .await
+                    .unwrap();
+                let waited = permit.waited_ms();
+                tx_c.send((step.to_string(), waited)).unwrap();
+                drop(tx_c);
+                let _ = tokio::time::timeout(Duration::from_secs(2), b_c.notified()).await;
+                permit.release_async().await;
+            }));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(tx);
+        assert_eq!(q.group_counts("g"), (1, 3));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(p0);
+
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.1 > 0 && second.1 > 0);
+        let first_two: HashSet<String> = [first.0, second.0].into_iter().collect();
+        assert_eq!(
+            first_two,
+            HashSet::from(["a1".to_string(), "b1".to_string()])
+        );
+        barrier.notify_waiters();
+        let third = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.0, "a2");
+        barrier.notify_waiters();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(q.group_counts("g"), (0, 0));
+
+        // Verify (2, 2) group_counts kills all constant-return mutants.
+        let q2 = Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig {
+                group_limits: BTreeMap::from([("g2".into(), 2)]),
+                queue_wait_timeout: Duration::from_secs(1),
+                ..StepQueueConfig::default()
+            },
+            Arc::new(InMemoryStepQueueStore::default()),
+        ));
+        let h1 = q2
+            .acquire(mk_req("r", "p", "h1", "g2"), None, &|_| {})
+            .await
+            .unwrap();
+        let h2 = q2
+            .acquire(mk_req("r", "p", "h2", "g2"), None, &|_| {})
+            .await
+            .unwrap();
+        let q2_w1 = q2.clone();
+        let w1 = tokio::spawn(async move {
+            let _ = q2_w1
+                .acquire(mk_req("r", "p", "w1", "g2"), None, &|_| {})
+                .await;
+        });
+        let q2_w2 = q2.clone();
+        let w2 = tokio::spawn(async move {
+            let _ = q2_w2
+                .acquire(mk_req("r", "p", "w2", "g2"), None, &|_| {})
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(q2.group_counts("g2"), (2, 2));
+        drop(h1);
+        drop(h2);
+        w1.await.unwrap();
+        w2.await.unwrap();
+
+        // Verify synchronous release_async vs async Drop::spawn_store_remove, plus cancel isolation.
+        let store = Arc::new(InMemoryStepQueueStore::default());
+        let q3 = Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig {
+                group_limits: BTreeMap::from([("g3".into(), 1)]),
+                queue_wait_timeout: Duration::from_secs(1),
+                ..StepQueueConfig::default()
+            },
+            store.clone(),
+        ));
+        let p_hold = q3
+            .acquire(mk_req("repo-1", "pr#1", "hold", "g3"), None, &|_| {})
+            .await
+            .unwrap();
+        let q3_rel = q3.clone();
+        let t_rel = tokio::spawn(async move {
+            q3_rel
+                .acquire(mk_req("repo-1", "pr#1", "rel", "g3"), None, &|_| {})
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        drop(p_hold);
+        let p_rel = t_rel.await.unwrap();
+        assert!(p_rel.waited_ms() > 0);
+        p_rel.release_async().await;
+        // Must already be removed synchronously by release_async (no extra await/yield).
+        assert!(store.entries.lock().unwrap().is_empty());
+
+        let p_hold2 = q3
+            .acquire(mk_req("repo-1", "pr#1", "hold2", "g3"), None, &|_| {})
+            .await
+            .unwrap();
+        let q3_drop = q3.clone();
+        let t_drop = tokio::spawn(async move {
+            q3_drop
+                .acquire(mk_req("repo-1", "pr#1", "drp", "g3"), None, &|_| {})
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        drop(p_hold2);
+        let p_drop = t_drop.await.unwrap();
+        drop(p_drop);
+        for _ in 0..20 {
+            if store.entries.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(store.entries.lock().unwrap().is_empty());
+
+        // Cancel waiter A while waiter B shares the group: waiter B must still acquire.
+        let p_hold3 = q3
+            .acquire(mk_req("repo-0", "pr#0", "hold3", "g3"), None, &|_| {})
+            .await
+            .unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let q3_a = q3.clone();
+        let waiter_a = tokio::spawn(async move {
+            q3_a.acquire(
+                mk_req("repo-1", "pr#1", "a", "g3"),
+                Some(cancel_rx),
+                &|_| {},
+            )
+            .await
+        });
+        let q3_b = q3.clone();
+        let waiter_b = tokio::spawn(async move {
+            q3_b.acquire(mk_req("repo-2", "pr#2", "b", "g3"), None, &|_| {})
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        cancel_tx.send(true).unwrap();
+        let err_a = match waiter_a.await.unwrap() {
+            Ok(_) => panic!("expected RunCancelledError"),
+            Err(e) => e,
+        };
+        assert!(is_run_cancelled_error(&err_a));
+        drop(p_hold3);
+        let p_b = waiter_b.await.unwrap();
+        assert_eq!(p_b.group(), "g3");
+        p_b.release_async().await;
     }
 }

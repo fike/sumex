@@ -442,9 +442,7 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
         }
         pb::run_event::Payload::StepQueued(queued) => {
             if let Some(existing) = resp.steps.iter_mut().find(|s| s.step_id == queued.step_id) {
-                if existing.state == pb::RunState::Unspecified as i32
-                    || existing.state == pb::RunState::Queued as i32
-                {
+                if existing.state == pb::RunState::Unspecified as i32 {
                     existing.state = pb::RunState::Queued as i32;
                 }
             } else {
@@ -1379,8 +1377,37 @@ mod tests {
         let mut resp = pb::SubmitPatchResponse {
             run_id: "run_q".into(),
             state: pb::RunState::Queued as i32,
+            steps: vec![
+                pb::StepSummary {
+                    step_id: "other".into(),
+                    state: pb::RunState::Running as i32,
+                    ..Default::default()
+                },
+                pb::StepSummary {
+                    step_id: "unspec".into(),
+                    state: pb::RunState::Unspecified as i32,
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
+        // Upgrade existing Unspecified step to Queued without touching Running "other".
+        apply_run_event(
+            &mut resp,
+            pb::RunEvent {
+                run_id: "run_q".into(),
+                timestamp_unix_ms: 0,
+                payload: Some(pb::run_event::Payload::StepQueued(pb::StepQueuedEvent {
+                    step_id: "unspec".into(),
+                    concurrency_group: "mutation".into(),
+                    queue_position: 1,
+                    reason: "slot limit".into(),
+                })),
+            },
+        );
+        assert_eq!(resp.steps[0].state, pb::RunState::Running as i32);
+        assert_eq!(resp.steps[1].state, pb::RunState::Queued as i32);
+
         let done = apply_run_event(
             &mut resp,
             pb::RunEvent {
@@ -1395,9 +1422,9 @@ mod tests {
             },
         );
         assert!(!done);
-        assert_eq!(resp.steps.len(), 1);
-        assert_eq!(resp.steps[0].step_id, "mut");
-        assert_eq!(resp.steps[0].state, pb::RunState::Queued as i32);
+        assert_eq!(resp.steps.len(), 3);
+        assert_eq!(resp.steps[2].step_id, "mut");
+        assert_eq!(resp.steps[2].state, pb::RunState::Queued as i32);
 
         apply_run_event(
             &mut resp,
@@ -1411,7 +1438,7 @@ mod tests {
                 })),
             },
         );
-        assert_eq!(resp.steps[0].state, pb::RunState::Running as i32);
+        assert_eq!(resp.steps[2].state, pb::RunState::Running as i32);
 
         // Late StepQueued must not regress Running back to Queued.
         apply_run_event(
@@ -1427,6 +1454,7 @@ mod tests {
                 })),
             },
         );
+        assert_eq!(resp.steps[2].state, pb::RunState::Running as i32);
         assert_eq!(resp.steps[0].state, pb::RunState::Running as i32);
     }
 }
