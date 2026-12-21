@@ -991,6 +991,8 @@ impl GitHubPoller {
                     force_high_risk_isolation: untrusted_pr,
                     cancel_rx: Some(cancel_rx),
                     pr_key: Some(format!("pr#{}", pr.number)),
+                    pr_number: Some(pr.number),
+                    head_sha: Some(pr.head.sha.clone()),
                 },
             )
             .await;

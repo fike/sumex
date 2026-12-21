@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod auth;
+pub mod merge_queue_exec;
 mod pipeline_io;
 mod proto_conv;
 pub mod queue;
@@ -13,6 +14,12 @@ pub mod pb {
 }
 
 pub use auth::{constant_time_eq, verify_bearer_token};
+pub use merge_queue_exec::{
+    AutoMergeMode, DEFAULT_MAX_SPECULATIVE_DEPTH, GitFastForwardMergeExecutor,
+    GitHubApiMergeExecutor, GitHubMergeMethod, MAX_SPECULATIVE_DEPTH, MergeCommitRequest,
+    MergeExecutionReceipt, MergeExecutionStatus, MergeExecutor, MergeQueueConfig,
+    NoopMergeExecutor, PolicyStackLayer, evaluate_combined_stack_policy,
+};
 pub use proto_conv::{policy_to_pb, run_result_to_completed_event, state_str_to_pb, step_to_pb};
 pub use queue::{
     ConcurrencyScheduler, DEFAULT_CONCURRENCY_GROUP_LIMIT, DEFAULT_DRR_QUANTUM,
@@ -59,6 +66,9 @@ pub struct SumexEngine {
     pub eval_client: Option<EvalClient>,
     pub audit_log: Mutex<AuditLog>,
     pub merge_queue: std::sync::Mutex<SpeculativeMergeQueue>,
+    pub merge_queue_config: MergeQueueConfig,
+    pub merge_executor: Arc<dyn MergeExecutor>,
+    pub(in crate::engine) merge_coordinator: Arc<merge_queue_exec::SpeculativeQueueCoordinator>,
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
     pub k8s_pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
     pub step_queue: Arc<StepConcurrencyQueue>,
@@ -118,6 +128,9 @@ impl SumexEngine {
             eval_client,
             audit_log: Mutex::new(audit_log),
             merge_queue: std::sync::Mutex::new(SpeculativeMergeQueue::new()),
+            merge_queue_config: MergeQueueConfig::default(),
+            merge_executor: Arc::new(NoopMergeExecutor),
+            merge_coordinator: Arc::new(merge_queue_exec::SpeculativeQueueCoordinator::new()),
             worker_registry: None,
             k8s_pool_b: None,
             step_queue,
@@ -218,6 +231,16 @@ impl SumexEngine {
 
     pub fn with_policy(mut self, policy: PolicyEngine) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_merge_queue_config(mut self, cfg: MergeQueueConfig) -> Self {
+        self.merge_queue_config = cfg;
+        self
+    }
+
+    pub fn with_merge_executor(mut self, executor: Arc<dyn MergeExecutor>) -> Self {
+        self.merge_executor = executor;
         self
     }
 
