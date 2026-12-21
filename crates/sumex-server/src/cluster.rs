@@ -7567,6 +7567,33 @@ mod issue_112_k8s_token_tests {
             .unwrap();
         assert_eq!(out_missing.stdout, b"MISSING");
 
+        // Exact boundary (MAX_STEP_DIFF_BYTES) is accepted by both client encoder and server RPC handler.
+        let exact_ctx = StepDispatchContext {
+            step_diff: Some(Arc::new("a".repeat(sumex_runner::MAX_STEP_DIFF_BYTES))),
+            ..Default::default()
+        };
+        let (encoded, has_diff) =
+            super::manifest::encode_step_diff_for_rpc(&step, &exact_ctx).unwrap();
+        assert!(has_diff);
+        assert_eq!(encoded.len(), sumex_runner::MAX_STEP_DIFF_BYTES);
+        let exact_step = mk_step("exact-diff", vec!["true"]);
+        let exact_resp = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            w_svc.as_ref(),
+            Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r-exact".into(),
+                workspace_token: "ws-exact".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![],
+                step_spec_json: serde_json::to_string(&exact_step).unwrap(),
+                unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES],
+                has_unified_diff: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(exact_resp.exit_code, 0);
+
         // Oversized diff rejected on both client encoder and server RPC handler.
         let huge_ctx = StepDispatchContext {
             step_diff: Some(Arc::new("a".repeat(sumex_runner::MAX_STEP_DIFF_BYTES + 1))),

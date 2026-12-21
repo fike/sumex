@@ -1426,6 +1426,7 @@ mod tests {
 
     #[tokio::test]
     async fn issue_225_materializes_and_cleans_up_step_diff_env_across_runners() {
+        assert_eq!(MAX_STEP_DIFF_BYTES, 16_777_216);
         let ws = tempfile::tempdir().unwrap();
         let diff_text = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
         let ctx = StepDispatchContext {

@@ -3668,6 +3668,40 @@ export default definePipeline({
         assert!(!composed.contains("escape.rs"));
         assert!(!composed.contains("bin.dat"));
         assert!(compose_step_unified_diff(existing, &extras, 10).is_none());
+        // Exact boundary and separator newline handling.
+        assert_eq!(
+            compose_step_unified_diff("abcd", &[], 4).as_deref(),
+            Some("abcd")
+        );
+        assert!(compose_step_unified_diff("abcde", &[], 4).is_none());
+        assert!(composed.contains("+new\ndiff --git a/src/new.rs"));
+        let one_new = vec![FileDelta {
+            path: "a.rs".into(),
+            op: FileDeltaOp::Upsert,
+            content: b"hi\n".to_vec(),
+            mode: None,
+        }];
+        let from_empty = compose_step_unified_diff("", &one_new, 4096).unwrap();
+        assert!(!from_empty.starts_with('\n'));
+        assert_eq!(
+            compose_step_unified_diff("", &one_new, from_empty.len()).as_deref(),
+            Some(from_empty.as_str())
+        );
+        assert!(compose_step_unified_diff("", &one_new, from_empty.len() - 1).is_none());
+        let with_nl = compose_step_unified_diff("line\n", &one_new, 4096).unwrap();
+        assert!(!with_nl.contains("\n\ndiff --git"));
+        let one_empty = vec![FileDelta {
+            path: "e.rs".into(),
+            op: FileDeltaOp::Upsert,
+            content: vec![],
+            mode: None,
+        }];
+        let empty_only = compose_step_unified_diff("", &one_empty, 4096).unwrap();
+        assert_eq!(
+            compose_step_unified_diff("", &one_empty, empty_only.len()).as_deref(),
+            Some(empty_only.as_str())
+        );
+        assert!(compose_step_unified_diff("", &one_empty, empty_only.len() - 1).is_none());
 
         // End-to-end engine test: cache hits on identical diff and misses when diff changes.
         let dir = tempfile::tempdir().unwrap();
