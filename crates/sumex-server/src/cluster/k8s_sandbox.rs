@@ -566,6 +566,7 @@ pub struct K8sSandboxPoolRunner {
     pub(super) unreconciled_grace_timeout: Duration,
     pub(super) claims_in_flight: Arc<AtomicU64>,
     pub(super) circuit_breaker: Arc<PoolBCircuitBreaker>,
+    pub(super) metrics: RwLock<Option<Arc<crate::metrics::MetricsRegistry>>>,
     pub(super) shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -609,8 +610,35 @@ impl K8sSandboxPoolRunner {
                 Duration::from_secs(DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS),
                 Duration::from_secs(DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS),
             )),
+            metrics: RwLock::new(None),
             shutdown_rx: None,
         })
+    }
+
+    pub fn attach_metrics(&self, metrics: Arc<crate::metrics::MetricsRegistry>) {
+        *self.metrics.write().unwrap_or_else(|p| p.into_inner()) = Some(metrics);
+    }
+
+    pub(super) fn record_claim_ready_ms(&self, ready_ms: u64) {
+        if let Some(m) = self
+            .metrics
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            m.record_pool_b_claim_ready_ms(ready_ms);
+        }
+    }
+
+    pub(super) fn record_claim_error(&self, reason: &str) {
+        if let Some(m) = self
+            .metrics
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            m.record_pool_b_claim_error(reason);
+        }
     }
 
     pub fn with_unreconciled_grace_timeout(mut self, timeout: Duration) -> Self {
@@ -1199,6 +1227,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now()) {
+            self.record_claim_error("circuit_open");
             return Err(RunnerError::Remote(format!(
                 "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
                 remaining.as_millis()
@@ -1230,6 +1259,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             .await
         {
             self.circuit_breaker.record_failure(Instant::now());
+            self.record_claim_error("api_error");
             if !claim_guard.armed {
                 return Err(err);
             }
@@ -1245,10 +1275,20 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 }
                 Err(err) => {
                     self.circuit_breaker.record_failure(Instant::now());
+                    let msg = err.to_string();
+                    let reason = if msg.contains("unreconciled") {
+                        "unreconciled"
+                    } else if msg.contains("did not become Ready") {
+                        "timeout"
+                    } else {
+                        "api_error"
+                    };
+                    self.record_claim_error(reason);
                     return Err(err);
                 }
             };
             let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
+            self.record_claim_ready_ms(vm_boot_ms);
 
             let step_json = serde_json::to_string(step)
                 .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
@@ -1262,6 +1302,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 Ok(c) => c,
                 Err(err) => {
                     self.circuit_breaker.record_failure(Instant::now());
+                    self.record_claim_error("api_error");
                     return Err(err);
                 }
             };

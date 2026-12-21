@@ -1074,6 +1074,9 @@ async fn run_server_with_shutdown(
     if cluster_enabled {
         engine_builder = engine_builder.with_worker_registry(worker_registry.clone());
     }
+    if let Some(ref k8s) = k8s_runner_handle {
+        engine_builder = engine_builder.with_k8s_pool_b(k8s.clone());
+    }
     let engine = Arc::new(engine_builder);
 
     // Bind gRPC and HTTP listeners before spawning background GC, scheduler, or poller loops.

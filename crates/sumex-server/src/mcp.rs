@@ -1768,6 +1768,14 @@ export default definePipeline({
             "sumex_tokens_saved_total",
             "sumex_compute_vcpu_ms_total",
             "sumex_finops_abandonment_rate 0.5",
+            "sumex_cluster_workers_total 0",
+            "sumex_cluster_slots_total 0",
+            "sumex_cluster_in_flight_slots 0",
+            "sumex_cluster_queued_steps 0",
+            "sumex_queue_wait_ms_bucket{le=\"+Inf\"}",
+            "sumex_pool_b_claims_in_flight 0",
+            "sumex_pool_b_claim_ready_ms_bucket{le=\"+Inf\"}",
+            "sumex_pool_b_circuit_breaker_open 0",
         ] {
             assert!(
                 m_text.contains(expected),

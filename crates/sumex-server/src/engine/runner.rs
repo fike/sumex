@@ -563,6 +563,7 @@ impl SumexEngine {
                 let secrets = self.secrets.clone();
                 let runtime_secrets = self.runtime_secrets.clone();
                 let step_queue = self.step_queue.clone();
+                let metrics_step = self.metrics.clone();
                 let cancel_rx_step = options.cancel_rx.clone();
                 let repo_id_step = sub.repo_id.clone();
                 let pr_key_step = step_pr_key.clone();
@@ -619,6 +620,7 @@ impl SumexEngine {
                                 },
                             )
                             .await?;
+                        metrics_step.record_queue_wait_ms(permit.waited_ms());
                         Some(permit)
                     } else {
                         None

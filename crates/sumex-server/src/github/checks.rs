@@ -873,6 +873,17 @@ pub(super) struct RunnerErrorReport<'a> {
 impl GitHubPoller {
     pub(super) async fn report_runner_error(&self, report: RunnerErrorReport<'_>) {
         let full_err = self.sanitize_error(&format!("{:#}", report.err), report.active_token);
+        let (err_pool, err_reason) = match classify_runner_error(&full_err) {
+            RunnerErrorCategory::PoolBUnavailable => ("pool_b", "pool_b_unavailable"),
+            RunnerErrorCategory::QueueTimeout => ("queue", "queue_timeout"),
+            RunnerErrorCategory::WorkerTimeoutOrTransport => {
+                ("pool_a", "worker_timeout_or_transport")
+            }
+            RunnerErrorCategory::PipelineOrGit => ("control_plane", "pipeline_or_git"),
+        };
+        self.engine
+            .metrics
+            .record_runner_error(err_pool, err_reason);
         let md = build_runner_error_markdown_with_attempts(
             report.pr_number,
             report.sha,

@@ -60,6 +60,7 @@ pub struct SumexEngine {
     pub audit_log: Mutex<AuditLog>,
     pub merge_queue: std::sync::Mutex<SpeculativeMergeQueue>,
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
+    pub k8s_pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
     pub step_queue: Arc<StepConcurrencyQueue>,
     pub metrics: Arc<MetricsRegistry>,
     pub(in crate::engine) gc_max_age_secs: u64,
@@ -118,6 +119,7 @@ impl SumexEngine {
             audit_log: Mutex::new(audit_log),
             merge_queue: std::sync::Mutex::new(SpeculativeMergeQueue::new()),
             worker_registry: None,
+            k8s_pool_b: None,
             step_queue,
             metrics: Arc::new(MetricsRegistry::new()),
             gc_max_age_secs: 7 * 24 * 3600,
@@ -138,6 +140,12 @@ impl SumexEngine {
 
     pub fn with_worker_registry(mut self, registry: Arc<crate::cluster::WorkerRegistry>) -> Self {
         self.worker_registry = Some(registry);
+        self
+    }
+
+    pub fn with_k8s_pool_b(mut self, pool_b: Arc<crate::cluster::K8sSandboxPoolRunner>) -> Self {
+        pool_b.attach_metrics(self.metrics.clone());
+        self.k8s_pool_b = Some(pool_b);
         self
     }
 
@@ -381,7 +389,14 @@ impl SumexEngine {
 
     pub async fn render_prometheus_metrics(&self) -> Result<String> {
         let finops = self.cas.finops_summary(None, None).await?;
-        Ok(self.metrics.render_prometheus(&finops))
+        let runtime = crate::metrics::RuntimeMetricsSnapshot {
+            cluster: self.worker_registry.as_ref().map(|r| r.snapshot()),
+            step_queue: Some(self.step_queue.snapshot()),
+            pool_b: self.k8s_pool_b.as_ref().map(|p| p.pool_b_snapshot()),
+        };
+        Ok(self
+            .metrics
+            .render_prometheus_with_runtime(&finops, &runtime))
     }
 }
 
