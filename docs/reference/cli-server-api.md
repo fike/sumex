@@ -87,6 +87,8 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 
 > [!NOTE]
 > **`v0.2.0` Firecracker VM Limits:** `FirecrackerRunner` uses fixed `1 vCPU` / `128 MiB` RAM snapshot settings (ignoring `step.resources.vcpus` and `memory_mb`), mounts `--fc-rootfs` read-only (`is_read_only: true`) with workspaces unpacked into `/tmp` tmpfs via guest `/bin/sh` over `AF_VSOCK`, and does not forward `step.env_allowlist` or `ToolchainCacheLayout` into guest VMs. See [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md#2-single-host-execution-backends-local-overlay-firecracker).
+>
+> **`SUMEX_DIFF_FILE` Injection:** When a step explicitly lists `"SUMEX_DIFF_FILE"` in `env_allowlist`, `sumex-server` composes the patch's `unified_diff` together with UTF-8 untracked `extra_files`, hashes the result (`sha256:...`) into the step's action cache key, and forwards it over `ExecuteRemoteStepRequest` (`unified_diff` / `has_unified_diff`, capped at `16 MiB`). `local` and `overlay` runners materialize it into a private `0600` temporary file outside the workspace, override any `step.env["SUMEX_DIFF_FILE"]`, and delete it when the step exits.
 
 ### 2.3 Distributed Cluster & Kubernetes Pool B (`agent-sandbox`)
 
