@@ -44,6 +44,7 @@ export default definePipeline({
 | `steps` | `StepSpec[]` | *Required* | Ordered or DAG-linked list of executable steps |
 | `evals` | `EvalSpec[]` | `[]` | Optional post-DAG LLM-as-a-Judge evaluation gates (`evalStep(...)`) |
 | `schedule` | `ScheduleSpec` | `undefined` | Optional cron or interval schedule for triggering `stage: "scheduled"` steps |
+| `concurrency_limits` | `Record<string, number>` | `{}` | Optional per-group concurrency caps (integers `1..=64`; server `--concurrency-group-limit` always caps via `min`) |
 
 ## `StepInput` Reference
 
@@ -66,6 +67,7 @@ export default definePipeline({
 | `resources` | `{ vcpus?: number; memory_mb?: number; timeout_ms?: number }` | `{ vcpus: 1, memory_mb: 512, timeout_ms: 60000 }` | Compute reservation hints and enforced per-step execution timeout (`timeout_ms`) |
 | `distiller` | `"auto" \| "cargo" \| "tsc" \| "jest" \| "vitest" \| "pytest" \| "go" \| "junit" \| "maven" \| "gradle" \| "javac" \| "sarif" \| "generic"` | `"auto"` | Output parser preset for structured JSON diagnostics *(tree-sitter `AstContext` enclosing symbols)* |
 | `isolation` | `"auto" \| "warm" \| "ephemeral_vm"` | `"auto"` | Execution tier selector across Pool A warm workers and Pool B Kata microVMs (`cluster` / `hybrid` modes; falls back to Pool A when Pool B is not configured) |
+| `concurrency_group` | `string` | `undefined` | Optional scheduling group (`[A-Za-z0-9._-]`, `1..=64` chars, excluding `.`/`..`) enforcing bounded DRR-fair admission across concurrent runs and repos via `StepConcurrencyQueue` (separate from `resources.timeout_ms`; not hashed into `EXACT_CAS` keys) |
 
 > [!WARNING]
 > **Current `StepInput` Scope & Caveats:**

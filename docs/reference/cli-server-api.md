@@ -95,6 +95,9 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--cluster-pool` | `SUMEX_CLUSTER_POOL` | `warm` | Remote Pool A worker pool name used when `--runner cluster` or `hybrid` |
 | `--cluster-no-worker-timeout-secs` | `SUMEX_CLUSTER_NO_WORKER_TIMEOUT_SECS` | `600` | Maximum continuous seconds to wait when `0` healthy Pool A workers exist (must be `>= 1`) |
 | `--cluster-queue-timeout-secs` | `SUMEX_CLUSTER_QUEUE_TIMEOUT_SECS` | `1800` | Maximum cumulative seconds a step may wait in the Pool A FIFO queue across retries (must be `>= 1`) |
+| `--concurrency-group-limit` | `SUMEX_CONCURRENCY_GROUP_LIMITS` | `[]` | Repeatable or comma-separated `GROUP=LIMIT` caps (`1..=64`) enforced by the DRR `StepConcurrencyQueue` (server policy caps pipeline hints via `min`) |
+| `--max-queued-steps` | `SUMEX_MAX_QUEUED_STEPS` | `256` | Maximum queued steps allowed across all `concurrency_group` queues before returning overload (must be `>= 1`) |
+| `--step-queue-wait-timeout-secs` | `SUMEX_STEP_QUEUE_WAIT_TIMEOUT_SECS` | `1800` | Maximum seconds a step may wait in a `concurrency_group` queue, separate from per-step `resources.timeout_ms` (must be `>= 1`) |
 | `--control-plane-advertise-url` | `SUMEX_CONTROL_PLANE_ADVERTISE_URL` | `http://...` (or `https://...` when gRPC TLS is configured) | Control Plane gRPC URL advertised to remote workers for `FetchBlobs` |
 | `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods (must be paired with `--k8s-warm-pool`) |
 | `--k8s-namespace` | `SUMEX_K8S_NAMESPACE` | `default` | Kubernetes namespace hosting `SandboxWarmPool` / `SandboxClaim` resources |
@@ -190,7 +193,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/token/vCPU/latency/compression/convergence metrics and persistent SQLite FinOps gauges *(does not expose `queued_steps`; use `/cluster/status` for KEDA)* |
 | `/finops` | `GET` | Yes | Persistent Agentic FinOps JSON summary (`?repo_id=<REPO_ID>&since_ms=<UNIX_MS>`): convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups |
 | `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, and `provenance_cas_hash` JSON |
-| `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events |
+| `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events (`step_queued`, `step_started`, `step_finished`, `diagnostics_ready`, `policy_evaluated`, `run_completed`, `log_chunk`) |
 | `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`), `--gc-min-blob-age-secs` (`300 s`), and `--gc-runs-max-age-secs` (`2592000 s`) |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
