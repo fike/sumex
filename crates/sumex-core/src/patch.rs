@@ -20,7 +20,7 @@ pub use outputs::{
     build_output_globset, collect_declared_output_files, collect_declared_output_files_with_limits,
     write_declared_outputs, write_safe_output_file,
 };
-pub use virtual_ws::VirtualWorkspace;
+pub use virtual_ws::{StackPatch, VirtualWorkspace};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +35,8 @@ pub enum PatchError {
     InvalidGlob(#[from] globset::Error),
     #[error("failed to apply unified diff: {0}")]
     GitApplyFailed(String),
+    #[error("stacked patch conflict on '{patch_id}': {reason}")]
+    StackConflict { patch_id: String, reason: String },
     #[error("size limit exceeded: {0}")]
     SizeLimitExceeded(String),
 }
@@ -150,6 +152,198 @@ mod tests {
             }],
         );
         assert!(matches!(err, Err(PatchError::UnsafePath(_))));
+    }
+
+    #[test]
+    fn issue_67_materialize_stack_composes_layers_conflicts_and_rejects_escapes() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&["init"]);
+        git(&["config", "user.email", "stack-test@example.com"]);
+        git(&["config", "user.name", "Stack Test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(repo.join("a.txt"), "base-a\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "base-b\n").unwrap();
+        std::fs::write(repo.join("shared.txt"), "v0\n").unwrap();
+        std::fs::write(repo.join("drop.txt"), "bye\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+
+        // Empty layers slice reproduces base cleanly.
+        let ws_empty = VirtualWorkspace::materialize_stack(Some(repo), "HEAD", &[]).unwrap();
+        assert!(ws_empty.touched_paths.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ws_empty.root.join("a.txt")).unwrap(),
+            "base-a\n"
+        );
+
+        let diff_p1 = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-base-a\n+p1-a\n";
+        let diff_p2 = "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-base-b\n+p2-b\n";
+        let extra_p1 = vec![FileDelta {
+            path: "shared.txt".into(),
+            op: FileDeltaOp::Upsert,
+            content: b"v1\n".to_vec(),
+            mode: None,
+        }];
+        let extra_p2 = vec![
+            FileDelta {
+                path: "shared.txt".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"v2\n".to_vec(),
+                mode: None,
+            },
+            FileDelta {
+                path: "drop.txt".into(),
+                op: FileDeltaOp::Delete,
+                content: vec![],
+                mode: None,
+            },
+        ];
+
+        // Single-layer stack matches materialize parity.
+        let ws_single =
+            VirtualWorkspace::materialize(Some(repo), "HEAD", diff_p1, &extra_p1).unwrap();
+        let ws_stack1 = VirtualWorkspace::materialize_stack(
+            Some(repo),
+            "HEAD",
+            &[StackPatch {
+                patch_id: "P1",
+                unified_diff: diff_p1,
+                extra_files: &extra_p1,
+                apply_unified_diff: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(ws_single.virtual_tree_hash, ws_stack1.virtual_tree_hash);
+        assert_eq!(ws_single.touched_paths, ws_stack1.touched_paths);
+
+        // Two-layer stack composes P1 + P2 and preserves base preimage (`v0\n`) across overwrites.
+        let ws_stack2 = VirtualWorkspace::materialize_stack(
+            Some(repo),
+            "HEAD",
+            &[
+                StackPatch {
+                    patch_id: "P1",
+                    unified_diff: diff_p1,
+                    extra_files: &extra_p1,
+                    apply_unified_diff: true,
+                },
+                StackPatch {
+                    patch_id: "P2",
+                    unified_diff: diff_p2,
+                    extra_files: &extra_p2,
+                    apply_unified_diff: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_ne!(ws_stack1.virtual_tree_hash, ws_stack2.virtual_tree_hash);
+        assert_eq!(
+            std::fs::read_to_string(ws_stack2.root.join("a.txt")).unwrap(),
+            "p1-a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws_stack2.root.join("b.txt")).unwrap(),
+            "p2-b\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws_stack2.root.join("shared.txt")).unwrap(),
+            "v2\n"
+        );
+        assert!(!ws_stack2.root.join("drop.txt").exists());
+        assert_eq!(
+            ws_stack2
+                .extra_file_preimages
+                .get("shared.txt")
+                .map(Vec::as_slice),
+            Some(b"v0\n".as_slice())
+        );
+        assert_eq!(
+            ws_stack2.touched_paths,
+            vec!["a.txt", "b.txt", "drop.txt", "shared.txt"]
+        );
+
+        // Conflicting second layer returns StackConflict identifying P2_BAD.
+        let conflict_diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-base-a\n+bad-a\n";
+        let err = VirtualWorkspace::materialize_stack(
+            Some(repo),
+            "HEAD",
+            &[
+                StackPatch {
+                    patch_id: "P1",
+                    unified_diff: diff_p1,
+                    extra_files: &[],
+                    apply_unified_diff: true,
+                },
+                StackPatch {
+                    patch_id: "P2_BAD",
+                    unified_diff: conflict_diff,
+                    extra_files: &[],
+                    apply_unified_diff: true,
+                },
+            ],
+        );
+        assert!(
+            matches!(err, Err(PatchError::StackConflict { ref patch_id, .. }) if patch_id == "P2_BAD")
+        );
+
+        // Binary patch is rejected inside materialize_stack.
+        let bin_err = VirtualWorkspace::materialize_stack(
+            Some(repo),
+            "HEAD",
+            &[StackPatch {
+                patch_id: "P_BIN",
+                unified_diff: "diff --git a/bin b/bin\nGIT binary patch\nliteral 0\n",
+                extra_files: &[],
+                apply_unified_diff: true,
+            }],
+        );
+        assert!(matches!(bin_err, Err(PatchError::GitApplyFailed(_))));
+
+        // Cross-layer symlink escape: layer 1 adds a symlink via unified diff, rejected immediately.
+        let symlink_diff = "diff --git a/escape b/escape\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/escape\n@@ -0,0 +1 @@\n+/etc/passwd\n";
+        let sym_err = VirtualWorkspace::materialize_stack(
+            Some(repo),
+            "HEAD",
+            &[
+                StackPatch {
+                    patch_id: "P_SYM",
+                    unified_diff: symlink_diff,
+                    extra_files: &[],
+                    apply_unified_diff: true,
+                },
+                StackPatch {
+                    patch_id: "P_WRITE",
+                    unified_diff: "",
+                    extra_files: &[FileDelta {
+                        path: "escape".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: b"nope".to_vec(),
+                        mode: None,
+                    }],
+                    apply_unified_diff: false,
+                },
+            ],
+        );
+        assert!(matches!(sym_err, Err(PatchError::UnsafePath(_))));
     }
 
     #[test]
