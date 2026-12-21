@@ -43,6 +43,7 @@ pub struct RunMetricsRecord<'a> {
     pub exact_hits: u64,
     pub ast_hits: u64,
     pub misses: u64,
+    pub steps_executed: u64,
 }
 
 /// Manages the process-wide OpenTelemetry `SdkMeterProvider` lifecycle and flushes metrics on shutdown.
@@ -208,6 +209,7 @@ pub struct MetricsRegistry {
     cache_misses: AtomicU64,
     tokens_saved_total: AtomicU64,
     compute_vcpu_ms_total: AtomicU64,
+    steps_executed_total: AtomicU64,
     pub patch_to_feedback_ms: FixedHistogram,
     pub distillation_compression_ratio: FixedHistogram,
     pub agent_convergence_loops: FixedHistogram,
@@ -215,6 +217,7 @@ pub struct MetricsRegistry {
     pub pool_b_claim_ready_ms: FixedHistogram,
     pool_b_claim_errors: Mutex<BTreeMap<String, u64>>,
     runner_errors: Mutex<BTreeMap<(String, String), u64>>,
+    otel_steps_executed_total: Counter<u64>,
     otel_queue_wait_ms: Histogram<f64>,
     otel_pool_b_claim_ready_ms: Histogram<f64>,
     otel_pool_b_claim_errors: Counter<u64>,
@@ -230,6 +233,10 @@ impl Default for MetricsRegistry {
 impl MetricsRegistry {
     pub fn new() -> Self {
         let meter = opentelemetry::global::meter("sumex-server");
+        let otel_steps_executed_total = meter
+            .u64_counter("sumex.steps_executed_total")
+            .with_description("Total pipeline steps executed (reconciled with cache counters)")
+            .build();
         let otel_queue_wait_ms = meter
             .f64_histogram("sumex.queue_wait_ms")
             .with_description("Time spent waiting in concurrency_group step queues (ms)")
@@ -256,6 +263,7 @@ impl MetricsRegistry {
             cache_misses: AtomicU64::new(0),
             tokens_saved_total: AtomicU64::new(0),
             compute_vcpu_ms_total: AtomicU64::new(0),
+            steps_executed_total: AtomicU64::new(0),
             patch_to_feedback_ms: FixedHistogram::new(PATCH_TO_FEEDBACK_BOUNDS),
             distillation_compression_ratio: FixedHistogram::new(COMPRESSION_RATIO_BOUNDS),
             agent_convergence_loops: FixedHistogram::new(CONVERGENCE_LOOPS_BOUNDS),
@@ -263,6 +271,7 @@ impl MetricsRegistry {
             pool_b_claim_ready_ms: FixedHistogram::new(POOL_B_CLAIM_READY_MS_BOUNDS),
             pool_b_claim_errors: Mutex::new(BTreeMap::new()),
             runner_errors: Mutex::new(BTreeMap::new()),
+            otel_steps_executed_total,
             otel_queue_wait_ms,
             otel_pool_b_claim_ready_ms,
             otel_pool_b_claim_errors,
@@ -299,8 +308,51 @@ impl MetricsRegistry {
             .fetch_add(record.tokens_saved, Ordering::Relaxed);
         self.compute_vcpu_ms_total
             .fetch_add(record.compute_vcpu_ms, Ordering::Relaxed);
+        let steps = record.steps_executed.max(
+            record
+                .exact_hits
+                .saturating_add(record.ast_hits)
+                .saturating_add(record.misses),
+        );
+        self.steps_executed_total
+            .fetch_add(steps, Ordering::Relaxed);
+        self.otel_steps_executed_total.add(steps, &[]);
         self.patch_to_feedback_ms
             .observe(record.patch_to_feedback_ms as f64);
+    }
+
+    /// Monotonically seeds in-memory counters from persisted SQLite `FinOpsSummary` aggregates on startup.
+    pub fn seed_from_finops(&self, finops: &FinOpsSummary) {
+        self.runs_passed
+            .fetch_max(finops.passed_runs, Ordering::Relaxed);
+        self.runs_failed
+            .fetch_max(finops.failed_runs, Ordering::Relaxed);
+        self.runs_blocked
+            .fetch_max(finops.blocked_runs, Ordering::Relaxed);
+        self.cache_hits_exact
+            .fetch_max(finops.cache_hits_exact, Ordering::Relaxed);
+        self.cache_hits_ast
+            .fetch_max(finops.cache_hits_ast, Ordering::Relaxed);
+        self.cache_misses
+            .fetch_max(finops.cache_misses, Ordering::Relaxed);
+        self.tokens_saved_total
+            .fetch_max(finops.total_tokens_saved, Ordering::Relaxed);
+        self.compute_vcpu_ms_total
+            .fetch_max(finops.total_compute_vcpu_ms, Ordering::Relaxed);
+        self.steps_executed_total
+            .fetch_max(finops.total_steps, Ordering::Relaxed);
+
+        let persisted_other = aggregate_other_run_states(finops);
+        if !persisted_other.is_empty() {
+            let mut guard = self
+                .runs_other
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (state, count) in persisted_other {
+                let entry = guard.entry(state).or_insert(0);
+                *entry = (*entry).max(count);
+            }
+        }
     }
 
     pub fn record_compression_ratio(&self, ratio: f64) {
@@ -375,11 +427,15 @@ impl MetricsRegistry {
             .runs_blocked
             .load(Ordering::Relaxed)
             .max(finops.blocked_runs);
-        let other_runs = self
+        let mut other_runs = self
             .runs_other
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        for (state, count) in aggregate_other_run_states(finops) {
+            let entry = other_runs.entry(state).or_insert(0);
+            *entry = (*entry).max(count);
+        }
 
         writeln!(
             out,
@@ -474,12 +530,30 @@ impl MetricsRegistry {
         writeln!(out, "# TYPE sumex_compute_vcpu_ms_total counter").ok();
         writeln!(out, "sumex_compute_vcpu_ms_total {compute_vcpu_ms}").ok();
 
+        let steps_executed = self
+            .steps_executed_total
+            .load(Ordering::Relaxed)
+            .max(finops.total_steps);
+        writeln!(
+            out,
+            "# HELP sumex_steps_executed_total Total pipeline steps executed (reconciled with cache counters)."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_steps_executed_total counter").ok();
+        writeln!(out, "sumex_steps_executed_total {steps_executed}").ok();
+
         // Persistent SQLite-backed FinOps gauges (survive server restarts)
         render_scalar_gauge(
             &mut out,
             "sumex_finops_runs_total",
             "Total persisted terminal runs in SQLite.",
             finops.total_runs,
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_finops_steps_total",
+            "Total persisted pipeline steps reconciled across steps_json and cache counters.",
+            finops.total_steps,
         );
         render_scalar_gauge(
             &mut out,
@@ -635,6 +709,62 @@ impl MetricsRegistry {
                     out,
                     "sumex_finops_agent_compute_vcpu_seconds{{actor_id=\"{actor}\",model=\"{model}\"}} {}",
                     agent.compute_vcpu_seconds
+                )
+                .ok();
+            }
+        }
+
+        if !finops.github_prs_by_repo.is_empty() {
+            writeln!(
+                out,
+                "# HELP sumex_finops_github_prs_distinct Distinct GitHub pull requests evaluated per repository."
+            )
+            .ok();
+            writeln!(out, "# TYPE sumex_finops_github_prs_distinct gauge").ok();
+            for item in &finops.github_prs_by_repo {
+                let repo = escape_prometheus_label_value(&item.repo);
+                writeln!(
+                    out,
+                    "sumex_finops_github_prs_distinct{{repo=\"{repo}\"}} {}",
+                    item.distinct_prs
+                )
+                .ok();
+            }
+        }
+
+        if !finops.github_pr_runs.is_empty() {
+            writeln!(
+                out,
+                "# HELP sumex_finops_github_pr_runs Persisted GitHub pull request runs partitioned by repository and terminal state."
+            )
+            .ok();
+            writeln!(out, "# TYPE sumex_finops_github_pr_runs gauge").ok();
+            for item in &finops.github_pr_runs {
+                let repo = escape_prometheus_label_value(&item.repo);
+                let state = escape_prometheus_label_value(&item.state);
+                writeln!(
+                    out,
+                    "sumex_finops_github_pr_runs{{repo=\"{repo}\",state=\"{state}\"}} {}",
+                    item.runs
+                )
+                .ok();
+            }
+        }
+
+        if !finops.by_trigger.is_empty() {
+            writeln!(
+                out,
+                "# HELP sumex_finops_runs_by_trigger Persisted terminal runs partitioned by trigger kind and terminal state."
+            )
+            .ok();
+            writeln!(out, "# TYPE sumex_finops_runs_by_trigger gauge").ok();
+            for item in &finops.by_trigger {
+                let trigger = escape_prometheus_label_value(&item.trigger);
+                let state = escape_prometheus_label_value(&item.state);
+                writeln!(
+                    out,
+                    "sumex_finops_runs_by_trigger{{trigger=\"{trigger}\",state=\"{state}\"}} {}",
+                    item.runs
                 )
                 .ok();
             }
@@ -864,7 +994,21 @@ impl MetricsRegistry {
     }
 }
 
-pub fn escape_prometheus_label_value(raw: &str) -> String {
+pub fn aggregate_other_run_states(finops: &FinOpsSummary) -> BTreeMap<String, u64> {
+    let mut totals = BTreeMap::new();
+    for item in &finops.by_trigger {
+        if !matches!(
+            item.state.as_str(),
+            "PASSED" | "FAILED" | "BLOCKED_BY_POLICY"
+        ) {
+            let entry = totals.entry(item.state.clone()).or_insert(0u64);
+            *entry = entry.saturating_add(item.runs);
+        }
+    }
+    totals
+}
+
+fn escape_prometheus_label_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -922,6 +1066,7 @@ mod tests {
             exact_hits: 1,
             ast_hits: 0,
             misses: 1,
+            steps_executed: 2,
         });
         reg.record_run(&RunMetricsRecord {
             state: "FAILED",
@@ -931,6 +1076,7 @@ mod tests {
             exact_hits: 0,
             ast_hits: 1,
             misses: 2,
+            steps_executed: 3,
         });
         reg.record_run(&RunMetricsRecord {
             state: "BLOCKED_BY_POLICY",
@@ -940,6 +1086,7 @@ mod tests {
             exact_hits: 0,
             ast_hits: 0,
             misses: 0,
+            steps_executed: 0,
         });
         reg.record_run(&RunMetricsRecord {
             state: "CANCELLED",
@@ -949,6 +1096,7 @@ mod tests {
             exact_hits: 0,
             ast_hits: 0,
             misses: 0,
+            steps_executed: 1,
         });
         reg.record_compression_ratio(0.85);
         reg.record_compression_ratio(0.95);
@@ -974,6 +1122,7 @@ mod tests {
             cache_hits_exact: 4,
             cache_hits_ast: 2,
             cache_misses: 3,
+            total_steps: 9,
             by_repo: vec![RepoFinOpsSummary {
                 repo_id: "org/\"special\"\\repo\n1".into(),
                 runs: 5,
@@ -998,6 +1147,7 @@ mod tests {
                 compute_vcpu_ms: 420,
                 compute_vcpu_seconds: 0.42,
             }],
+            ..Default::default()
         };
 
         let text = reg.render_prometheus(&finops);
@@ -1311,6 +1461,16 @@ export default definePipeline({
         reg.record_pool_b_claim_error("timeout");
         reg.record_runner_error("pool_b", "pool_b_unavailable");
         reg.record_runner_error("pool_a", "worker_timeout_or_transport");
+        reg.record_run(&RunMetricsRecord {
+            state: "PASSED",
+            patch_to_feedback_ms: 10,
+            tokens_saved: 0,
+            compute_vcpu_ms: 0,
+            exact_hits: 1,
+            ast_hits: 0,
+            misses: 0,
+            steps_executed: 1,
+        });
 
         let runtime = RuntimeMetricsSnapshot {
             cluster: Some(crate::cluster::ClusterStatusSnapshot {
@@ -1404,6 +1564,7 @@ export default definePipeline({
         }
         let _ = provider.shutdown();
         for expected in [
+            "sumex.steps_executed_total",
             "sumex.queue_wait_ms",
             "sumex.pool_b.claim_ready_ms",
             "sumex.pool_b.claim_errors_total",
@@ -1414,5 +1575,121 @@ export default definePipeline({
                 "missing OTel metric '{expected}' in {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn issue_233_exports_pr_trigger_step_metrics_and_seeds_counters_monotonically() {
+        use sumex_core::{GitHubPrRepoSummary, GitHubPrRunStateSummary, TriggerRunStateSummary};
+
+        let reg = MetricsRegistry::new();
+        let initial = FinOpsSummary {
+            passed_runs: 5,
+            failed_runs: 2,
+            blocked_runs: 1,
+            cache_hits_exact: 4,
+            cache_hits_ast: 2,
+            cache_misses: 3,
+            total_tokens_saved: 500,
+            total_compute_vcpu_ms: 1200,
+            total_steps: 14,
+            github_prs_by_repo: vec![GitHubPrRepoSummary {
+                repo: "fike/\"sumex\"".into(),
+                distinct_prs: 7,
+            }],
+            github_pr_runs: vec![
+                GitHubPrRunStateSummary {
+                    repo: "fike/\"sumex\"".into(),
+                    state: "PASSED".into(),
+                    runs: 4,
+                },
+                GitHubPrRunStateSummary {
+                    repo: "fike/\"sumex\"".into(),
+                    state: "CANCELLED".into(),
+                    runs: 2,
+                },
+            ],
+            by_trigger: vec![
+                TriggerRunStateSummary {
+                    trigger: "github_pr".into(),
+                    state: "CANCELLED".into(),
+                    runs: 2,
+                },
+                TriggerRunStateSummary {
+                    trigger: "github_branch".into(),
+                    state: "CANCELLED".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "github_tag".into(),
+                    state: "RUNNER_ERROR".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "local".into(),
+                    state: "PASSED".into(),
+                    runs: 3,
+                },
+            ],
+            ..Default::default()
+        };
+
+        reg.seed_from_finops(&initial);
+        // Simulate GC pruning older rows -> counters must stay >= seeded values.
+        reg.record_run(&RunMetricsRecord {
+            state: "PASSED",
+            patch_to_feedback_ms: 20,
+            tokens_saved: 10,
+            compute_vcpu_ms: 50,
+            exact_hits: 1,
+            ast_hits: 0,
+            misses: 1,
+            steps_executed: 1, // reconciled to max(1, 1+0+1) = 2
+        });
+        let after_gc = FinOpsSummary {
+            passed_runs: 1,
+            total_steps: 2,
+            ..Default::default()
+        };
+        let text = reg.render_prometheus(&after_gc);
+        for expected in [
+            "sumex_runs_total{state=\"PASSED\"} 6",
+            "sumex_runs_total{state=\"FAILED\"} 2",
+            "sumex_runs_total{state=\"BLOCKED_BY_POLICY\"} 1",
+            "sumex_runs_total{state=\"CANCELLED\"} 3",
+            "sumex_runs_total{state=\"RUNNER_ERROR\"} 1",
+            "sumex_step_cache_total{hit_kind=\"EXACT_CAS\"} 5",
+            "sumex_step_cache_total{hit_kind=\"AST_EARLY_CUTOFF\"} 2",
+            "sumex_step_cache_total{hit_kind=\"NONE\"} 4",
+            "sumex_tokens_saved_total 510",
+            "sumex_compute_vcpu_ms_total 1250",
+            "sumex_steps_executed_total 16",
+            "sumex_finops_steps_total 2",
+        ] {
+            assert!(
+                text.contains(expected),
+                "missing '{expected}' in seeded Prometheus output:\n{text}"
+            );
+        }
+
+        let full_text = reg.render_prometheus(&initial);
+        for expected in [
+            r#"sumex_finops_github_prs_distinct{repo="fike/\"sumex\""} 7"#,
+            r#"sumex_finops_github_pr_runs{repo="fike/\"sumex\"",state="PASSED"} 4"#,
+            r#"sumex_finops_github_pr_runs{repo="fike/\"sumex\"",state="CANCELLED"} 2"#,
+            r#"sumex_finops_runs_by_trigger{trigger="github_pr",state="CANCELLED"} 2"#,
+            r#"sumex_finops_runs_by_trigger{trigger="github_branch",state="CANCELLED"} 1"#,
+            r#"sumex_finops_runs_by_trigger{trigger="github_tag",state="RUNNER_ERROR"} 1"#,
+            r#"sumex_finops_runs_by_trigger{trigger="local",state="PASSED"} 3"#,
+            "sumex_finops_steps_total 14",
+        ] {
+            assert!(
+                full_text.contains(expected),
+                "missing '{expected}' in full Prometheus output:\n{full_text}"
+            );
+        }
+        assert!(
+            !full_text.contains("pr_number="),
+            "metrics must never expose unbounded pr_number labels"
+        );
     }
 }

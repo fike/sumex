@@ -899,6 +899,22 @@ mod tests {
             .expect("repo .sumex/pipeline.ts should transpile, evaluate, and validate");
         assert_eq!(dag.name, "sumex-self-ci");
         assert!(!dag.steps.is_empty());
+        for step_id in [
+            "test-e2e",
+            "test-coverage",
+            "fuzz-smoke",
+            "test-mutation-diff",
+        ] {
+            let step = dag
+                .steps
+                .iter()
+                .find(|s| s.id == step_id)
+                .unwrap_or_else(|| panic!("expected step '{step_id}' in repo .sumex/pipeline.ts"));
+            assert!(
+                step.inputs.iter().any(|p| p == "fuzz/corpus/**/*"),
+                "step '{step_id}' must include 'fuzz/corpus/**/*' in inputs for fuzz_corpus_smoke"
+            );
+        }
 
         let sdk_ts =
             std::fs::read_to_string(manifest_dir.join("../../sdks/typescript/src/index.ts"))

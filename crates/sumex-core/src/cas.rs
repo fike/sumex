@@ -113,6 +113,26 @@ pub struct AgentFinOpsSummary {
     pub compute_vcpu_seconds: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubPrRepoSummary {
+    pub repo: String,
+    pub distinct_prs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubPrRunStateSummary {
+    pub repo: String,
+    pub state: String,
+    pub runs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TriggerRunStateSummary {
+    pub trigger: String,
+    pub state: String,
+    pub runs: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FinOpsSummary {
     pub total_runs: u64,
@@ -130,8 +150,16 @@ pub struct FinOpsSummary {
     pub cache_hits_exact: u64,
     pub cache_hits_ast: u64,
     pub cache_misses: u64,
+    #[serde(default)]
+    pub total_steps: u64,
     pub by_repo: Vec<RepoFinOpsSummary>,
     pub by_agent: Vec<AgentFinOpsSummary>,
+    #[serde(default)]
+    pub github_prs_by_repo: Vec<GitHubPrRepoSummary>,
+    #[serde(default)]
+    pub github_pr_runs: Vec<GitHubPrRunStateSummary>,
+    #[serde(default)]
+    pub by_trigger: Vec<TriggerRunStateSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -792,7 +820,17 @@ impl CasStore {
                    COALESCE(SUM(compute_vcpu_ms), 0) AS compute_vcpu_ms,
                    COALESCE(SUM(cache_hits_exact), 0) AS cache_hits_exact,
                    COALESCE(SUM(cache_hits_ast), 0) AS cache_hits_ast,
-                   COALESCE(SUM(cache_misses), 0) AS cache_misses
+                   COALESCE(SUM(cache_misses), 0) AS cache_misses,
+                   COALESCE(SUM(
+                       MAX(
+                           CASE
+                               WHEN json_valid(steps_json) AND json_type(steps_json) = 'array'
+                                   THEN json_array_length(steps_json)
+                               ELSE 0
+                           END,
+                           cache_hits_exact + cache_hits_ast + cache_misses
+                       )
+                   ), 0) AS total_steps
             FROM runs
             WHERE state NOT IN ('QUEUED', 'RUNNING')
             "#,
@@ -870,6 +908,70 @@ impl CasStore {
         push_runs_filters(&mut agent_qb, repo_filter, since_unix_ms);
         agent_qb.push(" GROUP BY actor_id, eff_model ORDER BY actor_id ASC, eff_model ASC");
         let agent_rows = agent_qb.build().fetch_all(&mut *tx).await?;
+
+        // 5. Distinct GitHub PRs per repository (bounded cardinality: no pr_number label)
+        let mut gh_prs_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT SUBSTR(session_id, 7, INSTR(SUBSTR(session_id, 7), '#') - 1) AS gh_repo,
+                   COUNT(DISTINCT session_id) AS distinct_prs
+            FROM runs
+            WHERE state NOT IN ('QUEUED', 'RUNNING')
+              AND session_id LIKE 'gh-pr-%#%'
+              AND INSTR(SUBSTR(session_id, 7), '#') > 1
+              AND LENGTH(SUBSTR(session_id, 7)) > INSTR(SUBSTR(session_id, 7), '#')
+            "#,
+        );
+        push_runs_filters(&mut gh_prs_qb, repo_filter, since_unix_ms);
+        gh_prs_qb.push(" GROUP BY gh_repo ORDER BY gh_repo ASC");
+        let gh_pr_repo_rows = gh_prs_qb.build().fetch_all(&mut *tx).await?;
+
+        // 6. GitHub PR terminal runs partitioned by (repo, state)
+        let mut gh_pr_runs_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT SUBSTR(session_id, 7, INSTR(SUBSTR(session_id, 7), '#') - 1) AS gh_repo,
+                   state,
+                   COUNT(*) AS runs
+            FROM runs
+            WHERE state NOT IN ('QUEUED', 'RUNNING')
+              AND session_id LIKE 'gh-pr-%#%'
+              AND INSTR(SUBSTR(session_id, 7), '#') > 1
+              AND LENGTH(SUBSTR(session_id, 7)) > INSTR(SUBSTR(session_id, 7), '#')
+            "#,
+        );
+        push_runs_filters(&mut gh_pr_runs_qb, repo_filter, since_unix_ms);
+        gh_pr_runs_qb.push(" GROUP BY gh_repo, state ORDER BY gh_repo ASC, state ASC");
+        let gh_pr_run_rows = gh_pr_runs_qb.build().fetch_all(&mut *tx).await?;
+
+        // 7. Terminal runs partitioned by trigger kind and state
+        let mut trigger_qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT CASE
+                       WHEN session_id LIKE 'gh-pr-%#%'
+                            AND INSTR(SUBSTR(session_id, 7), '#') > 1
+                            AND LENGTH(SUBSTR(session_id, 7)) > INSTR(SUBSTR(session_id, 7), '#')
+                           THEN 'github_pr'
+                       WHEN session_id LIKE 'gh-branch-%@%'
+                            AND INSTR(SUBSTR(session_id, 11), '@') > 1
+                            AND LENGTH(SUBSTR(session_id, 11)) > INSTR(SUBSTR(session_id, 11), '@')
+                           THEN 'github_branch'
+                       WHEN session_id LIKE 'gh-tag-%@%'
+                            AND INSTR(SUBSTR(session_id, 8), '@') > 1
+                            AND LENGTH(SUBSTR(session_id, 8)) > INSTR(SUBSTR(session_id, 8), '@')
+                           THEN 'github_tag'
+                       WHEN session_id IS NULL
+                            OR TRIM(session_id, ' ' || char(9) || char(10) || char(13)) = ''
+                           THEN 'local'
+                       ELSE 'other_session'
+                   END AS trigger_kind,
+                   state,
+                   COUNT(*) AS runs
+            FROM runs
+            WHERE state NOT IN ('QUEUED', 'RUNNING')
+            "#,
+        );
+        push_runs_filters(&mut trigger_qb, repo_filter, since_unix_ms);
+        trigger_qb.push(" GROUP BY trigger_kind, state ORDER BY trigger_kind ASC, state ASC");
+        let trigger_rows = trigger_qb.build().fetch_all(&mut *tx).await?;
         tx.commit().await?;
 
         let mut total_runs = 0u64;
@@ -882,6 +984,7 @@ impl CasStore {
         let mut cache_hits_exact = 0u64;
         let mut cache_hits_ast = 0u64;
         let mut cache_misses = 0u64;
+        let mut total_steps = 0u64;
 
         let mut by_repo = Vec::with_capacity(repo_rows.len());
         for r in repo_rows {
@@ -896,6 +999,7 @@ impl CasStore {
             let exact = r.get::<i64, _>("cache_hits_exact") as u64;
             let ast = r.get::<i64, _>("cache_hits_ast") as u64;
             let misses = r.get::<i64, _>("cache_misses") as u64;
+            let steps = r.get::<i64, _>("total_steps") as u64;
 
             total_runs = total_runs.saturating_add(runs);
             passed_runs = passed_runs.saturating_add(passed);
@@ -907,6 +1011,7 @@ impl CasStore {
             cache_hits_exact = cache_hits_exact.saturating_add(exact);
             cache_hits_ast = cache_hits_ast.saturating_add(ast);
             cache_misses = cache_misses.saturating_add(misses);
+            total_steps = total_steps.saturating_add(steps);
 
             let (repo_total_sessions, repo_converged) =
                 repo_sessions.get(&repo_name).copied().unwrap_or((0, 0));
@@ -949,6 +1054,30 @@ impl CasStore {
             })
             .collect();
 
+        let github_prs_by_repo = gh_pr_repo_rows
+            .into_iter()
+            .map(|r| GitHubPrRepoSummary {
+                repo: r.get("gh_repo"),
+                distinct_prs: r.get::<i64, _>("distinct_prs") as u64,
+            })
+            .collect();
+        let github_pr_runs = gh_pr_run_rows
+            .into_iter()
+            .map(|r| GitHubPrRunStateSummary {
+                repo: r.get("gh_repo"),
+                state: r.get("state"),
+                runs: r.get::<i64, _>("runs") as u64,
+            })
+            .collect();
+        let by_trigger = trigger_rows
+            .into_iter()
+            .map(|r| TriggerRunStateSummary {
+                trigger: r.get("trigger_kind"),
+                state: r.get("state"),
+                runs: r.get::<i64, _>("runs") as u64,
+            })
+            .collect();
+
         Ok(FinOpsSummary {
             total_runs,
             passed_runs,
@@ -965,8 +1094,12 @@ impl CasStore {
             cache_hits_exact,
             cache_hits_ast,
             cache_misses,
+            total_steps,
             by_repo,
             by_agent,
+            github_prs_by_repo,
+            github_pr_runs,
+            by_trigger,
         })
     }
 
@@ -3236,5 +3369,310 @@ mod tests {
             0
         );
         assert!(reopened.list_step_queue_entries().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue_233_finops_summary_aggregates_prs_triggers_and_reconciled_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        let mk_run = |id: &str,
+                      repo: &str,
+                      state: &str,
+                      session: Option<&str>,
+                      steps_json: &str,
+                      exact: u64,
+                      ast: u64,
+                      misses: u64| StoredRun {
+            run_id: id.into(),
+            repo_id: repo.into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: format!("sha256:{id}"),
+            state: state.into(),
+            patch_to_feedback_ms: 10,
+            policy_json: "{}".into(),
+            steps_json: steps_json.into(),
+            diagnostics_json: "[]".into(),
+            actor_id: "bot".into(),
+            actor_kind: "AGENT".into(),
+            session_id: session.map(ToString::to_string),
+            cache_hits_exact: exact,
+            cache_hits_ast: ast,
+            cache_misses: misses,
+            eval_verdicts_json: "[]".into(),
+            ..Default::default()
+        };
+
+        // Two runs on same PR (#10) + one on #11 + another repo + malformed PR sessions + non-terminal
+        for (run, created_at) in [
+            (
+                mk_run(
+                    "r-pr10-a",
+                    "fike/sumex",
+                    "FAILED",
+                    Some("gh-pr-fike/sumex#10"),
+                    "[{},{},{}]", // legacy steps_json > cache columns (3 vs 0)
+                    0,
+                    0,
+                    0,
+                ),
+                1000i64,
+            ),
+            (
+                mk_run(
+                    "r-pr10-b",
+                    "fike/sumex",
+                    "PASSED",
+                    Some("gh-pr-fike/sumex#10"),
+                    "[{}]", // cache columns > steps_json (4 vs 1)
+                    2,
+                    1,
+                    1,
+                ),
+                2000,
+            ),
+            (
+                mk_run(
+                    "r-pr11",
+                    "fike/sumex",
+                    "CANCELLED",
+                    Some("gh-pr-fike/sumex#11"),
+                    "not-json", // malformed steps_json safely treated as 0
+                    1,
+                    0,
+                    1,
+                ),
+                3000,
+            ),
+            (
+                mk_run(
+                    "r-pr-other-repo",
+                    "fike/eris",
+                    "PASSED",
+                    Some("gh-pr-fike/eris#5"),
+                    "[{},{}]",
+                    1,
+                    1,
+                    0,
+                ),
+                4000,
+            ),
+            (
+                mk_run(
+                    "r-pr-running",
+                    "fike/sumex",
+                    "RUNNING",
+                    Some("gh-pr-fike/sumex#99"),
+                    "[{},{},{},{}]",
+                    0,
+                    0,
+                    0,
+                ),
+                5000,
+            ),
+            (
+                mk_run(
+                    "r-branch",
+                    "fike/sumex",
+                    "PASSED",
+                    Some("gh-branch-fike/sumex@main"),
+                    "[{}]",
+                    0,
+                    0,
+                    1,
+                ),
+                6000,
+            ),
+            (
+                mk_run(
+                    "r-tag",
+                    "fike/sumex",
+                    "RUNNER_ERROR",
+                    Some("gh-tag-fike/sumex@v0.3.0"),
+                    "[]",
+                    0,
+                    0,
+                    0,
+                ),
+                7000,
+            ),
+            (
+                mk_run(
+                    "r-local",
+                    "fike/sumex",
+                    "PASSED",
+                    Some("   "),
+                    "[]",
+                    1,
+                    0,
+                    0,
+                ),
+                8000,
+            ),
+            (
+                mk_run(
+                    "r-local-null",
+                    "fike/sumex",
+                    "FAILED",
+                    None,
+                    "{\"not\":\"array\"}",
+                    0,
+                    1,
+                    0,
+                ),
+                9000,
+            ),
+            (
+                mk_run(
+                    "r-other-1",
+                    "fike/sumex",
+                    "PASSED",
+                    Some("gh-pr-#1"), // empty repo -> other_session
+                    "[]",
+                    0,
+                    0,
+                    0,
+                ),
+                10000,
+            ),
+            (
+                mk_run(
+                    "r-other-2",
+                    "fike/sumex",
+                    "PASSED",
+                    Some("gh-pr-fike/sumex#"), // empty PR number -> other_session
+                    "[]",
+                    0,
+                    0,
+                    0,
+                ),
+                11000,
+            ),
+            (
+                mk_run(
+                    "r-other-3",
+                    "fike/sumex",
+                    "PASSED",
+                    Some("custom-agent-session"),
+                    "[]",
+                    0,
+                    0,
+                    0,
+                ),
+                12000,
+            ),
+        ] {
+            cas.upsert_run(&run).await.unwrap();
+            sqlx::query("UPDATE runs SET created_at = ? WHERE run_id = ?")
+                .bind(created_at)
+                .bind(&run.run_id)
+                .execute(&cas.pool)
+                .await
+                .unwrap();
+        }
+
+        // Reopen to confirm persistence.
+        drop(cas);
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let all = cas.finops_summary(None, None).await.unwrap();
+        // total_steps: 3 + 4 + 2 + 2 + (skip RUNNING) + 1 + 0 + 1 + 1 + 0 + 0 + 0 = 14
+        assert_eq!(all.total_steps, 14);
+        assert_eq!(
+            all.github_prs_by_repo,
+            vec![
+                GitHubPrRepoSummary {
+                    repo: "fike/eris".into(),
+                    distinct_prs: 1,
+                },
+                GitHubPrRepoSummary {
+                    repo: "fike/sumex".into(),
+                    distinct_prs: 2,
+                },
+            ]
+        );
+        assert_eq!(
+            all.github_pr_runs,
+            vec![
+                GitHubPrRunStateSummary {
+                    repo: "fike/eris".into(),
+                    state: "PASSED".into(),
+                    runs: 1,
+                },
+                GitHubPrRunStateSummary {
+                    repo: "fike/sumex".into(),
+                    state: "CANCELLED".into(),
+                    runs: 1,
+                },
+                GitHubPrRunStateSummary {
+                    repo: "fike/sumex".into(),
+                    state: "FAILED".into(),
+                    runs: 1,
+                },
+                GitHubPrRunStateSummary {
+                    repo: "fike/sumex".into(),
+                    state: "PASSED".into(),
+                    runs: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            all.by_trigger,
+            vec![
+                TriggerRunStateSummary {
+                    trigger: "github_branch".into(),
+                    state: "PASSED".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "github_pr".into(),
+                    state: "CANCELLED".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "github_pr".into(),
+                    state: "FAILED".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "github_pr".into(),
+                    state: "PASSED".into(),
+                    runs: 2,
+                },
+                TriggerRunStateSummary {
+                    trigger: "github_tag".into(),
+                    state: "RUNNER_ERROR".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "local".into(),
+                    state: "FAILED".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "local".into(),
+                    state: "PASSED".into(),
+                    runs: 1,
+                },
+                TriggerRunStateSummary {
+                    trigger: "other_session".into(),
+                    state: "PASSED".into(),
+                    runs: 3,
+                },
+            ]
+        );
+
+        // Filters (`repo_id` and `since_unix_ms`) propagate consistently to all new aggregates.
+        let filtered = cas
+            .finops_summary(Some("fike/sumex"), Some(3000))
+            .await
+            .unwrap();
+        assert_eq!(
+            filtered.github_prs_by_repo,
+            vec![GitHubPrRepoSummary {
+                repo: "fike/sumex".into(),
+                distinct_prs: 1,
+            }]
+        );
+        assert_eq!(filtered.total_steps, 5); // 2 + 1 + 0 + 1 + 1
     }
 }

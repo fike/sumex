@@ -608,6 +608,7 @@ export default definePipeline({
         "proto/**/*.proto",
         "integrations/**/*",
         "sdks/typescript/src/**/*.ts",
+        "fuzz/corpus/**/*",
         "deploy/scripts/run-mutants.sh",
         "deploy/scripts/run-mutants-diff.sh",
       ],
