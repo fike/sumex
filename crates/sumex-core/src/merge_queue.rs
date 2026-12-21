@@ -198,9 +198,6 @@ impl SpeculativeMergeQueue {
                 return None;
             }
         }
-        if patches.len() > max_depth {
-            return None;
-        }
         let conflicting_paths: Vec<String> = conflicts.into_iter().collect();
         let has_path_conflict = !conflicting_paths.is_empty();
         let speculation_epoch = self.epochs.get(patch_id).copied().unwrap_or(0);
@@ -279,8 +276,7 @@ impl SpeculativeMergeQueue {
                         (
                             idx,
                             item.patch_id.clone(),
-                            item.status == QueueItemStatus::PassedWaitingHead
-                                && self.passed_ready.contains(&item.patch_id),
+                            item.status == QueueItemStatus::PassedWaitingHead,
                         )
                     })
                 })
@@ -562,7 +558,10 @@ mod tests {
         let _ = q4.plan_speculative_batches(4);
         q4.report_outcome("R2", true);
         assert!(q4.passed_ready.contains("R2"));
-        assert_eq!(q4.snapshot().0[1].status, QueueItemStatus::PassedWaitingHead);
+        assert_eq!(
+            q4.snapshot().0[1].status,
+            QueueItemStatus::PassedWaitingHead
+        );
         q4.report_outcome("R2", false);
         assert!(q4.passed_ready.is_empty());
         assert!(q4.speculation_epoch("R2").is_none());
@@ -654,8 +653,14 @@ mod tests {
         assert_eq!(stack_p3.speculation_epoch, 0);
 
         // Stale epoch is rejected on both pass and fail.
-        assert!(!q.report_outcome_for_epoch("P1", Some(e1 + 99), true).accepted);
-        assert!(!q.report_outcome_for_epoch("P1", Some(e1 + 99), false).accepted);
+        assert!(
+            !q.report_outcome_for_epoch("P1", Some(e1 + 99), true)
+                .accepted
+        );
+        assert!(
+            !q.report_outcome_for_epoch("P1", Some(e1 + 99), false)
+                .accepted
+        );
 
         // Out-of-order pass transitions P2 to PassedWaitingHead and rejects duplicate pass.
         let p2_report = q.report_outcome_for_epoch("P2", Some(e2), true);
@@ -697,7 +702,10 @@ mod tests {
 
         // Out-of-order P3 then head P2 cascades [P2, P3] cleanly in order.
         let p3_wait = q.report_outcome_for_epoch("P3", Some(e3_new), true);
-        assert_eq!(p3_wait.status_after, Some(QueueItemStatus::PassedWaitingHead));
+        assert_eq!(
+            p3_wait.status_after,
+            Some(QueueItemStatus::PassedWaitingHead)
+        );
         let p2_merge = q.report_outcome_for_epoch("P2", Some(e2_new), true);
         assert!(p2_merge.accepted);
         assert_eq!(p2_merge.status_after, Some(QueueItemStatus::Merged));

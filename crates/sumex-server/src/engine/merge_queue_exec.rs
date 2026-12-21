@@ -150,6 +150,10 @@ fn is_valid_owner_repo(repo: &str) -> bool {
     })
 }
 
+fn is_scrubbed_git_config_env(name: &str) -> bool {
+    name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
+}
+
 fn hermetic_git_cmd(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
@@ -177,7 +181,7 @@ fn hermetic_git_cmd(cwd: &Path) -> Command {
     }
     for (key, _) in std::env::vars_os() {
         if let Some(s) = key.to_str()
-            && (s.starts_with("GIT_CONFIG_KEY_") || s.starts_with("GIT_CONFIG_VALUE_"))
+            && is_scrubbed_git_config_env(s)
         {
             cmd.env_remove(key);
         }
@@ -538,6 +542,15 @@ fn risk_rank(risk: &RiskLevel) -> u8 {
     }
 }
 
+fn append_unified_diff(combined: &mut String, diff: &str) {
+    if !diff.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(diff);
+    }
+}
+
 /// Evaluates every layer individually AND evaluates the composed union of paths, diffs, and
 /// file deltas, returning the strictest decision, highest risk, max blast radius, and unioned violations.
 pub fn evaluate_combined_stack_policy(
@@ -555,7 +568,7 @@ pub fn evaluate_combined_stack_policy(
     let mut all_paths = BTreeSet::new();
     let mut combined_diff = String::new();
     let mut all_deltas = Vec::new();
-    let mut any_agent = false;
+    let any_agent = layers.iter().any(|l| l.is_agent);
 
     for layer in layers {
         let ev = policy.evaluate_patch(
@@ -564,39 +577,25 @@ pub fn evaluate_combined_stack_policy(
             layer.unified_diff,
             layer.file_deltas,
         );
-        if decision_rank(&ev.decision) > decision_rank(&worst_decision) {
-            worst_decision = ev.decision;
-        }
-        if risk_rank(&ev.risk_level) > risk_rank(&worst_risk) {
-            worst_risk = ev.risk_level;
-        }
+        worst_decision = std::cmp::max_by_key(worst_decision, ev.decision, decision_rank);
+        worst_risk = std::cmp::max_by_key(worst_risk, ev.risk_level, risk_rank);
         max_blast = max_blast.max(ev.blast_radius_score);
         for v in ev.violations {
             if seen_violations.insert(v.clone()) {
                 violations.push(v);
             }
         }
-        any_agent |= layer.is_agent;
         for p in layer.touched_paths {
             all_paths.insert(p.clone());
         }
-        if !layer.unified_diff.trim().is_empty() {
-            if !combined_diff.is_empty() && !combined_diff.ends_with('\n') {
-                combined_diff.push('\n');
-            }
-            combined_diff.push_str(layer.unified_diff);
-        }
+        append_unified_diff(&mut combined_diff, layer.unified_diff);
         all_deltas.extend(layer.file_deltas.iter().cloned());
     }
 
     let union_paths: Vec<String> = all_paths.into_iter().collect();
     let combined = policy.evaluate_patch(any_agent, &union_paths, &combined_diff, &all_deltas);
-    if decision_rank(&combined.decision) > decision_rank(&worst_decision) {
-        worst_decision = combined.decision;
-    }
-    if risk_rank(&combined.risk_level) > risk_rank(&worst_risk) {
-        worst_risk = combined.risk_level;
-    }
+    worst_decision = std::cmp::max_by_key(worst_decision, combined.decision, decision_rank);
+    worst_risk = std::cmp::max_by_key(worst_risk, combined.risk_level, risk_rank);
     max_blast = max_blast.max(combined.blast_radius_score);
     for v in combined.violations {
         if seen_violations.insert(v.clone()) {
@@ -830,6 +829,34 @@ mod tests {
         assert_eq!(GitHubMergeMethod::Merge.as_api_str(), "merge");
         assert_eq!(GitHubMergeMethod::Rebase.as_api_str(), "rebase");
 
+        assert!(is_valid_git_oid(&"a".repeat(40)));
+        assert!(is_valid_git_oid(&"b".repeat(64)));
+        for bad in [
+            "a".repeat(39),
+            "a".repeat(41),
+            "a".repeat(63),
+            "z".repeat(40),
+        ] {
+            assert!(!is_valid_git_oid(&bad), "expected reject for oid {bad:?}");
+        }
+
+        let mut joined = String::new();
+        append_unified_diff(&mut joined, "   \n");
+        assert_eq!(joined, "");
+        append_unified_diff(&mut joined, "line1");
+        assert_eq!(joined, "line1");
+        append_unified_diff(&mut joined, "line2\n");
+        assert_eq!(joined, "line1\nline2\n");
+        append_unified_diff(&mut joined, "line3");
+        assert_eq!(joined, "line1\nline2\nline3");
+        append_unified_diff(&mut joined, "\t ");
+        assert_eq!(joined, "line1\nline2\nline3");
+
+        assert!(is_scrubbed_git_config_env("GIT_CONFIG_KEY_0"));
+        assert!(is_scrubbed_git_config_env("GIT_CONFIG_VALUE_0"));
+        assert!(!is_scrubbed_git_config_env("PATH"));
+        assert!(!is_scrubbed_git_config_env("GIT_AUTHOR_NAME"));
+
         assert!(is_valid_target_branch("main"));
         assert!(is_valid_target_branch("release/v0.3"));
         for bad in [
@@ -907,6 +934,38 @@ mod tests {
         );
         assert_eq!(blocked.decision, PolicyDecision::Block);
         assert_eq!(blocked.risk_level, RiskLevel::High);
+
+        // Per-layer violation (missing tests on src/a.rs) must NOT be diluted by another layer adding tests.
+        let tdd_policy = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
+        let l1_src = vec!["src/a.rs".to_string()];
+        let l2_test = vec!["tests/b.rs".to_string()];
+        let per_layer_eval = evaluate_combined_stack_policy(
+            &tdd_policy,
+            &[
+                PolicyStackLayer {
+                    is_agent: true,
+                    touched_paths: &l1_src,
+                    unified_diff: "+pub fn a() -> u32 { 1 }\n",
+                    file_deltas: &[],
+                },
+                PolicyStackLayer {
+                    is_agent: true,
+                    touched_paths: &l2_test,
+                    unified_diff: "+#[test] fn t() { assert_eq!(1, 1); }\n",
+                    file_deltas: &[],
+                },
+            ],
+        );
+        assert_eq!(per_layer_eval.decision, PolicyDecision::HumanReviewRequired);
+        assert_eq!(per_layer_eval.risk_level, RiskLevel::Medium);
+        assert!(
+            per_layer_eval
+                .violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string())
+        );
     }
 
     #[tokio::test]
@@ -1002,10 +1061,12 @@ mod tests {
             seen_auth: Arc<Mutex<Option<String>>>,
             seen_body: Arc<Mutex<Option<serde_json::Value>>>,
             status: Arc<Mutex<StatusCode>>,
+            merged_flag: Arc<Mutex<bool>>,
         }
 
         let st = MockState {
             status: Arc::new(Mutex::new(StatusCode::OK)),
+            merged_flag: Arc::new(Mutex::new(true)),
             ..Default::default()
         };
         let app = Router::new()
@@ -1021,12 +1082,13 @@ mod tests {
                             .map(ToString::to_string);
                         *s.seen_body.lock().unwrap() = Some(body);
                         let code = *s.status.lock().unwrap();
+                        let merged = *s.merged_flag.lock().unwrap();
                         if code == StatusCode::OK {
                             (
                                 code,
                                 Json(serde_json::json!({
                                     "sha": "a".repeat(40),
-                                    "merged": true,
+                                    "merged": merged,
                                     "message": "Pull Request successfully merged"
                                 })),
                             )
@@ -1082,11 +1144,20 @@ mod tests {
         assert_eq!(body["sha"], head_sha);
         assert_eq!(body["merge_method"], "rebase");
 
+        *st.status.lock().unwrap() = StatusCode::OK;
+        *st.merged_flag.lock().unwrap() = false;
+        let not_merged = exec.execute_merge(&req).await;
+        assert_eq!(not_merged.status, MergeExecutionStatus::Failed);
+        assert!(not_merged.message.contains("did not confirm merge"));
+
+        *st.merged_flag.lock().unwrap() = true;
         *st.status.lock().unwrap() = StatusCode::CONFLICT;
         let conflict = exec.execute_merge(&req).await;
         assert_eq!(conflict.status, MergeExecutionStatus::Failed);
         assert!(conflict.message.contains("409"));
 
+        // Reset mock to 200 OK so client-side validation rejections are strictly proven.
+        *st.status.lock().unwrap() = StatusCode::OK;
         let bad_repo = exec
             .execute_merge(&MergeCommitRequest {
                 repo_id: "bad".into(),
@@ -1094,6 +1165,7 @@ mod tests {
             })
             .await;
         assert_eq!(bad_repo.status, MergeExecutionStatus::Failed);
+        assert!(bad_repo.message.contains("invalid GitHub repository slug"));
 
         let no_pr = exec
             .execute_merge(&MergeCommitRequest {
@@ -1102,6 +1174,16 @@ mod tests {
             })
             .await;
         assert_eq!(no_pr.status, MergeExecutionStatus::Failed);
+        assert!(no_pr.message.contains("missing pull request number"));
+
+        let zero_pr = exec
+            .execute_merge(&MergeCommitRequest {
+                pr_number: Some(0),
+                ..req.clone()
+            })
+            .await;
+        assert_eq!(zero_pr.status, MergeExecutionStatus::Failed);
+        assert!(zero_pr.message.contains("missing pull request number"));
 
         let bad_sha = exec
             .execute_merge(&MergeCommitRequest {
@@ -1110,8 +1192,96 @@ mod tests {
             })
             .await;
         assert_eq!(bad_sha.status, MergeExecutionStatus::Failed);
+        assert!(bad_sha.message.contains("missing or invalid PR head SHA"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_67_coordinator_tracks_entries_epochs_promoted_and_lane_heads() {
+        let coord = SpeculativeQueueCoordinator::new();
+        let lane = ("org/repo".to_string(), "base1".to_string());
+        let mk_meta = || MergeEntryMeta {
+            lane_key: lane.clone(),
+            apply_unified_diff: true,
+            is_agent: true,
+            base_repo: None,
+            touched_paths: vec!["src/a.rs".into()],
+            policy_files: vec![],
+            individual_policy: PolicyEngine::default().evaluate_patch(true, &[], "", &[]),
+            pr_number: Some(7),
+            head_sha: Some("a".repeat(40)),
+            epoch_cancel_tx: None,
+        };
+
+        coord.register_entry("P1".into(), mk_meta());
+        let meta = coord.entry_meta("P1").expect("entry_meta present");
+        assert_eq!(meta.pr_number, Some(7));
+        assert_eq!(meta.lane_key, lane);
+
+        let (tx1, rx1) = watch::channel(false);
+        coord.register_epoch_cancel("P1", 2, tx1);
+        coord.clear_epoch_cancel("P1", 1); // wrong epoch must NOT clear
+        coord.cancel_invalidated(&["P1".into()]);
+        assert!(*rx1.borrow(), "wrong epoch clear must keep cancel channel");
+
+        let (tx2, rx2) = watch::channel(false);
+        coord.register_epoch_cancel("P1", 3, tx2);
+        coord.clear_epoch_cancel("P1", 3); // matching epoch MUST clear
+        coord.cancel_invalidated(&["P1".into()]);
+        assert!(!*rx2.borrow(), "matching epoch clear must detach channel");
+
+        assert!(coord.take_entry("P1").is_some());
+        assert!(coord.entry_meta("P1").is_none());
+
+        let mk_layer = |id: &str| PromotedLayer {
+            patch_id: id.into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            apply_unified_diff: false,
+            is_agent: false,
+            touched_paths: vec![],
+            policy_files: vec![],
+        };
+        let many: Vec<PromotedLayer> = (0..(MAX_PROMOTED_LAYERS_PER_LANE + 2))
+            .map(|i| mk_layer(&format!("L{i}")))
+            .collect();
+        coord.record_promoted_layers(&lane, many, true);
+        let kept = coord.promoted_layers(&lane);
+        assert_eq!(kept.len(), MAX_PROMOTED_LAYERS_PER_LANE);
+        assert_eq!(kept[0].patch_id, "L2");
+
+        coord.set_lane_head_oid(&lane, Some("b".repeat(40)), true);
+        assert_eq!(
+            coord.lane_head_oid(&lane).as_deref(),
+            Some("b".repeat(40).as_str())
+        );
+
+        coord.clear_lane_if_empty(&lane, true);
+        assert_eq!(
+            coord.promoted_layers(&lane).len(),
+            MAX_PROMOTED_LAYERS_PER_LANE
+        );
+        assert!(coord.lane_head_oid(&lane).is_some());
+
+        coord.clear_lane_if_empty(&lane, false);
+        assert!(coord.promoted_layers(&lane).is_empty());
+        assert!(coord.lane_head_oid(&lane).is_none());
+
+        coord.record_promoted_layers(&lane, vec![mk_layer("X")], true);
+        coord.record_promoted_layers(&lane, vec![mk_layer("Y")], false);
+        assert!(coord.promoted_layers(&lane).is_empty());
+
+        coord.set_lane_head_oid(&lane, Some("c".repeat(40)), true);
+        coord.set_lane_head_oid(&lane, Some("d".repeat(40)), false);
+        assert!(coord.lane_head_oid(&lane).is_none());
+
+        let n = coord.notify.clone();
+        let fut = n.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        coord.notify_waiters();
+        with_timeout("coordinator_notify_waiters", fut).await;
     }
 
     type StepHookFut = std::pin::Pin<Box<dyn std::future::Future<Output = i32> + Send>>;
@@ -1230,10 +1400,14 @@ mod tests {
         (eng, audit_path)
     }
 
-    async fn wait_notify(n: &Notify, label: &str) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), n.notified())
+    async fn with_timeout<T>(label: &str, fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(5), fut)
             .await
-            .unwrap_or_else(|_| panic!("timed out waiting for '{label}'"));
+            .unwrap_or_else(|_| panic!("timed out waiting for '{label}'"))
+    }
+
+    async fn wait_notify(n: &Notify, label: &str) {
+        with_timeout(label, n.notified()).await;
     }
 
     fn mk_upsert(path: &str, body: &str) -> FileDelta {
@@ -1280,7 +1454,7 @@ mod tests {
         });
 
         let data_dir = dir.path().join("data");
-        let (eng, _) = mk_engine(
+        let (eng, audit_path) = mk_engine(
             dir.path(),
             &data_dir,
             runner,
@@ -1301,14 +1475,16 @@ mod tests {
         });
         wait_notify(&p1_started, "p1_started").await;
 
-        let res2 = eng
-            .execute_patch_with_events_and_id(
+        let res2 = with_timeout(
+            "res2_cascade",
+            eng.execute_patch_with_events_and_id(
                 mk_submission(&repo, &base_oid, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
                 None,
                 Some("P2".into()),
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(res2.state, "PASSED");
         assert!(p2_saw_both.load(std::sync::atomic::Ordering::Acquire));
 
@@ -1323,7 +1499,7 @@ mod tests {
         );
 
         p1_release.notify_one();
-        let res1 = h1.await.unwrap().unwrap();
+        let res1 = with_timeout("h1_cascade", h1).await.unwrap().unwrap();
         assert_eq!(res1.state, "PASSED");
         assert_ne!(res1.virtual_tree_hash, res2.virtual_tree_hash);
 
@@ -1331,6 +1507,13 @@ mod tests {
         assert!(active_end.is_empty());
         assert_eq!(merged_end, vec!["P1", "P2"]);
         assert!(rejected_end.is_empty());
+        assert!(eng.subscribe_events("P1").await.is_none());
+        assert!(eng.subscribe_events("P2").await.is_none());
+        assert!(
+            !std::fs::read_to_string(&audit_path)
+                .unwrap()
+                .contains("MERGE_DISABLED")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1445,10 +1628,10 @@ mod tests {
         assert!(p3_saw_p1_p2_p3.load(std::sync::atomic::Ordering::Acquire));
 
         p2_release.notify_one();
-        let res2 = h2.await.unwrap().unwrap();
+        let res2 = with_timeout("h2_mid_fail", h2).await.unwrap().unwrap();
         assert_eq!(res2.state, "FAILED");
 
-        let res3 = h3.await.unwrap().unwrap();
+        let res3 = with_timeout("h3_respec", h3).await.unwrap().unwrap();
         assert_eq!(res3.state, "PASSED");
         assert!(
             p3_respec_ok.load(std::sync::atomic::Ordering::Acquire),
@@ -1456,7 +1639,7 @@ mod tests {
         );
 
         p1_release.notify_one();
-        let res1 = h1.await.unwrap().unwrap();
+        let res1 = with_timeout("h1_mid_fail", h1).await.unwrap().unwrap();
         assert_eq!(res1.state, "PASSED");
 
         let (active, merged, rejected) = eng.merge_queue.lock().unwrap().snapshot();
@@ -1561,8 +1744,14 @@ mod tests {
             "conflicting S2 must serialize until S1 resolves"
         );
         p1_release.notify_one();
-        assert_eq!(h1.await.unwrap().unwrap().state, "PASSED");
-        assert_eq!(h2.await.unwrap().unwrap().state, "PASSED");
+        assert_eq!(
+            with_timeout("s1_done", h1).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        assert_eq!(
+            with_timeout("s2_done", h2).await.unwrap().unwrap().state,
+            "PASSED"
+        );
         assert!(p2_saw_p1_done.load(std::sync::atomic::Ordering::Acquire));
 
         // Textual StackConflict at lane head rejects C2 cleanly after C1 merges.
@@ -1617,8 +1806,11 @@ mod tests {
         };
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         c1_release.notify_one();
-        assert_eq!(hc1.await.unwrap().unwrap().state, "PASSED");
-        let c2_err = hc2
+        assert_eq!(
+            with_timeout("c1_done", hc1).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        let c2_err = with_timeout("c2_conflict", hc2)
             .await
             .unwrap()
             .expect_err("textual conflict must reject C2");
@@ -1685,29 +1877,36 @@ mod tests {
             })
         };
         wait_notify(&p1_started, "h1_started").await;
+        let res_h2 = with_timeout(
+            "h2_hold",
+            eng_hold.execute_patch_with_events_and_id(
+                mk_submission(
+                    &repo_hold,
+                    &base_hold,
+                    "a2",
+                    "",
+                    vec![
+                        mk_upsert("security/f3.txt", "3\n"),
+                        mk_upsert("f4.txt", "4\n"),
+                    ],
+                ),
+                None,
+                Some("H2".into()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_h2.state, "PASSED");
+        assert_eq!(res_h2.policy.decision, PolicyDecision::HumanReviewRequired);
+        p1_release.notify_one();
         assert_eq!(
-            eng_hold
-                .execute_patch_with_events_and_id(
-                    mk_submission(
-                        &repo_hold,
-                        &base_hold,
-                        "a2",
-                        "",
-                        vec![
-                            mk_upsert("security/f3.txt", "3\n"),
-                            mk_upsert("f4.txt", "4\n"),
-                        ],
-                    ),
-                    None,
-                    Some("H2".into()),
-                )
+            with_timeout("h1_hold_done", h1)
                 .await
+                .unwrap()
                 .unwrap()
                 .state,
             "PASSED"
         );
-        p1_release.notify_one();
-        assert_eq!(h1.await.unwrap().unwrap().state, "PASSED");
         assert_eq!(
             run_git(&repo_hold, &["rev-parse", "refs/heads/main"]),
             base_hold
@@ -1760,8 +1959,9 @@ mod tests {
         };
         wait_notify(&ok1_started, "g1_started").await;
         assert_eq!(
-            eng_ok
-                .execute_patch_with_events_and_id(
+            with_timeout(
+                "g2_commit",
+                eng_ok.execute_patch_with_events_and_id(
                     mk_submission(
                         &repo_ok,
                         &base_ok,
@@ -1771,14 +1971,22 @@ mod tests {
                     ),
                     None,
                     Some("G2".into()),
-                )
+                ),
+            )
+            .await
+            .unwrap()
+            .state,
+            "PASSED"
+        );
+        ok1_release.notify_one();
+        assert_eq!(
+            with_timeout("g1_commit_done", g1)
                 .await
+                .unwrap()
                 .unwrap()
                 .state,
             "PASSED"
         );
-        ok1_release.notify_one();
-        assert_eq!(g1.await.unwrap().unwrap().state, "PASSED");
 
         let new_head = run_git(&repo_ok, &["rev-parse", "refs/heads/main"]);
         assert_ne!(new_head, base_ok);
@@ -1792,5 +2000,98 @@ mod tests {
         );
         let audit_ok_text = std::fs::read_to_string(&audit_ok).unwrap();
         assert_eq!(audit_ok_text.matches("AUTO_MERGED").count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue_67_depth_one_waits_for_slot_and_promotes_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+
+        let d1_started = Arc::new(Notify::new());
+        let d1_release = Arc::new(Notify::new());
+        let d2_started_early = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d1_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let d1_s = d1_started.clone();
+        let d1_r = d1_release.clone();
+        let d2_early = d2_started_early.clone();
+        let d1_d = d1_done.clone();
+
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let is_d1 = ws.join("d1.txt").exists() && !ws.join("d2.txt").exists();
+                let d1_s = d1_s.clone();
+                let d1_r = d1_r.clone();
+                let d2_early = d2_early.clone();
+                let d1_d = d1_d.clone();
+                Box::pin(async move {
+                    if is_d1 {
+                        d1_s.notify_one();
+                        d1_r.notified().await;
+                        d1_d.store(true, std::sync::atomic::Ordering::Release);
+                    } else if !d1_d.load(std::sync::atomic::Ordering::Acquire) {
+                        d2_early.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    0
+                })
+            }),
+        });
+        let cfg = MergeQueueConfig {
+            max_speculative_depth: 1,
+            ..Default::default()
+        };
+        let (eng, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data"),
+            runner,
+            cfg,
+            Arc::new(NoopMergeExecutor),
+        );
+
+        let h1 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a1", "", vec![mk_upsert("d1.txt", "1\n")]),
+                    None,
+                    Some("D1".into()),
+                )
+                .await
+            })
+        };
+        wait_notify(&d1_started, "d1_started").await;
+
+        let h2 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a2", "", vec![mk_upsert("d2.txt", "2\n")]),
+                    None,
+                    Some("D2".into()),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !d2_started_early.load(std::sync::atomic::Ordering::Acquire),
+            "depth=1 must hold D2 until D1 completes"
+        );
+        d1_release.notify_one();
+        assert_eq!(
+            with_timeout("d1_done", h1).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        assert_eq!(
+            with_timeout("d2_done", h2).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        let (rem, merged, rejected) = eng.merge_queue.lock().unwrap().snapshot();
+        assert!(rem.is_empty());
+        assert_eq!(merged, vec!["D1", "D2"]);
+        assert!(rejected.is_empty());
     }
 }

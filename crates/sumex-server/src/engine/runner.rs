@@ -256,12 +256,9 @@ impl SumexEngine {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let report = mq.report_outcome_for_epoch(&self.run_id, None, false);
-                        let has_more = lane_key.as_ref().is_some_and(|(r, b)| {
-                            mq.snapshot()
-                                .0
-                                .iter()
-                                .any(|p| p.repo_id == *r && p.base_commit == *b)
-                        });
+                        let has_more = lane_key
+                            .as_ref()
+                            .is_some_and(|lk| lane_has_pending_entries(&mq, lk));
                         (report.invalidated_patch_ids, has_more)
                     };
                     if let Some(lk) = lane_key {
@@ -462,10 +459,9 @@ impl SumexEngine {
 
         let mut initial_ws_opt = Some(initial_ws);
         let mut ext_cancel_rx = options.cancel_rx.clone();
-        let mut attempt: u64 = 0;
+        let mut respec_retries: usize = 0;
 
         loop {
-            attempt = attempt.saturating_add(1);
             let notified = self.merge_coordinator.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -495,7 +491,7 @@ impl SumexEngine {
                 return Err(err);
             }
 
-            let max_depth = self.merge_queue_config.effective_depth();
+            let max_depth = self.merge_queue_config.effective_depth().max(1);
             let stack_opt = {
                 let mut mq = self
                     .merge_queue
@@ -506,6 +502,19 @@ impl SumexEngine {
             };
 
             let Some(stack) = stack_opt else {
+                let in_queue = {
+                    let mq = self
+                        .merge_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue_contains_patch(&mq, &run_id)
+                };
+                if !in_queue {
+                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                    return Err(anyhow::anyhow!(
+                        "speculative merge queue entry '{run_id}' disappeared before completion"
+                    ));
+                }
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut ext_cancel_rx) => {
@@ -536,7 +545,7 @@ impl SumexEngine {
                 }
             };
 
-            if stack.has_path_conflict && stack.patches.len() > 1 {
+            if stack.has_path_conflict {
                 tokio::select! {
                     biased;
                     () = wait_for_shutdown(&mut ext_cancel_rx) => {
@@ -588,8 +597,6 @@ impl SumexEngine {
             }
 
             let active_ws = if total_layers == 1
-                && promoted.is_empty()
-                && attempt == 1
                 && let Some(reused) = initial_ws_opt.take()
             {
                 reused
@@ -618,7 +625,7 @@ impl SumexEngine {
                 ) {
                     Ok(ws) => ws,
                     Err(PatchError::StackConflict { patch_id, reason }) => {
-                        if stack.patches.len() > 1 {
+                        if should_wait_after_stack_conflict(stack.patches.len()) {
                             tokio::select! {
                                 biased;
                                 () = wait_for_shutdown(&mut ext_cancel_rx) => {
@@ -666,7 +673,7 @@ impl SumexEngine {
             };
 
             // Re-evaluate combined PolicyEngine across all layers in this speculative stack.
-            let mut policy_eval = if total_layers == 1 && promoted.is_empty() {
+            let policy_eval = if total_layers == 1 {
                 individual_policy.clone()
             } else {
                 let mut policy_layers: Vec<PolicyStackLayer<'_>> = Vec::with_capacity(total_layers);
@@ -688,14 +695,12 @@ impl SumexEngine {
                         file_deltas: layer_deltas,
                     });
                 }
-                let mut combined = evaluate_combined_stack_policy(&self.policy, &policy_layers);
-                if options.force_high_risk_isolation {
-                    combined.risk_level = sumex_policy::RiskLevel::High;
-                    if combined.decision == PolicyDecision::AutoMerge {
-                        combined.decision = individual_policy.decision.clone();
-                    }
-                }
-                combined
+                let combined = evaluate_combined_stack_policy(&self.policy, &policy_layers);
+                preserve_individual_policy_floor(
+                    combined,
+                    &individual_policy,
+                    options.force_high_risk_isolation,
+                )
             };
             if policy_eval.decision == PolicyDecision::Block {
                 self.reject_and_cleanup_queue_entry(&run_id, &lane_key, Some(epoch), queued_in_mq);
@@ -716,12 +721,6 @@ impl SumexEngine {
                         best_effort: false,
                     })
                     .await;
-            }
-            // Never weaken an individual HumanReviewRequired verdict during stacking.
-            if individual_policy.decision == PolicyDecision::HumanReviewRequired
-                && policy_eval.decision == PolicyDecision::AutoMerge
-            {
-                policy_eval.decision = PolicyDecision::HumanReviewRequired;
             }
 
             emit_run_event(
@@ -751,6 +750,14 @@ impl SumexEngine {
             };
             if !epoch_still_valid {
                 self.merge_coordinator.clear_epoch_cancel(&run_id, epoch);
+                respec_retries = respec_retries.saturating_add(1);
+                if exceeded_respec_retries(respec_retries) {
+                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                    drop(active_ws);
+                    return Err(anyhow::anyhow!(
+                        "speculative merge queue exceeded max re-speculation retries ({MAX_SPECULATION_RETRIES})"
+                    ));
+                }
                 continue;
             }
 
@@ -793,11 +800,24 @@ impl SumexEngine {
                 Ok(out) => out,
                 Err(wave_err) => {
                     let ext_cancelled = ext_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
-                    if is_run_cancelled_error(&wave_err.err)
-                        && was_respec_invalidation.load(Ordering::Acquire)
-                        && !ext_cancelled
-                    {
+                    if should_retry_after_wave_error(
+                        is_run_cancelled_error(&wave_err.err),
+                        was_respec_invalidation.load(Ordering::Acquire),
+                        ext_cancelled,
+                    ) {
                         drop(active_ws);
+                        respec_retries = respec_retries.saturating_add(1);
+                        if exceeded_respec_retries(respec_retries) {
+                            self.reject_and_cleanup_queue_entry(
+                                &run_id,
+                                &lane_key,
+                                None,
+                                queued_in_mq,
+                            );
+                            return Err(anyhow::anyhow!(
+                                "speculative merge queue exceeded max re-speculation retries ({MAX_SPECULATION_RETRIES})"
+                            ));
+                        }
                         continue;
                     }
                     let expected = if ext_cancelled { None } else { Some(epoch) };
@@ -836,15 +856,18 @@ impl SumexEngine {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let report = mq.report_outcome_for_epoch(&run_id, Some(epoch), passed);
-                let has_more = mq
-                    .snapshot()
-                    .0
-                    .iter()
-                    .any(|p| p.repo_id == lane_key.0 && p.base_commit == lane_key.1);
+                let has_more = lane_has_pending_entries(&mq, &lane_key);
                 (report, has_more)
             };
             if !report.accepted {
                 drop(active_ws);
+                respec_retries = respec_retries.saturating_add(1);
+                if exceeded_respec_retries(respec_retries) {
+                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                    return Err(anyhow::anyhow!(
+                        "speculative merge queue exceeded max re-speculation retries ({MAX_SPECULATION_RETRIES})"
+                    ));
+                }
                 continue;
             }
             *queued_in_mq = false;
@@ -980,11 +1003,7 @@ impl SumexEngine {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let report = mq.report_outcome_for_epoch(run_id, expected_epoch, false);
-            let has_more = mq
-                .snapshot()
-                .0
-                .iter()
-                .any(|p| p.repo_id == lane_key.0 && p.base_commit == lane_key.1);
+            let has_more = lane_has_pending_entries(&mq, lane_key);
             (report, has_more)
         };
         let _ = self.merge_coordinator.take_entry(run_id);
@@ -1025,23 +1044,10 @@ impl SumexEngine {
         let mut advanced_oid: Option<String> = None;
 
         for (patch, meta) in promoted {
-            let receipt = if meta.individual_policy.decision == PolicyDecision::Block
-                || combined_policy.decision == PolicyDecision::Block
+            let receipt = if let Some(gated) =
+                merge_gate_receipt(&meta.individual_policy.decision, &combined_policy.decision)
             {
-                super::merge_queue_exec::MergeExecutionReceipt {
-                    status: MergeExecutionStatus::Blocked,
-                    commit_oid: None,
-                    message: "auto-merge blocked by combined policy evaluation".to_string(),
-                }
-            } else if meta.individual_policy.decision != PolicyDecision::AutoMerge
-                || combined_policy.decision != PolicyDecision::AutoMerge
-            {
-                super::merge_queue_exec::MergeExecutionReceipt {
-                    status: MergeExecutionStatus::HeldForReview,
-                    commit_oid: None,
-                    message: "auto-merge held for human review after combined policy evaluation"
-                        .to_string(),
-                }
+                gated
             } else {
                 let req = MergeCommitRequest {
                     patch_id: patch.patch_id.clone(),
@@ -1219,11 +1225,7 @@ impl SumexEngine {
                 &steps,
             )
             .await;
-        let provenance_cas_hash = if best_effort {
-            prov_res.unwrap_or_default()
-        } else {
-            prov_res?
-        };
+        let provenance_cas_hash = apply_best_effort(best_effort, prov_res)?.unwrap_or_default();
         let result = RunResult {
             run_id: run_id.to_string(),
             repo_id: sub.repo_id.clone(),
@@ -1238,9 +1240,7 @@ impl SumexEngine {
             provenance_cas_hash: provenance_cas_hash.clone(),
         };
         let persist_res = self.record_and_persist_run(&result, &sub.actor, dag).await;
-        if !best_effort {
-            persist_res?;
-        }
+        let _ = apply_best_effort(best_effort, persist_res)?;
         emit_run_event(tx, observer, run_result_to_completed_event(&result));
         if matches!(final_state, "PASSED" | "FAILED") {
             info!(
@@ -2322,5 +2322,261 @@ impl SumexEngine {
             "no base repo directory found; running purely from extra_files"
         );
         None
+    }
+}
+
+fn apply_best_effort<T>(best_effort: bool, res: Result<T>) -> Result<Option<T>> {
+    if best_effort {
+        Ok(res.ok())
+    } else {
+        res.map(Some)
+    }
+}
+
+fn queue_contains_patch(mq: &sumex_core::SpeculativeMergeQueue, patch_id: &str) -> bool {
+    mq.snapshot().0.iter().any(|p| p.patch_id == patch_id)
+}
+
+fn lane_has_pending_entries(
+    mq: &sumex_core::SpeculativeMergeQueue,
+    lane_key: &(String, String),
+) -> bool {
+    mq.snapshot()
+        .0
+        .iter()
+        .any(|p| p.repo_id == lane_key.0 && p.base_commit == lane_key.1)
+}
+
+const MAX_SPECULATION_RETRIES: usize = 16;
+
+fn exceeded_respec_retries(retries: usize) -> bool {
+    retries >= MAX_SPECULATION_RETRIES
+}
+
+fn should_wait_after_stack_conflict(stack_len: usize) -> bool {
+    stack_len > 1
+}
+
+fn preserve_individual_policy_floor(
+    mut combined: PolicyEvaluation,
+    individual: &PolicyEvaluation,
+    force_high_risk_isolation: bool,
+) -> PolicyEvaluation {
+    if force_high_risk_isolation {
+        combined.risk_level = sumex_policy::RiskLevel::High;
+    }
+    if individual.decision == PolicyDecision::HumanReviewRequired
+        && combined.decision == PolicyDecision::AutoMerge
+    {
+        combined.decision = PolicyDecision::HumanReviewRequired;
+    }
+    combined
+}
+
+fn should_retry_after_wave_error(
+    is_cancelled: bool,
+    was_respec: bool,
+    ext_cancelled: bool,
+) -> bool {
+    is_cancelled && was_respec && !ext_cancelled
+}
+
+fn merge_gate_receipt(
+    individual: &PolicyDecision,
+    combined: &PolicyDecision,
+) -> Option<super::merge_queue_exec::MergeExecutionReceipt> {
+    if *individual == PolicyDecision::Block || *combined == PolicyDecision::Block {
+        Some(super::merge_queue_exec::MergeExecutionReceipt {
+            status: MergeExecutionStatus::Blocked,
+            commit_oid: None,
+            message: "auto-merge blocked by combined policy evaluation".to_string(),
+        })
+    } else if *individual != PolicyDecision::AutoMerge || *combined != PolicyDecision::AutoMerge {
+        Some(super::merge_queue_exec::MergeExecutionReceipt {
+            status: MergeExecutionStatus::HeldForReview,
+            commit_oid: None,
+            message: "auto-merge held for human review after combined policy evaluation"
+                .to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod merge_queue_runner_tests {
+    use super::*;
+    use sumex_core::{QueuedPatch, SpeculativeMergeQueue};
+
+    fn dummy_patch(id: &str, repo: &str, base: &str) -> QueuedPatch {
+        QueuedPatch {
+            patch_id: id.to_string(),
+            repo_id: repo.to_string(),
+            base_commit: base.to_string(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            touched_paths: vec![],
+            status: sumex_core::QueueItemStatus::Pending,
+        }
+    }
+
+    #[test]
+    fn issue_67_runner_helper_predicates_and_policy_gates() {
+        let mut mq = SpeculativeMergeQueue::new();
+        assert!(!queue_contains_patch(&mq, "P1"));
+        let lane = ("org/repo".to_string(), "base1".to_string());
+        assert!(!lane_has_pending_entries(&mq, &lane));
+        mq.enqueue(dummy_patch("P1", "org/other", "base1"));
+        assert!(!queue_contains_patch(&mq, "P2"));
+        assert!(queue_contains_patch(&mq, "P1"));
+        assert!(!lane_has_pending_entries(&mq, &lane));
+        mq.enqueue(dummy_patch("P2", "org/repo", "base2"));
+        assert!(!lane_has_pending_entries(&mq, &lane));
+        mq.enqueue(dummy_patch("P3", "org/repo", "base1"));
+        assert!(lane_has_pending_entries(&mq, &lane));
+
+        assert!(!exceeded_respec_retries(0));
+        assert!(!exceeded_respec_retries(MAX_SPECULATION_RETRIES - 1));
+        assert!(exceeded_respec_retries(MAX_SPECULATION_RETRIES));
+        assert!(exceeded_respec_retries(MAX_SPECULATION_RETRIES + 1));
+
+        assert!(!should_wait_after_stack_conflict(0));
+        assert!(!should_wait_after_stack_conflict(1));
+        assert!(should_wait_after_stack_conflict(2));
+
+        let mk_eval = |risk: sumex_policy::RiskLevel, decision: PolicyDecision| PolicyEvaluation {
+            risk_level: risk,
+            decision,
+            violations: vec![],
+            blast_radius_score: 0.0,
+        };
+        let floored = preserve_individual_policy_floor(
+            mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(
+                sumex_policy::RiskLevel::Medium,
+                PolicyDecision::HumanReviewRequired,
+            ),
+            true,
+        );
+        assert_eq!(floored.risk_level, sumex_policy::RiskLevel::High);
+        assert_eq!(floored.decision, PolicyDecision::HumanReviewRequired);
+
+        let keep_auto = preserve_individual_policy_floor(
+            mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            false,
+        );
+        assert_eq!(keep_auto.risk_level, sumex_policy::RiskLevel::Low);
+        assert_eq!(keep_auto.decision, PolicyDecision::AutoMerge);
+
+        let keep_block = preserve_individual_policy_floor(
+            mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block),
+            &mk_eval(
+                sumex_policy::RiskLevel::Medium,
+                PolicyDecision::HumanReviewRequired,
+            ),
+            false,
+        );
+        assert_eq!(keep_block.decision, PolicyDecision::Block);
+
+        assert!(should_retry_after_wave_error(true, true, false));
+        assert!(!should_retry_after_wave_error(false, true, false));
+        assert!(!should_retry_after_wave_error(true, false, false));
+        assert!(!should_retry_after_wave_error(true, true, true));
+
+        assert_eq!(
+            merge_gate_receipt(&PolicyDecision::Block, &PolicyDecision::AutoMerge)
+                .unwrap()
+                .status,
+            MergeExecutionStatus::Blocked
+        );
+        assert_eq!(
+            merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::Block)
+                .unwrap()
+                .status,
+            MergeExecutionStatus::Blocked
+        );
+        assert_eq!(
+            merge_gate_receipt(
+                &PolicyDecision::HumanReviewRequired,
+                &PolicyDecision::AutoMerge
+            )
+            .unwrap()
+            .status,
+            MergeExecutionStatus::HeldForReview
+        );
+        assert_eq!(
+            merge_gate_receipt(
+                &PolicyDecision::AutoMerge,
+                &PolicyDecision::HumanReviewRequired
+            )
+            .unwrap()
+            .status,
+            MergeExecutionStatus::HeldForReview
+        );
+        assert!(
+            merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::AutoMerge).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_67_reject_cleanup_idempotency_and_finalize_best_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let eng = SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            Some(dir.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+
+        let lane = ("org/repo".to_string(), "base1".to_string());
+        eng.merge_queue
+            .lock()
+            .unwrap()
+            .enqueue(dummy_patch("Q1", &lane.0, &lane.1));
+        eng.merge_coordinator.register_entry(
+            "Q1".into(),
+            MergeEntryMeta {
+                lane_key: lane.clone(),
+                apply_unified_diff: false,
+                is_agent: false,
+                base_repo: None,
+                touched_paths: vec![],
+                policy_files: vec![],
+                individual_policy: eng.policy.evaluate_patch(false, &[], "", &[]),
+                pr_number: None,
+                head_sha: None,
+                epoch_cancel_tx: None,
+            },
+        );
+        let mut not_queued = false;
+        eng.reject_and_cleanup_queue_entry("Q1", &lane, None, &mut not_queued);
+        assert!(!not_queued);
+        assert!(eng.merge_coordinator.entry_meta("Q1").is_some());
+        assert_eq!(eng.merge_queue.lock().unwrap().snapshot().0.len(), 1);
+
+        let mut queued = true;
+        eng.reject_and_cleanup_queue_entry("Q1", &lane, None, &mut queued);
+        assert!(!queued);
+        assert!(eng.merge_coordinator.entry_meta("Q1").is_none());
+        let (rem, _, rejected) = eng.merge_queue.lock().unwrap().snapshot();
+        assert!(rem.is_empty());
+        assert_eq!(rejected, vec!["Q1"]);
+
+        // apply_best_effort swallows errors only when best_effort is true.
+        assert_eq!(apply_best_effort(false, Ok(42)).unwrap(), Some(42));
+        assert!(apply_best_effort::<i32>(false, Err(anyhow::anyhow!("boom"))).is_err());
+        assert_eq!(apply_best_effort(true, Ok(42)).unwrap(), Some(42));
+        assert_eq!(
+            apply_best_effort::<i32>(true, Err(anyhow::anyhow!("boom"))).unwrap(),
+            None
+        );
     }
 }
