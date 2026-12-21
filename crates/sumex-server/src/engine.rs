@@ -2754,6 +2754,17 @@ export default definePipeline({
         let cas2 = CasStore::open(&cas_dir).await.unwrap();
         let eng2 = mk_engine(cas2);
         eng2.seed_metrics_from_cas().await.unwrap();
+        let seeded_only = eng2
+            .metrics
+            .render_prometheus(&sumex_core::FinOpsSummary::default());
+        assert!(
+            seeded_only.contains("sumex_steps_executed_total 2"),
+            "seed_metrics_from_cas must populate in-memory step counter before new runs:\n{seeded_only}"
+        );
+        assert!(
+            seeded_only.contains("sumex_runs_total{state=\"PASSED\"} 2"),
+            "seed_metrics_from_cas must populate in-memory run counter before new runs:\n{seeded_only}"
+        );
         assert_eq!(
             run_sub(eng2.clone(), "gh-pr-fike/sumex#13")
                 .await
