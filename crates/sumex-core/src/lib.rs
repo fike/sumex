@@ -10,6 +10,7 @@ pub mod patch;
 pub use ast::registry::{
     AstRegistryError, CompiledLanguagePack, EnclosingSymbol, LanguagePackRegistry,
     LanguagePackSource, MAX_SCM_FILE_BYTES, TestIntegrityCounts, count_test_integrity,
+    count_test_integrity_strict, count_test_integrity_strict_with_pack,
     count_test_integrity_with_pack, find_enclosing_symbol, find_enclosing_symbol_with_pack,
     load_pack_sources_from_dir,
 };

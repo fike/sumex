@@ -1505,11 +1505,24 @@ mod tests {
         assert!(def_policy.block_pipeline_edits_by_agent);
         assert!(def_policy.detect_reward_hacking);
         assert!(def_policy.block_secrets);
-        assert!(
-            def_policy
-                .sensitive_path_prefixes
-                .contains(&".sumex/".into())
-        );
+        for expected in [
+            ".sumex/",
+            "Cargo.toml",
+            "package.json",
+            "go.mod",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "pyproject.toml",
+            "Dockerfile",
+        ] {
+            assert!(
+                def_policy
+                    .sensitive_path_prefixes
+                    .contains(&expected.into()),
+                "missing default sensitive prefix {expected}"
+            );
+        }
         assert!(defaults.github_bot_actors.is_empty());
         assert_eq!(defaults.gc_min_blob_age_secs, 300);
         assert_eq!(defaults.gc_runs_max_age_secs, 2_592_000);

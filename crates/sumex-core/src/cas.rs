@@ -2882,9 +2882,9 @@ mod tests {
 
         // runs_max_age_secs prunes old terminal runs while keeping old QUEUED/RUNNING and fresh runs.
         for (id, state, age_ms) in [
-            ("old-passed", "PASSED", 10_000i64),
-            ("old-queued", "QUEUED", 10_000i64),
-            ("old-running", "RUNNING", 10_000i64),
+            ("old-passed", "PASSED", 7_200_000i64),
+            ("old-queued", "QUEUED", 7_200_000i64),
+            ("old-running", "RUNNING", 7_200_000i64),
         ] {
             cas.upsert_run(&StoredRun {
                 run_id: id.into(),
@@ -2922,7 +2922,7 @@ mod tests {
             .gc_with_options(GcOptions {
                 max_age_secs: 3600,
                 min_blob_age_secs: 60,
-                runs_max_age_secs: Some(5),
+                runs_max_age_secs: Some(3_600),
             })
             .await
             .unwrap();

@@ -11,6 +11,9 @@ pub(super) struct DiffHunk {
     pub(super) new_path: Option<String>,
     pub(super) old_is_rust: bool,
     pub(super) new_is_rust: bool,
+    pub(super) old_raw: String,
+    pub(super) new_raw: String,
+    pub(super) framed_hunk: bool,
     pub(super) added_code: String,
     pub(super) removed_code: String,
     pub(super) added_comments: String,
@@ -29,6 +32,7 @@ impl DiffHunk {
         new_path: Option<String>,
         old_text: &str,
         new_text: &str,
+        framed_hunk: bool,
     ) -> Self {
         let old_lang = old_path
             .as_deref()
@@ -45,6 +49,9 @@ impl DiffHunk {
             new_path,
             old_is_rust: old_lang == MaskLang::Rust,
             new_is_rust: new_lang == MaskLang::Rust,
+            old_raw: old_text.to_string(),
+            new_raw: new_text.to_string(),
+            framed_hunk,
             added_code: new_masked.code,
             removed_code: old_masked.code,
             added_comments: new_masked.comments,
@@ -58,6 +65,7 @@ pub(super) struct PendingHunk {
     old_lines: Vec<String>,
     new_lines: Vec<String>,
     has_changes: bool,
+    framed: bool,
 }
 pub(super) struct UnifiedDiffOutput<'a> {
     pub(super) all_touched_paths: &'a mut std::collections::BTreeSet<String>,
@@ -100,7 +108,11 @@ pub(super) fn flush_pending_hunk(
         let old_text = pending.old_lines.join("\n");
         let new_text = pending.new_lines.join("\n");
         hunks.push(DiffHunk::from_texts(
-            old_path, new_path, &old_text, &new_text,
+            old_path,
+            new_path,
+            &old_text,
+            &new_text,
+            pending.framed,
         ));
     }
     *pending = PendingHunk::default();
@@ -173,6 +185,7 @@ pub(super) fn parse_unified_diff(
                 );
                 old_rem = o;
                 new_rem = n;
+                pending.framed = true;
                 continue;
             } else if let Some(added) = line.strip_prefix('+') {
                 added_lines.push(added.to_string());
@@ -251,6 +264,7 @@ pub(super) fn parse_unified_diff(
             seen_any_hunk = true;
             old_rem = o;
             new_rem = n;
+            pending.framed = true;
             continue;
         }
 
