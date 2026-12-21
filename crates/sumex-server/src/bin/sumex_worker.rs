@@ -928,6 +928,7 @@ mod tests {
             resources: ResourceLimits::default(),
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
+            concurrency_group: None,
         };
 
         let out_a = runner.execute_step(ws_a.path(), &step).await.unwrap();

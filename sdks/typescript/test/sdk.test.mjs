@@ -80,6 +80,8 @@ test("generated TypeScript declaration files export all SDK symbols", () => {
       "Stage",
       "CachePolicy",
       "DistillerKind",
+      "concurrency_group?: string",
+      "concurrency_limits?: Record<string, number>",
       "\"jest\"",
       "\"vitest\"",
       "\"junit\"",
@@ -195,5 +197,38 @@ test("step() supports commands and static env and validates invalid inputs acros
       () => sdk.step("bad-env-nul-v", { command: ["true"], env: { OK: "bad\0val" } }),
       /invalid env value/,
     );
+  }
+});
+
+test("step() and definePipeline() validate concurrency_group and concurrency_limits across ESM and CJS", () => {
+  const len64 = "g".repeat(64);
+  const len65 = "g".repeat(65);
+  for (const sdk of [{ step, definePipeline }, cjsSdk]) {
+    const s = sdk.step("mut", { command: ["true"], concurrency_group: "mutation" });
+    assert.equal(s.concurrency_group, "mutation");
+    const p = sdk.definePipeline({
+      name: "cg-ok",
+      concurrency_limits: { mutation: 2, [len64]: 64, fuzz: 1 },
+      steps: [s],
+    });
+    assert.deepEqual(p.concurrency_limits, { mutation: 2, [len64]: 64, fuzz: 1 });
+
+    for (const bad of ["", "   ", ".", "..", "a/b", "a b", len65, 123]) {
+      assert.throws(() => sdk.step("bad", { command: ["true"], concurrency_group: bad }));
+    }
+    for (const badLimits of [
+      null,
+      [],
+      "bad",
+      { mutation: 0 },
+      { mutation: 65 },
+      { mutation: 1.5 },
+      { mutation: "2" },
+      { "../x": 2 },
+    ]) {
+      assert.throws(() =>
+        sdk.definePipeline({ name: "cg-bad", concurrency_limits: badLimits, steps: [s] }),
+      );
+    }
   }
 });

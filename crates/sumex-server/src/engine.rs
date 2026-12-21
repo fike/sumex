@@ -3188,6 +3188,7 @@ export default definePipeline({{
                 blocking: true,
             }],
             schedule: None,
+            concurrency_limits: std::collections::BTreeMap::new(),
         };
         let sub_target = PatchSubmission {
             repo_id: "r".into(),

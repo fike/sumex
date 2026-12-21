@@ -131,6 +131,7 @@ mod tests {
             },
             distiller: DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         }
     }
 

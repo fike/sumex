@@ -50,6 +50,36 @@ function validateStaticEnv(stepId, env) {
   }
 }
 
+function validateConcurrencyGroupName(label, group) {
+  if (typeof group !== "string" || group.trim().length === 0) {
+    throw new Error(label + " must be a non-empty string");
+  }
+  if (group.length > 64) {
+    throw new Error(label + " exceeds maximum length of 64 bytes");
+  }
+  if (group === "." || group === "..") {
+    throw new Error(label + " must not be '.' or '..'");
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(group)) {
+    throw new Error(label + " must contain only ASCII letters, digits, '.', '_', or '-'");
+  }
+}
+
+function validateConcurrencyLimits(limits) {
+  if (limits === undefined) {
+    return;
+  }
+  if (limits === null || typeof limits !== "object" || Array.isArray(limits)) {
+    throw new Error("concurrency_limits must be a plain number record");
+  }
+  for (const [group, limit] of Object.entries(limits)) {
+    validateConcurrencyGroupName("concurrency_limits['" + group + "']", group);
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 64) {
+      throw new Error("concurrency_limits['" + group + "'] must be an integer between 1 and 64");
+    }
+  }
+}
+
 function validateStepConfig(stepId, config) {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error("step '" + stepId + "' config must be an object");
@@ -77,6 +107,9 @@ function validateStepConfig(stepId, config) {
     }
   }
   validateStaticEnv(stepId, config.env);
+  if (config.concurrency_group !== undefined) {
+    validateConcurrencyGroupName("step '" + stepId + "' concurrency_group", config.concurrency_group);
+  }
 }
 `;
 
@@ -96,6 +129,9 @@ export function evalStep(id, config) {
 }
 
 export function definePipeline(config) {
+  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
+    validateConcurrencyLimits(config.concurrency_limits);
+  }
   return {
     ...config,
     schema_version: "1.0",
@@ -121,6 +157,9 @@ function evalStep(id, config) {
 }
 
 function definePipeline(config) {
+  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
+    validateConcurrencyLimits(config.concurrency_limits);
+  }
   return Object.assign({}, config, { schema_version: "1.0" });
 }
 
@@ -177,6 +216,7 @@ export interface StepInput {
   resources?: ResourceLimits;
   distiller?: DistillerKind;
   isolation?: IsolationTier;
+  concurrency_group?: string;
 }
 
 export interface StepSpec extends StepInput {
@@ -200,6 +240,7 @@ export interface PipelineSpec {
   steps: StepSpec[];
   evals?: EvalSpec[];
   schedule?: ScheduleSpec;
+  concurrency_limits?: Record<string, number>;
 }
 
 export type PipelineInput = Omit<PipelineSpec, "schema_version">;
