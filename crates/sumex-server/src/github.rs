@@ -8522,7 +8522,7 @@ export default definePipeline({
         let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
         let engine = Arc::new(SumexEngine::new(
             cas,
-            Arc::new(LocalIsolatedRunner::default()),
+            Arc::new(LocalIsolatedRunner),
             None,
             None,
             audit,

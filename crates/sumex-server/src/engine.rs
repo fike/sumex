@@ -3372,7 +3372,7 @@ export default definePipeline({
         let engine = Arc::new(
             SumexEngine::new(
                 cas.clone(),
-                Arc::new(LocalIsolatedRunner::default()),
+                Arc::new(LocalIsolatedRunner),
                 None,
                 None,
                 audit,
@@ -3475,7 +3475,7 @@ export default definePipeline({
             .unwrap();
         let tight_engine = SumexEngine::new(
             cas.clone(),
-            Arc::new(LocalIsolatedRunner::default()),
+            Arc::new(LocalIsolatedRunner),
             None,
             None,
             AuditLog::open(dir.path().join("audit2.jsonl")).unwrap(),

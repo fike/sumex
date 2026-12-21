@@ -556,6 +556,7 @@ pub(super) fn build_runner_error_markdown_with_attempts(
     )
 }
 
+#[cfg(test)]
 pub(super) fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
     build_runner_error_markdown_with_attempts(pr_number, sha, full_err, 0, 0)
 }
