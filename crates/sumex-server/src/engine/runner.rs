@@ -31,6 +31,8 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 use ulid::Ulid;
 
+pub(crate) const DEFAULT_STEP_STORED_MAX_DIAGNOSTICS: usize = 50;
+
 impl SumexEngine {
     pub async fn execute_patch(&self, sub: PatchSubmission) -> Result<RunResult> {
         self.execute_patch_with_events(sub, None).await
@@ -694,7 +696,7 @@ impl SumexEngine {
                             raw_stderr: &clean_stderr,
                             raw_log_cas_hash: &raw_log_hash,
                             workspace_root: Some(&diag_ws),
-                            max_diagnostics: 10,
+                            max_diagnostics: DEFAULT_STEP_STORED_MAX_DIAGNOSTICS,
                             max_tokens: None,
                         });
                         let trimmed_wd = step.workdir.trim();

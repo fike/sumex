@@ -242,6 +242,17 @@ pub(super) async fn dispatch_tool(
                     usize::try_from(raw).unwrap_or(usize::MAX)
                 }
             };
+            let max_tokens: Option<usize> = match args_obj.get("max_tokens") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        ToolDispatchError::InvalidParams(
+                            "max_tokens must be a non-negative integer".into(),
+                        )
+                    })?;
+                    Some(usize::try_from(raw).unwrap_or(usize::MAX))
+                }
+            };
             let run = engine
                 .get_run(run_id)
                 .await
@@ -265,6 +276,9 @@ pub(super) async fn dispatch_tool(
                 }
                 remaining = remaining.saturating_sub(d.diagnostics.len());
                 diags.push(d);
+            }
+            if let Some(budget) = max_tokens {
+                sumex_distill::apply_token_budget_to_reports(&mut diags, budget);
             }
             Ok(json!({ "run_id": run_id, "diagnostics": diags }))
         }
@@ -367,7 +381,12 @@ pub(super) fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "run_id": { "type": "string" },
                     "step_id": { "type": "string" },
-                    "max_diagnostics": { "type": "integer", "minimum": 0, "default": 10 }
+                    "max_diagnostics": { "type": "integer", "minimum": 0, "default": 10 },
+                    "max_tokens": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional approximate token budget (4 bytes/token) for returned diagnostics"
+                    }
                 }
             }
         },

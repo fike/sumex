@@ -1016,3 +1016,173 @@ export default definePipeline({
         "SSE stream emitted premature QUEUED run_completed:\n{live_body}"
     );
 }
+
+#[tokio::test]
+async fn issue_68_mcp_honors_high_max_diagnostics_max_tokens_and_tree_sitter_ast_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("data"))
+        .await
+        .expect("open cas");
+    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).expect("open audit");
+    let auth_tok = "contract_tok_68";
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some(auth_tok.to_string()),
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+    let app = build_http_router(engine, None, None);
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http");
+    let http_addr = http_listener.local_addr().expect("http addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("reqwest client");
+    let mcp_url = format!("http://{http_addr}/mcp");
+
+    // 1. tools/list advertises max_tokens on get_distilled_diagnostics.
+    let list_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .expect("tools/list")
+        .json()
+        .await
+        .expect("json");
+    let diag_tool = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "get_distilled_diagnostics")
+        .expect("get_distilled_diagnostics tool");
+    assert_eq!(
+        diag_tool["inputSchema"]["properties"]["max_tokens"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        diag_tool["inputSchema"]["properties"]["max_tokens"]["minimum"],
+        0
+    );
+
+    // 2. Submit a failing pipeline emitting 14 diagnostics referencing src/lib.rs line 3.
+    let fail_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "many-diag",
+  steps: [step("lint", {
+    cache_policy: "disabled",
+    distiller: "cargo",
+    command: ["sh", "-c", "i=1; while [ $i -le 14 ]; do printf '{\"reason\":\"compiler-message\",\"message\":{\"code\":{\"code\":\"E0308\"},\"level\":\"error\",\"message\":\"diagnostic_number_%02d_padding_for_budget\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":3,\"column_start\":5,\"is_primary\":true}]}}\n' $i; i=$((i+1)); done; exit 1"]
+  })]
+});"#;
+    let rust_src = "pub(crate) fn outer() {\n    fn inner() {}\n    let y = 1;\n}\n";
+    let sub_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": fail_pipeline },
+                        { "path": "src/lib.rs", "op": "upsert", "content_utf8": rust_src }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("submit_patch")
+        .json()
+        .await
+        .expect("json");
+    let run_id = sub_resp["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_string();
+
+    let call_diag = |id: u64, args: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        async move {
+            client
+                .post(&mcp_url)
+                .bearer_auth(auth_tok)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "get_distilled_diagnostics", "arguments": args }
+                }))
+                .send()
+                .await
+                .expect("call get_distilled_diagnostics")
+                .json::<Value>()
+                .await
+                .expect("json")
+        }
+    };
+
+    // Default cap is 10 (truncated_count == 4).
+    let def_resp = call_diag(3, json!({ "run_id": run_id })).await;
+    let def_arr = def_resp["result"]["structuredContent"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics");
+    assert_eq!(def_arr[0]["diagnostics"].as_array().unwrap().len(), 10);
+    assert_eq!(def_arr[0]["truncated_count"], 4);
+    assert_eq!(
+        def_arr[0]["diagnostics"][0]["ast_context"]["enclosing_symbol"],
+        "pub(crate) fn outer()"
+    );
+
+    // max_diagnostics=12 returns 12 diagnostics (proving storage cap > 10).
+    let hi_resp = call_diag(4, json!({ "run_id": run_id, "max_diagnostics": 12 })).await;
+    let hi_arr = hi_resp["result"]["structuredContent"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics");
+    assert_eq!(hi_arr[0]["diagnostics"].as_array().unwrap().len(), 12);
+    assert_eq!(hi_arr[0]["truncated_count"], 2);
+
+    // max_tokens=180 trims serialized diagnostics array within approximate token budget.
+    let tok_resp = call_diag(
+        5,
+        json!({ "run_id": run_id, "max_diagnostics": 14, "max_tokens": 180 }),
+    )
+    .await;
+    let tok_arr = &tok_resp["result"]["structuredContent"]["diagnostics"];
+    let tok_len = serde_json::to_string(tok_arr).unwrap().len();
+    assert!(
+        sumex_distill::estimate_tokens(tok_len) <= 180,
+        "expected <= 180 tokens, got bytes={tok_len}"
+    );
+    assert!(
+        tok_arr[0]["truncated_count"].as_u64().unwrap() > 0,
+        "expected truncated_count > 0 under max_tokens=180"
+    );
+
+    // max_tokens=0 returns empty diagnostics; negative max_tokens returns -32602.
+    let zero_resp = call_diag(6, json!({ "run_id": run_id, "max_tokens": 0 })).await;
+    assert!(
+        zero_resp["result"]["structuredContent"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let neg_resp = call_diag(7, json!({ "run_id": run_id, "max_tokens": -1 })).await;
+    assert_eq!(neg_resp["error"]["code"], -32602);
+}
