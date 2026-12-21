@@ -115,7 +115,15 @@ message RunEvent {
     DiagnosticsReadyEvent diagnostics_ready = 13;
     PolicyEvaluatedEvent policy_evaluated = 14;
     RunCompletedEvent run_completed = 15;
+    StepQueuedEvent step_queued = 16;
   }
+}
+
+message StepQueuedEvent {
+  string step_id = 1;
+  string concurrency_group = 2;
+  uint64 queue_position = 3;
+  string reason = 4;
 }
 
 message StepStartedEvent {

@@ -440,6 +440,31 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
             }
             false
         }
+        pb::run_event::Payload::StepQueued(queued) => {
+            if let Some(existing) = resp.steps.iter_mut().find(|s| s.step_id == queued.step_id) {
+                if existing.state == pb::RunState::Unspecified as i32
+                    || existing.state == pb::RunState::Queued as i32
+                {
+                    existing.state = pb::RunState::Queued as i32;
+                }
+            } else {
+                resp.steps.push(pb::StepSummary {
+                    step_id: queued.step_id,
+                    state: pb::RunState::Queued as i32,
+                    cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                    duration_ms: 0,
+                    exit_code: 0,
+                    flaky_detected: false,
+                    raw_log_cas_hash: String::new(),
+                    runner_backend: String::new(),
+                    vm_boot_ms: 0,
+                    worker_id: String::new(),
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                });
+            }
+            false
+        }
         pb::run_event::Payload::StepStarted(started) => {
             if let Some(existing) = resp.steps.iter_mut().find(|s| s.step_id == started.step_id) {
                 existing.state = pb::RunState::Running as i32;
@@ -1347,5 +1372,61 @@ mod tests {
         assert_eq!(live_resp.steps.len(), 1);
         assert_eq!(live_resp.distilled_diagnostics_json, vec!["{\"ok\":true}"]);
         assert!(!live_state.live_streaming);
+    }
+
+    #[test]
+    fn issue_226_apply_run_event_tracks_step_queued_without_regressing_active_steps() {
+        let mut resp = pb::SubmitPatchResponse {
+            run_id: "run_q".into(),
+            state: pb::RunState::Queued as i32,
+            ..Default::default()
+        };
+        let done = apply_run_event(
+            &mut resp,
+            pb::RunEvent {
+                run_id: "run_q".into(),
+                timestamp_unix_ms: 1,
+                payload: Some(pb::run_event::Payload::StepQueued(pb::StepQueuedEvent {
+                    step_id: "mut".into(),
+                    concurrency_group: "mutation".into(),
+                    queue_position: 2,
+                    reason: "slot limit".into(),
+                })),
+            },
+        );
+        assert!(!done);
+        assert_eq!(resp.steps.len(), 1);
+        assert_eq!(resp.steps[0].step_id, "mut");
+        assert_eq!(resp.steps[0].state, pb::RunState::Queued as i32);
+
+        apply_run_event(
+            &mut resp,
+            pb::RunEvent {
+                run_id: "run_q".into(),
+                timestamp_unix_ms: 2,
+                payload: Some(pb::run_event::Payload::StepStarted(pb::StepStartedEvent {
+                    step_id: "mut".into(),
+                    runner_backend: "warm".into(),
+                    vm_boot_ms: 0,
+                })),
+            },
+        );
+        assert_eq!(resp.steps[0].state, pb::RunState::Running as i32);
+
+        // Late StepQueued must not regress Running back to Queued.
+        apply_run_event(
+            &mut resp,
+            pb::RunEvent {
+                run_id: "run_q".into(),
+                timestamp_unix_ms: 3,
+                payload: Some(pb::run_event::Payload::StepQueued(pb::StepQueuedEvent {
+                    step_id: "mut".into(),
+                    concurrency_group: "mutation".into(),
+                    queue_position: 1,
+                    reason: "late".into(),
+                })),
+            },
+        );
+        assert_eq!(resp.steps[0].state, pb::RunState::Running as i32);
     }
 }
