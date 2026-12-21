@@ -3,6 +3,7 @@
 mod auth;
 mod pipeline_io;
 mod proto_conv;
+pub mod queue;
 mod runner;
 mod session_cache;
 mod types;
@@ -13,6 +14,14 @@ pub mod pb {
 
 pub use auth::{constant_time_eq, verify_bearer_token};
 pub use proto_conv::{policy_to_pb, run_result_to_completed_event, state_str_to_pb, step_to_pb};
+pub use queue::{
+    ConcurrencyScheduler, DEFAULT_CONCURRENCY_GROUP_LIMIT, DEFAULT_DRR_QUANTUM,
+    DEFAULT_MAX_QUEUED_STEPS, DEFAULT_STEP_QUEUE_WAIT_TIMEOUT_SECS, GroupQueueSnapshot,
+    InMemoryStepQueueStore, QueueFullError, QueueWaitTimeoutError, RunCancelledError,
+    SqliteStepQueueStore, StepConcurrencyPermit, StepConcurrencyQueue, StepQueueConfig,
+    StepQueueRequest, StepQueueSnapshot, StepQueueStore, StepQueuedInfo, is_queue_error,
+    is_run_cancelled_error, parse_concurrency_group_limits,
+};
 pub(crate) use types::TrustedExecutionOptions;
 pub use types::{
     DEFAULT_MAX_CONCURRENT_RUNS, HttpSecurityConfig, PatchSubmission, RUN_EVENT_CHANNEL_CAPACITY,
@@ -51,6 +60,7 @@ pub struct SumexEngine {
     pub audit_log: Mutex<AuditLog>,
     pub merge_queue: std::sync::Mutex<SpeculativeMergeQueue>,
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
+    pub step_queue: Arc<StepConcurrencyQueue>,
     pub metrics: Arc<MetricsRegistry>,
     pub(in crate::engine) gc_max_age_secs: u64,
     pub(in crate::engine) gc_min_blob_age_secs: u64,
@@ -91,6 +101,10 @@ impl SumexEngine {
             .build();
 
         let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
+        let step_queue = Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig::default(),
+            Arc::new(SqliteStepQueueStore(cas.clone())),
+        ));
         Self {
             cas,
             runner,
@@ -104,6 +118,7 @@ impl SumexEngine {
             audit_log: Mutex::new(audit_log),
             merge_queue: std::sync::Mutex::new(SpeculativeMergeQueue::new()),
             worker_registry: None,
+            step_queue,
             metrics: Arc::new(MetricsRegistry::new()),
             gc_max_age_secs: 7 * 24 * 3600,
             gc_min_blob_age_secs: sumex_core::DEFAULT_GC_MIN_BLOB_AGE_SECS,
@@ -123,6 +138,19 @@ impl SumexEngine {
 
     pub fn with_worker_registry(mut self, registry: Arc<crate::cluster::WorkerRegistry>) -> Self {
         self.worker_registry = Some(registry);
+        self
+    }
+
+    pub fn with_step_queue_config(mut self, cfg: StepQueueConfig) -> Self {
+        self.step_queue = Arc::new(StepConcurrencyQueue::new(
+            cfg,
+            Arc::new(SqliteStepQueueStore(self.cas.clone())),
+        ));
+        self
+    }
+
+    pub fn with_step_queue(mut self, queue: Arc<StepConcurrencyQueue>) -> Self {
+        self.step_queue = queue;
         self
     }
 
@@ -1453,6 +1481,7 @@ export default definePipeline({
                     trusted_base_repo: Some(repo_dir.clone()),
                     trusted_pipeline_ts: Some(base_pipeline.to_string()),
                     force_high_risk_isolation: true,
+                    ..Default::default()
                 },
                 None,
             )
@@ -1490,6 +1519,7 @@ export default definePipeline({
                     trusted_base_repo: Some(repo_dir.clone()),
                     trusted_pipeline_ts: Some(base_pipeline.to_string()),
                     force_high_risk_isolation: true,
+                    ..Default::default()
                 },
                 None,
             )
@@ -1534,6 +1564,7 @@ export default definePipeline({
                     trusted_base_repo: Some(repo_dir),
                     trusted_pipeline_ts: None,
                     force_high_risk_isolation: true,
+                    ..Default::default()
                 },
                 None,
             )
@@ -3331,5 +3362,241 @@ export default definePipeline({
             fail_res.diagnostics[0].diagnostics[0].code.as_deref(),
             Some("AF-1")
         );
+    }
+
+    #[tokio::test]
+    async fn issue_226_engine_emits_step_queued_under_contention_and_cancels_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas.clone(),
+                Arc::new(LocalIsolatedRunner::default()),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_step_queue_config(StepQueueConfig {
+                group_limits: std::collections::BTreeMap::from([("mutation".into(), 1)]),
+                queue_wait_timeout: Duration::from_secs(10),
+                ..StepQueueConfig::default()
+            }),
+        );
+
+        let pipe_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "queued-engine",
+  concurrency_limits: { mutation: 1 },
+  steps: [
+    step("m1", {
+      concurrency_group: "mutation",
+      cache_policy: "disabled",
+      resources: { timeout_ms: 5000 },
+      command: ["sh", "-c", "sleep 0.15; echo m1-ok"]
+    }),
+    step("m2", {
+      concurrency_group: "mutation",
+      cache_policy: "disabled",
+      resources: { timeout_ms: 5000 },
+      command: ["sh", "-c", "sleep 0.15; echo m2-ok"]
+    })
+  ]
+});"#;
+        let actor = AuditActor {
+            kind: "AGENT".into(),
+            identity: "bot".into(),
+            model_name: None,
+            model_version: None,
+            session_id: Some("sess-q".into()),
+            origin_ref: None,
+        };
+        let (tx, mut rx) = mpsc::channel::<pb::RunEvent>(64);
+        let res = engine
+            .execute_patch_with_events(
+                PatchSubmission {
+                    repo_id: "r-q".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![sumex_core::FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: pipe_ts.as_bytes().to_vec(),
+                        mode: None,
+                    }],
+                    actor: actor.clone(),
+                    target_steps: vec![],
+                    stages: vec![Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: false,
+                },
+                Some(tx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.state, "PASSED");
+        let mut saw_queued = 0usize;
+        let mut saw_started = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            match ev.payload {
+                Some(pb::run_event::Payload::StepQueued(q)) => {
+                    assert_eq!(q.concurrency_group, "mutation");
+                    assert!(q.queue_position >= 1);
+                    saw_queued += 1;
+                }
+                Some(pb::run_event::Payload::StepStarted(_)) => saw_started += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(saw_queued, 1);
+        assert_eq!(saw_started, 2);
+        assert_eq!(engine.step_queue.snapshot().total_in_flight, 0);
+        assert_eq!(engine.step_queue.snapshot().total_queued, 0);
+
+        // Queue wait timeout must fire independently of step.resources.timeout_ms.
+        let held = engine
+            .step_queue
+            .acquire(
+                StepQueueRequest {
+                    run_id: "blocker".into(),
+                    repo_id: "other".into(),
+                    pr_key: "pr#99".into(),
+                    step_id: "hold".into(),
+                    group: "tight".into(),
+                    pipeline_limit: Some(1),
+                    queue_timeout: None,
+                },
+                None,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        let tight_engine = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner::default()),
+            None,
+            None,
+            AuditLog::open(dir.path().join("audit2.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_step_queue(Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig {
+                group_limits: std::collections::BTreeMap::from([("tight".into(), 1)]),
+                queue_wait_timeout: Duration::from_millis(50),
+                ..StepQueueConfig::default()
+            },
+            Arc::new(SqliteStepQueueStore(cas.clone())),
+        )));
+        let hold2 = tight_engine
+            .step_queue
+            .acquire(
+                StepQueueRequest {
+                    run_id: "b2".into(),
+                    repo_id: "other".into(),
+                    pr_key: "pr#1".into(),
+                    step_id: "hold".into(),
+                    group: "tight".into(),
+                    pipeline_limit: None,
+                    queue_timeout: None,
+                },
+                None,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        let tight_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "tight-q",
+  steps: [step("s1", {
+    concurrency_group: "tight",
+    cache_policy: "disabled",
+    resources: { timeout_ms: 10000 },
+    command: ["true"]
+  })]
+});"#;
+        let q_err = tight_engine
+            .execute_patch(PatchSubmission {
+                repo_id: "r-tight".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: tight_ts.as_bytes().to_vec(),
+                    mode: None,
+                }],
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(is_queue_error(&q_err));
+        drop(hold2);
+        drop(held);
+
+        // Mid-wave cancellation persists CANCELLED and releases permits cleanly.
+        let slow_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "cancel-me",
+  steps: [step("slow", {
+    concurrency_group: "mutation",
+    cache_policy: "disabled",
+    resources: { timeout_ms: 10000 },
+    command: ["sh", "-c", "sleep 5"]
+  })]
+});"#;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (ev_tx, mut ev_rx) = mpsc::channel::<pb::RunEvent>(32);
+        let engine_c = engine.clone();
+        let task = tokio::spawn(async move {
+            engine_c
+                .execute_patch_with_options(
+                    PatchSubmission {
+                        repo_id: "r-cancel".into(),
+                        base_commit: "HEAD".into(),
+                        unified_diff: String::new(),
+                        extra_files: vec![sumex_core::FileDelta {
+                            path: ".sumex/pipeline.ts".into(),
+                            op: sumex_core::FileDeltaOp::Upsert,
+                            content: slow_ts.as_bytes().to_vec(),
+                            mode: None,
+                        }],
+                        actor,
+                        target_steps: vec![],
+                        stages: vec![Stage::PrePr],
+                        speculative_queue: false,
+                        preapplied_diff: false,
+                    },
+                    TrustedExecutionOptions {
+                        cancel_rx: Some(cancel_rx),
+                        pr_key: Some("pr#7".into()),
+                        ..Default::default()
+                    },
+                    Some(ev_tx),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_tx.send(true).unwrap();
+        let cancel_err = task.await.unwrap().unwrap_err();
+        assert!(is_run_cancelled_error(&cancel_err));
+
+        let mut cancelled_run_id = None;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let Some(pb::run_event::Payload::RunCompleted(done)) = ev.payload {
+                assert_eq!(done.final_state, pb::RunState::Cancelled as i32);
+                cancelled_run_id = Some(ev.run_id);
+            }
+        }
+        let rid = cancelled_run_id.expect("expected RunCompleted(CANCELLED)");
+        assert_eq!(cas.get_run(&rid).await.unwrap().unwrap().state, "CANCELLED");
+        assert_eq!(engine.step_queue.snapshot().total_in_flight, 0);
+        assert_eq!(engine.step_queue.snapshot().total_queued, 0);
     }
 }

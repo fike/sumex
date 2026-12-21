@@ -823,6 +823,7 @@ impl GitHubPoller {
                     trusted_base_repo: Some(mirror_path.clone()),
                     trusted_pipeline_ts,
                     force_high_risk_isolation: untrusted_pr,
+                    ..Default::default()
                 },
             )
             .await;
