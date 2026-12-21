@@ -107,6 +107,8 @@ message ExecuteRemoteStepRequest {
   string control_plane_endpoint = 3;
   repeated WorkspaceFileEntry files = 4;
   string step_spec_json = 5;
+  bytes unified_diff = 6;
+  bool has_unified_diff = 7;
 }
 
 message ExecuteRemoteStepResponse {

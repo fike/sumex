@@ -5,7 +5,7 @@ use super::endpoint::{
     compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls, format_grpc_endpoint,
     validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
-use super::manifest::{build_workspace_manifest, write_back_outputs};
+use super::manifest::{build_workspace_manifest, encode_step_diff_for_rpc, write_back_outputs};
 use super::registry::WorkerRegistry;
 use crate::engine::pb;
 use anyhow::{Context, Result};
@@ -1306,6 +1306,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                     return Err(err);
                 }
             };
+            let (unified_diff, has_unified_diff) = encode_step_diff_for_rpc(step, ctx)?;
             let mut rpc_req = with_bearer_auth(
                 pb::ExecuteRemoteStepRequest {
                     run_id: ws_token.clone(),
@@ -1313,6 +1314,8 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                     control_plane_endpoint: self.cfg.control_plane_advertise_url.clone(),
                     files,
                     step_spec_json: step_json,
+                    unified_diff,
+                    has_unified_diff,
                 },
                 self.cfg.worker_auth_token.as_deref(),
             )

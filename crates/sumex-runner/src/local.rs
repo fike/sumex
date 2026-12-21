@@ -69,6 +69,46 @@ pub fn resolve_contained_workdir(
     Ok(canon_wd)
 }
 
+pub(crate) fn materialize_step_diff_env(
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+    extra_env: &mut BTreeMap<String, String>,
+) -> Result<Option<tempfile::TempDir>, RunnerError> {
+    if !step
+        .env_allowlist
+        .iter()
+        .any(|k| k == super::STEP_DIFF_ENV_VAR)
+    {
+        return Ok(None);
+    }
+    let Some(diff) = ctx.step_diff.as_deref() else {
+        return Ok(None);
+    };
+    if diff.len() > super::MAX_STEP_DIFF_BYTES {
+        return Err(RunnerError::Remote(format!(
+            "step diff ({} bytes) exceeds {} byte limit",
+            diff.len(),
+            super::MAX_STEP_DIFF_BYTES
+        )));
+    }
+    let tmp_dir = tempfile::Builder::new().prefix("sumex-diff-").tempdir()?;
+    let diff_path = tmp_dir.path().join("changes.diff");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&diff_path)?;
+    std::io::Write::write_all(&mut file, diff.as_bytes())?;
+    extra_env.insert(
+        super::STEP_DIFF_ENV_VAR.to_string(),
+        diff_path.to_string_lossy().into_owned(),
+    );
+    Ok(Some(tmp_dir))
+}
+
 #[async_trait]
 impl SandboxRunner for LocalIsolatedRunner {
     fn backend_name(&self) -> &'static str {
@@ -80,8 +120,20 @@ impl SandboxRunner for LocalIsolatedRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
-        execute_in_dir_with_env(self.backend_name(), &workdir, step, &BTreeMap::new()).await
+        let mut extra_env = BTreeMap::new();
+        let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
+        execute_in_dir_with_env(self.backend_name(), &workdir, step, &extra_env).await
     }
 }
 
@@ -107,13 +159,14 @@ impl SandboxRunner for EnvLocalRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
-        let (scoped_env, _slot_guard) = scope_extra_env_for_repo(
+        let (mut scoped_env, _slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
             &self.cargo_slots,
             workspace_root,
             &workdir,
             ctx,
         )?;
+        let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await
     }
 }
@@ -151,10 +204,21 @@ impl SandboxRunner for OverlayIsolatedRunner {
         workspace_root: &Path,
         step: &StepSpec,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        let out =
-            execute_in_dir_with_env(self.backend_name(), &workdir, step, &BTreeMap::new()).await?;
+        let mut extra_env = BTreeMap::new();
+        let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
+        let out = execute_in_dir_with_env(self.backend_name(), &workdir, step, &extra_env).await?;
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
         Ok(out)
     }
@@ -183,13 +247,14 @@ impl SandboxRunner for EnvOverlayRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        let (scoped_env, _slot_guard) = scope_extra_env_for_repo(
+        let (mut scoped_env, _slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
             &self.cargo_slots,
             workspace_root,
             &workdir,
             ctx,
         )?;
+        let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let out = execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await?;
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
         Ok(out)
