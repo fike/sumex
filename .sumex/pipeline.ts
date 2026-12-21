@@ -600,7 +600,7 @@ export default definePipeline({
     step("test-mutation-diff", {
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "-j", "1", "--timeout", "60"],
+      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "-j", "2", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",

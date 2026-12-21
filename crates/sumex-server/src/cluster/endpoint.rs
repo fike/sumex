@@ -20,6 +20,7 @@ pub(super) const FETCH_BLOBS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const PING_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DEFAULT_EXECUTE_RPC_OVERHEAD: Duration = Duration::from_secs(30);
 pub(super) const MAX_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const GRPC_SERVER_RPC_TIMEOUT: Duration = Duration::from_secs(3660);
 pub(super) const MIN_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_millis(50);
 pub const DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS: u64 = 1800;
@@ -155,7 +156,7 @@ pub fn validate_pod_ip(raw: &str) -> Result<std::net::IpAddr> {
 /// Applies hardened timeout, keepalive, and per-connection concurrency limits to Tonic gRPC servers.
 pub fn apply_grpc_server_defaults(builder: tonic::transport::Server) -> tonic::transport::Server {
     builder
-        .timeout(Duration::from_secs(1800))
+        .timeout(GRPC_SERVER_RPC_TIMEOUT)
         .http2_keepalive_interval(Some(Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -199,6 +200,30 @@ pub(super) fn compute_execute_rpc_timeout(step_timeout_ms: u64, overhead: Durati
     step_dur
         .saturating_add(overhead)
         .clamp(MIN_EXECUTE_RPC_TIMEOUT, MAX_EXECUTE_RPC_TIMEOUT)
+}
+
+pub(super) fn format_remote_step_rpc_error(
+    pool_label: &str,
+    worker_label: &str,
+    step_id: &str,
+    step_timeout_ms: u64,
+    rpc_timeout: Duration,
+    status: &Status,
+) -> sumex_runner::RunnerError {
+    let msg = status.message().trim();
+    if status.code() == tonic::Code::DeadlineExceeded || msg.eq_ignore_ascii_case("Timeout expired")
+    {
+        if msg.contains("timed out after") {
+            return sumex_runner::RunnerError::Remote(format!(
+                "{pool_label} worker '{worker_label}': {msg}"
+            ));
+        }
+        return sumex_runner::RunnerError::Remote(format!(
+            "{pool_label} worker '{worker_label}': step '{step_id}' exceeded gRPC RPC timeout ({}ms; step timeout_ms={step_timeout_ms}): {msg}",
+            rpc_timeout.as_millis()
+        ));
+    }
+    sumex_runner::RunnerError::Remote(format!("{pool_label} worker '{worker_label}': {msg}"))
 }
 
 /// Formats a gRPC endpoint URL (`http(s)://<host>:<port>`), bracketing IPv6 literals.

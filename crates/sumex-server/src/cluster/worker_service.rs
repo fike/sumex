@@ -577,7 +577,10 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         } else {
             self.inner_runner.execute_step(ws_dir.path(), &step).await
         }
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| match e {
+            sumex_runner::RunnerError::TimedOut { .. } => Status::deadline_exceeded(e.to_string()),
+            other => Status::internal(other.to_string()),
+        })?;
 
         let (output_files, output_blobs) = if out.exit_code == 0 && !step.outputs.is_empty() {
             collect_declared_outputs(ws_dir.path(), &step.outputs)?

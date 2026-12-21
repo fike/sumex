@@ -8976,4 +8976,243 @@ export default definePipeline({
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_239_timeout_classification_pool_b_metric_label_and_non_retryable_breaker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert_eq!(
+            classify_runner_error("remote runner error: Timeout expired"),
+            RunnerErrorCategory::WorkerTimeoutOrTransport
+        );
+        assert_eq!(
+            classify_runner_error("pool_a worker 'http://w:1': step 'x' exceeded gRPC RPC timeout"),
+            RunnerErrorCategory::WorkerTimeoutOrTransport
+        );
+        assert_eq!(
+            runner_error_metric_pool(RunnerErrorCategory::PoolBUnavailable, "anything"),
+            "pool_b"
+        );
+        assert_eq!(
+            runner_error_metric_pool(RunnerErrorCategory::QueueTimeout, "pool_b"),
+            "queue"
+        );
+        assert_eq!(
+            runner_error_metric_pool(
+                RunnerErrorCategory::WorkerTimeoutOrTransport,
+                "pool_b worker 'claim-1': step 'deny-check' timed out after 120000ms"
+            ),
+            "pool_b"
+        );
+        assert_eq!(
+            runner_error_metric_pool(
+                RunnerErrorCategory::WorkerTimeoutOrTransport,
+                "pool_a worker 'http://w1:50052': step 'test' timed out after 120000ms"
+            ),
+            "pool_a"
+        );
+        assert_eq!(
+            runner_error_metric_pool(RunnerErrorCategory::PipelineOrGit, "pool_b"),
+            "control_plane"
+        );
+
+        assert!(is_non_retryable_step_timeout(
+            "remote runner error: pool_b worker 'claim-1': step 'deny-check' timed out after 120000ms"
+        ));
+        assert!(!is_non_retryable_step_timeout(
+            "step queued in pool 'warm' timed out after 1800000ms"
+        ));
+        assert!(!is_non_retryable_step_timeout(
+            "step queued in concurrency group 'mutation' timed out after 1800000ms"
+        ));
+        assert!(!is_non_retryable_step_timeout(
+            "SandboxClaim sumex-1 did not become Ready timed out after 120000ms"
+        ));
+        assert!(!is_non_retryable_step_timeout(
+            "connect worker failed: connection refused"
+        ));
+
+        // End-to-end: Pool B deterministic step timeout opens breaker on attempt 1 (no 3x retry)
+        // and records pool="pool_b", reason="worker_timeout_or_transport".
+        struct PoolBTimeoutRunner {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl sumex_runner::SandboxRunner for PoolBTimeoutRunner {
+            fn backend_name(&self) -> &'static str {
+                "pool_b_timeout_mock"
+            }
+            async fn execute_step(
+                &self,
+                _ws_root: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(sumex_runner::RunnerError::Remote(
+                    "pool_b worker 'claim-1': step 'deny-check' timed out after 120000ms".into(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin_repo = dir.path().join("acme").join("app.git");
+        let work_repo = dir.path().join("work");
+        std::fs::create_dir_all(&work_repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = hermetic_git().current_dir(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(
+            dir.path(),
+            &["init", "--bare", origin_repo.to_str().unwrap()],
+        );
+        run_git(&work_repo, &["init", "-b", "main"]);
+        run_git(&work_repo, &["config", "user.email", "t@example.com"]);
+        run_git(&work_repo, &["config", "user.name", "Test"]);
+        run_git(&work_repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+        std::fs::write(
+            work_repo.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ci",
+  steps: [step("deny-check", { cache_policy: "disabled", command: ["true"] })],
+});"#,
+        )
+        .unwrap();
+        run_git(&work_repo, &["add", "."]);
+        run_git(&work_repo, &["commit", "-m", "init"]);
+        run_git(
+            &work_repo,
+            &["remote", "add", "origin", origin_repo.to_str().unwrap()],
+        );
+        run_git(&work_repo, &["push", "-u", "origin", "main"]);
+        let base_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+        run_git(&work_repo, &["checkout", "-b", "pr-239"]);
+        std::fs::write(work_repo.join("x.txt"), "change\n").unwrap();
+        run_git(&work_repo, &["add", "."]);
+        run_git(&work_repo, &["commit", "-m", "pr"]);
+        run_git(&work_repo, &["push", "origin", "pr-239"]);
+        let head_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+
+        let patches = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let patches_srv = patches.clone();
+        let origin_url = origin_repo.to_string_lossy().to_string();
+        let head_srv = head_sha.clone();
+        let base_srv = base_sha.clone();
+        let app = axum::Router::new()
+            .route(
+                "/repos/acme/app/pulls",
+                axum::routing::get(move || {
+                    let h = head_srv.clone();
+                    let b = base_srv.clone();
+                    let o = origin_url.clone();
+                    async move {
+                        (
+                            [("etag", "\"etag-239\"")],
+                            axum::Json(serde_json::json!([{
+                                "number": 239,
+                                "title": "timeout test",
+                                "state": "open",
+                                "head": { "sha": h, "ref": "pr-239", "repo": { "full_name": "acme/app", "clone_url": o } },
+                                "base": { "sha": b, "ref": "main", "repo": { "full_name": "acme/app", "clone_url": o } }
+                            }])),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/app/issues/239/comments",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) })
+                    .post(|| async { axum::Json(serde_json::json!({ "id": 1, "html_url": "https://example.invalid/c/1" })) }),
+            )
+            .route(
+                "/repos/acme/app/check-runs",
+                axum::routing::post(|| async { axum::Json(serde_json::json!({ "id": 77 })) }),
+            )
+            .route(
+                "/repos/acme/app/check-runs/{id}",
+                axum::routing::patch(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let p = patches_srv.clone();
+                    async move {
+                        p.lock().await.push(body);
+                        axum::Json(serde_json::json!({ "id": 77 }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/app/statuses/{sha}",
+                axum::routing::post(|| async { axum::Json(serde_json::json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(crate::engine::SumexEngine::new(
+            cas,
+            Arc::new(PoolBTimeoutRunner {
+                calls: calls.clone(),
+            }),
+            Some(dir.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            sumex_policy::SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/app".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: api_base,
+                git_clone_base_url: format!("file://{}", dir.path().display()),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        )
+        .with_max_pr_failure_attempts(3)
+        .with_pr_failure_initial_backoff(Duration::from_millis(0));
+
+        poller.poll_open_prs("acme/app", None).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(poller.etags.read().await.contains_key("pulls:acme/app"));
+        let recorded = patches.lock().await;
+        assert!(recorded.iter().any(|b| {
+            b["output"]["title"]
+                .as_str()
+                .is_some_and(|t| t.contains("retries exhausted 3/3"))
+        }));
+        let prom = engine
+            .metrics
+            .render_prometheus(&sumex_core::FinOpsSummary::default());
+        assert!(
+            prom.contains(
+                r#"sumex_runner_errors_total{pool="pool_b",reason="worker_timeout_or_transport"} 1"#
+            ),
+            "expected pool_b worker_timeout_or_transport metric in:\n{prom}"
+        );
+
+        // Second poll skips PR because circuit breaker opened immediately on attempt 1.
+        poller.etags.write().await.clear();
+        poller.poll_open_prs("acme/app", None).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
 }

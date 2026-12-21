@@ -12,11 +12,12 @@ mod worker_service;
 
 pub use endpoint::{
     DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS, DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS,
-    DEFAULT_K8S_CLAIM_TIMEOUT_SECS, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_GRPC_MESSAGE_BYTES,
-    apply_grpc_endpoint_defaults, apply_grpc_server_defaults, configure_grpc_endpoint,
-    configure_grpc_endpoint_with_tls, format_grpc_endpoint, format_http_endpoint,
-    socket_addr_to_grpc_endpoint, socket_addr_to_http_endpoint, validate_grpc_endpoint_url,
-    validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+    DEFAULT_K8S_CLAIM_TIMEOUT_SECS, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, GRPC_SERVER_RPC_TIMEOUT,
+    MAX_GRPC_MESSAGE_BYTES, apply_grpc_endpoint_defaults, apply_grpc_server_defaults,
+    configure_grpc_endpoint, configure_grpc_endpoint_with_tls, format_grpc_endpoint,
+    format_http_endpoint, socket_addr_to_grpc_endpoint, socket_addr_to_http_endpoint,
+    validate_grpc_endpoint_url, validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip,
+    with_bearer_auth,
 };
 pub use hash_ring::ConsistentHashRing;
 pub use hybrid::{HybridSpilloverConfig, HybridSpilloverRunner, TieredClusterRunner};
@@ -7639,6 +7640,224 @@ mod issue_112_k8s_token_tests {
         assert_eq!(bad_utf8_err.code(), tonic::Code::InvalidArgument);
 
         reg_srv.abort();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_239_grpc_server_timeout_and_remote_step_timeout_diagnostics() {
+        const {
+            assert!(GRPC_SERVER_RPC_TIMEOUT.as_secs() > MAX_EXECUTE_RPC_TIMEOUT.as_secs());
+            assert!(
+                GRPC_SERVER_RPC_TIMEOUT.as_secs()
+                    >= MAX_EXECUTE_RPC_TIMEOUT.as_secs() + DEFAULT_EXECUTE_RPC_OVERHEAD.as_secs()
+            );
+        }
+        // Behaviorally prove apply_grpc_server_defaults is NOT Server::default():
+        // concurrency_limit_per_connection(64) holds the 65th concurrent RPC until a slot frees.
+        struct HoldPingSvc {
+            entered: Arc<std::sync::atomic::AtomicUsize>,
+            gate: Arc<tokio::sync::Notify>,
+            release_rx: tokio::sync::watch::Receiver<bool>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for HoldPingSvc {
+            async fn ping(
+                &self,
+                _request: Request<pb::WorkerPingRequest>,
+            ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+                if self
+                    .entered
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1
+                    == 64
+                {
+                    self.gate.notify_one();
+                }
+                let _ = self.release_rx.clone().wait_for(|&r| r).await;
+                Ok(Response::new(pb::WorkerPingResponse {
+                    worker_id: "hold".into(),
+                    backend: "mock".into(),
+                    kernel_release: "test".into(),
+                    ready: true,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                _request: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let hold_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold_ep = format!("http://{}", hold_listener.local_addr().unwrap());
+        let hold_svc = HoldPingSvc {
+            entered: entered.clone(),
+            gate: gate.clone(),
+            release_rx,
+        };
+        let hold_srv = tokio::spawn(async move {
+            let _ = apply_grpc_server_defaults(tonic::transport::Server::builder())
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(hold_svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    hold_listener,
+                ))
+                .await;
+        });
+        let hold_ch = configure_grpc_endpoint(&hold_ep, Duration::from_secs(5))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut hold_tasks = Vec::new();
+        for _ in 0..65 {
+            let mut c =
+                pb::worker_node_service_client::WorkerNodeServiceClient::new(hold_ch.clone());
+            hold_tasks.push(tokio::spawn(async move {
+                c.ping(pb::WorkerPingRequest {}).await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), gate.notified())
+            .await
+            .expect("64 concurrent pings must enter");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            entered.load(std::sync::atomic::Ordering::Acquire),
+            64,
+            "apply_grpc_server_defaults must cap concurrent RPCs per connection at 64"
+        );
+        let _ = release_tx.send(true);
+        for t in hold_tasks {
+            t.await.unwrap().unwrap();
+        }
+        hold_srv.abort();
+
+        let step_to = format_remote_step_rpc_error(
+            "pool_a",
+            "http://w1:50052",
+            "test-mut",
+            50,
+            Duration::from_millis(80),
+            &Status::deadline_exceeded("step 'test-mut' timed out after 50ms"),
+        );
+        assert_eq!(
+            step_to.to_string(),
+            "remote runner error: pool_a worker 'http://w1:50052': step 'test-mut' timed out after 50ms"
+        );
+
+        let rpc_to = format_remote_step_rpc_error(
+            "pool_a",
+            "http://w1:50052",
+            "test-mutation-diff",
+            1_800_000,
+            Duration::from_millis(1_830_000),
+            &Status::deadline_exceeded("Timeout expired"),
+        );
+        assert!(rpc_to.to_string().contains("exceeded gRPC RPC timeout"));
+        assert!(rpc_to.to_string().contains("1830000ms"));
+        assert!(rpc_to.to_string().contains("step timeout_ms=1800000"));
+        assert!(rpc_to.to_string().contains("step 'test-mutation-diff'"));
+
+        let raw_to = format_remote_step_rpc_error(
+            "pool_b",
+            "claim-1",
+            "deny-check",
+            120_000,
+            Duration::from_millis(150_000),
+            &Status::cancelled("timeout expired"),
+        );
+        assert!(raw_to.to_string().contains("pool_b worker 'claim-1'"));
+        assert!(raw_to.to_string().contains("exceeded gRPC RPC timeout"));
+
+        let non_to = format_remote_step_rpc_error(
+            "pool_b",
+            "claim-1",
+            "deny-check",
+            120_000,
+            Duration::from_millis(150_000),
+            &Status::internal("boom"),
+        );
+        assert_eq!(
+            non_to.to_string(),
+            "remote runner error: pool_b worker 'claim-1': boom"
+        );
+
+        // End-to-end: WorkerNodeServiceImpl preserves DeadlineExceeded and RemoteWorkerPoolRunner enriches it.
+        let srv_dir = tempfile::tempdir().unwrap();
+        let w_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "w-to".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            2,
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://{}", listener.local_addr().unwrap());
+        let w_svc_srv = w_svc.clone();
+        let srv = tokio::spawn(async move {
+            let _ = apply_grpc_server_defaults(tonic::transport::Server::builder())
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc_srv),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let mut slow_step = mk_step("sleep-step", vec!["sh", "-c", "sleep 2"]);
+        slow_step.resources.timeout_ms = 50;
+        let direct_err = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            w_svc.as_ref(),
+            Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r-to".into(),
+                workspace_token: "ws-to".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![],
+                step_spec_json: serde_json::to_string(&slow_step).unwrap(),
+                unified_diff: vec![],
+                has_unified_diff: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(direct_err.code(), tonic::Code::DeadlineExceeded);
+        assert!(direct_err.message().contains("timed out after"));
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-to".into(),
+            endpoint: ep.clone(),
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "n-to".into(),
+        });
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", "http://127.0.0.1:1")
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
+        let remote_err = runner
+            .execute_step_with_context(
+                ws_dir.path(),
+                &slow_step,
+                &StepDispatchContext {
+                    repo_id: "org/to".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let remote_msg = remote_err.to_string();
+        assert!(remote_msg.contains(&format!("pool_a worker '{ep}':")));
+        assert!(remote_msg.contains("sleep-step"));
+        assert!(remote_msg.contains("timed out after"));
+
         srv.abort();
     }
 }
