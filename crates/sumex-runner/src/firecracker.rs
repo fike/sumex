@@ -618,6 +618,7 @@ mod tests {
                 resources: sumex_core::ResourceLimits::default(),
                 distiller: sumex_core::DistillerKind::Auto,
                 isolation: sumex_core::IsolationTier::Auto,
+                concurrency_group: None,
             };
             let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
             assert!(
@@ -649,6 +650,7 @@ mod tests {
             resources: sumex_core::ResourceLimits::default(),
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         };
         let s_empty = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
         assert!(s_empty.contains("cd -- '.' || exit 1"));
@@ -686,6 +688,7 @@ mod tests {
             resources: sumex_core::ResourceLimits::default(),
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         };
         let script = build_guest_script("dGVzdA==", &step, &m1).unwrap();
         assert!(!script.contains("__SUMEX_OUT__\n"));
@@ -1117,6 +1120,7 @@ mod tests {
             resources: sumex_core::ResourceLimits::default(),
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         };
         let markers = FramingMarkers::random();
         let script_no_outs = build_guest_script("", &step, &markers).unwrap();
@@ -1251,6 +1255,7 @@ mod tests {
             resources: sumex_core::ResourceLimits::default(),
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         };
         step.env.insert("SAFE_VAR".into(), "it's ok".into());
         step.env.insert("custom-key".into(), "v1".into());
@@ -1479,6 +1484,7 @@ mod tests {
             resources: sumex_core::ResourceLimits::default(),
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         };
         step.env.insert("PATH".into(), "/tmp/ws/bin".into());
         step.env.insert("HOME".into(), "/evil".into());

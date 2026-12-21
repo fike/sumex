@@ -351,6 +351,30 @@ struct Args {
     )]
     k8s_max_concurrent_claims: usize,
 
+    /// Optional per-group concurrency caps formatted as `GROUP=LIMIT` (repeatable or comma-separated)
+    #[arg(
+        long = "concurrency-group-limit",
+        env = "SUMEX_CONCURRENCY_GROUP_LIMITS",
+        value_delimiter = ','
+    )]
+    concurrency_group_limits: Vec<String>,
+
+    /// Maximum queued steps allowed across all `concurrency_group` queues before returning overload
+    #[arg(
+        long,
+        env = "SUMEX_MAX_QUEUED_STEPS",
+        default_value_t = sumex_server::engine::DEFAULT_MAX_QUEUED_STEPS
+    )]
+    max_queued_steps: usize,
+
+    /// Maximum seconds a step may wait in a `concurrency_group` queue (separate from step timeout_ms)
+    #[arg(
+        long,
+        env = "SUMEX_STEP_QUEUE_WAIT_TIMEOUT_SECS",
+        default_value_t = sumex_server::engine::DEFAULT_STEP_QUEUE_WAIT_TIMEOUT_SECS
+    )]
+    step_queue_wait_timeout_secs: u64,
+
     /// Concurrent local execution slots before spilling over when `--runner hybrid`
     #[arg(long, env = "SUMEX_LOCAL_SLOTS", default_value_t = 4)]
     local_slots: usize,
@@ -671,7 +695,24 @@ fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
     if args.k8s_max_concurrent_claims == 0 {
         anyhow::bail!("--k8s-max-concurrent-claims must be >= 1");
     }
+    if args.max_queued_steps == 0 {
+        anyhow::bail!("--max-queued-steps must be >= 1");
+    }
+    if args.step_queue_wait_timeout_secs == 0 {
+        anyhow::bail!("--step-queue-wait-timeout-secs must be >= 1");
+    }
     Ok(())
+}
+
+fn build_step_queue_config(args: &Args) -> Result<sumex_server::engine::StepQueueConfig> {
+    let group_limits =
+        sumex_server::engine::parse_concurrency_group_limits(&args.concurrency_group_limits)?;
+    Ok(sumex_server::engine::StepQueueConfig {
+        group_limits,
+        max_queue_depth: args.max_queued_steps,
+        queue_wait_timeout: Duration::from_secs(args.step_queue_wait_timeout_secs),
+        ..sumex_server::engine::StepQueueConfig::default()
+    })
 }
 
 fn build_remote_pool_runner_with_timeouts(
@@ -792,6 +833,7 @@ async fn run_server_with_shutdown(
     )?;
     let app_auth = load_github_app_auth(&args)?;
     validate_cluster_timeout_args(&args)?;
+    let step_queue_config = build_step_queue_config(&args)?;
     let cas = CasStore::open(&args.data_dir).await?;
     match cas.reconcile_orphaned_runs().await {
         Ok(0) => {}
@@ -803,6 +845,18 @@ async fn run_server_with_shutdown(
         }
         Err(e) => {
             tracing::warn!(error = %e, "failed reconciling orphaned runs during startup");
+        }
+    }
+    match cas.recover_stale_step_queue_entries().await {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::warn!(
+                recovered = count,
+                "cleared stale step_queue_entries rows during startup"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed clearing stale step_queue_entries rows during startup");
         }
     }
     let swept_socks = sumex_runner::firecracker::sweep_stale_socket_dirs(Duration::from_secs(300));
@@ -980,6 +1034,7 @@ async fn run_server_with_shutdown(
     .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
     .with_gc_runs_max_age_secs((args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs))
     .with_max_concurrent_runs(args.max_concurrent_runs)
+    .with_step_queue_config(step_queue_config)
     .with_http_security(sumex_server::engine::HttpSecurityConfig {
         strict_loopback_host: args.http_addr.ip().is_loopback(),
         allowed_hosts: args.http_allowed_hosts.clone(),
@@ -1362,6 +1417,7 @@ mod issue_112_k8s_runner_tests {
             resources: sumex_core::ResourceLimits::default(),
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         };
         let err = runner.execute_step(ws_dir.path(), &step).await.unwrap_err();
         assert!(
@@ -1425,6 +1481,14 @@ mod cluster_timeout_tests {
                 "--k8s-claim-timeout-secs",
                 vec!["sumex-server", "--k8s-claim-timeout-secs", "0"],
             ),
+            (
+                "--max-queued-steps",
+                vec!["sumex-server", "--max-queued-steps", "0"],
+            ),
+            (
+                "--step-queue-wait-timeout-secs",
+                vec!["sumex-server", "--step-queue-wait-timeout-secs", "0"],
+            ),
         ] {
             let parsed = Args::try_parse_from(args_vec).unwrap();
             let err = validate_cluster_timeout_args(&parsed).unwrap_err();
@@ -1433,6 +1497,27 @@ mod cluster_timeout_tests {
                 "expected error referencing {flag}, got: {err}"
             );
         }
+
+        let sq_args = Args::try_parse_from([
+            "sumex-server",
+            "--concurrency-group-limit",
+            "mutation=2,fuzz=1",
+            "--max-queued-steps",
+            "128",
+            "--step-queue-wait-timeout-secs",
+            "900",
+        ])
+        .unwrap();
+        let sq_cfg = build_step_queue_config(&sq_args).unwrap();
+        assert_eq!(sq_cfg.group_limits.get("mutation"), Some(&2));
+        assert_eq!(sq_cfg.group_limits.get("fuzz"), Some(&1));
+        assert_eq!(sq_cfg.max_queue_depth, 128);
+        assert_eq!(sq_cfg.queue_wait_timeout, Duration::from_secs(900));
+
+        let sq_bad =
+            Args::try_parse_from(["sumex-server", "--concurrency-group-limit", "mutation=0"])
+                .unwrap();
+        assert!(build_step_queue_config(&sq_bad).is_err());
 
         let k8s_zero = Args::try_parse_from([
             "sumex-server",

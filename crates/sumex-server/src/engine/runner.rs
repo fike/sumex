@@ -6,10 +6,13 @@ use super::pipeline_io::{
     redact_bytes_dual, redact_diagnostics_with, redact_str_dual, restore_cached_outputs,
 };
 use super::proto_conv::{policy_to_pb, run_result_to_completed_event, step_to_pb};
+use super::queue::{
+    ConcurrencyScheduler, RunCancelledError, StepQueueRequest, is_run_cancelled_error,
+};
 use super::session_cache::{MAX_SESSION_ATTEMPTS_CACHE, SESSION_ATTEMPTS_TTL_MS};
 use super::types::{
     PatchSubmission, RunResult, RunStepResult, ServerOverloadedError, TrustedExecutionOptions,
-    emit_run_event, resolve_action_platform,
+    emit_run_event, resolve_action_platform, wait_for_shutdown,
 };
 use super::{SumexEngine, pb};
 use anyhow::{Context, Result};
@@ -373,8 +376,61 @@ impl SumexEngine {
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
         let action_platform = resolve_action_platform();
+        let mut cancel_rx_run = options.cancel_rx.clone();
+        let step_pr_key = options
+            .pr_key
+            .clone()
+            .or_else(|| sub.actor.session_id.clone())
+            .unwrap_or_else(|| run_id.clone());
 
         for wave in waves {
+            if cancel_rx_run.as_ref().is_some_and(|rx| *rx.borrow()) {
+                let err = anyhow::Error::new(RunCancelledError {
+                    reason: "run superseded before starting next wave".to_string(),
+                });
+                let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
+                if *queued_in_mq {
+                    self.merge_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .report_outcome(&run_id, false);
+                    *queued_in_mq = false;
+                }
+                let provenance_cas_hash = self
+                    .emit_provenance_and_audit(
+                        &run_id,
+                        &sub,
+                        &ws.virtual_tree_hash,
+                        "CANCELLED",
+                        &policy_eval,
+                        &step_results,
+                    )
+                    .await
+                    .unwrap_or_default();
+                let cancelled_result = RunResult {
+                    run_id: run_id.clone(),
+                    repo_id: sub.repo_id.clone(),
+                    base_commit: sub.base_commit.clone(),
+                    virtual_tree_hash: ws.virtual_tree_hash.clone(),
+                    state: "CANCELLED".to_string(),
+                    patch_to_feedback_ms,
+                    policy: policy_eval.clone(),
+                    steps: step_results,
+                    diagnostics: all_diagnostics,
+                    eval_verdicts: vec![],
+                    provenance_cas_hash,
+                };
+                let _ = self
+                    .record_and_persist_run(&cancelled_result, &sub.actor, Some(&dag))
+                    .await;
+                emit_run_event(
+                    tx,
+                    observer.as_ref(),
+                    run_result_to_completed_event(&cancelled_result),
+                );
+                drop(ws);
+                return Err(err);
+            }
             if wave_had_execution {
                 file_index = sumex_core::WorkspaceFileIndex::scan(&ws.root)?;
                 wave_had_execution = false;
@@ -506,6 +562,14 @@ impl SumexEngine {
                 let cas = self.cas.clone();
                 let secrets = self.secrets.clone();
                 let runtime_secrets = self.runtime_secrets.clone();
+                let step_queue = self.step_queue.clone();
+                let cancel_rx_step = options.cancel_rx.clone();
+                let repo_id_step = sub.repo_id.clone();
+                let pr_key_step = step_pr_key.clone();
+                let pipeline_group_limit = step
+                    .concurrency_group
+                    .as_deref()
+                    .and_then(|g| dag.concurrency_limits.get(g).copied());
                 let ws_root = ws.root.clone();
                 let run_id_c = run_id.clone();
                 let tx_c = tx.clone();
@@ -519,6 +583,53 @@ impl SumexEngine {
                 };
 
                 wave_join_set.spawn(async move {
+                    let _concurrency_permit = if let Some(ref group) = step.concurrency_group {
+                        let tx_q = tx_c.clone();
+                        let obs_q = observer_c.clone();
+                        let run_id_q = run_id_c.clone();
+                        let permit = step_queue
+                            .acquire(
+                                StepQueueRequest {
+                                    run_id: run_id_c.clone(),
+                                    repo_id: repo_id_step,
+                                    pr_key: pr_key_step,
+                                    step_id: step.id.clone(),
+                                    group: group.clone(),
+                                    pipeline_limit: pipeline_group_limit,
+                                    queue_timeout: None,
+                                },
+                                cancel_rx_step.clone(),
+                                &|info| {
+                                    emit_run_event(
+                                        &tx_q,
+                                        obs_q.as_ref(),
+                                        pb::RunEvent {
+                                            run_id: run_id_q.clone(),
+                                            timestamp_unix_ms: unix_now_ms(),
+                                            payload: Some(pb::run_event::Payload::StepQueued(
+                                                pb::StepQueuedEvent {
+                                                    step_id: info.step_id,
+                                                    concurrency_group: info.group,
+                                                    queue_position: info.queue_position,
+                                                    reason: info.reason,
+                                                },
+                                            )),
+                                        },
+                                    );
+                                },
+                            )
+                            .await?;
+                        Some(permit)
+                    } else {
+                        None
+                    };
+
+                    if cancel_rx_step.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return Err(anyhow::Error::new(RunCancelledError {
+                            reason: format!("run cancelled before starting step '{}'", step.id),
+                        }));
+                    }
+
                     emit_run_event(
                         &tx_c,
                         observer_c.as_ref(),
@@ -546,14 +657,21 @@ impl SumexEngine {
                             ws_root: &Path,
                             step: &sumex_core::StepSpec,
                             dispatch_ctx: &StepDispatchContext,
+                            mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
                         ) -> anyhow::Result<(
                             sumex_runner::StepExecutionOutput,
                             Vec<sumex_core::patch::CollectedOutput>,
                         )> {
                             let overlay = sumex_runner::OverlayMount::mount_or_copy(ws_root)?;
-                            let out = runner
-                                .execute_step_with_context(&overlay.merged_dir, step, dispatch_ctx)
-                                .await?;
+                            let out = tokio::select! {
+                                biased;
+                                () = wait_for_shutdown(&mut cancel_rx) => {
+                                    return Err(anyhow::Error::new(RunCancelledError {
+                                        reason: format!("run cancelled during step '{}'", step.id),
+                                    }));
+                                }
+                                res = runner.execute_step_with_context(&overlay.merged_dir, step, dispatch_ctx) => res?,
+                            };
                             let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
                                 sumex_core::patch::collect_declared_output_files(
                                     &overlay.merged_dir,
@@ -566,8 +684,14 @@ impl SumexEngine {
                             Ok((out, collected))
                         }
 
-                        let (first_exec, first_outputs) =
-                            run_isolated_attempt(&runner, &ws_root, &step, &dispatch_ctx).await?;
+                        let (first_exec, first_outputs) = run_isolated_attempt(
+                            &runner,
+                            &ws_root,
+                            &step,
+                            &dispatch_ctx,
+                            cancel_rx_step.clone(),
+                        )
+                        .await?;
                         let first_out =
                             redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
                         let first_err =
@@ -593,9 +717,14 @@ impl SumexEngine {
                         if chosen_exec.exit_code != 0 {
                             for retry_idx in 1..=step.flakiness.max_retries {
                                 reexecutions = reexecutions.saturating_add(1);
-                                let (retry_exec, retry_outputs) =
-                                    run_isolated_attempt(&runner, &ws_root, &step, &dispatch_ctx)
-                                        .await?;
+                                let (retry_exec, retry_outputs) = run_isolated_attempt(
+                                    &runner,
+                                    &ws_root,
+                                    &step,
+                                    &dispatch_ctx,
+                                    cancel_rx_step.clone(),
+                                )
+                                .await?;
                                 total_duration_ms =
                                     total_duration_ms.saturating_add(retry_exec.duration_ms);
                                 total_vm_boot_ms =
@@ -636,9 +765,16 @@ impl SumexEngine {
                         chosen_exec.vm_boot_ms = total_vm_boot_ms;
                         (chosen_exec, chosen_stdout, chosen_stderr)
                     } else {
-                        let first_exec = runner
-                            .execute_step_with_context(&ws_root, &step, &dispatch_ctx)
-                            .await?;
+                        let mut cancel_rx_exec = cancel_rx_step.clone();
+                        let first_exec = tokio::select! {
+                            biased;
+                            () = wait_for_shutdown(&mut cancel_rx_exec) => {
+                                return Err(anyhow::Error::new(RunCancelledError {
+                                    reason: format!("run cancelled during step '{}'", step.id),
+                                }));
+                            }
+                            res = runner.execute_step_with_context(&ws_root, &step, &dispatch_ctx) => res?,
+                        };
                         // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
                         let clean_stdout =
                             redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
@@ -798,7 +934,24 @@ impl SumexEngine {
                 wave_had_execution = true;
             }
             let mut wave_runner_err: Option<anyhow::Error> = None;
-            while let Some(joined) = wave_join_set.join_next().await {
+            loop {
+                let next_joined = if wave_join_set.is_empty() {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut cancel_rx_run) => {
+                            wave_runner_err = Some(anyhow::Error::new(RunCancelledError {
+                                reason: "run superseded while executing DAG wave".to_string(),
+                            }));
+                            break;
+                        }
+                        joined = wave_join_set.join_next() => joined,
+                    }
+                };
+                let Some(joined) = next_joined else {
+                    break;
+                };
                 match joined {
                     Ok(Ok((summary, diag_opt))) => {
                         if summary.state == "PASSED" {
@@ -827,6 +980,11 @@ impl SumexEngine {
             if let Some(err) = wave_runner_err {
                 wave_join_set.abort_all();
                 while wave_join_set.join_next().await.is_some() {}
+                let term_state = if is_run_cancelled_error(&err) {
+                    "CANCELLED"
+                } else {
+                    "FAILED"
+                };
                 let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
                 if *queued_in_mq {
                     self.merge_queue
@@ -840,7 +998,7 @@ impl SumexEngine {
                         &run_id,
                         &sub,
                         &ws.virtual_tree_hash,
-                        "FAILED",
+                        term_state,
                         &policy_eval,
                         &step_results,
                     )
@@ -851,7 +1009,7 @@ impl SumexEngine {
                     repo_id: sub.repo_id.clone(),
                     base_commit: sub.base_commit.clone(),
                     virtual_tree_hash: ws.virtual_tree_hash.clone(),
-                    state: "FAILED".to_string(),
+                    state: term_state.to_string(),
                     patch_to_feedback_ms,
                     policy: policy_eval.clone(),
                     steps: step_results,

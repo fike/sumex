@@ -26,6 +26,7 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
    - Set `cache_policy: "disabled"` on `stage: "post_merge"` or `stage: "release"` deployment/publishing steps that perform external side effects.
 5. **Explicit `resources`, `distiller` & `isolation`:**
    - Set `resources: { vcpus, memory_mb, timeout_ms }` on every step so cluster scheduling and watchdogs remain predictable.
+   - Assign `concurrency_group: "mutation"` (and optional `concurrency_limits: { mutation: 2 }` on `definePipeline`) to heavy workload classes so simultaneous steps stay cleanly `queued` under DRR fairness instead of saturating worker CPUs. Server policy (`--concurrency-group-limit`) always caps pipeline limits via `min`.
    - Set `distiller` (`"cargo"`, `"tsc"`, `"jest"`/`"vitest"`, `"pytest"`, `"go"`, `"junit"`/`"maven"`/`"gradle"`/`"javac"`, `"sarif"`, `"generic"`, or `"auto"`) for token-compressed failure diagnostics.
    - Use `isolation: "ephemeral_vm"` for untrusted code or kernel-boundary workloads (Firecracker / Pool B Kata microVMs) and `"warm"` / `"auto"` for trusted fast-path compilation.
 

@@ -119,6 +119,36 @@ function __validateStaticEnv(stepId, env) {
   }
 }
 
+function __validateConcurrencyGroupName(label, group) {
+  if (typeof group !== "string" || group.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (group.length > 64) {
+    throw new Error(`${label} exceeds maximum length of 64 bytes`);
+  }
+  if (group === "." || group === "..") {
+    throw new Error(`${label} must not be '.' or '..'`);
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(group)) {
+    throw new Error(`${label} must contain only ASCII letters, digits, '.', '_', or '-'`);
+  }
+}
+
+function __validateConcurrencyLimits(limits) {
+  if (limits === undefined) {
+    return;
+  }
+  if (limits === null || typeof limits !== "object" || Array.isArray(limits)) {
+    throw new Error("concurrency_limits must be a plain number record");
+  }
+  for (const [group, limit] of Object.entries(limits)) {
+    __validateConcurrencyGroupName(`concurrency_limits['${group}']`, group);
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 64) {
+      throw new Error(`concurrency_limits['${group}'] must be an integer between 1 and 64`);
+    }
+  }
+}
+
 function step(id, config) {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${id}' config must be an object`);
@@ -146,10 +176,16 @@ function step(id, config) {
     }
   }
   __validateStaticEnv(id, config.env);
+  if (config.concurrency_group !== undefined) {
+    __validateConcurrencyGroupName(`step '${id}' concurrency_group`, config.concurrency_group);
+  }
   return Object.assign({}, config, { id: id });
 }
 
 function definePipeline(config) {
+  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
+    __validateConcurrencyLimits(config.concurrency_limits);
+  }
   return Object.assign({}, config, { schema_version: "1.0" });
 }
 
@@ -1274,5 +1310,80 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
             resolve_named_import_key(key_plain, 0, idx_p, "step", &[]),
             "step"
         );
+    }
+
+    #[test]
+    fn issue_226_validates_concurrency_group_and_limits_in_sandbox() {
+        let len_64 = "c".repeat(64);
+        let len_65 = "c".repeat(65);
+        let valid_ts = format!(
+            r#"
+            import {{ definePipeline, step }} from "@sumex/sdk";
+            export default definePipeline({{
+                name: "cg-valid",
+                concurrency_limits: {{ mutation: 2, "{len_64}": 64, fuzz: 1 }},
+                steps: [step("m", {{ command: ["true"], concurrency_group: "mutation" }})],
+            }});
+            "#
+        );
+        let dag = evaluate_pipeline_ts(&valid_ts).unwrap();
+        assert_eq!(dag.concurrency_limits.get("mutation"), Some(&2));
+        assert_eq!(dag.concurrency_limits.get(&len_64), Some(&64));
+        assert_eq!(dag.concurrency_limits.get("fuzz"), Some(&1));
+        assert_eq!(dag.steps[0].concurrency_group.as_deref(), Some("mutation"));
+
+        for bad_group in ["", "   ", ".", "..", "a/b", "a b", &len_65] {
+            let src = format!(
+                r#"
+                import {{ definePipeline, step }} from "@sumex/sdk";
+                export default definePipeline({{
+                    name: "cg-bad",
+                    steps: [step("m", {{ command: ["true"], concurrency_group: "{bad_group}" }})],
+                }});
+                "#
+            );
+            assert!(
+                matches!(evaluate_pipeline_ts(&src), Err(DslError::SandboxError(_))),
+                "expected SandboxError for group={bad_group:?}"
+            );
+        }
+
+        for bad_limits_expr in [
+            "[]",
+            "null",
+            "\"bad\"",
+            "{ \"mutation\": 0 }",
+            "{ \"mutation\": 65 }",
+            "{ \"mutation\": 1.5 }",
+            "{ \"mutation\": \"2\" }",
+            "{ \"../x\": 2 }",
+        ] {
+            let src = format!(
+                r#"
+                import {{ definePipeline, step }} from "@sumex/sdk";
+                export default definePipeline({{
+                    name: "cg-bad-limits",
+                    concurrency_limits: {bad_limits_expr},
+                    steps: [step("m", {{ command: ["true"] }})],
+                }});
+                "#
+            );
+            assert!(
+                matches!(evaluate_pipeline_ts(&src), Err(DslError::SandboxError(_))),
+                "expected SandboxError for limits={bad_limits_expr}"
+            );
+        }
+
+        let bad_type_group = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "cg-bad-type",
+                steps: [step("m", { command: ["true"], concurrency_group: 123 as any })],
+            });
+        "#;
+        assert!(matches!(
+            evaluate_pipeline_ts(bad_type_group),
+            Err(DslError::SandboxError(_))
+        ));
     }
 }

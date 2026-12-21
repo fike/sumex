@@ -440,7 +440,90 @@ pub(super) fn fenced_code_block(lang: &str, content: &str) -> String {
     format!("{fence}{lang}\n{content}\n{fence}")
 }
 
-pub(super) fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunnerErrorCategory {
+    PoolBUnavailable,
+    QueueTimeout,
+    WorkerTimeoutOrTransport,
+    PipelineOrGit,
+}
+
+pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
+    let lower = err_text.to_ascii_lowercase();
+    if [
+        "sandboxclaim",
+        "agent-sandbox",
+        "warmpool",
+        "podip",
+        "pool b",
+        "kata",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return RunnerErrorCategory::PoolBUnavailable;
+    }
+    if [
+        "concurrency group",
+        "step queued in pool",
+        "step queue full",
+        "queue wait",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return RunnerErrorCategory::QueueTimeout;
+    }
+    if [
+        "timed out after",
+        "connect worker",
+        "remote runner error",
+        "0 healthy workers",
+        "draining",
+        "grpc",
+        "broken pipe",
+        "connection refused",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return RunnerErrorCategory::WorkerTimeoutOrTransport;
+    }
+    RunnerErrorCategory::PipelineOrGit
+}
+
+pub(super) fn runner_error_remediation_hint(category: RunnerErrorCategory) -> &'static str {
+    match category {
+        RunnerErrorCategory::PoolBUnavailable => {
+            "> Pool B ephemeral sandbox infrastructure was unavailable or failed to become Ready (`SandboxClaim` / `agent-sandbox-controller`). Check cluster control-plane health, `SandboxWarmPool` capacity, and disk pressure — this failure is **not** a `.sumex/pipeline.ts` syntax error."
+        }
+        RunnerErrorCategory::QueueTimeout => {
+            "> This step waited beyond the configured concurrency or pool queue deadline due to runner capacity contention. Inspect active workers and `--concurrency-group-limit` / queue settings — this failure is **not** a `.sumex/pipeline.ts` syntax error."
+        }
+        RunnerErrorCategory::WorkerTimeoutOrTransport => {
+            "> Remote worker execution timed out or encountered a transport/availability error. Check worker health, CPU/I/O saturation, and network connectivity between `sumex-server` and `sumex-worker` — this failure is **not** a `.sumex/pipeline.ts` syntax error."
+        }
+        RunnerErrorCategory::PipelineOrGit => {
+            "> Verify that the repository contains a valid `.sumex/pipeline.ts`, that the PR commit is reachable from the Git mirror, and that there are no TypeScript or DAG syntax errors."
+        }
+    }
+}
+
+pub(super) fn should_ignore_step_queued(
+    started_steps: &HashSet<String>,
+    completed_steps: &HashSet<String>,
+    step_id: &str,
+) -> bool {
+    started_steps.contains(step_id) || completed_steps.contains(step_id)
+}
+
+pub(super) fn build_runner_error_markdown_with_attempts(
+    pr_number: u64,
+    sha: &str,
+    full_err: &str,
+    attempt: u32,
+    max_attempts: u32,
+) -> String {
     let short_sha = utf8_prefix(sha, 12);
     let summary_line = full_err
         .lines()
@@ -459,6 +542,17 @@ pub(super) fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &
     let head_tag = encode_sticky_head_tag(&head_entry);
     let bounded_err = truncate(full_err, 48_000);
     let fenced_err = fenced_code_block("text", &bounded_err);
+    let category = classify_runner_error(full_err);
+    let hint = runner_error_remediation_hint(category);
+    let circuit_note = if max_attempts > 0 && attempt >= max_attempts {
+        format!(
+            "\n\n> **Circuit Breaker Open:** Automatic retries are exhausted ({attempt}/{max_attempts}) for commit `{short_sha}`. Push a new commit to re-run CI after resolving the underlying issue."
+        )
+    } else if max_attempts > 0 && attempt > 0 {
+        format!("\n\n- **Attempt:** `{attempt}/{max_attempts}`")
+    } else {
+        String::new()
+    };
     format!(
         "{STICKY_EVIDENCE_MARKER}\n\
          {head_tag}\n\
@@ -466,8 +560,13 @@ pub(super) fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &
          - **Commit:** `{short_sha}`\n\n\
          #### 🚨 Root Cause\n\n\
          {fenced_err}\n\n\
-         > Verify that the repository contains a valid `.sumex/pipeline.ts`, that the PR commit is reachable from the Git mirror, and that there are no TypeScript or DAG syntax errors.\n"
+         {hint}{circuit_note}\n"
     )
+}
+
+#[cfg(test)]
+pub(super) fn build_runner_error_markdown(pr_number: u64, sha: &str, full_err: &str) -> String {
+    build_runner_error_markdown_with_attempts(pr_number, sha, full_err, 0, 0)
 }
 
 pub(super) fn format_first_diag_summary(
@@ -760,46 +859,78 @@ pub(super) fn truncate(s: &str, max_len: usize) -> String {
     format!("{}...", utf8_prefix(s, limit))
 }
 
+pub(super) struct RunnerErrorReport<'a> {
+    pub(super) repo: &'a str,
+    pub(super) pr_number: u64,
+    pub(super) sha: &'a str,
+    pub(super) check_run_id: Option<u64>,
+    pub(super) err: &'a anyhow::Error,
+    pub(super) active_token: Option<&'a str>,
+    pub(super) attempt: u32,
+    pub(super) max_attempts: u32,
+}
+
 impl GitHubPoller {
-    pub(super) async fn report_runner_error(
-        &self,
-        repo: &str,
-        pr_number: u64,
-        sha: &str,
-        check_run_id: Option<u64>,
-        err: &anyhow::Error,
-        active_token: Option<&str>,
-    ) {
-        let full_err = self.sanitize_error(&format!("{err:#}"), active_token);
-        let md = build_runner_error_markdown(pr_number, sha, &full_err);
+    pub(super) async fn report_runner_error(&self, report: RunnerErrorReport<'_>) {
+        let full_err = self.sanitize_error(&format!("{:#}", report.err), report.active_token);
+        let md = build_runner_error_markdown_with_attempts(
+            report.pr_number,
+            report.sha,
+            &full_err,
+            report.attempt,
+            report.max_attempts,
+        );
         let evidence_url = self
-            .upsert_pr_evidence_comment(repo, pr_number, &md)
+            .upsert_pr_evidence_comment(report.repo, report.pr_number, &md)
             .await
             .ok()
             .flatten();
 
+        let exhausted = report.max_attempts > 0 && report.attempt >= report.max_attempts;
+        let title = if exhausted {
+            format!(
+                "Sumex CI — Runner Error (PR #{}, retries exhausted {}/{})",
+                report.pr_number, report.attempt, report.max_attempts
+            )
+        } else {
+            format!("Sumex CI — Runner Error (PR #{})", report.pr_number)
+        };
+        let summary = if exhausted {
+            format!(
+                "Circuit breaker open after {}/{} failed attempts. {full_err}",
+                report.attempt, report.max_attempts
+            )
+        } else {
+            full_err.clone()
+        };
+
         let _ = self
             .complete_check_run(
-                repo,
+                report.repo,
                 "Sumex CI (Checks API)",
-                sha,
-                check_run_id,
+                report.sha,
+                report.check_run_id,
                 "failure",
                 serde_json::json!({
-                    "title": truncate(&format!("Sumex CI — Runner Error (PR #{pr_number})"), 255),
-                    "summary": truncate(&full_err, 500),
+                    "title": truncate(&title, 255),
+                    "summary": truncate(&summary, 500),
                     "text": truncate(&md, 60000),
                 }),
             )
             .await;
 
+        let status_prefix = if exhausted {
+            "Sumex runner error (retries exhausted)"
+        } else {
+            "Sumex runner error"
+        };
         let _ = self
             .post_commit_status(
-                repo,
-                sha,
+                report.repo,
+                report.sha,
                 "Sumex CI",
                 "error",
-                &truncate(&format!("Sumex runner error: {full_err}"), 138),
+                &truncate(&format!("{status_prefix}: {full_err}"), 138),
                 evidence_url.as_deref(),
             )
             .await;
@@ -1304,6 +1435,7 @@ impl GitHubPoller {
         );
         let mut run_id: Option<String> = None;
         let mut step_diags: HashMap<String, sumex_distill::DistilledDiagnostics> = HashMap::new();
+        let mut started_steps: HashSet<String> = HashSet::new();
         let mut completed_steps: HashSet<String> = HashSet::new();
         let mut step_urls: HashMap<String, String> = HashMap::new();
 
@@ -1313,7 +1445,54 @@ impl GitHubPoller {
                     run_id = Some(ev.run_id.clone());
                 }
                 match ev.payload {
+                    Some(crate::engine::pb::run_event::Payload::StepQueued(queued)) => {
+                        if should_ignore_step_queued(
+                            &started_steps,
+                            &completed_steps,
+                            &queued.step_id,
+                        ) {
+                            continue;
+                        }
+                        if let Some((check_id, _)) = step_checks.get(&queued.step_id) {
+                            let check_name = format!("{check_prefix} / {}", queued.step_id);
+                            let cmd_line = spec_by_id
+                                .get(&queued.step_id)
+                                .map(|s| {
+                                    self.engine.redact_str(&format_step_command_preview(s, 240))
+                                })
+                                .unwrap_or_else(|| "-".to_string());
+                            let output = serde_json::json!({
+                                "title": truncate(
+                                    &format!(
+                                        "Queued — {} ({} #{})",
+                                        queued.step_id, queued.concurrency_group, queued.queue_position
+                                    ),
+                                    255
+                                ),
+                                "summary": format!(
+                                    "{}\n\n- **Concurrency Group:** `{}`\n- **Queue Position:** `#{}`\n- **Command:** `{cmd_line}`",
+                                    queued.reason, queued.concurrency_group, queued.queue_position
+                                ),
+                            });
+                            let durl =
+                                self.details_url_for(run_id.as_deref(), Some(&queued.step_id));
+                            let _ = self
+                                .patch_check_run_ext(
+                                    repo,
+                                    CheckRunPatch {
+                                        check_id: *check_id,
+                                        check_name: &check_name,
+                                        status: "queued",
+                                        conclusion: None,
+                                        details_url: durl.as_deref(),
+                                        output,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
                     Some(crate::engine::pb::run_event::Payload::StepStarted(started)) => {
+                        started_steps.insert(started.step_id.clone());
                         if let Some((check_id, _)) = step_checks.get(&started.step_id) {
                             let check_name = format!("{check_prefix} / {}", started.step_id);
                             let cmd_line = spec_by_id
@@ -1434,6 +1613,11 @@ impl GitHubPoller {
                 "skipped",
                 "Skipped — Upstream DAG Failure",
                 "Step was skipped because an earlier dependency or wave failed.",
+            ),
+            Err(e) if crate::engine::is_run_cancelled_error(e) => (
+                "cancelled",
+                "Cancelled — Superseded by Newer Commit",
+                "Step was cancelled because a newer commit was pushed to this pull request.",
             ),
             Err(_) => (
                 "cancelled",

@@ -11,6 +11,9 @@ pub const MAX_MEMORY_MB: u32 = 524_288;
 pub const MIN_TIMEOUT_MS: u64 = 1;
 pub const MAX_TIMEOUT_MS: u64 = 86_400_000;
 pub const MAX_FLAKINESS_RETRIES: u8 = 10;
+pub const MAX_CONCURRENCY_GROUP_LEN: usize = 64;
+pub const MIN_CONCURRENCY_LIMIT: u32 = 1;
+pub const MAX_CONCURRENCY_LIMIT: u32 = 64;
 
 #[derive(Debug, Error)]
 pub enum DagError {
@@ -76,6 +79,21 @@ pub enum DagError {
         field: &'static str,
         pattern: String,
         reason: String,
+    },
+    #[error("step '{step}' has invalid concurrency_group '{group}': {reason}")]
+    InvalidConcurrencyGroup {
+        step: String,
+        group: String,
+        reason: &'static str,
+    },
+    #[error("invalid concurrency_limits key '{group}': {reason}")]
+    InvalidConcurrencyLimitKey { group: String, reason: &'static str },
+    #[error("concurrency_limits['{group}']={limit} is outside allowed range {min}..={max}")]
+    InvalidConcurrencyLimit {
+        group: String,
+        limit: u32,
+        min: u32,
+        max: u32,
     },
 }
 
@@ -284,6 +302,8 @@ pub struct StepSpec {
     pub distiller: DistillerKind,
     #[serde(default)]
     pub isolation: IsolationTier,
+    #[serde(default)]
+    pub concurrency_group: Option<String>,
 }
 
 fn default_workdir() -> String {
@@ -350,6 +370,8 @@ pub struct DagSpec {
     pub evals: Vec<EvalSpec>,
     #[serde(default)]
     pub schedule: Option<ScheduleSpec>,
+    #[serde(default)]
+    pub concurrency_limits: BTreeMap<String, u32>,
 }
 
 fn default_schema_version() -> String {
@@ -368,6 +390,23 @@ impl DagSpec {
             return Err(DagError::EmptySteps);
         }
 
+        for (group, &limit) in &self.concurrency_limits {
+            if let Err(reason) = validate_concurrency_group_name(group) {
+                return Err(DagError::InvalidConcurrencyLimitKey {
+                    group: group.clone(),
+                    reason,
+                });
+            }
+            if !(MIN_CONCURRENCY_LIMIT..=MAX_CONCURRENCY_LIMIT).contains(&limit) {
+                return Err(DagError::InvalidConcurrencyLimit {
+                    group: group.clone(),
+                    limit,
+                    min: MIN_CONCURRENCY_LIMIT,
+                    max: MAX_CONCURRENCY_LIMIT,
+                });
+            }
+        }
+
         let mut step_ids = HashSet::new();
         for step in &self.steps {
             if step.id.trim().is_empty() {
@@ -381,6 +420,15 @@ impl DagSpec {
             }
             if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
+            }
+            if let Some(ref group) = step.concurrency_group
+                && let Err(reason) = validate_concurrency_group_name(group)
+            {
+                return Err(DagError::InvalidConcurrencyGroup {
+                    step: step.id.clone(),
+                    group: group.clone(),
+                    reason,
+                });
             }
             validate_step_limits(step)?;
             match (!step.command.is_empty(), !step.commands.is_empty()) {
@@ -636,6 +684,27 @@ impl DagSpec {
     }
 }
 
+/// Validates a scheduling `concurrency_group` identifier.
+/// Allowed characters: ASCII `[A-Za-z0-9._-]`, length `1..=64`, excluding `.` and `..`.
+pub fn validate_concurrency_group_name(group: &str) -> Result<(), &'static str> {
+    if group.trim().is_empty() {
+        return Err("must not be empty or whitespace");
+    }
+    if group.len() > MAX_CONCURRENCY_GROUP_LEN {
+        return Err("exceeds maximum length of 64 bytes");
+    }
+    if group == "." || group == ".." {
+        return Err("must not be '.' or '..'");
+    }
+    if !group
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("must contain only ASCII letters, digits, '.', '_', or '-'");
+    }
+    Ok(())
+}
+
 fn validate_identifier(id: &str) -> Result<(), &'static str> {
     if id.len() > MAX_STEP_ID_LEN {
         return Err("exceeds maximum length of 128 bytes");
@@ -769,6 +838,7 @@ mod tests {
             resources: ResourceLimits::default(),
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
+            concurrency_group: None,
         }
     }
 
@@ -785,6 +855,7 @@ mod tests {
             ],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         let waves = dag.validate_and_plan().unwrap();
         assert_eq!(
@@ -805,6 +876,7 @@ mod tests {
             ],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         let err = dag.validate_and_plan().unwrap_err();
         match err {
@@ -928,6 +1000,7 @@ mod tests {
             ],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert_eq!(
             standalone_dag.plan_for_stages(&[Stage::Release]).unwrap(),
@@ -941,6 +1014,7 @@ mod tests {
             steps: vec![mk_step("a", &[])],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(invalid_dag.plan_for_stages(&[Stage::PrePr]).is_err());
 
@@ -1093,6 +1167,7 @@ mod tests {
             steps: vec![mk_step("prep", &[]), valid_step],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(valid_dag.validate_and_plan().is_ok());
 
@@ -1104,6 +1179,7 @@ mod tests {
             steps: vec![dot_workdir],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(dot_dag.validate_and_plan().is_ok());
 
@@ -1127,6 +1203,7 @@ mod tests {
                 steps: vec![s],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             };
             let err = dag.validate_and_plan().unwrap_err();
             assert!(
@@ -1160,6 +1237,7 @@ mod tests {
                 steps: vec![s_in],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .unwrap_err();
@@ -1177,6 +1255,7 @@ mod tests {
                 steps: vec![mk_step("prep", &[]), s_iface],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .unwrap_err();
@@ -1194,6 +1273,7 @@ mod tests {
                 steps: vec![s_out],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .unwrap_err();
@@ -1222,6 +1302,7 @@ mod tests {
             steps: vec![],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(matches!(
             empty_steps.validate_and_plan().unwrap_err(),
@@ -1236,6 +1317,7 @@ mod tests {
                 steps: vec![mk_step(bad_id, &[])],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             };
             let err = dag.validate_and_plan().unwrap_err();
             assert!(
@@ -1255,6 +1337,7 @@ mod tests {
                 steps: vec![s],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             };
             assert!(matches!(
                 dag.validate_and_plan().unwrap_err(),
@@ -1270,6 +1353,7 @@ mod tests {
                 steps: vec![ok_cmd],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .is_ok()
@@ -1282,6 +1366,7 @@ mod tests {
             steps: vec![mk_step("s1", &[]), mk_step("s1", &[])],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(matches!(
             dup_steps.validate_and_plan().unwrap_err(),
@@ -1296,6 +1381,7 @@ mod tests {
                 steps: vec![mk_step("s1", &[])],
                 evals: vec![mk_eval(bad_eval_id, &["s1"], "Check safety")],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             };
             assert!(matches!(
                 dag.validate_and_plan().unwrap_err(),
@@ -1311,6 +1397,7 @@ mod tests {
                 steps: vec![mk_step("s1", &[])],
                 evals: vec![mk_eval("e1", &["s1"], bad_rubric)],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             };
             assert!(matches!(
                 dag.validate_and_plan().unwrap_err(),
@@ -1325,6 +1412,7 @@ mod tests {
             steps: vec![mk_step("judge", &[])],
             evals: vec![mk_eval("judge", &[], "Check safety")],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(matches!(
             step_eval_collision.validate_and_plan().unwrap_err(),
@@ -1340,6 +1428,7 @@ mod tests {
                 mk_eval("judge", &["s1"], "Check 2"),
             ],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(matches!(
             eval_eval_collision.validate_and_plan().unwrap_err(),
@@ -1353,6 +1442,7 @@ mod tests {
             steps: vec![mk_step("s1", &[])],
             evals: vec![mk_eval("judge", &["missing"], "Check safety")],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(matches!(
             eval_unknown_dep.validate_and_plan().unwrap_err(),
@@ -1369,6 +1459,7 @@ mod tests {
                 mk_eval("e2", &["e1"], "Check 2"),
             ],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(matches!(
             eval_depends_on_eval.validate_and_plan().unwrap_err(),
@@ -1383,6 +1474,7 @@ mod tests {
             steps: vec![mk_step("s1", &["e1"])],
             evals: vec![mk_eval("e1", &[], "Check 1")],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(matches!(
             step_depends_on_eval.validate_and_plan().unwrap_err(),
@@ -1397,6 +1489,7 @@ mod tests {
             steps: vec![mk_step("s1", &[])],
             evals: vec![mk_eval("e1", &["s1"], "Check safety")],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert_eq!(
             valid_eval_dag.validate_and_plan().unwrap(),
@@ -1425,6 +1518,7 @@ mod tests {
                 blocking: true,
             }],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         assert!(dag.validate_and_plan().is_ok());
         assert_eq!(
@@ -1449,6 +1543,7 @@ mod tests {
             steps: vec![bad_in],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         }
         .validate_and_plan()
         .unwrap_err();
@@ -1466,6 +1561,7 @@ mod tests {
             steps: vec![mk_step("prep", &[]), bad_iface],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         }
         .validate_and_plan()
         .unwrap_err();
@@ -1483,6 +1579,7 @@ mod tests {
             steps: vec![bad_out],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         }
         .validate_and_plan()
         .unwrap_err();
@@ -1512,6 +1609,7 @@ mod tests {
             steps: vec![empty_both],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         }
         .validate_and_plan()
         .unwrap_err();
@@ -1529,6 +1627,7 @@ mod tests {
             steps: vec![both_set],
             evals: vec![],
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         }
         .validate_and_plan()
         .unwrap_err();
@@ -1608,6 +1707,7 @@ mod tests {
                 steps: vec![s],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .unwrap_err();
@@ -1625,7 +1725,7 @@ mod tests {
                 name: "nul-single".into(),
                 steps: vec![nul_single],
                 evals: vec![],
-                schedule: None,
+                schedule: None, concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .unwrap_err(),
@@ -1641,7 +1741,7 @@ mod tests {
                 name: "nul-multi".into(),
                 steps: vec![nul_multi],
                 evals: vec![],
-                schedule: None,
+                schedule: None, concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .unwrap_err(),
@@ -1665,6 +1765,7 @@ mod tests {
                 steps: vec![s],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
             .unwrap_err();
@@ -1727,6 +1828,7 @@ mod tests {
             steps: vec![mk_step(step_id, &[])],
             evals,
             schedule: None,
+            concurrency_limits: BTreeMap::new(),
         };
         let mk_eval = |id: &str| EvalSpec {
             id: id.into(),
@@ -1803,6 +1905,7 @@ mod tests {
                 steps: vec![step],
                 evals: vec![],
                 schedule: None,
+                concurrency_limits: BTreeMap::new(),
             }
             .validate_and_plan()
         };
@@ -1888,5 +1991,140 @@ mod tests {
                 } if step == "f" && max_retries == bad
             ));
         }
+    }
+
+    #[test]
+    fn issue_226_validates_concurrency_group_and_limits_at_exact_boundaries() {
+        // Default JSON omits both fields cleanly.
+        let minimal: DagSpec = serde_json::from_str(
+            r#"{ "name": "no-cg", "steps": [{ "id": "s", "command": ["true"] }] }"#,
+        )
+        .unwrap();
+        assert!(minimal.concurrency_limits.is_empty());
+        assert!(minimal.steps[0].concurrency_group.is_none());
+        assert!(minimal.validate_and_plan().is_ok());
+
+        // Valid boundaries: len == 1, len == 64, all allowed chars, limits == 1 and 64.
+        let len_64 = "g".repeat(MAX_CONCURRENCY_GROUP_LEN);
+        let len_65 = "g".repeat(MAX_CONCURRENCY_GROUP_LEN + 1);
+        for ok_group in ["a", "mutation", "A0_b-c.d", len_64.as_str()] {
+            assert_eq!(validate_concurrency_group_name(ok_group), Ok(()));
+        }
+        for ok_limit in [MIN_CONCURRENCY_LIMIT, MAX_CONCURRENCY_LIMIT] {
+            let mut s = mk_step("mut", &[]);
+            s.concurrency_group = Some(len_64.clone());
+            let mut limits = BTreeMap::new();
+            limits.insert(len_64.clone(), ok_limit);
+            let dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "cg-ok".into(),
+                steps: vec![s],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: limits,
+            };
+            assert!(dag.validate_and_plan().is_ok());
+        }
+
+        // Invalid group names on both step.concurrency_group and DagSpec.concurrency_limits keys.
+        for bad_group in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\0b",
+            "a:b",
+            len_65.as_str(),
+        ] {
+            assert!(
+                validate_concurrency_group_name(bad_group).is_err(),
+                "expected error for {bad_group:?}"
+            );
+            let mut s = mk_step("bad_cg", &[]);
+            s.concurrency_group = Some(bad_group.into());
+            let err = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-cg".into(),
+                steps: vec![s],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DagError::InvalidConcurrencyGroup { ref step, ref group, .. }
+                    if step == "bad_cg" && group == bad_group
+                ),
+                "unexpected err for {bad_group:?}: {err:?}"
+            );
+
+            let mut limits = BTreeMap::new();
+            limits.insert(bad_group.into(), 1);
+            let err = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-limit-key".into(),
+                steps: vec![mk_step("ok", &[])],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: limits,
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DagError::InvalidConcurrencyLimitKey { ref group, .. }
+                    if group == bad_group
+                ),
+                "unexpected key err for {bad_group:?}: {err:?}"
+            );
+        }
+
+        // Invalid limits: 0 and 65.
+        for bad_limit in [0u32, MAX_CONCURRENCY_LIMIT + 1] {
+            let mut limits = BTreeMap::new();
+            limits.insert("mutation".into(), bad_limit);
+            let err = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-limit".into(),
+                steps: vec![mk_step("ok", &[])],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: limits,
+            }
+            .validate_and_plan()
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                DagError::InvalidConcurrencyLimit {
+                    ref group,
+                    limit,
+                    min: 1,
+                    max: 64,
+                } if group == "mutation" && limit == bad_limit
+            ));
+        }
+
+        // Round-trips JSON fields cleanly.
+        let parsed: DagSpec = serde_json::from_str(
+            r#"{
+                "name": "cg-json",
+                "concurrency_limits": { "mutation": 2 },
+                "steps": [{ "id": "m1", "command": ["cargo", "mutants"], "concurrency_group": "mutation" }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.concurrency_limits.get("mutation"), Some(&2));
+        assert_eq!(
+            parsed.steps[0].concurrency_group.as_deref(),
+            Some("mutation")
+        );
+        assert!(parsed.validate_and_plan().is_ok());
     }
 }

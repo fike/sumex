@@ -74,6 +74,8 @@ export interface StepInput {
   resources?: ResourceLimits;
   distiller?: DistillerKind;
   isolation?: IsolationTier;
+  /** Optional scheduling concurrency group limiting parallel execution of heavy steps. */
+  concurrency_group?: string;
 }
 
 /** Fully identified pipeline step specification. */
@@ -101,6 +103,8 @@ export interface PipelineSpec {
   steps: StepSpec[];
   evals?: EvalSpec[];
   schedule?: ScheduleSpec;
+  /** Optional per-group concurrency limits (integers `1..=64`; server policy takes the minimum). */
+  concurrency_limits?: Record<string, number>;
 }
 
 /** Configuration accepted by {@link definePipeline}. */
@@ -140,6 +144,36 @@ function validateStaticEnv(stepId: string, env: unknown): void {
   }
 }
 
+function validateConcurrencyGroupName(label: string, group: unknown): void {
+  if (typeof group !== "string" || group.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (group.length > 64) {
+    throw new Error(`${label} exceeds maximum length of 64 bytes`);
+  }
+  if (group === "." || group === "..") {
+    throw new Error(`${label} must not be '.' or '..'`);
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(group)) {
+    throw new Error(`${label} must contain only ASCII letters, digits, '.', '_', or '-'`);
+  }
+}
+
+function validateConcurrencyLimits(limits: unknown): void {
+  if (limits === undefined) {
+    return;
+  }
+  if (limits === null || typeof limits !== "object" || Array.isArray(limits)) {
+    throw new Error("concurrency_limits must be a plain number record");
+  }
+  for (const [group, limit] of Object.entries(limits as Record<string, unknown>)) {
+    validateConcurrencyGroupName(`concurrency_limits['${group}']`, group);
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 64) {
+      throw new Error(`concurrency_limits['${group}'] must be an integer between 1 and 64`);
+    }
+  }
+}
+
 function validateStepConfig(stepId: string, config: StepInput): void {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${stepId}' config must be an object`);
@@ -167,6 +201,9 @@ function validateStepConfig(stepId: string, config: StepInput): void {
     }
   }
   validateStaticEnv(stepId, config.env);
+  if (config.concurrency_group !== undefined) {
+    validateConcurrencyGroupName(`step '${stepId}' concurrency_group`, config.concurrency_group);
+  }
 }
 
 /** Defines an individual DAG execution step. */
@@ -187,6 +224,7 @@ export function evalStep(id: string, config: EvalInput): EvalSpec {
 
 /** Defines a versioned Sumex pipeline configuration. */
 export function definePipeline(config: PipelineInput): PipelineSpec {
+  validateConcurrencyLimits(config.concurrency_limits);
   return {
     ...config,
     schema_version: "1.0",

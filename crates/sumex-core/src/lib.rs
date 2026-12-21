@@ -23,10 +23,12 @@ pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, Works
 pub use cas::{
     ActionCacheEntry, AgentFinOpsSummary, CasStore, DEFAULT_GC_MIN_BLOB_AGE_SECS,
     DEFAULT_MAX_BLOB_BYTES, FinOpsSummary, GcOptions, GcStats, RepoFinOpsSummary, StoredRun,
+    StoredStepQueueEntry,
 };
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,
-    IsolationTier, ResourceLimits, ScheduleSpec, Stage, StepSpec,
+    IsolationTier, MAX_CONCURRENCY_GROUP_LEN, MAX_CONCURRENCY_LIMIT, MIN_CONCURRENCY_LIMIT,
+    ResourceLimits, ScheduleSpec, Stage, StepSpec, validate_concurrency_group_name,
 };
 pub use merge_queue::{QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue};
 pub use patch::{

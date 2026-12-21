@@ -64,6 +64,8 @@ pub(crate) struct TrustedExecutionOptions {
     pub trusted_base_repo: Option<PathBuf>,
     pub trusted_pipeline_ts: Option<String>,
     pub force_high_risk_isolation: bool,
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    pub pr_key: Option<String>,
 }
 
 /// Parses a stage filter string (`""` -> `[PrePr]`, `"all"`/`"*"` -> `[]`, or comma-separated stages).

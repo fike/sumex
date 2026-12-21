@@ -134,6 +134,20 @@ pub struct FinOpsSummary {
     pub by_agent: Vec<AgentFinOpsSummary>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredStepQueueEntry {
+    pub ticket_id: String,
+    pub run_id: String,
+    pub repo_id: String,
+    pub pr_key: String,
+    pub step_id: String,
+    pub concurrency_group: String,
+    pub weight: u32,
+    pub state: String,
+    pub enqueued_at_unix_ms: u64,
+    pub started_at_unix_ms: Option<u64>,
+}
+
 /// Configuration options for a single CAS garbage collection cycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcOptions {
@@ -638,6 +652,105 @@ impl CasStore {
         )
         .execute(&self.pool)
         .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Persists a queued step concurrency ticket in SQLite WAL.
+    pub async fn enqueue_step_queue_entry(&self, entry: &StoredStepQueueEntry) -> Result<()> {
+        let weight = i64::from(entry.weight.max(1));
+        let enqueued_at = i64::try_from(entry.enqueued_at_unix_ms).unwrap_or(i64::MAX);
+        let started_at = entry
+            .started_at_unix_ms
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        sqlx::query(
+            r#"
+            INSERT INTO step_queue_entries (
+                ticket_id, run_id, repo_id, pr_key, step_id, concurrency_group,
+                weight, state, enqueued_at_unix_ms, started_at_unix_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ticket_id) DO UPDATE SET
+                state = excluded.state,
+                started_at_unix_ms = excluded.started_at_unix_ms
+            "#,
+        )
+        .bind(&entry.ticket_id)
+        .bind(&entry.run_id)
+        .bind(&entry.repo_id)
+        .bind(&entry.pr_key)
+        .bind(&entry.step_id)
+        .bind(&entry.concurrency_group)
+        .bind(weight)
+        .bind(&entry.state)
+        .bind(enqueued_at)
+        .bind(started_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Transitions a persisted step queue ticket to `RUNNING` and records `started_at_unix_ms`.
+    pub async fn mark_step_queue_entry_running(
+        &self,
+        ticket_id: &str,
+        started_at_unix_ms: u64,
+    ) -> Result<bool> {
+        let started = i64::try_from(started_at_unix_ms).unwrap_or(i64::MAX);
+        let res = sqlx::query(
+            "UPDATE step_queue_entries SET state = 'RUNNING', started_at_unix_ms = ? WHERE ticket_id = ?",
+        )
+        .bind(started)
+        .bind(ticket_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Removes a step queue ticket row once the permit is released or cancelled.
+    pub async fn delete_step_queue_entry(&self, ticket_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM step_queue_entries WHERE ticket_id = ?")
+            .bind(ticket_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Lists all persisted step queue entries ordered by enqueue time and ticket ID.
+    pub async fn list_step_queue_entries(&self) -> Result<Vec<StoredStepQueueEntry>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT ticket_id, run_id, repo_id, pr_key, step_id, concurrency_group,
+                   weight, state, enqueued_at_unix_ms, started_at_unix_ms
+            FROM step_queue_entries
+            ORDER BY enqueued_at_unix_ms ASC, ticket_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| StoredStepQueueEntry {
+                ticket_id: r.get("ticket_id"),
+                run_id: r.get("run_id"),
+                repo_id: r.get("repo_id"),
+                pr_key: r.get("pr_key"),
+                step_id: r.get("step_id"),
+                concurrency_group: r.get("concurrency_group"),
+                weight: u32::try_from(r.get::<i64, _>("weight").max(1)).unwrap_or(u32::MAX),
+                state: r.get("state"),
+                enqueued_at_unix_ms: u64::try_from(r.get::<i64, _>("enqueued_at_unix_ms"))
+                    .unwrap_or(0),
+                started_at_unix_ms: r
+                    .get::<Option<i64>, _>("started_at_unix_ms")
+                    .and_then(|v| u64::try_from(v).ok()),
+            })
+            .collect())
+    }
+
+    /// Clears stale step queue tickets left behind by an abrupt control-plane restart.
+    pub async fn recover_stale_step_queue_entries(&self) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM step_queue_entries")
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 
@@ -1308,6 +1421,30 @@ async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
                 .execute(&mut *conn)
                 .await?;
             record_migration(&mut conn, 3, "v3_runs_observability_and_indexes", now).await?;
+        }
+
+        if !applied.contains(&4) {
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS step_queue_entries (
+                    ticket_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    repo_id TEXT NOT NULL,
+                    pr_key TEXT NOT NULL,
+                    step_id TEXT NOT NULL,
+                    concurrency_group TEXT NOT NULL,
+                    weight INTEGER NOT NULL DEFAULT 1,
+                    state TEXT NOT NULL,
+                    enqueued_at_unix_ms INTEGER NOT NULL,
+                    started_at_unix_ms INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_step_queue_group_state
+                    ON step_queue_entries(concurrency_group, state, enqueued_at_unix_ms);
+                "#,
+            )
+            .execute(&mut *conn)
+            .await?;
+            record_migration(&mut conn, 4, "v4_step_queue_entries", now).await?;
         }
 
         Ok::<(), anyhow::Error>(())
@@ -2725,7 +2862,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            vec![1, 2, 3]
+            vec![1, 2, 3, 4]
         );
 
         // Reopening is idempotent and does not rewrite applied_at.
@@ -3036,5 +3173,68 @@ mod tests {
         );
         assert_eq!(cas.reconcile_orphaned_runs().await.unwrap(), 0);
         assert_eq!(cas.count_session_runs("s1").await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn issue_226_persists_updates_deletes_and_recovers_step_queue_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        assert!(cas.list_step_queue_entries().await.unwrap().is_empty());
+        assert!(
+            !cas.mark_step_queue_entry_running("missing", 10)
+                .await
+                .unwrap()
+        );
+        assert!(!cas.delete_step_queue_entry("missing").await.unwrap());
+
+        let e1 = StoredStepQueueEntry {
+            ticket_id: "t-1".into(),
+            run_id: "run-1".into(),
+            repo_id: "fike/sumex".into(),
+            pr_key: "pr#1".into(),
+            step_id: "test-mutation".into(),
+            concurrency_group: "mutation".into(),
+            weight: 1,
+            state: "QUEUED".into(),
+            enqueued_at_unix_ms: 100,
+            started_at_unix_ms: None,
+        };
+        let e2 = StoredStepQueueEntry {
+            ticket_id: "t-2".into(),
+            enqueued_at_unix_ms: 200,
+            step_id: "test-mutation-core-0".into(),
+            ..e1.clone()
+        };
+        cas.enqueue_step_queue_entry(&e2).await.unwrap();
+        cas.enqueue_step_queue_entry(&e1).await.unwrap();
+
+        let listed = cas.list_step_queue_entries().await.unwrap();
+        assert_eq!(listed, vec![e1.clone(), e2.clone()]);
+
+        assert!(cas.mark_step_queue_entry_running("t-1", 555).await.unwrap());
+        let after_mark = cas.list_step_queue_entries().await.unwrap();
+        assert_eq!(after_mark[0].state, "RUNNING");
+        assert_eq!(after_mark[0].started_at_unix_ms, Some(555));
+        assert_eq!(after_mark[1].state, "QUEUED");
+        assert_eq!(after_mark[1].started_at_unix_ms, None);
+
+        assert!(cas.delete_step_queue_entry("t-1").await.unwrap());
+        assert!(!cas.delete_step_queue_entry("t-1").await.unwrap());
+
+        // Reopen across simulated restart: t-2 survives until recovery clears stale entries.
+        let reopened = CasStore::open(dir.path()).await.unwrap();
+        let survivors = reopened.list_step_queue_entries().await.unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].ticket_id, "t-2");
+
+        assert_eq!(
+            reopened.recover_stale_step_queue_entries().await.unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened.recover_stale_step_queue_entries().await.unwrap(),
+            0
+        );
+        assert!(reopened.list_step_queue_entries().await.unwrap().is_empty());
     }
 }

@@ -69,6 +69,16 @@ pub(super) fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'st
     use crate::engine::pb::run_event::Payload;
     let payload = ev.payload.as_ref()?;
     let (name, val) = match payload {
+        Payload::StepQueued(q) => (
+            "step_queued",
+            json!({
+                "run_id": ev.run_id,
+                "step_id": q.step_id,
+                "concurrency_group": q.concurrency_group,
+                "queue_position": q.queue_position,
+                "reason": q.reason,
+            }),
+        ),
         Payload::StepStarted(s) => (
             "step_started",
             json!({
@@ -282,4 +292,36 @@ pub(super) async fn handle_mcp_sse(
             .interval(std::time::Duration::from_secs(15))
             .text("keepalive"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_226_run_event_to_sse_serializes_step_queued() {
+        let ev = crate::engine::pb::RunEvent {
+            run_id: "run_1".into(),
+            timestamp_unix_ms: 42,
+            payload: Some(crate::engine::pb::run_event::Payload::StepQueued(
+                crate::engine::pb::StepQueuedEvent {
+                    step_id: "test-mutation".into(),
+                    concurrency_group: "mutation".into(),
+                    queue_position: 3,
+                    reason: "waiting for concurrency group 'mutation' (2/2 active)".into(),
+                },
+            )),
+        };
+        let (event_name, data) = run_event_to_sse(&ev).unwrap();
+        assert_eq!(event_name, "step_queued");
+        let parsed: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(parsed["run_id"], "run_1");
+        assert_eq!(parsed["step_id"], "test-mutation");
+        assert_eq!(parsed["concurrency_group"], "mutation");
+        assert_eq!(parsed["queue_position"], 3);
+        assert_eq!(
+            parsed["reason"],
+            "waiting for concurrency group 'mutation' (2/2 active)"
+        );
+    }
 }

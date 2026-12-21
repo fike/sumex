@@ -22,7 +22,7 @@ use sumex_policy::AuditActor;
 use tracing::{info, warn};
 
 pub(super) const MAX_PR_FAILURE_ENTRIES: usize = 4096;
-pub(super) const MAX_PR_FAILURE_ATTEMPTS: u32 = 5;
+pub(super) const MAX_PR_FAILURE_ATTEMPTS: u32 = 3;
 pub(super) const PR_FAILURE_INITIAL_BACKOFF_MS: u64 = 60_000;
 pub(super) const DEFAULT_BRANCH_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
 pub(super) const MAX_TELEMETRY_RECORDS: usize = 500;
@@ -169,6 +169,10 @@ pub(super) fn classify_pr_actor(
         }
     }
     "HUMAN"
+}
+
+pub(super) fn is_pr_backoff_active(now_ms: u64, next_retry_ms: u64) -> bool {
+    now_ms < next_retry_ms
 }
 
 impl GitHubPoller {
@@ -392,18 +396,30 @@ impl GitHubPoller {
             }
 
             let fail_key = (repo.to_string(), pr.number, pr.head.sha.clone());
-            if let Some(backoff) = self.pr_failures.read().await.get(&fail_key).copied() {
-                if backoff.attempts >= MAX_PR_FAILURE_ATTEMPTS {
-                    continue;
-                }
-                if now_ms < backoff.next_retry_ms {
-                    // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
-                    all_succeeded = false;
-                    continue;
-                }
-            }
+            // Immediately cancel any obsolete in-flight run for an older SHA on this PR and reset
+            // stale failure backoff entries so a fresh commit starts cleanly at attempt 1.
+            self.cancel_superseded_pr_run(repo, pr.number, &pr.head.sha);
+            self.pr_failures
+                .write()
+                .await
+                .retain(|(r, n, s), _| !(r == repo && *n == pr.number && s != &pr.head.sha));
+            let prior_attempts =
+                if let Some(backoff) = self.pr_failures.read().await.get(&fail_key).copied() {
+                    if backoff.attempts >= self.max_pr_failure_attempts {
+                        continue;
+                    }
+                    if is_pr_backoff_active(now_ms, backoff.next_retry_ms) {
+                        // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
+                        all_succeeded = false;
+                        continue;
+                    }
+                    backoff.attempts
+                } else {
+                    0
+                };
 
-            match self.process_pr(repo, &pr).await {
+            let next_attempt = prior_attempts.saturating_add(1);
+            match self.process_pr(repo, &pr, next_attempt).await {
                 Ok(()) => {
                     self.pr_failures.write().await.remove(&fail_key);
                     insert_cursor_sha(&mut *self.seen_shas.write().await, key);
@@ -412,6 +428,16 @@ impl GitHubPoller {
                         detailed_key,
                     );
                     self.persist_cursors().await;
+                }
+                Err(e) if crate::engine::is_run_cancelled_error(&e) => {
+                    // Superseded by a newer commit SHA: do not penalize retry backoff or cache ETag.
+                    all_succeeded = false;
+                    info!(
+                        repo = %repo,
+                        pr = pr.number,
+                        sha = %pr.head.sha,
+                        "PR run cancelled because a newer commit superseded it"
+                    );
                 }
                 Err(e) => {
                     let attempts = {
@@ -431,13 +457,14 @@ impl GitHubPoller {
                         });
                         entry.attempts = entry.attempts.saturating_add(1);
                         let exp_shift = entry.attempts.saturating_sub(1).min(6);
-                        let delay_ms = PR_FAILURE_INITIAL_BACKOFF_MS
+                        let delay_ms = self
+                            .pr_failure_initial_backoff_ms
                             .saturating_mul(1u64 << exp_shift)
                             .min(MAX_RATE_LIMIT_BACKOFF_MS);
                         entry.next_retry_ms = unix_now_ms().saturating_add(delay_ms);
                         entry.attempts
                     };
-                    if attempts < MAX_PR_FAILURE_ATTEMPTS {
+                    if attempts < self.max_pr_failure_attempts {
                         all_succeeded = false;
                     }
                     let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
@@ -446,6 +473,7 @@ impl GitHubPoller {
                         pr = pr.number,
                         sha = %pr.head.sha,
                         attempts,
+                        max_attempts = self.max_pr_failure_attempts,
                         error = %redacted_err,
                         "failed processing PR"
                     );
@@ -702,12 +730,69 @@ impl GitHubPoller {
         Ok(())
     }
 
-    pub(super) async fn process_pr(&self, repo: &str, pr: &GhPullRequest) -> Result<()> {
+    pub(super) async fn process_pr(
+        &self,
+        repo: &str,
+        pr: &GhPullRequest,
+        attempt: u32,
+    ) -> Result<()> {
+        struct ActivePrRunGuard {
+            runs: Arc<std::sync::Mutex<HashMap<(String, u64), super::ActivePrRun>>>,
+            key: (String, u64),
+            head_sha: String,
+        }
+        impl Drop for ActivePrRunGuard {
+            fn drop(&mut self) {
+                let mut guard = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+                if guard
+                    .get(&self.key)
+                    .is_some_and(|active| active.head_sha == self.head_sha)
+                {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+        struct WatcherAbortGuard(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for WatcherAbortGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let run_key = (repo.to_string(), pr.number);
+        {
+            let mut guard = self
+                .active_pr_runs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = guard.get(&run_key)
+                && prev.head_sha != pr.head.sha
+            {
+                let _ = prev.cancel_tx.send(true);
+            }
+            guard.insert(
+                run_key.clone(),
+                super::ActivePrRun {
+                    head_sha: pr.head.sha.clone(),
+                    cancel_tx: cancel_tx.clone(),
+                },
+            );
+        }
+        let _active_guard = ActivePrRunGuard {
+            runs: Arc::clone(&self.active_pr_runs),
+            key: run_key,
+            head_sha: pr.head.sha.clone(),
+        };
+
         info!(
             repo = %repo,
             pr = pr.number,
             sha = %pr.head.sha,
             branch = %pr.head.git_ref,
+            attempt,
             "detected new PR commit; starting Sumex CI run"
         );
 
@@ -773,14 +858,16 @@ impl GitHubPoller {
         let (mirror_path, unified_diff, trusted_pipeline_ts) = match prep_res {
             Ok(pair) => pair,
             Err(e) => {
-                self.report_runner_error(
+                self.report_runner_error(super::checks::RunnerErrorReport {
                     repo,
-                    pr.number,
-                    &pr.head.sha,
+                    pr_number: pr.number,
+                    sha: &pr.head.sha,
                     check_run_id,
-                    &e,
-                    token.as_deref(),
-                )
+                    err: &e,
+                    active_token: token.as_deref(),
+                    attempt,
+                    max_attempts: self.max_pr_failure_attempts,
+                })
                 .await;
                 return Err(e);
             }
@@ -801,6 +888,79 @@ impl GitHubPoller {
             session_id: Some(format!("gh-pr-{repo}#{}", pr.number)),
             origin_ref: Some(format!("https://github.com/{repo}/pull/{}", pr.number)),
         };
+
+        let _watcher_guard =
+            WatcherAbortGuard(self.supersede_watch_interval.and_then(|interval| {
+                let client = self.http.as_ref().ok()?.clone();
+                let url = format!(
+                    "{}/repos/{}/pulls/{}",
+                    self.config.api_base_url.trim_end_matches('/'),
+                    repo,
+                    pr.number
+                );
+                let expected_sha = pr.head.sha.clone();
+                let tok = token.clone();
+                let tx = cancel_tx.clone();
+                Some(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    // Delay the initial tick by `interval` so fast runs emit zero extra API calls.
+                    ticker.tick().await;
+                    let mut etag: Option<String> = None;
+                    loop {
+                        ticker.tick().await;
+                        if *tx.borrow() {
+                            break;
+                        }
+                        let mut req = client
+                            .get(&url)
+                            .header("Accept", "application/vnd.github+json")
+                            .header("X-GitHub-Api-Version", "2022-11-28");
+                        if let Some(ref t) = tok {
+                            req = req.bearer_auth(t);
+                        }
+                        if let Some(ref e) = etag {
+                            req = req.header("If-None-Match", e);
+                        }
+                        let Ok(resp) = req.send().await else {
+                            continue;
+                        };
+                        if resp.status() == StatusCode::NOT_MODIFIED {
+                            continue;
+                        }
+                        if !resp.status().is_success() {
+                            continue;
+                        }
+                        if let Some(new_etag) = resp
+                            .headers()
+                            .get(reqwest::header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            etag = Some(new_etag.to_string());
+                        }
+                        let Ok(doc) = crate::http_util::read_capped_json::<serde_json::Value>(
+                            resp,
+                            crate::http_util::MAX_API_RESPONSE_BYTES,
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let head_changed = doc
+                            .pointer("/head/sha")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s != expected_sha);
+                        let closed = doc
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.eq_ignore_ascii_case("open"));
+                        if head_changed || closed {
+                            let _ = tx.send(true);
+                            break;
+                        }
+                    }
+                }))
+            }));
 
         let (run_res, step_check_urls) = self
             .execute_with_live_step_checks(
@@ -823,9 +983,12 @@ impl GitHubPoller {
                     trusted_base_repo: Some(mirror_path.clone()),
                     trusted_pipeline_ts,
                     force_high_risk_isolation: untrusted_pr,
+                    cancel_rx: Some(cancel_rx),
+                    pr_key: Some(format!("pr#{}", pr.number)),
                 },
             )
             .await;
+        drop(_watcher_guard);
 
         match run_res {
             Ok(res) => {
@@ -889,15 +1052,33 @@ impl GitHubPoller {
                     MAX_TELEMETRY_RECORDS,
                 );
             }
+            Err(e) if crate::engine::is_run_cancelled_error(&e) => {
+                let _ = self
+                    .complete_check_run(
+                        repo,
+                        "Sumex CI (Checks API)",
+                        &pr.head.sha,
+                        check_run_id,
+                        "cancelled",
+                        serde_json::json!({
+                            "title": truncate(&format!("Sumex CI — Superseded (PR #{})", pr.number), 255),
+                            "summary": "Run was cancelled because a newer commit was pushed to this pull request.",
+                        }),
+                    )
+                    .await;
+                return Err(e);
+            }
             Err(e) => {
-                self.report_runner_error(
+                self.report_runner_error(super::checks::RunnerErrorReport {
                     repo,
-                    pr.number,
-                    &pr.head.sha,
+                    pr_number: pr.number,
+                    sha: &pr.head.sha,
                     check_run_id,
-                    &e,
-                    token.as_deref(),
-                )
+                    err: &e,
+                    active_token: token.as_deref(),
+                    attempt,
+                    max_attempts: self.max_pr_failure_attempts,
+                })
                 .await;
                 return Err(e);
             }

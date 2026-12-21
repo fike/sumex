@@ -121,6 +121,7 @@ mod tests {
             resources: ResourceLimits::default(),
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
+            concurrency_group: None,
         }
     }
 
@@ -4949,6 +4950,7 @@ mod issue_112_k8s_token_tests {
             resources: ResourceLimits::default(),
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
+            concurrency_group: None,
         }
     }
 
@@ -5953,6 +5955,7 @@ mod issue_112_k8s_token_tests {
             resources: sumex_core::ResourceLimits::default(),
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
         };
         let out = hybrid.execute_step(&hybrid_ws, &step).await.unwrap();
         assert_eq!(out.exit_code, 0);
