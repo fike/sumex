@@ -85,6 +85,11 @@ pub(in crate::github) struct PollerCursorState {
     pub(in crate::github) seen_tags: HashMap<String, HashSet<String>>,
 }
 
+pub(in crate::github) struct ActivePrRun {
+    pub(in crate::github) head_sha: String,
+    pub(in crate::github) cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
 pub struct GitHubPoller {
     pub(in crate::github) config: GitHubConfig,
     pub(in crate::github) engine: Arc<SumexEngine>,
@@ -94,6 +99,11 @@ pub struct GitHubPoller {
     pub(in crate::github) cursors: RwLock<PollerCursorState>,
     pub(in crate::github) cursor_persist_lock: Arc<tokio::sync::Mutex<()>>,
     pub(in crate::github) pr_failures: RwLock<HashMap<(String, u64, String), PrFailureBackoff>>,
+    pub(in crate::github) active_pr_runs:
+        Arc<std::sync::Mutex<HashMap<(String, u64), ActivePrRun>>>,
+    pub(in crate::github) max_pr_failure_attempts: u32,
+    pub(in crate::github) pr_failure_initial_backoff_ms: u64,
+    pub(in crate::github) supersede_watch_interval: Option<Duration>,
     pub(in crate::github) default_branches: RwLock<HashMap<String, (String, u64)>>,
     pub(in crate::github) installation_tokens: RwLock<HashMap<String, CachedInstallationToken>>,
     pub(in crate::github) token_refresh_locks:
@@ -167,6 +177,8 @@ impl GitHubPoller {
         for (repo, _, head_sha, _) in &loaded_cursors.seen_pr_keys {
             insert_cursor_sha(&mut seen_pr_shas, (repo.clone(), head_sha.clone()));
         }
+        let default_supersede_interval = (config.poll_interval_secs > 0)
+            .then(|| Duration::from_secs(config.poll_interval_secs.max(15)));
         Self {
             config,
             engine,
@@ -176,6 +188,10 @@ impl GitHubPoller {
             cursors: RwLock::new(loaded_cursors),
             cursor_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
             pr_failures: RwLock::new(HashMap::new()),
+            active_pr_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            max_pr_failure_attempts: actor::MAX_PR_FAILURE_ATTEMPTS,
+            pr_failure_initial_backoff_ms: actor::PR_FAILURE_INITIAL_BACKOFF_MS,
+            supersede_watch_interval: default_supersede_interval,
             default_branches: RwLock::new(HashMap::new()),
             installation_tokens: RwLock::new(HashMap::new()),
             token_refresh_locks: std::sync::Mutex::new(HashMap::new()),
@@ -221,6 +237,39 @@ impl GitHubPoller {
             self.git_network_timeout = timeout;
         }
         self
+    }
+
+    /// Configures the maximum retry attempts for repeated `RUNNER_ERROR` failures on the same PR SHA.
+    pub fn with_max_pr_failure_attempts(mut self, attempts: u32) -> Self {
+        self.max_pr_failure_attempts = attempts.max(1);
+        self
+    }
+
+    /// Configures the initial exponential backoff delay after a failed PR run attempt.
+    pub fn with_pr_failure_initial_backoff(mut self, delay: Duration) -> Self {
+        self.pr_failure_initial_backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Configures the interval for live PR head-SHA superseding checks (`None` disables).
+    pub fn with_supersede_watch_interval(mut self, interval: Option<Duration>) -> Self {
+        self.supersede_watch_interval = interval.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// Cancels an active in-flight PR run if its `head_sha` differs from `new_sha`.
+    pub fn cancel_superseded_pr_run(&self, repo: &str, pr_number: u64, new_sha: &str) -> bool {
+        let guard = self
+            .active_pr_runs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = guard.get(&(repo.to_string(), pr_number))
+            && active.head_sha != new_sha
+        {
+            let _ = active.cancel_tx.send(true);
+            return true;
+        }
+        false
     }
 }
 
@@ -7734,7 +7783,7 @@ export default definePipeline({
         assert_eq!(token_calls.load(Ordering::SeqCst), 2);
 
         // 3. pr_failures backoff skips during cooldown without caching pulls ETag, retries after expiry,
-        //    and caches pulls ETag once MAX_PR_FAILURE_ATTEMPTS (5) is reached.
+        //    and caches pulls ETag once MAX_PR_FAILURE_ATTEMPTS (3) is reached.
         let status_before_prs = status_calls.load(Ordering::SeqCst);
         let fail_key = ("acme/demo".to_string(), 9u64, missing_sha.to_string());
         let tok_now = poller.resolve_auth_token("acme/demo").await.unwrap();
@@ -8168,6 +8217,466 @@ export default definePipeline({
                 .is_empty()
         );
         assert_eq!(get_calls.load(Ordering::SeqCst), calls_before);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn issue_226_classifies_runner_errors_and_avoids_misleading_pipeline_hints() {
+        let pool_b_md = build_runner_error_markdown_with_attempts(
+            98,
+            "1526835f330a3de5",
+            "remote runner error: SandboxClaim sumex-claim-abc did not become Ready within 120000ms",
+            1,
+            3,
+        );
+        assert_eq!(
+            classify_runner_error("SandboxClaim did not become Ready"),
+            RunnerErrorCategory::PoolBUnavailable
+        );
+        assert!(pool_b_md.contains("agent-sandbox-controller"));
+        assert!(pool_b_md.contains("**not** a `.sumex/pipeline.ts` syntax error"));
+        assert!(pool_b_md.contains("1/3"));
+
+        let queue_md = build_runner_error_markdown_with_attempts(
+            226,
+            "abcdef123456",
+            "step queued in concurrency group 'mutation' timed out after 1800000ms",
+            3,
+            3,
+        );
+        assert_eq!(
+            classify_runner_error("step queued in pool 'warm' timed out"),
+            RunnerErrorCategory::QueueTimeout
+        );
+        assert!(queue_md.contains("--concurrency-group-limit"));
+        assert!(queue_md.contains("Circuit Breaker Open"));
+        assert!(queue_md.contains("3/3"));
+        assert!(queue_md.contains("**not** a `.sumex/pipeline.ts` syntax error"));
+
+        let worker_md = build_runner_error_markdown_with_attempts(
+            230,
+            "aaf55281ebd7",
+            "remote runner error: step 'test-mutation' timed out after 900000ms",
+            2,
+            3,
+        );
+        assert_eq!(
+            classify_runner_error("connect worker failed: connection refused"),
+            RunnerErrorCategory::WorkerTimeoutOrTransport
+        );
+        assert!(worker_md.contains("CPU/I/O saturation"));
+        assert!(worker_md.contains("**not** a `.sumex/pipeline.ts` syntax error"));
+
+        let pipe_md = build_runner_error_markdown_with_attempts(
+            1,
+            "deadbeef1234",
+            "failed to evaluate .sumex/pipeline.ts: TypeScript parse errors",
+            1,
+            3,
+        );
+        assert_eq!(
+            classify_runner_error("failed to evaluate .sumex/pipeline.ts"),
+            RunnerErrorCategory::PipelineOrGit
+        );
+        assert!(
+            pipe_md.contains("Verify that the repository contains a valid `.sumex/pipeline.ts`")
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_226_queued_check_runs_supersede_cancel_and_runner_error_circuit_breaker() {
+        use crate::engine::ConcurrencyScheduler;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin_repo = dir.path().join("acme").join("app.git");
+        let work_repo = dir.path().join("work");
+        std::fs::create_dir_all(dir.path().join("acme")).unwrap();
+        std::fs::create_dir_all(&work_repo).unwrap();
+        assert!(
+            hermetic_git()
+                .args(["init", "--bare"])
+                .arg(&origin_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["init", "-b", "main"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["config", "user.email", "t@example.com"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["config", "user.name", "Test"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+        let slow_pipe = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ci",
+  concurrency_limits: { mutation: 1 },
+  steps: [
+    step("m1", { concurrency_group: "mutation", cache_policy: "disabled", resources: { timeout_ms: 5000 }, command: ["sh", "-c", "sleep 0.25"] }),
+    step("m2", { concurrency_group: "mutation", cache_policy: "disabled", resources: { timeout_ms: 5000 }, command: ["sh", "-c", "sleep 0.25"] }),
+  ],
+});"#;
+        std::fs::write(work_repo.join(".sumex/pipeline.ts"), slow_pipe).unwrap();
+        assert!(
+            hermetic_git()
+                .args(["add", "."])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["commit", "-m", "init"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["remote", "add", "origin"])
+                .arg(&origin_repo)
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["push", "origin", "main"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["checkout", "-b", "pr1"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(work_repo.join("a.txt"), "v1\n").unwrap();
+        assert!(
+            hermetic_git()
+                .args(["add", "."])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["commit", "-m", "v1"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha1 = String::from_utf8(
+            hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work_repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert!(
+            hermetic_git()
+                .args(["push", "origin", "pr1"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let patches: Arc<Mutex<Vec<(u64, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let comments: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let next_check_id = Arc::new(AtomicUsize::new(100));
+        let head_sha_state = Arc::new(Mutex::new(sha1.clone()));
+        let pr_get_calls = Arc::new(AtomicUsize::new(0));
+        let patches_c = patches.clone();
+        let comments_c = comments.clone();
+        let next_id_c = next_check_id.clone();
+        let head_sha_c = head_sha_state.clone();
+        let pr_get_c = pr_get_calls.clone();
+        let sha1_c = sha1.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/pulls/1",
+                get(move || {
+                    let head_sha_c = head_sha_c.clone();
+                    let pr_get_c = pr_get_c.clone();
+                    async move {
+                        pr_get_c.fetch_add(1, Ordering::SeqCst);
+                        let cur = head_sha_c.lock().await.clone();
+                        Json(serde_json::json!({
+                            "number": 1,
+                            "state": "open",
+                            "head": { "sha": cur, "ref": "pr1" },
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/app/check-runs",
+                get(|| async { Json(serde_json::json!({ "check_runs": [] })) }).post(
+                    move |Json(body): Json<Value>| {
+                        let next_id_c = next_id_c.clone();
+                        async move {
+                            let id = next_id_c.fetch_add(1, Ordering::SeqCst) as u64;
+                            Json(serde_json::json!({
+                                "id": id,
+                                "name": body["name"],
+                                "html_url": format!("https://example.test/cr/{id}"),
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/app/check-runs/{id}",
+                patch(move |axum::extract::Path(id): axum::extract::Path<u64>, Json(body): Json<Value>| {
+                    let patches_c = patches_c.clone();
+                    async move {
+                        patches_c.lock().await.push((id, body));
+                        Json(serde_json::json!({
+                            "id": id,
+                            "html_url": format!("https://example.test/cr/{id}"),
+                        }))
+                    }
+                }),
+            )
+            .route("/repos/acme/app/statuses/{sha}", post(|| async { Json(serde_json::json!({})) }))
+            .route(
+                "/repos/acme/app/issues/1/comments",
+                get(|| async { Json(serde_json::json!([])) }).post(
+                    move |Json(body): Json<Value>| {
+                        let comments_c = comments_c.clone();
+                        async move {
+                            comments_c
+                                .lock()
+                                .await
+                                .push(body["body"].as_str().unwrap_or("").to_string());
+                            Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/c/1" }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/app/issues/comments/1",
+                patch(|Json(body): Json<Value>| async move {
+                    Json(serde_json::json!({ "id": 1, "html_url": body["body"].as_str().unwrap_or("") }))
+                }),
+            )
+            .route(
+                "/repos/acme/app/pulls",
+                get(move || {
+                    let sha = sha1_c.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [("etag", "\"e1\"")],
+                            Json(serde_json::json!([{
+                                "number": 1,
+                                "title": "test",
+                                "head": { "sha": sha, "ref": "pr1", "repo": { "full_name": "acme/app" } },
+                                "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/app" } },
+                                "author_association": "OWNER"
+                            }])),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner::default()),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = Arc::new(
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: vec!["acme/app".into()],
+                    token: None,
+                    app_auth: None,
+                    poll_interval_secs: 60,
+                    api_base_url: format!("http://{addr}"),
+                    git_clone_base_url: format!("file://{}", dir.path().display()),
+                    mirrors_dir: dir.path().join("mirrors"),
+                    state_path: None,
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                engine.clone(),
+            )
+            .with_per_step_checks(true)
+            .with_max_pr_failure_attempts(3)
+            .with_pr_failure_initial_backoff(Duration::from_millis(0))
+            .with_supersede_watch_interval(Some(Duration::from_millis(50))),
+        );
+
+        // 1. Queued step Check Run keeps status="queued" with concurrency group metadata before transitioning to in_progress.
+        let mk_pr = |head_sha: &str| GhPullRequest {
+            number: 1,
+            title: "test".into(),
+            head: GhPrHead {
+                sha: head_sha.to_string(),
+                git_ref: "pr1".into(),
+                repo: Some(GhRepoRef {
+                    full_name: "acme/app".into(),
+                }),
+            },
+            base: Some(GhPrBase {
+                sha: sha1.clone(),
+                git_ref: "main".into(),
+                repo: Some(GhRepoRef {
+                    full_name: "acme/app".into(),
+                }),
+            }),
+            user: None,
+            author_association: Some("OWNER".into()),
+        };
+        let pr1 = mk_pr(&sha1);
+        poller.process_pr("acme/app", &pr1, 1).await.unwrap();
+        let saw_queued_patch = patches.lock().await.iter().any(|(_, b)| {
+            b["status"] == "queued"
+                && b["output"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("mutation #"))
+        });
+        assert!(
+            saw_queued_patch,
+            "expected queued Check Run patch with group & position"
+        );
+
+        // 2. Push SHA2 and run superseding watcher test on a slow SHA1 step.
+        std::fs::write(work_repo.join(".sumex/pipeline.ts"), r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ci-slow",
+  steps: [step("slow", { cache_policy: "disabled", resources: { timeout_ms: 10000 }, command: ["sh", "-c", "sleep 5"] })],
+});"#).unwrap();
+        assert!(
+            hermetic_git()
+                .args(["add", "."])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            hermetic_git()
+                .args(["commit", "-m", "slow"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let sha_slow = String::from_utf8(
+            hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work_repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert!(
+            hermetic_git()
+                .args(["push", "origin", "pr1"])
+                .current_dir(&work_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        *head_sha_state.lock().await = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
+        patches.lock().await.clear();
+        let pr_slow = mk_pr(&sha_slow);
+        let cancel_err = poller
+            .process_pr("acme/app", &pr_slow, 1)
+            .await
+            .unwrap_err();
+        assert!(crate::engine::is_run_cancelled_error(&cancel_err));
+        assert!(pr_get_calls.load(Ordering::SeqCst) >= 1);
+        assert!(
+            patches
+                .lock()
+                .await
+                .iter()
+                .any(|(_, b)| b["conclusion"] == "cancelled"
+                    && b["output"]["title"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Superseded"))),
+            "expected cancelled superseded Check Run"
+        );
+        assert_eq!(engine.step_queue.snapshot().total_in_flight, 0);
+        assert!(poller.pr_failures.read().await.is_empty());
+
+        // 3. Circuit breaker opens after 3 repeated RUNNER_ERROR failures and stops retrying.
+        let pr_bad = mk_pr("0000000000000000000000000000000000000001");
+        for attempt in 1..=3 {
+            let _ = poller.process_pr("acme/app", &pr_bad, attempt).await;
+        }
+        assert!(
+            comments
+                .lock()
+                .await
+                .iter()
+                .any(|body| body.contains("Circuit Breaker Open") && body.contains("3/3")),
+            "expected circuit-breaker exhaustion comment"
+        );
+        // Simulate pr_failures populated and verify new SHA clears stale entries cleanly.
+        let stale_key = (
+            "acme/app".to_string(),
+            1u64,
+            "0000000000000000000000000000000000000001".to_string(),
+        );
+        poller.pr_failures.write().await.insert(
+            stale_key.clone(),
+            PrFailureBackoff {
+                attempts: 3,
+                next_retry_ms: u64::MAX,
+            },
+        );
+        poller.poll_open_prs("acme/app", None).await.unwrap();
+        assert!(!poller.pr_failures.read().await.contains_key(&stale_key));
 
         srv.abort();
     }
