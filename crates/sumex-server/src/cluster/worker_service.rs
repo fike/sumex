@@ -537,6 +537,20 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         let req = request.into_inner();
         let step: StepSpec = serde_json::from_str(&req.step_spec_json)
             .map_err(|e| Status::invalid_argument(format!("invalid step_spec_json: {e}")))?;
+        if req.unified_diff.len() > sumex_runner::MAX_STEP_DIFF_BYTES {
+            return Err(Status::resource_exhausted(format!(
+                "unified_diff ({} bytes) exceeds {} byte limit",
+                req.unified_diff.len(),
+                sumex_runner::MAX_STEP_DIFF_BYTES
+            )));
+        }
+        let step_diff = if req.has_unified_diff {
+            let diff = String::from_utf8(req.unified_diff.clone())
+                .map_err(|_| Status::invalid_argument("unified_diff must be valid UTF-8"))?;
+            Some(Arc::new(diff))
+        } else {
+            None
+        };
 
         let _permit = self
             .slot_sem
@@ -552,11 +566,18 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
 
         let (ws_dir, l1_cache_hits, blobs_fetched) = self.materialize_workspace(&req).await?;
 
-        let out = self
-            .inner_runner
-            .execute_step(ws_dir.path(), &step)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let out = if let Some(diff) = step_diff {
+            let dispatch_ctx = sumex_runner::StepDispatchContext {
+                step_diff: Some(diff),
+                ..Default::default()
+            };
+            self.inner_runner
+                .execute_step_with_context(ws_dir.path(), &step, &dispatch_ctx)
+                .await
+        } else {
+            self.inner_runner.execute_step(ws_dir.path(), &step).await
+        }
+        .map_err(|e| Status::internal(e.to_string()))?;
 
         let (output_files, output_blobs) = if out.exit_code == 0 && !step.outputs.is_empty() {
             collect_declared_outputs(ws_dir.path(), &step.outputs)?

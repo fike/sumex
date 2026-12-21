@@ -14,8 +14,8 @@ Sumex is an agent-native, speculative CI/CD control plane and execution engine w
   `cargo test --workspace --lib && cargo test --workspace --tests`
 - **Mutation testing gates (`0` surviving mutants required):**
   `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
-  `cargo mutants -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30 --cargo-test-arg=--lib` *(shards `0/6`..`5/6` in CI)*
-  `./deploy/scripts/run-mutants-diff.sh`
+  `cargo mutants -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30 --cargo-test-arg=--lib` *(shards `0/6`..`5/6` run on `post_merge` via `./deploy/scripts/run-mutants.sh`)*
+  `./deploy/scripts/run-mutants-diff.sh` *(auto-uses `cargo-nextest` + `lld` via `run-mutants.sh` and `SUMEX_DIFF_FILE` in `pre_pr`)*
 - **Line coverage gate (`>= 80%` required):**
   `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
 - **Static site, Diátaxis `mdBook` & idempotent `gh-pages` verification:**

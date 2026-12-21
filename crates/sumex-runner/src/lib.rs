@@ -32,6 +32,10 @@ use thiserror::Error;
 
 /// Maximum bytes retained per step output stream (`stdout` / `stderr`) to prevent OOM DoS.
 pub const MAX_STEP_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Environment variable name used to inject the materialized PR/patch unified diff path.
+pub const STEP_DIFF_ENV_VAR: &str = "SUMEX_DIFF_FILE";
+/// Maximum unified diff bytes materialized into a step workspace or transmitted over worker gRPC.
+pub const MAX_STEP_DIFF_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Error)]
 pub enum RunnerError {
     #[error("empty command for step {0}")]
@@ -57,6 +61,7 @@ pub struct StepDispatchContext {
     pub file_hashes: BTreeMap<String, String>,
     pub symlinks: BTreeMap<String, String>,
     pub upstream_inputs: Vec<String>,
+    pub step_diff: Option<std::sync::Arc<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1417,5 +1422,96 @@ mod tests {
             !alive,
             "orphan grandchild {orphan_pid} must be killed even when waitid falls back to Ok(false)"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_225_materializes_and_cleans_up_step_diff_env_across_runners() {
+        assert_eq!(MAX_STEP_DIFF_BYTES, 16_777_216);
+        let ws = tempfile::tempdir().unwrap();
+        let diff_text = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let ctx = StepDispatchContext {
+            repo_id: "org/diff-repo".into(),
+            step_diff: Some(Arc::new(diff_text.to_string())),
+            ..Default::default()
+        };
+
+        // Allowlist absent -> SUMEX_DIFF_FILE must not be injected or materialized.
+        let mut no_allow = mk_step(
+            vec!["sh", "-c", "printf '%s' \"${SUMEX_DIFF_FILE:-UNSET}\""],
+            5000,
+        );
+        no_allow.env_allowlist.clear();
+        let out_unset = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &no_allow, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_unset.stdout, b"UNSET");
+
+        // Oversized step_diff rejected cleanly before spawning.
+        let mut with_allow = mk_step(
+            vec![
+                "sh",
+                "-c",
+                "printf '%s\\n---\\n' \"$SUMEX_DIFF_FILE\"; cat \"$SUMEX_DIFF_FILE\"",
+            ],
+            5000,
+        );
+        with_allow.env_allowlist = vec![STEP_DIFF_ENV_VAR.into()];
+        with_allow
+            .env
+            .insert(STEP_DIFF_ENV_VAR.into(), "/etc/passwd".into());
+        let huge_ctx = StepDispatchContext {
+            step_diff: Some(Arc::new("a".repeat(MAX_STEP_DIFF_BYTES + 1))),
+            ..Default::default()
+        };
+        let huge_err = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &with_allow, &huge_ctx)
+            .await
+            .unwrap_err();
+        assert!(huge_err.to_string().contains("exceeds"));
+
+        // Local, EnvLocal, and Overlay runners inject the exact diff and ignore hostile step.env override.
+        let env_local = LocalIsolatedRunner::with_extra_env(BTreeMap::new());
+        let env_overlay = OverlayIsolatedRunner::with_extra_env(BTreeMap::new());
+        let runners: Vec<Box<dyn SandboxRunner>> = vec![
+            Box::new(LocalIsolatedRunner),
+            Box::new(env_local),
+            Box::new(OverlayIsolatedRunner),
+            Box::new(env_overlay),
+        ];
+        for runner in runners {
+            let out = runner
+                .execute_step_with_context(ws.path(), &with_allow, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, 0);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (path_str, body) = stdout
+                .split_once("\n---\n")
+                .expect("expected path separator");
+            assert_ne!(path_str, "/etc/passwd");
+            assert_eq!(body, diff_text);
+            assert!(
+                !Path::new(path_str).exists(),
+                "ephemeral diff file {path_str} must be cleaned up after step exits"
+            );
+        }
+
+        // Exact boundary (MAX_STEP_DIFF_BYTES) is accepted by materialize_step_diff_env.
+        let mut extra = BTreeMap::new();
+        let exact_ctx = StepDispatchContext {
+            step_diff: Some(Arc::new("x".repeat(MAX_STEP_DIFF_BYTES))),
+            ..Default::default()
+        };
+        let guard = materialize_step_diff_env(&with_allow, &exact_ctx, &mut extra)
+            .unwrap()
+            .expect("exact max diff should materialize");
+        let materialized = PathBuf::from(extra.get(STEP_DIFF_ENV_VAR).unwrap());
+        assert_eq!(
+            std::fs::metadata(&materialized).unwrap().len(),
+            MAX_STEP_DIFF_BYTES as u64
+        );
+        drop(guard);
+        assert!(!materialized.exists());
     }
 }

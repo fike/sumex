@@ -3614,4 +3614,170 @@ export default definePipeline({
         assert_eq!(engine.step_queue.snapshot().total_in_flight, 0);
         assert_eq!(engine.step_queue.snapshot().total_queued, 0);
     }
+
+    #[tokio::test]
+    async fn issue_225_engine_composes_and_caches_step_diff_for_allowlisted_steps() {
+        use runner::compose_step_unified_diff;
+        use sumex_core::{FileDelta, FileDeltaOp};
+
+        let existing = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\t2026-12-21\n@@ -1 +1 @@\n-old\n+new";
+        let extras = vec![
+            FileDelta {
+                path: "src/a.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"dup\n".to_vec(),
+                mode: None,
+            },
+            FileDelta {
+                path: "src/new.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"pub fn hi() {}\n".to_vec(),
+                mode: None,
+            },
+            FileDelta {
+                path: "src/empty.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: vec![],
+                mode: None,
+            },
+            FileDelta {
+                path: "src/del.rs".into(),
+                op: FileDeltaOp::Delete,
+                content: vec![],
+                mode: None,
+            },
+            FileDelta {
+                path: "../escape.rs".into(),
+                op: FileDeltaOp::Upsert,
+                content: b"bad".to_vec(),
+                mode: None,
+            },
+            FileDelta {
+                path: "src/bin.dat".into(),
+                op: FileDeltaOp::Upsert,
+                content: vec![0xff, 0xfe],
+                mode: None,
+            },
+        ];
+        let composed = compose_step_unified_diff(existing, &extras, 4096).unwrap();
+        assert!(composed.contains("+++ b/src/a.rs"));
+        assert!(!composed.contains("+dup"));
+        assert!(composed.contains("+++ b/src/new.rs\n@@ -0,0 +1,1 @@\n+pub fn hi() {}\n"));
+        assert!(composed.contains("+++ b/src/empty.rs\n"));
+        assert!(!composed.contains("del.rs"));
+        assert!(!composed.contains("escape.rs"));
+        assert!(!composed.contains("bin.dat"));
+        assert!(compose_step_unified_diff(existing, &extras, 10).is_none());
+        // Exact boundary and separator newline handling.
+        assert_eq!(
+            compose_step_unified_diff("abcd", &[], 4).as_deref(),
+            Some("abcd")
+        );
+        assert!(compose_step_unified_diff("abcde", &[], 4).is_none());
+        assert!(composed.contains("+new\ndiff --git a/src/new.rs"));
+        let one_new = vec![FileDelta {
+            path: "a.rs".into(),
+            op: FileDeltaOp::Upsert,
+            content: b"hi\n".to_vec(),
+            mode: None,
+        }];
+        let from_empty = compose_step_unified_diff("", &one_new, 4096).unwrap();
+        assert!(!from_empty.starts_with('\n'));
+        assert_eq!(
+            compose_step_unified_diff("", &one_new, from_empty.len()).as_deref(),
+            Some(from_empty.as_str())
+        );
+        assert!(compose_step_unified_diff("", &one_new, from_empty.len() - 1).is_none());
+        let with_nl = compose_step_unified_diff("line\n", &one_new, 4096).unwrap();
+        assert!(!with_nl.contains("\n\ndiff --git"));
+        let one_empty = vec![FileDelta {
+            path: "e.rs".into(),
+            op: FileDeltaOp::Upsert,
+            content: vec![],
+            mode: None,
+        }];
+        let empty_only = compose_step_unified_diff("", &one_empty, 4096).unwrap();
+        assert_eq!(
+            compose_step_unified_diff("", &one_empty, empty_only.len()).as_deref(),
+            Some(empty_only.as_str())
+        );
+        assert!(compose_step_unified_diff("", &one_empty, empty_only.len() - 1).is_none());
+
+        // End-to-end engine test: cache hits on identical diff and misses when diff changes.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "diff-cache-test",
+  steps: [step("read-diff", {
+    env_allowlist: ["SUMEX_DIFF_FILE"],
+    inputs: [".sumex/pipeline.ts"],
+    command: ["sh", "-c", "grep -q 'pub fn' \"$SUMEX_DIFF_FILE\""]
+  })]
+});"#;
+        let run_with = |diff: &str, extra_body: &str| {
+            let eng = engine.clone();
+            let d = diff.to_string();
+            let eb = extra_body.to_string();
+            let pl = pipeline.to_string();
+            async move {
+                let mut extra_files = vec![FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: FileDeltaOp::Upsert,
+                    content: pl.as_bytes().to_vec(),
+                    mode: None,
+                }];
+                if !eb.is_empty() {
+                    extra_files.push(FileDelta {
+                        path: "src/extra.rs".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: eb.as_bytes().to_vec(),
+                        mode: None,
+                    });
+                }
+                eng.execute_patch(PatchSubmission {
+                    repo_id: "r-diff".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: d,
+                    extra_files,
+                    actor: AuditActor {
+                        kind: "HUMAN".into(),
+                        identity: "u1".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    target_steps: vec![],
+                    stages: vec![Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: true,
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let r1 = run_with("", "pub fn one() {}\n").await;
+        assert_eq!(r1.state, "PASSED");
+        assert_eq!(r1.steps[0].cache_hit, "NONE");
+
+        let r2 = run_with("", "pub fn one() {}\n").await;
+        assert_eq!(r2.state, "PASSED");
+        assert_eq!(r2.steps[0].cache_hit, "EXACT_CAS");
+
+        let r3 = run_with("", "pub fn two() {}\n").await;
+        assert_eq!(r3.state, "PASSED");
+        assert_eq!(r3.steps[0].cache_hit, "NONE");
+    }
 }

@@ -390,3 +390,29 @@ pub(super) fn write_back_outputs(
     }
     Ok(())
 }
+
+/// Encodes `ctx.step_diff` for `ExecuteRemoteStepRequest` only when the step explicitly allowlists
+/// `SUMEX_DIFF_FILE`, enforcing `MAX_STEP_DIFF_BYTES`.
+pub(super) fn encode_step_diff_for_rpc(
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+) -> Result<(Vec<u8>, bool), RunnerError> {
+    if !step
+        .env_allowlist
+        .iter()
+        .any(|k| k == sumex_runner::STEP_DIFF_ENV_VAR)
+    {
+        return Ok((Vec::new(), false));
+    }
+    let Some(diff) = ctx.step_diff.as_deref() else {
+        return Ok((Vec::new(), false));
+    };
+    if diff.len() > sumex_runner::MAX_STEP_DIFF_BYTES {
+        return Err(RunnerError::Remote(format!(
+            "step diff ({} bytes) exceeds {} byte limit",
+            diff.len(),
+            sumex_runner::MAX_STEP_DIFF_BYTES
+        )));
+    }
+    Ok((diff.as_bytes().to_vec(), true))
+}

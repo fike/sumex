@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Pre-compile workspace dependencies cleanly before copying source files so
 # source-only changes reuse the compiled dependency layer.
 COPY Cargo.toml Cargo.lock ./
+COPY crates/sumex-diff/Cargo.toml crates/sumex-diff/Cargo.toml
 COPY crates/sumex-core/Cargo.toml crates/sumex-core/Cargo.toml
 COPY crates/sumex-dsl/Cargo.toml crates/sumex-dsl/Cargo.toml
 COPY crates/sumex-runner/Cargo.toml crates/sumex-runner/Cargo.toml
@@ -23,11 +24,12 @@ COPY crates/sumex-cli/build.rs crates/sumex-cli/build.rs
 COPY proto ./proto
 
 RUN set -eu; \
-    for c in sumex-core sumex-dsl sumex-runner sumex-distill sumex-policy sumex-server; do \
+    for c in sumex-diff sumex-core sumex-dsl sumex-runner sumex-distill sumex-policy sumex-server; do \
       mkdir -p "crates/${c}/src"; \
       printf '// stub\n' > "crates/${c}/src/lib.rs"; \
     done; \
     mkdir -p crates/sumex-server/src/bin crates/sumex-cli/src; \
+    printf '// stub\n' > crates/sumex-cli/src/lib.rs; \
     printf 'fn main() {}\n' > crates/sumex-server/src/main.rs; \
     printf 'fn main() {}\n' > crates/sumex-server/src/bin/sumex_worker.rs; \
     printf 'fn main() {}\n' > crates/sumex-cli/src/main.rs

@@ -681,6 +681,7 @@ mod tests {
                     control_plane_endpoint: String::new(),
                     files: vec![],
                     step_spec_json: slow_step_json,
+                    ..Default::default()
                 })
                 .await
         });
@@ -1245,6 +1246,7 @@ mod tests {
                         symlink_target: bad_target.into(),
                     }],
                     step_spec_json: bad_step_json.clone(),
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err();
@@ -1285,6 +1287,7 @@ mod tests {
                     },
                 ],
                 step_spec_json: bad_step_json.clone(),
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -1310,6 +1313,7 @@ mod tests {
                     },
                 ],
                 step_spec_json: bad_step_json,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -1341,6 +1345,7 @@ mod tests {
                         vec!["echo", "no"],
                     ))
                     .unwrap(),
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err();
@@ -1715,6 +1720,7 @@ mod tests {
                     control_plane_endpoint: cp_url.clone(),
                     files: vec![],
                     step_spec_json: step_json,
+                    ..Default::default()
                 })
                 .await
                 .unwrap_err()
@@ -3442,6 +3448,7 @@ mod tests {
                 symlink_target: String::new(),
             }],
             step_spec_json: serde_json::to_string(&mk_test_step("s", vec!["true"])).unwrap(),
+            ..Default::default()
         };
         let err = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
             &w_svc,
@@ -3781,6 +3788,7 @@ mod tests {
                 symlink_target: String::new(),
             }],
             step_spec_json: serde_json::to_string(&step1).unwrap(),
+            ..Default::default()
         };
 
         let step2 = mk_test_step("s2", vec!["cat", "f2.txt"]);
@@ -3795,6 +3803,7 @@ mod tests {
                 symlink_target: String::new(),
             }],
             step_spec_json: serde_json::to_string(&step2).unwrap(),
+            ..Default::default()
         };
 
         let svc1 = w_svc.clone();
@@ -4422,6 +4431,7 @@ mod tests {
             file_hashes: index.files().clone(),
             symlinks: index.symlinks().clone(),
             upstream_inputs: vec!["crates/shared/**".into()],
+            ..Default::default()
         };
 
         let mut scoped_step = mk_test_step("core-scoped", vec!["cargo", "metadata"]);
@@ -4666,6 +4676,7 @@ mod tests {
                 },
             ],
             step_spec_json: "{}".into(),
+            ..Default::default()
         };
 
         let (local_ws, _, _) = local_svc.materialize_workspace(&req).await.unwrap();
@@ -5428,6 +5439,7 @@ mod issue_112_k8s_token_tests {
                 control_plane_endpoint: String::new(),
                 files: vec![],
                 step_spec_json: serde_json::to_string(&fail_step).unwrap(),
+                ..Default::default()
             }),
         )
         .await
@@ -5451,6 +5463,7 @@ mod issue_112_k8s_token_tests {
                     control_plane_endpoint: String::new(),
                     files: vec![],
                     step_spec_json: serde_json::to_string(&slow_step).unwrap(),
+                    ..Default::default()
                 }),
             )
             .await
@@ -5472,6 +5485,7 @@ mod issue_112_k8s_token_tests {
                     control_plane_endpoint: String::new(),
                     files: vec![],
                     step_spec_json: serde_json::to_string(&fast_step).unwrap(),
+                    ..Default::default()
                 }),
             )
             .await
@@ -7466,6 +7480,165 @@ mod issue_112_k8s_token_tests {
         assert!(!runner.pool_b_snapshot().circuit_breaker_open);
         assert_eq!(runner.pool_b_snapshot().consecutive_failures, 0);
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_225_remote_worker_receives_step_diff_and_rejects_invalid_or_oversized() {
+        let cas_dir = tempfile::tempdir().unwrap();
+        let w_dir = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("src.rs"), "pub fn ok() {}\n").unwrap();
+
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+        let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "w-diff".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1,
+            2,
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://{}", listener.local_addr().unwrap());
+        let w_srv = w_svc.clone();
+        let srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_srv),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-diff".into(),
+            endpoint: ep,
+            pool: "warm".into(),
+            backend: "local_isolated".into(),
+            max_slots: 2,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "n1".into(),
+        });
+
+        let reg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+        let reg_svc = WorkerRegistryGrpcService::new(registry.clone());
+        let reg_srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg_svc),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(reg_listener))
+                .await;
+        });
+
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", cp_url)
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(5));
+        let diff_text = "diff --git a/src.rs b/src.rs\n+++ b/src.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut step = mk_step(
+            "check-diff",
+            vec!["sh", "-c", "cat \"${SUMEX_DIFF_FILE:-MISSING}\""],
+        );
+        step.env_allowlist = vec![sumex_runner::STEP_DIFF_ENV_VAR.into()];
+        let ctx = StepDispatchContext {
+            repo_id: "org/diff".into(),
+            step_diff: Some(Arc::new(diff_text.to_string())),
+            ..Default::default()
+        };
+        let out = runner
+            .execute_step_with_context(ws_dir.path(), &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), diff_text);
+
+        // Without allowlist, SUMEX_DIFF_FILE is not sent or materialized on worker.
+        let no_allow = mk_step(
+            "no-diff",
+            vec!["sh", "-c", "printf '%s' \"${SUMEX_DIFF_FILE:-MISSING}\""],
+        );
+        let out_missing = runner
+            .execute_step_with_context(ws_dir.path(), &no_allow, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_missing.stdout, b"MISSING");
+
+        // Exact boundary (MAX_STEP_DIFF_BYTES) is accepted by both client encoder and server RPC handler.
+        let exact_ctx = StepDispatchContext {
+            step_diff: Some(Arc::new("a".repeat(sumex_runner::MAX_STEP_DIFF_BYTES))),
+            ..Default::default()
+        };
+        let (encoded, has_diff) =
+            super::manifest::encode_step_diff_for_rpc(&step, &exact_ctx).unwrap();
+        assert!(has_diff);
+        assert_eq!(encoded.len(), sumex_runner::MAX_STEP_DIFF_BYTES);
+        let exact_step = mk_step("exact-diff", vec!["true"]);
+        let exact_resp = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            w_svc.as_ref(),
+            Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r-exact".into(),
+                workspace_token: "ws-exact".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![],
+                step_spec_json: serde_json::to_string(&exact_step).unwrap(),
+                unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES],
+                has_unified_diff: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(exact_resp.exit_code, 0);
+
+        // Oversized diff rejected on both client encoder and server RPC handler.
+        let huge_ctx = StepDispatchContext {
+            step_diff: Some(Arc::new("a".repeat(sumex_runner::MAX_STEP_DIFF_BYTES + 1))),
+            ..Default::default()
+        };
+        assert!(
+            super::manifest::encode_step_diff_for_rpc(&step, &huge_ctx)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
+        let huge_err = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            w_svc.as_ref(),
+            Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r-big".into(),
+                workspace_token: "ws-big".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![],
+                step_spec_json: serde_json::to_string(&step).unwrap(),
+                unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES + 1],
+                has_unified_diff: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(huge_err.code(), tonic::Code::ResourceExhausted);
+
+        // Invalid UTF-8 diff rejected cleanly with InvalidArgument.
+        let bad_utf8_err = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            w_svc.as_ref(),
+            Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r-bad".into(),
+                workspace_token: "ws-bad".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![],
+                step_spec_json: serde_json::to_string(&step).unwrap(),
+                unified_diff: vec![0xff, 0xfe],
+                has_unified_diff: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_utf8_err.code(), tonic::Code::InvalidArgument);
+
+        reg_srv.abort();
         srv.abort();
     }
 }

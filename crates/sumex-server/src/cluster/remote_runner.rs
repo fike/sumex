@@ -279,12 +279,16 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         let step_json = serde_json::to_string(step)
             .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
 
+        let (unified_diff, has_unified_diff) =
+            super::manifest::encode_step_diff_for_rpc(step, ctx)?;
         let req = pb::ExecuteRemoteStepRequest {
             run_id: ws_token.clone(),
             workspace_token: ws_token,
             control_plane_endpoint: self.control_plane_advertise_url.clone(),
             files,
             step_spec_json: step_json,
+            unified_diff,
+            has_unified_diff,
         };
 
         let allow_post_dispatch_retry = step_allows_automatic_retry(step);

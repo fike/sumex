@@ -3,11 +3,13 @@
 # Runs incremental `cargo mutants --in-diff` over Rust changes in a diff or git working tree.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIFF_FILE="${SUMEX_DIFF_FILE:-}"
 BASE_REF="${SUMEX_DIFF_BASE:-}"
 ALLOW_NO_GIT=0
 JOBS="${SUMEX_MUTANTS_JOBS:-4}"
 TIMEOUT="${SUMEX_MUTANTS_TIMEOUT:-30}"
+TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 PACKAGES=()
 MANIFEST_PATH=""
 LIST_ONLY=0
@@ -25,6 +27,7 @@ Options:
   --allow-no-git          Exit 0 with a notice when .git metadata is absent (e.g. VirtualWorkspace)
   --jobs, -j <N>          Parallel cargo-mutants worker jobs (default: 4)
   --timeout <SECS>        Per-mutant timeout in seconds (default: 30)
+  --test-tool <MODE>      Test runner mode: auto, cargo, or nextest (default: auto)
   --package, -p <CRATE>   Limit mutation testing to specific package (repeatable)
   --manifest-path <PATH>  Path to Cargo.toml (implies no --workspace flag)
   --list-only             List mutants matched by the diff without running tests
@@ -81,6 +84,15 @@ while [[ $# -gt 0 ]]; do
       TIMEOUT="${1#--timeout=}"
       shift
       ;;
+    --test-tool)
+      require_arg "$1" "$#"
+      TEST_TOOL="$2"
+      shift 2
+      ;;
+    --test-tool=*)
+      TEST_TOOL="${1#--test-tool=}"
+      shift
+      ;;
     --package|-p)
       require_arg "$1" "$#"
       PACKAGES+=("$2")
@@ -120,12 +132,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+DIFF_SOURCE="git"
 if [[ -n "$DIFF_FILE" ]]; then
   if [[ ! -e "$DIFF_FILE" ]]; then
     echo "error: diff file not found: ${DIFF_FILE}" >&2
     exit 1
   fi
   EFFECTIVE_DIFF="$DIFF_FILE"
+  DIFF_SOURCE="diff-file"
 else
   if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if [[ "$ALLOW_NO_GIT" -eq 1 ]]; then
@@ -174,7 +188,8 @@ command -v cargo-mutants >/dev/null 2>&1 || cargo mutants --version >/dev/null 2
 }
 
 CMD=(
-  cargo mutants
+  "${SCRIPT_DIR}/run-mutants.sh"
+  --test-tool "$TEST_TOOL"
   --no-shuffle
   -j "$JOBS"
   --timeout "$TIMEOUT"
@@ -197,4 +212,5 @@ if [[ "$LIST_ONLY" -eq 1 ]]; then
   CMD+=(--list)
 fi
 
+echo "[mutants-diff] Running diff mutants (source=${DIFF_SOURCE})."
 "${CMD[@]}"

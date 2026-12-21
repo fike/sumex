@@ -172,5 +172,81 @@ if [[ -n "$(ls -A "$ISOLATED_TMP")" ]]; then
   exit 1
 fi
 
+echo "[7/7] Verifying VirtualWorkspace SUMEX_DIFF_FILE (no .git) and run-mutants.sh --test-tool modes..."
+WRAPPER="${ROOT_DIR}/deploy/scripts/run-mutants.sh"
+if [[ ! -x "$WRAPPER" ]]; then
+  echo "error: missing executable ${WRAPPER}" >&2
+  exit 1
+fi
+
+REAL_DIFF="${TMP_DIR}/real-add.diff"
+(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 main > "$REAL_DIFF")
+NO_GIT_WS="${TMP_DIR}/no-git-ws"
+cp -R "$REPO" "$NO_GIT_WS"
+rm -rf "${NO_GIT_WS}/.git"
+
+# Empty SUMEX_DIFF_FILE in non-git workspace skips cleanly with exit 0.
+EMPTY_DIFF="${TMP_DIR}/empty.diff"
+: > "$EMPTY_DIFF"
+empty_out="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$EMPTY_DIFF" "$RUNNER" --allow-no-git)"
+grep -q "Empty diff" <<< "$empty_out"
+
+# Real SUMEX_DIFF_FILE in non-git workspace executes mutants (fails on weak test, passes on strong test).
+if (cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$REAL_DIFF" "$RUNNER" --allow-no-git --test-tool cargo -j 2 --timeout 30 --package mutants-diff-fixture >/dev/null 2>&1); then
+  echo "error: expected SUMEX_DIFF_FILE in non-git workspace to fail on weak test" >&2
+  exit 1
+fi
+cat > "${NO_GIT_WS}/src/lib.rs" <<'EOF'
+pub fn stable_identity(x: i32) -> i32 {
+    x
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_identity_and_add() {
+        assert_eq!(stable_identity(7), 7);
+        assert_eq!(add_pair(3, 5), 8);
+        assert_eq!(add_pair(0, 5), 5);
+    }
+}
+EOF
+STRONG_DIFF="${TMP_DIR}/strong-add.diff"
+cp "${NO_GIT_WS}/src/lib.rs" "${REPO}/src/lib.rs"
+(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 main > "$STRONG_DIFF")
+strong_out="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo -j 2 --timeout 30 --package mutants-diff-fixture)"
+grep -q "source=diff-file" <<< "$strong_out"
+grep -q "test_tool=cargo" <<< "$strong_out"
+
+if (cd "$NO_GIT_WS" && "$WRAPPER" --test-tool bogus --list >/dev/null 2>&1); then
+  echo "error: expected invalid --test-tool bogus to fail closed" >&2
+  exit 1
+fi
+
+# Hermetically simulate missing cargo-nextest using a tiny shim cargo binary.
+FAKE_BIN="${TMP_DIR}/fake-bin"
+mkdir -p "$FAKE_BIN"
+cat > "${FAKE_BIN}/cargo" <<'EOF'
+#!/bin/bash
+if [[ "${1:-}" == "mutants" && "${2:-}" == "--version" ]]; then
+  echo "cargo-mutants 0.0.0"
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${FAKE_BIN}/cargo"
+nextest_err="$(cd "$NO_GIT_WS" && PATH="$FAKE_BIN" /bin/bash "$WRAPPER" --test-tool nextest --list 2>&1 || true)"
+grep -q "cargo-nextest is not installed" <<< "$nextest_err" || {
+  echo "error: unexpected missing-nextest output: ${nextest_err}" >&2
+  exit 1
+}
+
+bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."

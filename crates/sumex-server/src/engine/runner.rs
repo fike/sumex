@@ -36,6 +36,70 @@ use ulid::Ulid;
 
 pub(crate) const DEFAULT_STEP_STORED_MAX_DIAGNOSTICS: usize = 50;
 
+/// Composes `unified_diff` with synthetic unified-diff entries for UTF-8 untracked `extra_files`
+/// not already represented in `unified_diff`, returning `None` if the result exceeds `max_bytes`.
+pub(crate) fn compose_step_unified_diff(
+    unified_diff: &str,
+    extra_files: &[sumex_core::FileDelta],
+    max_bytes: usize,
+) -> Option<String> {
+    if unified_diff.len() > max_bytes {
+        return None;
+    }
+    let mut existing_paths = std::collections::HashSet::new();
+    for line in unified_diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let clean = rest
+                .split('\t')
+                .next()
+                .unwrap_or(rest)
+                .trim_end_matches('\r');
+            existing_paths.insert(clean.to_string());
+        }
+    }
+    let mut out = unified_diff.to_string();
+    for delta in extra_files {
+        if delta.op != sumex_core::FileDeltaOp::Upsert {
+            continue;
+        }
+        let Ok(rel) = sumex_core::WorkspaceRelPath::parse(&delta.path) else {
+            continue;
+        };
+        let path_owned = rel.as_path().to_string_lossy();
+        let path = path_owned.as_ref();
+        if existing_paths.contains(path) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&delta.content) else {
+            continue;
+        };
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let mut section = format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+        );
+        if !text.is_empty() {
+            let lines: Vec<&str> = text.lines().collect();
+            section.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+            for line in lines {
+                section.push('+');
+                section.push_str(line);
+                section.push('\n');
+                if out.len().saturating_add(section.len()) > max_bytes {
+                    return None;
+                }
+            }
+        }
+        if out.len().saturating_add(section.len()) > max_bytes {
+            return None;
+        }
+        out.push_str(&section);
+        existing_paths.insert(path.to_string());
+    }
+    Some(out)
+}
+
 impl SumexEngine {
     pub async fn execute_patch(&self, sub: PatchSubmission) -> Result<RunResult> {
         self.execute_patch_with_events(sub, None).await
@@ -382,6 +446,25 @@ impl SumexEngine {
             .clone()
             .or_else(|| sub.actor.session_id.clone())
             .unwrap_or_else(|| run_id.clone());
+        let any_step_requests_diff = dag.steps.iter().any(|s| {
+            s.env_allowlist
+                .iter()
+                .any(|k| k == sumex_runner::STEP_DIFF_ENV_VAR)
+        });
+        let (step_diff, step_diff_sha256) = if any_step_requests_diff {
+            let composed = compose_step_unified_diff(
+                &sub.unified_diff,
+                &sub.extra_files,
+                sumex_runner::MAX_STEP_DIFF_BYTES,
+            )
+            .map(Arc::new);
+            let digest = composed
+                .as_deref()
+                .map(|d| sumex_core::cas::sha256_hex(d.as_bytes()));
+            (composed, digest)
+        } else {
+            (None, None)
+        };
 
         for wave in waves {
             if cancel_rx_run.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -444,7 +527,19 @@ impl SumexEngine {
                     continue;
                 };
                 let upstream_inputs = dag.upstream_interface_inputs(&step.id);
-                let (resolved_env, static_env) = sumex_runner::resolve_action_env(&step);
+                let step_allows_diff = step
+                    .env_allowlist
+                    .iter()
+                    .any(|k| k == sumex_runner::STEP_DIFF_ENV_VAR);
+                let (mut resolved_env, static_env) = sumex_runner::resolve_action_env(&step);
+                if step_allows_diff {
+                    let diff_key_val = step_diff_sha256.as_ref().map(|h| format!("sha256:{h}"));
+                    for (k, v) in &mut resolved_env {
+                        if k == sumex_runner::STEP_DIFF_ENV_VAR {
+                            *v = diff_key_val.clone();
+                        }
+                    }
+                }
                 let key_inputs = sumex_core::ActionKeyInputs {
                     repo_id: &sub.repo_id,
                     step_id: &step.id,
@@ -581,6 +676,11 @@ impl SumexEngine {
                     file_hashes: file_index.files().clone(),
                     symlinks: file_index.symlinks().clone(),
                     upstream_inputs: upstream_inputs.clone(),
+                    step_diff: if step_allows_diff {
+                        step_diff.clone()
+                    } else {
+                        None
+                    },
                 };
 
                 wave_join_set.spawn(async move {

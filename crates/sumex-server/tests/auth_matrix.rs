@@ -629,6 +629,7 @@ async fn grpc_services_default_deny_auth_matrix() {
                     control_plane_endpoint: String::new(),
                     files: vec![],
                     step_spec_json: "{}".into(),
+                    ..Default::default()
                 }),
                 hdr,
             ))
@@ -645,6 +646,7 @@ async fn grpc_services_default_deny_auth_matrix() {
                     control_plane_endpoint: String::new(),
                     files: vec![],
                     step_spec_json: "{}".into(),
+                    ..Default::default()
                 },
                 Some(grpc_token),
             )
