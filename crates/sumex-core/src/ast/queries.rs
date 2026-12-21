@@ -165,6 +165,9 @@ pub const TYPESCRIPT_ENCLOSING_SYMBOL_SCM: &str = r#"
 (enum_declaration name: (identifier) @symbol.name) @symbol.def
 (method_definition name: (_) @symbol.name) @symbol.def
 (internal_module name: (_) @symbol.name) @symbol.def
+(variable_declarator
+  name: (identifier) @symbol.name
+  value: [(arrow_function) (function_expression)]) @symbol.def
 "#;
 
 // ---- Python ----

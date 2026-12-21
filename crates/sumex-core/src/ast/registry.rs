@@ -1819,4 +1819,30 @@ public record Pair(int a, int b) {
             std::fs::remove_file(&full).unwrap();
         }
     }
+
+    #[test]
+    fn issue_68_enclosing_symbol_handles_ts_arrows_and_annotated_java_methods() {
+        let ts_src = "export const add = (a: number, b: number) => {\n  const total = a + b;\n  return total;\n};\n";
+        let ts_sym = find_enclosing_symbol(AstLanguage::TypeScript, ts_src, 2).unwrap();
+        assert_eq!(ts_sym.name, "add");
+        assert_eq!(ts_sym.start_line, 1);
+        assert_eq!(ts_sym.end_line, 4);
+
+        let tsx_src = "const View = () => {\n  return <div>ok</div>;\n};\n";
+        let tsx_sym = find_enclosing_symbol(AstLanguage::Tsx, tsx_src, 2).unwrap();
+        assert_eq!(tsx_sym.name, "View");
+        assert_eq!(tsx_sym.start_line, 1);
+        assert_eq!(tsx_sym.end_line, 3);
+
+        let fn_expr_src = "const run = function() {\n  return 1;\n};\n";
+        let fn_expr_sym = find_enclosing_symbol(AstLanguage::TypeScript, fn_expr_src, 2).unwrap();
+        assert_eq!(fn_expr_sym.name, "run");
+
+        let java_src = "@DisplayName(\"math\")\npublic class CalcTest {\n  @Test\n  @Override\n  public void sumsNumbers() {\n    assertEquals(4, 2 + 2);\n  }\n}\n";
+        let java_sym = find_enclosing_symbol(AstLanguage::Java, java_src, 6).unwrap();
+        assert_eq!(java_sym.name, "sumsNumbers");
+        assert_eq!(java_sym.kind, "method_declaration");
+        assert_eq!(java_sym.start_line, 3);
+        assert_eq!(java_sym.end_line, 7);
+    }
 }
