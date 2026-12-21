@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::GitHubPoller;
+use super::api::parse_next_link;
 use super::git_mirror::{
     load_planned_steps_for_commit, load_planned_steps_from_ts, validate_repo_slug,
 };
@@ -10,6 +11,66 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::{info, warn};
+
+const MAX_CHECK_RUN_PAGES: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExistingCheckRun {
+    pub(super) id: u64,
+    pub(super) html_url: Option<String>,
+}
+
+pub(super) fn extract_in_flight_check_runs(
+    payload: &serde_json::Value,
+    expected_app_id: Option<u64>,
+    out: &mut HashMap<String, Vec<ExistingCheckRun>>,
+) {
+    let Some(items) = payload.get("check_runs").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for item in items {
+        let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(status) = item.get("status").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !matches!(status, "queued" | "in_progress") {
+            continue;
+        }
+        if let Some(expected) = expected_app_id
+            && let Some(actual) = item
+                .get("app")
+                .and_then(|a| a.get("id"))
+                .and_then(|v| v.as_u64())
+            && actual != expected
+        {
+            continue;
+        }
+        let html_url = item
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let bucket = out.entry(name.to_string()).or_default();
+        if !bucket.iter().any(|existing| existing.id == id) {
+            bucket.push(ExistingCheckRun { id, html_url });
+        }
+    }
+}
+
+pub(super) fn order_existing_check_runs(map: &mut HashMap<String, Vec<ExistingCheckRun>>) {
+    for entries in map.values_mut() {
+        entries.sort_by_key(|a| std::cmp::Reverse(a.id));
+    }
+}
 
 /// Converts distilled diagnostics into GitHub Checks API `output.annotations` (capped at 50 items).
 pub fn build_check_run_annotations(
@@ -1029,6 +1090,100 @@ impl GitHubPoller {
         Some(html_url)
     }
 
+    pub(super) async fn list_in_flight_check_runs(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> HashMap<String, Vec<ExistingCheckRun>> {
+        let mut out = HashMap::new();
+        if self.config.dry_run_status
+            || validate_repo_slug(repo).is_err()
+            || sumex_core::SafeGitRev::parse(sha).is_err()
+            || self.rate_limit_remaining_ms().await > 0
+        {
+            return out;
+        }
+        let expected_app_id = self
+            .config
+            .app_auth
+            .as_ref()
+            .and_then(|a| a.app_id.parse::<u64>().ok());
+        let mut visited = HashSet::new();
+        let mut next_url = Some(format!(
+            "{}/repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=all",
+            self.config.api_base_url.trim_end_matches('/')
+        ));
+        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        let Ok(client) = self.http_client() else {
+            return out;
+        };
+        for _ in 0..MAX_CHECK_RUN_PAGES {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            if !visited.insert(url.clone()) {
+                break;
+            }
+            let mut req = client
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let Ok(resp) = req.send().await else {
+                break;
+            };
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            self.record_rate_limit(status, &headers).await;
+            if !status.is_success() {
+                break;
+            }
+            let Ok(val) = crate::http_util::read_capped_json::<serde_json::Value>(
+                resp,
+                crate::http_util::MAX_API_RESPONSE_BYTES,
+            )
+            .await
+            else {
+                break;
+            };
+            extract_in_flight_check_runs(&val, expected_app_id, &mut out);
+            next_url = parse_next_link(&headers, &self.config.api_base_url);
+        }
+        order_existing_check_runs(&mut out);
+        out
+    }
+
+    async fn cancel_superseded_check_runs(
+        &self,
+        repo: &str,
+        check_name: &str,
+        superseded: &[ExistingCheckRun],
+        title: &str,
+        summary: &str,
+    ) {
+        let output = serde_json::json!({
+            "title": truncate(title, 255),
+            "summary": truncate(summary, 500),
+        });
+        for entry in superseded {
+            let _ = self
+                .patch_check_run_ext(
+                    repo,
+                    CheckRunPatch {
+                        check_id: entry.id,
+                        check_name,
+                        status: "completed",
+                        conclusion: Some("cancelled"),
+                        details_url: None,
+                        output: output.clone(),
+                    },
+                )
+                .await;
+        }
+    }
+
     pub(super) async fn execute_with_live_step_checks(
         &self,
         repo: &str,
@@ -1060,6 +1215,7 @@ impl GitHubPoller {
             .map(|s| (s.id.clone(), s.clone()))
             .collect();
 
+        let mut existing = self.list_in_flight_check_runs(repo, sha).await;
         let mut step_checks: HashMap<String, (u64, Option<String>)> = HashMap::new();
         for (idx, spec) in planned_steps.iter().enumerate() {
             let check_name = format!("{check_prefix} / {}", spec.id);
@@ -1070,6 +1226,38 @@ impl GitHubPoller {
                 "title": truncate(&format!("Queued — {}", spec.id), 255),
                 "summary": format!("Waiting for upstream DAG waves...\n\n- **Command:** `{cmd_preview}`\n- **Stage:** `{}`", spec.stage.as_str()),
             });
+            if let Some(entries) = existing.remove(&check_name)
+                && let Some((newest, duplicates)) = entries.split_first()
+            {
+                self.cancel_superseded_check_runs(
+                    repo,
+                    &check_name,
+                    duplicates,
+                    "Cancelled — Superseded Duplicate Check Run",
+                    "Superseded by a newer Sumex CI run on this commit.",
+                )
+                .await;
+                if let Some(maybe_url) = self
+                    .patch_check_run_ext(
+                        repo,
+                        CheckRunPatch {
+                            check_id: newest.id,
+                            check_name: &check_name,
+                            status: "queued",
+                            conclusion: None,
+                            details_url: None,
+                            output: output.clone(),
+                        },
+                    )
+                    .await
+                {
+                    step_checks.insert(
+                        spec.id.clone(),
+                        (newest.id, maybe_url.or_else(|| newest.html_url.clone())),
+                    );
+                    continue;
+                }
+            }
             match self
                 .create_check_run_ext(CreateCheckRunParams {
                     repo,
@@ -1095,6 +1283,19 @@ impl GitHubPoller {
                     );
                 }
                 None => {}
+            }
+        }
+        let step_prefix = format!("{check_prefix} / ");
+        for (orphan_name, orphan_entries) in existing {
+            if orphan_name.starts_with(&step_prefix) {
+                self.cancel_superseded_check_runs(
+                    repo,
+                    &orphan_name,
+                    &orphan_entries,
+                    "Cancelled — Orphaned Check Run",
+                    "Step is no longer part of the active pipeline for this commit.",
+                )
+                .await;
             }
         }
 
@@ -1281,6 +1482,41 @@ impl GitHubPoller {
         title: &str,
         summary: &str,
     ) -> Option<u64> {
+        let output = serde_json::json!({
+            "title": truncate(title, 255),
+            "summary": truncate(summary, 500),
+        });
+        let mut existing = self.list_in_flight_check_runs(repo, sha).await;
+        if let Some(entries) = existing.remove(check_name)
+            && let Some((newest, duplicates)) = entries.split_first()
+        {
+            self.cancel_superseded_check_runs(
+                repo,
+                check_name,
+                duplicates,
+                "Cancelled — Superseded Duplicate Check Run",
+                "Superseded by a newer Sumex CI run on this commit.",
+            )
+            .await;
+            if self
+                .patch_check_run_ext(
+                    repo,
+                    CheckRunPatch {
+                        check_id: newest.id,
+                        check_name,
+                        status: "in_progress",
+                        conclusion: None,
+                        details_url: None,
+                        output: output.clone(),
+                    },
+                )
+                .await
+                .is_some()
+            {
+                info!(repo = %repo, sha = %sha, check_run_id = newest.id, check_name, "reused existing in-progress GitHub Check Run");
+                return Some(newest.id);
+            }
+        }
         self.create_check_run_ext(CreateCheckRunParams {
             repo,
             check_name,
@@ -1288,10 +1524,7 @@ impl GitHubPoller {
             status: "in_progress",
             conclusion: None,
             details_url: None,
-            output: serde_json::json!({
-                "title": truncate(title, 255),
-                "summary": truncate(summary, 500),
-            }),
+            output,
         })
         .await
         .map(|(id, _)| {

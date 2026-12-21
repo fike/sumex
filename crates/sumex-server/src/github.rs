@@ -7848,4 +7848,327 @@ export default definePipeline({
         );
         assert_eq!(write_calls.load(Ordering::SeqCst), writes_before);
     }
+
+    #[test]
+    fn issue_231_extract_and_order_in_flight_check_runs() {
+        let mut map = HashMap::new();
+        let payload = serde_json::json!({
+            "check_runs": [
+                { "id": 101, "name": "Sumex CI (Checks API)", "status": "in_progress", "app": { "id": 42 }, "html_url": "https://example.test/101" },
+                { "id": 202, "name": "Sumex CI (Checks API)", "status": "queued", "app": { "id": 42 } },
+                { "id": 202, "name": "Sumex CI (Checks API)", "status": "queued", "app": { "id": 42 } },
+                { "id": 303, "name": "Sumex CI (Checks API)", "status": "completed", "app": { "id": 42 } },
+                { "id": 404, "name": "Sumex CI (Checks API)", "status": "in_progress", "app": { "id": 9999 } },
+                { "id": 505, "name": "Sumex CI / lint", "status": "queued" },
+                { "id": 606, "name": "   ", "status": "queued" }
+            ]
+        });
+        extract_in_flight_check_runs(&payload, Some(42), &mut map);
+        order_existing_check_runs(&mut map);
+
+        let top = map.get("Sumex CI (Checks API)").expect("top bucket");
+        assert_eq!(
+            top.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![202, 101],
+            "expected descending deduped in-flight runs matching app_id=42"
+        );
+        let lint = map.get("Sumex CI / lint").expect("lint bucket");
+        assert_eq!(lint.iter().map(|e| e.id).collect::<Vec<_>>(), vec![505]);
+        assert!(!map.contains_key(""));
+        assert!(!map.contains_key("   "));
+    }
+
+    #[tokio::test]
+    async fn issue_231_reuses_in_flight_check_runs_and_cancels_duplicates_and_orphans() {
+        use axum::Router;
+        use axum::extract::{Path as AxPath, Query};
+        use axum::response::Response;
+        use axum::routing::{get, patch, post};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let posts = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let patches = Arc::new(tokio::sync::Mutex::new(
+            Vec::<(u64, serde_json::Value)>::new(),
+        ));
+        let next_post_id = Arc::new(AtomicU64::new(900));
+        let get_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0)); // 0=2-page, 1=404
+        let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let patch_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let base_url_slot = Arc::new(std::sync::Mutex::new(String::new()));
+
+        let gm = get_mode.clone();
+        let gc = get_calls.clone();
+        let bus = base_url_slot.clone();
+        let p_vec = posts.clone();
+        let npid = next_post_id.clone();
+        let pt_vec = patches.clone();
+        let pf = patch_fail.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/commits/{sha}/check-runs",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let gm = gm.clone();
+                    let gc = gc.clone();
+                    let bus = bus.clone();
+                    async move {
+                        gc.fetch_add(1, Ordering::SeqCst);
+                        if gm.load(Ordering::SeqCst) == 1 {
+                            return Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(axum::body::Body::from("{}"))
+                                .unwrap();
+                        }
+                        let base = bus.lock().unwrap().clone();
+                        let page = q.get("page").map(String::as_str).unwrap_or("1");
+                        if page == "1" {
+                            let next = format!(
+                                "<{base}/repos/acme/app/commits/{sha}/check-runs?per_page=100&filter=all&page=2>; rel=\"next\""
+                            );
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("link", next)
+                                .body(axum::body::Body::from(
+                                    serde_json::json!({
+                                        "check_runs": [
+                                            { "id": 101, "name": "Sumex CI (Checks API)", "status": "in_progress" },
+                                            { "id": 202, "name": "Sumex CI (Checks API)", "status": "in_progress" },
+                                            { "id": 50, "name": "Sumex CI / lint", "status": "completed" }
+                                        ]
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(
+                                    serde_json::json!({
+                                        "check_runs": [
+                                            { "id": 301, "name": "Sumex CI / lint", "status": "queued" },
+                                            { "id": 402, "name": "Sumex CI / lint", "status": "queued", "html_url": "https://gh.test/402" },
+                                            { "id": 501, "name": "Sumex CI / stale-step", "status": "queued" },
+                                            { "id": 701, "name": "Other CI / build", "status": "in_progress" }
+                                        ]
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/app/check-runs",
+                post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+                    let p_vec = p_vec.clone();
+                    let npid = npid.clone();
+                    async move {
+                        let id = npid.fetch_add(1, Ordering::SeqCst);
+                        p_vec.lock().await.push(v);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": id, "html_url": format!("https://gh.test/{id}") })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/app/check-runs/{id}",
+                patch(move |AxPath(id): AxPath<u64>, axum::Json(v): axum::Json<serde_json::Value>| {
+                    let pt_vec = pt_vec.clone();
+                    let pf = pf.clone();
+                    async move {
+                        if pf.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({ "message": "err" })),
+                            );
+                        }
+                        pt_vec.lock().await.push((id, v));
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({ "id": id, "html_url": format!("https://gh.test/{id}") })),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let api_base = format!("http://{addr}");
+        *base_url_slot.lock().unwrap() = api_base.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(crate::engine::SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            sumex_policy::SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/app".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: api_base,
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(true);
+
+        // 1. start_check_run reuses 202 and cancels duplicate 101 without POST.
+        let started_id = poller
+            .start_check_run("acme/app", "Sumex CI (Checks API)", sha, "Running", "desc")
+            .await;
+        assert_eq!(started_id, Some(202));
+        assert!(posts.lock().await.is_empty(), "expected zero POSTs");
+
+        // 2. execute_with_live_step_checks reuses 402, cancels duplicate 301 & orphan 501, ignores 50 & 701.
+        let pipeline_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "idemp",
+  steps: [step("lint", { cache_policy: "disabled", command: ["true"] })]
+});"#;
+        let sub = crate::engine::PatchSubmission {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: sumex_policy::AuditActor {
+                kind: "HUMAN".into(),
+                identity: "dev".into(),
+                model_name: None,
+                model_version: None,
+                session_id: Some("s".into()),
+                origin_ref: None,
+            },
+            speculative_queue: false,
+            target_steps: vec![],
+            stages: vec![],
+            preapplied_diff: false,
+        };
+        let opts = crate::engine::TrustedExecutionOptions {
+            trusted_pipeline_ts: Some(pipeline_ts.into()),
+            ..crate::engine::TrustedExecutionOptions::default()
+        };
+        let (_res, urls) = poller
+            .execute_with_live_step_checks("acme/app", sha, "Sumex CI", dir.path(), sub, opts)
+            .await;
+        assert_eq!(
+            urls.get("lint").map(String::as_str),
+            Some("https://gh.test/402")
+        );
+        assert!(
+            posts.lock().await.is_empty(),
+            "expected zero POSTs on reuse"
+        );
+
+        let recorded_patches = patches.lock().await.clone();
+        let patched_ids: Vec<u64> = recorded_patches.iter().map(|(id, _)| *id).collect();
+        assert!(
+            !patched_ids.contains(&50),
+            "completed run must not be patched"
+        );
+        assert!(
+            !patched_ids.contains(&701),
+            "unrelated CI run must not be patched"
+        );
+
+        let has_patch = |target: u64, status: &str, conc: Option<&str>| {
+            recorded_patches.iter().any(|(id, v)| {
+                *id == target
+                    && v.get("status").and_then(|s| s.as_str()) == Some(status)
+                    && v.get("conclusion").and_then(|s| s.as_str()) == conc
+            })
+        };
+        assert!(has_patch(101, "completed", Some("cancelled")));
+        assert!(has_patch(202, "in_progress", None));
+        assert!(has_patch(301, "completed", Some("cancelled")));
+        assert!(has_patch(501, "completed", Some("cancelled")));
+        assert!(has_patch(402, "queued", None));
+        assert!(has_patch(402, "completed", Some("success")));
+
+        // 3. Fallback to POST when GET returns 404.
+        get_mode.store(1, Ordering::SeqCst);
+        let fallback_id = poller
+            .start_check_run("acme/app", "Sumex CI (Checks API)", sha, "Running", "desc")
+            .await;
+        assert_eq!(fallback_id, Some(900));
+
+        // 4. Fallback to POST when PATCH returns 500.
+        get_mode.store(0, Ordering::SeqCst);
+        patch_fail.store(true, Ordering::SeqCst);
+        let fallback_id2 = poller
+            .start_check_run("acme/app", "Sumex CI (Checks API)", sha, "Running", "desc")
+            .await;
+        assert_eq!(fallback_id2, Some(901));
+        assert_eq!(posts.lock().await.len(), 2);
+
+        // 5. Early-exit guards must skip GET requests altogether.
+        let calls_before = get_calls.load(Ordering::SeqCst);
+        assert!(
+            poller
+                .list_in_flight_check_runs("../bad", sha)
+                .await
+                .is_empty()
+        );
+        assert!(
+            poller
+                .list_in_flight_check_runs("acme/app", "--bad")
+                .await
+                .is_empty()
+        );
+        *poller.rate_limit_until_ms.write().await = unix_now_ms() + 60_000;
+        assert!(
+            poller
+                .list_in_flight_check_runs("acme/app", sha)
+                .await
+                .is_empty()
+        );
+        *poller.rate_limit_until_ms.write().await = 0;
+        let dry_poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/app".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: poller.config.api_base_url.clone(),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            poller.engine.clone(),
+        );
+        assert!(
+            dry_poller
+                .list_in_flight_check_runs("acme/app", sha)
+                .await
+                .is_empty()
+        );
+        assert_eq!(get_calls.load(Ordering::SeqCst), calls_before);
+
+        srv.abort();
+    }
 }
