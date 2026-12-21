@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::cargo::{parse_cargo_json, parse_rustc_text};
+use super::cargo::{parse_cargo_json, parse_cargo_test_text, parse_rustc_text};
 use super::generic::parse_generic;
 use super::go::parse_go_text;
+use super::jest::parse_jest_vitest_text;
+use super::junit::{parse_junit_xml, parse_maven_gradle_javac_text};
 use super::pytest::parse_pytest_text;
 use super::sarif::parse_sarif_json_in_workspace;
 use super::tsc::parse_tsc_text;
@@ -34,9 +36,9 @@ pub trait DiagnosticParser: Send + Sync {
     /// Canonical lowercase parser identifier (matches [`DistillerKind::as_str`] for built-ins).
     fn id(&self) -> &'static str;
 
-    /// Optional alternate identifiers accepted by [`DiagnosticParserRegistry::get`].
-    fn aliases(&self) -> &'static [&'static str] {
-        &[]
+    /// Returns `true` when `name` matches an alternate identifier for this parser.
+    fn matches_alias(&self, _name: &str) -> bool {
+        false
     }
 
     /// Lower values are probed earlier during `"auto"` detection.
@@ -78,8 +80,10 @@ impl DiagnosticParserRegistry {
             parsers: Vec::new(),
         };
         reg.register(Box::new(SarifParser));
+        reg.register(Box::new(JunitParser));
         reg.register(Box::new(CargoParser));
         reg.register(Box::new(TscParser));
+        reg.register(Box::new(JestParser));
         reg.register(Box::new(PytestParser));
         reg.register(Box::new(GoParser));
         reg.register(Box::new(GenericParser));
@@ -99,10 +103,7 @@ impl DiagnosticParserRegistry {
     pub fn get(&self, name: &str) -> Option<&dyn DiagnosticParser> {
         self.parsers
             .iter()
-            .find(|p| {
-                p.id().eq_ignore_ascii_case(name)
-                    || p.aliases().iter().any(|a| a.eq_ignore_ascii_case(name))
-            })
+            .find(|p| p.id().eq_ignore_ascii_case(name) || p.matches_alias(name))
             .map(|p| p.as_ref())
     }
 
@@ -170,6 +171,43 @@ impl DiagnosticParser for SarifParser {
     }
 }
 
+struct JunitParser;
+
+impl DiagnosticParser for JunitParser {
+    fn id(&self) -> &'static str {
+        "junit"
+    }
+
+    fn matches_alias(&self, name: &str) -> bool {
+        ["maven", "gradle", "javac"]
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(name))
+    }
+
+    fn auto_priority(&self) -> u16 {
+        20
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        if let Some(diagnostics) = parse_junit_xml(input.stdout, input.workspace_root)
+            .or_else(|| parse_junit_xml(input.stderr, input.workspace_root))
+        {
+            return ParseOutcome {
+                diagnostics,
+                suppress_tail_fallback: true,
+            };
+        }
+        ParseOutcome {
+            diagnostics: parse_maven_gradle_javac_text(input.combined, input.workspace_root),
+            suppress_tail_fallback: false,
+        }
+    }
+
+    fn is_confident_auto_match(&self, outcome: &ParseOutcome) -> bool {
+        !outcome.diagnostics.is_empty()
+    }
+}
+
 struct CargoParser;
 
 impl DiagnosticParser for CargoParser {
@@ -183,8 +221,13 @@ impl DiagnosticParser for CargoParser {
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
         let mut diagnostics = parse_cargo_json(input.stdout, input.workspace_root);
+        let test_diags = parse_cargo_test_text(input.combined, input.workspace_root);
+        diagnostics.extend(test_diags);
         if diagnostics.is_empty() {
             diagnostics = parse_rustc_text(input.combined, input.workspace_root);
+        }
+        for (idx, d) in diagnostics.iter_mut().enumerate() {
+            d.id = format!("diag_{}", idx + 1);
         }
         ParseOutcome {
             diagnostics,
@@ -196,7 +239,7 @@ impl DiagnosticParser for CargoParser {
         outcome
             .diagnostics
             .iter()
-            .any(|d| d.code.is_some() || d.file.is_some() || d.category == "test_failure")
+            .any(|d| d.code.is_some() || d.file.is_some())
     }
 }
 
@@ -214,6 +257,29 @@ impl DiagnosticParser for TscParser {
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
         ParseOutcome {
             diagnostics: parse_tsc_text(input.combined, input.workspace_root),
+            suppress_tail_fallback: false,
+        }
+    }
+}
+
+struct JestParser;
+
+impl DiagnosticParser for JestParser {
+    fn id(&self) -> &'static str {
+        "jest"
+    }
+
+    fn matches_alias(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("vitest")
+    }
+
+    fn auto_priority(&self) -> u16 {
+        50
+    }
+
+    fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        ParseOutcome {
+            diagnostics: parse_jest_vitest_text(input.combined, input.workspace_root),
             suppress_tail_fallback: false,
         }
     }

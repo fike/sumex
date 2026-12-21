@@ -54,6 +54,48 @@ pub(super) fn is_valid_snippet_rel_path(rel: &str) -> bool {
         })
 }
 
+pub(super) fn normalize_workspace_rel_path(
+    raw: &str,
+    workspace_root: Option<&Path>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let (after_scheme, had_file_scheme) = super::sarif::strip_file_scheme(trimmed);
+    if trimmed.contains("://") && !had_file_scheme {
+        return None;
+    }
+    let mut candidate = after_scheme.replace('\\', "/");
+    if let Some(root) = workspace_root {
+        let p = Path::new(&candidate);
+        if let Ok(rel) = p.strip_prefix(root) {
+            candidate = rel.to_string_lossy().replace('\\', "/");
+        } else if let Ok(canon_root) = std::fs::canonicalize(root)
+            && let Ok(rel) = p.strip_prefix(&canon_root)
+        {
+            candidate = rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    if candidate.starts_with('/') || sumex_diff::has_windows_drive_prefix(&candidate) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in candidate.split('/') {
+        if seg == ".." {
+            return None;
+        }
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
 pub(super) fn ast_language_for_snippet_path(path: &Path) -> Option<AstLanguage> {
     AstLanguage::from_path(path).or_else(|| match path.extension().and_then(|e| e.to_str()) {
         Some("js" | "mjs" | "cjs") => Some(AstLanguage::TypeScript),

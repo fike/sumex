@@ -1,9 +1,315 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::extract_snippet;
+use super::snippet::{extract_snippet, normalize_workspace_rel_path};
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::LazyLock;
+
+const MAX_STACK_FRAMES: usize = 5;
+
+struct PanicSpec<'a> {
+    test_name: Option<&'a str>,
+    file_raw: &'a str,
+    line_str: &'a str,
+    col_str: &'a str,
+    message: String,
+    backtrace_lines: &'a [&'a str],
+}
+
+fn push_panic_diagnostic(
+    spec: PanicSpec<'_>,
+    workspace_root: Option<&Path>,
+    diags: &mut Vec<DistilledDiagnostic>,
+) {
+    let PanicSpec {
+        test_name,
+        file_raw,
+        line_str,
+        col_str,
+        message,
+        backtrace_lines,
+    } = spec;
+    let file = normalize_workspace_rel_path(file_raw, workspace_root);
+    let line = line_str.parse::<usize>().ok();
+    let col = col_str.parse::<usize>().ok();
+    let clean_stack_trace = parse_rust_backtrace_frames(backtrace_lines, workspace_root);
+    let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
+    let symbol_signature = test_name
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            ast_context
+                .as_ref()
+                .and_then(|c| c.enclosing_symbol.clone())
+        });
+    diags.push(DistilledDiagnostic {
+        id: format!("diag_{}", diags.len() + 1),
+        severity: "error".to_string(),
+        category: "test_failure".to_string(),
+        code: Some("panic".to_string()),
+        file,
+        line,
+        column: col,
+        end_line: line,
+        symbol_signature,
+        ast_context,
+        message,
+        clean_stack_trace,
+        hint: None,
+    });
+}
+
+fn parse_rust_backtrace_frames(lines: &[&str], workspace_root: Option<&Path>) -> Vec<String> {
+    static FRAME_SYM_RE: LazyLock<Regex> =
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^\s*\d+:\s+(.+)$"));
+    static FRAME_AT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(r"^\s*at\s+([^:\n]+):(\d+)(?::(\d+))?$")
+    });
+    let mut frames: Vec<(bool, String)> = Vec::new();
+    let mut last_sym: Option<String> = None;
+    for raw in lines {
+        let trimmed = raw.trim();
+        if let Some(cap) = FRAME_AT_RE.captures(trimmed) {
+            let path_raw = cap[1].trim();
+            let is_stdlib = path_raw.starts_with("/rustc/") || path_raw.contains("/.rustup/");
+            let display_path = normalize_workspace_rel_path(path_raw, workspace_root)
+                .unwrap_or_else(|| path_raw.to_string());
+            let loc = match cap.get(3) {
+                Some(c) => format!("{display_path}:{}:{}", &cap[2], c.as_str()),
+                None => format!("{display_path}:{}", &cap[2]),
+            };
+            let entry = match last_sym.take() {
+                Some(sym) => format!("{loc} ({sym})"),
+                None => loc,
+            };
+            frames.push((is_stdlib, entry));
+        } else if let Some(cap) = FRAME_SYM_RE.captures(trimmed) {
+            last_sym = Some(cap[1].trim().to_string());
+        }
+    }
+    let has_ws_frame = frames.iter().any(|(is_std, _)| !*is_std);
+    frames
+        .into_iter()
+        .filter(|(is_std, _)| !has_ws_frame || !*is_std)
+        .take(MAX_STACK_FRAMES)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+fn collect_panic_message<'a>(
+    inline: &'a str,
+    lines: impl IntoIterator<Item = &'a str>,
+    stop_fn: impl Fn(&str) -> bool,
+) -> String {
+    let mut msg_parts: Vec<&'a str> = Vec::new();
+    let trimmed_inline = inline.trim();
+    if !trimmed_inline.is_empty() {
+        msg_parts.push(trimmed_inline);
+    }
+    for cont in lines {
+        let ct = cont.trim();
+        if stop_fn(ct) {
+            break;
+        }
+        if msg_parts.len() < 4 {
+            msg_parts.push(ct);
+        }
+    }
+    if msg_parts.is_empty() {
+        "test panicked".to_string()
+    } else {
+        msg_parts.join(" | ")
+    }
+}
+
+pub(super) fn parse_cargo_test_text(
+    text: &str,
+    workspace_root: Option<&Path>,
+) -> Vec<DistilledDiagnostic> {
+    static BLOCK_RE: LazyLock<Regex> =
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^---- (\S+) stdout ----$"));
+    static PANIC_MODERN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(
+            r"^thread '([^']+)'(?:\s+\(\d+\))?\s+panicked at ([^:\n]+):(\d+):(\d+):\s*(.*)$"
+        )
+    });
+    static PANIC_LEGACY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(
+            r"^thread '([^']+)' panicked at '([^']*)',\s*([^:\n]+):(\d+):(\d+)$"
+        )
+    });
+    static SUMMARY_FAIL_RE: LazyLock<Regex> =
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^test (\S+) \.\.\. FAILED$"));
+
+    let mut lines = text.lines().peekable();
+    let mut diags = Vec::new();
+    let mut seen_tests: HashSet<String> = HashSet::new();
+    let mut summary_failed: Vec<String> = Vec::new();
+
+    while let Some(raw) = lines.next() {
+        let trimmed = raw.trim();
+        if let Some(bcap) = BLOCK_RE.captures(trimmed) {
+            let test_name = bcap[1].to_string();
+            let mut block: Vec<&str> = Vec::new();
+            while let Some(&next_raw) = lines.peek() {
+                let nt = next_raw.trim();
+                if BLOCK_RE.is_match(nt) || nt == "failures:" || nt.starts_with("test result:") {
+                    break;
+                }
+                block.push(next_raw);
+                lines.next();
+            }
+            let mut bt_split =
+                block.splitn(2, |l| l.trim().eq_ignore_ascii_case("stack backtrace:"));
+            let body_slice = bt_split.next().unwrap_or(&[]);
+            let bt_slice = bt_split.next().unwrap_or(&[]);
+
+            let mut matched_panic = false;
+            let mut body_iter = body_slice.iter().copied();
+            while let Some(bl) = body_iter.next() {
+                let btrim = bl.trim();
+                if let Some(pcap) = PANIC_MODERN_RE.captures(btrim) {
+                    let msg = collect_panic_message(&pcap[5], body_iter, |ct| {
+                        ct.is_empty() || ct.starts_with("note: run with")
+                    });
+                    push_panic_diagnostic(
+                        PanicSpec {
+                            test_name: Some(&test_name),
+                            file_raw: &pcap[2],
+                            line_str: &pcap[3],
+                            col_str: &pcap[4],
+                            message: msg,
+                            backtrace_lines: bt_slice,
+                        },
+                        workspace_root,
+                        &mut diags,
+                    );
+                    seen_tests.insert(test_name.clone());
+                    matched_panic = true;
+                    break;
+                }
+                if let Some(pcap) = PANIC_LEGACY_RE.captures(btrim) {
+                    push_panic_diagnostic(
+                        PanicSpec {
+                            test_name: Some(&test_name),
+                            file_raw: &pcap[3],
+                            line_str: &pcap[4],
+                            col_str: &pcap[5],
+                            message: pcap[2].trim().to_string(),
+                            backtrace_lines: bt_slice,
+                        },
+                        workspace_root,
+                        &mut diags,
+                    );
+                    seen_tests.insert(test_name.clone());
+                    matched_panic = true;
+                    break;
+                }
+            }
+
+            if !matched_panic
+                && let Some(err_line) = body_slice.iter().map(|l| l.trim()).find(|l| {
+                    l.starts_with("Error:") || l.starts_with("note: test did not panic as expected")
+                })
+            {
+                diags.push(DistilledDiagnostic {
+                    id: format!("diag_{}", diags.len() + 1),
+                    severity: "error".to_string(),
+                    category: "test_failure".to_string(),
+                    code: Some("test_error".to_string()),
+                    file: None,
+                    line: None,
+                    column: None,
+                    end_line: None,
+                    symbol_signature: Some(test_name.clone()),
+                    ast_context: None,
+                    message: err_line.to_string(),
+                    clean_stack_trace: parse_rust_backtrace_frames(bt_slice, workspace_root),
+                    hint: None,
+                });
+                seen_tests.insert(test_name);
+            }
+            continue;
+        }
+
+        if let Some(pcap) = PANIC_MODERN_RE.captures(trimmed) {
+            let mut cont_lines: Vec<&str> = Vec::new();
+            while let Some(&cont) = lines.peek() {
+                let ct = cont.trim();
+                if ct.is_empty()
+                    || ct.starts_with("note: run with")
+                    || ct.starts_with("stack backtrace:")
+                    || BLOCK_RE.is_match(ct)
+                    || SUMMARY_FAIL_RE.is_match(ct)
+                {
+                    break;
+                }
+                cont_lines.push(cont);
+                lines.next();
+            }
+            let msg = collect_panic_message(&pcap[5], cont_lines, |_| false);
+            push_panic_diagnostic(
+                PanicSpec {
+                    test_name: Some(&pcap[1]),
+                    file_raw: &pcap[2],
+                    line_str: &pcap[3],
+                    col_str: &pcap[4],
+                    message: msg,
+                    backtrace_lines: &[],
+                },
+                workspace_root,
+                &mut diags,
+            );
+            seen_tests.insert(pcap[1].to_string());
+            continue;
+        }
+
+        if let Some(pcap) = PANIC_LEGACY_RE.captures(trimmed) {
+            push_panic_diagnostic(
+                PanicSpec {
+                    test_name: Some(&pcap[1]),
+                    file_raw: &pcap[3],
+                    line_str: &pcap[4],
+                    col_str: &pcap[5],
+                    message: pcap[2].trim().to_string(),
+                    backtrace_lines: &[],
+                },
+                workspace_root,
+                &mut diags,
+            );
+            seen_tests.insert(pcap[1].to_string());
+        } else if let Some(scap) = SUMMARY_FAIL_RE.captures(trimmed) {
+            let name = scap[1].to_string();
+            if !summary_failed.contains(&name) {
+                summary_failed.push(name);
+            }
+        }
+    }
+
+    for name in summary_failed {
+        if seen_tests.insert(name.clone()) {
+            diags.push(DistilledDiagnostic {
+                id: format!("diag_{}", diags.len() + 1),
+                severity: "error".to_string(),
+                category: "test_failure".to_string(),
+                code: Some("test_failed".to_string()),
+                file: None,
+                line: None,
+                column: None,
+                end_line: None,
+                symbol_signature: Some(name.clone()),
+                ast_context: None,
+                message: format!("test {name} failed"),
+                clean_stack_trace: vec![],
+                hint: None,
+            });
+        }
+    }
+
+    diags
+}
 
 pub(super) fn parse_cargo_json(
     stdout: &str,
