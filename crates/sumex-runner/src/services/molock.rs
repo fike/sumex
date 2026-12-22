@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 /// Maximum bytes read from any single loopback HTTP request or response.
 pub const MAX_MOLOCK_HTTP_BYTES: usize = 64 * 1024;
@@ -456,7 +456,8 @@ pub async fn http_get_loopback(
 pub struct EmbeddedMolockServer {
     port: u16,
     session_token: Option<String>,
-    shutdown: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+    #[cfg(test)]
     graceful_exit: Arc<std::sync::atomic::AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -477,16 +478,23 @@ impl EmbeddedMolockServer {
         let route_count = config.routes.len();
         let routes = Arc::new(config.routes);
         let counts = Arc::new(Mutex::new(vec![0usize; route_count]));
-        let shutdown = Arc::new(Notify::new());
-        let shutdown_rx = Arc::clone(&shutdown);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        #[cfg(test)]
         let graceful_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(test)]
         let graceful_rx = Arc::clone(&graceful_exit);
         let session_for_loop = session_token.clone();
 
         let task = tokio::spawn(async move {
             loop {
+                if *shutdown_rx.borrow() {
+                    #[cfg(test)]
+                    graceful_rx.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
                 tokio::select! {
-                    _ = shutdown_rx.notified() => {
+                    _ = shutdown_rx.changed() => {
+                        #[cfg(test)]
                         graceful_rx.store(true, std::sync::atomic::Ordering::Release);
                         break;
                     }
@@ -508,7 +516,8 @@ impl EmbeddedMolockServer {
         Ok(Self {
             port,
             session_token,
-            shutdown,
+            shutdown_tx,
+            #[cfg(test)]
             graceful_exit,
             task: Some(task),
         })
@@ -537,25 +546,16 @@ impl EmbeddedMolockServer {
 
     /// Stops the accept loop gracefully and waits for task termination.
     pub async fn shutdown(mut self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.task.take() {
             let _ = handle.await;
-        }
-        if !self
-            .graceful_exit
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            tracing::warn!(
-                port = self.port,
-                "embedded molock server exited before shutdown signal"
-            );
         }
     }
 }
 
 impl Drop for EmbeddedMolockServer {
     fn drop(&mut self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.task.take() {
             handle.abort();
         }
@@ -635,6 +635,8 @@ mod tests {
         assert!(resp_str.contains("Content-Length: 2\r\n"));
         assert!(resp_str.contains("X-Ok: valInjected: 2\r\n"));
         assert!(!resp_str.contains("Content-Length: 999"));
+        assert!(!resp_str.contains("Content-Type: bad"));
+        assert!(!resp_str.contains("keep-alive"));
         assert!(!resp_str.contains("drop-empty-key"));
         let parsed = parse_http_response(&resp_bytes).unwrap();
         assert_eq!(parsed.status, 201);

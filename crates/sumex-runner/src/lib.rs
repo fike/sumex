@@ -1900,7 +1900,7 @@ mod tests {
         });
         std::fs::write(ws.path().join("mock.json"), cfg.to_string()).unwrap();
 
-        let mut step = mk_step(vec!["sh", "-c", "exit 3"], 5_000);
+        let mut step = mk_step(vec!["sh", "-c", "test -n \"$MOLOCK_URL\" && exit 3"], 5_000);
         step.services.push(sumex_core::ServiceSpec {
             name: "api".into(),
             kind: sumex_core::ServiceKind::Molock,
