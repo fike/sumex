@@ -315,6 +315,7 @@ spec:
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
+            - "--share-cargo-target"
           env:
             - name: TMPDIR
               value: /tmp

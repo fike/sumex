@@ -7591,6 +7591,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&exact_step).unwrap(),
                 unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES],
                 has_unified_diff: false,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7619,6 +7620,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&step).unwrap(),
                 unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES + 1],
                 has_unified_diff: true,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7636,6 +7638,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&step).unwrap(),
                 unified_diff: vec![0xff, 0xfe],
                 has_unified_diff: true,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7825,6 +7828,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&slow_step).unwrap(),
                 unified_diff: vec![],
                 has_unified_diff: false,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7862,5 +7866,698 @@ mod issue_112_k8s_token_tests {
         assert!(remote_msg.contains("timed out after"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_245_propagates_run_id_and_repo_id_through_worker_service() {
+        use std::sync::Mutex as StdMutex;
+        type CapturedCtx = Option<(Option<String>, String)>;
+        struct CaptureCtxRunner {
+            seen: Arc<StdMutex<CapturedCtx>>,
+        }
+        #[async_trait]
+        impl SandboxRunner for CaptureCtxRunner {
+            fn backend_name(&self) -> &'static str {
+                "capture_ctx"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                panic!("worker_service must always call execute_step_with_context")
+            }
+            async fn execute_step_with_context(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+                ctx: &StepDispatchContext,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                *self.seen.lock().unwrap() = Some((ctx.run_id.clone(), ctx.repo_id.clone()));
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "capture_ctx".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                })
+            }
+        }
+
+        let seen = Arc::new(StdMutex::new(None));
+        let tmp = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(tmp.path().join("l1")).unwrap());
+        let node = Arc::new(WorkerNodeServiceImpl::new(
+            "w-ctx".into(),
+            Arc::new(CaptureCtxRunner { seen: seen.clone() }),
+            l1,
+            1,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(node),
+                )
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let ep = format!("http://{addr}");
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-ctx".into(),
+            endpoint: ep,
+            pool: "warm".into(),
+            backend: "capture_ctx".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+            boot_nonce: "n-ctx".into(),
+        });
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", "http://127.0.0.1:1");
+        let ws = tempfile::tempdir().unwrap();
+        let step = StepSpec {
+            id: "ctx-step".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+        runner
+            .execute_step_with_context(
+                ws.path(),
+                &step,
+                &StepDispatchContext {
+                    run_id: Some("run_01TESTCTX".into()),
+                    repo_id: "fike/ibitus-os".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            Some((Some("run_01TESTCTX".into()), "fike/ibitus-os".into()))
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_245_run_scoped_pool_b_lease_reuse_strict_isolation_deadlock_and_recovery() {
+        use axum::Router;
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct MockK8sState {
+            worker_ip: String,
+            creates: Arc<AtomicUsize>,
+            deletes: Arc<AtomicUsize>,
+            claims: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+        }
+
+        async fn create_claim(
+            axum::extract::State(st): axum::extract::State<MockK8sState>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> (StatusCode, axum::Json<serde_json::Value>) {
+            let name = body
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let idx = st.creates.fetch_add(1, Ordering::SeqCst) + 1;
+            let sb_name = format!("kata-sb-{idx}");
+            st.claims.lock().await.insert(name.clone(), sb_name.clone());
+            (
+                StatusCode::CREATED,
+                axum::Json(serde_json::json!({
+                    "metadata": { "name": name },
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": sb_name, "podIPs": [st.worker_ip] }
+                    }
+                })),
+            )
+        }
+
+        async fn get_claim(
+            axum::extract::State(st): axum::extract::State<MockK8sState>,
+            AxumPath(name): AxumPath<String>,
+        ) -> (StatusCode, axum::Json<serde_json::Value>) {
+            if let Some(sb_name) = st.claims.lock().await.get(&name).cloned() {
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "metadata": { "name": name },
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": sb_name, "podIPs": [st.worker_ip] }
+                        }
+                    })),
+                )
+            } else {
+                (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({})))
+            }
+        }
+
+        async fn delete_claim(
+            axum::extract::State(st): axum::extract::State<MockK8sState>,
+            AxumPath(name): AxumPath<String>,
+        ) -> StatusCode {
+            st.deletes.fetch_add(1, Ordering::SeqCst);
+            st.claims.lock().await.remove(&name);
+            StatusCode::OK
+        }
+
+        struct ToggleWorker {
+            ping_ready: Arc<AtomicBool>,
+            fail_exec: Arc<AtomicBool>,
+            seen_run_ids: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for ToggleWorker {
+            async fn ping(
+                &self,
+                _req: Request<pb::WorkerPingRequest>,
+            ) -> Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status> {
+                Ok(tonic::Response::new(pb::WorkerPingResponse {
+                    worker_id: "kata-mock".into(),
+                    backend: "local_isolated".into(),
+                    kernel_release: "6.12-kata".into(),
+                    ready: self.ping_ready.load(Ordering::SeqCst),
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                req: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<tonic::Response<pb::ExecuteRemoteStepResponse>, tonic::Status> {
+                self.seen_run_ids
+                    .lock()
+                    .unwrap()
+                    .push(req.into_inner().run_id);
+                if self.fail_exec.swap(false, Ordering::SeqCst) {
+                    return Err(tonic::Status::unavailable("simulated pod crash"));
+                }
+                Ok(tonic::Response::new(pb::ExecuteRemoteStepResponse {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 5,
+                    vm_boot_ms: 0,
+                    runner_backend: "remote:local_isolated".into(),
+                    worker_id: "kata-mock".into(),
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    output_files: vec![],
+                    output_blobs: vec![],
+                }))
+            }
+        }
+
+        let ping_ready = Arc::new(AtomicBool::new(true));
+        let fail_exec = Arc::new(AtomicBool::new(false));
+        let seen_run_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_run_ids_srv = seen_run_ids.clone();
+        let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_port = worker_listener.local_addr().unwrap().port();
+        let worker_srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(ToggleWorker {
+                        ping_ready,
+                        fail_exec,
+                        seen_run_ids: seen_run_ids_srv,
+                    }),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    worker_listener,
+                ))
+                .await
+                .unwrap();
+        });
+        let worker_ip = "127.0.0.1".to_string();
+        let k8s_state = MockK8sState {
+            worker_ip: worker_ip.clone(),
+            creates: Arc::new(AtomicUsize::new(0)),
+            deletes: Arc::new(AtomicUsize::new(0)),
+            claims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(create_claim),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(get_claim).delete(delete_claim),
+            )
+            .with_state(k8s_state.clone());
+        let k8s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_url = format!("http://{}", k8s_listener.local_addr().unwrap());
+        let k8s_srv = tokio::spawn(async move {
+            axum::serve(k8s_listener, app).await.unwrap();
+        });
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let metrics = Arc::new(crate::metrics::MetricsRegistry::new());
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: k8s_url.clone(),
+                namespace: "ns".into(),
+                warm_pool: "kata-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry.clone(),
+        )
+        .unwrap()
+        .with_max_concurrent_claims(1)
+        .with_run_scoped_leases(true);
+        runner.attach_metrics(metrics.clone());
+
+        let ws = tempfile::tempdir().unwrap();
+        let mk_step =
+            |id: &str, stage: sumex_core::Stage, iso: sumex_core::IsolationTier| StepSpec {
+                id: id.into(),
+                name: None,
+                stage,
+                command: vec!["true".into()],
+                commands: vec![],
+                workdir: ".".into(),
+                depends_on: vec![],
+                inputs: vec![],
+                interface_inputs: vec![],
+                outputs: vec![],
+                env_allowlist: vec![],
+                env: Default::default(),
+                cache_policy: sumex_core::CachePolicy::Disabled,
+                ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+                flakiness: sumex_core::FlakinessConfig::default(),
+                resources: sumex_core::ResourceLimits::default(),
+                distiller: sumex_core::DistillerKind::Auto,
+                isolation: iso,
+                concurrency_group: None,
+                services: vec![],
+            };
+        let ctx_r1 = StepDispatchContext {
+            run_id: Some("run_lease_1".into()),
+            repo_id: "fike/ibitus-os".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+
+        // 1. Two Auto/PrePr steps in the same run reuse 1 SandboxClaim.
+        assert!(!runner.has_run_lease("run_lease_1").await);
+        let out1 = runner
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "s1",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r1,
+            )
+            .await
+            .unwrap();
+        assert!(runner.has_run_lease("run_lease_1").await);
+        assert!(!runner.has_run_lease("other_run").await);
+        assert_eq!(
+            seen_run_ids.lock().unwrap().last().map(String::as_str),
+            Some("run_lease_1")
+        );
+        let out2 = runner
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "s2",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.exit_code, 0);
+        assert_eq!(out2.exit_code, 0);
+        assert_eq!(out2.vm_boot_ms, 0);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 0);
+        let prom = metrics.render_prometheus(&sumex_core::FinOpsSummary::default());
+        assert!(prom.contains("sumex_pool_b_lease_reuses_total 1"));
+
+        // 2. Mixed strict EphemeralVm step in same run with max_concurrent_claims=1 avoids deadlock.
+        let out3 = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "s3-strict",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::EphemeralVm,
+                ),
+                &ctx_r1,
+            ),
+        )
+        .await
+        .expect("strict EphemeralVm step must not deadlock")
+        .unwrap();
+        assert_eq!(out3.exit_code, 0);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 2);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 2);
+
+        // 3. Stage::Release always uses dedicated 1-VM-per-step claim.
+        let out4 = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "s4-rel",
+                    sumex_core::Stage::Release,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r1,
+            ),
+        )
+        .await
+        .expect("Stage::Release step must not deadlock")
+        .unwrap();
+        assert_eq!(out4.exit_code, 0);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 3);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 3);
+
+        // Blank/whitespace run_id falls back to ws_ token on ExecuteRemoteStepRequest.
+        let ctx_blank = StepDispatchContext {
+            run_id: Some("   ".into()),
+            repo_id: "fike/ibitus-os".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+        runner
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "s4-blank",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::EphemeralVm,
+                ),
+                &ctx_blank,
+            )
+            .await
+            .unwrap();
+        assert!(
+            seen_run_ids
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|id| id.starts_with("ws_"))
+        );
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 4);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 4);
+
+        // 4. Mid-run unhealthy pod triggers cleanup + replacement claim.
+        let ctx_r2 = StepDispatchContext {
+            run_id: Some("run_lease_2".into()),
+            repo_id: "fike/ibitus-os".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+        runner
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "r2-s1",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 5);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 4);
+        runner.release_run_lease("run_lease_2").await;
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 5);
+
+        // 5. with_run_scoped_leases(false) restores 1-VM-per-step for Auto steps.
+        let disabled = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: k8s_url.clone(),
+                namespace: "ns".into(),
+                warm_pool: "kata-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            registry.clone(),
+        )
+        .unwrap()
+        .with_run_scoped_leases(false);
+        assert!(!step_allows_run_scoped_lease(
+            &mk_step(
+                "d1",
+                sumex_core::Stage::PrePr,
+                sumex_core::IsolationTier::Auto
+            ),
+            &ctx_r2,
+            false
+        ));
+        disabled
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "d1",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 6);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 6);
+
+        // 6. Mid-run ping ready=false replaces dead claim cleanly.
+        let ping_ready2 = Arc::new(AtomicBool::new(true));
+        let fail_exec2 = Arc::new(AtomicBool::new(false));
+        let w2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w2_port = w2_listener.local_addr().unwrap().port();
+        let pr2 = ping_ready2.clone();
+        let fe2 = fail_exec2.clone();
+        let w2_srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(ToggleWorker {
+                        ping_ready: pr2,
+                        fail_exec: fe2,
+                        seen_run_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    }),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w2_listener))
+                .await
+                .unwrap();
+        });
+        let runner2 = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: k8s_url,
+                    namespace: "ns".into(),
+                    warm_pool: "kata-pool".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: w2_port,
+                    control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                    claim_timeout: Duration::from_secs(5),
+                    worker_auth_token: None,
+                },
+                registry,
+            )
+            .unwrap()
+            .with_max_concurrent_claims(1),
+        );
+        let ctx_r3 = StepDispatchContext {
+            run_id: Some("run_recover".into()),
+            repo_id: "fike/ibitus-os".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+        runner2
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "rec-1",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 7);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 6);
+        // Simulate unhealthy pod -> next step replaces claim
+        ping_ready2.store(false, Ordering::SeqCst);
+        runner2
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "rec-2",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 8);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 7);
+        // Simulate RPC failure -> tears down active claim immediately
+        ping_ready2.store(true, Ordering::SeqCst);
+        fail_exec2.store(true, Ordering::SeqCst);
+        let err = runner2
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "rec-3",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r3,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated pod crash"));
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 8);
+        // Drop-spawned lease release must execute asynchronously BEFORE drain_claim_cleanups.
+        runner2
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "rec-4",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 9);
+        runner2.spawn_release_run_lease("run_recover".into());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if k8s_state.deletes.load(Ordering::SeqCst) == 9
+                && !runner2.has_run_lease("run_recover").await
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spawn_release_run_lease did not release claim asynchronously"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Finished handles are pruned on both try_lock and locked fallback paths.
+        let wait_all_finished = |r: Arc<K8sSandboxPoolRunner>| async move {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let all_done = {
+                    let guard = r.cleanup_tasks_handle().lock().await;
+                    guard.iter().all(|h| h.is_finished())
+                };
+                if all_done {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "cleanup handle did not finish"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        wait_all_finished(runner2.clone()).await;
+        runner2.spawn_release_run_lease("noop_fast".into());
+        assert_eq!(
+            runner2.pending_cleanup_task_count().await,
+            1,
+            "try_lock path must prune finished cleanup handles"
+        );
+        wait_all_finished(runner2.clone()).await;
+        let prev_id = {
+            let _hold = runner2.cleanup_tasks_handle().lock().await;
+            let id = _hold[0].id();
+            runner2.spawn_release_run_lease("noop_locked".into());
+            id
+        };
+        let locked_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (len, replaced) = {
+                let guard = runner2.cleanup_tasks_handle().lock().await;
+                (guard.len(), guard.iter().any(|h| h.id() != prev_id))
+            };
+            if replaced {
+                assert_eq!(
+                    len, 1,
+                    "locked fallback path must prune finished cleanup handles"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < locked_dl,
+                "locked fallback path did not finish registering handle (len={len})"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            runner2.drain_claim_cleanups(Duration::from_secs(5)).await,
+            1
+        );
+        assert_eq!(
+            runner2.drain_claim_cleanups(Duration::from_secs(5)).await,
+            0
+        );
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 9);
+
+        w2_srv.abort();
+        worker_srv.abort();
+        k8s_srv.abort();
     }
 }

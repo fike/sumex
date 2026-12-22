@@ -104,6 +104,7 @@ spec:
             {{- $maxClaims = int64 $maxClaims -}}
             {{- end }}
             - "--k8s-max-concurrent-claims={{ $maxClaims }}"
+            - "--k8s-run-scoped-leases={{ .Values.kataPool.runScopedLeases }}"
             {{- end }}
             {{- if .Values.controlPlane.github.repos }}
             - "--github-repo={{ join "," .Values.controlPlane.github.repos }}"

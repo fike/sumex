@@ -326,14 +326,22 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
 
         let (unified_diff, has_unified_diff) =
             super::manifest::encode_step_diff_for_rpc(step, ctx)?;
+        let req_run_id = ctx
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| ws_token.clone());
         let req = pb::ExecuteRemoteStepRequest {
-            run_id: ws_token.clone(),
+            run_id: req_run_id,
             workspace_token: ws_token,
             control_plane_endpoint: self.control_plane_advertise_url.clone(),
             files,
             step_spec_json: step_json,
             unified_diff,
             has_unified_diff,
+            repo_id: ctx.repo_id.clone(),
         };
 
         let allow_post_dispatch_retry = step_allows_automatic_retry(step);

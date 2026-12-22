@@ -72,6 +72,7 @@ pub enum RunnerError {
 
 #[derive(Debug, Clone, Default)]
 pub struct StepDispatchContext {
+    pub run_id: Option<String>,
     pub repo_id: String,
     pub risk_level: String,
     pub file_hashes: BTreeMap<String, String>,

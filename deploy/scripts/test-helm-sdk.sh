@@ -197,6 +197,7 @@ assert "--cluster-no-worker-timeout-secs=900" in cp_args, f"expected controlPlan
 assert "--cluster-queue-timeout-secs=3600" in cp_args, f"expected controlPlane.clusterQueueTimeoutSecs wired in args: {cp_args}"
 assert "--k8s-claim-timeout-secs=180" in cp_args, f"expected kataPool.claimTimeoutSecs wired in args: {cp_args}"
 assert "--k8s-max-concurrent-claims=2" in cp_args, f"expected default kataPool.maxConcurrentClaims=warmReplicas(2) in args: {cp_args}"
+assert "--k8s-run-scoped-leases=true" in cp_args, f"expected default kataPool.runScopedLeases=true in args: {cp_args}"
 assert "--gc-interval-secs=1200000" in cp_args, f"gc.intervalSecs rendered unexpectedly (scientific notation?): {cp_args}"
 assert "--gc-max-age-secs=6048000" in cp_args, f"gc.maxAgeSecs rendered unexpectedly (scientific notation?): {cp_args}"
 assert "--github-poll-secs=1200000" in cp_args, f"github.pollSecs rendered unexpectedly: {cp_args}"
@@ -241,6 +242,7 @@ assert ("UDP", 53) in kata_egress_ports and ("TCP", 53) in kata_egress_ports, (
 kata_pod = kata["spec"]["podTemplate"]["spec"]
 kata_ctr = kata_pod["containers"][0]
 assert kata_pod.get("automountServiceAccountToken") is False, "kata automountServiceAccountToken must be false"
+assert "--share-cargo-target" in kata_ctr.get("args", []), f"expected default kataPool.shareCargoTarget=true in args: {kata_ctr.get('args', [])}"
 assert_tmp_mount(kata_pod, kata_ctr, "full kata")
 assert env_map(kata_ctr)["SUMEX_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
     "name": "my-auth",

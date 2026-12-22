@@ -206,6 +206,9 @@ spec:
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"
+            {{- if .Values.kataPool.shareCargoTarget }}
+            - "--share-cargo-target"
+            {{- end }}
             {{- if .Values.kataPool.grpcTls.enabled }}
             - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.certFile }}"
             - "--grpc-tls-key=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.keyFile }}"

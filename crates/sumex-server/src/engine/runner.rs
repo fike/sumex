@@ -83,6 +83,48 @@ struct TerminalRunInput<'a> {
     best_effort: bool,
 }
 
+pub(super) struct RunLeaseScopeGuard {
+    pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
+    run_id: String,
+    armed: bool,
+}
+
+impl RunLeaseScopeGuard {
+    pub(super) fn new(
+        pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
+        run_id: &str,
+    ) -> Self {
+        let armed = pool_b.is_some();
+        Self {
+            pool_b,
+            run_id: run_id.to_string(),
+            armed,
+        }
+    }
+
+    pub(super) async fn release(mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(pool_b) = self.pool_b.take() {
+            pool_b.release_run_lease(&self.run_id).await;
+        }
+    }
+}
+
+impl Drop for RunLeaseScopeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(pool_b) = self.pool_b.take() {
+            pool_b.spawn_release_run_lease(std::mem::take(&mut self.run_id));
+        }
+    }
+}
+
 struct DagRunInput<'a> {
     run_id: &'a str,
     tx: &'a broadcast::Sender<pb::RunEvent>,
@@ -1258,6 +1300,16 @@ impl SumexEngine {
         &self,
         input: DagRunInput<'_>,
     ) -> std::result::Result<DagExecutionOutcome, WaveFailure> {
+        let lease_guard = RunLeaseScopeGuard::new(self.k8s_pool_b.clone(), input.run_id);
+        let res = self.run_dag_and_evals_inner(input).await;
+        lease_guard.release().await;
+        res
+    }
+
+    async fn run_dag_and_evals_inner(
+        &self,
+        input: DagRunInput<'_>,
+    ) -> std::result::Result<DagExecutionOutcome, WaveFailure> {
         let DagRunInput {
             run_id,
             tx,
@@ -1604,6 +1656,7 @@ impl SumexEngine {
                 let tx_c = tx.clone();
                 let observer_c = observer.clone();
                 let dispatch_ctx = StepDispatchContext {
+                    run_id: Some(run_id.clone()),
                     repo_id: sub.repo_id.clone(),
                     risk_level: policy_risk_level.clone(),
                     file_hashes: file_index.files().clone(),

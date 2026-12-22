@@ -71,9 +71,25 @@ tests:
         equal:
           path: spec.podTemplate.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--share-cargo-target"
       - documentIndex: 1
         isKind:
           of: SandboxWarmPool
+
+  - it: disables --share-cargo-target when kataPool.shareCargoTarget is false
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.shareCargoTarget: false
+    asserts:
+      - documentIndex: 0
+        notContains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--share-cargo-target"
 
   - it: rejects offlineCache.cargoHome outside /var/lib/sumex-worker
     templates:

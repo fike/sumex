@@ -566,21 +566,22 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
 
         let (ws_dir, l1_cache_hits, blobs_fetched) = self.materialize_workspace(&req).await?;
 
-        let out = if let Some(diff) = step_diff {
-            let dispatch_ctx = sumex_runner::StepDispatchContext {
-                step_diff: Some(diff),
-                ..Default::default()
-            };
-            self.inner_runner
-                .execute_step_with_context(ws_dir.path(), &step, &dispatch_ctx)
-                .await
-        } else {
-            self.inner_runner.execute_step(ws_dir.path(), &step).await
-        }
-        .map_err(|e| match e {
-            sumex_runner::RunnerError::TimedOut { .. } => Status::deadline_exceeded(e.to_string()),
-            other => Status::internal(other.to_string()),
-        })?;
+        let dispatch_ctx = sumex_runner::StepDispatchContext {
+            run_id: (!req.run_id.trim().is_empty()).then(|| req.run_id.clone()),
+            repo_id: req.repo_id.clone(),
+            step_diff,
+            ..Default::default()
+        };
+        let out = self
+            .inner_runner
+            .execute_step_with_context(ws_dir.path(), &step, &dispatch_ctx)
+            .await
+            .map_err(|e| match e {
+                sumex_runner::RunnerError::TimedOut { .. } => {
+                    Status::deadline_exceeded(e.to_string())
+                }
+                other => Status::internal(other.to_string()),
+            })?;
 
         let (output_files, output_blobs) = if out.exit_code == 0 && !step.outputs.is_empty() {
             collect_declared_outputs(ws_dir.path(), &step.outputs)?
