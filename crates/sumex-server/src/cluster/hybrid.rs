@@ -9,7 +9,18 @@ use sumex_core::{IsolationTier, Stage, StepSpec};
 use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use tokio::sync::Notify;
 
-pub(super) fn step_prefers_ephemeral_vm(step: &StepSpec, risk_level: &str) -> bool {
+pub(super) fn step_requires_ephemeral_vm(step: &StepSpec, require_ephemeral_vm: bool) -> bool {
+    require_ephemeral_vm || step.isolation == IsolationTier::EphemeralVm
+}
+
+pub(super) fn step_prefers_ephemeral_vm(
+    step: &StepSpec,
+    risk_level: &str,
+    require_ephemeral_vm: bool,
+) -> bool {
+    if step_requires_ephemeral_vm(step, require_ephemeral_vm) {
+        return true;
+    }
     match step.isolation {
         IsolationTier::EphemeralVm => true,
         IsolationTier::Warm => false,
@@ -37,12 +48,34 @@ impl TieredClusterRunner {
     }
 
     pub fn select_tier(&self, step: &StepSpec, risk_level: &str) -> &Arc<dyn SandboxRunner> {
-        if step_prefers_ephemeral_vm(step, risk_level)
+        if step_prefers_ephemeral_vm(step, risk_level, false)
             && let Some(ref eph) = self.ephemeral_pool
         {
             return eph;
         }
         &self.warm_pool
+    }
+
+    pub fn select_tier_checked(
+        &self,
+        step: &StepSpec,
+        risk_level: &str,
+        require_ephemeral_vm: bool,
+    ) -> Result<&Arc<dyn SandboxRunner>, RunnerError> {
+        if step_requires_ephemeral_vm(step, require_ephemeral_vm) {
+            return self.ephemeral_pool.as_ref().ok_or_else(|| {
+                RunnerError::Remote(format!(
+                    "ephemeral Pool B sandbox required for step '{}' (isolation={:?}, untrusted={require_ephemeral_vm}) but no Pool B runner is configured",
+                    step.id, step.isolation
+                ))
+            });
+        }
+        if step_prefers_ephemeral_vm(step, risk_level, false)
+            && let Some(ref eph) = self.ephemeral_pool
+        {
+            return Ok(eph);
+        }
+        Ok(&self.warm_pool)
     }
 }
 
@@ -71,7 +104,7 @@ impl SandboxRunner for TieredClusterRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let target = self.select_tier(step, &ctx.risk_level);
+        let target = self.select_tier_checked(step, &ctx.risk_level, ctx.require_ephemeral_vm)?;
         target
             .execute_step_with_context(workspace_root, step, ctx)
             .await
@@ -336,7 +369,18 @@ impl SandboxRunner for HybridSpilloverRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        if step_prefers_ephemeral_vm(step, &ctx.risk_level) {
+        if step_requires_ephemeral_vm(step, ctx.require_ephemeral_vm) {
+            let eph = self.ephemeral_pool_b.as_ref().ok_or_else(|| {
+                RunnerError::Remote(format!(
+                    "ephemeral Pool B sandbox required for step '{}' (isolation={:?}, untrusted={}) but no Pool B runner is configured",
+                    step.id, step.isolation, ctx.require_ephemeral_vm
+                ))
+            })?;
+            return eph
+                .execute_step_with_context(workspace_root, step, ctx)
+                .await;
+        }
+        if step_prefers_ephemeral_vm(step, &ctx.risk_level, false) {
             if let Some(ref eph) = self.ephemeral_pool_b {
                 return eph
                     .execute_step_with_context(workspace_root, step, ctx)

@@ -241,6 +241,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wave_a2_pool_b_fail_closed_for_fork_and_ephemeral_vm() {
+        struct MockBackend(&'static str);
+        #[async_trait]
+        impl SandboxRunner for MockBackend {
+            fn backend_name(&self) -> &'static str {
+                self.0
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _s: &StepSpec,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: vec![],
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: self.0.into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let warm: Arc<dyn SandboxRunner> = Arc::new(MockBackend("pool_a"));
+        let eph: Arc<dyn SandboxRunner> = Arc::new(MockBackend("pool_b"));
+        let mut warm_step = mk_test_step("build", vec!["echo", "ok"]);
+        warm_step.isolation = IsolationTier::Warm;
+        let mut eph_step = mk_test_step("release", vec!["echo", "ok"]);
+        eph_step.isolation = IsolationTier::EphemeralVm;
+        let untrusted_ctx = StepDispatchContext {
+            risk_level: "LOW".into(),
+            require_ephemeral_vm: true,
+            ..Default::default()
+        };
+
+        // Untrusted fork PR overrides IsolationTier::Warm and routes to Pool B.
+        let with_eph = TieredClusterRunner::new(warm.clone(), Some(eph.clone()));
+        assert_eq!(
+            with_eph
+                .select_tier_checked(&warm_step, "LOW", true)
+                .unwrap()
+                .backend_name(),
+            "pool_b"
+        );
+        assert_eq!(
+            with_eph
+                .execute_step_with_context(dir.path(), &warm_step, &untrusted_ctx)
+                .await
+                .unwrap()
+                .runner_backend,
+            "pool_b"
+        );
+        assert_eq!(
+            with_eph
+                .select_tier_checked(&warm_step, "LOW", false)
+                .unwrap()
+                .backend_name(),
+            "pool_a"
+        );
+
+        // Missing Pool B fails closed for both untrusted fork PR and EphemeralVm.
+        let no_eph = TieredClusterRunner::new(warm.clone(), None);
+        assert!(matches!(
+            no_eph
+                .execute_step_with_context(dir.path(), &warm_step, &untrusted_ctx)
+                .await,
+            Err(RunnerError::Remote(_))
+        ));
+        assert!(matches!(
+            no_eph
+                .execute_step_with_context(dir.path(), &eph_step, &StepDispatchContext::default())
+                .await,
+            Err(RunnerError::Remote(_))
+        ));
+
+        // HybridSpilloverRunner also routes untrusted Warm to Pool B and fails closed when absent.
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let cfg = HybridSpilloverConfig {
+            local_slots: 2,
+            local_vcpus: 2,
+            pool: "warm".into(),
+            queue_for_autoscaler: true,
+        };
+        let hybrid_with_eph = HybridSpilloverRunner::new(
+            warm.clone(),
+            warm.clone(),
+            Some(eph),
+            reg.clone(),
+            cfg.clone(),
+        );
+        assert_eq!(
+            hybrid_with_eph
+                .execute_step_with_context(dir.path(), &warm_step, &untrusted_ctx)
+                .await
+                .unwrap()
+                .runner_backend,
+            "pool_b"
+        );
+        let hybrid_no_eph = HybridSpilloverRunner::new(warm.clone(), warm, None, reg, cfg);
+        assert!(matches!(
+            hybrid_no_eph
+                .execute_step_with_context(dir.path(), &warm_step, &untrusted_ctx)
+                .await,
+            Err(RunnerError::Remote(_))
+        ));
+        assert!(matches!(
+            hybrid_no_eph
+                .execute_step_with_context(dir.path(), &eph_step, &StepDispatchContext::default())
+                .await,
+            Err(RunnerError::Remote(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn registry_dispatch_handles_spillover_l1_delta_sync_and_k8s_claim_lifecycle() {
         let srv_dir = tempfile::tempdir().unwrap();
         let w1_dir = tempfile::tempdir().unwrap();

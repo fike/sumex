@@ -140,6 +140,7 @@ pub struct StepDispatchContext {
     pub run_id: Option<String>,
     pub repo_id: String,
     pub risk_level: String,
+    pub require_ephemeral_vm: bool,
     pub file_hashes: BTreeMap<String, String>,
     pub symlinks: BTreeMap<String, String>,
     pub upstream_inputs: Vec<String>,

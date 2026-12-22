@@ -1459,6 +1459,7 @@ impl SumexEngine {
         let mut wave_had_execution = false;
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
+        let force_high_risk_isolation = options.force_high_risk_isolation;
         let action_platform = resolve_action_platform();
         let step_pr_key = options
             .pr_key
@@ -1706,10 +1707,12 @@ impl SumexEngine {
                 let run_id_c = run_id.clone();
                 let tx_c = tx.clone();
                 let observer_c = observer.clone();
+                let allow_cache_write = !force_high_risk_isolation;
                 let dispatch_ctx = StepDispatchContext {
                     run_id: Some(run_id.clone()),
                     repo_id: sub.repo_id.clone(),
                     risk_level: policy_risk_level.clone(),
+                    require_ephemeral_vm: force_high_risk_isolation,
                     file_hashes: file_index.files().clone(),
                     symlinks: file_index.symlinks().clone(),
                     upstream_inputs: upstream_inputs.clone(),
@@ -2018,8 +2021,10 @@ impl SumexEngine {
                     }
 
                     let output_digests = if passed {
-                        let collected_outputs =
-                            if step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
+                        let collected_outputs = if allow_cache_write
+                            && step.cache_policy == CachePolicy::ReadWrite
+                            && !flaky_detected
+                        {
                                 let cached_outputs =
                                     collect_and_store_outputs(&cas, &ws_root, &step.outputs)
                                         .await?;

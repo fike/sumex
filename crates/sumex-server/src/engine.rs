@@ -1636,6 +1636,137 @@ export default definePipeline({
     }
 
     #[tokio::test]
+    async fn wave_a2_untrusted_fork_run_skips_action_cache_writes() {
+        let outer = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let repo_dir = outer.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "fork-ro-cas",
+  steps: [
+    step("api", {
+      inputs: ["lib.rs"],
+      cache_policy: "read_write",
+      command: ["true"],
+    }),
+    step("check", {
+      depends_on: ["api"],
+      inputs: ["lib.rs"],
+      interface_inputs: ["lib.rs"],
+      cache_policy: "read_write",
+      ast_early_cutoff: { enabled: true },
+      outputs: ["out.txt"],
+      command: ["sh", "-c", "printf 'ok' > out.txt"],
+    }),
+  ],
+});
+"#;
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), pipeline).unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&repo_dir)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let sub = PatchSubmission {
+            repo_id: repo_dir.to_string_lossy().into_owned(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: AuditActor {
+                kind: "HUMAN".into(),
+                identity: "fork-user".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            preapplied_diff: false,
+            speculative_queue: false,
+        };
+        let fork_res = engine
+            .execute_patch_with_options(
+                sub.clone(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.clone()),
+                    trusted_pipeline_ts: Some(pipeline.into()),
+                    force_high_risk_isolation: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork_res.state, "PASSED");
+        let fork_check = fork_res
+            .steps
+            .iter()
+            .find(|s| s.step_id == "check")
+            .unwrap();
+        assert_eq!(fork_check.cache_hit, "NONE");
+        assert!(
+            !fork_check.output_digests.is_empty(),
+            "SLSA output digests should still be collected on untrusted runs"
+        );
+
+        // Subsequent trusted run must NOT hit an action cache entry written by the fork PR.
+        let trusted_res = engine
+            .execute_patch_with_options(
+                sub.clone(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.clone()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(trusted_res.state, "PASSED");
+        assert!(trusted_res.steps.iter().all(|s| s.cache_hit == "NONE"));
+
+        // Confirm action keys match: a third trusted run hits EXACT_CAS populated by run #2.
+        let cached_res = engine
+            .execute_patch_with_options(
+                sub,
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_res.state, "PASSED");
+        assert!(cached_res.steps.iter().all(|s| s.cache_hit == "EXACT_CAS"));
+    }
+
+    #[tokio::test]
     async fn issue_114_and_116_red_engine_outputs_cas_unknown_target_evals_and_wave_abort() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
