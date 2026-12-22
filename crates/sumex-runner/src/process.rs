@@ -5,7 +5,10 @@ use super::sandbox::{
     KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox,
 };
 use super::services::StepServicesGuard;
-use super::{MAX_STEP_OUTPUT_BYTES, RunnerError, StepExecutionOutput};
+use super::{
+    MAX_STEP_OUTPUT_BYTES, MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES, RunnerError, StepExecutionOutput,
+    format_partial_timeout_output,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -303,13 +306,24 @@ pub(super) struct SingleCommandRequest<'a> {
     step_env: &'a BTreeMap<String, String>,
     sandbox: &'a Arc<PreparedStepSandbox>,
     timeout: Duration,
-    step_timeout_ms: u64,
+}
+
+pub(super) enum SingleCommandOutcome {
+    Completed {
+        code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut {
+        partial_stdout: Vec<u8>,
+        partial_stderr: Vec<u8>,
+    },
 }
 
 pub(super) async fn run_single_command_with_timeout(
     req: SingleCommandRequest<'_>,
     #[cfg(unix)] sigchld: &mut tokio::signal::unix::Signal,
-) -> Result<(i32, Vec<u8>, Vec<u8>), RunnerError> {
+) -> Result<SingleCommandOutcome, RunnerError> {
     let SingleCommandRequest {
         workdir,
         step_id,
@@ -317,7 +331,6 @@ pub(super) async fn run_single_command_with_timeout(
         step_env,
         sandbox,
         timeout,
-        step_timeout_ms,
     } = req;
     let (program, args) = argv
         .split_first()
@@ -368,17 +381,15 @@ pub(super) async fn run_single_command_with_timeout(
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                if let Some(h) = stdout_task.take() {
-                    h.abort();
-                    let _ = h.await;
-                }
-                if let Some(h) = stderr_task.take() {
-                    h.abort();
-                    let _ = h.await;
-                }
-                return Err(RunnerError::TimedOut {
-                    step: step_id.to_string(),
-                    timeout_ms: step_timeout_ms,
+                let partial_stdout =
+                    drain_output_task_with_timeout(stdout_task.take(), Duration::from_millis(500))
+                        .await;
+                let partial_stderr =
+                    drain_output_task_with_timeout(stderr_task.take(), Duration::from_millis(500))
+                        .await;
+                return Ok(SingleCommandOutcome::TimedOut {
+                    partial_stdout,
+                    partial_stderr,
                 });
             }
         }
@@ -390,24 +401,26 @@ pub(super) async fn run_single_command_with_timeout(
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            if let Some(h) = stdout_task.take() {
-                h.abort();
-                let _ = h.await;
-            }
-            if let Some(h) = stderr_task.take() {
-                h.abort();
-                let _ = h.await;
-            }
-            return Err(RunnerError::TimedOut {
-                step: step_id.to_string(),
-                timeout_ms: step_timeout_ms,
+            let partial_stdout =
+                drain_output_task_with_timeout(stdout_task.take(), Duration::from_millis(500))
+                    .await;
+            let partial_stderr =
+                drain_output_task_with_timeout(stderr_task.take(), Duration::from_millis(500))
+                    .await;
+            return Ok(SingleCommandOutcome::TimedOut {
+                partial_stdout,
+                partial_stderr,
             });
         }
     };
 
     let stdout = drain_output_task(stdout_task.take()).await;
     let stderr = drain_output_task(stderr_task.take()).await;
-    Ok((status.code().unwrap_or(-1), stdout, stderr))
+    Ok(SingleCommandOutcome::Completed {
+        code: status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+    })
 }
 
 pub(super) fn should_create_private_tmpdir(
@@ -532,20 +545,22 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     let exec_res: Result<i32, RunnerError> = async {
         let mut last_exit_code = 0;
         for argv in commands {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
                 return Err(RunnerError::TimedOut {
                     step: step.id.clone(),
                     timeout_ms: clamped_timeout_ms,
+                    partial_output: format_partial_timeout_output(
+                        &stdout_acc,
+                        &stderr_acc,
+                        MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
+                    ),
                 });
             };
-            if remaining.is_zero() {
-                return Err(RunnerError::TimedOut {
-                    step: step.id.clone(),
-                    timeout_ms: clamped_timeout_ms,
-                });
-            }
 
-            let (code, cmd_stdout, cmd_stderr) = run_single_command_with_timeout(
+            let (code, cmd_stdout, cmd_stderr) = match run_single_command_with_timeout(
                 SingleCommandRequest {
                     workdir,
                     step_id: &step.id,
@@ -553,12 +568,44 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
                     step_env: &step_env,
                     sandbox: &sandbox,
                     timeout: remaining,
-                    step_timeout_ms: clamped_timeout_ms,
                 },
                 #[cfg(unix)]
                 &mut sigchld,
             )
-            .await?;
+            .await?
+            {
+                SingleCommandOutcome::Completed {
+                    code,
+                    stdout,
+                    stderr,
+                } => (code, stdout, stderr),
+                SingleCommandOutcome::TimedOut {
+                    partial_stdout,
+                    partial_stderr,
+                } => {
+                    append_capped_output(
+                        &mut stdout_acc,
+                        &partial_stdout,
+                        &mut stdout_truncated,
+                        MAX_STEP_OUTPUT_BYTES,
+                    );
+                    append_capped_output(
+                        &mut stderr_acc,
+                        &partial_stderr,
+                        &mut stderr_truncated,
+                        MAX_STEP_OUTPUT_BYTES,
+                    );
+                    return Err(RunnerError::TimedOut {
+                        step: step.id.clone(),
+                        timeout_ms: clamped_timeout_ms,
+                        partial_output: format_partial_timeout_output(
+                            &stdout_acc,
+                            &stderr_acc,
+                            MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
+                        ),
+                    });
+                }
+            };
 
             append_capped_output(
                 &mut stdout_acc,

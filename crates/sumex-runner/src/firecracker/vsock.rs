@@ -132,6 +132,7 @@ pub(super) async fn vsock_exec_bytes_for_step(
     let timed_out = || RunnerError::TimedOut {
         step: step_id.to_string(),
         timeout_ms,
+        partial_output: String::new(),
     };
     let deadline = Instant::now() + timeout;
     let mut last_err = String::new();
