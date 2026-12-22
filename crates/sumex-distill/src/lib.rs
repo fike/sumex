@@ -2695,4 +2695,50 @@ pkg/other.go:7:3: syntax error\n";
             "java.lang.IllegalStateException: bad3"
         );
     }
+
+    #[test]
+    fn issue_70_extracts_ssvc_metadata_from_string_object_and_tag() {
+        let sarif = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": { "driver": { "name": "uirapia" } },
+                "results": [
+                    {
+                        "ruleId": "SEC-1",
+                        "level": "error",
+                        "message": { "text": "ssvc string" },
+                        "properties": { "ssvc": "act" }
+                    },
+                    {
+                        "ruleId": "SEC-2",
+                        "level": "warning",
+                        "message": { "text": "ssvc object" },
+                        "properties": { "ssvc_decision": { "decision": "Track*" } }
+                    },
+                    {
+                        "ruleId": "SEC-3",
+                        "level": "note",
+                        "message": { "text": "ssvc tag" },
+                        "properties": { "tags": ["ssvc:attend"] }
+                    },
+                    {
+                        "ruleId": "INFO-1",
+                        "level": "note",
+                        "message": { "text": "blank ssvc" },
+                        "properties": { "ssvc": "   " }
+                    }
+                ]
+            }]
+        });
+        let diags = parse_sarif_json(&sarif.to_string());
+        assert_eq!(diags.len(), 4);
+        assert_eq!(diags[0].category, "security");
+        assert!(diags[0].hint.as_deref().unwrap().contains("SSVC: ACT"));
+        assert_eq!(diags[1].category, "security");
+        assert!(diags[1].hint.as_deref().unwrap().contains("SSVC: TRACK*"));
+        assert_eq!(diags[2].category, "security");
+        assert!(diags[2].hint.as_deref().unwrap().contains("SSVC: ATTEND"));
+        assert_eq!(diags[3].category, "sarif");
+        assert!(diags[3].hint.is_none());
+    }
 }
