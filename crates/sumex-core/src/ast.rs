@@ -4,8 +4,14 @@ mod normalize;
 pub mod queries;
 pub mod registry;
 mod rust;
+pub mod semantic_diff;
 mod typescript;
 pub mod wasm_cache;
+
+pub use semantic_diff::{
+    FileSemanticDiff, ModifiedSignature, SemanticDiffSummary, diff_file_public_api,
+    summarize_semantic_diffs,
+};
 
 use crate::cas::sha256_hex;
 use rust::{RustCollector, collect_rust_local_names};
@@ -216,6 +222,16 @@ pub fn extract_public_signatures(lang: AstLanguage, source: &str) -> Vec<String>
         return vec![];
     };
     extract_from_tree(lang, tree.root_node(), source.as_bytes()).signatures
+}
+
+/// Extracts normalized public API signatures, returning `None` if parsing fails or has syntax errors.
+pub fn extract_public_signatures_checked(lang: AstLanguage, source: &str) -> Option<Vec<String>> {
+    let tree = parse_ast(lang, source)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    Some(extract_from_tree(lang, root, source.as_bytes()).signatures)
 }
 
 #[cfg(test)]

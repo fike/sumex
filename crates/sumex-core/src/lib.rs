@@ -18,7 +18,11 @@ pub use ast::wasm_cache::{
     CasGrammarCache, MAX_WASM_GRAMMAR_BYTES, WasmGrammarManifest, validate_language_id,
     validate_wasm_grammar_bytes,
 };
-pub use ast::{AstLanguage, MAX_AST_SOURCE_BYTES, extract_public_signatures, public_api_hash};
+pub use ast::{
+    AstLanguage, FileSemanticDiff, MAX_AST_SOURCE_BYTES, ModifiedSignature, SemanticDiffSummary,
+    diff_file_public_api, extract_public_signatures, extract_public_signatures_checked,
+    public_api_hash, summarize_semantic_diffs,
+};
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
 pub use cas::{
     ActionCacheEntry, AgentFinOpsSummary, CasStore, DEFAULT_GC_MIN_BLOB_AGE_SECS,
