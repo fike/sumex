@@ -12,7 +12,12 @@ mod signals;
 
 pub use audit::{AuditActor, AuditEntry, AuditLog, AuditRecord};
 pub use secrets::{SecretString, SecretVault};
-pub use slsa::{SlsaProvenanceInput, SlsaStatement, build_slsa_provenance};
+pub use slsa::{
+    DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE, SlsaArtifactDigest, SlsaError,
+    SlsaPolicySummary, SlsaProvenanceInput, SlsaStatement, build_slsa_provenance,
+    build_slsa_provenance_checked, decode_dsse_statement, dsse_pae, is_immutable_git_commit,
+    wrap_statement_in_dsse,
+};
 
 use ast_integrity::evaluate_code_hunks_integrity;
 use diff::DiffHunk;
@@ -419,6 +424,11 @@ mod tests {
             actor: &actor,
             step_log_hashes: &[("check".into(), "sha256:1234".into())],
             finished_on_unix_ms: 1700000000000,
+            git_commit: None,
+            declared_outputs: &[],
+            pipeline_sha256: None,
+            policy_summary: None,
+            stages: &[],
         });
         assert_eq!(slsa.predicate_type, "https://slsa.dev/provenance/v1");
 

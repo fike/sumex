@@ -15,6 +15,7 @@ description = "Security guardrails, secret redaction, hash-chained audit logs, a
 
 [dependencies]
 aho-corasick.workspace = true
+base64.workspace = true
 hex.workspace = true
 regex.workspace = true
 serde.workspace = true

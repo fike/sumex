@@ -2179,6 +2179,11 @@ impl SumexEngine {
             actor: &sub.actor,
             step_log_hashes: &step_hashes,
             finished_on_unix_ms: now,
+            git_commit: None,
+            declared_outputs: &[],
+            pipeline_sha256: None,
+            policy_summary: None,
+            stages: &[],
         });
         let slsa_bytes = serde_json::to_vec(&slsa)?;
         let provenance_cas_hash = self.cas.put_blob(&slsa_bytes).await?;
