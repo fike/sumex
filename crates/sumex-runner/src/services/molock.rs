@@ -493,9 +493,11 @@ impl EmbeddedMolockServer {
                     break;
                 }
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        #[cfg(test)]
-                        graceful_rx.store(true, std::sync::atomic::Ordering::Release);
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_ok() {
+                            #[cfg(test)]
+                            graceful_rx.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         break;
                     }
                     accepted = listener.accept() => {
@@ -549,15 +551,6 @@ impl EmbeddedMolockServer {
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.task.take() {
             let _ = handle.await;
-        }
-    }
-}
-
-impl Drop for EmbeddedMolockServer {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(handle) = self.task.take() {
-            handle.abort();
         }
     }
 }

@@ -225,6 +225,7 @@ async fn allocate_loopback_port() -> Result<u16, RunnerError> {
 async fn wait_for_service_readiness(
     svc: &ServiceSpec,
     port: u16,
+    readiness_path: Option<&str>,
     session: Option<&str>,
     mut child: Option<&mut Child>,
 ) -> Result<(), RunnerError> {
@@ -245,7 +246,7 @@ async fn wait_for_service_readiness(
             )));
         }
 
-        let ready = if let Some(ref rp) = svc.readiness_path {
+        let ready = if let Some(rp) = readiness_path {
             molock::http_get_loopback(port, rp, session, Duration::from_millis(500))
                 .await
                 .is_ok_and(|resp| (200..=399).contains(&resp.status))
@@ -508,12 +509,9 @@ async fn start_single_service(
         let srv = EmbeddedMolockServer::start(cfg, session_token.clone()).await?;
         let port = srv.port();
         let probe_path = svc.readiness_path.as_deref().unwrap_or("/__molock/health");
-        let probe_svc = ServiceSpec {
-            readiness_path: Some(probe_path.to_string()),
-            ..svc.clone()
-        };
         if let Err(err) =
-            wait_for_service_readiness(&probe_svc, port, session_token.as_deref(), None).await
+            wait_for_service_readiness(svc, port, Some(probe_path), session_token.as_deref(), None)
+                .await
         {
             srv.shutdown().await;
             if let Some(handle) = branch_handle {
@@ -600,8 +598,14 @@ async fn start_single_service(
     };
     let pgid = child.id();
 
-    if let Err(err) =
-        wait_for_service_readiness(svc, port, session_token.as_deref(), Some(&mut child)).await
+    if let Err(err) = wait_for_service_readiness(
+        svc,
+        port,
+        svc.readiness_path.as_deref(),
+        session_token.as_deref(),
+        Some(&mut child),
+    )
+    .await
     {
         #[cfg(unix)]
         if let Some(id) = pgid {
@@ -955,7 +959,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         // Closed privileged loopback port (port 1) triggers TCP readiness timeout without racing ephemeral ports.
         let mut timeout_svc = mk_svc("slow", ServiceKind::Redis);
         timeout_svc.startup_timeout_ms = 100;
-        let err = wait_for_service_readiness(&timeout_svc, 1, None, None)
+        let err = wait_for_service_readiness(&timeout_svc, 1, None, None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, RunnerError::ServiceFailed(msg) if msg.contains("readiness check")));
