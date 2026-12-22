@@ -166,9 +166,12 @@ Under `--toolchains-dir` (default `<worker_data_dir>/toolchains`, disabled via `
 - Active on `sumex-server` **Tier 0** local slots when running `--runner hybrid`, not on standalone `--runner local` or `--runner overlay`.
 - On remote `sumex-worker` processes (`WorkerNodeService::execute_remote_step`), `CargoTargetSlotAllocator` derives Cargo slot scope from `Cargo.toml`/`.sumex/pipeline.ts` hashes on the staged workspace.
 
-### `kataPool.offlineCache` (Air-Gapped Ephemeral MicroVMs)
+### `kataPool.offlineCache` & `kataPool.compileCacheSeed` (Air-Gapped Ephemeral MicroVMs)
 
-Single-use **Pool B** Kata microVMs destroy their ephemeral disk after one step and block outbound `:443` internet egress via Kubernetes `NetworkPolicy`. To keep builds fast and air-gapped without exposing writable shared caches across untrusted PRs, `kataPool.offlineCache` mounts a **read-only** PVC or OCI `ImageVolume` (`KEP-4639`) at `/var/cache/sumex-offline` and uses a non-root `initContainer` to symlink `registry/index`, `registry/cache`, `git/db`, and `advisory-db` into a writable Pod `emptyDir`. See [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
+Single-use **Pool B** Kata microVMs destroy their ephemeral disk after one step and block outbound `:443` internet egress via Kubernetes `NetworkPolicy`. To keep builds fast and air-gapped without exposing writable shared caches across untrusted PRs:
+
+- **`kataPool.offlineCache`** mounts a **read-only** PVC or OCI `ImageVolume` (`KEP-4639`) at `/var/cache/sumex-offline` and uses a non-root `initContainer` to symlink `registry/index`, `registry/cache`, `git/db`, and `advisory-db` into a writable Pod `emptyDir`. See [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
+- **`kataPool.compileCacheSeed`** ([RFC-003](../RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md), opt-in) mounts a trusted, pre-hydrated base `CARGO_TARGET_DIR` strictly `readOnly: true` at `/var/cache/sumex-target-seed`, scoped by `repo-<fnv1a_128>/rustc-<sha256_16>`. On the first step of a run, `sumex-worker` stages the seed into the disposable per-run `emptyDir` via Copy-on-Write OverlayFS (`auto`/`overlay`) or a bounded copy (`copy`, capped by `--cargo-target-seed-max-copy-mb`). Populate the seed volume from a trusted build using `./deploy/scripts/hydrate-cargo-target-seed.sh --repo <owner/repo> --src <CARGO_TARGET_DIR> --seed-root <dir>` (strips `incremental/`, `.cargo-lock`, and `.sumex-seeded`, rejects escaping symlinks, and swaps atomically).
 
 ---
 
@@ -193,6 +196,7 @@ Because CAS blobs are shared across concurrent runs and remote workers, Sumex en
 | **L1 CAS (`L1CasStore`)** | Remote `sumex-worker` (`--data-dir`) | Yes (per worker Pod) | No (worker Pod lifecycle) | SHA-256 verified on write + isolated step workspace hardlink/CoW |
 | **`ToolchainCacheLayout`** | `sumex-worker` (`--toolchains-dir`) & `hybrid` Tier 0 | Yes (Go/Maven/npm/Bun/`uv`/pip/Playwright default; Cargo opt-in) | No | Shared compiler caches; working directory stays isolated per step |
 | **`kataPool.offlineCache`** | Kubernetes Pool B PVC / OCI `ImageVolume` | Read-only shared | No | Read-only mount + writable unpack on ephemeral Pod `emptyDir` |
+| **`kataPool.compileCacheSeed`** | Kubernetes Pool B PVC / OCI `ImageVolume` (`RFC-003`) | Read-only base seed | No | Repo + `rustc` scoped, symlink-checked, CoW overlay / bounded copy into ephemeral `emptyDir` |
 
 **Continue the architecture spine:**
 - Previous: [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md)

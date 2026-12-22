@@ -318,3 +318,23 @@ deny contains msg if {
 	_mounts_dev_kvm(input.spec.template.spec)
 	msg := sprintf("DaemonSet '%s': %s must not mount unused /dev/kvm", [input.metadata.name, arg])
 }
+
+# 15. Pool B compile-cache-seed volumes and volumeMounts in SandboxTemplate must be strictly readOnly: true.
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some ctr in containers
+	some vm in object.get(ctr, "volumeMounts", [])
+	vm.name == "compile-cache-seed"
+	object.get(vm, "readOnly", false) != true
+	msg := sprintf("SandboxTemplate '%s' container '%s': volumeMount 'compile-cache-seed' must set readOnly: true", [input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some pod_spec in pod_specs
+	some vol in object.get(pod_spec, "volumes", [])
+	vol.name == "compile-cache-seed"
+	vol.persistentVolumeClaim
+	object.get(vol.persistentVolumeClaim, "readOnly", false) != true
+	msg := sprintf("SandboxTemplate '%s': PVC volume 'compile-cache-seed' must set persistentVolumeClaim.readOnly: true", [input.metadata.name])
+}

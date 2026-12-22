@@ -601,6 +601,8 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             blobs_fetched,
             output_files,
             output_blobs,
+            compile_cache_seed_outcome: out.compile_cache_seed_outcome.unwrap_or_default(),
+            compile_cache_seed_ms: out.compile_cache_seed_ms,
         }))
     }
 }

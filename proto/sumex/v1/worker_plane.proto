@@ -124,4 +124,6 @@ message ExecuteRemoteStepResponse {
   uint64 blobs_fetched = 9;
   repeated WorkspaceFileEntry output_files = 10;
   repeated BlobChunk output_blobs = 11;
+  string compile_cache_seed_outcome = 12;
+  uint64 compile_cache_seed_ms = 13;
 }

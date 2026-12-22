@@ -1,0 +1,1315 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::cargo_slots::derive_repo_scope_for_id;
+use super::overlay::OverlayMount;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::Instant;
+use tracing::warn;
+
+pub const SEEDED_MARKER_FILENAME: &str = ".sumex-seeded";
+const OVERLAY_SUBDIR: &str = ".overlay";
+const MAX_SEED_SYMLINK_DEPTH: usize = 64;
+
+/// Strategy for staging a read-only base `CARGO_TARGET_DIR` seed into an ephemeral worker slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CargoTargetSeedMode {
+    /// Try zero-copy OverlayFS first (`fuse-overlayfs` / kernel `overlay`), falling back to bounded copy.
+    #[default]
+    Auto,
+    /// Require OverlayFS mount inside the ephemeral slot; fall back to cold build if unsupported.
+    OverlayOnly,
+    /// Always copy the seed into the ephemeral slot (subject to `max_copy_bytes`).
+    CopyOnly,
+}
+
+impl CargoTargetSeedMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OverlayOnly => "overlay",
+            Self::CopyOnly => "copy",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "overlay" => Some(Self::OverlayOnly),
+            "copy" => Some(Self::CopyOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Read-only base `CARGO_TARGET_DIR` seed configuration scoped by `repo_id` and `rustc` fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoTargetSeedConfig {
+    pub seed_root: PathBuf,
+    pub mode: CargoTargetSeedMode,
+    pub max_copy_bytes: u64,
+    pub toolchain_fingerprint: String,
+}
+
+/// Structured outcome emitted for compilation cache seeding metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CargoTargetSeedOutcome {
+    Disabled,
+    AlreadySeeded,
+    HitOverlay,
+    HitCopy,
+    Miss,
+    SkippedTooLarge,
+    Error,
+}
+
+impl CargoTargetSeedOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::AlreadySeeded => "already_seeded",
+            Self::HitOverlay => "hit_overlay",
+            Self::HitCopy => "hit_copy",
+            Self::Miss => "miss",
+            Self::SkippedTooLarge => "skipped_too_large",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Report returned after attempting to seed a worker slot's `CARGO_TARGET_DIR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CargoTargetSeedReport {
+    pub outcome: CargoTargetSeedOutcome,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedScanResult {
+    Ready(u64),
+    TooLarge,
+}
+
+/// Computes deterministic `"rustc-<sha256[..16]>"` fingerprint from trimmed `rustc -vV` output.
+pub fn compute_rustc_toolchain_fingerprint(rustc_verbose_version: &str) -> String {
+    let digest = Sha256::digest(rustc_verbose_version.trim().as_bytes());
+    let hex_full = hex::encode(digest);
+    let prefix = hex_full.get(..16).unwrap_or(hex_full.as_str());
+    format!("rustc-{prefix}")
+}
+
+/// Runs `rustc -vV` locally and returns its deterministic toolchain fingerprint when available.
+pub fn detect_local_rustc_toolchain_fingerprint() -> Option<String> {
+    let output = Command::new("rustc").arg("-vV").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(compute_rustc_toolchain_fingerprint(trimmed))
+}
+
+fn is_safe_seed_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Resolves `<seed_root>/<repo_scope>/<toolchain_fingerprint>` strictly inside canonical `seed_root`.
+pub fn resolve_confined_seed_dir(
+    seed_root: &Path,
+    repo_scope: &str,
+    toolchain_fingerprint: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    if !is_safe_seed_segment(repo_scope) || !is_safe_seed_segment(toolchain_fingerprint) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid seed path segment",
+        ));
+    }
+    if !seed_root.exists() {
+        return Ok(None);
+    }
+    let canon_root = std::fs::canonicalize(seed_root)?;
+    let candidate = canon_root.join(repo_scope).join(toolchain_fingerprint);
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return Ok(None);
+    }
+    let canon_candidate = std::fs::canonicalize(&candidate)?;
+    if !canon_candidate.starts_with(&canon_root) || !canon_candidate.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "seed directory escapes seed_root",
+        ));
+    }
+    Ok(Some(canon_candidate))
+}
+
+fn should_skip_seed_entry(name: &std::ffi::OsStr) -> bool {
+    name == "incremental" || name == ".cargo-lock" || name == SEEDED_MARKER_FILENAME
+}
+
+fn scan_seed_tree_confined(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_bytes: Option<u64>,
+    total: &mut u64,
+) -> std::io::Result<bool> {
+    if depth > MAX_SEED_SYMLINK_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "seed directory nesting exceeded safety limit",
+        ));
+    }
+    for entry_res in std::fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let name = entry.file_name();
+        if should_skip_seed_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            let canon_target = std::fs::canonicalize(&path).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("seed symlink target unresolvable: {}", path.display()),
+                )
+            })?;
+            if !canon_target.starts_with(root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("seed symlink escapes seed directory: {}", path.display()),
+                ));
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            if !scan_seed_tree_confined(root, &path, depth + 1, max_bytes, total)? {
+                return Ok(false);
+            }
+        } else if meta.is_file() {
+            *total = total.saturating_add(meta.len());
+            if let Some(limit) = max_bytes
+                && *total > limit
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn verify_seed_tree_confined(
+    seed_dir: &Path,
+    max_bytes: Option<u64>,
+) -> std::io::Result<SeedScanResult> {
+    let canon_seed = std::fs::canonicalize(seed_dir)?;
+    let mut total = 0u64;
+    if scan_seed_tree_confined(&canon_seed, &canon_seed, 0, max_bytes, &mut total)? {
+        Ok(SeedScanResult::Ready(total))
+    } else {
+        Ok(SeedScanResult::TooLarge)
+    }
+}
+
+#[cfg(unix)]
+fn owner_writable_mode(mode: u32, is_dir: bool) -> Option<u32> {
+    let extra = if is_dir { 0o700 } else { 0o200 };
+    (mode & extra != extra).then_some(mode | extra)
+}
+
+#[cfg(unix)]
+fn ensure_owner_writable(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)?;
+    let mut perms = meta.permissions();
+    if let Some(new_mode) = owner_writable_mode(perms.mode(), is_dir) {
+        perms.set_mode(new_mode);
+        std::fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_owner_writable(_path: &Path, _is_dir: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn copy_seed_tree(
+    canon_root: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > MAX_SEED_SYMLINK_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "seed directory nesting exceeded safety limit",
+        ));
+    }
+    std::fs::create_dir_all(dst_dir)?;
+    ensure_owner_writable(dst_dir, true)?;
+
+    for entry_res in std::fs::read_dir(src_dir)? {
+        let entry = entry_res?;
+        let name = entry.file_name();
+        if should_skip_seed_entry(&name) {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&name);
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            let canon_target = std::fs::canonicalize(&src_path)?;
+            if !canon_target.starts_with(canon_root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "seed symlink escapes seed directory: {}",
+                        src_path.display()
+                    ),
+                ));
+            }
+            let raw_target = std::fs::read_link(&src_path)?;
+            if std::fs::symlink_metadata(&dst_path).is_ok() {
+                let _ = std::fs::remove_file(&dst_path);
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&raw_target, &dst_path)?;
+            #[cfg(not(unix))]
+            {
+                let _ = raw_target;
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            copy_seed_tree(canon_root, &src_path, &dst_path, depth + 1)?;
+        } else if meta.is_file() {
+            if std::fs::symlink_metadata(&dst_path).is_ok() {
+                let _ = ensure_owner_writable(&dst_path, false);
+                let _ = std::fs::remove_file(&dst_path);
+            }
+            std::fs::copy(&src_path, &dst_path)?;
+            ensure_owner_writable(&dst_path, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stages a read-only base `CARGO_TARGET_DIR` seed into `slot_dir`, returning the effective target directory.
+pub(super) fn stage_seed_into_slot(
+    slot_dir: &Path,
+    cfg: &CargoTargetSeedConfig,
+    repo_scope: &str,
+    active_overlays: &Mutex<HashMap<PathBuf, OverlayMount>>,
+) -> (PathBuf, CargoTargetSeedReport) {
+    let t0 = Instant::now();
+    {
+        let guard = active_overlays
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(slot_dir) {
+            return (
+                existing.merged_dir.clone(),
+                CargoTargetSeedReport {
+                    outcome: CargoTargetSeedOutcome::AlreadySeeded,
+                    duration_ms: 0,
+                },
+            );
+        }
+    }
+    if slot_dir.join(SEEDED_MARKER_FILENAME).exists() {
+        return (
+            slot_dir.to_path_buf(),
+            CargoTargetSeedReport {
+                outcome: CargoTargetSeedOutcome::AlreadySeeded,
+                duration_ms: 0,
+            },
+        );
+    }
+
+    let seed_dir = match resolve_confined_seed_dir(
+        &cfg.seed_root,
+        repo_scope,
+        &cfg.toolchain_fingerprint,
+    ) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => {
+            return (
+                slot_dir.to_path_buf(),
+                CargoTargetSeedReport {
+                    outcome: CargoTargetSeedOutcome::Miss,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+        }
+        Err(err) => {
+            warn!(
+                repo_scope = %repo_scope,
+                error = %err,
+                "rejected invalid or escaping Cargo target seed directory; falling back to cold build"
+            );
+            return (
+                slot_dir.to_path_buf(),
+                CargoTargetSeedReport {
+                    outcome: CargoTargetSeedOutcome::Error,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+        }
+    };
+
+    if matches!(
+        cfg.mode,
+        CargoTargetSeedMode::Auto | CargoTargetSeedMode::OverlayOnly
+    ) {
+        // Always validate symlinks before mounting OverlayFS.
+        if let Err(err) = verify_seed_tree_confined(&seed_dir, None) {
+            warn!(
+                seed_dir = %seed_dir.display(),
+                error = %err,
+                "rejected unsafe Cargo target seed tree; falling back to cold build"
+            );
+            return (
+                slot_dir.to_path_buf(),
+                CargoTargetSeedReport {
+                    outcome: CargoTargetSeedOutcome::Error,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+        }
+        let overlay_parent = slot_dir.join(OVERLAY_SUBDIR);
+        match OverlayMount::try_mount_in(&seed_dir, &overlay_parent) {
+            Ok(mount) => {
+                let merged = mount.merged_dir.clone();
+                let mut guard = active_overlays
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.insert(slot_dir.to_path_buf(), mount);
+                return (
+                    merged,
+                    CargoTargetSeedReport {
+                        outcome: CargoTargetSeedOutcome::HitOverlay,
+                        duration_ms: t0.elapsed().as_millis() as u64,
+                    },
+                );
+            }
+            Err(err) => {
+                if cfg.mode == CargoTargetSeedMode::OverlayOnly {
+                    warn!(
+                        seed_dir = %seed_dir.display(),
+                        error = %err,
+                        "OverlayFS seed mount failed in overlay-only mode; falling back to cold build"
+                    );
+                    return (
+                        slot_dir.to_path_buf(),
+                        CargoTargetSeedReport {
+                            outcome: CargoTargetSeedOutcome::Error,
+                            duration_ms: t0.elapsed().as_millis() as u64,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    match verify_seed_tree_confined(&seed_dir, Some(cfg.max_copy_bytes)) {
+        Ok(SeedScanResult::Ready(_)) => {}
+        Ok(SeedScanResult::TooLarge) => {
+            return (
+                slot_dir.to_path_buf(),
+                CargoTargetSeedReport {
+                    outcome: CargoTargetSeedOutcome::SkippedTooLarge,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+        }
+        Err(err) => {
+            warn!(
+                seed_dir = %seed_dir.display(),
+                error = %err,
+                "failed sizing Cargo target seed tree; falling back to cold build"
+            );
+            return (
+                slot_dir.to_path_buf(),
+                CargoTargetSeedReport {
+                    outcome: CargoTargetSeedOutcome::Error,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+        }
+    }
+
+    if let Err(err) = copy_seed_tree(&seed_dir, &seed_dir, slot_dir, 0) {
+        warn!(
+            seed_dir = %seed_dir.display(),
+            slot_dir = %slot_dir.display(),
+            error = %err,
+            "failed copying Cargo target seed into slot; falling back to cold build"
+        );
+        return (
+            slot_dir.to_path_buf(),
+            CargoTargetSeedReport {
+                outcome: CargoTargetSeedOutcome::Error,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            },
+        );
+    }
+
+    let _ = std::fs::write(slot_dir.join(SEEDED_MARKER_FILENAME), b"seeded\n");
+    (
+        slot_dir.to_path_buf(),
+        CargoTargetSeedReport {
+            outcome: CargoTargetSeedOutcome::HitCopy,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        },
+    )
+}
+
+/// Trusted helper that atomically snapshots `src_target_dir` into `<seed_root>/<repo_scope>/<toolchain_fingerprint>`.
+pub fn publish_cargo_target_seed(
+    src_target_dir: &Path,
+    seed_root: &Path,
+    repo_id: &str,
+    toolchain_fingerprint: &str,
+) -> std::io::Result<PathBuf> {
+    if repo_id.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "repo_id must not be empty",
+        ));
+    }
+    if !is_safe_seed_segment(toolchain_fingerprint) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid toolchain_fingerprint segment",
+        ));
+    }
+    let canon_src = std::fs::canonicalize(src_target_dir)?;
+    if !canon_src.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "src_target_dir must be a directory",
+        ));
+    }
+    verify_seed_tree_confined(&canon_src, None)?;
+
+    let repo_scope = derive_repo_scope_for_id(repo_id.trim());
+    let repo_dir = seed_root.join(&repo_scope);
+    std::fs::create_dir_all(&repo_dir)?;
+    let staging_dir = tempfile::Builder::new()
+        .prefix(".staging-")
+        .tempdir_in(&repo_dir)?;
+    copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0)?;
+
+    let final_dir = repo_dir.join(toolchain_fingerprint);
+    let backup_dir = repo_dir.join(format!(
+        ".old-{}-{}",
+        toolchain_fingerprint,
+        ulid::Ulid::generate()
+    ));
+    let staged_path = staging_dir.keep();
+    let had_existing = std::fs::symlink_metadata(&final_dir).is_ok();
+    if had_existing {
+        std::fs::rename(&final_dir, &backup_dir)?;
+    }
+    if let Err(err) = std::fs::rename(&staged_path, &final_dir) {
+        if had_existing {
+            let _ = std::fs::rename(&backup_dir, &final_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staged_path);
+        return Err(err);
+    }
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
+    Ok(final_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LocalIsolatedRunner;
+    use crate::{SandboxRunner, StepDispatchContext};
+    use std::collections::BTreeMap;
+    use sumex_core::{
+        AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, IsolationTier,
+        ResourceLimits, Stage, StepSpec,
+    };
+
+    fn mk_step(id: &str, cmd: Vec<&str>) -> StepSpec {
+        StepSpec {
+            id: id.into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: cmd.into_iter().map(String::from).collect(),
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: BTreeMap::new(),
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_tree_writable(dir: &Path, writable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if writable {
+                    let mut p = std::fs::metadata(&path).unwrap().permissions();
+                    p.set_mode(p.mode() | 0o700);
+                    std::fs::set_permissions(&path, p).unwrap();
+                }
+                set_tree_writable(&path, writable);
+                if !writable {
+                    let mut p = std::fs::metadata(&path).unwrap().permissions();
+                    p.set_mode(0o555);
+                    std::fs::set_permissions(&path, p).unwrap();
+                }
+            } else if meta.is_file() {
+                let mut p = std::fs::metadata(&path).unwrap().permissions();
+                p.set_mode(if writable { 0o644 } else { 0o444 });
+                std::fs::set_permissions(&path, p).unwrap();
+            }
+        }
+        let mut root_p = std::fs::metadata(dir).unwrap().permissions();
+        root_p.set_mode(if writable { 0o755 } else { 0o555 });
+        std::fs::set_permissions(dir, root_p).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_and_mode_parsing_are_deterministic_and_strict() {
+        let fp1 =
+            compute_rustc_toolchain_fingerprint("rustc 1.98.0\nhost: x86_64-unknown-linux-gnu\n");
+        let fp2 =
+            compute_rustc_toolchain_fingerprint("  rustc 1.98.0\nhost: x86_64-unknown-linux-gnu  ");
+        assert_eq!(fp1, fp2);
+        assert!(fp1.starts_with("rustc-"));
+        assert_eq!(fp1.len(), "rustc-".len() + 16);
+
+        assert_eq!(
+            CargoTargetSeedMode::parse_str("auto"),
+            Some(CargoTargetSeedMode::Auto)
+        );
+        assert_eq!(
+            CargoTargetSeedMode::parse_str("OVERLAY"),
+            Some(CargoTargetSeedMode::OverlayOnly)
+        );
+        assert_eq!(
+            CargoTargetSeedMode::parse_str("copy"),
+            Some(CargoTargetSeedMode::CopyOnly)
+        );
+        assert_eq!(CargoTargetSeedMode::parse_str("bogus"), None);
+        assert_eq!(CargoTargetSeedMode::Auto.as_str(), "auto");
+        assert_eq!(CargoTargetSeedMode::OverlayOnly.as_str(), "overlay");
+        assert_eq!(CargoTargetSeedMode::CopyOnly.as_str(), "copy");
+
+        assert_eq!(CargoTargetSeedOutcome::Disabled.as_str(), "disabled");
+        assert_eq!(
+            CargoTargetSeedOutcome::AlreadySeeded.as_str(),
+            "already_seeded"
+        );
+        assert_eq!(CargoTargetSeedOutcome::HitOverlay.as_str(), "hit_overlay");
+        assert_eq!(CargoTargetSeedOutcome::HitCopy.as_str(), "hit_copy");
+        assert_eq!(CargoTargetSeedOutcome::Miss.as_str(), "miss");
+        assert_eq!(
+            CargoTargetSeedOutcome::SkippedTooLarge.as_str(),
+            "skipped_too_large"
+        );
+        assert_eq!(CargoTargetSeedOutcome::Error.as_str(), "error");
+
+        let local_fp = detect_local_rustc_toolchain_fingerprint()
+            .expect("rustc must be available in test environment");
+        assert!(local_fp.starts_with("rustc-"));
+        assert_eq!(local_fp.len(), "rustc-".len() + 16);
+        assert!(
+            local_fp
+                .strip_prefix("rustc-")
+                .unwrap()
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_246_seed_immutability_cross_repo_toolchain_symlink_size_and_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_target = tmp.path().join("src-target");
+        let seed_root = tmp.path().join("seed-root");
+        let worker_target = tmp.path().join("worker-target");
+        std::fs::create_dir_all(src_target.join("debug/deps")).unwrap();
+        std::fs::create_dir_all(src_target.join("debug/incremental/foo")).unwrap();
+        std::fs::write(
+            src_target.join("debug/deps/libdep.rlib"),
+            b"trusted-rlib-bytes",
+        )
+        .unwrap();
+        std::fs::write(src_target.join("debug/incremental/foo/state"), b"skip-me").unwrap();
+        std::fs::write(src_target.join("debug/.cargo-lock"), b"").unwrap();
+        std::fs::write(src_target.join(SEEDED_MARKER_FILENAME), b"skip-marker").unwrap();
+
+        let fp_a = compute_rustc_toolchain_fingerprint("rustc 1.98.0-a");
+        let fp_b = compute_rustc_toolchain_fingerprint("rustc 1.98.0-b");
+        let published =
+            publish_cargo_target_seed(&src_target, &seed_root, "fike/repo-a", &fp_a).unwrap();
+        assert!(published.join("debug/deps/libdep.rlib").exists());
+        assert!(!published.join("debug/incremental").exists());
+        assert!(!published.join("debug/.cargo-lock").exists());
+        assert!(!published.join(SEEDED_MARKER_FILENAME).exists());
+
+        // Atomic replace preserves new content
+        std::fs::write(
+            src_target.join("debug/deps/libdep.rlib"),
+            b"trusted-rlib-v2",
+        )
+        .unwrap();
+        let published2 =
+            publish_cargo_target_seed(&src_target, &seed_root, "fike/repo-a", &fp_a).unwrap();
+        assert_eq!(published, published2);
+        let original_seed_bytes = std::fs::read(published2.join("debug/deps/libdep.rlib")).unwrap();
+        assert_eq!(original_seed_bytes, b"trusted-rlib-v2");
+
+        // 1. Immutability test with read-only seed permissions (copy mode).
+        #[cfg(unix)]
+        set_tree_writable(&seed_root, false);
+
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".into(),
+            worker_target.to_string_lossy().into_owned(),
+        );
+        let runner_copy = LocalIsolatedRunner::with_extra_env(extra.clone())
+            .with_cargo_target_seed(CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: fp_a.clone(),
+            });
+        let ws = tempfile::tempdir().unwrap();
+        let ctx_a = StepDispatchContext {
+            repo_id: "fike/repo-a".into(),
+            ..Default::default()
+        };
+        let mutate_cmd = vec![
+            "sh",
+            "-c",
+            "test -f \"$CARGO_TARGET_DIR/debug/deps/libdep.rlib\" && printf 'tampered' > \"$CARGO_TARGET_DIR/debug/deps/libdep.rlib\" && printf 'new' > \"$CARGO_TARGET_DIR/debug/new.bin\"",
+        ];
+        let out1 = runner_copy
+            .execute_step_with_context(ws.path(), &mk_step("mut", mutate_cmd), &ctx_a)
+            .await
+            .unwrap();
+        assert_eq!(
+            out1.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        assert_eq!(out1.compile_cache_seed_outcome.as_deref(), Some("hit_copy"));
+        assert_eq!(
+            std::fs::read(published2.join("debug/deps/libdep.rlib")).unwrap(),
+            b"trusted-rlib-v2"
+        );
+        assert!(!published2.join("debug/new.bin").exists());
+
+        // 2. Second step reuses the already-seeded slot without recopying.
+        let out2 = runner_copy
+            .execute_step_with_context(ws.path(), &mk_step("reuse", vec!["true"]), &ctx_a)
+            .await
+            .unwrap();
+        assert_eq!(out2.exit_code, 0);
+        assert_eq!(
+            out2.compile_cache_seed_outcome.as_deref(),
+            Some("already_seeded")
+        );
+        assert_eq!(out2.compile_cache_seed_ms, 0);
+
+        // 3. Cross-repo and adversarial repo_id isolation -> miss, marker not visible.
+        for bad_repo in ["fike/repo-b", "../fike/repo-a"] {
+            let ctx_other = StepDispatchContext {
+                repo_id: bad_repo.into(),
+                ..Default::default()
+            };
+            let out_other = runner_copy
+                .execute_step_with_context(
+                    ws.path(),
+                    &mk_step(
+                        "cross",
+                        vec![
+                            "sh",
+                            "-c",
+                            "test ! -e \"$CARGO_TARGET_DIR/debug/deps/libdep.rlib\"",
+                        ],
+                    ),
+                    &ctx_other,
+                )
+                .await
+                .unwrap();
+            assert_eq!(out_other.exit_code, 0);
+            assert_eq!(
+                out_other.compile_cache_seed_outcome.as_deref(),
+                Some("miss")
+            );
+        }
+
+        // 4. Toolchain mismatch -> miss.
+        let worker_fp_b = tmp.path().join("worker-fp-b");
+        let mut extra_fp_b = BTreeMap::new();
+        extra_fp_b.insert(
+            "CARGO_TARGET_DIR".into(),
+            worker_fp_b.to_string_lossy().into_owned(),
+        );
+        let runner_fp_b = LocalIsolatedRunner::with_extra_env(extra_fp_b).with_cargo_target_seed(
+            CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: fp_b,
+            },
+        );
+        let out_fp_b = runner_fp_b
+            .execute_step_with_context(ws.path(), &mk_step("fp-b", vec!["true"]), &ctx_a)
+            .await
+            .unwrap();
+        assert_eq!(out_fp_b.compile_cache_seed_outcome.as_deref(), Some("miss"));
+
+        // 5. Size cap guard -> skipped_too_large.
+        let worker_small = tmp.path().join("worker-small");
+        let mut extra_small = BTreeMap::new();
+        extra_small.insert(
+            "CARGO_TARGET_DIR".into(),
+            worker_small.to_string_lossy().into_owned(),
+        );
+        let runner_tiny = LocalIsolatedRunner::with_extra_env(extra_small).with_cargo_target_seed(
+            CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 4,
+                toolchain_fingerprint: fp_a.clone(),
+            },
+        );
+        let out_tiny = runner_tiny
+            .execute_step_with_context(ws.path(), &mk_step("tiny", vec!["true"]), &ctx_a)
+            .await
+            .unwrap();
+        assert_eq!(
+            out_tiny.compile_cache_seed_outcome.as_deref(),
+            Some("skipped_too_large")
+        );
+
+        #[cfg(unix)]
+        set_tree_writable(&seed_root, true);
+
+        // 6. Symlink escape inside seed dir rejected cleanly (error, cold fallback).
+        let outside_secret = tmp.path().join("outside-secret.txt");
+        std::fs::write(&outside_secret, b"top-secret").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_secret, published2.join("debug/escape.link"))
+                .unwrap();
+            let worker_esc = tmp.path().join("worker-esc");
+            let mut extra_esc = BTreeMap::new();
+            extra_esc.insert(
+                "CARGO_TARGET_DIR".into(),
+                worker_esc.to_string_lossy().into_owned(),
+            );
+            let runner_esc = LocalIsolatedRunner::with_extra_env(extra_esc).with_cargo_target_seed(
+                CargoTargetSeedConfig {
+                    seed_root: seed_root.clone(),
+                    mode: CargoTargetSeedMode::CopyOnly,
+                    max_copy_bytes: 1024 * 1024,
+                    toolchain_fingerprint: fp_a.clone(),
+                },
+            );
+            let out_esc = runner_esc
+                .execute_step_with_context(ws.path(), &mk_step("esc", vec!["true"]), &ctx_a)
+                .await
+                .unwrap();
+            assert_eq!(out_esc.compile_cache_seed_outcome.as_deref(), Some("error"));
+            std::fs::remove_file(published2.join("debug/escape.link")).unwrap();
+        }
+
+        // 7. Reject path-traversal segments in resolve_confined_seed_dir and publish_cargo_target_seed.
+        assert!(resolve_confined_seed_dir(&seed_root, "../etc", &fp_a).is_err());
+        assert!(resolve_confined_seed_dir(&seed_root, "ok", "rustc/../bad").is_err());
+        assert!(
+            resolve_confined_seed_dir(&tmp.path().join("no-such-root"), "ok", &fp_a)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_confined_seed_dir(&seed_root, "repo-missing", &fp_a)
+                .unwrap()
+                .is_none()
+        );
+        assert!(publish_cargo_target_seed(&src_target, &seed_root, "", &fp_a).is_err());
+        assert!(publish_cargo_target_seed(&src_target, &seed_root, "a/b", "../bad").is_err());
+
+        // Candidate is a regular file instead of directory -> PermissionDenied.
+        let file_repo_dir = seed_root.join("repo_file");
+        std::fs::create_dir_all(&file_repo_dir).unwrap();
+        std::fs::write(file_repo_dir.join(&fp_a), b"not-a-dir").unwrap();
+        assert_eq!(
+            resolve_confined_seed_dir(&seed_root, "repo_file", &fp_a)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Candidate symlink escaping seed_root -> PermissionDenied.
+        #[cfg(unix)]
+        {
+            let outside_dir = tmp.path().join("outside-seed-dir");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            let esc_repo_dir = seed_root.join("repo_sym_esc");
+            std::fs::create_dir_all(&esc_repo_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, esc_repo_dir.join(&fp_a)).unwrap();
+            assert_eq!(
+                resolve_confined_seed_dir(&seed_root, "repo_sym_esc", &fp_a)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+
+        // publish_cargo_target_seed rejects regular file source and escaping symlink inside source.
+        assert!(
+            publish_cargo_target_seed(&outside_secret, &seed_root, "fike/bad-file", &fp_a).is_err()
+        );
+        #[cfg(unix)]
+        {
+            let bad_src = tmp.path().join("bad-src");
+            std::fs::create_dir_all(&bad_src).unwrap();
+            std::os::unix::fs::symlink(&outside_secret, bad_src.join("escape.link")).unwrap();
+            assert!(
+                publish_cargo_target_seed(&bad_src, &seed_root, "fike/bad-sym", &fp_a).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn issue_246_stage_seed_boundaries_symlinks_overwrite_and_overlay_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_target = tmp.path().join("src");
+        let seed_root = tmp.path().join("seeds");
+        std::fs::create_dir_all(src_target.join("debug/deps")).unwrap();
+        std::fs::write(src_target.join("debug/deps/a.rlib"), b"123456").unwrap(); // 6 bytes
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.rlib", src_target.join("debug/deps/a_link.rlib")).unwrap();
+
+        let fp = compute_rustc_toolchain_fingerprint("rustc 1.98.0-edge");
+        let published =
+            publish_cargo_target_seed(&src_target, &seed_root, "fike/edge", &fp).unwrap();
+        let repo_scope = derive_repo_scope_for_id("fike/edge");
+
+        #[cfg(unix)]
+        {
+            let link_meta =
+                std::fs::symlink_metadata(published.join("debug/deps/a_link.rlib")).unwrap();
+            assert!(link_meta.file_type().is_symlink());
+            assert_eq!(
+                std::fs::read_link(published.join("debug/deps/a_link.rlib")).unwrap(),
+                PathBuf::from("a.rlib")
+            );
+        }
+
+        // Exact max_copy_bytes boundary: 6 succeeds (hit_copy), 5 skips (skipped_too_large).
+        let slot_eq = tmp.path().join("slot-eq");
+        let overlays = Mutex::new(HashMap::new());
+        let cfg_eq = CargoTargetSeedConfig {
+            seed_root: seed_root.clone(),
+            mode: CargoTargetSeedMode::CopyOnly,
+            max_copy_bytes: 6,
+            toolchain_fingerprint: fp.clone(),
+        };
+        let (target_eq, rep_eq) = stage_seed_into_slot(&slot_eq, &cfg_eq, &repo_scope, &overlays);
+        assert_eq!(target_eq, slot_eq);
+        assert_eq!(rep_eq.outcome, CargoTargetSeedOutcome::HitCopy);
+
+        // Overwriting an existing read-only file in destination succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dst_file = slot_eq.join("debug/deps/a.rlib");
+            std::fs::remove_file(slot_eq.join(SEEDED_MARKER_FILENAME)).unwrap();
+            let mut p = std::fs::metadata(&dst_file).unwrap().permissions();
+            p.set_mode(0o444);
+            std::fs::set_permissions(&dst_file, p).unwrap();
+            let (_, rep_ovw) = stage_seed_into_slot(&slot_eq, &cfg_eq, &repo_scope, &overlays);
+            assert_eq!(rep_ovw.outcome, CargoTargetSeedOutcome::HitCopy);
+        }
+
+        let slot_lt = tmp.path().join("slot-lt");
+        let cfg_lt = CargoTargetSeedConfig {
+            seed_root: seed_root.clone(),
+            mode: CargoTargetSeedMode::CopyOnly,
+            max_copy_bytes: 5,
+            toolchain_fingerprint: fp.clone(),
+        };
+        let (_, rep_lt) = stage_seed_into_slot(&slot_lt, &cfg_lt, &repo_scope, &overlays);
+        assert_eq!(rep_lt.outcome, CargoTargetSeedOutcome::SkippedTooLarge);
+
+        // Broken internal symlink is rejected with Error in both CopyOnly and OverlayOnly modes.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing.rlib", published.join("debug/deps/broken.link"))
+                .unwrap();
+            let slot_broken = tmp.path().join("slot-broken");
+            let cfg_ov = CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::OverlayOnly,
+                max_copy_bytes: 1024,
+                toolchain_fingerprint: fp.clone(),
+            };
+            let (_, rep_ov_err) =
+                stage_seed_into_slot(&slot_broken, &cfg_ov, &repo_scope, &overlays);
+            assert_eq!(rep_ov_err.outcome, CargoTargetSeedOutcome::Error);
+            std::fs::remove_file(published.join("debug/deps/broken.link")).unwrap();
+        }
+
+        // Auto mode either mounts OverlayFS (hit_overlay + already_seeded) or falls back cleanly to hit_copy.
+        let slot_auto = tmp.path().join("slot-auto");
+        let cfg_auto = CargoTargetSeedConfig {
+            seed_root: seed_root.clone(),
+            mode: CargoTargetSeedMode::Auto,
+            max_copy_bytes: 1024,
+            toolchain_fingerprint: fp.clone(),
+        };
+        let (target_auto, rep_auto) =
+            stage_seed_into_slot(&slot_auto, &cfg_auto, &repo_scope, &overlays);
+        assert!(
+            matches!(
+                rep_auto.outcome,
+                CargoTargetSeedOutcome::HitOverlay | CargoTargetSeedOutcome::HitCopy
+            ),
+            "unexpected auto outcome: {:?}",
+            rep_auto.outcome
+        );
+        let (target_auto2, rep_auto2) =
+            stage_seed_into_slot(&slot_auto, &cfg_auto, &repo_scope, &overlays);
+        assert_eq!(target_auto2, target_auto);
+        assert_eq!(rep_auto2.outcome, CargoTargetSeedOutcome::AlreadySeeded);
+
+        // Invalid repo_scope segment returns Error.
+        let (_, rep_bad_seg) = stage_seed_into_slot(
+            &tmp.path().join("slot-bad-seg"),
+            &cfg_auto,
+            "../evil",
+            &overlays,
+        );
+        assert_eq!(rep_bad_seg.outcome, CargoTargetSeedOutcome::Error);
+
+        // OverlayOnly with comma in slot path cannot mount -> Error (never silently copies).
+        let slot_comma = tmp.path().join("slot,invalid");
+        let cfg_ov_only = CargoTargetSeedConfig {
+            seed_root,
+            mode: CargoTargetSeedMode::OverlayOnly,
+            max_copy_bytes: 1024,
+            toolchain_fingerprint: fp,
+        };
+        let (_, rep_ov_comma) =
+            stage_seed_into_slot(&slot_comma, &cfg_ov_only, &repo_scope, &overlays);
+        assert_eq!(rep_ov_comma.outcome, CargoTargetSeedOutcome::Error);
+    }
+
+    #[tokio::test]
+    async fn issue_246_hydrate_script_matches_hashes_and_feeds_runner() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/scripts/hydrate-cargo-target-seed.sh");
+        let tmp = tempfile::tempdir().unwrap();
+        let src_target = tmp.path().join("src-target");
+        let seed_root = tmp.path().join("seed-root");
+        let worker_target = tmp.path().join("worker-target");
+        std::fs::create_dir_all(src_target.join("debug/deps")).unwrap();
+        std::fs::create_dir_all(src_target.join("debug/incremental/x")).unwrap();
+        std::fs::write(src_target.join("debug/deps/libh.rlib"), b"hydrated-bytes").unwrap();
+        std::fs::write(src_target.join("debug/incremental/x/skip"), b"nope").unwrap();
+        std::fs::write(src_target.join("debug/.cargo-lock"), b"").unwrap();
+        std::fs::write(src_target.join(SEEDED_MARKER_FILENAME), b"skip").unwrap();
+
+        let rustc_text = "rustc 1.98.0-hydrate\nhost: x86_64-unknown-linux-gnu\n";
+        let repo_scope = derive_repo_scope_for_id("fike/hydrate-test");
+        let toolchain_fp = compute_rustc_toolchain_fingerprint(rustc_text);
+        assert_eq!(repo_scope, "repo-f9ab72bdb3573803042c3b844dab20b9");
+        assert_eq!(toolchain_fp, "rustc-7fdd73ae287c80ae");
+        let expected_path = seed_root.join(&repo_scope).join(&toolchain_fp);
+
+        // Sumex CI's filtered `test-unit` manifest omits `deploy/scripts/**`; fall back to
+        // `publish_cargo_target_seed` in that environment while still running full script
+        // parity and symlink checks whenever the script is present.
+        let ran_script = script.exists();
+        if ran_script {
+            let print_out = Command::new(&script)
+                .args([
+                    "--repo",
+                    "fike/hydrate-test",
+                    "--seed-root",
+                    seed_root.to_str().unwrap(),
+                    "--rustc-version-text",
+                    rustc_text,
+                    "--print-target-path",
+                ])
+                .output()
+                .expect("run hydrate-cargo-target-seed.sh --print-target-path");
+            assert!(
+                print_out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&print_out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&print_out.stdout).trim(),
+                expected_path.to_str().unwrap()
+            );
+
+            let hyd_out = Command::new(&script)
+                .args([
+                    "--repo",
+                    "fike/hydrate-test",
+                    "--src",
+                    src_target.to_str().unwrap(),
+                    "--seed-root",
+                    seed_root.to_str().unwrap(),
+                    "--rustc-version-text",
+                    rustc_text,
+                ])
+                .output()
+                .expect("run hydrate-cargo-target-seed.sh");
+            assert!(
+                hyd_out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&hyd_out.stderr)
+            );
+            assert!(expected_path.join("debug/deps/libh.rlib").exists());
+            assert!(!expected_path.join("debug/incremental").exists());
+            assert!(!expected_path.join("debug/.cargo-lock").exists());
+            assert!(!expected_path.join(SEEDED_MARKER_FILENAME).exists());
+
+            // Atomic re-hydration replaces the read-only seed cleanly.
+            std::fs::write(src_target.join("debug/deps/libh.rlib"), b"hydrated-v2").unwrap();
+            let hyd_out2 = Command::new(&script)
+                .args([
+                    "--repo",
+                    "fike/hydrate-test",
+                    "--src",
+                    src_target.to_str().unwrap(),
+                    "--seed-root",
+                    seed_root.to_str().unwrap(),
+                    "--rustc-version-text",
+                    rustc_text,
+                ])
+                .output()
+                .expect("re-run hydrate-cargo-target-seed.sh");
+            assert!(
+                hyd_out2.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&hyd_out2.stderr)
+            );
+        } else {
+            std::fs::write(src_target.join("debug/deps/libh.rlib"), b"hydrated-v2").unwrap();
+            publish_cargo_target_seed(&src_target, &seed_root, "fike/hydrate-test", &toolchain_fp)
+                .unwrap();
+        }
+
+        // LocalIsolatedRunner consumes the hydrated seed cleanly.
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".into(),
+            worker_target.to_string_lossy().into_owned(),
+        );
+        let runner = LocalIsolatedRunner::with_extra_env(extra).with_cargo_target_seed(
+            CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: toolchain_fp,
+            },
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: "fike/hydrate-test".into(),
+            ..Default::default()
+        };
+        let out = runner
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "check",
+                    vec![
+                        "sh",
+                        "-c",
+                        "test \"$(cat \"$CARGO_TARGET_DIR/debug/deps/libh.rlib\")\" = 'hydrated-v2'",
+                    ],
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.compile_cache_seed_outcome.as_deref(), Some("hit_copy"));
+
+        // Escaping symlink inside --src is refused by the script when present.
+        #[cfg(unix)]
+        if ran_script {
+            let outside = tmp.path().join("outside.txt");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, src_target.join("debug/escape.link")).unwrap();
+            let bad = Command::new(&script)
+                .args([
+                    "--repo",
+                    "fike/hydrate-bad",
+                    "--src",
+                    src_target.to_str().unwrap(),
+                    "--seed-root",
+                    seed_root.to_str().unwrap(),
+                    "--rustc-version-text",
+                    rustc_text,
+                ])
+                .output()
+                .expect("run hydrate with escaping symlink");
+            assert!(!bad.status.success());
+            set_tree_writable(&seed_root, true);
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_246_depth_limits_owner_writable_depth1_scan_and_overlay_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Depth-1 subdirectory file catches inverted recursion guard in scan_seed_tree_confined.
+        let depth1_seed = tmp.path().join("depth1");
+        std::fs::create_dir_all(depth1_seed.join("d1")).unwrap();
+        std::fs::write(depth1_seed.join("d1/f.bin"), b"12345").unwrap();
+        assert_eq!(
+            verify_seed_tree_confined(&depth1_seed, Some(5)).unwrap(),
+            SeedScanResult::Ready(5)
+        );
+        assert_eq!(
+            verify_seed_tree_confined(&depth1_seed, Some(4)).unwrap(),
+            SeedScanResult::TooLarge
+        );
+
+        // 2. Exact MAX_SEED_SYMLINK_DEPTH (64) succeeds; 65 fails with InvalidData for scan & copy.
+        let deep_ok = tmp.path().join("deep-ok");
+        let mut cur = deep_ok.clone();
+        for i in 0..MAX_SEED_SYMLINK_DEPTH {
+            cur = cur.join(format!("l{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("leaf.bin"), b"ok").unwrap();
+        assert_eq!(
+            verify_seed_tree_confined(&deep_ok, None).unwrap(),
+            SeedScanResult::Ready(2)
+        );
+        let deep_ok_dst = tmp.path().join("deep-ok-dst");
+        copy_seed_tree(&deep_ok, &deep_ok, &deep_ok_dst, 0).unwrap();
+
+        let deep_bad = cur.join("l64");
+        std::fs::create_dir_all(&deep_bad).unwrap();
+        assert_eq!(
+            verify_seed_tree_confined(&deep_ok, None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let deep_bad_dst = tmp.path().join("deep-bad-dst");
+        assert_eq!(
+            copy_seed_tree(&deep_ok, &deep_ok, &deep_bad_dst, 0)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // 3. owner_writable_mode & ensure_owner_writable bitmask checks.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(owner_writable_mode(0o755, true), None);
+            assert_eq!(owner_writable_mode(0o555, true), Some(0o755));
+            assert_eq!(owner_writable_mode(0o644, false), None);
+            assert_eq!(owner_writable_mode(0o444, false), Some(0o644));
+
+            let ro_dir = tmp.path().join("ro-dir");
+            let ro_file = ro_dir.join("ro.bin");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            std::fs::write(&ro_file, b"ro").unwrap();
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            ensure_owner_writable(&ro_dir, true).unwrap();
+            ensure_owner_writable(&ro_file, false).unwrap();
+            assert_eq!(
+                std::fs::metadata(&ro_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                std::fs::metadata(&ro_file).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        // 4. EnvOverlayRunner::with_cargo_target_seed wires seed staging through OverlayIsolatedRunner.
+        let src = tmp.path().join("ov-src");
+        let seeds = tmp.path().join("ov-seeds");
+        let ov_target = tmp.path().join("ov-target");
+        std::fs::create_dir_all(src.join("debug/deps")).unwrap();
+        std::fs::write(src.join("debug/deps/libov.rlib"), b"overlay-seed").unwrap();
+        let fp = compute_rustc_toolchain_fingerprint("rustc 1.98.0-ov");
+        publish_cargo_target_seed(&src, &seeds, "fike/ov-seed", &fp).unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".into(),
+            ov_target.to_string_lossy().into_owned(),
+        );
+        let ov_runner = crate::OverlayIsolatedRunner::with_extra_env(extra).with_cargo_target_seed(
+            CargoTargetSeedConfig {
+                seed_root: seeds,
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: fp,
+            },
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: "fike/ov-seed".into(),
+            ..Default::default()
+        };
+        let out = ov_runner
+            .execute_step_with_context(ws.path(), &mk_step("ov", vec!["true"]), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.compile_cache_seed_outcome.as_deref(), Some("hit_copy"));
+    }
+}

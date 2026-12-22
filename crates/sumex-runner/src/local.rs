@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::cargo_slots::{CargoTargetSlotAllocator, scope_extra_env_for_repo};
+use super::cargo_seed::{CargoTargetSeedConfig, CargoTargetSeedReport, stage_seed_into_slot};
+use super::cargo_slots::{
+    CargoTargetSlotAllocator, derive_cargo_repo_scope, scope_extra_env_for_repo,
+};
 use super::overlay::OverlayMount;
 use super::process::execute_in_dir_with_env_and_sandbox;
 use super::sandbox::{KernelIsolationReport, KernelSandboxConfig};
 use super::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use async_trait::async_trait;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use sumex_core::StepSpec;
@@ -22,6 +25,8 @@ impl LocalIsolatedRunner {
         EnvLocalRunner {
             extra_env,
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            cargo_seed: None,
+            seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::off(),
             last_report: Arc::new(Mutex::new(None)),
         }
@@ -32,6 +37,8 @@ impl LocalIsolatedRunner {
         EnvLocalRunner {
             extra_env: BTreeMap::new(),
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            cargo_seed: None,
+            seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
             last_report: Arc::new(Mutex::new(None)),
         }
@@ -43,6 +50,8 @@ impl LocalIsolatedRunner {
 pub struct EnvLocalRunner {
     extra_env: BTreeMap<String, String>,
     cargo_slots: Arc<CargoTargetSlotAllocator>,
+    cargo_seed: Option<CargoTargetSeedConfig>,
+    seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
     last_report: Arc<Mutex<Option<KernelIsolationReport>>>,
 }
@@ -51,6 +60,12 @@ impl EnvLocalRunner {
     /// Configures Linux kernel isolation settings for this runner.
     pub fn with_sandbox(mut self, sandbox: KernelSandboxConfig) -> Self {
         self.sandbox = sandbox;
+        self
+    }
+
+    /// Configures read-only base `CARGO_TARGET_DIR` seeding for ephemeral slots.
+    pub fn with_cargo_target_seed(mut self, seed: CargoTargetSeedConfig) -> Self {
+        self.cargo_seed = Some(seed);
         self
     }
 
@@ -196,15 +211,24 @@ impl SandboxRunner for EnvLocalRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
-        let (mut scoped_env, _slot_guard) = scope_extra_env_for_repo(
+        let (mut scoped_env, slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
             &self.cargo_slots,
             workspace_root,
             &workdir,
             ctx,
         )?;
+        let seed_report = maybe_stage_cargo_seed(
+            self.cargo_seed.as_ref(),
+            slot_guard.as_ref(),
+            workspace_root,
+            &workdir,
+            ctx,
+            &self.seed_overlays,
+            &mut scoped_env,
+        );
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
-        let (out, report) = execute_in_dir_with_env_and_sandbox(
+        let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             workspace_root,
             &workdir,
@@ -213,6 +237,10 @@ impl SandboxRunner for EnvLocalRunner {
             &self.sandbox,
         )
         .await?;
+        if let Some(sr) = seed_report {
+            out.compile_cache_seed_outcome = Some(sr.outcome.as_str().to_string());
+            out.compile_cache_seed_ms = sr.duration_ms;
+        }
         if let Ok(mut guard) = self.last_report.lock() {
             *guard = Some(report);
         }
@@ -231,6 +259,8 @@ impl OverlayIsolatedRunner {
         EnvOverlayRunner {
             extra_env,
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            cargo_seed: None,
+            seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
             last_report: Arc::new(Mutex::new(None)),
         }
@@ -241,6 +271,8 @@ impl OverlayIsolatedRunner {
         EnvOverlayRunner {
             extra_env: BTreeMap::new(),
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            cargo_seed: None,
+            seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
             last_report: Arc::new(Mutex::new(None)),
         }
@@ -252,6 +284,8 @@ impl OverlayIsolatedRunner {
 pub struct EnvOverlayRunner {
     extra_env: BTreeMap<String, String>,
     cargo_slots: Arc<CargoTargetSlotAllocator>,
+    cargo_seed: Option<CargoTargetSeedConfig>,
+    seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
     last_report: Arc<Mutex<Option<KernelIsolationReport>>>,
 }
@@ -261,6 +295,8 @@ impl Default for EnvOverlayRunner {
         Self {
             extra_env: BTreeMap::new(),
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            cargo_seed: None,
+            seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
             last_report: Arc::new(Mutex::new(None)),
         }
@@ -271,6 +307,12 @@ impl EnvOverlayRunner {
     /// Configures Linux kernel isolation settings for this runner.
     pub fn with_sandbox(mut self, sandbox: KernelSandboxConfig) -> Self {
         self.sandbox = sandbox;
+        self
+    }
+
+    /// Configures read-only base `CARGO_TARGET_DIR` seeding for ephemeral slots.
+    pub fn with_cargo_target_seed(mut self, seed: CargoTargetSeedConfig) -> Self {
+        self.cargo_seed = Some(seed);
         self
     }
 
@@ -342,15 +384,24 @@ impl SandboxRunner for EnvOverlayRunner {
     ) -> Result<StepExecutionOutput, RunnerError> {
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        let (mut scoped_env, _slot_guard) = scope_extra_env_for_repo(
+        let (mut scoped_env, slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
             &self.cargo_slots,
             workspace_root,
             &workdir,
             ctx,
         )?;
+        let seed_report = maybe_stage_cargo_seed(
+            self.cargo_seed.as_ref(),
+            slot_guard.as_ref(),
+            workspace_root,
+            &workdir,
+            ctx,
+            &self.seed_overlays,
+            &mut scoped_env,
+        );
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
-        let (out, report) = execute_in_dir_with_env_and_sandbox(
+        let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             &overlay.merged_dir,
             &workdir,
@@ -359,12 +410,37 @@ impl SandboxRunner for EnvOverlayRunner {
             &self.sandbox,
         )
         .await?;
+        if let Some(sr) = seed_report {
+            out.compile_cache_seed_outcome = Some(sr.outcome.as_str().to_string());
+            out.compile_cache_seed_ms = sr.duration_ms;
+        }
         if let Ok(mut guard) = self.last_report.lock() {
             *guard = Some(report);
         }
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
         Ok(out)
     }
+}
+
+fn maybe_stage_cargo_seed(
+    seed_cfg: Option<&CargoTargetSeedConfig>,
+    slot_guard: Option<&super::cargo_slots::CargoTargetSlotGuard>,
+    workspace_root: &Path,
+    workdir: &Path,
+    ctx: &StepDispatchContext,
+    seed_overlays: &Mutex<HashMap<PathBuf, OverlayMount>>,
+    scoped_env: &mut BTreeMap<String, String>,
+) -> Option<CargoTargetSeedReport> {
+    let cfg = seed_cfg?;
+    let guard = slot_guard?;
+    let repo_scope = derive_cargo_repo_scope(workspace_root, workdir, ctx);
+    let (target_dir, report) =
+        stage_seed_into_slot(&guard.slot_dir, cfg, &repo_scope, seed_overlays);
+    scoped_env.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        target_dir.to_string_lossy().into_owned(),
+    );
+    Some(report)
 }
 
 pub(super) fn sync_overlay_declared_outputs(

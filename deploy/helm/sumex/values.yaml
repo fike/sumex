@@ -295,6 +295,17 @@ kataPool:
       limits:
         cpu: 250m
         memory: 128Mi
+  # Opt-in read-only base CARGO_TARGET_DIR seed (RFC-003, always mounted readOnly: true).
+  compileCacheSeed:
+    enabled: false
+    mountPath: /var/cache/sumex-target-seed
+    mode: auto
+    maxCopyMb: 2048
+    existingClaim: ""
+    subPath: ""
+    imageVolume:
+      image: ""
+      pullPolicy: IfNotPresent
   extraInitContainers: []
   extraVolumes: []
   extraVolumeMounts: []

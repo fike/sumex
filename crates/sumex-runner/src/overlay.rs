@@ -17,6 +17,7 @@ pub enum OverlayBackend {
 /// Ephemeral Copy-on-Write OverlayFS mount (`lowerdir` read-only base + `upperdir` writable layer).
 /// Prefers rootless `fuse-overlayfs` (`/dev/fuse`), falls back to kernel `mount -t overlay`,
 /// and can transparently degrade to filtered copy via `mount_or_copy`.
+#[derive(Debug)]
 pub struct OverlayMount {
     _work_root: Option<TempDir>,
     pub merged_dir: PathBuf,
@@ -88,11 +89,25 @@ impl OverlayMount {
 
     /// Attempts a zero-copy OverlayFS mount via rootless `fuse-overlayfs` or kernel `overlay`.
     pub fn try_mount(lower_dir: &Path) -> std::io::Result<Self> {
+        Self::try_mount_internal(lower_dir, None)
+    }
+
+    /// Attempts a zero-copy OverlayFS mount keeping `upperdir`, `workdir`, and `merged` inside `work_parent`.
+    pub fn try_mount_in(lower_dir: &Path, work_parent: &Path) -> std::io::Result<Self> {
+        validate_overlay_mount_path(work_parent)?;
+        std::fs::create_dir_all(work_parent)?;
+        Self::try_mount_internal(lower_dir, Some(work_parent))
+    }
+
+    fn try_mount_internal(lower_dir: &Path, work_parent: Option<&Path>) -> std::io::Result<Self> {
         validate_overlay_mount_path(lower_dir)?;
         ensure_lower_dir_exists(lower_dir)?;
         let canon_lower = std::fs::canonicalize(lower_dir)?;
 
-        let work_root = TempDir::new()?;
+        let work_root = match work_parent {
+            Some(parent) => TempDir::new_in(parent)?,
+            None => TempDir::new()?,
+        };
         let upper = work_root.path().join("upper");
         let work = work_root.path().join("work");
         let merged = work_root.path().join("merged");
@@ -354,9 +369,7 @@ mod tests {
         for bad_name in ["dir,suid", "dir:extra", "dir\\escape", "dir\nopt"] {
             let p = base.path().join(bad_name);
             std::fs::create_dir_all(&p).unwrap();
-            let err = OverlayMount::try_mount(&p)
-                .err()
-                .expect("unsafe mount path must be rejected");
+            let err = OverlayMount::try_mount(&p).expect_err("unsafe mount path must be rejected");
             assert_eq!(
                 err.kind(),
                 std::io::ErrorKind::InvalidInput,
@@ -364,8 +377,7 @@ mod tests {
             );
         }
         let nul_err = OverlayMount::try_mount(Path::new("/tmp/bad\0dir"))
-            .err()
-            .expect("NUL byte path must be rejected");
+            .expect_err("NUL byte path must be rejected");
         assert_eq!(nul_err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
