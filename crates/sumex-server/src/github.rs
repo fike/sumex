@@ -8990,6 +8990,54 @@ export default definePipeline({
             RunnerErrorCategory::WorkerTimeoutOrTransport
         );
         assert_eq!(
+            classify_runner_error(
+                "remote runner error: pool_b worker 'sumex-kata-pool-l4cqq': step 'test-e2e' timed out after 240000ms"
+            ),
+            RunnerErrorCategory::WorkerTimeoutOrTransport
+        );
+        assert_eq!(
+            runner_error_metric_pool(
+                RunnerErrorCategory::WorkerTimeoutOrTransport,
+                "remote runner error: pool_b worker 'sumex-kata-pool-l4cqq': step 'test-e2e' timed out after 240000ms"
+            ),
+            "pool_b"
+        );
+        assert_eq!(
+            classify_runner_error(
+                "remote runner error: pool_b worker 'sumex-kata-pool-l4cqq': step 'test-e2e' exceeded gRPC RPC timeout (255000ms > 240000ms)"
+            ),
+            RunnerErrorCategory::WorkerTimeoutOrTransport
+        );
+        assert_eq!(
+            runner_error_metric_pool(
+                RunnerErrorCategory::WorkerTimeoutOrTransport,
+                "remote runner error: pool_b worker 'sumex-kata-pool-l4cqq': step 'test-e2e' exceeded gRPC RPC timeout (255000ms > 240000ms)"
+            ),
+            "pool_b"
+        );
+        assert_eq!(
+            classify_runner_error(
+                "SandboxClaim sumex-1 did not become Ready timed out after 120000ms"
+            ),
+            RunnerErrorCategory::PoolBUnavailable
+        );
+        assert_eq!(
+            classify_runner_error(
+                "Pool B availability circuit breaker open after 3 consecutive failures"
+            ),
+            RunnerErrorCategory::PoolBUnavailable
+        );
+        assert_eq!(
+            classify_runner_error(
+                "connect ephemeral Kata pod worker http://10.1.48.10:50052: connection refused"
+            ),
+            RunnerErrorCategory::PoolBUnavailable
+        );
+        assert_eq!(
+            classify_runner_error("step queued in pool 'warm' timed out after 1800000ms"),
+            RunnerErrorCategory::QueueTimeout
+        );
+        assert_eq!(
             runner_error_metric_pool(RunnerErrorCategory::PoolBUnavailable, "anything"),
             "pool_b"
         );
