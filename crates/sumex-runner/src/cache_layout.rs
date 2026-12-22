@@ -420,7 +420,13 @@ mod tests {
         assert!(!cargo_config_is_offline("[net]\n# offline = true\n"));
         assert!(!cargo_config_is_offline("[other]\noffline = true\n"));
         assert!(!cargo_config_is_offline("[build]\nnet.offline = true\n"));
+        assert!(!cargo_config_is_offline("[netx\noffline = true\n"));
+        assert!(!cargo_config_is_offline("xnet]\noffline = true\n"));
         assert!(!cargo_config_is_offline("malformed_without_equals\n"));
+        assert!(has_unsafe_git_config_chars("a\0b"));
+        assert!(has_unsafe_git_config_chars("a\rb"));
+        assert!(has_unsafe_git_config_chars("a\nb"));
+        assert!(!has_unsafe_git_config_chars("/safe/path"));
     }
 
     #[test]
@@ -457,6 +463,7 @@ mod tests {
         std::fs::create_dir_all(&db_link).unwrap();
 
         let offline_env = layout.env_overrides_with(false, |k| match k {
+            "CARGO_HOME" => Some("   ".to_string()),
             "GIT_CONFIG_COUNT" => Some("1".to_string()),
             "GIT_CONFIG_KEY_0" => Some("core.autocrlf".to_string()),
             "GIT_CONFIG_VALUE_0" => Some("false".to_string()),

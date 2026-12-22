@@ -80,22 +80,19 @@ pub fn format_partial_timeout_output(stdout: &[u8], stderr: &[u8], max_bytes: us
     if combined.len() <= max_bytes {
         return combined;
     }
+    fn utf8_tail(s: &str, keep: usize) -> &str {
+        let min_start = s.len().saturating_sub(keep);
+        let start = s
+            .char_indices()
+            .find_map(|(idx, _)| (idx >= min_start).then_some(idx))
+            .unwrap_or(s.len());
+        s.get(start..).unwrap_or("")
+    }
     if max_bytes <= TIMEOUT_TRUNC_PREFIX.len() {
-        let mut start = combined.len().saturating_sub(max_bytes);
-        while start < combined.len() && !combined.is_char_boundary(start) {
-            start += 1;
-        }
-        return combined.get(start..).unwrap_or("").to_string();
+        return utf8_tail(&combined, max_bytes).to_string();
     }
     let keep = max_bytes - TIMEOUT_TRUNC_PREFIX.len();
-    let mut start = combined.len().saturating_sub(keep);
-    while start < combined.len() && !combined.is_char_boundary(start) {
-        start += 1;
-    }
-    format!(
-        "{TIMEOUT_TRUNC_PREFIX}{}",
-        combined.get(start..).unwrap_or("")
-    )
+    format!("{TIMEOUT_TRUNC_PREFIX}{}", utf8_tail(&combined, keep))
 }
 
 /// Formats `RunnerError::TimedOut` with an optional bounded partial output tail section.
@@ -2006,14 +2003,22 @@ mod tests {
         assert_eq!(format_partial_timeout_output(b"out", b"", 0), "");
 
         let multibyte = "é".repeat(40);
+        assert_eq!(
+            format_partial_timeout_output(multibyte.as_bytes(), b"", multibyte.len()),
+            multibyte
+        );
+
         let truncated = format_partial_timeout_output(multibyte.as_bytes(), b"", 32);
-        assert!(truncated.len() <= 32);
+        assert_eq!(truncated.len(), 32);
         assert!(truncated.starts_with(TIMEOUT_TRUNC_PREFIX));
         assert!(truncated.ends_with('é'));
 
+        let exact_prefix =
+            format_partial_timeout_output(multibyte.as_bytes(), b"", TIMEOUT_TRUNC_PREFIX.len());
+        assert_eq!(exact_prefix, "é".repeat(10));
+
         let tiny = format_partial_timeout_output(multibyte.as_bytes(), b"", 5);
-        assert!(tiny.len() <= 5);
-        assert!(tiny.ends_with('é'));
+        assert_eq!(tiny, "éé");
 
         assert_eq!(
             format_timeout_error("deny", 120_000, "  "),
