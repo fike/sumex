@@ -977,7 +977,7 @@ impl GitHubPoller {
                 PatchSubmission {
                     repo_id: mirror_path.to_string_lossy().to_string(),
                     base_commit: pr.head.sha.clone(),
-                    unified_diff,
+                    unified_diff: unified_diff.clone(),
                     extra_files: vec![],
                     actor,
                     target_steps: vec![],
@@ -1000,8 +1000,32 @@ impl GitHubPoller {
 
         match run_res {
             Ok(res) => {
-                // Build rich Markdown evidence (table + collapsible raw logs pulled from CAS)
-                let evidence_md = self.build_evidence_markdown(&res, pr.number).await;
+                let semantic_diff =
+                    if let Some(base) = pr.base.as_ref().filter(|b| !b.sha.trim().is_empty()) {
+                        let _ = self
+                            .ensure_commit_in_mirror(
+                                repo,
+                                &mirror_path,
+                                &base.sha,
+                                (!base.git_ref.is_empty()).then_some(base.git_ref.as_str()),
+                                token.as_deref(),
+                            )
+                            .await;
+                        super::git_mirror::compute_pr_semantic_ast_diff(
+                            &mirror_path,
+                            &base.sha,
+                            &pr.head.sha,
+                            &unified_diff,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+
+                // Build rich Markdown evidence (review synthesis + table + collapsible raw logs pulled from CAS)
+                let evidence_md = self
+                    .build_evidence_markdown_with_review(&res, pr.number, semantic_diff.as_ref())
+                    .await;
 
                 // Post/update a single PR evidence comment on GitHub (zero public URL required on the runner host!)
                 // and use its GitHub html_url as `target_url` so "Details" works on every Commit Status.
@@ -1034,8 +1058,14 @@ impl GitHubPoller {
                     )
                     .await;
 
-                self.report_policy_check(repo, &pr.head.sha, &res, evidence_url.as_deref())
-                    .await;
+                self.report_policy_check_with_review(
+                    repo,
+                    &pr.head.sha,
+                    &res,
+                    evidence_url.as_deref(),
+                    semantic_diff.as_ref(),
+                )
+                .await;
 
                 // Fallback per-step Commit Statuses when native per-step Check Runs were not posted
                 self.post_missing_step_commit_statuses(
