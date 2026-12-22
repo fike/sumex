@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 /// Maximum signed Cosign bundle size accepted back from the CLI (`2 MiB`).
 pub const MAX_PROVENANCE_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COSIGN_STDERR_BYTES: u64 = 65_536;
 /// Default Sigstore public RFC 3161 Timestamp Authority URL used on TSA failover.
 pub const DEFAULT_SIGSTORE_TSA_URL: &str = "https://timestamp.sigstore.dev/api/v1/timestamp";
 
@@ -249,7 +250,7 @@ async fn run_cosign_once(
     let mut cmd = Command::new(&cfg.cosign_bin);
     cmd.args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| {
@@ -258,30 +259,46 @@ async fn run_cosign_once(
             cfg.cosign_bin.display()
         )
     })?;
-    let mut stderr_pipe = child.stderr.take();
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining =
+                            (MAX_COSIGN_STDERR_BYTES as usize).saturating_sub(buf.len());
+                        if let Some(slice) = chunk.get(..n.min(remaining)) {
+                            buf.extend_from_slice(slice);
+                        }
+                    }
+                }
+            }
+        }
+        buf
+    });
     let status = match tokio::time::timeout(cfg.timeout, child.wait()).await {
         Ok(res) => res.context("failed awaiting cosign process")?,
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stderr_task.abort();
             bail!(
                 "cosign provenance signing timed out after {}ms",
                 cfg.timeout.as_millis()
             );
         }
     };
-    let mut stderr_buf = Vec::new();
-    if let Some(ref mut pipe) = stderr_pipe {
-        let mut limited = pipe.take(64 * 1024);
-        let _ = limited.read_to_end(&mut stderr_buf).await;
-    }
+    let stderr_buf = stderr_task.await.unwrap_or_default();
     let stderr_str = String::from_utf8_lossy(&stderr_buf).into_owned();
     Ok((status.success(), stderr_str))
 }
 
 fn read_and_validate_bundle(path: &Path) -> Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).context("stat cosign bundle output")?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.is_file() {
         bail!("cosign bundle output must be a regular non-symlink file");
     }
     if meta.len() > MAX_PROVENANCE_BUNDLE_BYTES as u64 {
@@ -607,9 +624,11 @@ open(args[args.index("--bundle") + 1], "w").write("[]")
         );
 
         let slow_bin = write_mock_cosign(dir.path(), "import time\ntime.sleep(5)\n");
-        let mut cfg_slow = cfg_ok;
-        cfg_slow.cosign_bin = slow_bin;
-        cfg_slow.timeout = Duration::from_millis(100);
+        let cfg_slow = ProvenanceSigningConfig {
+            cosign_bin: slow_bin,
+            timeout: Duration::from_millis(100),
+            ..cfg_ok.clone()
+        };
         assert!(
             sign_slsa_statement_with_cosign(&cfg_slow, b"{}")
                 .await
@@ -617,6 +636,25 @@ open(args[args.index("--bundle") + 1], "w").write("[]")
                 .to_string()
                 .contains("timed out")
         );
+
+        let noisy_bin = write_mock_cosign(
+            dir.path(),
+            "import sys\nsys.stderr.write('e' * 80000)\nsys.exit(1)\n",
+        );
+        let cfg_noisy = ProvenanceSigningConfig {
+            cosign_bin: noisy_bin,
+            ..cfg_ok
+        };
+        let (noisy_ok, noisy_err) = run_cosign_once(
+            &cfg_noisy,
+            &dir.path().join("s.json"),
+            &dir.path().join("b.json"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!noisy_ok);
+        assert_eq!(noisy_err.len(), MAX_COSIGN_STDERR_BYTES as usize);
     }
 
     #[test]

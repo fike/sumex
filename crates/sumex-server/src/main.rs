@@ -2732,6 +2732,14 @@ mod tests {
             sumex_server::provenance::ProvenanceSigningMode::CosignKeyless
         );
         assert_eq!(keyless_cfg.cosign_bin, PathBuf::from("/opt/bin/cosign"));
+        assert_eq!(
+            keyless_cfg.rekor_url.as_deref(),
+            Some("https://rekor.sigstore.dev")
+        );
+        assert_eq!(
+            keyless_cfg.tsa_url.as_deref(),
+            Some("https://timestamp.sigstore.dev/api/v1/timestamp")
+        );
         assert!(keyless_cfg.fail_closed);
 
         let key_missing =

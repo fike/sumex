@@ -4305,6 +4305,12 @@ export default definePipeline({
       outputs: ["out/cached.txt"],
       command: ["sh", "-c", "mkdir -p out && printf 'hello-cached' > out/cached.txt"]
     }),
+    step("emit-readonly", {
+      stage: "release",
+      cache_policy: "read_only",
+      inputs: [".sumex/pipeline.ts"],
+      command: ["sh", "-c", "echo ro"]
+    }),
     step("check", {
       stage: "pre_pr",
       inputs: [".sumex/pipeline.ts"],
@@ -4358,6 +4364,12 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(rel_res.state, "PASSED");
+        let ro_step_1 = rel_res
+            .steps
+            .iter()
+            .find(|s| s.step_id == "emit-readonly")
+            .unwrap();
+        assert_eq!(ro_step_1.cache_hit, "NONE");
         let bundle_hash = rel_res
             .provenance_bundle_cas_hash
             .clone()
@@ -4416,6 +4428,12 @@ export default definePipeline({
             .find(|s| s.step_id == "emit-cached")
             .unwrap();
         assert_eq!(cached_step.cache_hit, "EXACT_CAS");
+        let ro_step_2 = rel_res_cached
+            .steps
+            .iter()
+            .find(|s| s.step_id == "emit-readonly")
+            .unwrap();
+        assert_eq!(ro_step_2.cache_hit, "NONE");
         let slsa_cached_bytes = cas
             .get_blob(&rel_res_cached.provenance_cas_hash)
             .await
