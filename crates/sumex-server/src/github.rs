@@ -1902,6 +1902,8 @@ export default definePipeline({
                     worker_id: None,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
                 })
             }
         }

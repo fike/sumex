@@ -1532,6 +1532,8 @@ impl K8sSandboxPoolRunner {
             worker_id: Some(worker_label),
             l1_cache_hits: resp.l1_cache_hits,
             blobs_fetched: resp.blobs_fetched,
+            compile_cache_seed_outcome: None,
+            compile_cache_seed_ms: 0,
         })
     }
 

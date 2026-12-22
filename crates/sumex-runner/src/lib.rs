@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod cache_layout;
+mod cargo_seed;
 mod cargo_slots;
 mod env;
 mod fs_usage;
@@ -13,6 +14,11 @@ pub mod sandbox;
 pub mod services;
 
 pub use cache_layout::{ToolchainCacheLayout, merge_maven_opts};
+pub use cargo_seed::{
+    CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedOutcome, CargoTargetSeedReport,
+    SEEDED_MARKER_FILENAME, compute_rustc_toolchain_fingerprint,
+    detect_local_rustc_toolchain_fingerprint, publish_cargo_target_seed, resolve_confined_seed_dir,
+};
 pub use env::{
     ResolvedActionEnv, is_denied_allowlist_env_var, resolve_action_env, resolve_allowlisted_env,
 };
@@ -92,6 +98,8 @@ pub struct StepExecutionOutput {
     pub worker_id: Option<String>,
     pub l1_cache_hits: u64,
     pub blobs_fetched: u64,
+    pub compile_cache_seed_outcome: Option<String>,
+    pub compile_cache_seed_ms: u64,
 }
 
 #[async_trait]

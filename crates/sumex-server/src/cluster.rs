@@ -976,6 +976,8 @@ mod tests {
                 worker_id: Some("kata-mock".into()),
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
             })
         }
     }
@@ -3907,6 +3909,8 @@ mod tests {
                     worker_id: None,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
                 })
             }
         }
@@ -5551,6 +5555,8 @@ mod issue_112_k8s_token_tests {
                     worker_id: Some("pool-a-1".into()),
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
                 })
             }
         }
@@ -7904,6 +7910,8 @@ mod issue_112_k8s_token_tests {
                     worker_id: None,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
                 })
             }
         }

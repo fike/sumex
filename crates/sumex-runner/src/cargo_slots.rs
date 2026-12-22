@@ -66,6 +66,13 @@ pub(super) fn extract_project_identity(dir: &Path, out: &mut Vec<u8>) {
     }
 }
 
+pub(super) fn derive_repo_scope_for_id(repo_id: &str) -> String {
+    format!(
+        "repo-{:032x}",
+        fnv1a_128_parts(&[b"repo_id:", repo_id.as_bytes()])
+    )
+}
+
 pub(super) fn derive_cargo_repo_scope(
     workspace_root: &Path,
     workdir: &Path,
@@ -73,10 +80,7 @@ pub(super) fn derive_cargo_repo_scope(
 ) -> String {
     let repo_id = ctx.repo_id.trim();
     if !repo_id.is_empty() {
-        return format!(
-            "repo-{:032x}",
-            fnv1a_128_parts(&[b"repo_id:", repo_id.as_bytes()])
-        );
+        return derive_repo_scope_for_id(repo_id);
     }
     let mut identity = Vec::new();
     extract_project_identity(workspace_root, &mut identity);
