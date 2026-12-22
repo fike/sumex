@@ -223,14 +223,20 @@ impl PolicyEngine {
             }
         }
 
-        // 2. Trust separation: `.sumex/` modifications by agents (case-insensitive for APFS/NTFS)
+        // 2. Trust separation: `.sumex/` modifications escalate unconditionally (case-insensitive
+        // for APFS/NTFS) so spoofed `actor.kind = HUMAN` submissions cannot bypass review.
         let touched_pipeline = signals.all_touched_paths.iter().any(|p| {
             p.eq_ignore_ascii_case(".sumex")
                 || p.get(..7)
                     .is_some_and(|pref| pref.eq_ignore_ascii_case(".sumex/"))
         });
-        if touched_pipeline && is_agent && self.block_pipeline_edits_by_agent {
-            push_violation(&mut violations, "PIPELINE_MODIFIED_BY_AGENT");
+        if touched_pipeline && self.block_pipeline_edits_by_agent {
+            let code = if is_agent {
+                "PIPELINE_MODIFIED_BY_AGENT"
+            } else {
+                "PIPELINE_MODIFIED"
+            };
+            push_violation(&mut violations, code);
             risk_level = RiskLevel::High;
             if decision != PolicyDecision::Block {
                 decision = PolicyDecision::HumanReviewRequired;
@@ -302,8 +308,13 @@ impl PolicyEngine {
             .count();
 
         let base_score = (signals.all_touched_paths.len() as f64 / 20.0).min(0.6);
-        let sensitive_score = (sensitive_hits as f64 * 0.25).min(0.4);
-        let blast_radius_score = ((base_score + sensitive_score) * 1000.0).round() / 1000.0;
+        let sensitive_score = if sensitive_hits > 0 {
+            (0.5 + (sensitive_hits.saturating_sub(1) as f64 * 0.15)).min(0.8)
+        } else {
+            0.0
+        };
+        let blast_radius_score =
+            ((base_score + sensitive_score).min(1.0) * 1000.0).round() / 1000.0;
 
         if blast_radius_score >= 0.5 && decision == PolicyDecision::AutoMerge {
             risk_level = RiskLevel::Medium;
@@ -572,22 +583,77 @@ mod tests {
         );
         assert_eq!(spec_eval.decision, PolicyDecision::AutoMerge);
 
-        // 1 sensitive path -> exact score = 1/20 (0.05) + 0.25 = 0.30
+        // 1 sensitive path -> 1/20 (0.05) + 0.50 = 0.55 -> escalates to Medium / HumanReviewRequired
         let one_sensitive = tdd_engine.evaluate_patch(true, &["auth/login.rs".into()], "", &[]);
-        assert!((one_sensitive.blast_radius_score - 0.3).abs() < 1e-6);
-        assert_eq!(one_sensitive.risk_level, RiskLevel::Low);
-        assert_eq!(one_sensitive.decision, PolicyDecision::AutoMerge);
+        assert!((one_sensitive.blast_radius_score - 0.55).abs() < 1e-6);
+        assert_eq!(one_sensitive.risk_level, RiskLevel::Medium);
+        assert_eq!(one_sensitive.decision, PolicyDecision::HumanReviewRequired);
 
-        // 2 sensitive paths -> 2/20 (0.10) + 0.40 = 0.50 -> escalates to Medium / HumanReviewRequired
+        // 2 sensitive paths -> 2/20 (0.10) + 0.65 = 0.75 -> escalates to Medium / HumanReviewRequired
         let two_sensitive = tdd_engine.evaluate_patch(
             true,
             &["auth/login.rs".into(), "security/keys.rs".into()],
             "",
             &[],
         );
-        assert!((two_sensitive.blast_radius_score - 0.5).abs() < 1e-6);
+        assert!((two_sensitive.blast_radius_score - 0.75).abs() < 1e-6);
         assert_eq!(two_sensitive.risk_level, RiskLevel::Medium);
         assert_eq!(two_sensitive.decision, PolicyDecision::HumanReviewRequired);
+
+        // 3 sensitive paths -> 3/20 (0.15) + 0.80 = 0.95; 6 sensitive -> clamped to 1.00
+        let three_sensitive = tdd_engine.evaluate_patch(
+            false,
+            &["auth/a.rs".into(), "auth/b.rs".into(), "auth/c.rs".into()],
+            "",
+            &[],
+        );
+        assert!((three_sensitive.blast_radius_score - 0.95).abs() < 1e-6);
+        let six_sensitive = tdd_engine.evaluate_patch(
+            false,
+            &[
+                "auth/a.rs".into(),
+                "auth/b.rs".into(),
+                "auth/c.rs".into(),
+                "auth/d.rs".into(),
+                "auth/e.rs".into(),
+                "auth/f.rs".into(),
+            ],
+            "",
+            &[],
+        );
+        assert!((six_sensitive.blast_radius_score - 1.0).abs() < 1e-6);
+        let four_sensitive = tdd_engine.evaluate_patch(
+            false,
+            &[
+                "auth/a.rs".into(),
+                "auth/b.rs".into(),
+                "auth/c.rs".into(),
+                "auth/d.rs".into(),
+            ],
+            "",
+            &[],
+        );
+        assert!((four_sensitive.blast_radius_score - 1.0).abs() < 1e-6);
+        let zero_sensitive = tdd_engine.evaluate_patch(false, &["src/main.rs".into()], "", &[]);
+        assert!((zero_sensitive.blast_radius_score - 0.05).abs() < 1e-6);
+        assert_eq!(zero_sensitive.risk_level, RiskLevel::Low);
+        assert_eq!(zero_sensitive.decision, PolicyDecision::AutoMerge);
+
+        // Unconditional `.sumex/` trust separation even when actor is marked HUMAN.
+        let human_pipeline =
+            tdd_engine.evaluate_patch(false, &[".sumex/pipeline.ts".into()], "", &[]);
+        assert_eq!(human_pipeline.risk_level, RiskLevel::High);
+        assert_eq!(human_pipeline.decision, PolicyDecision::HumanReviewRequired);
+        assert!(
+            human_pipeline
+                .violations
+                .contains(&"PIPELINE_MODIFIED".to_string())
+        );
+        assert!(
+            !human_pipeline
+                .violations
+                .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
+        );
     }
 
     #[test]
@@ -685,7 +751,7 @@ mod tests {
                 PolicyFileDelta::upsert("security//keys.rs", b"pub fn b() {}\n"),
             ],
         );
-        assert!((eval_blast.blast_radius_score - 0.5).abs() < 1e-6);
+        assert!((eval_blast.blast_radius_score - 0.75).abs() < 1e-6);
         assert_eq!(eval_blast.risk_level, RiskLevel::Medium);
         assert_eq!(eval_blast.decision, PolicyDecision::HumanReviewRequired);
 
@@ -933,10 +999,10 @@ mod tests {
             "",
             &[],
         );
-        // 2 paths (0.10) + 2 sensitive hits capped at 0.40 = 0.50
+        // 2 paths (0.10) + 2 sensitive hits (0.65) = 0.75
         assert!(
-            (nested_cargo.blast_radius_score - 0.5).abs() < 1e-6,
-            "expected 0.5, got {}",
+            (nested_cargo.blast_radius_score - 0.75).abs() < 1e-6,
+            "expected 0.75, got {}",
             nested_cargo.blast_radius_score
         );
 
@@ -965,7 +1031,7 @@ mod tests {
         };
         let eval_dir_no_slash =
             dir_no_slash.evaluate_patch(false, &["auth/login.rs".into()], "", &[]);
-        assert!((eval_dir_no_slash.blast_radius_score - 0.3).abs() < 1e-6);
+        assert!((eval_dir_no_slash.blast_radius_score - 0.55).abs() < 1e-6);
 
         // 3. C-quoted diff path + arbitrary `-p1` prefixes + copy to + timestamp
         let diff_cquote = concat!(
@@ -3178,8 +3244,8 @@ mod tests {
         ] {
             let ev = engine.evaluate_patch(false, &[manifest.into()], "", &[]);
             assert!(
-                (ev.blast_radius_score - 0.3).abs() < 1e-6,
-                "expected 0.3 blast radius for {manifest}, got {}",
+                (ev.blast_radius_score - 0.55).abs() < 1e-6,
+                "expected 0.55 blast radius for {manifest}, got {}",
                 ev.blast_radius_score
             );
         }
