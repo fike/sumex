@@ -6662,6 +6662,8 @@ mod issue_112_k8s_token_tests {
             hits: Arc<AtomicU64>,
             draining: bool,
             fail_unavailable: bool,
+            seed_outcome: &'static str,
+            seed_ms: u64,
         }
 
         #[tonic::async_trait]
@@ -6701,13 +6703,18 @@ mod issue_112_k8s_token_tests {
                     blobs_fetched: 0,
                     output_files: vec![],
                     output_blobs: vec![],
-                    compile_cache_seed_outcome: String::new(),
-                    compile_cache_seed_ms: 0,
+                    compile_cache_seed_outcome: self.seed_outcome.into(),
+                    compile_cache_seed_ms: self.seed_ms,
                 }))
             }
         }
 
-        async fn spawn_worker(draining: bool, fail_unavailable: bool) -> (String, Arc<AtomicU64>) {
+        async fn spawn_worker_with_seed(
+            draining: bool,
+            fail_unavailable: bool,
+            seed_outcome: &'static str,
+            seed_ms: u64,
+        ) -> (String, Arc<AtomicU64>) {
             let hits = Arc::new(AtomicU64::new(0));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -6715,6 +6722,8 @@ mod issue_112_k8s_token_tests {
                 hits: hits.clone(),
                 draining,
                 fail_unavailable,
+                seed_outcome,
+                seed_ms,
             };
             tokio::spawn(async move {
                 let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -6724,6 +6733,10 @@ mod issue_112_k8s_token_tests {
                     .await;
             });
             (format!("http://{addr}"), hits)
+        }
+
+        async fn spawn_worker(draining: bool, fail_unavailable: bool) -> (String, Arc<AtomicU64>) {
+            spawn_worker_with_seed(draining, fail_unavailable, "", 0).await
         }
 
         fn pick_repo_routing_first(first_id: &str, second_id: &str) -> String {
@@ -6827,8 +6840,38 @@ mod issue_112_k8s_token_tests {
             .await
             .unwrap();
         assert_eq!(out_drain.exit_code, 0);
+        assert!(out_drain.compile_cache_seed_outcome.is_none());
+        assert_eq!(out_drain.compile_cache_seed_ms, 0);
         assert_eq!(hits_drain.load(Ordering::SeqCst), 1);
         assert!(hits_ok.load(Ordering::SeqCst) >= 1);
+
+        // 2b. Non-empty compile_cache_seed_outcome propagates through RemoteWorkerPoolRunner.
+        let (ep_seed, _) = spawn_worker_with_seed(false, false, "hit_copy", 9).await;
+        let reg_seed = Arc::new(WorkerRegistry::new(
+            CasStore::open(dir.path().join("cas_seed")).await.unwrap(),
+            30_000,
+        ));
+        reg_seed.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-seed".into(),
+            endpoint: ep_seed,
+            pool: "seed-pool".into(),
+            backend: "mock".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "s1".into(),
+        });
+        let runner_seed = RemoteWorkerPoolRunner::new(reg_seed, "seed-pool", "http://127.0.0.1:1")
+            .with_no_worker_timeout(Duration::from_millis(500));
+        let out_seed = runner_seed
+            .execute_step_with_context(&ws, &post_step, &StepDispatchContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            out_seed.compile_cache_seed_outcome.as_deref(),
+            Some("hit_copy")
+        );
+        assert_eq!(out_seed.compile_cache_seed_ms, 9);
 
         // 3. PrePr step continues to fail over on post-dispatch Unavailable.
         let (ep_fail2, hits_fail2) = spawn_worker(false, true).await;

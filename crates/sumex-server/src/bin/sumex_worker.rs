@@ -997,7 +997,7 @@ fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
 
 fn resolve_cargo_target_seed_config_with_fp(
     args: &Args,
-    detected_fp: Option<String>,
+    detect_fp: impl FnOnce() -> Option<String>,
 ) -> Result<Option<CargoTargetSeedConfig>> {
     let Some(seed_root) = args.cargo_target_seed_dir.clone() else {
         return Ok(None);
@@ -1016,7 +1016,7 @@ fn resolve_cargo_target_seed_config_with_fp(
         );
         return Ok(None);
     }
-    let Some(toolchain_fingerprint) = detected_fp else {
+    let Some(toolchain_fingerprint) = detect_fp() else {
         warn!(
             seed_root = %seed_root.display(),
             "--cargo-target-seed-dir ignored because local rustc toolchain fingerprint could not be detected"
@@ -1034,19 +1034,7 @@ fn resolve_cargo_target_seed_config_with_fp(
 }
 
 fn resolve_cargo_target_seed_config(args: &Args) -> Result<Option<CargoTargetSeedConfig>> {
-    if args.cargo_target_seed_dir.is_none() {
-        return Ok(None);
-    }
-    let mode_check = CargoTargetSeedMode::parse_str(&args.cargo_target_seed_mode);
-    if mode_check.is_none() {
-        return resolve_cargo_target_seed_config_with_fp(args, None);
-    }
-    let fp = if args.share_cargo_target && !args.no_toolchain_cache {
-        detect_local_rustc_toolchain_fingerprint()
-    } else {
-        None
-    };
-    resolve_cargo_target_seed_config_with_fp(args, fp)
+    resolve_cargo_target_seed_config_with_fp(args, detect_local_rustc_toolchain_fingerprint)
 }
 
 fn resolve_cargo_target_gc_config(args: &Args) -> Option<(PathBuf, u64, Duration, Duration)> {
@@ -2347,10 +2335,25 @@ mod tests {
             Args::try_parse_from(["sumex-worker", "--cargo-target-seed-dir", "/var/cache/seed"])
                 .expect("parse args without share");
         assert!(
-            resolve_cargo_target_seed_config_with_fp(
-                &no_share,
-                Some("rustc-0123456789abcdef".into())
-            )
+            resolve_cargo_target_seed_config_with_fp(&no_share, || {
+                panic!("must not probe rustc when --share-cargo-target is false")
+            })
+            .unwrap()
+            .is_none()
+        );
+
+        let no_tc = Args::try_parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--no-toolchain-cache",
+            "--cargo-target-seed-dir",
+            "/var/cache/seed",
+        ])
+        .expect("parse args with --no-toolchain-cache");
+        assert!(
+            resolve_cargo_target_seed_config_with_fp(&no_tc, || {
+                panic!("must not probe rustc when --no-toolchain-cache is set")
+            })
             .unwrap()
             .is_none()
         );
@@ -2363,7 +2366,7 @@ mod tests {
         ])
         .expect("parse args without fp");
         assert!(
-            resolve_cargo_target_seed_config_with_fp(&no_fp, None)
+            resolve_cargo_target_seed_config_with_fp(&no_fp, || None)
                 .unwrap()
                 .is_none()
         );
@@ -2379,13 +2382,19 @@ mod tests {
             "512",
         ])
         .expect("valid seed args");
-        let cfg =
-            resolve_cargo_target_seed_config_with_fp(&valid, Some("rustc-0123456789abcdef".into()))
-                .unwrap()
-                .expect("seed config expected");
+        let cfg = resolve_cargo_target_seed_config_with_fp(&valid, || {
+            Some("rustc-0123456789abcdef".into())
+        })
+        .unwrap()
+        .expect("seed config expected");
         assert_eq!(cfg.seed_root, PathBuf::from("/var/cache/seed"));
         assert_eq!(cfg.mode, CargoTargetSeedMode::OverlayOnly);
         assert_eq!(cfg.max_copy_bytes, 512 * 1024 * 1024);
         assert_eq!(cfg.toolchain_fingerprint, "rustc-0123456789abcdef");
+
+        let live_cfg = resolve_cargo_target_seed_config(&valid)
+            .unwrap()
+            .expect("live rustc seed config expected");
+        assert!(live_cfg.toolchain_fingerprint.starts_with("rustc-"));
     }
 }
