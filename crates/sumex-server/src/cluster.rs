@@ -7591,6 +7591,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&exact_step).unwrap(),
                 unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES],
                 has_unified_diff: false,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7619,6 +7620,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&step).unwrap(),
                 unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES + 1],
                 has_unified_diff: true,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7636,6 +7638,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&step).unwrap(),
                 unified_diff: vec![0xff, 0xfe],
                 has_unified_diff: true,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7825,6 +7828,7 @@ mod issue_112_k8s_token_tests {
                 step_spec_json: serde_json::to_string(&slow_step).unwrap(),
                 unified_diff: vec![],
                 has_unified_diff: false,
+                repo_id: String::new(),
             }),
         )
         .await
@@ -7861,6 +7865,124 @@ mod issue_112_k8s_token_tests {
         assert!(remote_msg.contains("sleep-step"));
         assert!(remote_msg.contains("timed out after"));
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_245_propagates_run_id_and_repo_id_through_worker_service() {
+        use std::sync::Mutex as StdMutex;
+        type CapturedCtx = Option<(Option<String>, String)>;
+        struct CaptureCtxRunner {
+            seen: Arc<StdMutex<CapturedCtx>>,
+        }
+        #[async_trait]
+        impl SandboxRunner for CaptureCtxRunner {
+            fn backend_name(&self) -> &'static str {
+                "capture_ctx"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                panic!("worker_service must always call execute_step_with_context")
+            }
+            async fn execute_step_with_context(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+                ctx: &StepDispatchContext,
+            ) -> Result<StepExecutionOutput, RunnerError> {
+                *self.seen.lock().unwrap() = Some((ctx.run_id.clone(), ctx.repo_id.clone()));
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "capture_ctx".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                })
+            }
+        }
+
+        let seen = Arc::new(StdMutex::new(None));
+        let tmp = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(tmp.path().join("l1")).unwrap());
+        let node = Arc::new(WorkerNodeServiceImpl::new(
+            "w-ctx".into(),
+            Arc::new(CaptureCtxRunner { seen: seen.clone() }),
+            l1,
+            1,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(node),
+                )
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let ep = format!("http://{addr}");
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-ctx".into(),
+            endpoint: ep,
+            pool: "warm".into(),
+            backend: "capture_ctx".into(),
+            max_slots: 1,
+            capacity_vcpus: 1,
+            capacity_memory_mb: 512,
+            boot_nonce: "n-ctx".into(),
+        });
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", "http://127.0.0.1:1");
+        let ws = tempfile::tempdir().unwrap();
+        let step = StepSpec {
+            id: "ctx-step".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+        runner
+            .execute_step_with_context(
+                ws.path(),
+                &step,
+                &StepDispatchContext {
+                    run_id: Some("run_01TESTCTX".into()),
+                    repo_id: "fike/ibitus-os".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            Some((Some("run_01TESTCTX".into()), "fike/ibitus-os".into()))
+        );
         srv.abort();
     }
 }

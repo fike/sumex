@@ -1604,6 +1604,7 @@ impl SumexEngine {
                 let tx_c = tx.clone();
                 let observer_c = observer.clone();
                 let dispatch_ctx = StepDispatchContext {
+                    run_id: Some(run_id.clone()),
                     repo_id: sub.repo_id.clone(),
                     risk_level: policy_risk_level.clone(),
                     file_hashes: file_index.files().clone(),

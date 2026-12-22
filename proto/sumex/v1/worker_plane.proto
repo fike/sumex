@@ -109,6 +109,7 @@ message ExecuteRemoteStepRequest {
   string step_spec_json = 5;
   bytes unified_diff = 6;
   bool has_unified_diff = 7;
+  string repo_id = 8;
 }
 
 message ExecuteRemoteStepResponse {
