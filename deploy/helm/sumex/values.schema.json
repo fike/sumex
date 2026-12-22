@@ -297,6 +297,8 @@
             { "type": "null" }
           ]
         },
+        "runScopedLeases": { "type": "boolean" },
+        "shareCargoTarget": { "type": "boolean" },
         "runtimeClassName": { "type": "string", "minLength": 1 },
         "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "claimTimeoutSecs": { "type": "integer", "minimum": 1 },
