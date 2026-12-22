@@ -619,6 +619,7 @@ mod tests {
                 distiller: sumex_core::DistillerKind::Auto,
                 isolation: sumex_core::IsolationTier::Auto,
                 concurrency_group: None,
+                services: vec![],
             };
             let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
             assert!(
@@ -651,6 +652,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         let s_empty = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
         assert!(s_empty.contains("cd -- '.' || exit 1"));
@@ -689,6 +691,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         let script = build_guest_script("dGVzdA==", &step, &m1).unwrap();
         assert!(!script.contains("__SUMEX_OUT__\n"));
@@ -1121,6 +1124,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         let markers = FramingMarkers::random();
         let script_no_outs = build_guest_script("", &step, &markers).unwrap();
@@ -1256,6 +1260,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         step.env.insert("SAFE_VAR".into(), "it's ok".into());
         step.env.insert("custom-key".into(), "v1".into());
@@ -1485,6 +1490,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         step.env.insert("PATH".into(), "/tmp/ws/bin".into());
         step.env.insert("HOME".into(), "/evil".into());

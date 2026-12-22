@@ -1453,6 +1453,7 @@ impl SumexEngine {
                     isolation: step.isolation.as_str(),
                     runner_backend: self.runner.backend_name(),
                     platform: &action_platform,
+                    services: &step.services,
                 };
                 let action_key =
                     file_index

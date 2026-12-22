@@ -28,8 +28,10 @@ pub use cas::{
 };
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,
-    IsolationTier, MAX_CONCURRENCY_GROUP_LEN, MAX_CONCURRENCY_LIMIT, MIN_CONCURRENCY_LIMIT,
-    ResourceLimits, ScheduleSpec, Stage, StepSpec, validate_concurrency_group_name,
+    IsolationTier, MAX_CONCURRENCY_GROUP_LEN, MAX_CONCURRENCY_LIMIT,
+    MAX_SERVICE_STARTUP_TIMEOUT_MS, MAX_SERVICES_PER_STEP, MIN_CONCURRENCY_LIMIT,
+    MIN_SERVICE_STARTUP_TIMEOUT_MS, ResourceLimits, ScheduleSpec, ServiceBranchHook, ServiceKind,
+    ServiceSpec, Stage, StepSpec, normalize_service_env_prefix, validate_concurrency_group_name,
 };
 pub use merge_queue::{
     MergeOutcomeReport, PatchStackPlan, QueueItemStatus, QueuedPatch, SpeculativeBatch,

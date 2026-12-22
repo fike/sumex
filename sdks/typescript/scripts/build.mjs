@@ -80,6 +80,192 @@ function validateConcurrencyLimits(limits) {
   }
 }
 
+function isSafeRelPath(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.includes("\\0")) {
+    return false;
+  }
+  if (raw.startsWith("/") || raw.startsWith("\\\\") || /^[A-Za-z]:/.test(raw)) {
+    return false;
+  }
+  return !raw.split(/[/\\\\]/).some((seg) => seg === "..");
+}
+
+function isValidNeonApiUrl(raw) {
+  if (/[\\s\\u0000-\\u001f\\u007f]/.test(raw)) {
+    return false;
+  }
+  let isHttps = false;
+  let rest = "";
+  if (raw.startsWith("https://")) {
+    isHttps = true;
+    rest = raw.slice(8);
+  } else if (raw.startsWith("http://")) {
+    rest = raw.slice(7);
+  } else {
+    return false;
+  }
+  const authority = rest.split(/[/?#]/, 1)[0] || "";
+  if (authority.length === 0 || authority.includes("@")) {
+    return false;
+  }
+  let host = "";
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx === -1) {
+      return false;
+    }
+    const tail = authority.slice(closeIdx + 1);
+    if (tail.length > 0 && !tail.startsWith(":")) {
+      return false;
+    }
+    host = authority.slice(1, closeIdx);
+  } else {
+    host = authority.split(":", 1)[0] || "";
+  }
+  if (isHttps) {
+    return host.length > 0;
+  }
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function isValidRfc1123Label(raw) {
+  return (
+    typeof raw === "string" &&
+    raw.length >= 1 &&
+    raw.length <= 63 &&
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(raw)
+  );
+}
+
+function isValidK8sStorageSize(raw) {
+  const m = /^([0-9]+)(Ki|Mi|Gi|Ti|K|M|G|T)?$/.exec(raw);
+  return m !== null && /[1-9]/.test(m[1]);
+}
+
+function validateServiceBranchHook(stepId, name, hook) {
+  if (hook === null || typeof hook !== "object" || Array.isArray(hook)) {
+    throw new Error("step '" + stepId + "' service '" + name + "' branch_hook must be an object");
+  }
+  if (hook.provider === "neon") {
+    if (typeof hook.project_id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(hook.project_id)) {
+      throw new Error("step '" + stepId + "' service '" + name + "' neon project_id is invalid");
+    }
+    if (
+      hook.parent_branch_id !== undefined &&
+      (typeof hook.parent_branch_id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(hook.parent_branch_id))
+    ) {
+      throw new Error("step '" + stepId + "' service '" + name + "' neon parent_branch_id is invalid");
+    }
+    if (
+      hook.api_base_url !== undefined &&
+      (typeof hook.api_base_url !== "string" || !isValidNeonApiUrl(hook.api_base_url))
+    ) {
+      throw new Error("step '" + stepId + "' service '" + name + "' neon api_base_url must be https:// or loopback http:// without userinfo");
+    }
+    return;
+  }
+  if (hook.provider === "k8s_volume_snapshot") {
+    if (!isValidRfc1123Label(hook.snapshot_class)) {
+      throw new Error("step '" + stepId + "' service '" + name + "' snapshot_class must be a valid RFC 1123 DNS label");
+    }
+    if (!isValidRfc1123Label(hook.source_snapshot)) {
+      throw new Error("step '" + stepId + "' service '" + name + "' source_snapshot must be a valid RFC 1123 DNS label");
+    }
+    if (hook.namespace !== undefined && !isValidRfc1123Label(hook.namespace)) {
+      throw new Error("step '" + stepId + "' service '" + name + "' namespace must be a valid RFC 1123 DNS label");
+    }
+    if (
+      hook.storage_size !== undefined &&
+      (typeof hook.storage_size !== "string" || !isValidK8sStorageSize(hook.storage_size))
+    ) {
+      throw new Error("step '" + stepId + "' service '" + name + "' storage_size must be a positive Kubernetes quantity");
+    }
+    return;
+  }
+  throw new Error("step '" + stepId + "' service '" + name + "' has unknown branch_hook provider");
+}
+
+function validateServices(stepId, services) {
+  if (services === undefined) {
+    return;
+  }
+  if (!Array.isArray(services)) {
+    throw new Error("step '" + stepId + "' services must be an array");
+  }
+  if (services.length > 8) {
+    throw new Error("step '" + stepId + "' defines " + services.length + " services, exceeding maximum 8");
+  }
+  const seen = new Set();
+  for (const svc of services) {
+    if (svc === null || typeof svc !== "object" || Array.isArray(svc)) {
+      throw new Error("step '" + stepId + "' service entry must be an object");
+    }
+    const name = svc.name;
+    if (
+      typeof name !== "string" ||
+      name.trim().length === 0 ||
+      name.length > 128 ||
+      name.startsWith("-") ||
+      name.startsWith(".") ||
+      !/^[A-Za-z0-9._:-]+$/.test(name) ||
+      !/[A-Za-z0-9]/.test(name)
+    ) {
+      throw new Error("step '" + stepId + "' has invalid service name");
+    }
+    if (seen.has(name)) {
+      throw new Error("step '" + stepId + "' defines duplicate service name '" + name + "'");
+    }
+    seen.add(name);
+    if (svc.kind !== "molock" && svc.kind !== "postgres" && svc.kind !== "redis") {
+      throw new Error("step '" + stepId + "' service '" + name + "' has invalid kind");
+    }
+    if (svc.command !== undefined) {
+      if (!Array.isArray(svc.command)) {
+        throw new Error("step '" + stepId + "' service '" + name + "' command must be an array of strings");
+      }
+      if (svc.command.length > 0) {
+        validateArgv(stepId, svc.command, "service '" + name + "' command");
+      }
+    }
+    if (svc.config_path !== undefined && !isSafeRelPath(svc.config_path)) {
+      throw new Error("step '" + stepId + "' service '" + name + "' config_path must be a safe workspace-relative path");
+    }
+    if (svc.snapshot_dir !== undefined && !isSafeRelPath(svc.snapshot_dir)) {
+      throw new Error("step '" + stepId + "' service '" + name + "' snapshot_dir must be a safe workspace-relative path");
+    }
+    if (svc.readiness_path !== undefined) {
+      const rp = svc.readiness_path;
+      if (
+        typeof rp !== "string" ||
+        !rp.startsWith("/") ||
+        /[\\s\\u0000-\\u001f\\u007f\\\\]/.test(rp) ||
+        rp.split("/").some((seg) => seg === "..")
+      ) {
+        throw new Error("step '" + stepId + "' service '" + name + "' has invalid readiness_path");
+      }
+    }
+    if (svc.startup_timeout_ms !== undefined) {
+      const t = svc.startup_timeout_ms;
+      if (typeof t !== "number" || !Number.isInteger(t) || t < 100 || t > 120000) {
+        throw new Error("step '" + stepId + "' service '" + name + "' startup_timeout_ms must be between 100 and 120000");
+      }
+    }
+    validateStaticEnv(stepId, svc.env);
+    if (svc.session_isolation !== undefined && typeof svc.session_isolation !== "boolean") {
+      throw new Error("step '" + stepId + "' service '" + name + "' session_isolation must be a boolean");
+    }
+    if (svc.verify_requests !== undefined && typeof svc.verify_requests !== "boolean") {
+      throw new Error("step '" + stepId + "' service '" + name + "' verify_requests must be a boolean");
+    }
+    if (svc.kind !== "molock" && (svc.session_isolation === true || svc.verify_requests === true)) {
+      throw new Error("step '" + stepId + "' service '" + name + "' session_isolation and verify_requests are only supported for molock services");
+    }
+    if (svc.branch_hook !== undefined) {
+      validateServiceBranchHook(stepId, name, svc.branch_hook);
+    }
+  }
+}
+
 function validateStepConfig(stepId, config) {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error("step '" + stepId + "' config must be an object");
@@ -110,6 +296,7 @@ function validateStepConfig(stepId, config) {
   if (config.concurrency_group !== undefined) {
     validateConcurrencyGroupName("step '" + stepId + "' concurrency_group", config.concurrency_group);
   }
+  validateServices(stepId, config.services);
 }
 `;
 
@@ -176,6 +363,38 @@ export type Stage = "pre_pr" | "post_merge" | "post_pr" | "release" | "scheduled
 export type CachePolicy = "read_write" | "read_only" | "disabled";
 export type DistillerKind = "auto" | "cargo" | "tsc" | "jest" | "vitest" | "pytest" | "go" | "junit" | "maven" | "gradle" | "javac" | "sarif" | "generic";
 export type IsolationTier = "auto" | "warm" | "ephemeral_vm";
+export type ServiceKind = "molock" | "postgres" | "redis";
+
+export interface NeonBranchHook {
+  provider: "neon";
+  project_id: string;
+  parent_branch_id?: string;
+  api_base_url?: string;
+}
+
+export interface K8sVolumeSnapshotHook {
+  provider: "k8s_volume_snapshot";
+  snapshot_class: string;
+  source_snapshot: string;
+  namespace?: string;
+  storage_size?: string;
+}
+
+export type ServiceBranchHook = NeonBranchHook | K8sVolumeSnapshotHook;
+
+export interface ServiceSpec {
+  name: string;
+  kind: ServiceKind;
+  command?: string[];
+  config_path?: string;
+  snapshot_dir?: string;
+  readiness_path?: string;
+  startup_timeout_ms?: number;
+  env?: Record<string, string>;
+  session_isolation?: boolean;
+  verify_requests?: boolean;
+  branch_hook?: ServiceBranchHook;
+}
 
 export interface ScheduleSpec {
   cron?: string;
@@ -217,6 +436,7 @@ export interface StepInput {
   distiller?: DistillerKind;
   isolation?: IsolationTier;
   concurrency_group?: string;
+  services?: ServiceSpec[];
 }
 
 export interface StepSpec extends StepInput {
