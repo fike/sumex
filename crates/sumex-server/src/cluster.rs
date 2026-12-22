@@ -6701,6 +6701,8 @@ mod issue_112_k8s_token_tests {
                     blobs_fetched: 0,
                     output_files: vec![],
                     output_blobs: vec![],
+                    compile_cache_seed_outcome: String::new(),
+                    compile_cache_seed_ms: 0,
                 }))
             }
         }
@@ -8105,6 +8107,8 @@ mod issue_112_k8s_token_tests {
                     blobs_fetched: 0,
                     output_files: vec![],
                     output_blobs: vec![],
+                    compile_cache_seed_outcome: "hit_overlay".into(),
+                    compile_cache_seed_ms: 17,
                 }))
             }
         }
@@ -8228,6 +8232,17 @@ mod issue_112_k8s_token_tests {
             seen_run_ids.lock().unwrap().last().map(String::as_str),
             Some("run_lease_1")
         );
+        assert_eq!(
+            out1.compile_cache_seed_outcome.as_deref(),
+            Some("hit_overlay")
+        );
+        assert_eq!(out1.compile_cache_seed_ms, 17);
+        let prom_after_s1 = metrics.render_prometheus(&sumex_core::FinOpsSummary::default());
+        assert!(
+            prom_after_s1
+                .contains(r#"sumex_pool_b_compile_cache_seed_total{outcome="hit_overlay"} 1"#)
+        );
+        assert!(prom_after_s1.contains("sumex_pool_b_compile_cache_seed_ms_sum 17"));
         let out2 = runner
             .execute_step_with_context(
                 ws.path(),

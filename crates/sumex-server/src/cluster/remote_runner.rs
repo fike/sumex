@@ -442,6 +442,9 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             &resp.output_blobs,
         )?;
 
+        let compile_cache_seed_outcome = (!resp.compile_cache_seed_outcome.is_empty())
+            .then_some(resp.compile_cache_seed_outcome);
+
         Ok(StepExecutionOutput {
             exit_code: resp.exit_code,
             stdout: resp.stdout,
@@ -452,8 +455,8 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             worker_id: Some(resp.worker_id),
             l1_cache_hits: resp.l1_cache_hits,
             blobs_fetched: resp.blobs_fetched,
-            compile_cache_seed_outcome: None,
-            compile_cache_seed_ms: 0,
+            compile_cache_seed_outcome,
+            compile_cache_seed_ms: resp.compile_cache_seed_ms,
         })
     }
 }

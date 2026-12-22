@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use sumex_runner::{
-    FirecrackerConfig, FirecrackerRunner, KernelIsolationMode, KernelSandboxConfig,
-    LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner, ToolchainCacheLayout,
+    CargoTargetSeedConfig, CargoTargetSeedMode, FirecrackerConfig, FirecrackerRunner,
+    KernelIsolationMode, KernelSandboxConfig, LocalIsolatedRunner, OverlayIsolatedRunner,
+    SandboxRunner, ToolchainCacheLayout, detect_local_rustc_toolchain_fingerprint,
     probe_kernel_capabilities,
 };
 use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
@@ -133,6 +134,26 @@ struct Args {
     /// Opt-in: share CARGO_TARGET_DIR across steps executed by this worker
     #[arg(long, env = "SUMEX_WORKER_SHARE_CARGO_TARGET", default_value_t = false)]
     share_cargo_target: bool,
+
+    /// Optional read-only base CARGO_TARGET_DIR seed root directory (scoped by repo and rustc fingerprint)
+    #[arg(long, env = "SUMEX_WORKER_CARGO_TARGET_SEED_DIR")]
+    cargo_target_seed_dir: Option<PathBuf>,
+
+    /// Strategy for staging read-only CARGO_TARGET_DIR seeds: auto, overlay, or copy
+    #[arg(
+        long,
+        env = "SUMEX_WORKER_CARGO_TARGET_SEED_MODE",
+        default_value = "auto"
+    )]
+    cargo_target_seed_mode: String,
+
+    /// Maximum read-only CARGO_TARGET_DIR seed size in MiB permitted for copy fallback
+    #[arg(
+        long,
+        env = "SUMEX_WORKER_CARGO_TARGET_SEED_MAX_COPY_MB",
+        default_value_t = 2048
+    )]
+    cargo_target_seed_max_copy_mb: u64,
 
     /// Maximum shared CARGO_TARGET_DIR size in GiB before idle slots are pruned (0 = unlimited)
     #[arg(long, env = "SUMEX_WORKER_MAX_CARGO_TARGET_GB", default_value_t = 0)]
@@ -974,6 +995,60 @@ fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
     found
 }
 
+fn resolve_cargo_target_seed_config_with_fp(
+    args: &Args,
+    detected_fp: Option<String>,
+) -> Result<Option<CargoTargetSeedConfig>> {
+    let Some(seed_root) = args.cargo_target_seed_dir.clone() else {
+        return Ok(None);
+    };
+    let mode = CargoTargetSeedMode::parse_str(&args.cargo_target_seed_mode).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid --cargo-target-seed-mode '{}': expected auto, overlay, or copy",
+            args.cargo_target_seed_mode
+        )
+    })?;
+    if !args.share_cargo_target || args.no_toolchain_cache {
+        warn!(
+            share_cargo_target = args.share_cargo_target,
+            no_toolchain_cache = args.no_toolchain_cache,
+            "--cargo-target-seed-dir ignored because shared CARGO_TARGET_DIR is disabled"
+        );
+        return Ok(None);
+    }
+    let Some(toolchain_fingerprint) = detected_fp else {
+        warn!(
+            seed_root = %seed_root.display(),
+            "--cargo-target-seed-dir ignored because local rustc toolchain fingerprint could not be detected"
+        );
+        return Ok(None);
+    };
+    Ok(Some(CargoTargetSeedConfig {
+        seed_root,
+        mode,
+        max_copy_bytes: args
+            .cargo_target_seed_max_copy_mb
+            .saturating_mul(1024 * 1024),
+        toolchain_fingerprint,
+    }))
+}
+
+fn resolve_cargo_target_seed_config(args: &Args) -> Result<Option<CargoTargetSeedConfig>> {
+    if args.cargo_target_seed_dir.is_none() {
+        return Ok(None);
+    }
+    let mode_check = CargoTargetSeedMode::parse_str(&args.cargo_target_seed_mode);
+    if mode_check.is_none() {
+        return resolve_cargo_target_seed_config_with_fp(args, None);
+    }
+    let fp = if args.share_cargo_target && !args.no_toolchain_cache {
+        detect_local_rustc_toolchain_fingerprint()
+    } else {
+        None
+    };
+    resolve_cargo_target_seed_config_with_fp(args, fp)
+}
+
 fn resolve_cargo_target_gc_config(args: &Args) -> Option<(PathBuf, u64, Duration, Duration)> {
     if !args.share_cargo_target || args.no_toolchain_cache {
         return None;
@@ -1019,6 +1094,7 @@ async fn run_worker_with_shutdown(
 ) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
     let gc_config = resolve_cargo_target_gc_config(&args);
+    let cargo_seed_config = resolve_cargo_target_seed_config(&args)?;
     let tls_opts = worker_grpc_tls_options(&args);
     let grpc_server_tls = tls_opts.build_server_tls_config()?;
     let grpc_client_tls = tls_opts.build_client_tls_config()?;
@@ -1090,7 +1166,19 @@ async fn run_worker_with_shutdown(
                     "configured Linux kernel isolation for worker local runner"
                 );
             }
-            Arc::new(LocalIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg))
+            let mut runner =
+                LocalIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg);
+            if let Some(seed_cfg) = cargo_seed_config.clone() {
+                info!(
+                    seed_root = %seed_cfg.seed_root.display(),
+                    mode = seed_cfg.mode.as_str(),
+                    max_copy_bytes = seed_cfg.max_copy_bytes,
+                    toolchain_fingerprint = %seed_cfg.toolchain_fingerprint,
+                    "enabled read-only Cargo target seed staging for local runner"
+                );
+                runner = runner.with_cargo_target_seed(seed_cfg);
+            }
+            Arc::new(runner)
         }
         WorkerRunnerBackend::Overlay => {
             let sandbox_cfg = resolve_kernel_sandbox_config(
@@ -1113,7 +1201,19 @@ async fn run_worker_with_shutdown(
                     "configured Linux kernel isolation for worker overlay runner"
                 );
             }
-            Arc::new(OverlayIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg))
+            let mut runner =
+                OverlayIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg);
+            if let Some(seed_cfg) = cargo_seed_config.clone() {
+                info!(
+                    seed_root = %seed_cfg.seed_root.display(),
+                    mode = seed_cfg.mode.as_str(),
+                    max_copy_bytes = seed_cfg.max_copy_bytes,
+                    toolchain_fingerprint = %seed_cfg.toolchain_fingerprint,
+                    "enabled read-only Cargo target seed staging for overlay runner"
+                );
+                runner = runner.with_cargo_target_seed(seed_cfg);
+            }
+            Arc::new(runner)
         }
         WorkerRunnerBackend::Firecracker => {
             let cfg = FirecrackerConfig {
@@ -2220,5 +2320,72 @@ mod tests {
         assert_eq!(forced_be.mode, KernelIsolationMode::BestEffort);
         assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::off()).is_none());
         assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::best_effort()).is_some());
+    }
+
+    #[test]
+    fn issue_246_worker_parses_and_validates_cargo_target_seed_flags() {
+        let none_args = Args::try_parse_from(["sumex-worker"]).expect("default worker args");
+        assert!(
+            resolve_cargo_target_seed_config(&none_args)
+                .unwrap()
+                .is_none()
+        );
+
+        let bad_mode = Args::try_parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--cargo-target-seed-dir",
+            "/var/cache/seed",
+            "--cargo-target-seed-mode",
+            "rw-unsafe",
+        ])
+        .expect("parse args with invalid mode");
+        let err = resolve_cargo_target_seed_config(&bad_mode).unwrap_err();
+        assert!(err.to_string().contains("rw-unsafe"));
+
+        let no_share =
+            Args::try_parse_from(["sumex-worker", "--cargo-target-seed-dir", "/var/cache/seed"])
+                .expect("parse args without share");
+        assert!(
+            resolve_cargo_target_seed_config_with_fp(
+                &no_share,
+                Some("rustc-0123456789abcdef".into())
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let no_fp = Args::try_parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--cargo-target-seed-dir",
+            "/var/cache/seed",
+        ])
+        .expect("parse args without fp");
+        assert!(
+            resolve_cargo_target_seed_config_with_fp(&no_fp, None)
+                .unwrap()
+                .is_none()
+        );
+
+        let valid = Args::try_parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--cargo-target-seed-dir",
+            "/var/cache/seed",
+            "--cargo-target-seed-mode",
+            "overlay",
+            "--cargo-target-seed-max-copy-mb",
+            "512",
+        ])
+        .expect("valid seed args");
+        let cfg =
+            resolve_cargo_target_seed_config_with_fp(&valid, Some("rustc-0123456789abcdef".into()))
+                .unwrap()
+                .expect("seed config expected");
+        assert_eq!(cfg.seed_root, PathBuf::from("/var/cache/seed"));
+        assert_eq!(cfg.mode, CargoTargetSeedMode::OverlayOnly);
+        assert_eq!(cfg.max_copy_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.toolchain_fingerprint, "rustc-0123456789abcdef");
     }
 }

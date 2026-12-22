@@ -772,6 +772,17 @@ impl K8sSandboxPoolRunner {
         }
     }
 
+    pub(super) fn record_compile_cache_seed(&self, outcome: &str, duration_ms: u64) {
+        if let Some(m) = self
+            .metrics
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            m.record_pool_b_compile_cache_seed(outcome, duration_ms);
+        }
+    }
+
     pub fn with_unreconciled_grace_timeout(mut self, timeout: Duration) -> Self {
         self.unreconciled_grace_timeout = timeout;
         self
@@ -1522,6 +1533,12 @@ impl K8sSandboxPoolRunner {
             resp.worker_id
         };
 
+        let compile_cache_seed_outcome = (!resp.compile_cache_seed_outcome.is_empty())
+            .then_some(resp.compile_cache_seed_outcome);
+        if let Some(ref outcome) = compile_cache_seed_outcome {
+            self.record_compile_cache_seed(outcome, resp.compile_cache_seed_ms);
+        }
+
         Ok(StepExecutionOutput {
             exit_code: resp.exit_code,
             stdout: resp.stdout,
@@ -1532,8 +1549,8 @@ impl K8sSandboxPoolRunner {
             worker_id: Some(worker_label),
             l1_cache_hits: resp.l1_cache_hits,
             blobs_fetched: resp.blobs_fetched,
-            compile_cache_seed_outcome: None,
-            compile_cache_seed_ms: 0,
+            compile_cache_seed_outcome,
+            compile_cache_seed_ms: resp.compile_cache_seed_ms,
         })
     }
 

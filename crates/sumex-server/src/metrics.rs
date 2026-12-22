@@ -22,6 +22,9 @@ const QUEUE_WAIT_MS_BOUNDS: &[f64] = &[
 const POOL_B_CLAIM_READY_MS_BOUNDS: &[f64] = &[
     50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0,
 ];
+const POOL_B_COMPILE_CACHE_SEED_MS_BOUNDS: &[f64] = &[
+    5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 15000.0, 30000.0,
+];
 const COMPRESSION_RATIO_BOUNDS: &[f64] = &[0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0];
 const CONVERGENCE_LOOPS_BOUNDS: &[f64] = &[1.0, 2.0, 3.0, 5.0, 8.0, 13.0];
 
@@ -215,13 +218,17 @@ pub struct MetricsRegistry {
     pub agent_convergence_loops: FixedHistogram,
     pub queue_wait_ms: FixedHistogram,
     pub pool_b_claim_ready_ms: FixedHistogram,
+    pub pool_b_compile_cache_seed_ms: FixedHistogram,
     pool_b_lease_reuses_total: AtomicU64,
+    pool_b_compile_cache_seed: Mutex<BTreeMap<String, u64>>,
     pool_b_claim_errors: Mutex<BTreeMap<String, u64>>,
     runner_errors: Mutex<BTreeMap<(String, String), u64>>,
     otel_steps_executed_total: Counter<u64>,
     otel_queue_wait_ms: Histogram<f64>,
     otel_pool_b_claim_ready_ms: Histogram<f64>,
+    otel_pool_b_compile_cache_seed_ms: Histogram<f64>,
     otel_pool_b_lease_reuses_total: Counter<u64>,
+    otel_pool_b_compile_cache_seed: Counter<u64>,
     otel_pool_b_claim_errors: Counter<u64>,
     otel_runner_errors: Counter<u64>,
 }
@@ -247,9 +254,19 @@ impl MetricsRegistry {
             .f64_histogram("sumex.pool_b.claim_ready_ms")
             .with_description("Latency until Pool B SandboxClaim becomes Ready with podIP (ms)")
             .build();
+        let otel_pool_b_compile_cache_seed_ms = meter
+            .f64_histogram("sumex.pool_b.compile_cache_seed_ms")
+            .with_description("Duration of Pool B read-only Cargo target seed staging (ms)")
+            .build();
         let otel_pool_b_lease_reuses_total = meter
             .u64_counter("sumex.pool_b.lease_reuses_total")
             .with_description("Total steps reusing an active run-scoped Pool B SandboxClaim lease")
+            .build();
+        let otel_pool_b_compile_cache_seed = meter
+            .u64_counter("sumex.pool_b.compile_cache_seed_total")
+            .with_description(
+                "Total Pool B read-only Cargo target seed attempts partitioned by outcome",
+            )
             .build();
         let otel_pool_b_claim_errors = meter
             .u64_counter("sumex.pool_b.claim_errors_total")
@@ -275,13 +292,17 @@ impl MetricsRegistry {
             agent_convergence_loops: FixedHistogram::new(CONVERGENCE_LOOPS_BOUNDS),
             queue_wait_ms: FixedHistogram::new(QUEUE_WAIT_MS_BOUNDS),
             pool_b_claim_ready_ms: FixedHistogram::new(POOL_B_CLAIM_READY_MS_BOUNDS),
+            pool_b_compile_cache_seed_ms: FixedHistogram::new(POOL_B_COMPILE_CACHE_SEED_MS_BOUNDS),
             pool_b_lease_reuses_total: AtomicU64::new(0),
+            pool_b_compile_cache_seed: Mutex::new(BTreeMap::new()),
             pool_b_claim_errors: Mutex::new(BTreeMap::new()),
             runner_errors: Mutex::new(BTreeMap::new()),
             otel_steps_executed_total,
             otel_queue_wait_ms,
             otel_pool_b_claim_ready_ms,
+            otel_pool_b_compile_cache_seed_ms,
             otel_pool_b_lease_reuses_total,
+            otel_pool_b_compile_cache_seed,
             otel_pool_b_claim_errors,
             otel_runner_errors,
         }
@@ -387,6 +408,21 @@ impl MetricsRegistry {
         self.pool_b_lease_reuses_total
             .fetch_add(1, Ordering::Relaxed);
         self.otel_pool_b_lease_reuses_total.add(1, &[]);
+    }
+
+    pub fn record_pool_b_compile_cache_seed(&self, outcome: &str, duration_ms: u64) {
+        let mut guard = self
+            .pool_b_compile_cache_seed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.entry(outcome.to_string()).or_insert(0) += 1;
+        drop(guard);
+        let v = duration_ms as f64;
+        self.pool_b_compile_cache_seed_ms.observe(v);
+        self.otel_pool_b_compile_cache_seed
+            .add(1, &[KeyValue::new("outcome", outcome.to_string())]);
+        self.otel_pool_b_compile_cache_seed_ms
+            .record(v, &[KeyValue::new("outcome", outcome.to_string())]);
     }
 
     pub fn record_pool_b_claim_error(&self, reason: &str) {
@@ -966,6 +1002,34 @@ impl MetricsRegistry {
         .ok();
         writeln!(out, "# TYPE sumex_pool_b_lease_reuses_total counter").ok();
         writeln!(out, "sumex_pool_b_lease_reuses_total {lease_reuses}").ok();
+
+        let seed_outcomes = self
+            .pool_b_compile_cache_seed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !seed_outcomes.is_empty() {
+            writeln!(
+                out,
+                "# HELP sumex_pool_b_compile_cache_seed_total Total Pool B read-only Cargo target seed attempts partitioned by outcome."
+            )
+            .ok();
+            writeln!(out, "# TYPE sumex_pool_b_compile_cache_seed_total counter").ok();
+            for (outcome, count) in seed_outcomes {
+                let o = escape_prometheus_label_value(&outcome);
+                writeln!(
+                    out,
+                    "sumex_pool_b_compile_cache_seed_total{{outcome=\"{o}\"}} {count}"
+                )
+                .ok();
+            }
+        }
+        render_histogram(
+            &mut out,
+            "sumex_pool_b_compile_cache_seed_ms",
+            "Duration of Pool B read-only Cargo target seed staging attempts in milliseconds.",
+            &self.pool_b_compile_cache_seed_ms,
+        );
 
         let pool_b_errs = self
             .pool_b_claim_errors
@@ -1713,5 +1777,20 @@ export default definePipeline({
             !full_text.contains("pr_number="),
             "metrics must never expose unbounded pr_number labels"
         );
+    }
+
+    #[test]
+    fn issue_246_exports_pool_b_compile_cache_seed_metrics() {
+        let reg = MetricsRegistry::new();
+        reg.record_pool_b_compile_cache_seed("hit_overlay", 12);
+        reg.record_pool_b_compile_cache_seed("hit_overlay", 8);
+        reg.record_pool_b_compile_cache_seed("already_seeded", 0);
+        let text = reg.render_prometheus(&FinOpsSummary::default());
+        assert!(text.contains(r#"sumex_pool_b_compile_cache_seed_total{outcome="hit_overlay"} 2"#));
+        assert!(
+            text.contains(r#"sumex_pool_b_compile_cache_seed_total{outcome="already_seeded"} 1"#)
+        );
+        assert!(text.contains("sumex_pool_b_compile_cache_seed_ms_count 3"));
+        assert!(text.contains("sumex_pool_b_compile_cache_seed_ms_sum 20"));
     }
 }

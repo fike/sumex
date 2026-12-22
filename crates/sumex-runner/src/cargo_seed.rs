@@ -1034,4 +1034,156 @@ mod tests {
             stage_seed_into_slot(&slot_comma, &cfg_ov_only, &repo_scope, &overlays);
         assert_eq!(rep_ov_comma.outcome, CargoTargetSeedOutcome::Error);
     }
+
+    #[tokio::test]
+    async fn issue_246_hydrate_script_matches_hashes_and_feeds_runner() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/scripts/hydrate-cargo-target-seed.sh");
+        let tmp = tempfile::tempdir().unwrap();
+        let src_target = tmp.path().join("src-target");
+        let seed_root = tmp.path().join("seed-root");
+        let worker_target = tmp.path().join("worker-target");
+        std::fs::create_dir_all(src_target.join("debug/deps")).unwrap();
+        std::fs::create_dir_all(src_target.join("debug/incremental/x")).unwrap();
+        std::fs::write(src_target.join("debug/deps/libh.rlib"), b"hydrated-bytes").unwrap();
+        std::fs::write(src_target.join("debug/incremental/x/skip"), b"nope").unwrap();
+        std::fs::write(src_target.join("debug/.cargo-lock"), b"").unwrap();
+        std::fs::write(src_target.join(SEEDED_MARKER_FILENAME), b"skip").unwrap();
+
+        let rustc_text = "rustc 1.98.0-hydrate\nhost: x86_64-unknown-linux-gnu\n";
+        let expected_path = seed_root
+            .join(derive_repo_scope_for_id("fike/hydrate-test"))
+            .join(compute_rustc_toolchain_fingerprint(rustc_text));
+
+        let print_out = Command::new(&script)
+            .args([
+                "--repo",
+                "fike/hydrate-test",
+                "--seed-root",
+                seed_root.to_str().unwrap(),
+                "--rustc-version-text",
+                rustc_text,
+                "--print-target-path",
+            ])
+            .output()
+            .expect("run hydrate-cargo-target-seed.sh --print-target-path");
+        assert!(
+            print_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&print_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&print_out.stdout).trim(),
+            expected_path.to_str().unwrap()
+        );
+
+        let hyd_out = Command::new(&script)
+            .args([
+                "--repo",
+                "fike/hydrate-test",
+                "--src",
+                src_target.to_str().unwrap(),
+                "--seed-root",
+                seed_root.to_str().unwrap(),
+                "--rustc-version-text",
+                rustc_text,
+            ])
+            .output()
+            .expect("run hydrate-cargo-target-seed.sh");
+        assert!(
+            hyd_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&hyd_out.stderr)
+        );
+        assert!(expected_path.join("debug/deps/libh.rlib").exists());
+        assert!(!expected_path.join("debug/incremental").exists());
+        assert!(!expected_path.join("debug/.cargo-lock").exists());
+        assert!(!expected_path.join(SEEDED_MARKER_FILENAME).exists());
+
+        // Atomic re-hydration replaces the read-only seed cleanly.
+        std::fs::write(src_target.join("debug/deps/libh.rlib"), b"hydrated-v2").unwrap();
+        let hyd_out2 = Command::new(&script)
+            .args([
+                "--repo",
+                "fike/hydrate-test",
+                "--src",
+                src_target.to_str().unwrap(),
+                "--seed-root",
+                seed_root.to_str().unwrap(),
+                "--rustc-version-text",
+                rustc_text,
+            ])
+            .output()
+            .expect("re-run hydrate-cargo-target-seed.sh");
+        assert!(
+            hyd_out2.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&hyd_out2.stderr)
+        );
+
+        // LocalIsolatedRunner consumes the script-hydrated seed cleanly.
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".into(),
+            worker_target.to_string_lossy().into_owned(),
+        );
+        let runner = LocalIsolatedRunner::with_extra_env(extra).with_cargo_target_seed(
+            CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: compute_rustc_toolchain_fingerprint(rustc_text),
+            },
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: "fike/hydrate-test".into(),
+            ..Default::default()
+        };
+        let out = runner
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "check",
+                    vec![
+                        "sh",
+                        "-c",
+                        "test \"$(cat \"$CARGO_TARGET_DIR/debug/deps/libh.rlib\")\" = 'hydrated-v2'",
+                    ],
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.compile_cache_seed_outcome.as_deref(), Some("hit_copy"));
+
+        // Escaping symlink inside --src is refused by the script.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.txt");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, src_target.join("debug/escape.link")).unwrap();
+            let bad = Command::new(&script)
+                .args([
+                    "--repo",
+                    "fike/hydrate-bad",
+                    "--src",
+                    src_target.to_str().unwrap(),
+                    "--seed-root",
+                    seed_root.to_str().unwrap(),
+                    "--rustc-version-text",
+                    rustc_text,
+                ])
+                .output()
+                .expect("run hydrate with escaping symlink");
+            assert!(!bad.status.success());
+            set_tree_writable(&seed_root, true);
+        }
+    }
 }
