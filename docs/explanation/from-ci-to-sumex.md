@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-If you already operate **GitHub Actions**, **GitLab CI**, **Jenkins**, **Tekton**, or **Bazel/Nx**, Sumex introduces a different execution model rather than just another YAML runner. This guide maps your existing CI/CD mental model to Sumex so every concept in the rest of the documentation fits together immediately. *(Looking for the first-principles "why?" behind Speculative CI/CD, DAGs, TypeScript-over-YAML, ASTs, Risk-Tiered Isolation, and MicroVMs? Read [Why Sumex Uses These Technologies](./why-these-technologies.md) next.)*
+If you already operate **GitHub Actions**, **GitLab CI**, **Jenkins**, **Tekton**, or **Bazel/Nx**, Sumex introduces a different execution model rather than just another YAML runner. This guide maps your existing CI/CD mental model to Sumex so every concept in the rest of the documentation fits together immediately. *(Looking for the first-principles "why?" behind Speculative CI/CD, DAGs, TypeScript-over-YAML, CAS, ASTs, Risk-Tiered Isolation, and MicroVMs? Read [Why Sumex Uses These Technologies](./why-these-technologies.md) next.)*
 
 ---
 
@@ -22,7 +22,7 @@ Sumex flips that model by keeping a warm **Control Plane (`sumex-server`)** fed 
 
 In GitHub Actions, `actions/cache` restores directories (`~/.cargo`, `node_modules`) into a brand-new VM—and the runner *still* spends `10–22 s` booting the VM, running `actions/checkout`, unpacking archives, and re-invoking tests (`87%–96%` pure overhead on warm Go microservices in the [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md)).
 
-Sumex combines three complementary layers:
+Sumex instead builds on **Content-Addressed Storage (CAS)**—storing immutable files by SHA-256 digest and pairing them with an Action Cache, the same core pattern behind Git objects and Bazel/REAPI ([What Is CAS?](./why-these-technologies.md#4-what-is-content-addressed-storage-cas--and-why-build-ci-on-it))—across three complementary layers:
 
 - **`EXACT_CAS` (`0 ms` step skip):** A Bazel/Nx-style Control Plane **L2 Action Cache**—think of it like a memoization cache for CI steps. Sumex hashes `(step_id, workdir, command, matching input file SHA-256s)`. If inputs and command match a prior run, Sumex replays the outcome without spawning a process at all.
 - **`AST_EARLY_CUTOFF` (`0 ms` semantic skip):** For `rust` (`.rs`) and `typescript` (`.ts` / `.tsx`), `tree-sitter` hashes sorted upstream public API signatures (`pub` / `export` items) across `depends_on` / `interface_inputs` boundaries while always hashing a step's own `inputs` by exact bytes. For example, if `app-service` depends on `core-lib` and you fix an internal bug or edit comments inside `core-lib` without changing any `pub`/`export` function or type signature, `core-lib` re-runs to verify your edit while `app-service` skips in `0 ms`.
@@ -117,7 +117,7 @@ Traditional merge-queue tools (GitHub Merge Queue, Bors, Aviator) use *speculati
 
 Continue with the first-principles primer or read the 5-chapter architecture spine in order:
 
-- **[Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, ASTs, Risk-Tiered Isolation & MicroVMs](./why-these-technologies.md)** — Plain-English "why?" primer covering speculative execution loops (`v0.2.0` + `#67`), DAG gains, TypeScript vs. YAML, ASTs, MicroVMs, and lesser-known tools (`CAS`, `oxc`, `rquickjs`, `AF_VSOCK`, `KEDA`, `cap-std`)
+- **[Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, CAS, ASTs, Risk-Tiered Isolation & MicroVMs](./why-these-technologies.md)** — Plain-English "why?" primer covering speculative execution loops (`v0.2.0` + `#67`), DAG gains, TypeScript vs. YAML, Content-Addressed Storage (`CAS`), ASTs, MicroVMs, and lesser-known tools (`oxc`, `rquickjs`, `AF_VSOCK`, `KEDA`, `cap-std`)
 1. [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md) — `VirtualWorkspace`, `oxc` + `rquickjs` sandbox, and `SpeculativeMergeQueue`
 2. [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md) — `EXACT_CAS`, `tree-sitter` `AST_EARLY_CUTOFF` rules & fallbacks, `L1CasStore`, and `ToolchainCacheLayout`
 3. [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md) — `local`, `overlay`, `firecracker`, Tier 0 `hybrid`, Pool A, Kata Pool B, and Model C autoscaling

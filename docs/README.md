@@ -5,7 +5,7 @@
 **Sumex** is an agent-native speculative CI/CD engine and distributed execution control plane written in Rust (Apache-2.0). Documentation follows the four **Diátaxis** quadrants alongside a progressive **5-chapter architectural spine**, reproducible benchmarks, and historical RFCs.
 
 > [!TIP]
-> **New to Sumex? Suggested Reading Order:** Start with [From GitHub Actions to Sumex (~5 min)](./explanation/from-ci-to-sumex.md) -> [Why Speculative CI/CD, DAGs, TypeScript, ASTs & MicroVMs (~7 min)](./explanation/why-these-technologies.md) -> [Quickstart Tutorial (~10 min)](./tutorials/quickstart.md), then dive into any chapter of the 5-part Architecture Spine or How-To Guides.
+> **New to Sumex? Suggested Reading Order:** Start with [From GitHub Actions to Sumex (~5 min)](./explanation/from-ci-to-sumex.md) -> [Why Speculative CI/CD, DAGs, TypeScript, CAS, ASTs & MicroVMs (~7 min)](./explanation/why-these-technologies.md) -> [Quickstart Tutorial (~10 min)](./tutorials/quickstart.md), then dive into any chapter of the 5-part Architecture Spine or How-To Guides.
 
 ## What Is Speculative CI/CD?
 
@@ -23,7 +23,7 @@ Read the full first-principles breakdown in [Why Speculative CI/CD and How Sumex
 | I want to... | Start With |
 | :--- | :--- |
 | Speed up local pre-commit tests across any language | [Core Concepts](./explanation/from-ci-to-sumex.md) -> [Quickstart Tutorial](./tutorials/quickstart.md) |
-| Understand *why* Sumex uses Speculative CI/CD, DAGs, TypeScript, ASTs & MicroVMs | [Why These Technologies](./explanation/why-these-technologies.md) |
+| Understand *why* Sumex uses Speculative CI/CD, DAGs, TypeScript, CAS, ASTs & MicroVMs | [Why These Technologies](./explanation/why-these-technologies.md) |
 | Skip unchanged steps in `0 ms` and avoid `git clone` on remote workers (`EXACT_CAS`, AST, `L1 CAS`) | [Caching, AST Early Cutoff & Shared-Nothing Sync](./explanation/caching-and-ast-cutoff.md) |
 | Pick the right sandbox: laptop, containers, or hardware MicroVMs (`local`, `overlay`, `firecracker`, Pool A/B) | [Execution Tiers, Worker Pools & MicroVM Isolation](./explanation/isolation-and-execution-tiers.md) |
 | Connect AI coding agents, shrink failure logs, and track compute/token savings (`MCP`, `sumex-distill`, `evalStep`, FinOps) | [AI Coding Agents, MCP, Distillation & FinOps](./explanation/agent-workflows-distillation-finops.md) |
@@ -34,7 +34,7 @@ Read the full first-principles breakdown in [Why Speculative CI/CD and How Sumex
 ## Start Here
 
 - **[From GitHub Actions to Sumex: Core Concepts](./explanation/from-ci-to-sumex.md)** *(Explanation, ~5 min)* — Plain-English decoder mapping GitHub Actions, GitLab CI, and Tekton concepts to Sumex triggers, caching layers, runners, and terminology.
-- **[Why Speculative CI/CD, DAGs, TypeScript, ASTs & MicroVMs](./explanation/why-these-technologies.md)** *(Explanation, ~7 min)* — First-principles guide explaining *why* and *how* Sumex implements Speculative CI/CD (`v0.2.0` + `#67`), DAG waves, sandboxed TypeScript (`oxc` + `rquickjs`), `tree-sitter` AST caching, risk-tiered microVMs, and lesser-known systems primitives.
+- **[Why Speculative CI/CD, DAGs, TypeScript, CAS, ASTs & MicroVMs](./explanation/why-these-technologies.md)** *(Explanation, ~7 min)* — First-principles guide explaining *why* and *how* Sumex implements Speculative CI/CD (`v0.2.0` + `#67`), DAG waves, sandboxed TypeScript (`oxc` + `rquickjs`), Content-Addressed Storage (`CAS`), `tree-sitter` AST caching, risk-tiered microVMs, and lesser-known systems primitives.
 - **[Quickstart: Install, Control Plane & Speculative TUI](./tutorials/quickstart.md)** *(Tutorial, ~10 min)* — Hands-on 4-step walkthrough: install binaries, start `sumex-server`, run an uncommitted diff cold, and observe `0 ms` CAS and AST cache hits live.
 
 ## Core Concepts & Architecture (5-Chapter Spine)

@@ -1,0 +1,96 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="536" viewBox="0 0 960 536" role="img" aria-labelledby="title desc">
+  <title id="title">How Content-Addressed Storage (CAS) Works in Sumex</title>
+  <desc id="desc">Two-band explanation diagram contrasting location-addressed CI caches against SHA-256 content-addressed blobs, and illustrating Sumex's two-part CAS separating the SQLite WAL Action Cache from the immutable L2 Blob Store, L1 delta sync, and safe GC.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0369a1"/>
+    </marker>
+    <marker id="arrow-poola" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#15803d"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+  </defs>
+  <rect width="960" height="536" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">How Content-Addressed Storage (CAS) Works in Sumex</text>
+  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Band 1 contrasts path vs. SHA-256 content addressing; Band 2 separates the L2 Blob Store from SQLite Action Cache</text>
+  <line x1="32" y1="74" x2="928" y2="74" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="32" y="88" width="896" height="184" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="46" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f172a">BAND 1 · LOCATION-ADDRESSED CACHE VS. CONTENT-ADDRESSED STORAGE (SHA-256)</text>
+  <rect x="48" y="118" width="324" height="138" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="60" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Location-Addressed Cache (Traditional CI)</text>
+  <text x="60" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">path: target/debug/app | key: cargo-v1</text>
+  <text x="60" y="176" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">1. Keyed by path or hand-written cache string</text>
+  <text x="60" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">2. Overwrites silently; path hides byte drift</text>
+  <text x="60" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">3. Duplicate copies across branches &amp; PRs</text>
+  <text x="60" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">4. Still boots VM &amp; re-runs tests on hit</text>
+  <path d="M 372 187 L 420 187" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <rect x="373" y="165" width="46" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="396" y="176" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#0369a1">SHA-256</text>
+  <rect x="420" y="118" width="492" height="138" rx="6" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.2"/>
+  <text x="434" y="138" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0369a1">CONTENT-ADDRESSED BLOB (SAME PRINCIPLE AS GIT, PNPM &amp; DOCKER)</text>
+  <rect x="434" y="148" width="144" height="94" rx="5" fill="#ffffff" stroke="#475569" stroke-width="1.4"/>
+  <text x="444" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Raw File Bytes</text>
+  <text x="444" y="185" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">src/lib.rs</text>
+  <text x="444" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Same bytes in</text>
+  <text x="444" y="219" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">10 PRs = 1 hash</text>
+  <path d="M 578 195 L 598 195" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <rect x="598" y="148" width="146" height="94" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="608" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">SHA-256 Digest</text>
+  <text x="608" y="185" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">9f86d081...</text>
+  <text x="608" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">1-byte edit -&gt;</text>
+  <text x="608" y="219" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">brand-new hash</text>
+  <path d="M 744 195 L 764 195" fill="none" stroke="#15803d" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <rect x="764" y="148" width="134" height="94" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
+  <text x="774" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">Immutable Blob</text>
+  <text x="774" y="185" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#15803d">objects/9f/9f86..</text>
+  <text x="774" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Deduplicated +</text>
+  <text x="774" y="219" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">self-verifying</text>
+  <rect x="32" y="288" width="896" height="198" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="46" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1d4ed8">BAND 2 · SUMEX'S TWO-PART CAS IN --data-dir (BAZEL / REAPI PATTERN)</text>
+  <rect x="48" y="318" width="232" height="152" rx="5" fill="#ffffff" stroke="#475569" stroke-width="1.4"/>
+  <text x="60" y="338" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">1. Step Action Key</text>
+  <text x="60" y="357" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">repo_id + step.id + workdir</text>
+  <text x="60" y="373" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">command + static/allow env</text>
+  <text x="60" y="389" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">platform + runner + isolation</text>
+  <text x="60" y="405" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">inputs (sha256 + exec_mode)</text>
+  <text x="60" y="421" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">upstream + relative symlinks</text>
+  <text x="60" y="449" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0369a1">=&gt; sha256:4b2a...</text>
+  <path d="M 280 394 L 310 394" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrow-poola)"/>
+  <rect x="310" y="318" width="282" height="152" rx="5" fill="#ffffff" stroke="#2563eb" stroke-width="1.4"/>
+  <text x="322" y="338" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1d4ed8">2. SQLite WAL Action Cache</text>
+  <text x="322" y="357" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#1d4ed8">sumex.db -&gt; action_cache</text>
+  <text x="322" y="376" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Maps action_key -&gt; passing result:</text>
+  <text x="322" y="394" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">- exit_code + distilled_json</text>
+  <text x="322" y="410" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">- raw_log_cas_hash (sha256:..)</text>
+  <text x="322" y="426" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" fill="#334155">- outputs: [{path, hash, mode}]</text>
+  <text x="322" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#15803d">Hit =&gt; 0 ms skip (zero process!)</text>
+  <path d="M 592 354 L 632 354" fill="none" stroke="#15803d" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <rect x="597" y="335" width="30" height="14" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="612" y="346" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#15803d">Hit</text>
+  <rect x="632" y="318" width="280" height="72" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
+  <text x="644" y="338" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">3a. L2 Blob Store (cas/objects/)</text>
+  <text x="644" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">cas/objects/9f/9f86d081...</text>
+  <text x="644" y="374" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Restores outputs &amp; logs (64 MiB cap)</text>
+  <path d="M 592 434 L 632 434" fill="none" stroke="#0d9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+  <rect x="594" y="415" width="36" height="14" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="612" y="426" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#0d9488">Miss</text>
+  <rect x="632" y="398" width="280" height="72" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="644" y="418" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">3b. Live Run + L1 Delta / GC</text>
+  <text x="644" y="436" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Workers pull missing blobs (FetchBlobs)</text>
+  <text x="644" y="454" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Atomic publish + ActiveRunGuard GC</text>
+  <line x1="32" y1="502" x2="928" y2="502" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="523" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Immutable blobs enable deduplication, tamper checks (get_blob / put_verified), and mark-and-sweep GC</text>
+  <text x="928" y="523" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">0 ms EXACT_CAS replay · 4.4 ms L1 sync</text>
+</svg>

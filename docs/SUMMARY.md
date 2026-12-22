@@ -7,7 +7,7 @@
 # Start Here
 
 - [From GitHub Actions to Sumex: Core Concepts](explanation/from-ci-to-sumex.md)
-- [Why Speculative CI/CD, DAGs, TypeScript, ASTs & MicroVMs](explanation/why-these-technologies.md)
+- [Why Speculative CI/CD, DAGs, TypeScript, CAS, ASTs & MicroVMs](explanation/why-these-technologies.md)
 - [Quickstart: Install, Control Plane & Speculative TUI](tutorials/quickstart.md)
 
 # Core Concepts & Architecture

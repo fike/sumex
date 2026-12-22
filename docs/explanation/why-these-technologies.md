@@ -1,4 +1,4 @@
-# Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, ASTs, Risk-Tiered Isolation & MicroVMs
+# Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, CAS, ASTs, Risk-Tiered Isolation & MicroVMs
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
@@ -81,7 +81,53 @@ At the same time, running an unrestricted `node pipeline.js` or `bash` script on
 
 ---
 
-## 4. What Is an AST — and Why Use AST Caching?
+## 4. What Is Content-Addressed Storage (CAS) — and Why Build CI on It?
+
+Most filesystems and CI caches are **location-addressed**: you look up data by *where* it lives or *what* you named it (for example `target/debug/app`, or a GitHub Actions cache key like `cargo-Linux-${{ hashFiles('Cargo.lock') }}`). If the file at that path is overwritten, corrupted, or drifts across branches, the path alone cannot tell you whether the contents still match.
+
+**Content-Addressed Storage (CAS)** flips that model: **an object's address is the cryptographic hash (SHA-256) of its exact bytes.**
+
+```text
+Location-addressed:   "Give me whatever is currently at dist/bundle.js"
+Content-addressed:    "Give me the exact bytes whose SHA-256 is 9f86d081..."
+```
+
+If two files anywhere in your repository, across ten branches, or across fifty PR runs contain the exact same bytes, they produce the exact same SHA-256 digest and collapse into a **single immutable object** on disk. If a single byte changes, the digest changes completely and points to a brand-new object.
+
+![How Content-Addressed Storage (CAS) Works in Sumex: Blob Store vs. Action Cache](../assets/diagram-cas-blob-vs-action-cache.svg)
+
+### You Already Use CAS in Everyday Open-Source Tools
+
+CAS is not a Sumex invention—it is a proven systems pattern powering tools most engineers rely on daily:
+
+| Open-Source Project | How It Uses CAS | Direct Parallel in Sumex |
+| :--- | :--- | :--- |
+| **Git** (*Pro Git: Git Objects*) | Stores file blobs, directory trees, and commits in `.git/objects/<2-hex>/...` addressed by content hash | `CasStore` stores immutable workspace blobs, logs, outputs, and SLSA JSON under `cas/objects/<2-hex>/<64-hex>` |
+| **Bazel & Remote Execution API** (*REAPI*, **NativeLink**, **Buildbarn**) | Separates a **CAS** (immutable file blobs) from an **Action Cache** (maps `hash(command + env + input digests)` to cached results) | `cas/objects/` (L2 Blob Store) paired with SQLite WAL `action_cache` (`EXACT_CAS` and `AST_EARLY_CUTOFF` keys) |
+| **pnpm** | Keeps one global content-addressable store and projects files into multiple workspaces via zero-copy **hard links** | `L1CasStore` stores read-only (`0o444`) blobs per worker Pod and stages step workspaces via hard links / OverlayFS |
+| **Docker / OCI Images** | Identifies image layers by `sha256:...` digests; `docker pull` skips layers that `Already exist` locally | Shared-nothing `L2 -> L1` delta sync over gRPC `FetchBlobs` (`99.97%` L1 hit rate, zero `RWX` NFS or `git clone`) |
+| **Turborepo / Nx** | Fingerprints each task from its command, env vars, input files, and upstream dependencies to skip unchanged tasks | `EXACT_CAS` action keys skip passing steps in `0 ms` and replay logs, diagnostics, and declared `outputs` |
+| **Nix** (*Content-Addressed Store*) & **Restic** | Verifies downloaded objects against their content hash without blind trust, and reclaims unreferenced blobs via mark-and-sweep GC | `CasStore::get_blob` / `L1CasStore::put_verified` recompute SHA-256 on read/write; `/admin/gc` sweeps unreferenced blobs safely |
+
+### The Two Halves of Sumex's CAS: Blob Store + Action Cache
+
+Just like Bazel's Remote Execution API, Sumex splits storage into two distinct layers inside `--data-dir`:
+
+1. **The Blob Store (`cas/objects/<2-hex>/<64-hex>`):** Holds **immutable raw bytes**—workspace source files, secret-scrubbed logs, declared `step.outputs`, and unsigned SLSA v1.0 JSON statements—keyed strictly by their SHA-256 digest.
+2. **The Action Cache (`sumex.db` SQLite WAL `action_cache` table):** Holds **step execution outcomes**—mapping an action fingerprint (`sha256:...` for `EXACT_CAS`, or `ast_sha256:...` for `AST_EARLY_CUTOFF`) to exit status, distilled JSON diagnostics, log blob digest, and output blob digests.
+
+### Four Concrete Gains Over Traditional CI Directory Caches
+
+1. **`0 ms` Safe Step Skipping (Memoization):** Unlike `actions/cache`, which still boots a VM and re-runs tests after unpacking tarballs, an Action Cache hit proves the exact inputs, command, environment, and platform already passed—replaying logs and restoring `step.outputs` in `0 ms`.
+2. **Automatic Deduplication Across PRs & Agent Loops:** When an AI agent iterates 6 times on a single 20-line file in a 3,300-file repository, the other 3,299 blobs already exist once in CAS.
+3. **Self-Verifying Integrity:** Because every blob's path *is* its SHA-256 hash, silent disk corruption or truncated network transfers are caught immediately when Sumex verifies the digest on read (`get_blob`) or worker ingest (`put_verified`).
+4. **Millisecond Worker Sync Without Shared Storage (`RWX` NFS):** Remote `sumex-worker` Pods only fetch missing `sha256:...` digests from `sumex-server` into their local `L1CasStore`—cutting warm workspace sync to **`4.4 ms`** in the [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md).
+
+*(See [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md) for the exact action key layout, on-disk sharding, `L1CasStore` delta sync, and concurrent garbage collection.)*
+
+---
+
+## 5. What Is an AST — and Why Use AST Caching?
 
 An **AST (Abstract Syntax Tree)** is the structured tree representation a parser or compiler builds when reading source code. Instead of treating a `.rs` or `.ts` file as an opaque sequence of raw text bytes, an AST separates:
 
@@ -103,7 +149,7 @@ And when static local inspection cannot prove safety (e.g., top-level Rust macro
 
 ---
 
-## 5. Why Risk-Tiered Isolation (and What Is a MicroVM)?
+## 6. Why Risk-Tiered Isolation (and What Is a MicroVM)?
 
 Every CI platform wrestles with the **Isolation Trilemma**:
 
@@ -128,13 +174,13 @@ Running every keystroke inside a heavy cloud VM wastes `10–22 s` per job (`87%
 
 ---
 
-## 6. Lesser-Known Building Blocks Used in Sumex (Plain-English Primer)
+## 7. Lesser-Known Building Blocks Used in Sumex (Plain-English Primer)
 
 If you encounter an unfamiliar Rust crate, Linux primitive, or Kubernetes CRD anywhere in the docs, use this quick reference:
 
 | Term / Tool | What It Is (Plain English) | Why Sumex Uses It |
 | :--- | :--- | :--- |
-| **Content-Addressed Storage (`CAS`)** | Storing files and outputs by the SHA-256 hash of their contents (the same core idea behind Git's object database) | Guarantees automatic deduplication, tamper verification (`put_verified`), and `0 ms` action replay across L2 (`sumex-server`) and L1 (`sumex-worker`) |
+| **Content-Addressed Storage (`CAS`)** | Storing files and outputs by the SHA-256 hash of their contents (the same core idea behind Git's object database; see [Section 4](#4-what-is-content-addressed-storage-cas--and-why-build-ci-on-it)) | Guarantees automatic deduplication, tamper verification (`put_verified`), and `0 ms` action replay across L2 (`sumex-server`) and L1 (`sumex-worker`) |
 | **`gRPC`** | High-speed binary Remote Procedure Call protocol over HTTP/2 using typed Protobuf schemas | Powers low-latency streaming between `sumex` CLI -> `sumex-server` (`:50051`) and remote worker blob transfers (`FetchBlobs`, `:50052`) |
 | **`OCC` (Optimistic Concurrency Control)** | Concurrency pattern that validates concurrent changes in parallel assuming conflicts are rare, rolling back only on real conflicts | Allows `SpeculativeMergeQueue` to batch compatible PRs instead of validating one PR at a time |
 | **`SQLite WAL`** | Embedded single-file database configured in Write-Ahead Logging mode for fast concurrent reads with zero external DB server | Stores `action_cache`, persisted runs, and `/finops` metrics inside `--data-dir` |

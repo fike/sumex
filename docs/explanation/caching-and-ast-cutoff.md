@@ -17,19 +17,50 @@ For the foundational mental model comparing these layers to GitHub Actions, see 
 
 ---
 
+## How Sumex's CAS Works Under the Hood (Blob Store vs. Action Cache)
+
+If you are new to Content-Addressed Storage, see the plain-English primer and open-source analogies (Git, Bazel/REAPI, pnpm, Docker, Turborepo) in [What Is Content-Addressed Storage (CAS)?](./why-these-technologies.md#4-what-is-content-addressed-storage-cas--and-why-build-ci-on-it).
+
+![How Content-Addressed Storage (CAS) Works in Sumex: Blob Store vs. Action Cache](../assets/diagram-cas-blob-vs-action-cache.svg)
+
+Following the same architecture as Bazel's Remote Execution API (**CAS + Action Cache**), `sumex-server --data-dir` separates **immutable byte storage** from **step-result lookup**:
+
+```text
+<data-dir>/
+├── cas/
+│   └── objects/                     # L2 Blob Store (immutable raw bytes)
+│       ├── 9f/
+│       │   └── 9f86d081884c7d65...  # sharded by first 2 hex chars, full 64-hex filename
+│       └── e3/
+│           └── e3b0c44298fc1c14...
+└── sumex.db                         # SQLite WAL: `action_cache`, `runs`, `step_queue_entries`
+```
+
+### Walkthrough: What Happens to a Single Step
+
+Suppose a pipeline has a step `unit-test` running `["cargo", "test", "--lib"]` over `inputs: ["crates/my-core/**"]`:
+
+1. **Index workspace files by content (`WorkspaceFileIndex`):** Sumex scans the materialized `VirtualWorkspace` once (pruning depth-1 `.git`, `target`, and `node_modules`) and records each regular file's SHA-256 digest + Unix executable mode bits (`exec_mode`), plus relative symlink targets.
+2. **Compute the step's Action Key (`sha256:...`):** Sumex hashes the step's identity, command, environment, platform, and every matched input file's digest into one canonical key (for example `sha256:4b2a...`).
+3. **Query SQLite `action_cache`:**
+   - **Cache hit (`EXACT_CAS`, `0 ms`):** SQLite returns the stored `ActionCacheEntry` (`exit_code`, `raw_log_cas_hash`, `distilled_json`, and `outputs: [{ path, cas_hash, mode }]`). Sumex verifies and restores any declared `step.outputs` blobs from `cas/objects/` into the active `VirtualWorkspace` without spawning a process.
+   - **Cache miss (execute live):** Sumex runs the step (locally, or on a remote worker that pulls only missing input blobs via `FetchBlobs` into its local `L1CasStore`). If the step passes without flaking, `SecretVault` scrubs stdout/stderr, Sumex writes the scrubbed log and declared `step.outputs` into `cas/objects/<2-hex>/<64-hex>`, and records the new `action_key -> ActionCacheEntry` row in `sumex.db`.
+
+---
+
 ## 1. `EXACT_CAS` — Control Plane L2 Action Cache (`0 ms` Step Skip)
 
 Like Bazel or Nx, Sumex treats a passing step whose inputs have not changed as pure deterministic output replay rather than work to re-execute.
 
-Inside `--data-dir`, `sumex-server` stores content-addressed file blobs (`CasStore`) alongside a SQLite Write-Ahead Log (WAL) `action_cache` table. Before dispatching any step with `cache_policy` set to `"read_write"` (default) or `"read_only"`, `SumexEngine` computes an **Exact Action Key** (`sha256:...`) combining:
+Inside `--data-dir`, `sumex-server` pairs the immutable blob store (`CasStore` under `cas/objects/`) with a SQLite Write-Ahead Log (WAL) `action_cache` table in `sumex.db`. Before dispatching any step with `cache_policy` set to `"read_write"` (default) or `"read_only"`, `SumexEngine` computes an **Exact Action Key** (`sha256:...`) combining:
 
-- `repo_id` and `step.id`
-- Relative `step.workdir`
+- `repo_id`, `step.id`, and relative `step.workdir`
 - Full `command` or `commands` argument vectors
 - Merged static `step.env` plus Control Plane host values resolved via `step.env_allowlist`
 - Declared `step.outputs` glob list
-- Exact SHA-256 file digests and Unix executable mode bits (`exec_mode`) for:
-  1. Every file in the virtual workspace matching the step's own **`inputs`** glob patterns (for example `src/**/*.rs`; `["**/*"]` by default)
+- Execution context: `distiller`, `isolation`, `runner_backend`, and host `platform` (`<os>/<arch>`, e.g. `linux/x86_64`)
+- Exact SHA-256 file digests + Unix executable mode bits (`exec_mode`), plus relative symlink targets, for:
+  1. Every path in the virtual workspace matching the step's own **`inputs`** glob patterns (for example `src/**/*.rs`; `["**/*"]` by default)
   2. Inherited upstream dependency inputs (every path matching `interface_inputs`, or the union of transitive `depends_on` steps' `inputs` and `interface_inputs` when `interface_inputs` is omitted)—even when `ast_early_cutoff` is disabled
 
 When a matching passing entry exists in SQLite:
@@ -43,7 +74,7 @@ When a matching passing entry exists in SQLite:
 
 ## 2. Tree-sitter AST Early Cutoff
 
-**What is an AST, and why hash it?** An **AST (Abstract Syntax Tree)** is the structured syntax tree a parser builds from source code—separating external API declarations (`pub fn`, `export interface`, parameter/return types) from comments, formatting, and private implementation bodies (`{ ... }`). Standard SHA-256 byte caching (`EXACT_CAS`) treats every byte equally, so adding a comment in a core library forces downstream consumers to re-run their entire test suite. Using **`tree-sitter`** (an incremental sub-millisecond multi-language parser), Sumex hashes public interface signatures separately—turning downstream false cache misses into **`0 ms`** skips. *(See [What Is an AST — and Why Use AST Caching?](./why-these-technologies.md#4-what-is-an-ast--and-why-use-ast-caching).)*
+**What is an AST, and why hash it?** An **AST (Abstract Syntax Tree)** is the structured syntax tree a parser builds from source code—separating external API declarations (`pub fn`, `export interface`, parameter/return types) from comments, formatting, and private implementation bodies (`{ ... }`). Standard SHA-256 byte caching (`EXACT_CAS`) treats every byte equally, so adding a comment in a core library forces downstream consumers to re-run their entire test suite. Using **`tree-sitter`** (an incremental sub-millisecond multi-language parser), Sumex hashes public interface signatures separately—turning downstream false cache misses into **`0 ms`** skips. *(See [What Is an AST — and Why Use AST Caching?](./why-these-technologies.md#5-what-is-an-ast--and-why-use-ast-caching).)*
 
 ![Why a DAG and What Is AST Caching: Parallel Waves and Syntax Tree Cutoff](../assets/diagram-why-dag-and-ast.svg)
 
@@ -138,6 +169,19 @@ Under `--toolchains-dir` (default `<worker_data_dir>/toolchains`, disabled via `
 ### `kataPool.offlineCache` (Air-Gapped Ephemeral MicroVMs)
 
 Single-use **Pool B** Kata microVMs destroy their ephemeral disk after one step and block outbound `:443` internet egress via Kubernetes `NetworkPolicy`. To keep builds fast and air-gapped without exposing writable shared caches across untrusted PRs, `kataPool.offlineCache` mounts a **read-only** PVC or OCI `ImageVolume` (`KEP-4639`) at `/var/cache/sumex-offline` and uses a non-root `initContainer` to symlink `registry/index`, `registry/cache`, `git/db`, and `advisory-db` into a writable Pod `emptyDir`. See [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
+
+---
+
+## 5. CAS Durability, Verification & Safe Garbage Collection
+
+Because CAS blobs are shared across concurrent runs and remote workers, Sumex enforces four storage invariants across `CasStore` (L2) and `L1CasStore` (L1):
+
+- **Crash-safe atomic publication:** L2 (`CasStore::put_blob`) writes bytes to a unique temporary file (`<shard>/.<hex>.tmp.<pid>.<seq>`) through a confined `cap-std` directory handle, calls `sync_all()`, atomically renames it into `<shard>/<hex>`, and syncs the shard directory. L1 (`L1CasStore::put_verified`) writes to `<hex>.tmp.<ulid>`, sets read-only permissions (`0o444` on Unix), and publishes via `hard_link` (falling back to `rename` when hard links are unsupported).
+- **End-to-end digest verification & size bounds:** Single blobs are capped at `64 MiB` by default (`DEFAULT_MAX_BLOB_BYTES`). `CasStore::get_blob` recomputes SHA-256 on read and rejects corrupted blobs; `L1CasStore::put_verified` verifies SHA-256 *before* persisting any blob received over gRPC `FetchBlobs`.
+- **Zero-copy worker materialization safety:** When staging a step workspace from `L1CasStore`, `materialize_blob_file` uses zero-copy `hard_link` only when the blob's mode matches and the target is read-only or placed in a read-only OverlayFS `lowerdir`; writable files are copied so a running step can never mutate an immutable L1 blob in place.
+- **Concurrent mark-and-sweep Garbage Collection (`/admin/gc` & periodic GC):** Inspired by CAS backup stores such as Restic, GC runs in two phases without blocking live pipelines:
+  1. **Transactional root snapshot:** Deletes expired `action_cache` rows (older than `--gc-max-age-secs`) and optional old terminal `runs` rows in SQLite, then pages through all remaining live blob references (`action_cache` logs/outputs + `runs` logs/provenance).
+  2. **Lease-protected filesystem sweep:** Walks `cas/objects/` and deletes unreferenced blobs older than the grace window (`300 s` default, `DEFAULT_GC_MIN_BLOB_AGE_SECS`) plus orphaned `.tmp.` crash files (`>= 1 h`), while strictly preserving every blob pinned by an active run (`ActiveRunGuard`) or created/deduplicated during the sweep.
 
 ---
 
