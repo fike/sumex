@@ -126,7 +126,16 @@ pub(super) fn redact_diagnostics_with(
     diag: &mut DistilledDiagnostics,
     redact: impl Fn(&str) -> String,
 ) {
+    if let Some(ref wd) = diag.workdir {
+        diag.workdir = Some(redact(wd));
+    }
     for d in &mut diag.diagnostics {
+        if let Some(ref code) = d.code {
+            d.code = Some(redact(code));
+        }
+        if let Some(ref file) = d.file {
+            d.file = Some(redact(file));
+        }
         d.message = redact(&d.message);
         if let Some(ref hint) = d.hint {
             d.hint = Some(redact(hint));

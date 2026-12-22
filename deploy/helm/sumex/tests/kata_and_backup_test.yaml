@@ -77,6 +77,10 @@ tests:
           content: "--share-cargo-target"
       - documentIndex: 0
         contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--allowed-control-plane-url=http://sumex-control-plane.sumex-system.svc.cluster.local:50051"
+      - documentIndex: 0
+        contains:
           path: spec.podTemplate.spec.containers[0].env
           content:
             name: CARGO_NET_OFFLINE

@@ -206,6 +206,7 @@ async fn emit_cas_log_chunks_for_step(
     if bytes.is_empty() {
         return true;
     }
+    let bytes = engine.redact_bytes(&bytes);
     for chunk in bytes.chunks(LOG_CHUNK_BYTES) {
         let log_ev = pb::RunEvent {
             run_id: run_id.to_string(),
@@ -1598,5 +1599,38 @@ export default definePipeline({
             st.history.back().unwrap().run_id,
             format!("r-{}", MAX_ASYNC_RUN_HISTORY + 9)
         );
+    }
+
+    #[tokio::test]
+    async fn wave_a2_emit_cas_log_chunks_re_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let dyn_secret = format!("ghp_{}", "s".repeat(36));
+        let mut vault = SecretVault::new();
+        vault.insert("GRPC_LOG_SEC", &dyn_secret);
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let blob_hash = cas
+            .put_blob(format!("hello {dyn_secret} world").as_bytes())
+            .await
+            .unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault,
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(emit_cas_log_chunks_for_step(&engine, "r1", "s1", &blob_hash, &tx).await);
+        drop(tx);
+        let ev = rx.recv().await.expect("expected LogChunk event").unwrap();
+        let Some(pb::run_event::Payload::LogChunk(lc)) = ev.payload else {
+            panic!("expected LogChunk");
+        };
+        let text = String::from_utf8(lc.chunk).unwrap();
+        assert!(!text.contains(&dyn_secret), "{text}");
+        assert!(text.contains("[REDACTED_BY_SUMEX]"), "{text}");
     }
 }

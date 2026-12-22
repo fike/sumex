@@ -882,10 +882,10 @@ mod tests {
             PolicyDecision::AutoMerge
         );
 
-        // Two individually Low/AutoMerge patches (1 sensitive + 1 normal file = 0.35 each)
-        // combine to 4 files / 2 sensitive hits (0.60 >= 0.5) -> HumanReviewRequired.
-        let l1_paths = vec!["auth/a.rs".to_string(), "src/b.rs".to_string()];
-        let l2_paths = vec!["security/c.rs".to_string(), "src/d.rs".to_string()];
+        // Two individually Low/AutoMerge patches (5 non-sensitive files = 0.25 each)
+        // combine to 10 files (0.50 >= 0.5) -> HumanReviewRequired.
+        let l1_paths: Vec<String> = (0..5).map(|i| format!("src/a_{i}.rs")).collect();
+        let l2_paths: Vec<String> = (0..5).map(|i| format!("src/b_{i}.rs")).collect();
         let e1 = policy.evaluate_patch(true, &l1_paths, "", &[]);
         let e2 = policy.evaluate_patch(true, &l2_paths, "", &[]);
         assert_eq!(e1.decision, PolicyDecision::AutoMerge);

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{HttpState, validate_origin_and_host};
+use super::HttpState;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
@@ -275,13 +275,7 @@ pub(super) async fn stream_run_events_sse(
 }
 pub(super) async fn handle_mcp_sse(
     State(state): State<HttpState>,
-    headers: HeaderMap,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if !state.engine.verify_bearer(auth) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    validate_origin_and_host(&headers, state.engine.http_security())?;
     let sse_permit = state
         .sse_semaphore
         .clone()

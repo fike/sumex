@@ -9,6 +9,7 @@ pub(super) const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "SUMEX_AUTH_TOKEN",
+    "SUMEX_WORKER_AUTH_TOKEN",
     "SUMEX_EVAL_API_KEY",
     "SUMEX_K8S_TOKEN",
     "SUMEX_K8S_TOKEN_FILE",

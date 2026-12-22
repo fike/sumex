@@ -232,25 +232,29 @@ async fn http_sse_mcp_default_deny_auth_matrix() {
         );
     }
 
-    // DNS-rebinding Host and cross-origin Origin must be rejected (403) on /mcp and /admin/gc
+    // DNS-rebinding Host and cross-origin Origin must be rejected (403) on ALL protected routes
     // even when presenting a valid bearer token.
-    for (method, path) in [("POST", "/mcp"), ("GET", "/mcp"), ("POST", "/admin/gc")] {
-        for (hdr_name, hdr_val) in [("host", "evil.example"), ("origin", "https://evil.example")] {
-            let mut req = match method {
+    for (method, path, _) in protected_cases {
+        for (hdr_name, hdr_val) in [
+            ("host", "evil.example"),
+            ("origin", "https://evil.example"),
+            ("origin", "http://127.0.0.1:3000"),
+        ] {
+            let mut req = match *method {
                 "GET" => client.get(format!("{base_url}{path}")),
                 "POST" => client.post(format!("{base_url}{path}")),
                 other => panic!("unexpected HTTP method {other}"),
             }
             .header("authorization", format!("Bearer {token}"))
             .header(hdr_name, hdr_val);
-            if method == "POST" && path == "/mcp" {
+            if *method == "POST" && *path == "/mcp" {
                 req = req.json(&serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "ping"
                 }));
             }
-            if method == "GET" && path == "/mcp" {
+            if *method == "GET" && *path == "/mcp" {
                 req = req.header("accept", "text/event-stream");
             }
             let resp = req

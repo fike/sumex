@@ -43,6 +43,7 @@ pub struct WorkerNodeServiceImpl {
     pub(super) auth_token: Option<String>,
     pub(super) grpc_client_tls: Option<ClientTlsConfig>,
     pub(super) allowed_control_plane_origins: Vec<(String, String, u16)>,
+    pub(super) require_allowed_control_plane: bool,
 }
 
 impl WorkerNodeServiceImpl {
@@ -65,6 +66,7 @@ impl WorkerNodeServiceImpl {
             auth_token: None,
             grpc_client_tls: None,
             allowed_control_plane_origins: Vec::new(),
+            require_allowed_control_plane: false,
         }
     }
 
@@ -93,6 +95,11 @@ impl WorkerNodeServiceImpl {
         }
         self.allowed_control_plane_origins = origins;
         Ok(self)
+    }
+
+    pub fn with_require_allowed_control_plane(mut self, required: bool) -> Self {
+        self.require_allowed_control_plane = required;
+        self
     }
 
     pub(super) fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -209,9 +216,18 @@ impl WorkerNodeServiceImpl {
             normalize_endpoint_origin(endpoint, self.grpc_client_tls.is_some()).map_err(|e| {
                 Status::invalid_argument(format!("invalid control_plane_endpoint: {e}"))
             })?;
-        if !self.allowed_control_plane_origins.is_empty()
-            && !self.allowed_control_plane_origins.contains(&origin)
-        {
+        if self.allowed_control_plane_origins.is_empty() {
+            if self.require_allowed_control_plane {
+                return Err(Status::permission_denied(
+                    "control_plane_endpoint rejected: no --allowed-control-plane-url or --control-plane-url configured",
+                ));
+            }
+            if !crate::mcp::is_loopback_name(&origin.1) {
+                return Err(Status::permission_denied(
+                    "control_plane_endpoint must be loopback when no control-plane allowlist is configured",
+                ));
+            }
+        } else if !self.allowed_control_plane_origins.contains(&origin) {
             return Err(Status::permission_denied(
                 "control_plane_endpoint is not in the worker allowlist",
             ));

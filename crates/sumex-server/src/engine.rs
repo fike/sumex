@@ -1636,6 +1636,137 @@ export default definePipeline({
     }
 
     #[tokio::test]
+    async fn wave_a2_untrusted_fork_run_skips_action_cache_writes() {
+        let outer = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(outer.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(outer.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let repo_dir = outer.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "fork-ro-cas",
+  steps: [
+    step("api", {
+      inputs: ["lib.rs"],
+      cache_policy: "read_write",
+      command: ["true"],
+    }),
+    step("check", {
+      depends_on: ["api"],
+      inputs: ["lib.rs"],
+      interface_inputs: ["lib.rs"],
+      cache_policy: "read_write",
+      ast_early_cutoff: { enabled: true },
+      outputs: ["out.txt"],
+      command: ["sh", "-c", "printf 'ok' > out.txt"],
+    }),
+  ],
+});
+"#;
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), pipeline).unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&repo_dir)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let sub = PatchSubmission {
+            repo_id: repo_dir.to_string_lossy().into_owned(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: AuditActor {
+                kind: "HUMAN".into(),
+                identity: "fork-user".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            preapplied_diff: false,
+            speculative_queue: false,
+        };
+        let fork_res = engine
+            .execute_patch_with_options(
+                sub.clone(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.clone()),
+                    trusted_pipeline_ts: Some(pipeline.into()),
+                    force_high_risk_isolation: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fork_res.state, "PASSED");
+        let fork_check = fork_res
+            .steps
+            .iter()
+            .find(|s| s.step_id == "check")
+            .unwrap();
+        assert_eq!(fork_check.cache_hit, "NONE");
+        assert!(
+            !fork_check.output_digests.is_empty(),
+            "SLSA output digests should still be collected on untrusted runs"
+        );
+
+        // Subsequent trusted run must NOT hit an action cache entry written by the fork PR.
+        let trusted_res = engine
+            .execute_patch_with_options(
+                sub.clone(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.clone()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(trusted_res.state, "PASSED");
+        assert!(trusted_res.steps.iter().all(|s| s.cache_hit == "NONE"));
+
+        // Confirm action keys match: a third trusted run hits EXACT_CAS populated by run #2.
+        let cached_res = engine
+            .execute_patch_with_options(
+                sub,
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached_res.state, "PASSED");
+        assert!(cached_res.steps.iter().all(|s| s.cache_hit == "EXACT_CAS"));
+    }
+
+    #[tokio::test]
     async fn issue_114_and_116_red_engine_outputs_cas_unknown_target_evals_and_wave_abort() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -4402,7 +4533,7 @@ export default definePipeline({
         );
         assert_eq!(
             slsa_val["predicate"]["buildDefinition"]["externalParameters"]["policy"]["decision"],
-            "AUTO_MERGE"
+            "HUMAN_REVIEW_REQUIRED"
         );
         assert_eq!(
             slsa_val["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"]["gitCommit"],
@@ -4515,6 +4646,193 @@ export default definePipeline({
         assert!(
             closed_err.to_string().contains("fail-closed"),
             "unexpected error: {closed_err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave_a2_provenance_stages_fail_closed_audit_and_diagnostics_redaction() {
+        use sumex_distill::{
+            CompressionStats, DistilledDiagnostic, DistilledDiagnostics, FlakinessReport,
+        };
+
+        // 1. collect_effective_run_stages unions executed DAG step stages with requested stages.
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "eff-stages",
+  steps: [
+    step("check", { stage: "pre_pr", command: ["true"] }),
+    step("pub", { stage: "release", command: ["true"] })
+  ]
+});"#;
+        let dag = sumex_dsl::evaluate_pipeline_ts(pipeline).unwrap();
+        let steps = vec![RunStepResult {
+            step_id: "pub".into(),
+            state: "PASSED".into(),
+            cache_hit: "NONE".into(),
+            duration_ms: 1,
+            exit_code: 0,
+            flaky_detected: false,
+            raw_log_cas_hash: "sha256:".to_string() + &"0".repeat(64),
+            output_digests: vec![],
+            runner_backend: "local".into(),
+            vm_boot_ms: 0,
+            worker_id: None,
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+        }];
+        let eff = runner::collect_effective_run_stages(&[Stage::PrePr], &steps, Some(&dag));
+        assert_eq!(eff, vec![Stage::PrePr, Stage::Release]);
+
+        // 2. build_slsa_statement_for_run fails on invalid hash when fail_closed=true, falls back when false.
+        let actor = AuditActor {
+            kind: "HUMAN".into(),
+            identity: "tester".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        };
+        let bad_slsa_input = sumex_policy::SlsaProvenanceInput {
+            run_id: "r1",
+            repo_id: "fike/sumex",
+            base_commit: "HEAD",
+            virtual_tree_hash: "not-a-valid-sha256",
+            runner_backend: "local",
+            actor: &actor,
+            step_log_hashes: &[],
+            finished_on_unix_ms: 1,
+            git_commit: None,
+            declared_outputs: &[],
+            pipeline_sha256: None,
+            policy_summary: None,
+            stages: &[],
+        };
+        assert!(runner::build_slsa_statement_for_run(&bad_slsa_input, true).is_err());
+        assert!(runner::build_slsa_statement_for_run(&bad_slsa_input, false).is_ok());
+        assert!(!runner::strict_slsa_required(false, false));
+        assert!(!runner::strict_slsa_required(false, true));
+        assert!(!runner::strict_slsa_required(true, false));
+        assert!(runner::strict_slsa_required(true, true));
+
+        // 3. Fail-closed signing failure logs PROVENANCE_SIGNING_FAILED and redacts cosign stderr secrets.
+        let dir = tempfile::tempdir().unwrap();
+        let dyn_secret = format!("ghp_{}", "z".repeat(36));
+        let mut vault = SecretVault::new();
+        vault.insert("COSIGN_ERR_SEC", &dyn_secret);
+        let python_bin = if std::path::Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let fail_cosign = dir.path().join("fail-secret-cosign");
+        std::fs::write(
+            &fail_cosign,
+            format!("#!{python_bin}\nimport sys\nsys.stderr.write('leaked {dyn_secret}\\n')\nsys.exit(2)\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fail_cosign, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit = AuditLog::open(&audit_path).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault.clone(),
+        )
+        .with_provenance_signing(crate::provenance::ProvenanceSigningConfig {
+            mode: crate::provenance::ProvenanceSigningMode::CosignKeyless,
+            cosign_bin: fail_cosign,
+            stages: vec![Stage::Release],
+            fail_closed: true,
+            ..crate::provenance::ProvenanceSigningConfig::default()
+        });
+        let err = engine
+            .execute_patch(PatchSubmission {
+                repo_id: "fike/sumex".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipeline.as_bytes().to_vec(),
+                    mode: None,
+                }],
+                actor,
+                target_steps: vec![],
+                stages: vec![],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+            .unwrap_err();
+        let err_msg = format!("{err:#}");
+        assert!(err_msg.contains("fail-closed"), "{err_msg}");
+        assert!(!err_msg.contains(&dyn_secret), "{err_msg}");
+        assert!(err_msg.contains("[REDACTED_BY_SUMEX]"), "{err_msg}");
+        let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            audit_text.contains("\"PROVENANCE_SIGNING_FAILED\""),
+            "expected PROVENANCE_SIGNING_FAILED in audit log: {audit_text}"
+        );
+
+        // 4. redact_diagnostics_with redacts workdir, code, and file in addition to message/hint/etc.
+        let mut diag = DistilledDiagnostics {
+            schema_version: "1".into(),
+            run_id: "r1".into(),
+            step_id: "check".into(),
+            flakiness: FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: CompressionStats {
+                raw_bytes: 10,
+                distilled_bytes: 10,
+                compression_ratio: 1.0,
+                estimated_tokens_saved: 0,
+            },
+            raw_log_cas_hash: "sha256:".to_string() + &"0".repeat(64),
+            workdir: Some(format!("svc/{dyn_secret}")),
+            diagnostics: vec![DistilledDiagnostic {
+                id: "d1".into(),
+                severity: "error".into(),
+                category: "compiler".into(),
+                code: Some(format!("E_{dyn_secret}")),
+                file: Some(format!("src/{dyn_secret}.rs")),
+                line: Some(1),
+                end_line: None,
+                column: None,
+                message: "boom".into(),
+                hint: None,
+                symbol_signature: None,
+                ast_context: None,
+                clean_stack_trace: vec![],
+            }],
+            truncated_count: 0,
+        };
+        pipeline_io::redact_diagnostics_with(&mut diag, |s| vault.redact_str(s));
+        assert!(!diag.workdir.unwrap().contains(&dyn_secret));
+        assert!(
+            !diag.diagnostics[0]
+                .code
+                .as_ref()
+                .unwrap()
+                .contains(&dyn_secret)
+        );
+        assert!(
+            !diag.diagnostics[0]
+                .file
+                .as_ref()
+                .unwrap()
+                .contains(&dyn_secret)
         );
     }
 }

@@ -123,6 +123,18 @@ struct Args {
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     auth_token: Option<String>,
 
+    /// Dedicated Bearer token authenticating Control Plane <-> Worker gRPC RPCs (defaults to --auth-token)
+    #[arg(long, env = "SUMEX_WORKER_AUTH_TOKEN")]
+    worker_auth_token: Option<String>,
+
+    /// Optional comma-separated host/suffix/CIDR allowlist for RegisterWorker endpoints
+    #[arg(
+        long = "allowed-worker-hosts",
+        env = "SUMEX_ALLOWED_WORKER_HOSTS",
+        value_delimiter = ','
+    )]
+    allowed_worker_hosts: Vec<String>,
+
     /// Explicitly allow unauthenticated non-loopback binds (development only; insecure)
     #[arg(long, env = "SUMEX_ALLOW_UNAUTHENTICATED", default_value_t = false)]
     allow_unauthenticated: bool,
@@ -715,6 +727,18 @@ fn build_grpc_tls_configs(
     Ok((server_tls, client_tls))
 }
 
+fn should_warn_shared_worker_token(
+    cluster_enabled: bool,
+    worker_auth_token: Option<&str>,
+    auth_token: Option<&str>,
+) -> bool {
+    cluster_enabled && worker_auth_token.is_none() && auth_token.is_some()
+}
+
+fn worker_registry_requires_tls(grpc_tls_enabled: bool, grpc_client_tls_enabled: bool) -> bool {
+    grpc_tls_enabled || grpc_client_tls_enabled
+}
+
 fn should_expose_worker_registry(runner: &RunnerBackend) -> bool {
     matches!(
         runner,
@@ -797,7 +821,10 @@ fn build_optional_k8s_runner_with_tls(
             worker_port: args.k8s_worker_port,
             control_plane_advertise_url: advertise_url.to_string(),
             claim_timeout: Duration::from_secs(args.k8s_claim_timeout_secs),
-            worker_auth_token: args.auth_token.clone(),
+            worker_auth_token: args
+                .worker_auth_token
+                .clone()
+                .or_else(|| args.auth_token.clone()),
         },
         registry.clone(),
     )?
@@ -860,6 +887,7 @@ fn build_secret_vault_with(
     for (name, opt_val) in [
         ("SUMEX_GITHUB_TOKEN", args.github_token.as_deref()),
         ("SUMEX_AUTH_TOKEN", args.auth_token.as_deref()),
+        ("SUMEX_WORKER_AUTH_TOKEN", args.worker_auth_token.as_deref()),
         ("SUMEX_EVAL_API_KEY", args.eval_api_key.as_deref()),
         ("SUMEX_K8S_TOKEN", args.k8s_token.as_deref()),
     ] {
@@ -930,6 +958,7 @@ fn validate_listener_auth_policy(
 fn detect_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
     const SECRET_FLAGS: &[&str] = &[
         "--auth-token",
+        "--worker-auth-token",
         "--github-token",
         "--eval-api-key",
         "--k8s-token",
@@ -1092,6 +1121,11 @@ async fn run_server_with_shutdown(
     external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
+    validate_auth_token_arg(args.worker_auth_token.as_deref())?;
+    let effective_worker_token = args
+        .worker_auth_token
+        .clone()
+        .or_else(|| args.auth_token.clone());
     let telemetry_guard = sumex_server::metrics::init_otel_metrics(args.otlp_endpoint.as_deref())?;
     let (grpc_server_tls, grpc_client_tls) = build_grpc_tls_configs(&args)?;
     let grpc_tls_enabled = grpc_server_tls.is_some();
@@ -1146,6 +1180,15 @@ async fn run_server_with_shutdown(
     let eval_client = build_optional_eval_client(&args)?;
 
     let cluster_enabled = should_expose_worker_registry(&args.runner);
+    if should_warn_shared_worker_token(
+        cluster_enabled,
+        args.worker_auth_token.as_deref(),
+        args.auth_token.as_deref(),
+    ) {
+        tracing::warn!(
+            "WorkerRegistryService is sharing --auth-token with ControlPlane/MCP; set --worker-auth-token / SUMEX_WORKER_AUTH_TOKEN to separate client and worker planes"
+        );
+    }
     let worker_registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
     let advertise_url = default_advertise_url_with_tls(
         args.control_plane_advertise_url.clone(),
@@ -1236,7 +1279,7 @@ async fn run_server_with_shutdown(
                     &args,
                     advertise_url.clone(),
                 )
-                .with_auth_token(args.auth_token.clone())
+                .with_auth_token(effective_worker_token.clone())
                 .with_grpc_tls(grpc_client_tls.clone()),
             );
             let ephemeral_pool = build_optional_k8s_runner_with_tls(
@@ -1322,7 +1365,7 @@ async fn run_server_with_shutdown(
                     &args,
                     advertise_url.clone(),
                 )
-                .with_auth_token(args.auth_token.clone())
+                .with_auth_token(effective_worker_token.clone())
                 .with_grpc_tls(grpc_client_tls.clone()),
             );
             let ephemeral_pool_b = build_optional_k8s_runner_with_tls(
@@ -1481,8 +1524,12 @@ async fn run_server_with_shutdown(
     let worker_registry_service = cluster_enabled.then(|| {
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
-                .with_auth_token(args.auth_token.clone())
-                .with_require_tls(grpc_tls_enabled || grpc_client_tls_enabled),
+                .with_auth_token(effective_worker_token.clone())
+                .with_require_tls(worker_registry_requires_tls(
+                    grpc_tls_enabled,
+                    grpc_client_tls_enabled,
+                ))
+                .with_allowed_worker_hosts(args.allowed_worker_hosts.clone()),
         )
         .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
@@ -2813,5 +2860,43 @@ mod tests {
             sumex_server::provenance::ProvenanceSigningMode::CosignKey
         );
         assert_eq!(key_cfg.key_path, Some(PathBuf::from("/keys/cosign.key")));
+    }
+
+    #[test]
+    fn wave_a2_parses_worker_auth_token_and_allowed_worker_hosts() {
+        let client_tok = format!("cl_{}", "c".repeat(20));
+        let worker_tok = format!("wk_{}", "w".repeat(20));
+        let args = Args::try_parse_from([
+            "sumex-server",
+            "--auth-token",
+            &client_tok,
+            "--worker-auth-token",
+            &worker_tok,
+            "--allowed-worker-hosts",
+            "10.0.0.0/8,.svc.cluster.local",
+        ])
+        .unwrap();
+        assert_eq!(args.worker_auth_token.as_deref(), Some(worker_tok.as_str()));
+        assert_eq!(
+            args.allowed_worker_hosts,
+            vec!["10.0.0.0/8", ".svc.cluster.local"]
+        );
+        let argv = vec!["sumex-server".into(), "--worker-auth-token=secret".into()];
+        assert_eq!(detect_cli_secret_flags(&argv), vec!["--worker-auth-token"]);
+        let vault = build_secret_vault(&args).unwrap();
+        let scrubbed = vault.redact_str(&format!("wk={worker_tok}"));
+        assert!(!scrubbed.contains(&worker_tok));
+        assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
+        assert!(should_warn_shared_worker_token(true, None, Some("cl")));
+        assert!(!should_warn_shared_worker_token(false, None, Some("cl")));
+        assert!(!should_warn_shared_worker_token(
+            true,
+            Some("wk"),
+            Some("cl")
+        ));
+        assert!(!should_warn_shared_worker_token(true, None, None));
+        assert!(!worker_registry_requires_tls(false, false));
+        assert!(worker_registry_requires_tls(true, false));
+        assert!(worker_registry_requires_tls(false, true));
     }
 }

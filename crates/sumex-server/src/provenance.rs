@@ -240,6 +240,43 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+/// Environment variables forwarded to the `cosign` child process.
+/// All other process variables (including Sumex auth tokens and unrelated cloud secrets) are cleared.
+const COSIGN_ALLOWED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "COSIGN_PASSWORD",
+    "COSIGN_YES",
+    "SIGSTORE_ID_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+];
+
+pub(crate) fn build_cosign_env_with<F>(lookup: F) -> Vec<(String, String)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut env = Vec::new();
+    for key in COSIGN_ALLOWED_ENV_VARS {
+        if let Some(val) = lookup(key)
+            && !val.is_empty()
+        {
+            env.push(((*key).to_string(), val));
+        }
+    }
+    env
+}
+
 async fn run_cosign_once(
     cfg: &ProvenanceSigningConfig,
     statement_path: &Path,
@@ -247,8 +284,11 @@ async fn run_cosign_once(
     tsa_failover: bool,
 ) -> Result<(bool, String)> {
     let args = build_cosign_sign_args(cfg, statement_path, bundle_path, tsa_failover);
+    let cosign_env = build_cosign_env_with(|k| std::env::var(k).ok());
     let mut cmd = Command::new(&cfg.cosign_bin);
     cmd.args(&args)
+        .env_clear()
+        .envs(cosign_env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -721,5 +761,34 @@ open(args[args.index("--bundle") + 1], "w").write("[]")
             std::os::unix::fs::symlink(&exact_path, &link_path).unwrap();
             assert!(read_and_validate_bundle(&link_path).is_err());
         }
+    }
+
+    #[test]
+    fn wave_a2_cosign_env_allowlist_strips_unrelated_secrets_and_empty_values() {
+        let dyn_auth = format!("tok_{}", "a".repeat(24));
+        let dyn_gh = format!("ghp_{}", "b".repeat(36));
+        let dyn_aws = format!("secret_{}", "c".repeat(20));
+        let fake_env = |key: &str| -> Option<String> {
+            match key {
+                "PATH" => Some("/usr/bin:/bin".into()),
+                "HOME" => Some("/tmp/home".into()),
+                "TMPDIR" => Some(String::new()),
+                "COSIGN_YES" => Some("true".into()),
+                "SIGSTORE_ID_TOKEN" => Some("oidc-token".into()),
+                "SUMEX_AUTH_TOKEN" => Some(dyn_auth.clone()),
+                "SUMEX_GITHUB_TOKEN" => Some(dyn_gh.clone()),
+                "AWS_SECRET_ACCESS_KEY" => Some(dyn_aws.clone()),
+                _ => None,
+            }
+        };
+        let built = build_cosign_env_with(fake_env);
+        assert!(built.contains(&("PATH".to_string(), "/usr/bin:/bin".to_string())));
+        assert!(built.contains(&("HOME".to_string(), "/tmp/home".to_string())));
+        assert!(built.contains(&("COSIGN_YES".to_string(), "true".to_string())));
+        assert!(built.contains(&("SIGSTORE_ID_TOKEN".to_string(), "oidc-token".to_string())));
+        assert!(!built.iter().any(|(k, _)| k == "TMPDIR"));
+        assert!(!built.iter().any(|(k, _)| k == "SUMEX_AUTH_TOKEN"));
+        assert!(!built.iter().any(|(k, _)| k == "SUMEX_GITHUB_TOKEN"));
+        assert!(!built.iter().any(|(k, _)| k == "AWS_SECRET_ACCESS_KEY"));
     }
 }

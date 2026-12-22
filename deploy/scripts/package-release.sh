@@ -139,6 +139,14 @@ TAG_VERSION="v${RAW_VERSION#v}"
 PLAIN_VERSION="${TAG_VERSION#v}"
 HOST_TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
 TARGET="${ARG_TARGET:-$HOST_TARGET}"
+if [[ ! "$TAG_VERSION" =~ ^v[0-9A-Za-z._+-]+$ ]] || [[ "$TAG_VERSION" == *".."* ]] || [[ "$TAG_VERSION" == *"/"* ]]; then
+  echo "error: invalid release version '${TAG_VERSION}'" >&2
+  exit 1
+fi
+if [[ ! "$TARGET" =~ ^[a-z0-9_]+-[a-z0-9_]+(-[a-z0-9_]+){1,2}$ ]]; then
+  echo "error: invalid target triple '${TARGET}'" >&2
+  exit 1
+fi
 TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 DIST_DIR="${ROOT_DIR}/dist"
 STAGE_NAME="sumex-${TAG_VERSION}-${TARGET}"

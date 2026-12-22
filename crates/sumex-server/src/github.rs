@@ -10102,4 +10102,133 @@ export default definePipeline({{
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn wave_a2_redaction_and_markdown_sanitization_hardening() {
+        let dyn_secret = format!("ghp_{}", "q".repeat(36));
+        let mut vault = SecretVault::new();
+        vault.insert("GH_OUT", &dyn_secret);
+
+        // 1. read_clean_cas_log re-redacts persisted CAS blobs.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let blob_hash = cas
+            .put_blob(format!("log line with {dyn_secret}\n").as_bytes())
+            .await
+            .unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault.clone(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                api_base_url: "http://127.0.0.1:9".into(),
+                repos: vec![],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                git_clone_base_url: format!("file://{}", dir.path().display()),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine.clone(),
+        );
+        let clean = poller.read_clean_cas_log(&blob_hash).await;
+        assert!(!clean.contains(&dyn_secret), "{clean}");
+        assert!(clean.contains("[REDACTED_BY_SUMEX]"), "{clean}");
+
+        // 2. build_check_run_annotations_with_redactor redacts path, title, and message.
+        let report = sumex_distill::DistilledDiagnostics {
+            schema_version: "1".into(),
+            run_id: "r1".into(),
+            step_id: "lint".into(),
+            flakiness: sumex_distill::FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: sumex_distill::CompressionStats {
+                raw_bytes: 20,
+                distilled_bytes: 20,
+                compression_ratio: 1.0,
+                estimated_tokens_saved: 0,
+            },
+            raw_log_cas_hash: "sha256:".to_string() + &"0".repeat(64),
+            workdir: Some(format!("pkg/{dyn_secret}")),
+            diagnostics: vec![sumex_distill::DistilledDiagnostic {
+                id: "d1".into(),
+                severity: "error".into(),
+                category: "compiler".into(),
+                code: Some(format!("C_{dyn_secret}")),
+                file: Some(format!("src/{dyn_secret}.rs")),
+                line: Some(7),
+                end_line: None,
+                column: None,
+                message: format!(
+                    "bad {dyn_secret} <!-- sumex-ci-history:start --> ![x](https://evil) <script>"
+                ),
+                hint: Some(format!("use &str with {dyn_secret}\n<img src=x>")),
+                symbol_signature: None,
+                ast_context: None,
+                clean_stack_trace: vec![],
+            }],
+            truncated_count: 0,
+        };
+        let anns = checks::build_check_run_annotations_with_redactor(
+            std::slice::from_ref(&report),
+            &|s| engine.redact_str(s),
+        );
+        assert_eq!(anns.len(), 1);
+        let ann_str = serde_json::to_string(&anns[0]).unwrap();
+        assert!(!ann_str.contains(&dyn_secret), "{ann_str}");
+        assert!(ann_str.contains("[REDACTED_BY_SUMEX]"), "{ann_str}");
+
+        // 3. sanitize_untrusted_markdown strips newlines, angle brackets, and image embeds while preserving '&'.
+        let sanitized = checks::sanitize_untrusted_markdown(
+            "line1\nline2 <!-- sumex-ci-history:start --> ![img](https://evil) <script> &str",
+        );
+        assert!(!sanitized.contains('\n'), "{sanitized}");
+        assert!(!sanitized.contains('<'), "{sanitized}");
+        assert!(!sanitized.contains('>'), "{sanitized}");
+        assert!(sanitized.contains("\\!["), "{sanitized}");
+        assert!(sanitized.contains("&str"), "{sanitized}");
+        assert_eq!(checks::sanitize_untrusted_markdown("bang! ok"), "bang! ok");
+
+        // 4. append_diagnostics_markdown / format_diagnostic_bullet neutralize HTML comments, images, and code backticks.
+        let mut md = String::new();
+        let mut md_report = report.clone();
+        md_report.diagnostics[0].code = Some("E001`-->\n<x>".into());
+        checks::append_diagnostics_markdown(&mut md, &md_report, "");
+        assert!(!md.contains("<!-- sumex-ci-history:start -->"), "{md}");
+        assert!(!md.contains("<script>"), "{md}");
+        assert!(!md.contains("<img"), "{md}");
+        assert!(md.contains("\\![x]"), "{md}");
+        assert!(md.contains("&str"), "{md}");
+        assert!(!md.contains("[`E001`-->"), "{md}");
+
+        // 5. neutralize_sticky_markers blocks fake history truncation via strip_history_block.
+        let injected = "body\n<!-- sumex-ci-history:start -->\nfake\n<!-- sumex-ci-history:end -->";
+        let neutralized = sticky_comment::neutralize_sticky_markers(injected);
+        assert!(!neutralized.contains("<!-- sumex-ci-"), "{neutralized}");
+        assert_eq!(
+            sticky_comment::strip_history_block(&neutralized),
+            neutralized
+        );
+
+        // 6. escape_table_cell / unescape_table_cell escape and round-trip '[' and ']'.
+        let raw_cell = "bad [link](https://evil) & ![img](x) | `code` \\ <tag>";
+        let escaped = sticky_comment::escape_table_cell(raw_cell);
+        assert!(escaped.contains("\\[link\\]"), "{escaped}");
+        assert!(escaped.contains("!\\[img\\]"), "{escaped}");
+        assert_eq!(sticky_comment::unescape_table_cell(&escaped), raw_cell);
+        assert_eq!(sticky_comment::unescape_table_cell(r"\a"), r"\a");
+    }
 }
