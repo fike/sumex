@@ -37,6 +37,7 @@ pub fn compute_unshare_flags(needs_userns: bool, isolate_network: bool) -> i32 {
 }
 
 /// Privilege level determined before calling `unshare(2)`.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NamespacePrivilege {
     Root,
@@ -46,6 +47,7 @@ pub(crate) enum NamespacePrivilege {
 /// Evaluates EUID and sysctl flags before running the one-time userns fork probe.
 /// Returns `Ok(Some(Root))` when EUID is 0, `Ok(None)` when unprivileged userns probing should run,
 /// or `Err(reason)` when sysctl policy forbids unprivileged user namespaces.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn classify_namespace_sysctls(
     euid: u32,
     userns_clone: Option<&str>,
@@ -70,8 +72,8 @@ pub(crate) fn classify_namespace_sysctls(
 }
 
 /// Pre-allocated namespace isolation plan applied after `fork()`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct NamespacePlan {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     flags: i32,
     needs_userns: bool,
     isolate_network: bool,
@@ -80,6 +82,7 @@ pub(crate) struct NamespacePlan {
     summary: String,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl NamespacePlan {
     pub(crate) fn summary(&self) -> &str {
         &self.summary
@@ -87,6 +90,7 @@ impl NamespacePlan {
 }
 
 /// Constructs a `NamespacePlan` from already-probed privilege and IDs.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn build_namespace_plan(
     privilege: NamespacePrivilege,
     uid: u32,

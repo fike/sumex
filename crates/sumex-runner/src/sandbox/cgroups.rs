@@ -334,13 +334,22 @@ impl CgroupV2Guard {
 
     #[cfg(test)]
     pub(crate) fn from_test_file(step_dir: PathBuf, procs_file: &Path) -> Self {
+        Self::from_test_file_with_cleanup(step_dir, procs_file, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_file_with_cleanup(
+        step_dir: PathBuf,
+        procs_file: &Path,
+        remove_on_drop: bool,
+    ) -> Self {
         // SAFETY: test helper opens a regular file inside a `TempDir`.
         let procs_fd = unsafe { open_cgroup_procs_fd(procs_file) }.unwrap();
         Self {
             step_dir,
             procs_fd,
             summary: "test".into(),
-            remove_on_drop: false,
+            remove_on_drop,
         }
     }
 
@@ -627,5 +636,39 @@ mod tests {
 
         let guard = CgroupV2Guard::from_test_file(step_dir.clone(), &root.join("cgroup.procs"));
         assert_eq!(guard.summary(), "test");
+        drop(guard);
+
+        // Deterministic Drop verification in TempDir (independent of read-only /sys/fs/cgroup).
+        let keep_dir = root.join("keep-cg");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        let keep_guard = CgroupV2Guard::from_test_file_with_cleanup(
+            keep_dir.clone(),
+            &root.join("cgroup.procs"),
+            false,
+        );
+        drop(keep_guard);
+        assert!(keep_dir.exists(), "remove_on_drop=false must preserve dir");
+
+        let rm_dir = root.join("rm-cg");
+        std::fs::create_dir_all(&rm_dir).unwrap();
+        let rm_guard = CgroupV2Guard::from_test_file_with_cleanup(
+            rm_dir.clone(),
+            &root.join("cgroup.procs"),
+            true,
+        );
+        drop(rm_guard);
+        assert!(!rm_dir.exists(), "remove_on_drop=true must remove dir");
+
+        let kill_dir = root.join("kill-cg");
+        std::fs::create_dir_all(&kill_dir).unwrap();
+        let kill_file = kill_dir.join("cgroup.kill");
+        std::fs::write(&kill_file, "").unwrap();
+        let kill_guard = CgroupV2Guard::from_test_file_with_cleanup(
+            kill_dir.clone(),
+            &root.join("cgroup.procs"),
+            true,
+        );
+        drop(kill_guard);
+        assert_eq!(std::fs::read_to_string(&kill_file).unwrap(), "1");
     }
 }
