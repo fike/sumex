@@ -2001,10 +2001,12 @@ export default definePipeline({
 
         let prs_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
         let comments: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let check_patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
 
         let prs_r = prs_payload.clone();
         let comments_r1 = comments.clone();
         let comments_r2 = comments.clone();
+        let check_patches_r = check_patches.clone();
         let app = Router::new()
             .route(
                 "/repos/acme/sec/pulls",
@@ -2040,7 +2042,13 @@ export default definePipeline({
             )
             .route(
                 "/repos/acme/sec/check-runs/{id}",
-                patch(|| async { (StatusCode::OK, Json(serde_json::json!({"id": 1}))) }),
+                patch(move |Json(v): Json<Value>| {
+                    let cp = check_patches_r.clone();
+                    async move {
+                        cp.lock().await.push(v);
+                        (StatusCode::OK, Json(serde_json::json!({"id": 1})))
+                    }
+                }),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2089,7 +2097,8 @@ export default definePipeline({
             },
             engine.clone(),
         )
-        .with_bot_actors(vec!["custom-agent-*".into()]);
+        .with_bot_actors(vec!["custom-agent-*".into()])
+        .with_per_step_checks(true);
 
         // 1. Clean human PR -> Pool A (1 hit), Pool B (0 hits), AUTO_MERGE
         *prs_payload.lock().await = vec![serde_json::json!({
@@ -2178,6 +2187,10 @@ export default definePipeline({
                 .violations
                 .contains(&"SECRET_LEAK_AWS_KEY".to_string())
         );
+        assert!(check_patches.lock().await.iter().any(|p| {
+            p["conclusion"] == "cancelled"
+                && p["output"]["title"] == "Cancelled — Blocked by Policy"
+        }));
     }
 
     #[test]
@@ -9852,6 +9865,22 @@ export default definePipeline({
         assert!(
             !hint_md.contains("SandboxClaim / agent-sandbox-controller"),
             "{hint_md}"
+        );
+        let transport_hint = checks::runner_error_remediation_hint_for_error(
+            checks::RunnerErrorCategory::WorkerTimeoutOrTransport,
+            "remote runner error: connection refused",
+        );
+        assert!(
+            !transport_hint.contains("not a `SandboxClaim` provisioning failure"),
+            "{transport_hint}"
+        );
+        let pool_b_hint = checks::runner_error_remediation_hint_for_error(
+            checks::RunnerErrorCategory::PoolBUnavailable,
+            spoofed,
+        );
+        assert!(
+            pool_b_hint.contains("`SandboxClaim` / `agent-sandbox-controller`"),
+            "{pool_b_hint}"
         );
 
         // 2. End-to-end PR timeout: real step emits secret + partial log, times out, redacts secret,
