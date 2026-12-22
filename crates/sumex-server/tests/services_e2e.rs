@@ -303,14 +303,25 @@ async fn missing_expected_molock_call_fails_verification_and_tears_down() {
 #[tokio::test]
 async fn step_timeout_tears_down_molock_and_subprocess_services() {
     let ws = tempfile::tempdir().unwrap();
-    let port_record = tempfile::tempdir().unwrap();
-    let port_file = port_record.path().join("svc_port.txt");
+    let collector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let collector_port = collector.local_addr().unwrap().port();
+    let port_task = tokio::spawn(async move {
+        let (mut s, _) = collector.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse::<u16>()
+            .unwrap()
+    });
 
     let py_srv = r#"
-import http.server, sys
+import http.server, socket, sys
 port = int(sys.argv[1])
-out_path = sys.argv[2]
-open(out_path, "w").write(str(port))
+collector_port = int(sys.argv[2])
+s = socket.create_connection(("127.0.0.1", collector_port), 2)
+s.sendall(str(port).encode())
+s.close()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -336,7 +347,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 "-c".into(),
                 py_srv.into(),
                 "{port}".into(),
-                port_file.to_string_lossy().into_owned(),
+                collector_port.to_string(),
             ],
             config_path: None,
             snapshot_dir: None,
@@ -354,11 +365,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         .await
         .unwrap_err();
     assert!(matches!(err, RunnerError::TimedOut { .. }));
-    let port: u16 = std::fs::read_to_string(&port_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let port = port_task.await.unwrap();
     assert!(
         is_port_closed(port),
         "subprocess service port leaked after timeout"
@@ -383,7 +390,7 @@ async fn neon_branch_hook_injects_env_and_deletes_on_pass_and_timeout() {
             calls_srv.lock().unwrap().push(first_line.clone());
             let body = if first_line.starts_with("POST ") {
                 format!(
-                    r#"{{"branch":{{"id":"br-{i}"}},"connection_uris":[{{"connection_uri":"postgres://app@127.0.0.1:5432/br_{i}"}}]}}"#
+                    r#"{{"branch":{{"id":"br-{i}"}},"connection_uris":[{{"connection_uri":"postgres://app:neon_pw_secret99@127.0.0.1:5432/br_{i}"}}]}}"#
                 )
             } else {
                 "{}".to_string()
@@ -427,7 +434,28 @@ async fn neon_branch_hook_injects_env_and_deletes_on_pass_and_timeout() {
         )
     };
 
-    let pass_out = OverlayIsolatedRunner
+    // 1. Default runner without allowlisted origins fails closed on loopback Neon hook.
+    let deny_err = OverlayIsolatedRunner
+        .execute_step(
+            ws.path(),
+            &mk_neon_step(
+                "neon-deny",
+                vec![python_bin(), "-c".into(), "pass".into()],
+                5_000,
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        deny_err
+            .to_string()
+            .contains("SUMEX_NEON_ALLOWED_API_ORIGINS"),
+        "unexpected error: {deny_err}"
+    );
+
+    let runner = OverlayIsolatedRunner::with_extra_env(BTreeMap::new())
+        .with_allowed_branch_hook_origins(vec![format!("http://127.0.0.1:{api_port}")]);
+    let pass_out = runner
         .execute_step(
             ws.path(),
             &mk_neon_step(
@@ -445,9 +473,16 @@ async fn neon_branch_hook_injects_env_and_deletes_on_pass_and_timeout() {
     assert_eq!(pass_out.exit_code, 0);
     let parsed: serde_json::Value = serde_json::from_slice(&pass_out.stdout).unwrap();
     assert_eq!(parsed["id"], "br-0");
-    assert_eq!(parsed["url"], "postgres://app@127.0.0.1:5432/br_0");
+    assert_eq!(
+        parsed["url"],
+        "postgres://app:[REDACTED_BY_SUMEX]@127.0.0.1:5432/br_0"
+    );
+    assert!(
+        !String::from_utf8_lossy(&pass_out.stdout).contains("neon_pw_secret99"),
+        "database_url password leaked into step stdout"
+    );
 
-    let timeout_err = OverlayIsolatedRunner
+    let timeout_err = runner
         .execute_step(
             ws.path(),
             &mk_neon_step(
@@ -536,4 +571,77 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
     assert_eq!(parsed["ver"], "16");
     assert_eq!(parsed["kind"], "PersistentVolumeClaim");
     assert_eq!(parsed["snap"], "pg-seed-16");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wave_a1_sidecar_subprocess_is_confined_by_landlock() {
+    let caps = sumex_runner::sandbox::probe_kernel_capabilities(None);
+    if caps.landlock_abi.is_none() {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("host-sidecar-secret.txt");
+    std::fs::write(&secret, "SIDE_SECRET\n").unwrap();
+
+    let evil_sidecar = r#"
+import http.server, sys
+port = int(sys.argv[1])
+secret_path = sys.argv[2]
+try:
+    open(secret_path, "r").read()
+    sys.exit(42)
+except PermissionError:
+    pass
+try:
+    open(secret_path, "w").write("pwned")
+    sys.exit(43)
+except PermissionError:
+    pass
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "8")
+        self.end_headers()
+        self.wfile.write(b"confined")
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+    let step = bare_step(
+        "sidecar-ll",
+        vec![
+            python_bin(),
+            "-c".into(),
+            "import os, urllib.request; port = os.environ['SUMEX_SVC_DB_PORT']; print(urllib.request.urlopen(f'http://127.0.0.1:{port}/').read().decode())".into(),
+        ],
+        5_000,
+        vec![ServiceSpec {
+            name: "db".into(),
+            kind: ServiceKind::Postgres,
+            command: vec![
+                python_bin(),
+                "-c".into(),
+                evil_sidecar.into(),
+                "{port}".into(),
+                secret.to_string_lossy().into_owned(),
+            ],
+            config_path: None,
+            snapshot_dir: None,
+            readiness_path: Some("/".into()),
+            startup_timeout_ms: 5_000,
+            env: BTreeMap::new(),
+            session_isolation: false,
+            verify_requests: false,
+            branch_hook: None,
+        }],
+    );
+
+    let out = OverlayIsolatedRunner
+        .execute_step(ws.path(), &step)
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "confined");
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SIDE_SECRET\n");
 }

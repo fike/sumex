@@ -28,6 +28,7 @@ impl LocalIsolatedRunner {
             cargo_seed: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::off(),
+            allowed_branch_hook_origins: Vec::new(),
             last_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -40,6 +41,7 @@ impl LocalIsolatedRunner {
             cargo_seed: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
+            allowed_branch_hook_origins: Vec::new(),
             last_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -53,6 +55,7 @@ pub struct EnvLocalRunner {
     cargo_seed: Option<CargoTargetSeedConfig>,
     seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
+    allowed_branch_hook_origins: Vec<String>,
     last_report: Arc<Mutex<Option<KernelIsolationReport>>>,
 }
 
@@ -66,6 +69,12 @@ impl EnvLocalRunner {
     /// Configures read-only base `CARGO_TARGET_DIR` seeding for ephemeral slots.
     pub fn with_cargo_target_seed(mut self, seed: CargoTargetSeedConfig) -> Self {
         self.cargo_seed = Some(seed);
+        self
+    }
+
+    /// Configures explicitly allowlisted loopback origins for Neon `branch_hook` requests.
+    pub fn with_allowed_branch_hook_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_branch_hook_origins = origins;
         self
     }
 
@@ -183,6 +192,7 @@ impl SandboxRunner for LocalIsolatedRunner {
             step,
             &extra_env,
             &KernelSandboxConfig::off(),
+            &[],
         )
         .await?;
         Ok(out)
@@ -235,6 +245,7 @@ impl SandboxRunner for EnvLocalRunner {
             step,
             &scoped_env,
             &self.sandbox,
+            &self.allowed_branch_hook_origins,
         )
         .await?;
         if let Some(sr) = seed_report {
@@ -262,6 +273,7 @@ impl OverlayIsolatedRunner {
             cargo_seed: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
+            allowed_branch_hook_origins: Vec::new(),
             last_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -274,6 +286,7 @@ impl OverlayIsolatedRunner {
             cargo_seed: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
+            allowed_branch_hook_origins: Vec::new(),
             last_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -287,6 +300,7 @@ pub struct EnvOverlayRunner {
     cargo_seed: Option<CargoTargetSeedConfig>,
     seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
+    allowed_branch_hook_origins: Vec<String>,
     last_report: Arc<Mutex<Option<KernelIsolationReport>>>,
 }
 
@@ -298,6 +312,7 @@ impl Default for EnvOverlayRunner {
             cargo_seed: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
+            allowed_branch_hook_origins: Vec::new(),
             last_report: Arc::new(Mutex::new(None)),
         }
     }
@@ -313,6 +328,12 @@ impl EnvOverlayRunner {
     /// Configures read-only base `CARGO_TARGET_DIR` seeding for ephemeral slots.
     pub fn with_cargo_target_seed(mut self, seed: CargoTargetSeedConfig) -> Self {
         self.cargo_seed = Some(seed);
+        self
+    }
+
+    /// Configures explicitly allowlisted loopback origins for Neon `branch_hook` requests.
+    pub fn with_allowed_branch_hook_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_branch_hook_origins = origins;
         self
     }
 
@@ -354,6 +375,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
             step,
             &extra_env,
             &KernelSandboxConfig::best_effort(),
+            &[],
         )
         .await?;
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
@@ -408,6 +430,7 @@ impl SandboxRunner for EnvOverlayRunner {
             step,
             &scoped_env,
             &self.sandbox,
+            &self.allowed_branch_hook_origins,
         )
         .await?;
         if let Some(sr) = seed_report {
