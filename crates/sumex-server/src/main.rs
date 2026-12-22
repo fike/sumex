@@ -10,8 +10,9 @@ use sumex_core::CasStore;
 use sumex_distill::{EvalClient, EvalConfig};
 use sumex_policy::{AuditLog, PolicyEngine, SecretVault};
 use sumex_runner::{
-    FirecrackerConfig, FirecrackerRunner, LocalIsolatedRunner, OverlayIsolatedRunner,
-    SandboxRunner, ToolchainCacheLayout,
+    FirecrackerConfig, FirecrackerRunner, KernelIsolationMode, KernelSandboxConfig,
+    LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner, ToolchainCacheLayout,
+    probe_kernel_capabilities,
 };
 use sumex_server::cluster::{
     HybridSpilloverConfig, HybridSpilloverRunner, K8sSandboxConfig, K8sSandboxPoolRunner,
@@ -26,6 +27,42 @@ use sumex_server::tls::GrpcTlsOptions;
 use tonic::transport::{ClientTlsConfig, Server, ServerTlsConfig};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum KernelIsolationArg {
+    Off,
+    BestEffort,
+    Strict,
+}
+
+fn resolve_kernel_sandbox_config(
+    explicit_mode: Option<KernelIsolationArg>,
+    default_mode: KernelIsolationMode,
+    isolate_network: bool,
+    cgroup_parent: Option<PathBuf>,
+) -> KernelSandboxConfig {
+    let mode = match explicit_mode {
+        Some(KernelIsolationArg::Off) => KernelIsolationMode::Off,
+        Some(KernelIsolationArg::BestEffort) => KernelIsolationMode::BestEffort,
+        Some(KernelIsolationArg::Strict) => KernelIsolationMode::Strict,
+        None => default_mode,
+    };
+    let mut cfg = match mode {
+        KernelIsolationMode::Off => KernelSandboxConfig::off(),
+        KernelIsolationMode::BestEffort => KernelSandboxConfig::best_effort(),
+        KernelIsolationMode::Strict => KernelSandboxConfig::strict(),
+    };
+    cfg.isolate_network = isolate_network;
+    cfg.cgroup_parent = cgroup_parent;
+    cfg
+}
+
+fn kernel_sandbox_startup_capabilities(
+    cfg: &KernelSandboxConfig,
+) -> Option<sumex_runner::KernelCapabilities> {
+    cfg.is_enabled()
+        .then(|| probe_kernel_capabilities(cfg.cgroup_parent.as_deref()))
+}
 
 #[derive(Debug, Clone, ValueEnum)]
 enum RunnerBackend {
@@ -113,6 +150,18 @@ struct Args {
 
     #[arg(long, env = "SUMEX_RUNNER", value_enum, default_value_t = RunnerBackend::Local)]
     runner: RunnerBackend,
+
+    /// Linux kernel isolation mode for `local`/`overlay` runners (defaults to `best-effort` on `overlay`, `off` on `local`)
+    #[arg(long, env = "SUMEX_KERNEL_ISOLATION", value_enum)]
+    kernel_isolation: Option<KernelIsolationArg>,
+
+    /// Isolate step network namespace (`CLONE_NEWNET` with loopback only) when namespaces are active
+    #[arg(long, env = "SUMEX_SANDBOX_ISOLATE_NETWORK", default_value_t = false)]
+    sandbox_isolate_network: bool,
+
+    /// Optional delegated cgroup v2 parent directory override for per-step CPU/memory limits
+    #[arg(long, env = "SUMEX_SANDBOX_CGROUP_PARENT")]
+    sandbox_cgroup_parent: Option<PathBuf>,
 
     #[arg(
         long,
@@ -1012,8 +1061,52 @@ async fn run_server_with_shutdown(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut k8s_runner_handle: Option<Arc<K8sSandboxPoolRunner>> = None;
     let runner: Arc<dyn SandboxRunner> = match args.runner {
-        RunnerBackend::Local => Arc::new(LocalIsolatedRunner),
-        RunnerBackend::Overlay => Arc::new(OverlayIsolatedRunner),
+        RunnerBackend::Local => {
+            let sandbox_cfg = resolve_kernel_sandbox_config(
+                args.kernel_isolation,
+                KernelIsolationMode::Off,
+                args.sandbox_isolate_network,
+                args.sandbox_cgroup_parent.clone(),
+            );
+            if let Some(caps) = kernel_sandbox_startup_capabilities(&sandbox_cfg) {
+                info!(
+                    mode = sandbox_cfg.mode.as_str(),
+                    platform = caps.platform,
+                    cgroup_v2_dir = ?caps.cgroup_v2_dir,
+                    cgroup_controllers = ?caps.cgroup_controllers,
+                    landlock_abi = ?caps.landlock_abi,
+                    seccomp_available = caps.seccomp_available,
+                    userns_available = caps.userns_available,
+                    userns_reason = ?caps.userns_reason,
+                    isolate_network = sandbox_cfg.isolate_network,
+                    "configured Linux kernel isolation for local runner"
+                );
+            }
+            Arc::new(LocalIsolatedRunner::with_sandbox(sandbox_cfg))
+        }
+        RunnerBackend::Overlay => {
+            let sandbox_cfg = resolve_kernel_sandbox_config(
+                args.kernel_isolation,
+                KernelIsolationMode::BestEffort,
+                args.sandbox_isolate_network,
+                args.sandbox_cgroup_parent.clone(),
+            );
+            if let Some(caps) = kernel_sandbox_startup_capabilities(&sandbox_cfg) {
+                info!(
+                    mode = sandbox_cfg.mode.as_str(),
+                    platform = caps.platform,
+                    cgroup_v2_dir = ?caps.cgroup_v2_dir,
+                    cgroup_controllers = ?caps.cgroup_controllers,
+                    landlock_abi = ?caps.landlock_abi,
+                    seccomp_available = caps.seccomp_available,
+                    userns_available = caps.userns_available,
+                    userns_reason = ?caps.userns_reason,
+                    isolate_network = sandbox_cfg.isolate_network,
+                    "configured Linux kernel isolation for overlay runner"
+                );
+            }
+            Arc::new(OverlayIsolatedRunner::with_sandbox(sandbox_cfg))
+        }
         RunnerBackend::Firecracker => {
             let cfg = FirecrackerConfig {
                 firecracker_bin: args.fc_bin.clone(),
@@ -1068,10 +1161,54 @@ async fn run_server_with_shutdown(
             let extra_env = tc_layout.env_overrides(false);
             let local_runner: Arc<dyn SandboxRunner> = match args.hybrid_local_backend {
                 HybridLocalBackend::Overlay => {
-                    Arc::new(OverlayIsolatedRunner::with_extra_env(extra_env))
+                    let sandbox_cfg = resolve_kernel_sandbox_config(
+                        args.kernel_isolation,
+                        KernelIsolationMode::BestEffort,
+                        args.sandbox_isolate_network,
+                        args.sandbox_cgroup_parent.clone(),
+                    );
+                    if let Some(caps) = kernel_sandbox_startup_capabilities(&sandbox_cfg) {
+                        info!(
+                            mode = sandbox_cfg.mode.as_str(),
+                            platform = caps.platform,
+                            cgroup_v2_dir = ?caps.cgroup_v2_dir,
+                            cgroup_controllers = ?caps.cgroup_controllers,
+                            landlock_abi = ?caps.landlock_abi,
+                            seccomp_available = caps.seccomp_available,
+                            userns_available = caps.userns_available,
+                            userns_reason = ?caps.userns_reason,
+                            isolate_network = sandbox_cfg.isolate_network,
+                            "configured Linux kernel isolation for hybrid overlay runner"
+                        );
+                    }
+                    Arc::new(
+                        OverlayIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg),
+                    )
                 }
                 HybridLocalBackend::Local => {
-                    Arc::new(LocalIsolatedRunner::with_extra_env(extra_env))
+                    let sandbox_cfg = resolve_kernel_sandbox_config(
+                        args.kernel_isolation,
+                        KernelIsolationMode::Off,
+                        args.sandbox_isolate_network,
+                        args.sandbox_cgroup_parent.clone(),
+                    );
+                    if let Some(caps) = kernel_sandbox_startup_capabilities(&sandbox_cfg) {
+                        info!(
+                            mode = sandbox_cfg.mode.as_str(),
+                            platform = caps.platform,
+                            cgroup_v2_dir = ?caps.cgroup_v2_dir,
+                            cgroup_controllers = ?caps.cgroup_controllers,
+                            landlock_abi = ?caps.landlock_abi,
+                            seccomp_available = caps.seccomp_available,
+                            userns_available = caps.userns_available,
+                            userns_reason = ?caps.userns_reason,
+                            isolate_network = sandbox_cfg.isolate_network,
+                            "configured Linux kernel isolation for hybrid local runner"
+                        );
+                    }
+                    Arc::new(
+                        LocalIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg),
+                    )
                 }
             };
             let local_vcpus = args.local_vcpus.filter(|&v| v > 0).unwrap_or_else(|| {
@@ -2430,5 +2567,61 @@ mod tests {
             sumex_server::engine::GitHubMergeMethod::Merge
         );
         assert!(build_merge_executor(&gh_with_tok, &gh_with_tok_cfg).is_ok());
+    }
+
+    #[test]
+    fn issue_69_parses_kernel_isolation_flags_and_defaults() {
+        let def = resolve_kernel_sandbox_config(None, KernelIsolationMode::BestEffort, false, None);
+        assert_eq!(def.mode, KernelIsolationMode::BestEffort);
+        assert!(def.is_enabled());
+        assert!(!def.isolate_network);
+        assert!(def.cgroup_parent.is_none());
+
+        let local_def = resolve_kernel_sandbox_config(None, KernelIsolationMode::Off, false, None);
+        assert_eq!(local_def.mode, KernelIsolationMode::Off);
+        assert!(!local_def.is_enabled());
+
+        let parsed = Args::try_parse_from([
+            "sumex-server",
+            "--runner",
+            "overlay",
+            "--kernel-isolation",
+            "strict",
+            "--sandbox-isolate-network",
+            "--sandbox-cgroup-parent",
+            "/sys/fs/cgroup/sumex",
+        ])
+        .expect("kernel isolation args");
+        let cfg = resolve_kernel_sandbox_config(
+            parsed.kernel_isolation,
+            KernelIsolationMode::BestEffort,
+            parsed.sandbox_isolate_network,
+            parsed.sandbox_cgroup_parent,
+        );
+        assert_eq!(cfg.mode, KernelIsolationMode::Strict);
+        assert!(cfg.isolate_network);
+        assert_eq!(
+            cfg.cgroup_parent,
+            Some(PathBuf::from("/sys/fs/cgroup/sumex"))
+        );
+
+        let forced_off = resolve_kernel_sandbox_config(
+            Some(KernelIsolationArg::Off),
+            KernelIsolationMode::BestEffort,
+            true,
+            None,
+        );
+        assert_eq!(forced_off.mode, KernelIsolationMode::Off);
+        assert!(!forced_off.is_enabled());
+
+        let forced_be = resolve_kernel_sandbox_config(
+            Some(KernelIsolationArg::BestEffort),
+            KernelIsolationMode::Off,
+            false,
+            None,
+        );
+        assert_eq!(forced_be.mode, KernelIsolationMode::BestEffort);
+        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::off()).is_none());
+        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::best_effort()).is_some());
     }
 }

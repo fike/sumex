@@ -46,9 +46,22 @@ Both `LocalIsolatedRunner` (`--runner local`) and `OverlayIsolatedRunner` (`--ru
   2. **Workspace path containment:** Validates relative `workdir`, `inputs`, and `outputs` via `cap-std` / path canonicalization (resolving real paths so `../` or symlinks cannot escape).
   3. **Process-group teardown & timeout:** Launches steps in their own Unix process group (`pgid`) with `stdin` closed, `16 MiB` per-stream output bounds, shared `resources.timeout_ms` enforcement across `command`/`commands`, and `-pgid` `SIGKILL` cleanup (so child or background processes never leak after a timeout).
   4. **Copy-on-Write workspace layer (`overlay` only):** Uses rootless `fuse-overlayfs` (or kernel `mount -t overlay`) with an automatic filtered-copy fallback on macOS or containers lacking `/dev/fuse`. Declared `step.outputs` are copied back out on exit `0` before tearing down the overlay mount (`~8.4 ms` E2E overhead).
-- **Explicit `v0.2.0` isolation boundaries:**
-  - `local` and `overlay` execute directly on the host or container OS **without** Linux user/PID/mount/net namespaces (separate OS process/network views), Landlock (filesystem sandboxing), `seccomp-bpf` (syscall filtering), or `cgroups v2` (OS-enforced CPU/RAM limits; tracked for `v0.3.0` in [`#69`](https://github.com/fike/sumex/issues/69)).
-  - `step.resources.vcpus` and `memory_mb` are used for **cluster scheduling and FinOps accounting**, not OS-enforced limits on `local` or `overlay`.
+- **Linux kernel isolation (`overlay` default `best-effort`, opt-in on `local` via `--kernel-isolation`):**
+  - On Linux, `OverlayIsolatedRunner` applies four defense-in-depth kernel layers in `best-effort` mode by default (`off` disables all; `strict` fails closed with `RunnerError::Sandbox` if any enabled layer cannot be enforced):
+    1. **Cgroups v2 resource limits:** Creates a per-step cgroup under the nearest writable delegated parent (or `--sandbox-cgroup-parent`), writes `cpu.max`, `memory.max`, `memory.oom.group=1`, and `pids.max=2048` from `step.resources`, and kills/removes the cgroup on step exit.
+    2. **Landlock filesystem confinement:** Grants RW access only to the canonical workspace root, a private per-step `TMPDIR`, configured toolchain caches (`CARGO_TARGET_DIR`, `GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS` `-Dmaven.repo.local`, `npm`/`bun`/`uv`/`pip`/`playwright`, `CARGO_HOME`), and safe `/dev/{null,zero,full,urandom,random}` nodes; grants RO access to system runtime dirs, curated `/etc/*` entries (excluding `/etc/shadow`, `/etc/ssh`, `/etc/sudoers`, `/etc/kubernetes`), `PATH` entries, `RUSTUP_HOME`, and `SUMEX_DIFF_FILE`.
+    3. **Baseline `seccomp-bpf` denylist:** Enforces `PR_SET_NO_NEW_PRIVS`, verifies syscall architecture (`x86_64` / `aarch64`), and rejects high-risk syscalls (`ptrace`, `bpf`, module loading, `kexec_*`, `mount`/`pivot_root`/`chroot`/`setns`/`unshare`, keyring, `io_uring`, clock/hostname mutation) with `EPERM`.
+    4. **Linux namespaces (optional network isolation via `--sandbox-isolate-network`):** Probes unprivileged userns + `uid_map` once before `fork()`; when permitted (or running as root), unshares mount (`MS_REC | MS_PRIVATE`), UTS, IPC, and optional loopback-only network namespaces.
+  - **Graceful degradation matrix (`best-effort` mode):**
+
+    | Host Condition | Degraded Layer | Still Enforced |
+    | :--- | :--- | :--- |
+    | Ubuntu `apparmor_restrict_unprivileged_userns=1` or `unprivileged_userns_clone=0` | `namespaces` | `cgroups` + `landlock` + `seccomp` |
+    | Container without delegated writable cgroup v2 `cpu`/`memory` subtree | `cgroups` | `landlock` + `seccomp` (+ `namespaces` if permitted) |
+    | Linux kernel `< 5.13` or Landlock LSM disabled | `landlock` | `cgroups` + `seccomp` (+ `namespaces` if permitted) |
+    | macOS / non-Linux host | all kernel layers | `env_clear()`, `cap-std` containment, `pgid` timeout kill, CoW/copy layer |
+
+  - Note: `local` defaults to `--kernel-isolation off` and continues to use `step.resources.{vcpus,memory_mb}` for scheduling/FinOps accounting unless `--kernel-isolation best-effort` or `strict` is passed.
   - Standalone `sumex-server --runner local` / `overlay` does not inject `ToolchainCacheLayout` compiler cache directories (those are wired on `sumex-worker` and `--runner hybrid` Tier 0 local slots).
   - Because `local` retries under `flakiness.retry_on_fail` reuse the same temporary workspace directory without resetting writes from attempt 1, prefer `--runner overlay` whenever flaky retries mutate local files.
 

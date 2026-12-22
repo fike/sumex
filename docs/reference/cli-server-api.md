@@ -75,6 +75,9 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--runner` | `SUMEX_RUNNER` | `local` | Execution backend: `local`, `overlay`, `firecracker`, `cluster`, `hybrid`, or `k8s-sandbox` |
+| `--kernel-isolation` | `SUMEX_KERNEL_ISOLATION` | `best-effort` (`overlay`), `off` (`local`) | Linux kernel isolation mode (`off`, `best-effort`, or `strict`) enabling cgroups v2, Landlock FS confinement, baseline `seccomp-bpf`, and mount/UTS/IPC/optional-user/net namespaces |
+| `--sandbox-isolate-network` | `SUMEX_SANDBOX_ISOLATE_NETWORK` | `false` | Adds `CLONE_NEWNET` (loopback-only) when Linux namespaces are active |
+| `--sandbox-cgroup-parent` | `SUMEX_SANDBOX_CGROUP_PARENT` | `None` | Optional delegated cgroup v2 parent directory override for per-step `cpu.max`/`memory.max`/`pids.max` caps |
 | `--fc-bin` | `SUMEX_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker binary path |
 | `--fc-kernel` | `SUMEX_FC_KERNEL` | `/var/lib/sumex/fc/vmlinux` | Uncompressed Linux kernel path for Firecracker |
 | `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Guest ext4 root filesystem image for Firecracker |
@@ -89,6 +92,8 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 > **`v0.2.0` Firecracker VM Limits:** `FirecrackerRunner` uses fixed `1 vCPU` / `128 MiB` RAM snapshot settings (ignoring `step.resources.vcpus` and `memory_mb`), mounts `--fc-rootfs` read-only (`is_read_only: true`) with workspaces unpacked into `/tmp` tmpfs via guest `/bin/sh` over `AF_VSOCK`, and does not forward `step.env_allowlist` or `ToolchainCacheLayout` into guest VMs. See [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md#2-single-host-execution-backends-local-overlay-firecracker).
 >
 > **`SUMEX_DIFF_FILE` Injection:** When a step explicitly lists `"SUMEX_DIFF_FILE"` in `env_allowlist`, `sumex-server` composes the patch's `unified_diff` together with UTF-8 untracked `extra_files`, hashes the result (`sha256:...`) into the step's action cache key, and forwards it over `ExecuteRemoteStepRequest` (`unified_diff` / `has_unified_diff`, capped at `16 MiB`). `local` and `overlay` runners materialize it into a private `0600` temporary file outside the workspace, override any `step.env["SUMEX_DIFF_FILE"]`, and delete it when the step exits.
+>
+> **Linux Kernel Isolation & Graceful Degradation (`--kernel-isolation`):** On Linux hosts, `overlay` enables `best-effort` kernel isolation by default (cgroups v2 `cpu.max`/`memory.max`/`pids.max` from `step.resources`, Landlock filesystem confinement with a private per-step `TMPDIR`, a baseline `seccomp-bpf` denylist blocking module/tracing/mount/namespace/`io_uring`/keyring/clock syscalls, and mount/UTS/IPC/optional-net namespaces with a pre-fork userns probe). Unavailable layers (e.g., AppArmor-restricted unprivileged userns, non-delegated container cgroups, kernels without Landlock `< 5.13`, or macOS) emit a structured warning and record `Degraded` status in `best-effort` mode, or fail closed with `RunnerError::Sandbox` in `strict` mode. See [Execution Tiers, Worker Pools & MicroVM Isolation](../explanation/isolation-and-execution-tiers.md#2-single-host-execution-backends-local-overlay-firecracker).
 
 ### 2.3 Distributed Cluster & Kubernetes Pool B (`agent-sandbox`)
 
@@ -180,6 +185,9 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 | `--heartbeat-secs` | `SUMEX_WORKER_HEARTBEAT_SECS` | `5` | Control Plane heartbeat interval in seconds (reports Linux PSI CPU/IO/memory, load average, available memory, disk usage ratio, and `CARGO_TARGET_DIR` bytes for dynamic `effective_slots` throttling) |
 | `--drain-timeout-secs` | `SUMEX_WORKER_DRAIN_TIMEOUT_SECS` | `30` | Maximum seconds to wait for in-flight steps on `SIGTERM` drain |
 | `--runner` | `SUMEX_RUNNER` | `local` | Worker local isolation backend: `local`, `overlay`, or `firecracker` |
+| `--kernel-isolation` | `SUMEX_KERNEL_ISOLATION` | `best-effort` (`overlay`), `off` (`local`) | Linux kernel isolation mode (`off`, `best-effort`, or `strict`) for worker `local`/`overlay` execution |
+| `--sandbox-isolate-network` | `SUMEX_SANDBOX_ISOLATE_NETWORK` | `false` | Adds `CLONE_NEWNET` (loopback-only) when Linux namespaces are active |
+| `--sandbox-cgroup-parent` | `SUMEX_SANDBOX_CGROUP_PARENT` | `None` | Optional delegated cgroup v2 parent directory override for per-step `cpu.max`/`memory.max`/`pids.max` caps |
 | `--fc-bin` | `SUMEX_FC_BIN` | `/usr/local/bin/firecracker` | Firecracker binary path inside worker |
 | `--fc-kernel` | `SUMEX_FC_KERNEL` | `/var/lib/sumex/fc/vmlinux` | Uncompressed Linux kernel path for Firecracker |
 | `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Guest ext4 root filesystem image for Firecracker |

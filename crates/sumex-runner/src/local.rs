@@ -2,12 +2,13 @@
 
 use super::cargo_slots::{CargoTargetSlotAllocator, scope_extra_env_for_repo};
 use super::overlay::OverlayMount;
-use super::process::execute_in_dir_with_env;
+use super::process::execute_in_dir_with_env_and_sandbox;
+use super::sandbox::{KernelIsolationReport, KernelSandboxConfig};
 use super::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use sumex_core::StepSpec;
 
 /// Phase 1 isolated local runner: executes step commands inside the materialized ephemeral
@@ -21,6 +22,18 @@ impl LocalIsolatedRunner {
         EnvLocalRunner {
             extra_env,
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            sandbox: KernelSandboxConfig::off(),
+            last_report: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Creates a local runner variant configured with explicit Linux kernel isolation settings.
+    pub fn with_sandbox(sandbox: KernelSandboxConfig) -> EnvLocalRunner {
+        EnvLocalRunner {
+            extra_env: BTreeMap::new(),
+            cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            sandbox,
+            last_report: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -30,6 +43,21 @@ impl LocalIsolatedRunner {
 pub struct EnvLocalRunner {
     extra_env: BTreeMap<String, String>,
     cargo_slots: Arc<CargoTargetSlotAllocator>,
+    sandbox: KernelSandboxConfig,
+    last_report: Arc<Mutex<Option<KernelIsolationReport>>>,
+}
+
+impl EnvLocalRunner {
+    /// Configures Linux kernel isolation settings for this runner.
+    pub fn with_sandbox(mut self, sandbox: KernelSandboxConfig) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// Returns the isolation report from the most recently completed step execution.
+    pub fn last_isolation_report(&self) -> Option<KernelIsolationReport> {
+        self.last_report.lock().ok().and_then(|g| g.clone())
+    }
 }
 
 pub(crate) use sumex_diff::has_windows_drive_prefix;
@@ -133,7 +161,16 @@ impl SandboxRunner for LocalIsolatedRunner {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
         let mut extra_env = BTreeMap::new();
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
-        execute_in_dir_with_env(self.backend_name(), &workdir, step, &extra_env).await
+        let (out, _report) = execute_in_dir_with_env_and_sandbox(
+            self.backend_name(),
+            workspace_root,
+            &workdir,
+            step,
+            &extra_env,
+            &KernelSandboxConfig::off(),
+        )
+        .await?;
+        Ok(out)
     }
 }
 
@@ -167,7 +204,19 @@ impl SandboxRunner for EnvLocalRunner {
             ctx,
         )?;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
-        execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await
+        let (out, report) = execute_in_dir_with_env_and_sandbox(
+            self.backend_name(),
+            workspace_root,
+            &workdir,
+            step,
+            &scoped_env,
+            &self.sandbox,
+        )
+        .await?;
+        if let Ok(mut guard) = self.last_report.lock() {
+            *guard = Some(report);
+        }
+        Ok(out)
     }
 }
 
@@ -182,15 +231,53 @@ impl OverlayIsolatedRunner {
         EnvOverlayRunner {
             extra_env,
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            sandbox: KernelSandboxConfig::best_effort(),
+            last_report: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Creates an overlay runner variant configured with explicit Linux kernel isolation settings.
+    pub fn with_sandbox(sandbox: KernelSandboxConfig) -> EnvOverlayRunner {
+        EnvOverlayRunner {
+            extra_env: BTreeMap::new(),
+            cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            sandbox,
+            last_report: Arc::new(Mutex::new(None)),
         }
     }
 }
 
-/// OverlayFS isolated runner configured with static extra environment variables.
-#[derive(Debug, Default, Clone)]
+/// OverlayFS isolated runner configured with static extra environment variables and kernel isolation.
+#[derive(Debug, Clone)]
 pub struct EnvOverlayRunner {
     extra_env: BTreeMap<String, String>,
     cargo_slots: Arc<CargoTargetSlotAllocator>,
+    sandbox: KernelSandboxConfig,
+    last_report: Arc<Mutex<Option<KernelIsolationReport>>>,
+}
+
+impl Default for EnvOverlayRunner {
+    fn default() -> Self {
+        Self {
+            extra_env: BTreeMap::new(),
+            cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
+            sandbox: KernelSandboxConfig::best_effort(),
+            last_report: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl EnvOverlayRunner {
+    /// Configures Linux kernel isolation settings for this runner.
+    pub fn with_sandbox(mut self, sandbox: KernelSandboxConfig) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// Returns the isolation report from the most recently completed step execution.
+    pub fn last_isolation_report(&self) -> Option<KernelIsolationReport> {
+        self.last_report.lock().ok().and_then(|g| g.clone())
+    }
 }
 
 #[async_trait]
@@ -218,7 +305,15 @@ impl SandboxRunner for OverlayIsolatedRunner {
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
         let mut extra_env = BTreeMap::new();
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
-        let out = execute_in_dir_with_env(self.backend_name(), &workdir, step, &extra_env).await?;
+        let (out, _report) = execute_in_dir_with_env_and_sandbox(
+            self.backend_name(),
+            &overlay.merged_dir,
+            &workdir,
+            step,
+            &extra_env,
+            &KernelSandboxConfig::best_effort(),
+        )
+        .await?;
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
         Ok(out)
     }
@@ -255,7 +350,18 @@ impl SandboxRunner for EnvOverlayRunner {
             ctx,
         )?;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
-        let out = execute_in_dir_with_env(self.backend_name(), &workdir, step, &scoped_env).await?;
+        let (out, report) = execute_in_dir_with_env_and_sandbox(
+            self.backend_name(),
+            &overlay.merged_dir,
+            &workdir,
+            step,
+            &scoped_env,
+            &self.sandbox,
+        )
+        .await?;
+        if let Ok(mut guard) = self.last_report.lock() {
+            *guard = Some(report);
+        }
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
         Ok(out)
     }
