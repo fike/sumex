@@ -7,16 +7,20 @@ pub mod branch_hook;
 pub mod cow;
 pub mod molock;
 
-pub use branch_hook::{ExternalBranchHandle, build_k8s_volume_snapshot_pvc_manifest};
+pub use branch_hook::{
+    ExternalBranchHandle, build_k8s_volume_snapshot_pvc_manifest, parse_allowed_branch_hook_origins,
+};
 pub use cow::{CowCloneMode, CowCloneResult, clone_snapshot_dir};
 pub use molock::{EmbeddedMolockServer, MolockConfig, MolockRoute};
 
 use crate::RunnerError;
-use crate::env::is_denied_static_env_var;
+use crate::env::{is_denied_static_env_var, is_protected_runner_env_var};
 use crate::process::kill_process_group;
+use crate::sandbox::{KernelIsolationMode, KernelSandboxConfig, PreparedStepSandbox};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sumex_core::{
     ServiceBranchHook, ServiceKind, ServiceSpec, StepSpec, normalize_service_env_prefix,
@@ -289,19 +293,36 @@ fn load_molock_config(path: Option<&Path>) -> Result<MolockConfig, RunnerError> 
     })
 }
 
+fn build_sidecar_trusted_env(
+    step_tmp: Option<&Path>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in ["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL"] {
+        if let Some(val) = lookup(key) {
+            env.insert(key.to_string(), val);
+        }
+    }
+    if let Some(tmp) = step_tmp {
+        env.insert("TMPDIR".to_string(), tmp.to_string_lossy().into_owned());
+    }
+    env
+}
+
 fn build_sidecar_env(
     svc: &ServiceSpec,
     port: u16,
     data_dir: Option<&Path>,
+    step_tmp: Option<&Path>,
 ) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    for key in ["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL"] {
-        if let Ok(val) = std::env::var(key) {
-            env.insert(key.to_string(), val);
-        }
-    }
+    let mut env = build_sidecar_trusted_env(step_tmp, |k| std::env::var(k).ok());
     for (k, v) in &svc.env {
-        if !is_denied_static_env_var(k) && !v.contains('\0') {
+        if !is_denied_static_env_var(k)
+            && !is_protected_runner_env_var(k)
+            && !k.eq_ignore_ascii_case("SUMEX_SVC_PORT")
+            && !k.eq_ignore_ascii_case("SUMEX_SVC_DATA_DIR")
+            && !v.contains('\0')
+        {
             env.insert(k.clone(), v.clone());
         }
     }
@@ -327,6 +348,7 @@ struct RunningService {
     backend: RunningBackend,
     branch_handle: Option<ExternalBranchHandle>,
     snapshot_tmpdir: Option<TempDir>,
+    _sandbox: Option<Arc<PreparedStepSandbox>>,
 }
 
 impl RunningService {
@@ -369,6 +391,7 @@ impl Drop for RunningService {
 pub struct StepServicesGuard {
     services: Vec<RunningService>,
     env: BTreeMap<String, String>,
+    redaction_values: Vec<String>,
 }
 
 impl StepServicesGuard {
@@ -377,19 +400,52 @@ impl StepServicesGuard {
         Self {
             services: Vec::new(),
             env: BTreeMap::new(),
+            redaction_values: Vec::new(),
         }
     }
 
     /// Starts every service declared on `step`, rolling back already-started services on error.
     pub async fn start_all(workspace_root: &Path, step: &StepSpec) -> Result<Self, RunnerError> {
+        let allowed_origins = parse_allowed_branch_hook_origins(
+            &std::env::var("SUMEX_NEON_ALLOWED_API_ORIGINS").unwrap_or_default(),
+        );
+        Self::start_all_with_options(
+            workspace_root,
+            step,
+            &KernelSandboxConfig::off(),
+            None,
+            &allowed_origins,
+        )
+        .await
+    }
+
+    /// Starts every service declared on `step` with kernel sandbox enforcement and explicit
+    /// `branch_hook` origin allowlisting, rolling back already-started services on error.
+    pub(crate) async fn start_all_with_options(
+        workspace_root: &Path,
+        step: &StepSpec,
+        sandbox_config: &KernelSandboxConfig,
+        step_tmp: Option<&Path>,
+        allowed_branch_hook_origins: &[String],
+    ) -> Result<Self, RunnerError> {
         if step.services.is_empty() {
             return Ok(Self::empty());
         }
         let mut guard = Self::empty();
         for svc in &step.services {
-            match start_single_service(workspace_root, step, svc).await {
-                Ok((running, svc_env)) => {
+            match start_single_service(
+                workspace_root,
+                step,
+                svc,
+                sandbox_config,
+                step_tmp,
+                allowed_branch_hook_origins,
+            )
+            .await
+            {
+                Ok((running, svc_env, svc_redactions)) => {
                     guard.env.extend(svc_env);
+                    guard.redaction_values.extend(svc_redactions);
                     guard.services.push(running);
                 }
                 Err(err) => {
@@ -404,6 +460,12 @@ impl StepServicesGuard {
     /// Returns the combined environment variables exported by all started services.
     pub fn env(&self) -> &BTreeMap<String, String> {
         &self.env
+    }
+
+    /// Returns dynamic secrets (such as external database branch passwords) that must be
+    /// scrubbed from step stdout/stderr and partial timeout logs.
+    pub fn redaction_values(&self) -> &[String] {
+        &self.redaction_values
     }
 
     /// Verifies request expectations on every `molock` service configured with `verify_requests`.
@@ -435,7 +497,10 @@ async fn start_single_service(
     workspace_root: &Path,
     step: &StepSpec,
     svc: &ServiceSpec,
-) -> Result<(RunningService, BTreeMap<String, String>), RunnerError> {
+    sandbox_config: &KernelSandboxConfig,
+    step_tmp: Option<&Path>,
+    allowed_branch_hook_origins: &[String],
+) -> Result<(RunningService, BTreeMap<String, String>, Vec<String>), RunnerError> {
     let config_path = match svc.config_path {
         Some(ref rel) => Some(resolve_contained_workspace_path(workspace_root, rel)?),
         None => None,
@@ -458,6 +523,7 @@ async fn start_single_service(
 
     let mut branch_handle: Option<ExternalBranchHandle> = None;
     let mut pvc_manifest_json: Option<String> = None;
+    let mut redaction_values = Vec::new();
     if let Some(ref hook) = svc.branch_hook {
         match hook {
             ServiceBranchHook::Neon {
@@ -473,8 +539,16 @@ async fn start_single_service(
                     api_base_url,
                     &branch_name,
                     api_key.as_deref(),
+                    allowed_branch_hook_origins,
                 )
                 .await?;
+                if let Some(pw) = handle
+                    .database_url
+                    .as_deref()
+                    .and_then(branch_hook::extract_url_password)
+                {
+                    redaction_values.push(pw);
+                }
                 branch_handle = Some(handle);
             }
             ServiceBranchHook::K8sVolumeSnapshot {
@@ -533,8 +607,10 @@ async fn start_single_service(
                 backend: RunningBackend::EmbeddedMolock(srv),
                 branch_handle,
                 snapshot_tmpdir,
+                _sandbox: None,
             },
             env,
+            redaction_values,
         ));
     }
 
@@ -554,8 +630,10 @@ async fn start_single_service(
                 backend: RunningBackend::ExternalOnly,
                 branch_handle,
                 snapshot_tmpdir,
+                _sandbox: None,
             },
             env,
+            redaction_values,
         ));
     }
 
@@ -572,6 +650,45 @@ async fn start_single_service(
         RunnerError::ServiceFailed(format!("service '{}' resolved empty command", svc.name))
     })?;
 
+    let sidecar_sandbox = if sandbox_config.is_enabled() {
+        if sandbox_config.mode == KernelIsolationMode::Strict && sandbox_config.isolate_network {
+            if let Some(handle) = branch_handle {
+                let _ = branch_hook::teardown_neon_branch(&handle).await;
+            }
+            return Err(RunnerError::ServiceFailed(format!(
+                "service '{}' cannot combine strict isolate_network with loopback sidecar",
+                svc.name
+            )));
+        }
+        let mut sidecar_cfg = sandbox_config.clone();
+        sidecar_cfg.isolate_network = false;
+        if let Some(dir) = data_dir_path {
+            sidecar_cfg.extra_rw_paths.push(dir.to_path_buf());
+        }
+        if let Some(tmp) = step_tmp {
+            sidecar_cfg.extra_rw_paths.push(tmp.to_path_buf());
+        }
+        let sidecar_trusted_env = build_sidecar_trusted_env(step_tmp, |k| std::env::var(k).ok());
+        match PreparedStepSandbox::prepare(
+            &sidecar_cfg,
+            workspace_root,
+            None,
+            &sidecar_trusted_env,
+            &step.resources,
+            &format!("{}:svc:{}", step.id, svc.name),
+        ) {
+            Ok(prepared) => Some(Arc::new(prepared)),
+            Err(err) => {
+                if let Some(handle) = branch_handle {
+                    let _ = branch_hook::teardown_neon_branch(&handle).await;
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(workspace_root)
@@ -580,9 +697,20 @@ async fn start_single_service(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .env_clear()
-        .envs(build_sidecar_env(svc, port, data_dir_path));
+        .envs(build_sidecar_env(svc, port, data_dir_path, step_tmp));
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    if let Some(ref sb) = sidecar_sandbox
+        && sb.has_pre_exec_hooks()
+    {
+        let sb_for_exec = Arc::clone(sb);
+        // SAFETY: `apply_in_pre_exec` performs only async-signal-safe syscalls on
+        // pre-allocated buffers and pre-opened descriptors owned by `sb_for_exec`.
+        unsafe {
+            cmd.pre_exec(move || sb_for_exec.apply_in_pre_exec());
+        }
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -633,8 +761,10 @@ async fn start_single_service(
             backend: RunningBackend::Subprocess { child, pgid },
             branch_handle,
             snapshot_tmpdir,
+            _sandbox: sidecar_sandbox,
         },
         env,
+        redaction_values,
     ))
 }
 
@@ -930,13 +1060,31 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         svc.env
             .insert("GITHUB_TOKEN".into(), format!("ghp_{}", "a".repeat(36)));
         svc.env.insert("HAS_NUL".into(), "bad\0val".into());
-        let env = build_sidecar_env(&svc, 5544, Some(Path::new("/tmp/snap-data")));
+        svc.env.insert("PATH".into(), "/evil/bin".into());
+        svc.env.insert("HOME".into(), "/evil/home".into());
+        svc.env.insert("TMPDIR".into(), "/evil/tmp".into());
+        svc.env.insert("CARGO_HOME".into(), "/evil/cargo".into());
+        svc.env.insert("SUMEX_SVC_PORT".into(), "1".into());
+        svc.env.insert("SUMEX_SVC_DATA_DIR".into(), "/evil".into());
+        let env = build_sidecar_env(
+            &svc,
+            5544,
+            Some(Path::new("/tmp/snap-data")),
+            Some(Path::new("/tmp/step-priv")),
+        );
         assert_eq!(env.get("SAFE_FLAG").map(String::as_str), Some("yes"));
         assert_eq!(env.get("SUMEX_SVC_PORT").map(String::as_str), Some("5544"));
         assert_eq!(
             env.get("SUMEX_SVC_DATA_DIR").map(String::as_str),
             Some("/tmp/snap-data")
         );
+        assert_eq!(
+            env.get("TMPDIR").map(String::as_str),
+            Some("/tmp/step-priv")
+        );
+        assert_ne!(env.get("PATH").map(String::as_str), Some("/evil/bin"));
+        assert_ne!(env.get("HOME").map(String::as_str), Some("/evil/home"));
+        assert!(!env.contains_key("CARGO_HOME"));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("GITHUB_TOKEN"));
         assert!(!env.contains_key("HAS_NUL"));
@@ -1094,7 +1242,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                         201,
                         "application/json",
                         &BTreeMap::new(),
-                        br#"{"branch":{"id":"br-drop-1"}}"#,
+                        br#"{"branch":{"id":"br-drop-1"},"connection_uris":[{"connection_uri":"postgres://app:svc_pw_42@127.0.0.1:5432/db"}]}"#,
                     )
                 } else {
                     if raw.starts_with("DELETE ") {
@@ -1116,11 +1264,37 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             parent_branch_id: None,
             api_base_url: format!("http://127.0.0.1:{neon_port}/api/v2"),
         });
-        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![pg_hybrid]))
-            .await
-            .unwrap();
+        let unallowed_err = match StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![pg_hybrid.clone()]),
+            &KernelSandboxConfig::off(),
+            None,
+            &[],
+        )
+        .await
+        {
+            Ok(_) => panic!("expected unallowed branch_hook origin to fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            unallowed_err
+                .to_string()
+                .contains("SUMEX_NEON_ALLOWED_API_ORIGINS")
+        );
+
+        let guard = StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![pg_hybrid]),
+            &KernelSandboxConfig::off(),
+            None,
+            &[format!("http://127.0.0.1:{neon_port}")],
+        )
+        .await
+        .unwrap();
         assert_eq!(guard.env()["SUMEX_SVC_PG_HYB_BRANCH_ID"], "br-drop-1");
         assert!(guard.env().contains_key("SUMEX_SVC_PG_HYB_PORT"));
+        assert!(StepServicesGuard::empty().redaction_values().is_empty());
+        assert_eq!(guard.redaction_values(), &["svc_pw_42".to_string()]);
         guard.shutdown().await;
         neon_srv.await.unwrap();
         assert!(deleted.load(std::sync::atomic::Ordering::Acquire));
@@ -1165,5 +1339,63 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             gc_closed,
             "grandchild daemon leaked after RunningService::drop"
         );
+
+        // 6. Strict isolate_network rejects loopback sidecar; best-effort or isolate_network=false succeeds.
+        let mut net_svc = mk_svc("net-sidecar", ServiceKind::Redis);
+        net_svc.readiness_path = Some("/".into());
+        net_svc.command = vec![py.into(), "-c".into(), py_custom.into(), "{port}".into()];
+        let strict_net = KernelSandboxConfig {
+            mode: KernelIsolationMode::Strict,
+            enable_landlock: true,
+            isolate_network: true,
+            ..KernelSandboxConfig::off()
+        };
+        let strict_err = match StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![net_svc.clone()]),
+            &strict_net,
+            None,
+            &[],
+        )
+        .await
+        {
+            Ok(_) => panic!("expected strict isolate_network sidecar rejection"),
+            Err(e) => e,
+        };
+        assert!(strict_err.to_string().contains("strict isolate_network"));
+
+        let be_net = KernelSandboxConfig {
+            mode: KernelIsolationMode::BestEffort,
+            enable_landlock: true,
+            isolate_network: true,
+            ..KernelSandboxConfig::off()
+        };
+        let be_guard = StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![net_svc.clone()]),
+            &be_net,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        be_guard.shutdown().await;
+
+        let strict_no_net = KernelSandboxConfig {
+            mode: KernelIsolationMode::Strict,
+            enable_landlock: true,
+            isolate_network: false,
+            ..KernelSandboxConfig::off()
+        };
+        let ok_guard = StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![net_svc]),
+            &strict_no_net,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        ok_guard.shutdown().await;
     }
 }

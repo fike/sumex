@@ -135,6 +135,72 @@ pub fn build_neon_create_branch_request(
     )
 }
 
+/// Validates a Neon project or branch identifier to prevent path traversal or request-line injection.
+pub fn validate_neon_identifier(field: &str, value: &str) -> Result<(), RunnerError> {
+    let valid = !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid {
+        return Err(RunnerError::ServiceFailed(format!(
+            "invalid neon {field} '{value}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses a comma- or whitespace-separated list of allowed loopback `branch_hook` API origins.
+pub fn parse_allowed_branch_hook_origins(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ensures `parsed` matches an explicitly allowlisted loopback `(host, port)` origin (fail-closed).
+pub fn validate_branch_hook_origin(
+    parsed: &ParsedLoopbackUrl,
+    allowed_origins: &[String],
+) -> Result<(), RunnerError> {
+    if allowed_origins.is_empty() {
+        return Err(RunnerError::ServiceFailed(
+            "branch_hook api_base_url is not allowed: no SUMEX_NEON_ALLOWED_API_ORIGINS configured"
+                .into(),
+        ));
+    }
+    for entry in allowed_origins {
+        let Ok(entry_parsed) = parse_loopback_http_url(entry.trim_end_matches('/')) else {
+            continue;
+        };
+        if entry_parsed.base_path.is_empty()
+            && entry_parsed.host == parsed.host
+            && entry_parsed.port == parsed.port
+        {
+            return Ok(());
+        }
+    }
+    Err(RunnerError::ServiceFailed(format!(
+        "branch_hook api_base_url origin '{}' is not in allowed origins",
+        format_host_header(parsed)
+    )))
+}
+
+/// Extracts a connection-URI password (at least 4 bytes) for stdout/stderr redaction.
+pub fn extract_url_password(url: &str) -> Option<String> {
+    let (_, after_scheme) = url.split_once("://")?;
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = after_scheme.get(..authority_end)?;
+    let (userinfo, _) = authority.split_once('@')?;
+    let (_, password) = userinfo.split_once(':')?;
+    (password.len() >= 4).then(|| password.to_string())
+}
+
 /// Extracts `(branch_id, optional_connection_uri)` from a Neon create-branch JSON response.
 pub fn parse_neon_create_branch_response(
     body: &str,
@@ -147,6 +213,7 @@ pub fn parse_neon_create_branch_response(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RunnerError::ServiceFailed("neon response missing branch.id".into()))?
         .to_string();
+    validate_neon_identifier("branch_id", &branch_id)?;
     let db_url = val
         .pointer("/connection_uris/0/connection_uri")
         .and_then(Value::as_str)
@@ -240,15 +307,21 @@ async fn send_loopback_json_request(
     Ok((resp.status, resp.body))
 }
 
-/// Provisions an ephemeral Neon database branch via a loopback HTTP API endpoint.
+/// Provisions an ephemeral Neon database branch via an allowlisted loopback HTTP API endpoint.
 pub async fn provision_neon_branch(
     project_id: &str,
     parent_branch_id: Option<&str>,
     api_base_url: &str,
     branch_name: &str,
     api_key: Option<&str>,
+    allowed_origins: &[String],
 ) -> Result<ExternalBranchHandle, RunnerError> {
+    validate_neon_identifier("project_id", project_id)?;
+    if let Some(parent) = parent_branch_id {
+        validate_neon_identifier("parent_branch_id", parent)?;
+    }
     let parsed = parse_loopback_http_url(api_base_url)?;
+    validate_branch_hook_origin(&parsed, allowed_origins)?;
     let (path, payload) =
         build_neon_create_branch_request(project_id, parent_branch_id, branch_name);
     let (status, body) =
@@ -271,6 +344,8 @@ pub async fn provision_neon_branch(
 
 /// Deletes an ephemeral Neon database branch previously created by [`provision_neon_branch`].
 pub async fn teardown_neon_branch(handle: &ExternalBranchHandle) -> Result<(), RunnerError> {
+    validate_neon_identifier("project_id", &handle.project_id)?;
+    validate_neon_identifier("branch_id", &handle.branch_id)?;
     let parsed = parse_loopback_http_url(&handle.api_base_url)?;
     let path = build_neon_delete_branch_path(&handle.project_id, &handle.branch_id);
     let (status, body) =
@@ -447,6 +522,7 @@ mod tests {
         });
 
         let api_url = format!("http://127.0.0.1:{port}/api/v2");
+        let allowed = vec![format!("http://127.0.0.1:{port}")];
         let fake_key = format!("neon_{}", "t".repeat(16));
         let handle = provision_neon_branch(
             "proj_abc",
@@ -454,6 +530,7 @@ mod tests {
             &api_url,
             "sumex-step-1",
             Some(&fake_key),
+            &allowed,
         )
         .await
         .unwrap();
@@ -514,8 +591,14 @@ mod tests {
         });
 
         let api_url = format!("http://127.0.0.1:{port}");
+        let allowed = vec![api_url.clone()];
         assert!(
-            provision_neon_branch("p", None, &api_url, "b1", None)
+            provision_neon_branch("p", None, &api_url, "b1", None, &[])
+                .await
+                .is_err()
+        );
+        assert!(
+            provision_neon_branch("p", None, &api_url, "b1", None, &allowed)
                 .await
                 .is_err()
         );
@@ -530,5 +613,68 @@ mod tests {
         assert!(teardown_neon_branch(&handle).await.is_ok());
         assert!(teardown_neon_branch(&handle).await.is_err());
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn wave_a1_validates_neon_identifiers_origins_and_url_passwords() {
+        assert!(validate_neon_identifier("branch_id", "br-ok_1.2").is_ok());
+        let exact_128 = "a".repeat(128);
+        assert!(validate_neon_identifier("branch_id", &exact_128).is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            "br/1",
+            "br 1",
+            "br\r\nX-Injected: 1",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_neon_identifier("branch_id", bad).is_err(),
+                "expected invalid id: {bad:?}"
+            );
+        }
+        assert!(parse_neon_create_branch_response(r#"{"branch":{"id":"br/../admin"}}"#).is_err());
+
+        let parsed_origins = parse_allowed_branch_hook_origins(
+            " http://127.0.0.1:9001, http://localhost:9002\nhttp://[::1]:9003  ",
+        );
+        assert_eq!(
+            parsed_origins,
+            vec![
+                "http://127.0.0.1:9001",
+                "http://localhost:9002",
+                "http://[::1]:9003"
+            ]
+        );
+        let target = parse_loopback_http_url("http://127.0.0.1:9001/api/v2").unwrap();
+        assert!(validate_branch_hook_origin(&target, &[]).is_err());
+        assert!(
+            validate_branch_hook_origin(&target, &["http://127.0.0.1:9001/api".into()]).is_err()
+        );
+        assert!(validate_branch_hook_origin(&target, &["http://127.0.0.1:9002".into()]).is_err());
+        assert!(validate_branch_hook_origin(&target, &["http://localhost:9001".into()]).is_err());
+        assert!(validate_branch_hook_origin(&target, &["invalid".into()]).is_err());
+        assert!(validate_branch_hook_origin(&target, &parsed_origins).is_ok());
+
+        let pw = format!("pw_{}", "x".repeat(10));
+        assert_eq!(
+            extract_url_password(&format!("postgres://app:{pw}@127.0.0.1:5432/db")),
+            Some(pw)
+        );
+        assert_eq!(
+            extract_url_password("postgres://app:abc@127.0.0.1:5432/db"),
+            None
+        );
+        assert_eq!(
+            extract_url_password("postgres://app@127.0.0.1:5432/db"),
+            None
+        );
+        assert_eq!(
+            extract_url_password("postgres://app:abcd@127.0.0.1:5432/db"),
+            Some("abcd".into())
+        );
+        assert_eq!(extract_url_password("not-a-url"), None);
     }
 }

@@ -22,6 +22,7 @@ struct SockFprog {
 
 pub const BPF_LD_W_ABS: u16 = 0x20;
 pub const BPF_JMP_JEQ_K: u16 = 0x15;
+pub const BPF_JMP_JGE_K: u16 = 0x35;
 pub const BPF_RET_K: u16 = 0x06;
 
 pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
@@ -29,6 +30,7 @@ pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
 pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 /// Builds a classic BPF seccomp filter that enforces `expected_arch` and rejects every syscall
 /// number in `denied_syscalls` with `SECCOMP_RET_ERRNO + errno_val`.
@@ -45,7 +47,7 @@ pub fn build_seccomp_bpf(
         ));
     }
     let deny_ret = SECCOMP_RET_ERRNO + u32::from(errno_val);
-    let mut filter = Vec::with_capacity(denied_syscalls.len() + 6);
+    let mut filter = Vec::with_capacity(denied_syscalls.len() + 8);
     // Load `seccomp_data.arch` (offset 4).
     filter.push(SockFilter {
         code: BPF_LD_W_ABS,
@@ -73,6 +75,22 @@ pub fn build_seccomp_bpf(
         jf: 0,
         k: 0,
     });
+    // Reject Linux x32 ABI syscalls (`nr | 0x4000_0000`) on x86_64 so callers cannot bypass
+    // the exact-match denylist while preserving `AUDIT_ARCH_X86_64`.
+    if expected_arch == AUDIT_ARCH_X86_64 {
+        filter.push(SockFilter {
+            code: BPF_JMP_JGE_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        });
+        filter.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: deny_ret,
+        });
+    }
     let total = denied_syscalls.len();
     for (idx, &nr) in denied_syscalls.iter().enumerate() {
         let jt =
@@ -267,6 +285,10 @@ mod tests {
                     let jump = if acc == ins.k { ins.jt } else { ins.jf };
                     pc += usize::from(jump);
                 }
+                BPF_JMP_JGE_K => {
+                    let jump = if acc >= ins.k { ins.jt } else { ins.jf };
+                    pc += usize::from(jump);
+                }
                 BPF_RET_K => return ins.k,
                 other => panic!("unexpected BPF opcode {other:#x}"),
             }
@@ -294,9 +316,25 @@ mod tests {
         for nr in [0u32, 1, 59, 257] {
             assert_eq!(eval_bpf(&filter, AUDIT_ARCH_X86_64, nr), SECCOMP_RET_ALLOW);
         }
+        assert_eq!(
+            eval_bpf(&filter, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT - 1),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_bpf(&filter, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            eval_bpf(&filter, AUDIT_ARCH_X86_64, 101 | X32_SYSCALL_BIT),
+            SECCOMP_RET_ERRNO | 1
+        );
 
         let empty = build_seccomp_bpf(AUDIT_ARCH_AARCH64, &[], 1).unwrap();
         assert_eq!(eval_bpf(&empty, AUDIT_ARCH_AARCH64, 63), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            eval_bpf(&empty, AUDIT_ARCH_AARCH64, X32_SYSCALL_BIT),
+            SECCOMP_RET_ALLOW
+        );
         assert_eq!(
             eval_bpf(&empty, AUDIT_ARCH_X86_64, 63),
             SECCOMP_RET_ERRNO | 1

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::env::build_step_env;
+use super::env::{build_step_env, build_trusted_runner_env};
 use super::sandbox::{
     KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox,
 };
-use super::services::StepServicesGuard;
+use super::services::{StepServicesGuard, parse_allowed_branch_hook_origins};
 use super::{
     MAX_STEP_OUTPUT_BYTES, MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES, RunnerError, StepExecutionOutput,
     format_partial_timeout_output,
@@ -454,6 +454,24 @@ pub(super) fn resolve_effective_sandbox_config<'a>(
     Ok(Cow::Borrowed(sandbox_config))
 }
 
+fn scrub_sensitive_bytes(buf: &[u8], secrets: &[String]) -> Vec<u8> {
+    if secrets.is_empty() {
+        return buf.to_vec();
+    }
+    let text = String::from_utf8_lossy(buf);
+    let mut scrubbed: Option<String> = None;
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        let current = scrubbed.as_deref().unwrap_or(text.as_ref());
+        if current.contains(secret.as_str()) {
+            scrubbed = Some(current.replace(secret.as_str(), "[REDACTED_BY_SUMEX]"));
+        }
+    }
+    scrubbed.map_or_else(|| buf.to_vec(), String::into_bytes)
+}
+
 pub(super) async fn execute_in_dir_with_env_and_sandbox(
     backend_name: &'static str,
     workspace_root: &Path,
@@ -461,6 +479,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     step: &StepSpec,
     extra_env: &BTreeMap<String, String>,
     sandbox_config: &KernelSandboxConfig,
+    allowed_branch_hook_origins: &[String],
 ) -> Result<(StepExecutionOutput, KernelIsolationReport), RunnerError> {
     let commands = step.effective_commands();
     if commands.is_empty()
@@ -472,35 +491,52 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     }
 
     let effective_sandbox = resolve_effective_sandbox_config(step, sandbox_config)?;
-    let services_guard = StepServicesGuard::start_all(workspace_root, step).await?;
-
-    let (step_tmp, effective_extra_env): (
-        Option<tempfile::TempDir>,
-        Cow<'_, BTreeMap<String, String>>,
-    ) = if should_create_private_tmpdir(effective_sandbox.as_ref(), extra_env)
-        || !services_guard.env().is_empty()
-    {
-        let mut cloned = extra_env.clone();
-        let tmp = if should_create_private_tmpdir(effective_sandbox.as_ref(), extra_env) {
-            let t = tempfile::Builder::new()
-                .prefix("sumex-sandbox-tmp-")
-                .tempdir()?;
-            cloned.insert(
-                "TMPDIR".to_string(),
-                t.path().to_string_lossy().into_owned(),
-            );
-            Some(t)
-        } else {
-            None
-        };
-        for (k, v) in services_guard.env() {
-            cloned.insert(k.clone(), v.clone());
-        }
-        (tmp, Cow::Owned(cloned))
+    let env_origins;
+    let resolved_allowed_origins: &[String] = if allowed_branch_hook_origins.is_empty() {
+        env_origins = parse_allowed_branch_hook_origins(
+            &std::env::var("SUMEX_NEON_ALLOWED_API_ORIGINS").unwrap_or_default(),
+        );
+        &env_origins
     } else {
-        (None, Cow::Borrowed(extra_env))
+        allowed_branch_hook_origins
     };
+    let step_tmp = if should_create_private_tmpdir(effective_sandbox.as_ref(), extra_env) {
+        Some(
+            tempfile::Builder::new()
+                .prefix("sumex-sandbox-tmp-")
+                .tempdir()?,
+        )
+    } else {
+        None
+    };
+    let services_guard = StepServicesGuard::start_all_with_options(
+        workspace_root,
+        step,
+        effective_sandbox.as_ref(),
+        step_tmp.as_ref().map(tempfile::TempDir::path),
+        resolved_allowed_origins,
+    )
+    .await?;
 
+    let effective_extra_env: Cow<'_, BTreeMap<String, String>> =
+        if step_tmp.is_some() || !services_guard.env().is_empty() {
+            let mut cloned = extra_env.clone();
+            if let Some(ref t) = step_tmp {
+                cloned.insert(
+                    "TMPDIR".to_string(),
+                    t.path().to_string_lossy().into_owned(),
+                );
+            }
+            for (k, v) in services_guard.env() {
+                cloned.insert(k.clone(), v.clone());
+            }
+            Cow::Owned(cloned)
+        } else {
+            Cow::Borrowed(extra_env)
+        };
+
+    let trusted_env =
+        build_trusted_runner_env(effective_extra_env.as_ref(), |k| std::env::var(k).ok());
     let step_env = build_step_env(step, effective_extra_env.as_ref(), |k| {
         std::env::var(k).ok()
     });
@@ -508,7 +544,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         effective_sandbox.as_ref(),
         workspace_root,
         step_tmp,
-        &step_env,
+        &trusted_env,
         &step.resources,
         &step.id,
     ) {
@@ -544,17 +580,20 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
 
     let exec_res: Result<i32, RunnerError> = async {
         let mut last_exit_code = 0;
+        let redactions = services_guard.redaction_values();
         for argv in commands {
             let Some(remaining) = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
             else {
+                let s_out = scrub_sensitive_bytes(&stdout_acc, redactions);
+                let s_err = scrub_sensitive_bytes(&stderr_acc, redactions);
                 return Err(RunnerError::TimedOut {
                     step: step.id.clone(),
                     timeout_ms: clamped_timeout_ms,
                     partial_output: format_partial_timeout_output(
-                        &stdout_acc,
-                        &stderr_acc,
+                        &s_out,
+                        &s_err,
                         MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
                     ),
                 });
@@ -595,12 +634,14 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
                         &mut stderr_truncated,
                         MAX_STEP_OUTPUT_BYTES,
                     );
+                    let s_out = scrub_sensitive_bytes(&stdout_acc, redactions);
+                    let s_err = scrub_sensitive_bytes(&stderr_acc, redactions);
                     return Err(RunnerError::TimedOut {
                         step: step.id.clone(),
                         timeout_ms: clamped_timeout_ms,
                         partial_output: format_partial_timeout_output(
-                            &stdout_acc,
-                            &stderr_acc,
+                            &s_out,
+                            &s_err,
                             MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
                         ),
                     });
@@ -628,6 +669,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     }
     .await;
 
+    let redactions = services_guard.redaction_values().to_vec();
     let verify_res = match &exec_res {
         Ok(0) => services_guard.verify_all().await,
         _ => Ok(()),
@@ -637,6 +679,9 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
 
     let last_exit_code = exec_res?;
     verify_res?;
+
+    stdout_acc = scrub_sensitive_bytes(&stdout_acc, &redactions);
+    stderr_acc = scrub_sensitive_bytes(&stderr_acc, &redactions);
 
     let duration_ms = t0.elapsed().as_millis() as u64;
     Ok((

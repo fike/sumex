@@ -96,6 +96,10 @@ pub(super) const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
     "SUMEX_K8S_",
     "SUMEX_EVAL_",
     "SUMEX_GRPC_",
+    "SUMEX_NEON_",
+    "SUMEX_PROVENANCE_",
+    "COSIGN_",
+    "SIGSTORE_",
     "DYLD_",
     "LD_",
     "GIT_CONFIG_",
@@ -110,6 +114,7 @@ pub(super) const PROTECTED_RUNNER_ENV_VARS: &[&str] = &[
     "CARGO_HOME",
     "RUSTUP_HOME",
     "TMPDIR",
+    "SUMEX_DIFF_FILE",
     "CARGO_TARGET_DIR",
     "GOCACHE",
     "GOMODCACHE",
@@ -189,26 +194,45 @@ pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)>
     resolved
 }
 
+fn strip_protected_maven_flags(raw: &str) -> String {
+    split_quoted_flags(raw)
+        .into_iter()
+        .filter(|tok| {
+            !tok.unquoted.starts_with("-Dmaven.repo.local=")
+                && !tok
+                    .unquoted
+                    .starts_with("-Daether.syncContext.named.factory=")
+        })
+        .map(|tok| tok.raw)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn insert_step_env_var(
     env: &mut BTreeMap<String, String>,
     key: &str,
     val: String,
     extra_env: &BTreeMap<String, String>,
 ) {
-    if key.eq_ignore_ascii_case("MAVEN_OPTS")
-        && let Some(extra_maven) = extra_env.get("MAVEN_OPTS")
-    {
-        let mut merged = val;
-        for tok in split_quoted_flags(extra_maven) {
-            if tok.unquoted.starts_with("-Dmaven.repo.local=")
-                || tok
-                    .unquoted
-                    .starts_with("-Daether.syncContext.named.factory=")
-            {
-                merged = force_maven_flag(Some(&merged), &tok.raw);
+    if key.eq_ignore_ascii_case("MAVEN_OPTS") {
+        let sanitized = strip_protected_maven_flags(&val);
+        if let Some(extra_maven) = extra_env.get("MAVEN_OPTS") {
+            let mut merged = sanitized;
+            for tok in split_quoted_flags(extra_maven) {
+                if tok.unquoted.starts_with("-Dmaven.repo.local=")
+                    || tok
+                        .unquoted
+                        .starts_with("-Daether.syncContext.named.factory=")
+                {
+                    let next =
+                        force_maven_flag((!merged.is_empty()).then_some(merged.as_str()), &tok.raw);
+                    merged = next;
+                }
             }
+            env.insert("MAVEN_OPTS".to_string(), merged);
+        } else if !sanitized.is_empty() {
+            env.insert("MAVEN_OPTS".to_string(), sanitized);
         }
-        env.insert("MAVEN_OPTS".to_string(), merged);
     } else if !is_protected_runner_env_var(key)
         && !extra_env.keys().any(|k| k.eq_ignore_ascii_case(key))
     {
@@ -216,8 +240,7 @@ pub(super) fn insert_step_env_var(
     }
 }
 
-pub(super) fn build_step_env(
-    step: &StepSpec,
+pub(super) fn build_trusted_runner_env(
     extra_env: &BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, String> {
@@ -237,6 +260,15 @@ pub(super) fn build_step_env(
     for (k, v) in extra_env {
         env.insert(k.clone(), v.clone());
     }
+    env
+}
+
+pub(super) fn build_step_env(
+    step: &StepSpec,
+    extra_env: &BTreeMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env = build_trusted_runner_env(extra_env, &lookup);
     for (key, val) in &step.env {
         if is_denied_static_env_var(key) || val.contains('\0') {
             continue;

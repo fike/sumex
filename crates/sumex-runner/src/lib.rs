@@ -2071,4 +2071,127 @@ mod tests {
         );
         assert!(msg.contains("--- partial output (tail) ---"), "{msg}");
     }
+
+    #[tokio::test]
+    async fn wave_a1_env_denylist_maven_strip_and_landlock_isolation() {
+        let mut step = mk_step(vec!["true"], 5_000);
+        let denied = [
+            "SUMEX_NEON_API_KEY",
+            "SUMEX_PROVENANCE_COSIGN_KEY",
+            "COSIGN_PASSWORD",
+            "SIGSTORE_ID_TOKEN",
+        ];
+        step.env_allowlist = denied.iter().map(|s| (*s).to_string()).collect();
+        step.env.insert(STEP_DIFF_ENV_VAR.into(), "/".into());
+        step.env.insert(
+            "MAVEN_OPTS".into(),
+            "-Xmx512m -Dmaven.repo.local=/ -Daether.syncContext.named.factory=evil".into(),
+        );
+        let env = build_step_env(&step, &BTreeMap::new(), |k| Some(format!("val-{k}")));
+        for key in denied {
+            assert!(!env.contains_key(key), "{key} must be denied");
+        }
+        assert!(!env.contains_key(STEP_DIFF_ENV_VAR));
+        assert_eq!(env.get("MAVEN_OPTS").map(String::as_str), Some("-Xmx512m"));
+
+        // With runner-managed MAVEN_OPTS, protected flags are forced back over untrusted ones.
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "MAVEN_OPTS".into(),
+            "-Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock".into(),
+        );
+        let merged = build_step_env(&step, &extra, |_| None);
+        assert_eq!(
+            merged.get("MAVEN_OPTS").map(String::as_str),
+            Some(
+                "-Xmx512m -Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock"
+            )
+        );
+
+        // When untrusted MAVEN_OPTS contains only protected flags and no extra_env, key is omitted.
+        let mut only_prot = mk_step(vec!["true"], 5_000);
+        only_prot
+            .env
+            .insert("MAVEN_OPTS".into(), "-Dmaven.repo.local=/".into());
+        let omitted = build_step_env(&only_prot, &BTreeMap::new(), |_| None);
+        assert!(!omitted.contains_key("MAVEN_OPTS"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let caps = probe_kernel_capabilities(None);
+            if caps.landlock_abi.is_some() {
+                let ws = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                let fake_cargo = tempfile::tempdir().unwrap();
+                let secret = outside.path().join("host-secret.txt");
+                std::fs::write(&secret, "HOST_SECRET\n").unwrap();
+                let secret_s = secret.to_string_lossy().into_owned();
+                let cargo_s = fake_cargo.path().to_string_lossy().into_owned();
+
+                let mut extra_env = BTreeMap::new();
+                extra_env.insert("CARGO_HOME".into(), cargo_s.clone());
+                let runner = OverlayIsolatedRunner::with_extra_env(extra_env)
+                    .with_sandbox(KernelSandboxConfig::best_effort());
+
+                let mut hostile = mk_step(
+                    vec![
+                        "sh",
+                        "-c",
+                        &format!(
+                            "cat '{secret_s}' 2>&1 || true; echo pwn > '{secret_s}' 2>&1 || true; echo bad > '{cargo_s}/config.toml' 2>&1 || true"
+                        ),
+                    ],
+                    5_000,
+                );
+                hostile
+                    .env
+                    .insert("MAVEN_OPTS".into(), "-Dmaven.repo.local=/".into());
+                hostile.env.insert(STEP_DIFF_ENV_VAR.into(), "/".into());
+                let out = runner.execute_step(ws.path(), &hostile).await.unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    !stdout.contains("HOST_SECRET"),
+                    "Landlock escape leaked host file: {stdout}"
+                );
+                assert_eq!(std::fs::read_to_string(&secret).unwrap(), "HOST_SECRET\n");
+                assert!(
+                    !fake_cargo.path().join("config.toml").exists(),
+                    "step must not be allowed to write $CARGO_HOME/config.toml"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn wave_a1_seccomp_blocks_x32_syscall_abi() {
+        let caps = probe_kernel_capabilities(None);
+        if !caps.seccomp_available {
+            return;
+        }
+        let py = if std::path::Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = KernelSandboxConfig {
+            mode: KernelIsolationMode::Strict,
+            enable_seccomp: true,
+            ..KernelSandboxConfig::off()
+        };
+        let runner = OverlayIsolatedRunner::with_sandbox(cfg);
+        let probe = "import ctypes; libc = ctypes.CDLL(None, use_errno=True); rc = libc.syscall(0x40000000 + 39); print(f'rc={rc} errno={ctypes.get_errno()}')";
+        let out = runner
+            .execute_step(ws.path(), &mk_step(vec![py, "-c", probe], 5_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rc=-1 errno=1");
+    }
 }

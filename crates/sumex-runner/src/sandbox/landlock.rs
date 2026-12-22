@@ -155,8 +155,41 @@ fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// Validates that a runner-environment-derived Landlock path is absolute, contains no parent
+/// traversal, and does not grant access to `/` directly or via symlink resolution.
+pub fn is_safe_landlock_derived_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || !path.is_absolute() || path == Path::new("/") {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && canon == Path::new("/")
+    {
+        return false;
+    }
+    true
+}
+
+fn push_safe_derived_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if is_safe_landlock_derived_path(&path) {
+        push_unique_path(out, path);
+    }
+}
+
+fn is_cargo_offline_env(env: &BTreeMap<String, String>) -> bool {
+    env.get("CARGO_NET_OFFLINE").is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+    })
+}
+
 /// Builds deterministic Landlock RW and RO allowlists from workspace, private temp dir,
-/// step environment, and operator-configured extra paths.
+/// trusted runner environment, and operator-configured extra paths.
 pub fn build_landlock_policy_paths(
     workspace_root: &Path,
     step_tmp: Option<&Path>,
@@ -173,23 +206,27 @@ pub fn build_landlock_policy_paths(
     }
     for key in RW_TOOLCHAIN_ENV_VARS {
         if let Some(val) = step_env.get(*key).filter(|v| !v.trim().is_empty()) {
-            push_unique_path(&mut rw_paths, PathBuf::from(val));
+            push_safe_derived_path(&mut rw_paths, PathBuf::from(val));
         }
     }
     if let Some(maven_opts) = step_env.get("MAVEN_OPTS")
         && let Some(repo_local) = extract_maven_repo_local(maven_opts)
     {
-        push_unique_path(&mut rw_paths, repo_local);
+        push_safe_derived_path(&mut rw_paths, repo_local);
     }
     let resolved_cargo_home =
         if let Some(cargo_home) = step_env.get("CARGO_HOME").filter(|v| !v.trim().is_empty()) {
             let p = PathBuf::from(cargo_home);
-            push_unique_path(&mut rw_paths, p.clone());
-            Some(p)
+            if is_safe_landlock_derived_path(&p) {
+                push_unique_path(&mut ro_paths, p.clone());
+                Some(p)
+            } else {
+                None
+            }
         } else if let Some(home) = step_env.get("HOME").filter(|v| !v.trim().is_empty()) {
             let dot_cargo = PathBuf::from(home).join(".cargo");
-            if dot_cargo.exists() {
-                push_unique_path(&mut rw_paths, dot_cargo.clone());
+            if dot_cargo.exists() && is_safe_landlock_derived_path(&dot_cargo) {
+                push_unique_path(&mut ro_paths, dot_cargo.clone());
                 Some(dot_cargo)
             } else {
                 None
@@ -197,6 +234,16 @@ pub fn build_landlock_policy_paths(
         } else {
             None
         };
+    if let Some(ref cargo_home) = resolved_cargo_home
+        && !is_cargo_offline_env(step_env)
+    {
+        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
+            let candidate = cargo_home.join(sub);
+            if candidate.exists() {
+                push_safe_derived_path(&mut rw_paths, candidate);
+            }
+        }
+    }
     for dev_path in SAFE_DEV_RW_PATHS {
         push_unique_path(&mut rw_paths, PathBuf::from(dev_path));
     }
@@ -210,23 +257,23 @@ pub fn build_landlock_policy_paths(
     if let Some(path_var) = step_env.get("PATH") {
         for entry in std::env::split_paths(path_var) {
             if !entry.as_os_str().is_empty() && entry.exists() {
-                push_unique_path(&mut ro_paths, entry);
+                push_safe_derived_path(&mut ro_paths, entry);
             }
         }
     }
     if let Some(rustup_home) = step_env.get("RUSTUP_HOME").filter(|v| !v.trim().is_empty()) {
-        push_unique_path(&mut ro_paths, PathBuf::from(rustup_home));
+        push_safe_derived_path(&mut ro_paths, PathBuf::from(rustup_home));
     } else if let Some(home) = step_env.get("HOME").filter(|v| !v.trim().is_empty()) {
         let dot_rustup = PathBuf::from(home).join(".rustup");
         if dot_rustup.exists() {
-            push_unique_path(&mut ro_paths, dot_rustup);
+            push_safe_derived_path(&mut ro_paths, dot_rustup);
         }
     }
     if let Some(diff_file) = step_env
         .get(crate::STEP_DIFF_ENV_VAR)
         .filter(|v| !v.trim().is_empty())
     {
-        push_unique_path(&mut ro_paths, PathBuf::from(diff_file));
+        push_safe_derived_path(&mut ro_paths, PathBuf::from(diff_file));
     }
     if let Some(ref cargo_home) = resolved_cargo_home {
         let adv_db = cargo_home.join("advisory-db");
@@ -235,7 +282,7 @@ pub fn build_landlock_policy_paths(
         {
             let ch_canon = std::fs::canonicalize(cargo_home).unwrap_or_else(|_| cargo_home.clone());
             if !canon.starts_with(&ch_canon) {
-                push_unique_path(&mut ro_paths, canon);
+                push_safe_derived_path(&mut ro_paths, canon);
             }
         }
     }
@@ -591,7 +638,8 @@ mod tests {
         assert!(policy.rw_paths.contains(&ws));
         assert!(policy.rw_paths.contains(&step_tmp));
         assert!(policy.rw_paths.contains(&target_dir));
-        assert!(policy.rw_paths.contains(&cargo_dir));
+        assert!(!policy.rw_paths.contains(&cargo_dir));
+        assert!(policy.ro_paths.contains(&cargo_dir));
         assert!(policy.rw_paths.contains(&m2_dir));
         assert!(policy.rw_paths.contains(&PathBuf::from("/extra/rw")));
         assert!(policy.rw_paths.contains(&PathBuf::from("/dev/null")));
@@ -619,9 +667,65 @@ mod tests {
         );
         env.insert(crate::STEP_DIFF_ENV_VAR.into(), "  ".into());
         let explicit_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
-        assert!(explicit_policy.rw_paths.contains(&explicit_cargo));
-        assert!(!explicit_policy.rw_paths.contains(&cargo_dir));
+        assert!(!explicit_policy.rw_paths.contains(&explicit_cargo));
+        assert!(explicit_policy.ro_paths.contains(&explicit_cargo));
+        assert!(!explicit_policy.ro_paths.contains(&cargo_dir));
         assert!(explicit_policy.ro_paths.contains(&explicit_rustup));
+
+        // Online vs offline CARGO_HOME writable subdirs.
+        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
+            let p = explicit_cargo.join(sub);
+            if sub.starts_with('.') {
+                std::fs::write(&p, "").unwrap();
+            } else {
+                std::fs::create_dir_all(&p).unwrap();
+            }
+        }
+        let online_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
+            assert!(online_policy.rw_paths.contains(&explicit_cargo.join(sub)));
+        }
+        env.insert("CARGO_NET_OFFLINE".into(), "true".into());
+        let offline_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
+            assert!(!offline_policy.rw_paths.contains(&explicit_cargo.join(sub)));
+        }
+        env.insert("CARGO_NET_OFFLINE".into(), "1".into());
+        let offline_one = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+        assert!(
+            !offline_one
+                .rw_paths
+                .contains(&explicit_cargo.join("registry"))
+        );
+        env.remove("CARGO_NET_OFFLINE");
+
+        // Reject empty, relative, root, parent-traversal, and root-symlink derived paths.
+        assert!(!is_safe_landlock_derived_path(Path::new("")));
+        assert!(!is_safe_landlock_derived_path(Path::new("relative/dir")));
+        assert!(!is_safe_landlock_derived_path(Path::new("/")));
+        assert!(!is_safe_landlock_derived_path(Path::new("/tmp/../etc")));
+        assert!(is_safe_landlock_derived_path(&explicit_cargo));
+        #[cfg(unix)]
+        {
+            let root_link = tmp.path().join("root-link");
+            std::os::unix::fs::symlink("/", &root_link).unwrap();
+            assert!(!is_safe_landlock_derived_path(&root_link));
+        }
+        let mut hostile_env = BTreeMap::new();
+        hostile_env.insert("MAVEN_OPTS".into(), "-Dmaven.repo.local=/".into());
+        hostile_env.insert(crate::STEP_DIFF_ENV_VAR.into(), "/".into());
+        hostile_env.insert("CARGO_TARGET_DIR".into(), "/".into());
+        hostile_env.insert("CARGO_HOME".into(), "/".into());
+        hostile_env.insert("RUSTUP_HOME".into(), "/".into());
+        hostile_env.insert("PATH".into(), "/:/tmp/../etc".into());
+        let hostile_policy = build_landlock_policy_paths(&ws, None, &hostile_env, &[], &[]);
+        assert!(!hostile_policy.rw_paths.contains(&PathBuf::from("/")));
+        assert!(!hostile_policy.ro_paths.contains(&PathBuf::from("/")));
+        assert!(
+            !hostile_policy
+                .ro_paths
+                .contains(&PathBuf::from("/tmp/../etc"))
+        );
 
         // Symlinked advisory-db outside CARGO_HOME is added to ro_paths; in-tree dir is not duplicated.
         #[cfg(unix)]
@@ -650,6 +754,17 @@ mod tests {
         }
         assert!(!explicit_policy.ro_paths.contains(&rustup_dir));
         assert!(!explicit_policy.ro_paths.contains(&PathBuf::from("  ")));
+
+        let empty_home = tmp.path().join("empty-home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        let mut no_cargo_env = BTreeMap::new();
+        no_cargo_env.insert("HOME".into(), empty_home.to_string_lossy().into_owned());
+        let no_cargo_policy = build_landlock_policy_paths(&ws, None, &no_cargo_env, &[], &[]);
+        assert!(
+            !no_cargo_policy
+                .ro_paths
+                .contains(&empty_home.join(".cargo"))
+        );
 
         assert_eq!(
             extract_maven_repo_local("-Xmx512m -Dmaven.repo.local=/opt/m2"),
