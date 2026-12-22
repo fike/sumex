@@ -197,6 +197,7 @@ pub(super) async fn dispatch_tool(
                 "policy": res.policy,
                 "steps": res.steps,
                 "provenance_cas_hash": res.provenance_cas_hash,
+                "provenance_bundle_cas_hash": res.provenance_bundle_cas_hash,
                 "eval_verdicts": res.eval_verdicts,
                 "diagnostics_available": !res.diagnostics.is_empty(),
                 "inline_diagnostics": res.diagnostics,
@@ -220,6 +221,8 @@ pub(super) async fn dispatch_tool(
                 "patch_to_feedback_ms": run.patch_to_feedback_ms,
                 "policy": run.policy,
                 "steps": run.steps,
+                "provenance_cas_hash": run.provenance_cas_hash,
+                "provenance_bundle_cas_hash": run.provenance_bundle_cas_hash,
                 "diagnostics_available": !run.diagnostics.is_empty(),
             }))
         }

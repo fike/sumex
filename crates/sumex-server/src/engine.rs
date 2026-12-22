@@ -72,6 +72,7 @@ pub struct SumexEngine {
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
     pub k8s_pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
     pub step_queue: Arc<StepConcurrencyQueue>,
+    pub provenance_signing: crate::provenance::ProvenanceSigningConfig,
     pub metrics: Arc<MetricsRegistry>,
     pub(in crate::engine) gc_max_age_secs: u64,
     pub(in crate::engine) gc_min_blob_age_secs: u64,
@@ -134,6 +135,7 @@ impl SumexEngine {
             worker_registry: None,
             k8s_pool_b: None,
             step_queue,
+            provenance_signing: crate::provenance::ProvenanceSigningConfig::default(),
             metrics: Arc::new(MetricsRegistry::new()),
             gc_max_age_secs: 7 * 24 * 3600,
             gc_min_blob_age_secs: sumex_core::DEFAULT_GC_MIN_BLOB_AGE_SECS,
@@ -172,6 +174,14 @@ impl SumexEngine {
 
     pub fn with_step_queue(mut self, queue: Arc<StepConcurrencyQueue>) -> Self {
         self.step_queue = queue;
+        self
+    }
+
+    pub fn with_provenance_signing(
+        mut self,
+        cfg: crate::provenance::ProvenanceSigningConfig,
+    ) -> Self {
+        self.provenance_signing = cfg;
         self
     }
 
@@ -399,6 +409,8 @@ impl SumexEngine {
             diagnostics,
             eval_verdicts,
             provenance_cas_hash: stored.provenance_cas_hash,
+            provenance_bundle_cas_hash: (!stored.provenance_bundle_cas_hash.is_empty())
+                .then_some(stored.provenance_bundle_cas_hash),
         }))
     }
 
@@ -4223,5 +4235,286 @@ export default definePipeline({
 
         wsrv.abort();
         ksrv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_70_engine_builds_complete_slsa_and_signs_release_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let runner = Arc::new(LocalIsolatedRunner);
+
+        let python_bin = if std::path::Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let mock_cosign = dir.path().join("mock-cosign");
+        let mock_script = format!(
+            r#"#!{python_bin}
+import json, os, sys
+args = sys.argv[1:]
+bundle_path = args[args.index("--bundle") + 1]
+if os.environ.get("MOCK_COSIGN_FAIL") == "1":
+    sys.stderr.write("fatal signing error\n")
+    sys.exit(2)
+with open(bundle_path, "w", encoding="utf-8") as fh:
+    json.dump({{"mockBundle": True, "args": args}}, fh)
+"#,
+        );
+        std::fs::write(&mock_cosign, mock_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_cosign, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let signing_cfg = crate::provenance::ProvenanceSigningConfig {
+            mode: crate::provenance::ProvenanceSigningMode::CosignKeyless,
+            cosign_bin: mock_cosign.clone(),
+            stages: vec![Stage::PostMerge, Stage::Release],
+            ..crate::provenance::ProvenanceSigningConfig::default()
+        };
+
+        let engine = SumexEngine::new(
+            cas.clone(),
+            runner.clone(),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        )
+        .with_provenance_signing(signing_cfg.clone());
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "slsa-test",
+  steps: [
+    step("emit", {
+      stage: "release",
+      cache_policy: "disabled",
+      inputs: [".sumex/pipeline.ts"],
+      outputs: ["out/artifact.txt"],
+      command: ["sh", "-c", "mkdir -p out && printf 'hello-slsa' > out/artifact.txt"]
+    }),
+    step("emit-cached", {
+      stage: "release",
+      cache_policy: "read_write",
+      inputs: [".sumex/pipeline.ts"],
+      outputs: ["out/cached.txt"],
+      command: ["sh", "-c", "mkdir -p out && printf 'hello-cached' > out/cached.txt"]
+    }),
+    step("emit-readonly", {
+      stage: "release",
+      cache_policy: "read_only",
+      inputs: [".sumex/pipeline.ts"],
+      command: ["sh", "-c", "echo ro"]
+    }),
+    step("check", {
+      stage: "pre_pr",
+      inputs: [".sumex/pipeline.ts"],
+      command: ["sh", "-c", "echo ok"]
+    })
+  ]
+});"#;
+        let commit_sha = "a1".repeat(20);
+        let mk_sub = |stage: Stage, base_commit: &str| PatchSubmission {
+            repo_id: "fike/sumex".into(),
+            base_commit: base_commit.to_string(),
+            unified_diff: String::new(),
+            extra_files: vec![sumex_core::FileDelta {
+                path: ".sumex/pipeline.ts".into(),
+                op: sumex_core::FileDeltaOp::Upsert,
+                content: pipeline.as_bytes().to_vec(),
+                mode: None,
+            }],
+            actor: AuditActor {
+                kind: "HUMAN".into(),
+                identity: "fike".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![stage],
+            speculative_queue: false,
+            preapplied_diff: true,
+        };
+
+        // 1. pre_pr skips signing even when mode is enabled.
+        let pre_pr_res = engine
+            .execute_patch(mk_sub(Stage::PrePr, &commit_sha))
+            .await
+            .unwrap();
+        assert_eq!(pre_pr_res.state, "PASSED");
+        assert!(pre_pr_res.provenance_bundle_cas_hash.is_none());
+
+        // 2. release run signs SLSA statement containing outputs (disabled + cached), pipeline digest, policy, stages, and gitCommit.
+        let rel_res = engine
+            .execute_patch_with_options(
+                mk_sub(Stage::Release, "HEAD"),
+                TrustedExecutionOptions {
+                    head_sha: Some(commit_sha.clone()),
+                    ..TrustedExecutionOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel_res.state, "PASSED");
+        let ro_step_1 = rel_res
+            .steps
+            .iter()
+            .find(|s| s.step_id == "emit-readonly")
+            .unwrap();
+        assert_eq!(ro_step_1.cache_hit, "NONE");
+        let bundle_hash = rel_res
+            .provenance_bundle_cas_hash
+            .clone()
+            .expect("release run must be signed");
+        let fetched = engine.get_run(&rel_res.run_id).await.unwrap().unwrap();
+        assert_eq!(
+            fetched.provenance_bundle_cas_hash.as_deref(),
+            Some(bundle_hash.as_str())
+        );
+
+        let slsa_bytes = cas.get_blob(&rel_res.provenance_cas_hash).await.unwrap();
+        let slsa_val: serde_json::Value = serde_json::from_slice(&slsa_bytes).unwrap();
+        let expected_pipe = sumex_core::cas::sha256_hex(pipeline.as_bytes());
+        let expected_art = sumex_core::cas::sha256_hex(b"hello-slsa");
+        let expected_cached = sumex_core::cas::sha256_hex(b"hello-cached");
+        assert_eq!(
+            slsa_val["subject"][1]["name"],
+            "step/emit-cached/out/cached.txt"
+        );
+        assert_eq!(slsa_val["subject"][1]["digest"]["sha256"], expected_cached);
+        assert_eq!(slsa_val["subject"][2]["name"], "step/emit/out/artifact.txt");
+        assert_eq!(slsa_val["subject"][2]["digest"]["sha256"], expected_art);
+        assert_eq!(
+            slsa_val["predicate"]["buildDefinition"]["externalParameters"]["pipeline"]["digest"]["sha256"],
+            expected_pipe
+        );
+        assert_eq!(
+            slsa_val["predicate"]["buildDefinition"]["externalParameters"]["stages"],
+            serde_json::json!(["release"])
+        );
+        assert_eq!(
+            slsa_val["predicate"]["buildDefinition"]["externalParameters"]["policy"]["decision"],
+            "AUTO_MERGE"
+        );
+        assert_eq!(
+            slsa_val["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"]["gitCommit"],
+            commit_sha
+        );
+
+        // Second release run hits EXACT_CAS on emit-cached and still binds both output digests.
+        let rel_res_cached = engine
+            .execute_patch_with_options(
+                mk_sub(Stage::Release, "HEAD"),
+                TrustedExecutionOptions {
+                    head_sha: Some("not-a-commit".into()),
+                    ..TrustedExecutionOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel_res_cached.state, "PASSED");
+        let cached_step = rel_res_cached
+            .steps
+            .iter()
+            .find(|s| s.step_id == "emit-cached")
+            .unwrap();
+        assert_eq!(cached_step.cache_hit, "EXACT_CAS");
+        let ro_step_2 = rel_res_cached
+            .steps
+            .iter()
+            .find(|s| s.step_id == "emit-readonly")
+            .unwrap();
+        assert_eq!(ro_step_2.cache_hit, "NONE");
+        let slsa_cached_bytes = cas
+            .get_blob(&rel_res_cached.provenance_cas_hash)
+            .await
+            .unwrap();
+        let slsa_cached: serde_json::Value = serde_json::from_slice(&slsa_cached_bytes).unwrap();
+        assert_eq!(
+            slsa_cached["subject"][1]["name"],
+            "step/emit-cached/out/cached.txt"
+        );
+        assert_eq!(
+            slsa_cached["subject"][1]["digest"]["sha256"],
+            expected_cached
+        );
+        assert_eq!(
+            slsa_cached["subject"][2]["name"],
+            "step/emit/out/artifact.txt"
+        );
+        assert_eq!(slsa_cached["subject"][2]["digest"]["sha256"], expected_art);
+        assert!(
+            slsa_cached["predicate"]["buildDefinition"]["resolvedDependencies"][0]
+                .get("digest")
+                .is_none(),
+            "non-immutable head_sha must be filtered out"
+        );
+
+        let bundle_bytes = cas.get_blob(&bundle_hash).await.unwrap();
+        let bundle_val: serde_json::Value = serde_json::from_slice(&bundle_bytes).unwrap();
+        assert_eq!(bundle_val["mockBundle"], true);
+
+        // 3. Verify fail-open and fail-closed on signing errors.
+        let fail_script =
+            format!("#!{python_bin}\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n");
+        let fail_cosign = dir.path().join("fail-cosign");
+        std::fs::write(&fail_cosign, fail_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fail_cosign, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fail_open_eng = SumexEngine::new(
+            cas.clone(),
+            runner.clone(),
+            None,
+            None,
+            AuditLog::open(dir.path().join("audit-open.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_provenance_signing(crate::provenance::ProvenanceSigningConfig {
+            cosign_bin: fail_cosign.clone(),
+            fail_closed: false,
+            ..signing_cfg.clone()
+        });
+        let open_res = fail_open_eng
+            .execute_patch(mk_sub(Stage::Release, &commit_sha))
+            .await
+            .unwrap();
+        assert_eq!(open_res.state, "PASSED");
+        assert!(open_res.provenance_bundle_cas_hash.is_none());
+
+        let fail_closed_eng = SumexEngine::new(
+            cas,
+            runner,
+            None,
+            None,
+            AuditLog::open(dir.path().join("audit-closed.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_provenance_signing(crate::provenance::ProvenanceSigningConfig {
+            cosign_bin: fail_cosign,
+            fail_closed: true,
+            ..signing_cfg
+        });
+        let closed_err = fail_closed_eng
+            .execute_patch(mk_sub(Stage::Release, &commit_sha))
+            .await
+            .unwrap_err();
+        assert!(
+            closed_err.to_string().contains("fail-closed"),
+            "unexpected error: {closed_err:#}"
+        );
     }
 }

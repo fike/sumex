@@ -57,16 +57,17 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
    ./deploy/scripts/test-install.sh
    ```
 
-5. **Release Archive Packaging & Tag Verification:**
+5. **Release Archive Packaging, SBOM, SLSA Provenance & Tag Verification:**
 
    ```bash
-   ./deploy/scripts/package-release.sh v0.2.0
+   SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)" ./deploy/scripts/package-release.sh v0.2.0 --sign
    (cd dist && sha256sum -c SHA256SUMS)
    ```
 
+   - Produces reproducible `.tar.gz` archives (`gzip -n -9`, normalized mtimes, deterministic file ordering), CycloneDX 1.5 JSON SBOM (`.cdx.json`), SLSA v1.0 release provenance (`.slsa.json`), optional Cosign `.sigstore.json` bundles (with automatic Rekor v2 -> RFC 3161 TSA failover via `--tsa-url`), and consolidated `SHA256SUMS` (pass `--no-sbom` only for local smoke builds).
    - Update `CHANGELOG.md` and ensure every commit in the release window is DCO-signed (Developer Certificate of Origin `git commit -s`) and linked to an English GitHub Issue (`Closes #<id>` or `Refs #<id>`).
    - Create a signed annotated tag (`git tag -s v0.2.0 -m "Release v0.2.0"`) and push it to trigger both the Sumex `release` stage (`package-release-verify`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
-   - Attach the Linux and macOS archives alongside consolidated `SHA256SUMS` to the GitHub Release.
+   - Attach the Linux and macOS archives, `.cdx.json` SBOMs, `.slsa.json` provenance statements, `.sigstore.json` bundles, and consolidated `SHA256SUMS` to the GitHub Release.
 
 ---
 
@@ -156,7 +157,7 @@ Use this checklist before registering or updating `fike/sumex` at [bestpractices
 - [x] **Public VCS & Issue Templates:** GitHub repository hosts public issue tracking ([`.github/ISSUE_TEMPLATE/`](https://github.com/fike/sumex/tree/main/.github/ISSUE_TEMPLATE)) and [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).
 - [x] **Verified Release Archives:** `deploy/scripts/package-release.sh` produces `--locked` builds with `SHA256SUMS`; `deploy/scripts/install.sh` enforces HTTPS-only downloads and fail-closed SHA-256 verification.
 - [ ] **Branch Protection / Rulesets on `main`:** Require pull requests, passing status checks, and up-to-date branches so OpenSSF Scorecard `Branch-Protection` meets `>= 6/10`.
-- [ ] **Cryptographic Release Signing (`#70`):** Add keyless Sigstore Cosign / DSSE signatures for SLSA v1.0 provenance and release tarballs to satisfy `Signed-Releases >= 8/10`.
+- [ ] **Cryptographic Release Signing (`#70`):** `package-release.sh --sign` produces reproducible tarballs, CycloneDX 1.5 SBOMs, SLSA v1.0 statements, and Cosign/TSA `.sigstore.json` bundles; enable keyless signing on published GitHub Releases to satisfy `Signed-Releases >= 8/10`.
 
 ### Security, CVD & Threat Modeling
 

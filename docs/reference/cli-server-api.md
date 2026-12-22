@@ -32,7 +32,7 @@ Global flags: `--version` (`-V`), `--server <URL>` (`SUMEX_SERVER`, default `htt
 
 ### 1.1 Release Installer & Packaging (`deploy/scripts/install.sh` & `package-release.sh`)
 
-Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries. Maintainers produce release tarballs and consolidated `SHA256SUMS` manifests via `./deploy/scripts/package-release.sh v0.2.0 && gh release create v0.2.0 dist/sumex-v0.2.0-* dist/SHA256SUMS --generate-notes`.
+Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries. Maintainers produce reproducible release tarballs (`SOURCE_DATE_EPOCH`, GNU/BSD deterministic sorting + `gzip -n -9`), CycloneDX 1.5 JSON SBOMs (`dist/sumex-<tag>-<target>.cdx.json`), SLSA v1.0 release provenance (`dist/sumex-<tag>-<target>.slsa.json`), optional Sigstore Cosign bundles (`--sign` / `SUMEX_SIGN_RELEASE=1`, `--no-sbom`, `--cosign-bin`, `--cosign-key`, `--tsa-url`, `--rekor-url`, with Rekor v2 -> RFC 3161 TSA failover), and consolidated `SHA256SUMS` manifests via `./deploy/scripts/package-release.sh v0.2.0 [--sign] && gh release create v0.2.0 dist/sumex-v0.2.0-* dist/SHA256SUMS --generate-notes`.
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -64,6 +64,12 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--grpc-tls-key` | `SUMEX_GRPC_TLS_KEY` | `None` | PEM private key matching `--grpc-tls-cert` |
 | `--grpc-ca-cert` | `SUMEX_GRPC_CA_CERT` | `None` | PEM CA certificate verifying worker/CLI mTLS certificates and peer gRPC servers |
 | `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN domain override when connecting to remote workers |
+| `--provenance-signing` | `SUMEX_PROVENANCE_SIGNING` | `disabled` | Optional SLSA v1.0 provenance signing mode: `disabled`, `cosign-keyless`, or `cosign-key` (applies to passing `post_merge` and `release` runs) |
+| `--provenance-cosign-bin` | `SUMEX_PROVENANCE_COSIGN_BIN` | `cosign` | Path to the `cosign` executable invoked for provenance signing |
+| `--provenance-cosign-key` | `SUMEX_PROVENANCE_COSIGN_KEY` | `None` | Cosign private key path (required when `--provenance-signing=cosign-key`) |
+| `--provenance-tsa-url` | `SUMEX_PROVENANCE_TSA_URL` | `None` | Optional RFC 3161 Timestamp Authority URL (`https://` or loopback `http://`) used for automatic Rekor v2 failover (`--tlog-upload=false --timestamp-server-url`) |
+| `--provenance-rekor-url` | `SUMEX_PROVENANCE_REKOR_URL` | `None` | Optional Rekor transparency log URL override (`https://` or loopback `http://`) |
+| `--provenance-sign-fail-closed` | `SUMEX_PROVENANCE_SIGN_FAIL_CLOSED` | `false` | When `true`, fail the run if provenance signing errors instead of keeping only the unsigned SLSA statement |
 | `--gc-interval-secs` | `SUMEX_GC_INTERVAL_SECS` | `3600` | Periodic CAS & action cache garbage collection interval in seconds (`0` disables) |
 | `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before periodic GC prunes unreferenced artifacts (7 days) |
 | `--gc-min-blob-age-secs` | `SUMEX_GC_MIN_BLOB_AGE_SECS` | `300` | Minimum age grace window before GC may unlink unreferenced CAS blobs (5 minutes) |
@@ -216,8 +222,8 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/cluster/status` | `GET` | Yes | Distributed worker & Pool A queue telemetry (`queued_steps` used by KEDA `ScaledObject`, `total_workers`, `total_slots`, `effective_slots`, `in_flight_slots`, and per-worker `pressure` snapshots) |
 | `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/step/token/vCPU/latency/compression/convergence metrics (counters seeded monotonically from SQLite on startup, including `sumex_steps_executed_total` and OTel `sumex.steps_executed_total`), persistent SQLite FinOps gauges (`sumex_finops_steps_total`, `sumex_finops_github_prs_distinct{repo}`, `sumex_finops_github_pr_runs{repo,state}`, `sumex_finops_runs_by_trigger{trigger,state}` — no unbounded `pr_number` label), Pool A/step queue gauges & `sumex_queue_wait_ms`, worker pressure (`sumex_worker_effective_slots`, `sumex_worker_psi_{cpu,io}_some10`, `sumex_worker_mem_available_bytes`, `sumex_worker_disk_used_ratio`, `sumex_worker_cargo_target_bytes`), Pool B health (`sumex_pool_b_claims_in_flight`, `sumex_pool_b_claim_ready_ms`, `sumex_pool_b_lease_reuses_total`, `sumex_pool_b_compile_cache_seed_total{outcome}`, `sumex_pool_b_compile_cache_seed_ms`, `sumex_pool_b_claim_errors_total`, `sumex_pool_b_circuit_breaker_open`), and `sumex_runner_errors_total` *(also mirrored to OTLP when `--otlp-endpoint` is set)* |
 | `/finops` | `GET` | Yes | Persistent Agentic FinOps JSON summary (`?repo_id=<REPO_ID>&since_ms=<UNIX_MS>`): convergence loops, abandonment rate, tokens saved, compute vCPU-ms, and per-repo/per-model rollups |
-| `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, and `provenance_cas_hash` JSON |
-| `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events (`step_queued`, `step_started`, `step_finished`, `diagnostics_ready`, `policy_evaluated`, `run_completed`, `log_chunk`) |
+| `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, `provenance_cas_hash`, and optional `provenance_bundle_cas_hash` JSON |
+| `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events (`step_queued`, `step_started`, `step_finished`, `diagnostics_ready`, `policy_evaluated`, `run_completed` with optional `provenance_bundle_cas_hash`, `log_chunk`) |
 | `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`), `--gc-min-blob-age-secs` (`300 s`), and `--gc-runs-max-age-secs` (`2592000 s`) |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
@@ -227,10 +233,10 @@ Tools are advertised via MCP `tools/list` and invoked via `tools/call`:
 - **`submit_patch`**:
   - **Advertised `tools/list` `inputSchema`:** Declares `required: ["repo_id", "base_commit", "unified_diff"]` and properties `repo_id` (`string`), `base_commit` (`string`), `unified_diff` (`string`), `extra_files` (array of `{ path: string, op: "upsert" | "delete", content_utf8?: string, mode?: integer }`), `actor` (`{ agent_id?: string, model?: string, session_id?: string, origin_ref?: string }`), `speculative_queue` (`boolean`, default `false`), `target_steps` (`string[]`), and `stage` (`string`; defaults to `"pre_pr"`, accepts `"post_merge"`, `"post_pr"`, `"release"`, `"scheduled"`, `"eval"`, comma-separated stages, or `"all"` / `"*"`).
   - **Handler validation:** Only `repo_id` is strictly required at runtime (`base_commit` defaults to `"HEAD"`, `unified_diff` defaults to `""`, `extra_files[].op` strictly enforces `"upsert"` or `"delete"`, `extra_files[].mode` preserves Unix executable permissions, and `actor` always records `kind: "AGENT"`). Rejects `GIT binary patch` and symlink escapes.
-  - **Response:** Returns `run_id`, `state`, `virtual_tree_hash`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `eval_verdicts`, `diagnostics_available` (`boolean`), and `inline_diagnostics`.
+  - **Response:** Returns `run_id`, `state`, `virtual_tree_hash`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `provenance_bundle_cas_hash` (`string | null`), `eval_verdicts`, `diagnostics_available` (`boolean`), and `inline_diagnostics`.
 - **`get_run_status`**:
   - **Input:** `required: ["run_id"]` (`string`).
-  - **Response:** Returns `run_id`, `state`, `patch_to_feedback_ms`, `policy`, `steps`, and `diagnostics_available`.
+  - **Response:** Returns `run_id`, `state`, `patch_to_feedback_ms`, `policy`, `steps`, `provenance_cas_hash`, `provenance_bundle_cas_hash` (`string | null`), and `diagnostics_available`.
 - **`get_distilled_diagnostics`**:
   - **Input:** `required: ["run_id"]` (`string`), optional `step_id` (`string`), optional `max_diagnostics` (`integer >= 0`, default `10`; `SumexEngine` stores up to `50` diagnostics per failed step so values `> 10` up to `50`/step are honored), and optional `max_tokens` (`integer >= 0`, approximate 4-byte/token budget).
   - **Behavior:** Filters stored diagnostics by optional `step_id`, enforces `max_diagnostics` across returned steps, applies greedy `max_tokens` truncation when specified (returning empty diagnostics for `0` and JSON-RPC `-32602` on negative/non-integer values), increments `truncated_count` for dropped entries, and returns `{ run_id, diagnostics }`.

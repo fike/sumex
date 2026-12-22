@@ -65,7 +65,15 @@ pub(super) fn pb_step_to_json(s: &crate::engine::pb::StepSummary) -> Value {
     })
 }
 
+#[cfg(test)]
 pub(super) fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'static str, String)> {
+    run_event_to_sse_with_bundle(ev, None)
+}
+
+pub(super) fn run_event_to_sse_with_bundle(
+    ev: &crate::engine::pb::RunEvent,
+    provenance_bundle_cas_hash: Option<&str>,
+) -> Option<(&'static str, String)> {
     use crate::engine::pb::run_event::Payload;
     let payload = ev.payload.as_ref()?;
     let (name, val) = match payload {
@@ -120,6 +128,7 @@ pub(super) fn run_event_to_sse(ev: &crate::engine::pb::RunEvent) -> Option<(&'st
                 "state": pb_run_state_str(c.final_state),
                 "patch_to_feedback_ms": c.patch_to_feedback_ms,
                 "provenance_cas_hash": c.provenance_cas_hash,
+                "provenance_bundle_cas_hash": provenance_bundle_cas_hash,
                 "policy": c.policy.as_ref().map(pb_policy_to_json),
                 "steps": c.steps.iter().map(pb_step_to_json).collect::<Vec<_>>(),
             }),
@@ -146,7 +155,7 @@ pub(super) fn is_terminal_run_state(state: &str) -> bool {
 
 pub(super) fn run_completed_sse_event(run: &crate::engine::RunResult) -> Event {
     let ev = crate::engine::run_result_to_completed_event(run);
-    let data = run_event_to_sse(&ev)
+    let data = run_event_to_sse_with_bundle(&ev, run.provenance_bundle_cas_hash.as_deref())
         .map(|(_, d)| d)
         .unwrap_or_else(|| "{}".to_string());
     Event::default().event("run_completed").data(data)
@@ -191,7 +200,19 @@ pub(super) async fn stream_run_events_sse(
                                 ev.payload,
                                 Some(crate::engine::pb::run_event::Payload::RunCompleted(_))
                             );
-                            if let Some((ev_name, data)) = run_event_to_sse(&ev) {
+                            let bundle_hash = if terminal {
+                                engine
+                                    .get_run(&run_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|r| r.provenance_bundle_cas_hash)
+                            } else {
+                                None
+                            };
+                            if let Some((ev_name, data)) =
+                                run_event_to_sse_with_bundle(&ev, bundle_hash.as_deref())
+                            {
                                 let event = Event::default().event(ev_name).data(data);
                                 return Some((
                                     Ok::<Event, Infallible>(event),
@@ -323,5 +344,58 @@ mod tests {
             parsed["reason"],
             "waiting for concurrency group 'mutation' (2/2 active)"
         );
+    }
+
+    #[test]
+    fn issue_70_run_completed_sse_includes_provenance_bundle_cas_hash() {
+        let ev = crate::engine::pb::RunEvent {
+            run_id: "run_70".into(),
+            timestamp_unix_ms: 99,
+            payload: Some(crate::engine::pb::run_event::Payload::RunCompleted(
+                crate::engine::pb::RunCompletedEvent {
+                    final_state: crate::engine::pb::RunState::Passed as i32,
+                    patch_to_feedback_ms: 12,
+                    steps: vec![],
+                    policy: None,
+                    provenance_cas_hash: "sha256:prov".into(),
+                },
+            )),
+        };
+
+        let (name_none, data_none) = run_event_to_sse_with_bundle(&ev, None).unwrap();
+        assert_eq!(name_none, "run_completed");
+        let parsed_none: Value = serde_json::from_str(&data_none).unwrap();
+        assert!(parsed_none.get("provenance_bundle_cas_hash").is_some());
+        assert!(parsed_none["provenance_bundle_cas_hash"].is_null());
+
+        let (name_some, data_some) =
+            run_event_to_sse_with_bundle(&ev, Some("sha256:bundle")).unwrap();
+        assert_eq!(name_some, "run_completed");
+        let parsed_some: Value = serde_json::from_str(&data_some).unwrap();
+        assert_eq!(parsed_some["provenance_cas_hash"], "sha256:prov");
+        assert_eq!(parsed_some["provenance_bundle_cas_hash"], "sha256:bundle");
+
+        let run = crate::engine::RunResult {
+            run_id: "run_70".into(),
+            repo_id: "fike/sumex".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:tree".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 12,
+            policy: sumex_policy::PolicyEvaluation {
+                risk_level: sumex_policy::RiskLevel::Low,
+                decision: sumex_policy::PolicyDecision::AutoMerge,
+                violations: vec![],
+                blast_radius_score: 0.0,
+            },
+            steps: vec![],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: Some("sha256:bundle".into()),
+        };
+        let sse_ev = run_completed_sse_event(&run);
+        let dbg = format!("{sse_ev:?}");
+        assert!(dbg.contains("sha256:bundle"), "missing bundle hash: {dbg}");
     }
 }

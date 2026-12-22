@@ -36,7 +36,7 @@ sha256_check() {
 
 BASH_BIN="${BASH:-bash}"
 
-echo "[1/8] Checking release scripts for Bash 3.2 compatibility (no Bash 4+ builtins/syntax)..."
+echo "[1/10] Checking release scripts for Bash 3.2 compatibility (no Bash 4+ builtins/syntax)..."
 "$BASH_BIN" -n "${ROOT_DIR}/deploy/scripts/install.sh"
 "$BASH_BIN" -n "${ROOT_DIR}/deploy/scripts/package-release.sh"
 "$BASH_BIN" -n "${ROOT_DIR}/deploy/scripts/test-install.sh"
@@ -47,7 +47,7 @@ if grep -nE '(^|[^[:alnum:]_])(mapfile|readarray)([^[:alnum:]_]|$)|declare[[:spa
   exit 1
 fi
 
-echo "[2/8] Packaging test release v0.1.0-e2e..."
+echo "[2/10] Packaging test release v0.1.0-e2e..."
 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-e2e >/dev/null
 test -s "${ROOT_DIR}/dist/SHA256SUMS"
 (cd "${ROOT_DIR}/dist" && sha256_check SHA256SUMS >/dev/null)
@@ -55,7 +55,7 @@ if command -v shasum >/dev/null 2>&1; then
   (cd "${ROOT_DIR}/dist" && shasum -a 256 -c SHA256SUMS >/dev/null)
 fi
 
-echo "[3/8] Testing default CLI-only install via file:// mirror..."
+echo "[3/10] Testing default CLI-only install via file:// mirror..."
 "$BASH_BIN" ./deploy/scripts/install.sh \
   --base-url "file://${ROOT_DIR}/dist" \
   --version 0.1.0-e2e \
@@ -68,7 +68,7 @@ if [[ -e "${TMP_DIR}/bin-cli/sumex-server" || -e "${TMP_DIR}/bin-cli/sumex-worke
   exit 1
 fi
 
-echo "[4/8] Testing comma-separated component selection and invalid component rejection..."
+echo "[4/10] Testing comma-separated component selection and invalid component rejection..."
 "$BASH_BIN" ./deploy/scripts/install.sh \
   --base-url "file://${ROOT_DIR}/dist" \
   --version v0.1.0-e2e \
@@ -91,7 +91,7 @@ for bad_comp in "cli,bogus" ""; do
   fi
 done
 
-echo "[5/8] Testing full component install (cli + server + worker)..."
+echo "[5/10] Testing full component install (cli + server + worker)..."
 "$BASH_BIN" ./deploy/scripts/install.sh \
   --base-url "file://${ROOT_DIR}/dist" \
   --version v0.1.0-e2e \
@@ -102,7 +102,7 @@ for bin in sumex sumex-server sumex-worker; do
   "${TMP_DIR}/bin-all/${bin}" --help >/dev/null
 done
 
-echo "[6/8] Testing fail-closed rejection on SHA-256 mismatch..."
+echo "[6/10] Testing fail-closed rejection on SHA-256 mismatch..."
 mkdir -p "${TMP_DIR}/tampered"
 cp "${ROOT_DIR}/dist/sumex-v0.1.0-e2e-"*.tar.gz "${TMP_DIR}/tampered/"
 ARCHIVE_NAME="$(basename "${TMP_DIR}/tampered/sumex-v0.1.0-e2e-"*.tar.gz)"
@@ -119,7 +119,7 @@ if [[ -e "${TMP_DIR}/bin-tampered/sumex" ]]; then
   exit 1
 fi
 
-echo "[7/8] Testing rejection of insecure http:// base URL..."
+echo "[7/10] Testing rejection of insecure http:// base URL..."
 if "$BASH_BIN" ./deploy/scripts/install.sh \
   --base-url "http://example.com/dist" \
   --version v0.1.0-e2e \
@@ -128,7 +128,7 @@ if "$BASH_BIN" ./deploy/scripts/install.sh \
   exit 1
 fi
 
-echo "[8/8] Testing rejection of unsafe --version and --target values..."
+echo "[8/10] Testing rejection of unsafe --version and --target values..."
 for bad_ver in "../v0.1.0" "v0.1.0/../../evil" "v0.1.0 evil" "v0.1..0" ""; do
   if "$BASH_BIN" ./deploy/scripts/install.sh \
     --base-url "file://${ROOT_DIR}/dist" \
@@ -170,5 +170,81 @@ if command -v shasum >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; th
     exit 1
   fi
 fi
+
+echo "[9/10] Testing reproducible tarballs, CycloneDX 1.5 SBOM, and SLSA v1.0 provenance..."
+mkdir -p "${TMP_DIR}/repro-1" "${TMP_DIR}/repro-2"
+rm -f "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"*
+SOURCE_DATE_EPOCH=1700000000 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-repro >/dev/null
+cp "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"* "${TMP_DIR}/repro-1/"
+rm -f "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"*
+sleep 1
+SOURCE_DATE_EPOCH=1700000000 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-repro >/dev/null
+cp "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"* "${TMP_DIR}/repro-2/"
+
+for ext in tar.gz cdx.json slsa.json; do
+  f1="$(echo "${TMP_DIR}/repro-1/sumex-v0.1.0-repro-"*".${ext}")"
+  f2="$(echo "${TMP_DIR}/repro-2/sumex-v0.1.0-repro-"*".${ext}")"
+  h1="$(sha256_file "$f1" | awk '{ print $1 }')"
+  h2="$(sha256_file "$f2" | awk '{ print $1 }')"
+  if [[ "$h1" != "$h2" ]]; then
+    echo "error: non-reproducible .${ext} output (${h1} vs ${h2})" >&2
+    exit 1
+  fi
+done
+
+python3 - "${TMP_DIR}/repro-1" <<'PY'
+import glob, json, os, sys
+d = sys.argv[1]
+sbom_path = glob.glob(os.path.join(d, "*.cdx.json"))[0]
+slsa_path = glob.glob(os.path.join(d, "*.slsa.json"))[0]
+with open(sbom_path, "r", encoding="utf-8") as fh:
+    sbom = json.load(fh)
+assert sbom["bomFormat"] == "CycloneDX"
+assert sbom["specVersion"] == "1.5"
+assert len(sbom["components"]) > 0
+with open(slsa_path, "r", encoding="utf-8") as fh:
+    slsa = json.load(fh)
+assert slsa["_type"] == "https://in-toto.io/Statement/v1"
+assert slsa["predicateType"] == "https://slsa.dev/provenance/v1"
+assert len(slsa["subject"]) == 2
+PY
+
+echo "[10/10] Testing optional Cosign signing and Rekor -> RFC 3161 TSA failover..."
+MOCK_COSIGN="${TMP_DIR}/mock-cosign"
+cat > "$MOCK_COSIGN" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+bundle = args[args.index("--bundle") + 1]
+if os.environ.get("MOCK_FAIL_REKOR") == "1" and "--tlog-upload=false" not in args:
+    sys.stderr.write("error: Rekor returned 503 Service Unavailable\n")
+    sys.exit(1)
+with open(bundle, "w", encoding="utf-8") as fh:
+    json.dump({"mock": True, "args": args}, fh)
+EOF
+chmod 0755 "$MOCK_COSIGN"
+
+"$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-signed \
+  --sign --cosign-bin "$MOCK_COSIGN" \
+  --tsa-url "https://timestamp.sigstore.dev/api/v1/timestamp" >/dev/null
+(cd "${ROOT_DIR}/dist" && sha256_check SHA256SUMS >/dev/null)
+grep -q '\.tar\.gz\.sigstore\.json$' "${ROOT_DIR}/dist/SHA256SUMS"
+grep -q '\.cdx\.json\.sigstore\.json$' "${ROOT_DIR}/dist/SHA256SUMS"
+grep -q '\.slsa\.json\.sigstore\.json$' "${ROOT_DIR}/dist/SHA256SUMS"
+
+MOCK_FAIL_REKOR=1 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-signed \
+  --sign --cosign-bin "$MOCK_COSIGN" \
+  --tsa-url "https://timestamp.sigstore.dev/api/v1/timestamp" >/dev/null
+(cd "${ROOT_DIR}/dist" && sha256_check SHA256SUMS >/dev/null)
+python3 - "${ROOT_DIR}/dist" <<'PY'
+import glob, json, os, sys
+bundles = glob.glob(os.path.join(sys.argv[1], "sumex-v0.1.0-signed-*.sigstore.json"))
+assert len(bundles) == 3, f"expected 3 bundles, got {bundles}"
+for b in bundles:
+    with open(b, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    assert "--tlog-upload=false" in data["args"], f"missing failover flag in {b}"
+    assert "--timestamp-server-url" in data["args"], f"missing TSA flag in {b}"
+PY
 
 echo "All release installer E2E checks passed."
