@@ -4,7 +4,7 @@ use super::endpoint::{
     DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS, DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS,
     DEFAULT_EXECUTE_RPC_OVERHEAD, MAX_EXECUTE_RPC_TIMEOUT, MAX_GRPC_MESSAGE_BYTES,
     PING_RPC_TIMEOUT, compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls,
-    with_bearer_auth,
+    format_remote_step_rpc_error, with_bearer_auth,
 };
 use super::manifest::{build_workspace_manifest, write_back_outputs};
 use super::registry::{StepResourceDemand, WorkerRegistry};
@@ -62,6 +62,12 @@ pub(super) enum DispatchFailure {
     RetryablePeer(RunnerError),
     UnretryablePeer(RunnerError),
     Fatal(RunnerError),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StepRpcMeta<'a> {
+    pub(super) step_id: &'a str,
+    pub(super) step_timeout_ms: u64,
 }
 
 impl RemoteWorkerPoolRunner {
@@ -153,6 +159,7 @@ impl RemoteWorkerPoolRunner {
         &self,
         endpoint: &str,
         req: &pb::ExecuteRemoteStepRequest,
+        step_meta: StepRpcMeta<'_>,
         execute_timeout: Duration,
         allow_post_dispatch_retry: bool,
     ) -> Result<pb::ExecuteRemoteStepResponse, DispatchFailure> {
@@ -172,14 +179,28 @@ impl RemoteWorkerPoolRunner {
             Err(status) if status.code() == tonic::Code::Unavailable => {
                 self.evict_channel(endpoint).await;
                 if status.message().contains("is draining") {
-                    return Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
-                        status.message().to_string(),
-                    )));
+                    return Err(DispatchFailure::RetryablePeer(
+                        format_remote_step_rpc_error(
+                            "pool_a",
+                            endpoint,
+                            step_meta.step_id,
+                            step_meta.step_timeout_ms,
+                            execute_timeout,
+                            &status,
+                        ),
+                    ));
                 }
                 if !allow_post_dispatch_retry {
-                    return Err(DispatchFailure::UnretryablePeer(RunnerError::Remote(
-                        status.message().to_string(),
-                    )));
+                    return Err(DispatchFailure::UnretryablePeer(
+                        format_remote_step_rpc_error(
+                            "pool_a",
+                            endpoint,
+                            step_meta.step_id,
+                            step_meta.step_timeout_ms,
+                            execute_timeout,
+                            &status,
+                        ),
+                    ));
                 }
                 if let Ok(mut fresh) = self.connect_worker_client(endpoint).await
                     && let Ok(mut ping_req) =
@@ -206,26 +227,50 @@ impl RemoteWorkerPoolRunner {
                         }
                         Err(s) if s.code() == tonic::Code::Unavailable => {
                             self.evict_channel(endpoint).await;
-                            return Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
-                                s.message().to_string(),
-                            )));
+                            return Err(DispatchFailure::RetryablePeer(
+                                format_remote_step_rpc_error(
+                                    "pool_a",
+                                    endpoint,
+                                    step_meta.step_id,
+                                    step_meta.step_timeout_ms,
+                                    execute_timeout,
+                                    &s,
+                                ),
+                            ));
                         }
                         Err(s) => {
                             self.evict_channel(endpoint).await;
-                            return Err(DispatchFailure::Fatal(RunnerError::Remote(
-                                s.message().to_string(),
+                            return Err(DispatchFailure::Fatal(format_remote_step_rpc_error(
+                                "pool_a",
+                                endpoint,
+                                step_meta.step_id,
+                                step_meta.step_timeout_ms,
+                                execute_timeout,
+                                &s,
                             )));
                         }
                     }
                 }
-                Err(DispatchFailure::RetryablePeer(RunnerError::Remote(
-                    status.message().to_string(),
-                )))
+                Err(DispatchFailure::RetryablePeer(
+                    format_remote_step_rpc_error(
+                        "pool_a",
+                        endpoint,
+                        step_meta.step_id,
+                        step_meta.step_timeout_ms,
+                        execute_timeout,
+                        &status,
+                    ),
+                ))
             }
             Err(status) => {
                 self.evict_channel(endpoint).await;
-                Err(DispatchFailure::Fatal(RunnerError::Remote(
-                    status.message().to_string(),
+                Err(DispatchFailure::Fatal(format_remote_step_rpc_error(
+                    "pool_a",
+                    endpoint,
+                    step_meta.step_id,
+                    step_meta.step_timeout_ms,
+                    execute_timeout,
+                    &status,
                 )))
             }
         }
@@ -335,6 +380,10 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                 .dispatch_once_or_recover_stale(
                     &lease.endpoint,
                     &req,
+                    StepRpcMeta {
+                        step_id: &step.id,
+                        step_timeout_ms: step.resources.timeout_ms,
+                    },
                     execute_timeout,
                     allow_post_dispatch_retry,
                 )

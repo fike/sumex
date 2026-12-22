@@ -476,6 +476,8 @@ pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
     }
     if [
         "timed out after",
+        "timeout expired",
+        "exceeded grpc rpc timeout",
         "connect worker",
         "remote runner error",
         "0 healthy workers",
@@ -490,6 +492,32 @@ pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
         return RunnerErrorCategory::WorkerTimeoutOrTransport;
     }
     RunnerErrorCategory::PipelineOrGit
+}
+
+pub(super) fn runner_error_metric_pool(
+    category: RunnerErrorCategory,
+    err_text: &str,
+) -> &'static str {
+    match category {
+        RunnerErrorCategory::PoolBUnavailable => "pool_b",
+        RunnerErrorCategory::QueueTimeout => "queue",
+        RunnerErrorCategory::WorkerTimeoutOrTransport => {
+            if err_text.to_ascii_lowercase().contains("pool_b") {
+                "pool_b"
+            } else {
+                "pool_a"
+            }
+        }
+        RunnerErrorCategory::PipelineOrGit => "control_plane",
+    }
+}
+
+pub(super) fn is_non_retryable_step_timeout(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("timed out after")
+        && !lower.contains("step queued in")
+        && !lower.contains("concurrency group")
+        && !lower.contains("did not become ready")
 }
 
 pub(super) fn runner_error_remediation_hint(category: RunnerErrorCategory) -> &'static str {
@@ -873,13 +901,13 @@ pub(super) struct RunnerErrorReport<'a> {
 impl GitHubPoller {
     pub(super) async fn report_runner_error(&self, report: RunnerErrorReport<'_>) {
         let full_err = self.sanitize_error(&format!("{:#}", report.err), report.active_token);
-        let (err_pool, err_reason) = match classify_runner_error(&full_err) {
-            RunnerErrorCategory::PoolBUnavailable => ("pool_b", "pool_b_unavailable"),
-            RunnerErrorCategory::QueueTimeout => ("queue", "queue_timeout"),
-            RunnerErrorCategory::WorkerTimeoutOrTransport => {
-                ("pool_a", "worker_timeout_or_transport")
-            }
-            RunnerErrorCategory::PipelineOrGit => ("control_plane", "pipeline_or_git"),
+        let category = classify_runner_error(&full_err);
+        let err_pool = runner_error_metric_pool(category, &full_err);
+        let err_reason = match category {
+            RunnerErrorCategory::PoolBUnavailable => "pool_b_unavailable",
+            RunnerErrorCategory::QueueTimeout => "queue_timeout",
+            RunnerErrorCategory::WorkerTimeoutOrTransport => "worker_timeout_or_transport",
+            RunnerErrorCategory::PipelineOrGit => "pipeline_or_git",
         };
         self.engine
             .metrics

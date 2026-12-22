@@ -3,7 +3,8 @@
 use super::endpoint::{
     DEFAULT_EXECUTE_RPC_OVERHEAD, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_GRPC_MESSAGE_BYTES,
     compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls, format_grpc_endpoint,
-    validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+    format_remote_step_rpc_error, validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip,
+    with_bearer_auth,
 };
 use super::manifest::{build_workspace_manifest, encode_step_diff_for_rpc, write_back_outputs};
 use super::registry::WorkerRegistry;
@@ -1324,7 +1325,16 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             let resp = client
                 .execute_remote_step(rpc_req)
                 .await
-                .map_err(|e| RunnerError::Remote(e.message().to_string()))?
+                .map_err(|e| {
+                    format_remote_step_rpc_error(
+                        "pool_b",
+                        &sandbox_name,
+                        &step.id,
+                        step.resources.timeout_ms,
+                        execute_timeout,
+                        &e,
+                    )
+                })?
                 .into_inner();
 
             write_back_outputs(

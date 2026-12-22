@@ -6,6 +6,9 @@ set -euo pipefail
 
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 USE_LLD="${SUMEX_MUTANTS_USE_LLD:-auto}"
+ALLOW_SHARED_TARGET_JOBS="${SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS:-0}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 FORWARD_ARGS=()
 HAS_EXPLICIT_TEST_TOOL=0
 
@@ -14,6 +17,16 @@ require_arg() {
     echo "error: ${1} requires an argument" >&2
     exit 1
   fi
+}
+
+clamp_jobs_arg() {
+  local raw="$1"
+  if [[ -n "${CARGO_TARGET_DIR:-}" && "$ALLOW_SHARED_TARGET_JOBS" != "1" && "$raw" =~ ^[0-9]+$ && "$raw" -gt 1 ]]; then
+    echo "[mutants] clamping jobs (${raw} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
+    CLAMPED_JOBS="1"
+    return
+  fi
+  CLAMPED_JOBS="$raw"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -25,6 +38,22 @@ while [[ $# -gt 0 ]]; do
       ;;
     --test-tool=*)
       TEST_TOOL="${1#--test-tool=}"
+      shift
+      ;;
+    -j|--jobs)
+      require_arg "$1" "$#"
+      clamp_jobs_arg "$2"
+      FORWARD_ARGS+=("$1" "$CLAMPED_JOBS")
+      shift 2
+      ;;
+    --jobs=*)
+      clamp_jobs_arg "${1#--jobs=}"
+      FORWARD_ARGS+=("--jobs=${CLAMPED_JOBS}")
+      shift
+      ;;
+    -j[0-9]*)
+      clamp_jobs_arg "${1#-j}"
+      FORWARD_ARGS+=("-j${CLAMPED_JOBS}")
       shift
       ;;
     --)
@@ -43,6 +72,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "${CARGO_TARGET_DIR:-}" && "$ALLOW_SHARED_TARGET_JOBS" != "1" && "${CARGO_MUTANTS_JOBS:-}" =~ ^[0-9]+$ && "${CARGO_MUTANTS_JOBS}" -gt 1 ]]; then
+  echo "[mutants] clamping jobs (${CARGO_MUTANTS_JOBS} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
+  export CARGO_MUTANTS_JOBS=1
+fi
 
 case "$TEST_TOOL" in
   auto|cargo|nextest)
@@ -122,5 +156,5 @@ if [[ "$HAS_EXPLICIT_TEST_TOOL" -eq 0 ]]; then
 fi
 CMD_ARGS+=("${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}")
 
-echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS}"
+echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG}"
 exec cargo mutants "${CMD_ARGS[@]}"

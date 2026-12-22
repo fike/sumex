@@ -440,6 +440,9 @@ impl GitHubPoller {
                     );
                 }
                 Err(e) => {
+                    let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
+                    let non_retryable_timeout =
+                        super::checks::is_non_retryable_step_timeout(&redacted_err);
                     let attempts = {
                         let mut failures = self.pr_failures.write().await;
                         if failures.len() >= MAX_PR_FAILURE_ENTRIES
@@ -455,7 +458,11 @@ impl GitHubPoller {
                             attempts: 0,
                             next_retry_ms: 0,
                         });
-                        entry.attempts = entry.attempts.saturating_add(1);
+                        entry.attempts = if non_retryable_timeout {
+                            self.max_pr_failure_attempts
+                        } else {
+                            entry.attempts.saturating_add(1)
+                        };
                         let exp_shift = entry.attempts.saturating_sub(1).min(6);
                         let delay_ms = self
                             .pr_failure_initial_backoff_ms
@@ -467,7 +474,6 @@ impl GitHubPoller {
                     if attempts < self.max_pr_failure_attempts {
                         all_succeeded = false;
                     }
-                    let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
                     warn!(
                         repo = %repo,
                         pr = pr.number,
@@ -1069,6 +1075,12 @@ impl GitHubPoller {
                 return Err(e);
             }
             Err(e) => {
+                let effective_attempt =
+                    if super::checks::is_non_retryable_step_timeout(&format!("{e:#}")) {
+                        self.max_pr_failure_attempts
+                    } else {
+                        attempt
+                    };
                 self.report_runner_error(super::checks::RunnerErrorReport {
                     repo,
                     pr_number: pr.number,
@@ -1076,7 +1088,7 @@ impl GitHubPoller {
                     check_run_id,
                     err: &e,
                     active_token: token.as_deref(),
-                    attempt,
+                    attempt: effective_attempt,
                     max_attempts: self.max_pr_failure_attempts,
                 })
                 .await;

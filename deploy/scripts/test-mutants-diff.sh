@@ -223,6 +223,22 @@ cp "${NO_GIT_WS}/src/lib.rs" "${REPO}/src/lib.rs"
 strong_out="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo -j 2 --timeout 30 --package mutants-diff-fixture)"
 grep -q "source=diff-file" <<< "$strong_out"
 grep -q "test_tool=cargo" <<< "$strong_out"
+grep -q "debug=0" <<< "$strong_out"
+
+# --shard partitions diff mutants cleanly and CARGO_TARGET_DIR clamps -j 2 -> 1.
+s0_out="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --shard 0/2 --list-only --package mutants-diff-fixture)"
+s1_out="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --shard 1/2 --list-only --package mutants-diff-fixture)"
+s0_has=0
+s1_has=0
+grep -q "add_pair" <<< "$s0_out" && s0_has=1 || true
+grep -q "add_pair" <<< "$s1_out" && s1_has=1 || true
+if [[ "$((s0_has + s1_has))" -lt 1 ]]; then
+  echo "error: expected --shard 0/2 and 1/2 to cover add_pair mutants" >&2
+  exit 1
+fi
+clamp_out="$(cd "$NO_GIT_WS" && CARGO_TARGET_DIR="${TMP_DIR}/shared-target" SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo -j 2 --timeout 30 --package mutants-diff-fixture)"
+grep -q "clamping jobs (2 -> 1)" <<< "$clamp_out"
+grep -q "debug=0" <<< "$clamp_out"
 
 if (cd "$NO_GIT_WS" && "$WRAPPER" --test-tool bogus --list >/dev/null 2>&1); then
   echo "error: expected invalid --test-tool bogus to fail closed" >&2
