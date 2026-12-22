@@ -659,6 +659,7 @@ open(args[args.index("--bundle") + 1], "w").write("[]")
 
     #[test]
     fn hardens_endpoint_urls_private_file_permissions_and_bundle_validation() {
+        assert_eq!(MAX_PROVENANCE_BUNDLE_BYTES, 2_097_152);
         for good_url in [
             "http://127.0.0.1:8080/ts",
             "http://localhost/ts",
