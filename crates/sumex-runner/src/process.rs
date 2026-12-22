@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::env::build_step_env;
+use super::sandbox::{KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox};
 use super::{MAX_STEP_OUTPUT_BYTES, RunnerError, StepExecutionOutput};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sumex_core::StepSpec;
 use tokio::io::AsyncReadExt;
@@ -290,15 +293,29 @@ impl Drop for AbortOnDropHandle {
     }
 }
 
-pub(super) async fn run_single_command_with_timeout(
-    workdir: &Path,
-    step_id: &str,
-    argv: &[String],
-    step_env: &BTreeMap<String, String>,
+pub(super) struct SingleCommandRequest<'a> {
+    workdir: &'a Path,
+    step_id: &'a str,
+    argv: &'a [String],
+    step_env: &'a BTreeMap<String, String>,
+    sandbox: &'a Arc<PreparedStepSandbox>,
     timeout: Duration,
     step_timeout_ms: u64,
+}
+
+pub(super) async fn run_single_command_with_timeout(
+    req: SingleCommandRequest<'_>,
     #[cfg(unix)] sigchld: &mut tokio::signal::unix::Signal,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), RunnerError> {
+    let SingleCommandRequest {
+        workdir,
+        step_id,
+        argv,
+        step_env,
+        sandbox,
+        timeout,
+        step_timeout_ms,
+    } = req;
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| RunnerError::EmptyCommand(step_id.to_string()))?;
@@ -314,6 +331,17 @@ pub(super) async fn run_single_command_with_timeout(
         .envs(step_env);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    if sandbox.has_pre_exec_hooks() {
+        let sandbox_for_child = Arc::clone(sandbox);
+        // SAFETY: `PreparedStepSandbox::apply_in_pre_exec` performs only async-signal-safe
+        // syscalls on pre-opened fds and pre-formatted buffers owned by `sandbox_for_child`.
+        unsafe {
+            cmd.pre_exec(move || sandbox_for_child.apply_in_pre_exec());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = sandbox;
 
     let mut child = spawn_command_retrying_etxtbsy(&mut cmd).await?;
     #[cfg(unix)]
@@ -379,12 +407,14 @@ pub(super) async fn run_single_command_with_timeout(
     Ok((status.code().unwrap_or(-1), stdout, stderr))
 }
 
-pub(super) async fn execute_in_dir_with_env(
+pub(super) async fn execute_in_dir_with_env_and_sandbox(
     backend_name: &'static str,
+    workspace_root: &Path,
     workdir: &Path,
     step: &StepSpec,
     extra_env: &BTreeMap<String, String>,
-) -> Result<StepExecutionOutput, RunnerError> {
+    sandbox_config: &KernelSandboxConfig,
+) -> Result<(StepExecutionOutput, KernelIsolationReport), RunnerError> {
     let commands = step.effective_commands();
     if commands.is_empty()
         || commands
@@ -394,7 +424,39 @@ pub(super) async fn execute_in_dir_with_env(
         return Err(RunnerError::EmptyCommand(step.id.clone()));
     }
 
-    let step_env = build_step_env(step, extra_env, |k| std::env::var(k).ok());
+    let (step_tmp, effective_extra_env): (
+        Option<tempfile::TempDir>,
+        Cow<'_, BTreeMap<String, String>>,
+    ) = if sandbox_config.is_enabled()
+        && sandbox_config.enable_landlock
+        && !extra_env.contains_key("TMPDIR")
+    {
+        let tmp = tempfile::Builder::new()
+            .prefix("sumex-sandbox-tmp-")
+            .tempdir()?;
+        let mut cloned = extra_env.clone();
+        cloned.insert(
+            "TMPDIR".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        (Some(tmp), Cow::Owned(cloned))
+    } else {
+        (None, Cow::Borrowed(extra_env))
+    };
+
+    let step_env = build_step_env(step, effective_extra_env.as_ref(), |k| {
+        std::env::var(k).ok()
+    });
+    let sandbox = Arc::new(PreparedStepSandbox::prepare(
+        sandbox_config,
+        workspace_root,
+        step_tmp,
+        &step_env,
+        &step.resources,
+        &step.id,
+    )?);
+    let report = sandbox.report.clone();
+
     let clamped_timeout_ms = step.resources.timeout_ms.clamp(
         sumex_core::dag::MIN_TIMEOUT_MS,
         sumex_core::dag::MAX_TIMEOUT_MS,
@@ -427,12 +489,15 @@ pub(super) async fn execute_in_dir_with_env(
         }
 
         let (code, cmd_stdout, cmd_stderr) = run_single_command_with_timeout(
-            workdir,
-            &step.id,
-            argv,
-            &step_env,
-            remaining,
-            clamped_timeout_ms,
+            SingleCommandRequest {
+                workdir,
+                step_id: &step.id,
+                argv,
+                step_env: &step_env,
+                sandbox: &sandbox,
+                timeout: remaining,
+                step_timeout_ms: clamped_timeout_ms,
+            },
             #[cfg(unix)]
             &mut sigchld,
         )
@@ -456,16 +521,21 @@ pub(super) async fn execute_in_dir_with_env(
         }
     }
 
+    drop(sandbox);
+
     let duration_ms = t0.elapsed().as_millis() as u64;
-    Ok(StepExecutionOutput {
-        exit_code: last_exit_code,
-        stdout: stdout_acc,
-        stderr: stderr_acc,
-        duration_ms,
-        vm_boot_ms: 0,
-        runner_backend: backend_name.to_string(),
-        worker_id: None,
-        l1_cache_hits: 0,
-        blobs_fetched: 0,
-    })
+    Ok((
+        StepExecutionOutput {
+            exit_code: last_exit_code,
+            stdout: stdout_acc,
+            stderr: stderr_acc,
+            duration_ms,
+            vm_boot_ms: 0,
+            runner_backend: backend_name.to_string(),
+            worker_id: None,
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+        },
+        report,
+    ))
 }

@@ -9,6 +9,7 @@ mod process;
 
 pub mod firecracker;
 pub mod overlay;
+pub mod sandbox;
 
 pub use cache_layout::{ToolchainCacheLayout, merge_maven_opts};
 pub use env::{
@@ -23,6 +24,10 @@ pub use local::{
 };
 pub use overlay::{OverlayBackend, OverlayMount};
 pub(crate) use process::spawn_command_retrying_etxtbsy;
+pub use sandbox::{
+    KernelCapabilities, KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig,
+    LayerStatus, probe_kernel_capabilities,
+};
 
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -52,6 +57,8 @@ pub enum RunnerError {
     Remote(String),
     #[error("output artifact error: {0}")]
     OutputArtifact(#[from] sumex_core::PatchError),
+    #[error("kernel sandbox error: {0}")]
+    Sandbox(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1513,5 +1520,229 @@ mod tests {
         );
         drop(guard);
         assert!(!materialized.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn issue_69_overlay_enforces_landlock_seccomp_cgroups_and_degradation() {
+        let caps = probe_kernel_capabilities(None);
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("host-secret.txt");
+        std::fs::write(&secret, "TOP_SECRET_VALUE\n").unwrap();
+        std::fs::write(ws.path().join("Cargo.toml"), "[package]\nname = \"k\"\n").unwrap();
+        std::fs::create_dir_all(ws.path().join("sub/dir")).unwrap();
+
+        // 1. Landlock confinement: blocks outside read/write, allows workspace, $TMPDIR, and $SUMEX_DIFF_FILE.
+        let runner = OverlayIsolatedRunner::with_sandbox(KernelSandboxConfig::best_effort());
+        let secret_s = secret.to_string_lossy().into_owned();
+        let mut read_outside = mk_step(vec!["cat", &secret_s], 5000);
+        read_outside.env_allowlist = vec![STEP_DIFF_ENV_VAR.into()];
+        let diff_ctx = StepDispatchContext {
+            step_diff: Some(Arc::new("diff --git a/x b/x\n".into())),
+            ..Default::default()
+        };
+        let out_read = runner
+            .execute_step_with_context(ws.path(), &read_outside, &diff_ctx)
+            .await
+            .unwrap();
+        let report = runner
+            .last_isolation_report()
+            .expect("isolation report recorded");
+        if caps.landlock_abi.is_some() {
+            assert!(report.landlock.is_enforced());
+            assert_ne!(out_read.exit_code, 0);
+            assert!(
+                String::from_utf8_lossy(&out_read.stderr).contains("Permission denied"),
+                "expected Landlock Permission denied, got stderr: {}",
+                String::from_utf8_lossy(&out_read.stderr)
+            );
+
+            let write_script = format!("echo pwned > '{secret_s}'");
+            let out_write = runner
+                .execute_step(ws.path(), &mk_step(vec!["sh", "-c", &write_script], 5000))
+                .await
+                .unwrap();
+            assert_ne!(out_write.exit_code, 0);
+            assert_eq!(
+                std::fs::read_to_string(&secret).unwrap(),
+                "TOP_SECRET_VALUE\n"
+            );
+
+            // Workspace write, private TMPDIR write, and SUMEX_DIFF_FILE read succeed.
+            let mut allow_step = mk_step(
+                vec![
+                    "sh",
+                    "-c",
+                    "echo ws > ok.txt && echo t > \"$TMPDIR/t.txt\" && cat \"$SUMEX_DIFF_FILE\" && cat ok.txt && cat \"$TMPDIR/t.txt\"",
+                ],
+                5000,
+            );
+            allow_step.env_allowlist = vec![STEP_DIFF_ENV_VAR.into()];
+            let out_allow = runner
+                .execute_step_with_context(ws.path(), &allow_step, &diff_ctx)
+                .await
+                .unwrap();
+            assert_eq!(out_allow.exit_code, 0);
+            let allowed_stdout = String::from_utf8_lossy(&out_allow.stdout);
+            assert!(allowed_stdout.contains("diff --git a/x b/x"));
+            assert!(allowed_stdout.contains("ws\n"));
+            assert!(allowed_stdout.contains("t\n"));
+
+            // Subdirectory workdir retains access to workspace root while blocking outside secret.
+            let mut sub_step = mk_step(
+                vec![
+                    "sh",
+                    "-c",
+                    &format!("cat ../../Cargo.toml && ! cat '{secret_s}' 2>/dev/null"),
+                ],
+                5000,
+            );
+            sub_step.workdir = "sub/dir".into();
+            let out_sub = runner.execute_step(ws.path(), &sub_step).await.unwrap();
+            assert_eq!(
+                out_sub.exit_code,
+                0,
+                "stderr: {}",
+                String::from_utf8_lossy(&out_sub.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out_sub.stdout).contains("name = \"k\""));
+        }
+
+        // 2. Seccomp-BPF filter sets NoNewPrivs=1 and Seccomp=2.
+        if caps.seccomp_available {
+            assert!(report.seccomp.is_enforced());
+            let out_sc = runner
+                .execute_step(ws.path(), &mk_step(vec!["cat", "/proc/self/status"], 5000))
+                .await
+                .unwrap();
+            assert_eq!(out_sc.exit_code, 0);
+            let status = String::from_utf8_lossy(&out_sc.stdout);
+            assert!(status.contains("NoNewPrivs:\t1"));
+            assert!(status.contains("Seccomp:\t2"));
+        }
+
+        // 3. Cgroups v2 enforces cpu.max/memory.max and removes step cgroup directory on exit.
+        if caps.cgroup_v2_dir.is_some() {
+            assert!(report.cgroups.is_enforced());
+            let mut cg_step = mk_step(
+                vec![
+                    "sh",
+                    "-c",
+                    "cg=$(awk -F: '$1==\"0\"{print $3}' /proc/self/cgroup); printf '%s\\n' \"$cg\"; cat \"/sys/fs/cgroup${cg}/cpu.max\"; cat \"/sys/fs/cgroup${cg}/memory.max\"",
+                ],
+                5000,
+            );
+            cg_step.resources.vcpus = 2;
+            cg_step.resources.memory_mb = 128;
+            let out_cg = runner.execute_step(ws.path(), &cg_step).await.unwrap();
+            assert_eq!(
+                out_cg.exit_code,
+                0,
+                "stderr: {}",
+                String::from_utf8_lossy(&out_cg.stderr)
+            );
+            let cg_stdout = String::from_utf8_lossy(&out_cg.stdout);
+            let mut lines = cg_stdout.lines();
+            let cg_rel = lines.next().expect("cgroup path line");
+            assert!(cg_rel.contains("sumex-step-"), "got cgroup '{cg_rel}'");
+            if caps.cgroup_controllers.iter().any(|c| c == "cpu") {
+                assert_eq!(lines.next(), Some("200000 100000"));
+            }
+            if caps.cgroup_controllers.iter().any(|c| c == "memory") {
+                assert_eq!(lines.next(), Some("134217728"));
+            }
+            let host_cg_dir = Path::new("/sys/fs/cgroup").join(cg_rel.trim_start_matches('/'));
+            assert!(
+                !host_cg_dir.exists(),
+                "step cgroup '{}' must be removed after step exits",
+                host_cg_dir.display()
+            );
+        }
+
+        // 4. BestEffort degrades missing cgroup_parent cleanly; Strict fails closed.
+        let mut bad_cg_be = KernelSandboxConfig::best_effort();
+        bad_cg_be.cgroup_parent = Some(PathBuf::from("/sys/fs/cgroup/does-not-exist-sumex"));
+        let be_runner = OverlayIsolatedRunner::with_sandbox(bad_cg_be);
+        let be_out = be_runner
+            .execute_step(ws.path(), &mk_step(vec!["echo", "degraded-ok"], 5000))
+            .await
+            .unwrap();
+        assert_eq!(be_out.exit_code, 0);
+        assert!(
+            be_runner
+                .last_isolation_report()
+                .unwrap()
+                .cgroups
+                .is_degraded()
+        );
+
+        let mut bad_cg_strict = KernelSandboxConfig::strict();
+        bad_cg_strict.cgroup_parent = Some(PathBuf::from("/sys/fs/cgroup/does-not-exist-sumex"));
+        let strict_err = OverlayIsolatedRunner::with_sandbox(bad_cg_strict)
+            .execute_step(ws.path(), &mk_step(vec!["echo", "nope"], 5000))
+            .await
+            .unwrap_err();
+        assert!(matches!(strict_err, RunnerError::Sandbox(_)));
+
+        // Strict succeeds when configured with the layers supported on this host.
+        let strict_supported = KernelSandboxConfig {
+            mode: KernelIsolationMode::Strict,
+            enable_cgroups: caps.cgroup_v2_dir.is_some(),
+            enable_landlock: caps.landlock_abi.is_some(),
+            enable_seccomp: caps.seccomp_available,
+            enable_namespaces: caps.userns_available,
+            isolate_network: false,
+            cgroup_parent: None,
+            extra_ro_paths: Vec::new(),
+            extra_rw_paths: Vec::new(),
+        };
+        if strict_supported.is_enabled() {
+            let local_sandboxed = LocalIsolatedRunner::with_sandbox(strict_supported);
+            let out_local = local_sandboxed
+                .execute_step(ws.path(), &mk_step(vec!["echo", "strict-local"], 5000))
+                .await
+                .unwrap();
+            assert_eq!(out_local.exit_code, 0);
+            assert_eq!(
+                String::from_utf8_lossy(&out_local.stdout).trim(),
+                "strict-local"
+            );
+            assert!(
+                !local_sandboxed
+                    .last_isolation_report()
+                    .unwrap()
+                    .has_degraded()
+            );
+        }
+
+        // Verify EnvOverlayRunner::default() enables BestEffort and with_sandbox overrides cleanly.
+        let default_overlay = EnvOverlayRunner::default();
+        let out_def = default_overlay
+            .execute_step(ws.path(), &mk_step(vec!["echo", "def"], 5000))
+            .await
+            .unwrap();
+        assert_eq!(out_def.exit_code, 0);
+        let def_report = default_overlay.last_isolation_report().unwrap();
+        assert!(
+            def_report.cgroups != LayerStatus::Disabled
+                || def_report.landlock != LayerStatus::Disabled
+                || def_report.seccomp != LayerStatus::Disabled
+                || def_report.namespaces != LayerStatus::Disabled
+        );
+
+        let off_overlay = EnvOverlayRunner::default().with_sandbox(KernelSandboxConfig::off());
+        assert_eq!(
+            off_overlay
+                .execute_step(ws.path(), &mk_step(vec!["echo", "off"], 5000))
+                .await
+                .unwrap()
+                .exit_code,
+            0
+        );
+        assert_eq!(
+            off_overlay.last_isolation_report().unwrap(),
+            KernelIsolationReport::default()
+        );
     }
 }
