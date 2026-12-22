@@ -904,6 +904,8 @@ mod tests {
             "test-coverage",
             "fuzz-smoke",
             "test-mutation-diff",
+            "test-mutation-diff-1",
+            "test-mutation-diff-2",
         ] {
             let step = dag
                 .steps

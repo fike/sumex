@@ -3,7 +3,7 @@ import { definePipeline, step } from "@sumex/sdk";
 export default definePipeline({
   name: "sumex-self-ci",
   schedule: { cron: "35 14 * * 0" },
-  concurrency_limits: { mutation: 2, coverage: 1, fuzz: 1 },
+  concurrency_limits: { mutation: 3, coverage: 1, fuzz: 1 },
   steps: [
     step("fmt", {
       command: ["cargo", "fmt", "--all", "--", "--check"],
@@ -600,7 +600,43 @@ export default definePipeline({
     step("test-mutation-diff", {
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "-j", "2", "--timeout", "60"],
+      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "--shard", "0/3", "-j", "1", "--timeout", "60"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/**/*.rs",
+        "proto/**/*.proto",
+        "integrations/**/*",
+        "sdks/typescript/src/**/*.ts",
+        "fuzz/corpus/**/*",
+        "deploy/scripts/run-mutants.sh",
+        "deploy/scripts/run-mutants-diff.sh",
+      ],
+      env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
+    }),
+    step("test-mutation-diff-1", {
+      concurrency_group: "mutation",
+      depends_on: ["test-unit"],
+      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "--shard", "1/3", "-j", "1", "--timeout", "60"],
+      inputs: [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/**/*.rs",
+        "proto/**/*.proto",
+        "integrations/**/*",
+        "sdks/typescript/src/**/*.ts",
+        "fuzz/corpus/**/*",
+        "deploy/scripts/run-mutants.sh",
+        "deploy/scripts/run-mutants-diff.sh",
+      ],
+      env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
+    }),
+    step("test-mutation-diff-2", {
+      concurrency_group: "mutation",
+      depends_on: ["test-unit"],
+      command: ["./deploy/scripts/run-mutants-diff.sh", "--allow-no-git", "--shard", "2/3", "-j", "1", "--timeout", "60"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",

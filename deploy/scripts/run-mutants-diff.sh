@@ -10,6 +10,7 @@ ALLOW_NO_GIT=0
 JOBS="${SUMEX_MUTANTS_JOBS:-4}"
 TIMEOUT="${SUMEX_MUTANTS_TIMEOUT:-30}"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
+SHARD=""
 PACKAGES=()
 MANIFEST_PATH=""
 LIST_ONLY=0
@@ -28,6 +29,7 @@ Options:
   --jobs, -j <N>          Parallel cargo-mutants worker jobs (default: 4)
   --timeout <SECS>        Per-mutant timeout in seconds (default: 30)
   --test-tool <MODE>      Test runner mode: auto, cargo, or nextest (default: auto)
+  --shard <K/N>           Run only shard K of N (passed through to cargo mutants)
   --package, -p <CRATE>   Limit mutation testing to specific package (repeatable)
   --manifest-path <PATH>  Path to Cargo.toml (implies no --workspace flag)
   --list-only             List mutants matched by the diff without running tests
@@ -91,6 +93,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --test-tool=*)
       TEST_TOOL="${1#--test-tool=}"
+      shift
+      ;;
+    --shard)
+      require_arg "$1" "$#"
+      SHARD="$2"
+      shift 2
+      ;;
+    --shard=*)
+      SHARD="${1#--shard=}"
       shift
       ;;
     --package|-p)
@@ -210,6 +221,10 @@ fi
 
 if [[ "$LIST_ONLY" -eq 1 ]]; then
   CMD+=(--list)
+fi
+
+if [[ -n "$SHARD" ]]; then
+  CMD+=(--shard "$SHARD")
 fi
 
 echo "[mutants-diff] Running diff mutants (source=${DIFF_SOURCE})."
