@@ -9620,4 +9620,180 @@ export default definePipeline({
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_70_git_mirror_semantic_diff_helpers_cover_bounds_fallbacks_and_edge_cases() {
+        assert_eq!(git_mirror::MAX_SEMANTIC_DIFF_FILES, 64);
+        assert_eq!(git_mirror::MAX_SEMANTIC_DIFF_BLOB_BYTES, 524_288);
+
+        assert!(git_mirror::is_safe_git_rel_path("src/lib.rs"));
+        assert!(git_mirror::is_safe_git_rel_path("a/b.ts"));
+        for bad in [
+            "",
+            "a\0b",
+            "/abs.rs",
+            "-flag.rs",
+            "a\\b.rs",
+            "../escape.rs",
+            "a/../b.rs",
+        ] {
+            assert!(
+                !git_mirror::is_safe_git_rel_path(bad),
+                "expected unsafe path rejected: {bad:?}"
+            );
+        }
+
+        let name_status = b"A\0add.rs\0D\0del.rs\0M\0mod.rs\0T\0typ.rs\0R100\0old.rs\0new.rs\0C100\0orig.rs\0copy.rs\0X\0";
+        assert_eq!(
+            git_mirror::parse_name_status_z(name_status),
+            vec![
+                (None, Some("add.rs".into())),
+                (Some("del.rs".into()), None),
+                (Some("mod.rs".into()), Some("mod.rs".into())),
+                (Some("typ.rs".into()), Some("typ.rs".into())),
+                (Some("old.rs".into()), Some("new.rs".into())),
+                (Some("orig.rs".into()), Some("copy.rs".into())),
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_dir = dir.path().join("does-not-exist");
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&missing_dir, "-evil", "src/lib.rs", 1024)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&missing_dir, "deadbeef", "../escape.rs", 1024)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+
+        let base_lib = "pub fn base_fn() -> u8 { 1 }\n";
+        std::fs::write(repo_dir.join("src/lib.rs"), base_lib).unwrap();
+        std::fs::write(repo_dir.join("src/removed.rs"), "pub fn gone() {}\n").unwrap();
+        std::fs::write(repo_dir.join("src/renamed.rs"), "pub fn stay() {}\n").unwrap();
+        std::fs::write(repo_dir.join("src/exec.rs"), "pub fn run() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("lib.rs", repo_dir.join("src/link.rs")).unwrap();
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "src/exec.rs"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn base_fn(x: u8) -> u8 { x }\n",
+        )
+        .unwrap();
+        git(&["rm", "-q", "src/removed.rs"]);
+        std::fs::write(repo_dir.join("src/added.rs"), "pub fn brand_new() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        git(&["mv", "src/renamed.rs", "src/renamed.txt"]);
+        git(&["commit", "-q", "-m", "rename-to-txt"]);
+        let rename_to_txt_sha = git(&["rev-parse", "HEAD"]);
+
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&repo_dir, &base_sha, "src/exec.rs", 1024)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pub fn run() {}\n")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&repo_dir, &base_sha, "src/link.rs", 1024)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(
+                &repo_dir,
+                &base_sha,
+                "src/lib.rs",
+                base_lib.len()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(base_lib)
+        );
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(
+                &repo_dir,
+                &base_sha,
+                "src/lib.rs",
+                base_lib.len() - 1
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        let diff_summary =
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, &base_sha, &head_sha, "")
+                .await
+                .expect("expected semantic diff summary");
+        let paths: Vec<&str> = diff_summary.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"src/lib.rs"), "{paths:?}");
+        assert!(paths.contains(&"src/added.rs"), "{paths:?}");
+        assert!(paths.contains(&"src/removed.rs"), "{paths:?}");
+
+        let dup_diff =
+            "diff --git a/src/lib.rs b/src/lib.rs\ndiff --git a/src/lib.rs b/src/lib.rs\n";
+        assert!(
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, "-evil", &head_sha, dup_diff)
+                .await
+                .is_none()
+        );
+        assert!(
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, &base_sha, "-evil", dup_diff)
+                .await
+                .is_none()
+        );
+
+        let fallback = git_mirror::compute_pr_semantic_ast_diff(
+            &repo_dir,
+            "0123456789abcdef0123456789abcdef01234567",
+            &head_sha,
+            dup_diff,
+        )
+        .await
+        .expect("expected fallback summary");
+        assert_eq!(fallback.files.len(), 1);
+        assert_eq!(fallback.files[0].path, "src/lib.rs");
+
+        assert!(
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, &head_sha, &rename_to_txt_sha, "")
+                .await
+                .is_none()
+        );
+    }
 }

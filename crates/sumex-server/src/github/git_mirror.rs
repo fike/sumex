@@ -1076,7 +1076,7 @@ pub(super) async fn read_blob_text_at_commit(
     let show_out = run_git_local(mirror_dir, &["show", &spec, "--"], "show")
         .await
         .context("failed to read blob for semantic AST diff")?;
-    if !show_out.status.success() || show_out.stdout.len() > max_bytes {
+    if !show_out.status.success() {
         return Ok(None);
     }
     Ok(String::from_utf8(show_out.stdout).ok())
@@ -1088,7 +1088,7 @@ pub(super) async fn compute_pr_semantic_ast_diff(
     head_sha: &str,
     unified_diff: &str,
 ) -> Option<sumex_core::SemanticDiffSummary> {
-    if !is_safe_git_rev(base_sha) || !is_safe_git_rev(head_sha) || base_sha == head_sha {
+    if !is_safe_git_rev(base_sha) || !is_safe_git_rev(head_sha) {
         return None;
     }
     let range = format!("{base_sha}...{head_sha}");
@@ -1177,7 +1177,7 @@ pub(super) async fn compute_pr_semantic_ast_diff(
     .await
     .ok()?;
     summary.truncated_files = summary.truncated_files.saturating_add(overflow);
-    if summary.files.is_empty() && summary.truncated_files == 0 {
+    if summary.files.is_empty() {
         return None;
     }
     Some(summary)

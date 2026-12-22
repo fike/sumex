@@ -668,6 +668,11 @@ mod tests {
         );
         assert_eq!(signature_symbol_key("mod ::fn foo()"), None);
         assert_eq!(signature_symbol_key("func ()"), None);
+        assert_eq!(
+            signature_symbol_key("#[foo[bar]] pub fn nested()"),
+            Some("fn:nested".into())
+        );
+        assert_eq!(signature_symbol_key("func <T>"), None);
         assert!(signature_symbol_key("   ").is_none());
 
         let (ob, oa) = multiset_diff(

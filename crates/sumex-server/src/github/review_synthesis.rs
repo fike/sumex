@@ -441,6 +441,11 @@ mod tests {
         );
         assert_eq!(extract_ssvc_from_hint(Some("SSVC: attend")), Some("ATTEND"));
         assert_eq!(extract_ssvc_from_hint(Some("SSVC: track*")), Some("TRACK*"));
+        assert_eq!(
+            extract_ssvc_from_hint(Some("SSVC: TRACK_STAR")),
+            Some("TRACK*")
+        );
+        assert_eq!(extract_ssvc_from_hint(Some("SSVC: TRACK-INVALID")), None);
         assert_eq!(extract_ssvc_from_hint(Some("SSVC: track")), Some("TRACK"));
         assert_eq!(extract_ssvc_from_hint(Some("SSVC: unknown")), None);
         assert_eq!(extract_ssvc_from_hint(None), None);
@@ -456,11 +461,38 @@ mod tests {
                 None,
             ),
             mk_diag(
+                "d-sev-note",
+                "security",
+                "note",
+                Some("R-SEV-NOTE"),
+                Some(("same.rs", Some(9))),
+                "sev note",
+                None,
+            ),
+            mk_diag(
+                "d-sev-warn",
+                "security",
+                "warning",
+                Some("R-SEV-WARN"),
+                Some(("same.rs", Some(9))),
+                "sev warn",
+                None,
+            ),
+            mk_diag(
+                "d-sev-err",
+                "security",
+                "error",
+                Some("R-SEV-ERR"),
+                Some(("same.rs", Some(9))),
+                "sev err",
+                None,
+            ),
+            mk_diag(
                 "d2",
                 "sarif",
                 "note",
                 Some("R-NOTE"),
-                Some(("c.rs", Some(5))),
+                Some(("same.rs", Some(9))),
                 "note msg",
                 Some("SSVC: TRACK"),
             ),
@@ -469,7 +501,7 @@ mod tests {
                 "security",
                 "warning",
                 Some("R-ATTEND"),
-                Some(("b.rs", None)),
+                Some(("same.rs", Some(9))),
                 &format!("leaked {dyn_secret} | <b>tag</b>"),
                 Some("SSVC: ATTEND"),
             ),
@@ -487,18 +519,18 @@ mod tests {
                 "security",
                 "warning",
                 Some("R-TS"),
-                None,
+                Some(("same.rs", Some(9))),
                 "track star msg",
                 Some("SSVC: TRACK*"),
             ),
         ];
-        for i in 0..14 {
+        for i in 0..11 {
             diags.push(mk_diag(
                 &format!("x{i}"),
                 "security",
-                "warning",
+                "note",
                 Some("R-EXTRA"),
-                Some(("extra.rs", Some((i + 1) as usize))),
+                Some(("z_extra.rs", Some((i + 1) as usize))),
                 "extra",
                 None,
             ));
@@ -507,20 +539,111 @@ mod tests {
         let reports = vec![mk_report(Some("pkg"), diags)];
         let appsec_md = render_appsec_sarif_markdown(&reports, redact).unwrap();
         assert!(appsec_md.contains("#### 🛡️ AppSec & SARIF Summary"));
-        assert!(appsec_md.contains("**Total:** `18`"));
+        assert!(appsec_md.contains("- **Total:** `18` (`2` error, `3` warning, `13` notice)"));
         assert!(appsec_md.contains("`ACT`: 1"));
         assert!(appsec_md.contains("`ATTEND`: 1"));
         assert!(appsec_md.contains("`TRACK*`: 1"));
         assert!(appsec_md.contains("`TRACK`: 1"));
         assert!(appsec_md.contains("`KEV`: 1"));
         assert!(appsec_md.contains("pkg/a.rs:2"));
-        assert!(appsec_md.contains("pkg/b.rs"));
         assert!(appsec_md.contains("[REDACTED_BY_SUMEX]"));
         assert!(!appsec_md.contains(&dyn_secret));
         assert!(appsec_md.contains("\\| &lt;b&gt;tag&lt;/b&gt;"));
         assert!(appsec_md.contains("Showing top 15 of 18"));
-        // ACT must sort ahead of ATTEND.
-        assert!(appsec_md.find("R-ACT").unwrap() < appsec_md.find("R-ATTEND").unwrap());
+        let pos = |rule: &str| appsec_md.find(rule).unwrap();
+        assert!(pos("R-ACT") < pos("R-ATTEND"));
+        assert!(pos("R-ATTEND") < pos("R-TS"));
+        assert!(pos("R-TS") < pos("R-NOTE"));
+        assert!(pos("R-NOTE") < pos("R-SEV-ERR"));
+        assert!(pos("R-SEV-ERR") < pos("R-SEV-WARN"));
+        assert!(pos("R-SEV-WARN") < pos("R-SEV-NOTE"));
+
+        // Workdir prefix deduplication, None workdir/line, no SSVC/KEV, exact MAX_APPSEC_ROWS (15).
+        let mut exact_15 = vec![
+            mk_diag(
+                "w1",
+                "security",
+                "error",
+                Some("W1"),
+                Some(("pkg/already.rs", Some(3))),
+                "already prefixed line",
+                None,
+            ),
+            mk_diag(
+                "w2",
+                "security",
+                "warning",
+                Some("W2"),
+                Some(("pkg/already.rs", None)),
+                "already prefixed no line",
+                None,
+            ),
+            mk_diag(
+                "w3",
+                "security",
+                "warning",
+                Some("W3"),
+                Some(("rel.rs", None)),
+                "relative no line",
+                None,
+            ),
+            mk_diag(
+                "w4",
+                "security",
+                "note",
+                Some("W4"),
+                None,
+                "no location",
+                None,
+            ),
+        ];
+        for i in 0..9 {
+            exact_15.push(mk_diag(
+                &format!("eq{i}"),
+                "security",
+                "warning",
+                Some("WEQ"),
+                Some(("eq.rs", Some(i + 1))),
+                "eq",
+                None,
+            ));
+        }
+        let boundary_reports = vec![
+            mk_report(Some("pkg"), exact_15),
+            mk_report(
+                None,
+                vec![
+                    mk_diag(
+                        "nw1",
+                        "security",
+                        "error",
+                        Some("NW1"),
+                        Some(("root.rs", Some(4))),
+                        "no workdir line",
+                        None,
+                    ),
+                    mk_diag(
+                        "nw2",
+                        "security",
+                        "warning",
+                        Some("NW2"),
+                        Some(("root.rs", None)),
+                        "no workdir no line",
+                        None,
+                    ),
+                ],
+            ),
+        ];
+        let boundary_md = render_appsec_sarif_markdown(&boundary_reports, redact).unwrap();
+        assert!(boundary_md.contains("| `pkg/already.rs:3` |"));
+        assert!(!boundary_md.contains("pkg/pkg/"));
+        assert!(boundary_md.contains("| `pkg/already.rs` |"));
+        assert!(boundary_md.contains("| `pkg/rel.rs` |"));
+        assert!(boundary_md.contains("| `root.rs:4` |"));
+        assert!(boundary_md.contains("| `root.rs` |"));
+        assert!(boundary_md.contains("| `-` |"));
+        assert!(!boundary_md.contains("**Priority:**"));
+        assert!(!boundary_md.contains("Showing top"));
 
         let verdicts = vec![
             EvalVerdict {
@@ -546,6 +669,14 @@ mod tests {
         assert!(eval_md.contains("[REDACTED_BY_SUMEX]"));
         assert!(!eval_md.contains(&dyn_secret));
         assert!(eval_md.contains("\\| &lt;script&gt;"));
+
+        let sanitized_sig = sanitize_signature_cell("fn f<T>(`x`|y)\n\r\t-> Res => Ok");
+        assert_eq!(sanitized_sig, "fn f<T>( x y) -> Res => Ok");
+        assert!(!sanitized_sig.contains('`'));
+        assert!(!sanitized_sig.contains('|'));
+        assert!(!sanitized_sig.contains('\n'));
+        assert!(!sanitized_sig.contains('\r'));
+        assert!(!sanitized_sig.contains('\t'));
 
         let sd = SemanticDiffSummary {
             files: vec![
@@ -599,6 +730,82 @@ mod tests {
         assert!(sd_md.contains("parse fallback"));
         assert!(sd_md.contains("2 additional source file(s) omitted"));
 
+        let truncated_only = SemanticDiffSummary {
+            truncated_files: 1,
+            ..Default::default()
+        };
+        let trunc_md = render_semantic_ast_diff_markdown(&truncated_only, redact).unwrap();
+        assert!(trunc_md.contains("1 additional source file(s) omitted"));
+
+        // Removed-only and modified-only both open <details open>.
+        let removed_only = SemanticDiffSummary {
+            files: vec![FileSemanticDiff {
+                path: "src/rem.rs".into(),
+                language: "rust".into(),
+                added: vec![],
+                removed: (0..13).map(|i| format!("pub fn r{i}()")).collect(),
+                modified: vec![],
+                internal_only: false,
+                parse_fallback: false,
+            }],
+            total_added: 0,
+            total_removed: 13,
+            total_modified: 0,
+            internal_only_files: 0,
+            truncated_files: 0,
+        };
+        let rem_md = render_semantic_ast_diff_markdown(&removed_only, redact).unwrap();
+        assert!(rem_md.contains("<details open>"));
+        assert!(rem_md.contains("1 more signature change(s) omitted"));
+        assert!(!rem_md.contains("additional source file(s) omitted"));
+
+        let modified_only = SemanticDiffSummary {
+            files: vec![FileSemanticDiff {
+                path: "src/mod.rs".into(),
+                language: "rust".into(),
+                added: vec![],
+                removed: vec![],
+                modified: (0..13)
+                    .map(|i| ModifiedSignature {
+                        symbol_key: format!("fn:m{i}"),
+                        before: format!("pub fn m{i}()"),
+                        after: format!("pub fn m{i}(x: u8)"),
+                    })
+                    .collect(),
+                internal_only: false,
+                parse_fallback: false,
+            }],
+            total_added: 0,
+            total_removed: 0,
+            total_modified: 13,
+            internal_only_files: 0,
+            truncated_files: 0,
+        };
+        let mod_md = render_semantic_ast_diff_markdown(&modified_only, redact).unwrap();
+        assert!(mod_md.contains("<details open>"));
+        assert!(mod_md.contains("1 more signature change(s) omitted"));
+
+        // Exact MAX_SEMANTIC_SIGS_PER_FILE (12) omits the truncation footer.
+        let exact_12 = SemanticDiffSummary {
+            files: vec![FileSemanticDiff {
+                path: "src/exact.rs".into(),
+                language: "rust".into(),
+                added: (0..12).map(|i| format!("pub fn e{i}()")).collect(),
+                removed: vec![],
+                modified: vec![],
+                internal_only: false,
+                parse_fallback: false,
+            }],
+            total_added: 12,
+            total_removed: 0,
+            total_modified: 0,
+            internal_only_files: 0,
+            truncated_files: 0,
+        };
+        let exact_12_md = render_semantic_ast_diff_markdown(&exact_12, redact).unwrap();
+        assert!(exact_12_md.contains("<details>\n"));
+        assert!(!exact_12_md.contains("more signature change(s) omitted"));
+
         // Non-breaking addition keeps <details> collapsed.
         let added_only = SemanticDiffSummary {
             files: vec![FileSemanticDiff {
@@ -647,6 +854,20 @@ mod tests {
         assert!(addendum.contains("**Eval Verdicts:** `1/2` passed"));
         assert!(addendum.contains("**AppSec & SARIF:** `18` finding(s)"));
         assert!(addendum.contains("`ACT`: 1"));
+
+        let empty_sd = SemanticDiffSummary::default();
+        let empty_res = RunResult {
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            ..res.clone()
+        };
+        let empty_add = render_policy_review_addendum(&empty_res, Some(&empty_sd));
+        assert!(!empty_add.contains("Semantic AST Diff"));
+        assert!(!empty_add.contains("Eval Verdicts"));
+        assert!(!empty_add.contains("AppSec & SARIF"));
+
+        let trunc_add = render_policy_review_addendum(&empty_res, Some(&truncated_only));
+        assert!(trunc_add.contains("Semantic AST Diff"));
 
         let plain_res = RunResult {
             diagnostics: vec![mk_report(

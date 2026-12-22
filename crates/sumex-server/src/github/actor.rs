@@ -1007,7 +1007,7 @@ impl GitHubPoller {
                                 repo,
                                 &mirror_path,
                                 &base.sha,
-                                (!base.git_ref.is_empty()).then_some(base.git_ref.as_str()),
+                                Some(base.git_ref.as_str()),
                                 token.as_deref(),
                             )
                             .await;
