@@ -537,9 +537,33 @@ fn parse_meminfo_kb(meminfo: &str, key: &str) -> Option<u64> {
     None
 }
 
+fn parse_cgroup_inactive_file_bytes(memory_stat: &str) -> u64 {
+    let mut v1_total_inactive_file = None;
+    for line in memory_stat.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(raw_val) = parts.next() else {
+            continue;
+        };
+        let Ok(val) = raw_val.parse::<u64>() else {
+            continue;
+        };
+        if key == "inactive_file" {
+            return val;
+        }
+        if key == "total_inactive_file" {
+            v1_total_inactive_file = Some(val);
+        }
+    }
+    v1_total_inactive_file.unwrap_or(0)
+}
+
 fn compute_memory_headroom_bytes(
     cgroup_max: Option<&str>,
     cgroup_current: Option<&str>,
+    cgroup_stat: Option<&str>,
     meminfo: Option<&str>,
 ) -> (u64, u64) {
     if let Some(raw_max) = cgroup_max.map(str::trim)
@@ -550,7 +574,11 @@ fn compute_memory_headroom_bytes(
         && let Some(raw_cur) = cgroup_current.map(str::trim)
         && let Ok(cur_bytes) = raw_cur.parse::<u64>()
     {
-        return (max_bytes.saturating_sub(cur_bytes), max_bytes);
+        let reclaimable = cgroup_stat
+            .map(parse_cgroup_inactive_file_bytes)
+            .unwrap_or(0);
+        let working_set = cur_bytes.saturating_sub(reclaimable);
+        return (max_bytes.saturating_sub(working_set), max_bytes);
     }
     if let Some(info) = meminfo {
         let total = parse_meminfo_kb(info, "MemTotal:").unwrap_or(0);
@@ -586,10 +614,14 @@ fn sample_worker_pressure(
     let cgroup_current = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
         .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
         .ok();
+    let cgroup_stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat")
+        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat"))
+        .ok();
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
     let (mem_available_bytes, mem_total_bytes) = compute_memory_headroom_bytes(
         cgroup_max.as_deref(),
         cgroup_current.as_deref(),
+        cgroup_stat.as_deref(),
         meminfo.as_deref(),
     );
     let fs_space = sumex_runner::filesystem_space_bytes(disk_probe_path);
@@ -1841,24 +1873,81 @@ mod tests {
         assert_eq!(parse_loadavg_1m(""), None);
 
         assert_eq!(
-            compute_memory_headroom_bytes(Some("4096\n"), Some("1024\n"), None),
+            compute_memory_headroom_bytes(Some("4096\n"), Some("1024\n"), None, None),
+            (3072, 4096)
+        );
+        // cgroup v2 inactive_file exclusion: 6 GiB limit, 5.3 GiB current, 2.6 GiB inactive_file
+        let gib = 1024u64 * 1024 * 1024;
+        let max_6g = format!("{}\n", 6 * gib);
+        let cur_5_3g = format!("{}\n", (53 * gib) / 10);
+        let stat_v2 = format!(
+            "anon 345780224\nfile 5208383488\ninactive_file {}\n",
+            (26 * gib) / 10
+        );
+        assert_eq!(
+            compute_memory_headroom_bytes(Some(&max_6g), Some(&cur_5_3g), Some(&stat_v2), None),
+            ((33 * gib) / 10, 6 * gib)
+        );
+        // cgroup v1 fallback to total_inactive_file
+        let stat_v1 = "cache 1024\ntotal_inactive_file 512\n";
+        assert_eq!(
+            compute_memory_headroom_bytes(Some("4096\n"), Some("2048\n"), Some(stat_v1), None),
+            (2560, 4096)
+        );
+        // inactive_file preferred over total_inactive_file
+        let stat_both = "total_inactive_file 1000\ninactive_file 256\n";
+        assert_eq!(parse_cgroup_inactive_file_bytes(stat_both), 256);
+        assert_eq!(
+            compute_memory_headroom_bytes(Some("4096\n"), Some("2048\n"), Some(stat_both), None),
+            (2304, 4096)
+        );
+        // racy inactive_file > memory.current saturates cleanly to (max_bytes, max_bytes)
+        assert_eq!(
+            compute_memory_headroom_bytes(
+                Some("4096\n"),
+                Some("1024\n"),
+                Some("inactive_file 9999\n"),
+                None
+            ),
+            (4096, 4096)
+        );
+        // malformed/empty memory.stat yields 0 reclaimable
+        assert_eq!(
+            parse_cgroup_inactive_file_bytes("inactive_file notanumber\n\n"),
+            0
+        );
+        assert_eq!(
+            compute_memory_headroom_bytes(
+                Some("4096\n"),
+                Some("1024\n"),
+                Some("inactive_file nope\n"),
+                None
+            ),
             (3072, 4096)
         );
         let meminfo = "MemTotal:       8000 kB\nMemFree:        1000 kB\nMemAvailable:   3000 kB\n";
         assert_eq!(
-            compute_memory_headroom_bytes(Some("max\n"), Some("1024\n"), Some(meminfo)),
+            compute_memory_headroom_bytes(
+                Some("max\n"),
+                Some("1024\n"),
+                Some(&stat_v2),
+                Some(meminfo)
+            ),
             (3000 * 1024, 8000 * 1024)
         );
         assert_eq!(
-            compute_memory_headroom_bytes(Some("0\n"), Some("0\n"), Some(meminfo)),
+            compute_memory_headroom_bytes(Some("0\n"), Some("0\n"), None, Some(meminfo)),
             (3000 * 1024, 8000 * 1024)
         );
         let cgroup_cap = format!("{}\n", 1u64 << 50);
         assert_eq!(
-            compute_memory_headroom_bytes(Some(&cgroup_cap), Some("0\n"), Some(meminfo)),
+            compute_memory_headroom_bytes(Some(&cgroup_cap), Some("0\n"), None, Some(meminfo)),
             (3000 * 1024, 8000 * 1024)
         );
-        assert_eq!(compute_memory_headroom_bytes(None, None, None), (0, 0));
+        assert_eq!(
+            compute_memory_headroom_bytes(None, None, None, None),
+            (0, 0)
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let sample = sample_worker_pressure(dir.path(), 4096);

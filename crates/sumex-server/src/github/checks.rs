@@ -451,6 +451,24 @@ pub(super) enum RunnerErrorCategory {
 pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
     let lower = err_text.to_ascii_lowercase();
     if [
+        "concurrency group",
+        "step queued in pool",
+        "step queue full",
+        "queue wait",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return RunnerErrorCategory::QueueTimeout;
+    }
+    if is_non_retryable_step_timeout(&lower)
+        || ((lower.contains("exceeded grpc rpc timeout") || lower.contains("timeout expired"))
+            && !lower.contains("sandboxclaim")
+            && !lower.contains("did not become ready"))
+    {
+        return RunnerErrorCategory::WorkerTimeoutOrTransport;
+    }
+    if [
         "sandboxclaim",
         "agent-sandbox",
         "warmpool",
@@ -462,17 +480,6 @@ pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
     .any(|kw| lower.contains(kw))
     {
         return RunnerErrorCategory::PoolBUnavailable;
-    }
-    if [
-        "concurrency group",
-        "step queued in pool",
-        "step queue full",
-        "queue wait",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
-        return RunnerErrorCategory::QueueTimeout;
     }
     if [
         "timed out after",
