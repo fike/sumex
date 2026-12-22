@@ -1046,13 +1046,23 @@ pub(super) fn policy_commit_status_for_run(
 
 pub(super) fn clamp_check_run_output(mut output: serde_json::Value) -> serde_json::Value {
     if let Some(obj) = output.as_object_mut() {
-        for (key, limit) in [("title", 255usize), ("summary", 65535), ("text", 65535)] {
+        if let Some(val) = obj.get("title").and_then(|v| v.as_str()).map(String::from)
+            && val.len() > 255
+        {
+            obj.insert(
+                "title".to_string(),
+                serde_json::Value::String(truncate(&val, 255)),
+            );
+        }
+        for key in ["summary", "text"] {
             if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(String::from)
-                && val.len() > limit
+                && val.len() > 65535
             {
                 obj.insert(
                     key.to_string(),
-                    serde_json::Value::String(truncate(&val, limit)),
+                    serde_json::Value::String(super::sticky_comment::compact_markdown_for_limit(
+                        &val, 65535,
+                    )),
                 );
             }
         }
@@ -2213,7 +2223,7 @@ impl GitHubPoller {
         let mut output = serde_json::json!({
             "title": truncate(&title, 255),
             "summary": truncate(&summary, 60000),
-            "text": truncate(evidence_md, 60000),
+            "text": super::sticky_comment::compact_markdown_for_limit(evidence_md, 60_000),
         });
         if !annotations.is_empty()
             && let Some(obj) = output.as_object_mut()

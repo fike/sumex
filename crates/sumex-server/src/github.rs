@@ -10713,4 +10713,203 @@ export default definePipeline({
         );
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn wave_b1_bug_c1_progressive_markdown_compaction_and_commit_status_clamp() {
+        use axum::routing::post;
+        use axum::{Json, Router, extract::State};
+        use tokio::sync::Mutex;
+
+        // 1. 35-step pipeline (34 PASSED + 1 FAILED, ~122 KiB logs) + 10 history rows:
+        //    preserves ALL 10 history rows AND FAILED step's <details> log block!
+        let make_head = |all_failed: bool| -> String {
+            let mut md = String::new();
+            md.push_str(sticky_comment::STICKY_EVIDENCE_MARKER);
+            md.push('\n');
+            md.push_str(&sticky_comment::encode_sticky_head_tag(
+                &sticky_comment::StickyRunEntry {
+                    commit_sha: "abc123def456".into(),
+                    state: "FAILED".into(),
+                    policy: "Allow".into(),
+                    summary: "step failed".into(),
+                    duration: "1200 ms".into(),
+                    run_id: "run_35_head".into(),
+                },
+            ));
+            md.push_str("\n### ❌ Sumex CI — PR #42 (`FAILED`)\n\n#### 🚨 Root Cause\n- **`step-0`** (`FAILED`)\n\n#### Log Evidence (extracted from SHA-256 CAS)\n");
+            let big = "L".repeat(3_500);
+            for i in 0..35 {
+                let state = if all_failed || i == 0 {
+                    "FAILED"
+                } else {
+                    "PASSED"
+                };
+                md.push_str(&format!(
+                    "\n<details>\n<summary><strong>step-{i}</strong> — {state} (10 ms, cache: NONE)</summary>\n\n```text\nlog-{i}-{big}\n```\n\n</details>\n"
+                ));
+            }
+            md
+        };
+        let hist_entries: Vec<sticky_comment::StickyRunEntry> = (1..=10)
+            .rev()
+            .map(|i| sticky_comment::StickyRunEntry {
+                commit_sha: format!("hsha{i:08}"),
+                state: "PASSED".into(),
+                policy: "Allow".into(),
+                summary: format!("run {i}"),
+                duration: "50 ms".into(),
+                run_id: format!("hist_{i:02}"),
+            })
+            .collect();
+        let existing = format!(
+            "{}\n{}\n\n{}\n",
+            sticky_comment::STICKY_EVIDENCE_MARKER,
+            sticky_comment::encode_sticky_head_tag(&hist_entries[0]),
+            sticky_comment::render_sticky_history_block(&hist_entries[1..]),
+        );
+
+        let compacted_partial =
+            sticky_comment::compose_sticky_pr_comment(Some(&existing), &make_head(false));
+        assert!(compacted_partial.len() <= 65_536);
+        assert!(compacted_partial.contains("Omitted logs for 34 passed step(s)"));
+        assert!(compacted_partial.contains("log-0-"));
+        assert!(!compacted_partial.contains("log-1-"));
+        assert_eq!(
+            sticky_comment::parse_sticky_history(&compacted_partial).len(),
+            10,
+            "all 10 history rows must survive 35-step partial failure"
+        );
+        assert_eq!(
+            sticky_comment::count_unclosed_markdown(&compacted_partial),
+            (None, 0)
+        );
+
+        // 2. All 35 steps FAILED + 10 history rows -> Stage 2 omits all Log Evidence, keeps Root Cause + history.
+        let compacted_all_fail =
+            sticky_comment::compose_sticky_pr_comment(Some(&existing), &make_head(true));
+        assert!(compacted_all_fail.len() <= 65_536);
+        assert!(compacted_all_fail.contains("#### 🚨 Root Cause"));
+        assert!(compacted_all_fail.contains("Omitted to fit GitHub's character limit"));
+        assert_eq!(
+            sticky_comment::parse_sticky_history(&compacted_all_fail).len(),
+            10,
+            "all 10 history rows must survive 35-step all-failed run"
+        );
+        assert_eq!(
+            sticky_comment::count_unclosed_markdown(&compacted_all_fail),
+            (None, 0)
+        );
+
+        // 3. safe_truncate_markdown & clamp_check_run_output balance <details> and backtick fences.
+        let huge_open = format!(
+            "<details open>\n<summary>Console</summary>\n\n````console\n{}\n````\n\n</details>\n",
+            "line of output\n".repeat(5_500)
+        );
+        let safe_trunc = sticky_comment::safe_truncate_markdown(&huge_open, 1_000);
+        assert!(safe_trunc.len() <= 1_000);
+        assert_eq!(
+            sticky_comment::count_unclosed_markdown(&safe_trunc),
+            (None, 0)
+        );
+        assert!(safe_trunc.contains("````"));
+        assert!(safe_trunc.contains("</details>"));
+        assert_eq!(
+            sticky_comment::safe_truncate_markdown("short", 100),
+            "short"
+        );
+        assert!(sticky_comment::safe_truncate_markdown(&"a".repeat(120), 40).len() <= 40);
+        assert!(sticky_comment::compact_passed_log_evidence("no log section").is_none());
+        assert!(sticky_comment::omit_all_log_evidence("no log section").is_none());
+        assert_eq!(
+            sticky_comment::compact_markdown_for_limit("tiny", 100),
+            "tiny"
+        );
+        let clamped_out = checks::clamp_check_run_output(serde_json::json!({
+            "title": "t".repeat(300),
+            "summary": "s".repeat(100),
+            "text": huge_open,
+        }));
+        assert!(clamped_out["title"].as_str().unwrap().len() <= 255);
+        let clamped_text = clamped_out["text"].as_str().unwrap();
+        assert!(clamped_text.len() <= 65_535);
+        assert_eq!(
+            sticky_comment::count_unclosed_markdown(clamped_text),
+            (None, 0)
+        );
+
+        // 4. post_commit_status centrally clamps descriptions > 138 chars before HTTP POST.
+        let seen_descs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sd = seen_descs.clone();
+        let app =
+            Router::new()
+                .route(
+                    "/repos/acme/clamp/statuses/{sha}",
+                    post(
+                        |State(d): State<Arc<Mutex<Vec<String>>>>,
+                         Json(v): Json<serde_json::Value>| async move {
+                            let desc = v["description"].as_str().unwrap_or("").to_string();
+                            assert!(
+                                desc.len() <= 138,
+                                "description exceeded 138 bytes: {}",
+                                desc.len()
+                            );
+                            d.lock().await.push(desc);
+                            (
+                                axum::http::StatusCode::CREATED,
+                                Json(serde_json::json!({ "id": 1 })),
+                            )
+                        },
+                    ),
+                )
+                .with_state(sd);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/clamp".into()],
+                token: Some("pat_clamp".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+        poller
+            .post_commit_status(
+                "acme/clamp",
+                &"a".repeat(40),
+                "Sumex CI",
+                "pending",
+                &format!("Running CI/CD on {}", "very-long-branch-".repeat(12)),
+                None,
+            )
+            .await
+            .unwrap();
+        let descs = seen_descs.lock().await;
+        assert_eq!(descs.len(), 1);
+        assert!(descs[0].len() <= 138);
+        assert!(descs[0].ends_with("..."));
+        srv.abort();
+    }
 }

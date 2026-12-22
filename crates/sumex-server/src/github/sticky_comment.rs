@@ -392,18 +392,169 @@ pub(super) fn fits_pr_comment_limit(s: &str) -> bool {
     s.len() <= MAX_PR_COMMENT_CHARS && s.chars().count() <= MAX_PR_COMMENT_CHARS
 }
 
-pub(super) fn compact_head_log_evidence(head_md: &str) -> String {
-    if fits_pr_comment_limit(head_md) {
-        return head_md.to_string();
-    }
-    if let Some((prefix, _)) = head_md.split_once("\n#### Log Evidence") {
-        let note = "\n#### Log Evidence (extracted from SHA-256 CAS)\n\n_Omitted to fit GitHub's 65,536-character PR comment limit; inspect full step logs in CAS or Check Runs._\n";
-        let candidate = format!("{prefix}{note}");
-        if fits_pr_comment_limit(&candidate) {
-            return candidate;
+fn update_fence_state(open_fence: &mut Option<usize>, line: &str) {
+    match *open_fence {
+        None => {
+            let trimmed = line.trim_start();
+            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if ticks >= 3 {
+                *open_fence = Some(ticks);
+            }
+        }
+        Some(n) => {
+            let trimmed = line.trim();
+            if trimmed.len() >= n && trimmed.bytes().all(|b| b == b'`') {
+                *open_fence = None;
+            }
         }
     }
-    truncate(head_md, MAX_PR_COMMENT_CHARS)
+}
+
+pub(super) fn count_unclosed_markdown(s: &str) -> (Option<usize>, usize) {
+    let mut open_fence = None;
+    let mut open_details = 0usize;
+    for line in s.lines() {
+        let was_open = open_fence.is_some();
+        update_fence_state(&mut open_fence, line);
+        if !was_open && open_fence.is_none() {
+            let trimmed = line.trim();
+            if trimmed == "<details>" || trimmed.starts_with("<details ") {
+                open_details = open_details.saturating_add(1);
+            } else if trimmed == "</details>" {
+                open_details = open_details.saturating_sub(1);
+            }
+        }
+    }
+    (open_fence, open_details)
+}
+
+pub(super) fn compact_passed_log_evidence(md: &str) -> Option<String> {
+    let (prefix, tail) = md.split_once("\n#### Log Evidence")?;
+    let (header_line, body) = tail.split_once('\n').unwrap_or((tail, ""));
+    let mut kept_blocks = Vec::new();
+    let mut omitted = 0usize;
+    let mut in_block: Option<String> = None;
+    let mut open_fence: Option<usize> = None;
+    for line in body.lines() {
+        if let Some(ref mut blk) = in_block {
+            blk.push_str(line);
+            blk.push('\n');
+            let was_open = open_fence.is_some();
+            update_fence_state(&mut open_fence, line);
+            if !was_open && open_fence.is_none() && line.trim() == "</details>" {
+                let finished = in_block.take().unwrap_or_default();
+                let is_passed = finished
+                    .lines()
+                    .nth(1)
+                    .is_some_and(|l| l.contains("</strong> — PASSED ("));
+                if is_passed {
+                    omitted = omitted.saturating_add(1);
+                } else {
+                    kept_blocks.push(finished);
+                }
+            }
+        } else {
+            let trimmed = line.trim();
+            if trimmed == "<details>" || trimmed.starts_with("<details ") {
+                in_block = Some(format!("{line}\n"));
+                open_fence = None;
+            }
+        }
+    }
+    if let Some(unclosed) = in_block {
+        kept_blocks.push(unclosed);
+    }
+    if omitted == 0 {
+        return None;
+    }
+    let mut out = format!("{prefix}\n#### Log Evidence{header_line}\n");
+    for blk in kept_blocks {
+        out.push('\n');
+        out.push_str(&blk);
+    }
+    out.push_str(&format!(
+        "\n_Omitted logs for {omitted} passed step(s) to fit GitHub's character limit; inspect full step logs in CAS or Check Runs._\n"
+    ));
+    Some(out)
+}
+
+pub(super) fn omit_all_log_evidence(md: &str) -> Option<String> {
+    let (prefix, _) = md.split_once("\n#### Log Evidence")?;
+    Some(format!(
+        "{prefix}\n#### Log Evidence (extracted from SHA-256 CAS)\n\n_Omitted to fit GitHub's character limit; inspect full step logs in CAS or Check Runs._\n"
+    ))
+}
+
+pub(super) fn safe_truncate_markdown(md: &str, max_bytes: usize) -> String {
+    if md.len() <= max_bytes {
+        return md.to_string();
+    }
+    if max_bytes < 96 {
+        return truncate(md, max_bytes);
+    }
+    const NOTICE: &str = "\n\n_…truncated to fit GitHub's character limit._\n";
+    let mut keep = max_bytes.saturating_sub(NOTICE.len() + 32);
+    for _ in 0..8 {
+        let mut end = md.floor_char_boundary(keep);
+        if let Some(slice) = md.get(..end)
+            && let Some(nl) = slice.rfind('\n')
+            && end.saturating_sub(nl) <= 256
+        {
+            end = nl;
+        }
+        let prefix = md.get(..end).unwrap_or("").trim_end();
+        let (open_fence, open_details) = count_unclosed_markdown(prefix);
+        let mut suffix = String::new();
+        if let Some(n) = open_fence {
+            suffix.push('\n');
+            suffix.push_str(&"`".repeat(n));
+        }
+        for _ in 0..open_details {
+            suffix.push_str("\n</details>");
+        }
+        suffix.push_str(NOTICE);
+        if prefix.len() + suffix.len() <= max_bytes {
+            return format!("{prefix}{suffix}");
+        }
+        let over = (prefix.len() + suffix.len()).saturating_sub(max_bytes);
+        keep = end.saturating_sub(over.max(1));
+    }
+    truncate(md, max_bytes)
+}
+
+pub(super) fn compact_markdown_for_limit(md: &str, max_bytes: usize) -> String {
+    if md.len() <= max_bytes {
+        return md.to_string();
+    }
+    if let Some(c1) = compact_passed_log_evidence(md)
+        && c1.len() <= max_bytes
+    {
+        return c1;
+    }
+    if let Some(c2) = omit_all_log_evidence(md) {
+        if c2.len() <= max_bytes {
+            return c2;
+        }
+        return safe_truncate_markdown(&c2, max_bytes);
+    }
+    safe_truncate_markdown(md, max_bytes)
+}
+
+pub(super) fn compact_head_log_evidence(head_md: &str) -> String {
+    compact_markdown_for_limit(head_md, MAX_PR_COMMENT_CHARS)
+}
+
+fn try_fit_with_history(head: &str, history: &[StickyRunEntry]) -> Option<String> {
+    let head_clean = head.trim_end_matches('\n');
+    for len in (1..=history.len()).rev() {
+        if let Some(slice) = history.get(..len) {
+            let candidate = format!("{head_clean}\n\n{}\n", render_sticky_history_block(slice));
+            if fits_pr_comment_limit(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn compose_sticky_pr_comment(
@@ -435,18 +586,50 @@ pub(super) fn compose_sticky_pr_comment(
         }
     }
 
-    // Trim oldest history rows FIRST before ever touching current HEAD content.
-    while !history.is_empty() {
-        let candidate = format!(
-            "{new_head_clean}\n\n{}\n",
-            render_sticky_history_block(&history)
-        );
-        if fits_pr_comment_limit(&candidate) {
-            return candidate;
+    // Stage 0: keep full HEAD, trimming oldest history rows only when full HEAD already fits.
+    if fits_pr_comment_limit(new_head_clean) {
+        if !history.is_empty()
+            && let Some(fitted) = try_fit_with_history(new_head_clean, &history)
+        {
+            return fitted;
         }
-        history.pop();
+        if history.is_empty() {
+            let with_nl = format!("{new_head_clean}\n");
+            if fits_pr_comment_limit(&with_nl) {
+                return with_nl;
+            }
+        }
     }
 
+    // Stage 1: omit PASSED step logs in HEAD before evicting PR run history.
+    if let Some(stage1) = compact_passed_log_evidence(new_head_clean) {
+        if !history.is_empty()
+            && let Some(fitted) = try_fit_with_history(&stage1, &history)
+        {
+            return fitted;
+        }
+        if history.is_empty() {
+            let with_nl = format!("{stage1}\n");
+            if fits_pr_comment_limit(&with_nl) {
+                return with_nl;
+            }
+        }
+    }
+
+    // Stage 2: omit all Log Evidence in HEAD while preserving PR run history.
+    if let Some(stage2) = omit_all_log_evidence(new_head_clean) {
+        if !history.is_empty()
+            && let Some(fitted) = try_fit_with_history(&stage2, &history)
+        {
+            return fitted;
+        }
+        let with_nl = format!("{stage2}\n");
+        if fits_pr_comment_limit(&with_nl) {
+            return with_nl;
+        }
+    }
+
+    // Stage 3: fallback without history using section-aware compaction/balanced truncation.
     let with_trailing_newline = format!("{new_head_clean}\n");
     if fits_pr_comment_limit(&with_trailing_newline) {
         return with_trailing_newline;
