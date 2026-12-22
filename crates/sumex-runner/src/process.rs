@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::env::build_step_env;
+use super::env::{build_step_env, build_trusted_runner_env};
 use super::sandbox::{
     KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox,
 };
@@ -501,6 +501,8 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         (None, Cow::Borrowed(extra_env))
     };
 
+    let trusted_env =
+        build_trusted_runner_env(effective_extra_env.as_ref(), |k| std::env::var(k).ok());
     let step_env = build_step_env(step, effective_extra_env.as_ref(), |k| {
         std::env::var(k).ok()
     });
@@ -508,7 +510,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         effective_sandbox.as_ref(),
         workspace_root,
         step_tmp,
-        &step_env,
+        &trusted_env,
         &step.resources,
         &step.id,
     ) {
