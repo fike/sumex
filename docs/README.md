@@ -64,6 +64,7 @@ Read the full first-principles breakdown in [Why Speculative CI/CD and How Sumex
 - **[Project Roadmap & Maintenance Policy](./explanation/roadmap.md)** — Roadmap to `v1.0.0`: `v0.3.0` (parallel OCC merge queues, polyglot `.scm` AST packs & distillers, Linux kernel confinement/step services, signed SLSA & PR synthesis), `v0.4.0` (Cedar runtime Policy-as-Code, SPIFFE/mTLS identity & async MCP tasks), `v0.5.0` (S3/OCI L2 CAS, Test Impact Analysis, warm browser pools, lazy VFS & experimental `IbitusOS` runner), and `v1.0.0` (HA PostgreSQL Control Plane, multi-forge polling & SemVer freeze), plus explicit non-goals and upgrade policy (mirrors root [`ROADMAP.md`](https://github.com/fike/sumex/blob/main/ROADMAP.md)).
 - **[RFC-001: Agent-Native Speculative CI/CD Engine](./RFC-001.md)** — Foundational single-host hypotheses, protocols, and initial microVM prototype measurements.
 - **[RFC-002: Distributed Workers & Multi-Tier Kubernetes](./RFC-002-DISTRIBUTED-K8S.md)** — Shared-nothing gRPC blob sync, Consistent Hashing with `fetch_lock` coalescing, Pool A/B routing, and multi-PR concurrency telemetry.
+- **[RFC-003: Read-Only Base Compilation Cache Seeding for Pool B](./RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md)** — Threat model, design comparison (`CoW` read-only `target/` seed vs. `sccache`/CAS wrapper), layout determinism, and security invariants for speeding up step 1 inside ephemeral Kata microVMs.
 
 ## Security & Maintainer Operations
 

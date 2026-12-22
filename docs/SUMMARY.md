@@ -36,6 +36,7 @@
 - [Project Roadmap & Maintenance Policy](explanation/roadmap.md)
 - [RFC-001: Agent-Native Speculative CI/CD Engine](RFC-001.md)
 - [RFC-002: Distributed Workers & Multi-Tier Kubernetes](RFC-002-DISTRIBUTED-K8S.md)
+- [RFC-003: Read-Only Base Compilation Cache Seeding for Pool B](RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md)
 
 # Security & Maintainer Operations
 
