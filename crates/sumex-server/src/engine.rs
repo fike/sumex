@@ -4136,20 +4136,30 @@ export default definePipeline({
             preapplied_diff: true,
         };
 
-        // Pass run: 2 sequential steps share 1 claim and guard releases it after run.
+        // Pass run: 2 sequential steps share 1 claim and guard releases it synchronously (no Drop spawn).
         let r_pass = engine.execute_patch(sub.clone()).await.unwrap();
         assert_eq!(r_pass.state, "PASSED");
         assert_eq!(st.creates.load(Ordering::SeqCst), 1);
         assert_eq!(st.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(pool_b.pending_cleanup_task_count().await, 0);
 
-        // Failing run: guard still releases claim cleanly.
+        // Failing run: guard still releases claim synchronously (no Drop spawn).
         fail_step.store(true, Ordering::SeqCst);
         let r_fail = engine.execute_patch(sub).await.unwrap();
         assert_eq!(r_fail.state, "FAILED");
         assert_eq!(st.creates.load(Ordering::SeqCst), 2);
         assert_eq!(st.deletes.load(Ordering::SeqCst), 2);
+        assert_eq!(pool_b.pending_cleanup_task_count().await, 0);
 
-        // Dropped RunLeaseScopeGuard triggers async lease cleanup tracked in cleanup_tasks.
+        // Unarmed guard (None pool_b) is a clean no-op on both release() and Drop.
+        runner::RunLeaseScopeGuard::new(None, "no_pool")
+            .release()
+            .await;
+        drop(runner::RunLeaseScopeGuard::new(None, "no_pool"));
+        assert_eq!(pool_b.pending_cleanup_task_count().await, 0);
+
+        // Dropped RunLeaseScopeGuard triggers async lease cleanup tracked in cleanup_tasks
+        // BEFORE drain_claim_cleanups runs.
         fail_step.store(false, Ordering::SeqCst);
         let step_only = sumex_core::StepSpec {
             id: "s-drop".into(),
@@ -4187,6 +4197,20 @@ export default definePipeline({
         assert_eq!(st.deletes.load(Ordering::SeqCst), 2);
         {
             let _guard = runner::RunLeaseScopeGuard::new(Some(pool_b.clone()), "run_drop_guard");
+        }
+        assert!(pool_b.pending_cleanup_task_count().await >= 1);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if st.deletes.load(Ordering::SeqCst) == 3
+                && !pool_b.has_run_lease("run_drop_guard").await
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "RunLeaseScopeGuard Drop did not release claim asynchronously"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         pool_b
             .drain_claim_cleanups(std::time::Duration::from_secs(5))

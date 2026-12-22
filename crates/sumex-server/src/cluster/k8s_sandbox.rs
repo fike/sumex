@@ -682,7 +682,7 @@ impl K8sSandboxPoolRunner {
         }
     }
 
-    pub(super) async fn has_run_lease(&self, run_id: &str) -> bool {
+    pub(crate) async fn has_run_lease(&self, run_id: &str) -> bool {
         self.run_leases.lock().await.contains_key(run_id)
     }
 
@@ -732,6 +732,18 @@ impl K8sSandboxPoolRunner {
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pending_cleanup_task_count(&self) -> usize {
+        self.cleanup_tasks.lock().await.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cleanup_tasks_handle(
+        &self,
+    ) -> &Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> {
+        &self.cleanup_tasks
     }
 
     pub fn attach_metrics(&self, metrics: Arc<crate::metrics::MetricsRegistry>) {
@@ -1607,13 +1619,8 @@ impl K8sSandboxPoolRunner {
             )
             .await;
         match exec_res {
-            Ok(out) if !inner.released => {
-                inner.active = Some(active);
-                Ok(out)
-            }
             Ok(out) => {
-                active.guard.cleanup().await;
-                drop(active._in_flight_guard);
+                inner.active = Some(active);
                 Ok(out)
             }
             Err(err) => {

@@ -8058,6 +8058,7 @@ mod issue_112_k8s_token_tests {
         struct ToggleWorker {
             ping_ready: Arc<AtomicBool>,
             fail_exec: Arc<AtomicBool>,
+            seen_run_ids: Arc<std::sync::Mutex<Vec<String>>>,
         }
 
         #[tonic::async_trait]
@@ -8075,8 +8076,12 @@ mod issue_112_k8s_token_tests {
             }
             async fn execute_remote_step(
                 &self,
-                _req: Request<pb::ExecuteRemoteStepRequest>,
+                req: Request<pb::ExecuteRemoteStepRequest>,
             ) -> Result<tonic::Response<pb::ExecuteRemoteStepResponse>, tonic::Status> {
+                self.seen_run_ids
+                    .lock()
+                    .unwrap()
+                    .push(req.into_inner().run_id);
                 if self.fail_exec.swap(false, Ordering::SeqCst) {
                     return Err(tonic::Status::unavailable("simulated pod crash"));
                 }
@@ -8098,6 +8103,8 @@ mod issue_112_k8s_token_tests {
 
         let ping_ready = Arc::new(AtomicBool::new(true));
         let fail_exec = Arc::new(AtomicBool::new(false));
+        let seen_run_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_run_ids_srv = seen_run_ids.clone();
         let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let worker_port = worker_listener.local_addr().unwrap().port();
         let worker_srv = tokio::spawn(async move {
@@ -8106,6 +8113,7 @@ mod issue_112_k8s_token_tests {
                     pb::worker_node_service_server::WorkerNodeServiceServer::new(ToggleWorker {
                         ping_ready,
                         fail_exec,
+                        seen_run_ids: seen_run_ids_srv,
                     }),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
@@ -8193,6 +8201,7 @@ mod issue_112_k8s_token_tests {
         };
 
         // 1. Two Auto/PrePr steps in the same run reuse 1 SandboxClaim.
+        assert!(!runner.has_run_lease("run_lease_1").await);
         let out1 = runner
             .execute_step_with_context(
                 ws.path(),
@@ -8205,6 +8214,12 @@ mod issue_112_k8s_token_tests {
             )
             .await
             .unwrap();
+        assert!(runner.has_run_lease("run_lease_1").await);
+        assert!(!runner.has_run_lease("other_run").await);
+        assert_eq!(
+            seen_run_ids.lock().unwrap().last().map(String::as_str),
+            Some("run_lease_1")
+        );
         let out2 = runner
             .execute_step_with_context(
                 ws.path(),
@@ -8226,8 +8241,9 @@ mod issue_112_k8s_token_tests {
         assert!(prom.contains("sumex_pool_b_lease_reuses_total 1"));
 
         // 2. Mixed strict EphemeralVm step in same run with max_concurrent_claims=1 avoids deadlock.
-        let out3 = runner
-            .execute_step_with_context(
+        let out3 = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_step_with_context(
                 ws.path(),
                 &mk_step(
                     "s3-strict",
@@ -8235,16 +8251,19 @@ mod issue_112_k8s_token_tests {
                     sumex_core::IsolationTier::EphemeralVm,
                 ),
                 &ctx_r1,
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .expect("strict EphemeralVm step must not deadlock")
+        .unwrap();
         assert_eq!(out3.exit_code, 0);
         assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 2);
         assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 2);
 
         // 3. Stage::Release always uses dedicated 1-VM-per-step claim.
-        let out4 = runner
-            .execute_step_with_context(
+        let out4 = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_step_with_context(
                 ws.path(),
                 &mk_step(
                     "s4-rel",
@@ -8252,12 +8271,43 @@ mod issue_112_k8s_token_tests {
                     sumex_core::IsolationTier::Auto,
                 ),
                 &ctx_r1,
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .expect("Stage::Release step must not deadlock")
+        .unwrap();
         assert_eq!(out4.exit_code, 0);
         assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 3);
         assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 3);
+
+        // Blank/whitespace run_id falls back to ws_ token on ExecuteRemoteStepRequest.
+        let ctx_blank = StepDispatchContext {
+            run_id: Some("   ".into()),
+            repo_id: "fike/ibitus-os".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+        runner
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "s4-blank",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::EphemeralVm,
+                ),
+                &ctx_blank,
+            )
+            .await
+            .unwrap();
+        assert!(
+            seen_run_ids
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|id| id.starts_with("ws_"))
+        );
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 4);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 4);
 
         // 4. Mid-run unhealthy pod triggers cleanup + replacement claim.
         let ctx_r2 = StepDispatchContext {
@@ -8278,10 +8328,10 @@ mod issue_112_k8s_token_tests {
             )
             .await
             .unwrap();
-        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 4);
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 3);
-        runner.release_run_lease("run_lease_2").await;
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 5);
         assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 4);
+        runner.release_run_lease("run_lease_2").await;
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 5);
 
         // 5. with_run_scoped_leases(false) restores 1-VM-per-step for Auto steps.
         let disabled = K8sSandboxPoolRunner::new(
@@ -8322,8 +8372,8 @@ mod issue_112_k8s_token_tests {
             )
             .await
             .unwrap();
-        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 5);
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 5);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 6);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 6);
 
         // 6. Mid-run ping ready=false replaces dead claim cleanly.
         let ping_ready2 = Arc::new(AtomicBool::new(true));
@@ -8338,6 +8388,7 @@ mod issue_112_k8s_token_tests {
                     pb::worker_node_service_server::WorkerNodeServiceServer::new(ToggleWorker {
                         ping_ready: pr2,
                         fail_exec: fe2,
+                        seen_run_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
                     }),
                 )
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w2_listener))
@@ -8381,8 +8432,8 @@ mod issue_112_k8s_token_tests {
             )
             .await
             .unwrap();
-        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 6);
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 5);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 7);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 6);
         // Simulate unhealthy pod -> next step replaces claim
         ping_ready2.store(false, Ordering::SeqCst);
         runner2
@@ -8397,8 +8448,8 @@ mod issue_112_k8s_token_tests {
             )
             .await
             .unwrap();
-        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 7);
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 6);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 8);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 7);
         // Simulate RPC failure -> tears down active claim immediately
         ping_ready2.store(true, Ordering::SeqCst);
         fail_exec2.store(true, Ordering::SeqCst);
@@ -8415,8 +8466,8 @@ mod issue_112_k8s_token_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated pod crash"));
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 7);
-        // Drop-spawned lease release registered in cleanup_tasks
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 8);
+        // Drop-spawned lease release must execute asynchronously BEFORE drain_claim_cleanups.
         runner2
             .execute_step_with_context(
                 ws.path(),
@@ -8429,10 +8480,81 @@ mod issue_112_k8s_token_tests {
             )
             .await
             .unwrap();
-        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 8);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 9);
         runner2.spawn_release_run_lease("run_recover".into());
-        runner2.drain_claim_cleanups(Duration::from_secs(5)).await;
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 8);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if k8s_state.deletes.load(Ordering::SeqCst) == 9
+                && !runner2.has_run_lease("run_recover").await
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spawn_release_run_lease did not release claim asynchronously"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Finished handles are pruned on both try_lock and locked fallback paths.
+        let wait_all_finished = |r: Arc<K8sSandboxPoolRunner>| async move {
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let all_done = {
+                    let guard = r.cleanup_tasks_handle().lock().await;
+                    guard.iter().all(|h| h.is_finished())
+                };
+                if all_done {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "cleanup handle did not finish"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        wait_all_finished(runner2.clone()).await;
+        runner2.spawn_release_run_lease("noop_fast".into());
+        assert_eq!(
+            runner2.pending_cleanup_task_count().await,
+            1,
+            "try_lock path must prune finished cleanup handles"
+        );
+        wait_all_finished(runner2.clone()).await;
+        let prev_id = {
+            let _hold = runner2.cleanup_tasks_handle().lock().await;
+            let id = _hold[0].id();
+            runner2.spawn_release_run_lease("noop_locked".into());
+            id
+        };
+        let locked_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (len, replaced) = {
+                let guard = runner2.cleanup_tasks_handle().lock().await;
+                (guard.len(), guard.iter().any(|h| h.id() != prev_id))
+            };
+            if replaced {
+                assert_eq!(
+                    len, 1,
+                    "locked fallback path must prune finished cleanup handles"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < locked_dl,
+                "locked fallback path did not finish registering handle (len={len})"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            runner2.drain_claim_cleanups(Duration::from_secs(5)).await,
+            1
+        );
+        assert_eq!(
+            runner2.drain_claim_cleanups(Duration::from_secs(5)).await,
+            0
+        );
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 9);
 
         w2_srv.abort();
         worker_srv.abort();

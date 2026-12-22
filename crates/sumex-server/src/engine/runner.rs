@@ -102,7 +102,7 @@ impl RunLeaseScopeGuard {
         }
     }
 
-    async fn release(mut self) {
+    pub(super) async fn release(mut self) {
         if !self.armed {
             return;
         }
