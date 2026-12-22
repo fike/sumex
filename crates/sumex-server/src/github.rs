@@ -10200,6 +10200,7 @@ export default definePipeline({{
         assert!(!sanitized.contains('>'), "{sanitized}");
         assert!(sanitized.contains("\\!["), "{sanitized}");
         assert!(sanitized.contains("&str"), "{sanitized}");
+        assert_eq!(checks::sanitize_untrusted_markdown("bang! ok"), "bang! ok");
 
         // 4. append_diagnostics_markdown / format_diagnostic_bullet neutralize HTML comments, images, and code backticks.
         let mut md = String::new();
@@ -10228,5 +10229,6 @@ export default definePipeline({{
         assert!(escaped.contains("\\[link\\]"), "{escaped}");
         assert!(escaped.contains("!\\[img\\]"), "{escaped}");
         assert_eq!(sticky_comment::unescape_table_cell(&escaped), raw_cell);
+        assert_eq!(sticky_comment::unescape_table_cell(r"\a"), r"\a");
     }
 }

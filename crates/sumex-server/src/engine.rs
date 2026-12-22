@@ -4709,6 +4709,10 @@ export default definePipeline({
         };
         assert!(runner::build_slsa_statement_for_run(&bad_slsa_input, true).is_err());
         assert!(runner::build_slsa_statement_for_run(&bad_slsa_input, false).is_ok());
+        assert!(!runner::strict_slsa_required(false, false));
+        assert!(!runner::strict_slsa_required(false, true));
+        assert!(!runner::strict_slsa_required(true, false));
+        assert!(runner::strict_slsa_required(true, true));
 
         // 3. Fail-closed signing failure logs PROVENANCE_SIGNING_FAILED and redacts cosign stderr secrets.
         let dir = tempfile::tempdir().unwrap();

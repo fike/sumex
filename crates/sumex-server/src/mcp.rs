@@ -161,23 +161,14 @@ pub(super) fn is_loopback_name(host: &str) -> bool {
 
 pub(super) fn extract_host_and_port(raw_host: &str) -> Result<(String, Option<u16>), StatusCode> {
     let trimmed = raw_host.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '\\' | '?' | '#')
-        })
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '@' | '\\' | '?' | '#'))
     {
         return Err(StatusCode::FORBIDDEN);
     }
     let parsed =
         reqwest::Url::parse(&format!("http://{trimmed}")).map_err(|_| StatusCode::FORBIDDEN)?;
-    if parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
     let hostname = parsed
         .host_str()
         .map(|h| {
@@ -212,6 +203,31 @@ pub(super) fn extract_host_and_port(raw_host: &str) -> Result<(String, Option<u1
     Ok((hostname, port))
 }
 
+fn parse_clean_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str().map(|h| {
+        h.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h)
+            .to_ascii_lowercase()
+    })?;
+    Some((
+        parsed.scheme().to_string(),
+        host,
+        parsed.port_or_known_default(),
+    ))
+}
+
 pub(super) fn validate_origin_and_host(
     headers: &HeaderMap,
     cfg: &crate::engine::HttpSecurityConfig,
@@ -236,55 +252,16 @@ pub(super) fn validate_origin_and_host(
     }
 
     if let Some(ov) = headers.get("origin") {
-        let raw_origin = ov.to_str().map_err(|_| StatusCode::FORBIDDEN)?.trim();
-        let parsed = reqwest::Url::parse(raw_origin).map_err(|_| StatusCode::FORBIDDEN)?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.path() != "/"
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let origin_host = parsed
-            .host_str()
-            .map(|h| {
-                h.strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(h)
-                    .to_ascii_lowercase()
-            })
-            .ok_or(StatusCode::FORBIDDEN)?;
-        let origin_port = parsed.port_or_known_default();
+        let raw_origin = ov.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        let (origin_scheme, origin_host, origin_port) =
+            parse_clean_origin(raw_origin).ok_or(StatusCode::FORBIDDEN)?;
         let explicitly_allowed = cfg.allowed_origins.iter().any(|a| {
-            let trimmed = a.trim().trim_end_matches('/');
-            let Ok(allowed_url) = reqwest::Url::parse(trimmed) else {
-                return false;
-            };
-            if !matches!(allowed_url.scheme(), "http" | "https")
-                || !allowed_url.username().is_empty()
-                || allowed_url.password().is_some()
-                || allowed_url.path() != "/"
-                || allowed_url.query().is_some()
-                || allowed_url.fragment().is_some()
-            {
-                return false;
-            }
-            let Some(allowed_host) = allowed_url.host_str().map(|h| {
-                h.strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(h)
-                    .to_ascii_lowercase()
-            }) else {
-                return false;
-            };
-            allowed_url.scheme() == parsed.scheme()
-                && allowed_host.eq_ignore_ascii_case(&origin_host)
-                && allowed_url.port_or_known_default() == origin_port
+            parse_clean_origin(a).is_some_and(|(s, h, p)| {
+                s == origin_scheme && h.eq_ignore_ascii_case(&origin_host) && p == origin_port
+            })
         });
         let req_effective_port =
-            request_port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+            request_port.unwrap_or(if origin_scheme == "https" { 443 } else { 80 });
         let same_origin_or_loopback = origin_port == Some(req_effective_port)
             && (hostname.eq_ignore_ascii_case(&origin_host)
                 || (is_loopback_name(&origin_host) && is_loopback_name(&hostname)));
@@ -2498,6 +2475,9 @@ export default definePipeline({
             "127.0.0.1#frag",
             "127.0.0.1\\x",
             "127.0.0.1 8080",
+            "127.0.0.1\t:8080",
+            "127.0.0.1\x07",
+            "   ",
         ] {
             assert_eq!(
                 extract_host_and_port(bad_host),
@@ -2529,6 +2509,11 @@ export default definePipeline({
             validate_origin_and_host(&h_cross_port, engine.http_security()),
             Ok(())
         );
+        h_cross_port.insert("origin", "http://ci.internal:8080".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_cross_port, engine.http_security()),
+            Err(StatusCode::FORBIDDEN)
+        );
 
         // 4. Explicit allowed_origins checks scheme, host, and effective port strictly.
         let mut h_allow = HeaderMap::new();
@@ -2538,10 +2523,15 @@ export default definePipeline({
             ("https://ui.internal:443", Ok(())),
             ("https://ui.internal/", Ok(())),
             ("http://ui.internal", Err(StatusCode::FORBIDDEN)),
+            ("http://ui.internal:443", Err(StatusCode::FORBIDDEN)),
             ("https://ui.internal:8443", Err(StatusCode::FORBIDDEN)),
             ("https://ui.internal/sub", Err(StatusCode::FORBIDDEN)),
+            ("https://ui.internal?q=1", Err(StatusCode::FORBIDDEN)),
+            ("https://ui.internal#frag", Err(StatusCode::FORBIDDEN)),
             ("https://user@ui.internal", Err(StatusCode::FORBIDDEN)),
+            ("https://:pass@ui.internal", Err(StatusCode::FORBIDDEN)),
             ("ftp://ui.internal", Err(StatusCode::FORBIDDEN)),
+            ("http://127.0.0.1:8080", Err(StatusCode::FORBIDDEN)),
         ] {
             h_allow.insert("origin", origin.parse().unwrap());
             assert_eq!(

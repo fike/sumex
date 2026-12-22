@@ -8886,6 +8886,10 @@ mod issue_112_k8s_token_tests {
             "http://192.168.1.5:50052",
             &allowed
         ));
+        assert!(!registry::worker_endpoint_host_allowed(
+            "http://10.0.0.1:50052",
+            &["10.0.0.0/33".into()]
+        ));
         assert!(registry::worker_endpoint_host_allowed(
             "http://[fd12:3456::1]:50052",
             &allowed
@@ -8893,6 +8897,10 @@ mod issue_112_k8s_token_tests {
         assert!(!registry::worker_endpoint_host_allowed(
             "http://[fe80::1]:50052",
             &allowed
+        ));
+        assert!(!registry::worker_endpoint_host_allowed(
+            "http://[fd00::1]:50052",
+            &["fd00::/129".into()]
         ));
         assert!(!registry::worker_endpoint_host_allowed(
             "http://evil.example:50052",

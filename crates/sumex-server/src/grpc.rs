@@ -1624,7 +1624,8 @@ export default definePipeline({
         );
         let (tx, mut rx) = mpsc::channel(4);
         assert!(emit_cas_log_chunks_for_step(&engine, "r1", "s1", &blob_hash, &tx).await);
-        let ev = rx.recv().await.unwrap().unwrap();
+        drop(tx);
+        let ev = rx.recv().await.expect("expected LogChunk event").unwrap();
         let Some(pb::run_event::Payload::LogChunk(lc)) = ev.payload else {
             panic!("expected LogChunk");
         };

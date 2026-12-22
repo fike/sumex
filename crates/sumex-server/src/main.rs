@@ -727,6 +727,18 @@ fn build_grpc_tls_configs(
     Ok((server_tls, client_tls))
 }
 
+fn should_warn_shared_worker_token(
+    cluster_enabled: bool,
+    worker_auth_token: Option<&str>,
+    auth_token: Option<&str>,
+) -> bool {
+    cluster_enabled && worker_auth_token.is_none() && auth_token.is_some()
+}
+
+fn worker_registry_requires_tls(grpc_tls_enabled: bool, grpc_client_tls_enabled: bool) -> bool {
+    grpc_tls_enabled || grpc_client_tls_enabled
+}
+
 fn should_expose_worker_registry(runner: &RunnerBackend) -> bool {
     matches!(
         runner,
@@ -1168,7 +1180,11 @@ async fn run_server_with_shutdown(
     let eval_client = build_optional_eval_client(&args)?;
 
     let cluster_enabled = should_expose_worker_registry(&args.runner);
-    if cluster_enabled && args.worker_auth_token.is_none() && args.auth_token.is_some() {
+    if should_warn_shared_worker_token(
+        cluster_enabled,
+        args.worker_auth_token.as_deref(),
+        args.auth_token.as_deref(),
+    ) {
         tracing::warn!(
             "WorkerRegistryService is sharing --auth-token with ControlPlane/MCP; set --worker-auth-token / SUMEX_WORKER_AUTH_TOKEN to separate client and worker planes"
         );
@@ -1509,7 +1525,10 @@ async fn run_server_with_shutdown(
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
                 .with_auth_token(effective_worker_token.clone())
-                .with_require_tls(grpc_tls_enabled || grpc_client_tls_enabled)
+                .with_require_tls(worker_registry_requires_tls(
+                    grpc_tls_enabled,
+                    grpc_client_tls_enabled,
+                ))
                 .with_allowed_worker_hosts(args.allowed_worker_hosts.clone()),
         )
         .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
@@ -2868,5 +2887,16 @@ mod tests {
         let scrubbed = vault.redact_str(&format!("wk={worker_tok}"));
         assert!(!scrubbed.contains(&worker_tok));
         assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
+        assert!(should_warn_shared_worker_token(true, None, Some("cl")));
+        assert!(!should_warn_shared_worker_token(false, None, Some("cl")));
+        assert!(!should_warn_shared_worker_token(
+            true,
+            Some("wk"),
+            Some("cl")
+        ));
+        assert!(!should_warn_shared_worker_token(true, None, None));
+        assert!(!worker_registry_requires_tls(false, false));
+        assert!(worker_registry_requires_tls(true, false));
+        assert!(worker_registry_requires_tls(false, true));
     }
 }

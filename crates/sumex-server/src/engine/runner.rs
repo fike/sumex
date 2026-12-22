@@ -159,6 +159,10 @@ pub(crate) fn collect_effective_run_stages(
     stages
 }
 
+pub(crate) fn strict_slsa_required(fail_closed: bool, will_sign: bool) -> bool {
+    fail_closed && will_sign
+}
+
 pub(crate) fn build_slsa_statement_for_run(
     input: &SlsaProvenanceInput<'_>,
     fail_closed: bool,
@@ -2328,7 +2332,7 @@ impl SumexEngine {
         );
         let slsa = build_slsa_statement_for_run(
             &slsa_input,
-            self.provenance_signing.fail_closed && will_sign,
+            strict_slsa_required(self.provenance_signing.fail_closed, will_sign),
         )
         .map_err(|err| anyhow::anyhow!("{}", self.redact_str(&format!("{err:#}"))))?;
         let slsa_bytes = serde_json::to_vec(&slsa)?;

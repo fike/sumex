@@ -984,6 +984,13 @@ fn validate_worker_listener_auth(
     Ok(())
 }
 
+fn should_require_allowed_control_plane(
+    listen_ip: std::net::IpAddr,
+    allow_unauthenticated: bool,
+) -> bool {
+    !listen_ip.is_loopback() && !allow_unauthenticated
+}
+
 fn validate_worker_control_plane_allowlist(
     listen_addr: SocketAddr,
     control_plane_url: Option<&str>,
@@ -1274,9 +1281,10 @@ async fn run_worker_with_shutdown(
         )
         .with_auth_token(effective_auth_token.clone())
         .with_grpc_tls(grpc_client_tls.clone())
-        .with_require_allowed_control_plane(
-            !args.listen_addr.ip().is_loopback() && !args.allow_unauthenticated,
-        )
+        .with_require_allowed_control_plane(should_require_allowed_control_plane(
+            args.listen_addr.ip(),
+            args.allow_unauthenticated,
+        ))
         .with_allowed_control_plane_endpoints(&allowed_cp_urls)?,
     );
 
@@ -2473,5 +2481,15 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(should_require_allowed_control_plane(
+            non_loopback.ip(),
+            false
+        ));
+        assert!(!should_require_allowed_control_plane(
+            non_loopback.ip(),
+            true
+        ));
+        assert!(!should_require_allowed_control_plane(loopback.ip(), false));
+        assert!(!should_require_allowed_control_plane(loopback.ip(), true));
     }
 }
