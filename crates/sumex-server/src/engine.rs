@@ -3915,4 +3915,285 @@ export default definePipeline({
         assert_eq!(r3.state, "PASSED");
         assert_eq!(r3.steps[0].cache_hit, "NONE");
     }
+
+    #[tokio::test]
+    async fn issue_245_run_lease_scope_guard_releases_on_pass_fail_and_drop() {
+        use axum::Router;
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct St {
+            worker_ip: String,
+            creates: Arc<AtomicUsize>,
+            deletes: Arc<AtomicUsize>,
+            claims: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+        }
+        async fn create_c(
+            axum::extract::State(st): axum::extract::State<St>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> (StatusCode, axum::Json<serde_json::Value>) {
+            let name = body
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let idx = st.creates.fetch_add(1, Ordering::SeqCst) + 1;
+            let sb = format!("sb-{idx}");
+            st.claims.lock().await.insert(name.clone(), sb.clone());
+            (
+                StatusCode::CREATED,
+                axum::Json(serde_json::json!({
+                    "metadata": { "name": name },
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": sb, "podIPs": [st.worker_ip] }
+                    }
+                })),
+            )
+        }
+        async fn get_c(
+            axum::extract::State(st): axum::extract::State<St>,
+            AxumPath(name): AxumPath<String>,
+        ) -> (StatusCode, axum::Json<serde_json::Value>) {
+            if let Some(sb) = st.claims.lock().await.get(&name).cloned() {
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "metadata": { "name": name },
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": sb, "podIPs": [st.worker_ip] }
+                        }
+                    })),
+                )
+            } else {
+                (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({})))
+            }
+        }
+        async fn del_c(
+            axum::extract::State(st): axum::extract::State<St>,
+            AxumPath(name): AxumPath<String>,
+        ) -> StatusCode {
+            st.deletes.fetch_add(1, Ordering::SeqCst);
+            st.claims.lock().await.remove(&name);
+            StatusCode::OK
+        }
+        struct MockW {
+            fail_step: Arc<AtomicBool>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for MockW {
+            async fn ping(
+                &self,
+                _r: tonic::Request<pb::WorkerPingRequest>,
+            ) -> std::result::Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(pb::WorkerPingResponse {
+                    worker_id: "w".into(),
+                    backend: "local_isolated".into(),
+                    kernel_release: "6.12".into(),
+                    ready: true,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                _r: tonic::Request<pb::ExecuteRemoteStepRequest>,
+            ) -> std::result::Result<tonic::Response<pb::ExecuteRemoteStepResponse>, tonic::Status>
+            {
+                let rc = i32::from(self.fail_step.load(Ordering::SeqCst));
+                Ok(tonic::Response::new(pb::ExecuteRemoteStepResponse {
+                    exit_code: rc,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "remote:local_isolated".into(),
+                    worker_id: "w".into(),
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    output_files: vec![],
+                    output_blobs: vec![],
+                }))
+            }
+        }
+
+        let fail_step = Arc::new(AtomicBool::new(false));
+        let wl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wport = wl.local_addr().unwrap().port();
+        let fs_srv = fail_step.clone();
+        let wsrv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(MockW {
+                        fail_step: fs_srv,
+                    }),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(wl))
+                .await
+                .unwrap();
+        });
+        let st = St {
+            worker_ip: "127.0.0.1".into(),
+            creates: Arc::new(AtomicUsize::new(0)),
+            deletes: Arc::new(AtomicUsize::new(0)),
+            claims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(create_c),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(get_c).delete(del_c),
+            )
+            .with_state(st.clone());
+        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kurl = format!("http://{}", kl.local_addr().unwrap());
+        let ksrv = tokio::spawn(async move {
+            axum::serve(kl, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let registry = Arc::new(crate::cluster::WorkerRegistry::new(cas.clone(), 30_000));
+        let pool_b = Arc::new(
+            crate::cluster::K8sSandboxPoolRunner::new(
+                crate::cluster::K8sSandboxConfig {
+                    api_url: kurl,
+                    namespace: "ns".into(),
+                    warm_pool: "kata-pool".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: wport,
+                    control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                    claim_timeout: std::time::Duration::from_secs(5),
+                    worker_auth_token: None,
+                },
+                registry,
+            )
+            .unwrap()
+            .with_max_concurrent_claims(1),
+        );
+        fn run_git(cwd: &std::path::Path, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["config", "user.email", "t@example.com"]);
+        run_git(&repo, &["config", "user.name", "t"]);
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "p",
+  steps: [
+    step("a", { command: ["true"], cache_policy: "disabled" }),
+    step("b", { depends_on: ["a"], command: ["true"], cache_policy: "disabled" })
+  ]
+});"#;
+        std::fs::create_dir_all(repo.join(".sumex")).unwrap();
+        std::fs::write(repo.join(".sumex/pipeline.ts"), pipeline).unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        let engine = SumexEngine::new(
+            cas,
+            pool_b.clone(),
+            Some(repo.clone()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        )
+        .with_k8s_pool_b(pool_b.clone());
+
+        let sub = PatchSubmission {
+            repo_id: repo.to_string_lossy().into_owned(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: AuditActor {
+                kind: "HUMAN".into(),
+                identity: "u1".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![Stage::PrePr],
+            speculative_queue: false,
+            preapplied_diff: true,
+        };
+
+        // Pass run: 2 sequential steps share 1 claim and guard releases it after run.
+        let r_pass = engine.execute_patch(sub.clone()).await.unwrap();
+        assert_eq!(r_pass.state, "PASSED");
+        assert_eq!(st.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(st.deletes.load(Ordering::SeqCst), 1);
+
+        // Failing run: guard still releases claim cleanly.
+        fail_step.store(true, Ordering::SeqCst);
+        let r_fail = engine.execute_patch(sub).await.unwrap();
+        assert_eq!(r_fail.state, "FAILED");
+        assert_eq!(st.creates.load(Ordering::SeqCst), 2);
+        assert_eq!(st.deletes.load(Ordering::SeqCst), 2);
+
+        // Dropped RunLeaseScopeGuard triggers async lease cleanup tracked in cleanup_tasks.
+        fail_step.store(false, Ordering::SeqCst);
+        let step_only = sumex_core::StepSpec {
+            id: "s-drop".into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+        let drop_ctx = sumex_runner::StepDispatchContext {
+            run_id: Some("run_drop_guard".into()),
+            repo_id: repo.to_string_lossy().into_owned(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+        pool_b
+            .execute_step_with_context(&repo, &step_only, &drop_ctx)
+            .await
+            .unwrap();
+        assert_eq!(st.creates.load(Ordering::SeqCst), 3);
+        assert_eq!(st.deletes.load(Ordering::SeqCst), 2);
+        {
+            let _guard = runner::RunLeaseScopeGuard::new(Some(pool_b.clone()), "run_drop_guard");
+        }
+        pool_b
+            .drain_claim_cleanups(std::time::Duration::from_secs(5))
+            .await;
+        assert_eq!(st.deletes.load(Ordering::SeqCst), 3);
+
+        wsrv.abort();
+        ksrv.abort();
+    }
 }

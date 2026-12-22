@@ -215,11 +215,13 @@ pub struct MetricsRegistry {
     pub agent_convergence_loops: FixedHistogram,
     pub queue_wait_ms: FixedHistogram,
     pub pool_b_claim_ready_ms: FixedHistogram,
+    pool_b_lease_reuses_total: AtomicU64,
     pool_b_claim_errors: Mutex<BTreeMap<String, u64>>,
     runner_errors: Mutex<BTreeMap<(String, String), u64>>,
     otel_steps_executed_total: Counter<u64>,
     otel_queue_wait_ms: Histogram<f64>,
     otel_pool_b_claim_ready_ms: Histogram<f64>,
+    otel_pool_b_lease_reuses_total: Counter<u64>,
     otel_pool_b_claim_errors: Counter<u64>,
     otel_runner_errors: Counter<u64>,
 }
@@ -245,6 +247,10 @@ impl MetricsRegistry {
             .f64_histogram("sumex.pool_b.claim_ready_ms")
             .with_description("Latency until Pool B SandboxClaim becomes Ready with podIP (ms)")
             .build();
+        let otel_pool_b_lease_reuses_total = meter
+            .u64_counter("sumex.pool_b.lease_reuses_total")
+            .with_description("Total steps reusing an active run-scoped Pool B SandboxClaim lease")
+            .build();
         let otel_pool_b_claim_errors = meter
             .u64_counter("sumex.pool_b.claim_errors_total")
             .with_description("Total Pool B SandboxClaim failures partitioned by reason")
@@ -269,11 +275,13 @@ impl MetricsRegistry {
             agent_convergence_loops: FixedHistogram::new(CONVERGENCE_LOOPS_BOUNDS),
             queue_wait_ms: FixedHistogram::new(QUEUE_WAIT_MS_BOUNDS),
             pool_b_claim_ready_ms: FixedHistogram::new(POOL_B_CLAIM_READY_MS_BOUNDS),
+            pool_b_lease_reuses_total: AtomicU64::new(0),
             pool_b_claim_errors: Mutex::new(BTreeMap::new()),
             runner_errors: Mutex::new(BTreeMap::new()),
             otel_steps_executed_total,
             otel_queue_wait_ms,
             otel_pool_b_claim_ready_ms,
+            otel_pool_b_lease_reuses_total,
             otel_pool_b_claim_errors,
             otel_runner_errors,
         }
@@ -373,6 +381,12 @@ impl MetricsRegistry {
         let v = ready_ms as f64;
         self.pool_b_claim_ready_ms.observe(v);
         self.otel_pool_b_claim_ready_ms.record(v, &[]);
+    }
+
+    pub fn record_pool_b_lease_reuse(&self) {
+        self.pool_b_lease_reuses_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.otel_pool_b_lease_reuses_total.add(1, &[]);
     }
 
     pub fn record_pool_b_claim_error(&self, reason: &str) {
@@ -944,6 +958,14 @@ impl MetricsRegistry {
             "Whether the Pool B availability circuit breaker is currently open (1) or closed (0).",
             breaker_open,
         );
+        let lease_reuses = self.pool_b_lease_reuses_total.load(Ordering::Relaxed);
+        writeln!(
+            out,
+            "# HELP sumex_pool_b_lease_reuses_total Total steps reusing an active run-scoped Pool B SandboxClaim lease."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_pool_b_lease_reuses_total counter").ok();
+        writeln!(out, "sumex_pool_b_lease_reuses_total {lease_reuses}").ok();
 
         let pool_b_errs = self
             .pool_b_claim_errors

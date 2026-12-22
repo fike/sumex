@@ -83,6 +83,48 @@ struct TerminalRunInput<'a> {
     best_effort: bool,
 }
 
+pub(super) struct RunLeaseScopeGuard {
+    pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
+    run_id: String,
+    armed: bool,
+}
+
+impl RunLeaseScopeGuard {
+    pub(super) fn new(
+        pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
+        run_id: &str,
+    ) -> Self {
+        let armed = pool_b.is_some();
+        Self {
+            pool_b,
+            run_id: run_id.to_string(),
+            armed,
+        }
+    }
+
+    async fn release(mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(pool_b) = self.pool_b.take() {
+            pool_b.release_run_lease(&self.run_id).await;
+        }
+    }
+}
+
+impl Drop for RunLeaseScopeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(pool_b) = self.pool_b.take() {
+            pool_b.spawn_release_run_lease(std::mem::take(&mut self.run_id));
+        }
+    }
+}
+
 struct DagRunInput<'a> {
     run_id: &'a str,
     tx: &'a broadcast::Sender<pb::RunEvent>,
@@ -1255,6 +1297,16 @@ impl SumexEngine {
     }
 
     async fn run_dag_and_evals(
+        &self,
+        input: DagRunInput<'_>,
+    ) -> std::result::Result<DagExecutionOutcome, WaveFailure> {
+        let lease_guard = RunLeaseScopeGuard::new(self.k8s_pool_b.clone(), input.run_id);
+        let res = self.run_dag_and_evals_inner(input).await;
+        lease_guard.release().await;
+        res
+    }
+
+    async fn run_dag_and_evals_inner(
         &self,
         input: DagRunInput<'_>,
     ) -> std::result::Result<DagExecutionOutcome, WaveFailure> {

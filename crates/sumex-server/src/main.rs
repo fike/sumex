@@ -438,6 +438,15 @@ struct Args {
     )]
     k8s_circuit_breaker_backoff_secs: u64,
 
+    /// Reuse one ephemeral Pool B SandboxClaim per run_id for serialized steps (Stage::Release and IsolationTier::EphemeralVm always use 1 VM per step)
+    #[arg(
+        long,
+        env = "SUMEX_K8S_RUN_SCOPED_LEASES",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    k8s_run_scoped_leases: bool,
+
     /// Optional per-group concurrency caps formatted as `GROUP=LIMIT` (repeatable or comma-separated)
     #[arg(
         long = "concurrency-group-limit",
@@ -734,7 +743,8 @@ fn build_optional_k8s_runner_with_tls(
         args.k8s_circuit_breaker_threshold,
         Duration::from_secs(args.k8s_circuit_breaker_backoff_secs),
         Duration::from_secs(sumex_server::cluster::DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS),
-    );
+    )
+    .with_run_scoped_leases(args.k8s_run_scoped_leases);
     if let Some(rx) = shutdown_rx {
         k8s_runner = k8s_runner.with_shutdown(rx);
     }

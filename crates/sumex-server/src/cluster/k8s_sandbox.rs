@@ -2,9 +2,9 @@
 
 use super::endpoint::{
     DEFAULT_EXECUTE_RPC_OVERHEAD, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_GRPC_MESSAGE_BYTES,
-    compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls, format_grpc_endpoint,
-    format_remote_step_rpc_error, validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip,
-    with_bearer_auth,
+    PING_RPC_TIMEOUT, compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls,
+    format_grpc_endpoint, format_remote_step_rpc_error, validate_k8s_api_url,
+    validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
 use super::manifest::{build_workspace_manifest, encode_step_diff_for_rpc, write_back_outputs};
 use super::registry::WorkerRegistry;
@@ -12,12 +12,13 @@ use crate::engine::pb;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use sumex_core::StepSpec;
 use sumex_core::cas::unix_now_ms;
+use sumex_core::{IsolationTier, Stage, StepSpec};
 use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::transport::{Channel, ClientTlsConfig};
@@ -536,7 +537,7 @@ impl PoolBCircuitBreaker {
     }
 }
 
-struct ClaimsInFlightGuard(Arc<AtomicU64>);
+pub(super) struct ClaimsInFlightGuard(Arc<AtomicU64>);
 
 impl ClaimsInFlightGuard {
     fn enter(counter: Arc<AtomicU64>) -> Self {
@@ -551,7 +552,52 @@ impl Drop for ClaimsInFlightGuard {
     }
 }
 
-/// Claims an ephemeral hardware-isolated Pod (`SandboxClaim`) per step and deletes it right after.
+const LEASE_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) struct ActiveRunClaim {
+    pub(super) sandbox_name: String,
+    pub(super) pod_ip: String,
+    pub(super) _in_flight_guard: ClaimsInFlightGuard,
+    pub(super) guard: SandboxClaimGuard,
+}
+
+#[derive(Default)]
+pub(super) struct RunLeaseInner {
+    pub(super) released: bool,
+    pub(super) active: Option<ActiveRunClaim>,
+}
+
+#[derive(Default)]
+pub(super) struct RunSandboxLease {
+    pub(super) state: tokio::sync::Mutex<RunLeaseInner>,
+}
+
+pub(super) struct RemoteStepRpcArgs<'a> {
+    pub(super) sandbox_name: &'a str,
+    pub(super) workspace_root: &'a Path,
+    pub(super) step: &'a StepSpec,
+    pub(super) ctx: &'a StepDispatchContext,
+    pub(super) files: Vec<pb::WorkspaceFileEntry>,
+    pub(super) ws_token: String,
+    pub(super) vm_boot_ms: u64,
+    pub(super) execute_timeout: Duration,
+}
+
+pub(super) fn step_allows_run_scoped_lease(
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+    enabled: bool,
+) -> bool {
+    enabled
+        && ctx
+            .run_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && step.stage != Stage::Release
+        && step.isolation != IsolationTier::EphemeralVm
+}
+
+/// Claims hardware-isolated Pods (`SandboxClaim`), optionally reusing one ephemeral VM per `run_id`.
 pub struct K8sSandboxPoolRunner {
     pub(super) client: reqwest::Client,
     pub(super) cfg: K8sSandboxConfig,
@@ -569,6 +615,8 @@ pub struct K8sSandboxPoolRunner {
     pub(super) circuit_breaker: Arc<PoolBCircuitBreaker>,
     pub(super) metrics: RwLock<Option<Arc<crate::metrics::MetricsRegistry>>>,
     pub(super) shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    pub(super) run_scoped_leases_enabled: bool,
+    pub(super) run_leases: Arc<tokio::sync::Mutex<HashMap<String, Arc<RunSandboxLease>>>>,
 }
 
 impl K8sSandboxPoolRunner {
@@ -613,7 +661,77 @@ impl K8sSandboxPoolRunner {
             )),
             metrics: RwLock::new(None),
             shutdown_rx: None,
+            run_scoped_leases_enabled: true,
+            run_leases: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn with_run_scoped_leases(mut self, enabled: bool) -> Self {
+        self.run_scoped_leases_enabled = enabled;
+        self
+    }
+
+    pub(super) fn record_lease_reuse(&self) {
+        if let Some(m) = self
+            .metrics
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            m.record_pool_b_lease_reuse();
+        }
+    }
+
+    pub(super) async fn has_run_lease(&self, run_id: &str) -> bool {
+        self.run_leases.lock().await.contains_key(run_id)
+    }
+
+    /// Releases and deletes any active run-scoped Pool B `SandboxClaim` held for `run_id`.
+    pub async fn release_run_lease(&self, run_id: &str) {
+        let lease = {
+            let mut map = self.run_leases.lock().await;
+            map.remove(run_id)
+        };
+        if let Some(lease) = lease {
+            let active = {
+                let mut inner = lease.state.lock().await;
+                inner.released = true;
+                inner.active.take()
+            };
+            if let Some(active) = active {
+                active.guard.cleanup().await;
+                drop(active._in_flight_guard);
+            }
+        }
+    }
+
+    /// Spawns asynchronous release of a run-scoped Pool B lease and registers it with `cleanup_tasks`.
+    pub fn spawn_release_run_lease(self: &Arc<Self>, run_id: String) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let pool_b = Arc::clone(self);
+                let tasks = self.cleanup_tasks.clone();
+                let join = handle.spawn(async move {
+                    pool_b.release_run_lease(&run_id).await;
+                });
+                if let Ok(mut list) = tasks.try_lock() {
+                    list.retain(|h| !h.is_finished());
+                    list.push(join);
+                } else {
+                    handle.spawn(async move {
+                        let mut list = tasks.lock().await;
+                        list.retain(|h| !h.is_finished());
+                        list.push(join);
+                    });
+                }
+            }
+            Err(_) => {
+                warn!(
+                    run_id = %run_id,
+                    "RunLeaseScopeGuard dropped outside active Tokio runtime; skipping async lease cleanup"
+                );
+            }
+        }
     }
 
     pub fn attach_metrics(&self, metrics: Arc<crate::metrics::MetricsRegistry>) {
@@ -721,8 +839,23 @@ impl K8sSandboxPoolRunner {
         self
     }
 
-    /// Awaits all pending `Drop`-spawned `SandboxClaim` DELETE tasks up to `timeout`.
+    /// Releases all active run-scoped leases and awaits pending `Drop`-spawned `SandboxClaim` DELETE tasks up to `timeout`.
     pub async fn drain_claim_cleanups(&self, timeout: Duration) -> usize {
+        let leased: Vec<Arc<RunSandboxLease>> = {
+            let mut map = self.run_leases.lock().await;
+            map.drain().map(|(_, lease)| lease).collect()
+        };
+        for lease in leased {
+            let active = {
+                let mut inner = lease.state.lock().await;
+                inner.released = true;
+                inner.active.take()
+            };
+            if let Some(active) = active {
+                active.guard.cleanup().await;
+                drop(active._in_flight_guard);
+            }
+        }
         let handles: Vec<tokio::task::JoinHandle<()>> = {
             let mut list = self.cleanup_tasks.lock().await;
             std::mem::take(&mut *list)
@@ -1204,6 +1337,292 @@ impl K8sSandboxPoolRunner {
             "connect ephemeral Kata pod worker {endpoint}: {last_err}"
         )))
     }
+
+    pub(super) async fn probe_leased_worker(
+        &self,
+        pod_ip: &str,
+        execute_timeout: Duration,
+    ) -> Option<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>> {
+        let parsed_ip = validate_pod_ip(pod_ip).ok()?;
+        let endpoint = format_grpc_endpoint(
+            &parsed_ip.to_string(),
+            self.cfg.worker_port,
+            self.grpc_client_tls.is_some(),
+        );
+        let ch = configure_grpc_endpoint_with_tls(
+            &endpoint,
+            execute_timeout,
+            self.grpc_client_tls.as_ref(),
+        )
+        .ok()?
+        .connect_timeout(LEASE_PROBE_CONNECT_TIMEOUT)
+        .connect()
+        .await
+        .ok()?;
+        let mut client = pb::worker_node_service_client::WorkerNodeServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let mut ping_req = with_bearer_auth(
+            pb::WorkerPingRequest {},
+            self.cfg.worker_auth_token.as_deref(),
+        )
+        .ok()?;
+        ping_req.set_timeout(PING_RPC_TIMEOUT.min(LEASE_PROBE_CONNECT_TIMEOUT));
+        let ping_resp = client.ping(ping_req).await.ok()?;
+        ping_resp.get_ref().ready.then_some(client)
+    }
+
+    pub(super) async fn acquire_new_active_claim(
+        &self,
+    ) -> Result<(ActiveRunClaim, u64), RunnerError> {
+        if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now()) {
+            self.record_claim_error("circuit_open");
+            return Err(RunnerError::Remote(format!(
+                "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
+                remaining.as_millis()
+            )));
+        }
+        let claim_permit = self.acquire_claim_permit().await?;
+        let claim_name = format!(
+            "sumex-claim-{}",
+            Ulid::generate().to_string().to_lowercase()
+        );
+        let t_boot = Instant::now();
+        let in_flight_guard = ClaimsInFlightGuard::enter(self.claims_in_flight.clone());
+        let mut claim_guard = SandboxClaimGuard::new(
+            self.client.clone(),
+            self.claim_item_url(&claim_name),
+            self.tokens.clone(),
+            claim_name.clone(),
+        )
+        .with_cleanup_tasks(self.cleanup_tasks.clone())
+        .with_permit(claim_permit);
+        if let Err(err) = self
+            .create_claim_guarded(&claim_name, &mut claim_guard)
+            .await
+        {
+            self.circuit_breaker.record_failure(Instant::now());
+            self.record_claim_error("api_error");
+            if claim_guard.armed {
+                claim_guard.cleanup().await;
+            }
+            return Err(err);
+        }
+        let (sandbox_name, pod_ip) = match self.wait_for_claim_pod_ip(&claim_name).await {
+            Ok(pair) => {
+                self.circuit_breaker.record_success();
+                pair
+            }
+            Err(err) => {
+                self.circuit_breaker.record_failure(Instant::now());
+                let msg = err.to_string();
+                let reason = if msg.contains("unreconciled") {
+                    "unreconciled"
+                } else if msg.contains("did not become Ready") {
+                    "timeout"
+                } else {
+                    "api_error"
+                };
+                self.record_claim_error(reason);
+                claim_guard.cleanup().await;
+                return Err(err);
+            }
+        };
+        let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
+        self.record_claim_ready_ms(vm_boot_ms);
+        Ok((
+            ActiveRunClaim {
+                sandbox_name,
+                pod_ip,
+                _in_flight_guard: in_flight_guard,
+                guard: claim_guard,
+            },
+            vm_boot_ms,
+        ))
+    }
+
+    pub(super) async fn execute_rpc_on_client(
+        &self,
+        mut client: pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
+        args: RemoteStepRpcArgs<'_>,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let RemoteStepRpcArgs {
+            sandbox_name,
+            workspace_root,
+            step,
+            ctx,
+            files,
+            ws_token,
+            vm_boot_ms,
+            execute_timeout,
+        } = args;
+        let step_json = serde_json::to_string(step)
+            .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
+        let (unified_diff, has_unified_diff) = encode_step_diff_for_rpc(step, ctx)?;
+        let req_run_id = ctx
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| ws_token.clone());
+        let mut rpc_req = with_bearer_auth(
+            pb::ExecuteRemoteStepRequest {
+                run_id: req_run_id,
+                workspace_token: ws_token,
+                control_plane_endpoint: self.cfg.control_plane_advertise_url.clone(),
+                files,
+                step_spec_json: step_json,
+                unified_diff,
+                has_unified_diff,
+                repo_id: ctx.repo_id.clone(),
+            },
+            self.cfg.worker_auth_token.as_deref(),
+        )
+        .map_err(|e| RunnerError::Remote(e.to_string()))?;
+        rpc_req.set_timeout(execute_timeout);
+        let resp = client
+            .execute_remote_step(rpc_req)
+            .await
+            .map_err(|e| {
+                format_remote_step_rpc_error(
+                    "pool_b",
+                    sandbox_name,
+                    &step.id,
+                    step.resources.timeout_ms,
+                    execute_timeout,
+                    &e,
+                )
+            })?
+            .into_inner();
+
+        write_back_outputs(
+            workspace_root,
+            step,
+            resp.exit_code,
+            &resp.output_files,
+            &resp.output_blobs,
+        )?;
+
+        let worker_label = if resp.worker_id.is_empty() {
+            sandbox_name.to_string()
+        } else {
+            resp.worker_id
+        };
+
+        Ok(StepExecutionOutput {
+            exit_code: resp.exit_code,
+            stdout: resp.stdout,
+            stderr: resp.stderr,
+            duration_ms: resp.duration_ms,
+            vm_boot_ms,
+            runner_backend: self.backend_name().to_string(),
+            worker_id: Some(worker_label),
+            l1_cache_hits: resp.l1_cache_hits,
+            blobs_fetched: resp.blobs_fetched,
+        })
+    }
+
+    pub(super) async fn execute_with_run_lease(
+        &self,
+        run_id: &str,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+        files: Vec<pb::WorkspaceFileEntry>,
+        ws_token: String,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let lease = {
+            let mut map = self.run_leases.lock().await;
+            map.entry(run_id.to_string())
+                .or_insert_with(|| Arc::new(RunSandboxLease::default()))
+                .clone()
+        };
+        let execute_timeout =
+            compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
+
+        let mut inner = lease.state.lock().await;
+        if inner.released {
+            return Err(RunnerError::Remote(format!(
+                "Pool B run-scoped lease for run '{run_id}' was already released"
+            )));
+        }
+        let (active, client, vm_boot_ms) = if let Some(existing) = inner.active.take() {
+            if let Some(reused_client) = self
+                .probe_leased_worker(&existing.pod_ip, execute_timeout)
+                .await
+            {
+                self.record_lease_reuse();
+                (existing, reused_client, 0)
+            } else {
+                existing.guard.cleanup().await;
+                drop(existing._in_flight_guard);
+                let (fresh, boot_ms) = self.acquire_new_active_claim().await?;
+                let c = match self
+                    .connect_ephemeral_worker(&fresh.pod_ip, execute_timeout)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.circuit_breaker.record_failure(Instant::now());
+                        self.record_claim_error("api_error");
+                        fresh.guard.cleanup().await;
+                        drop(fresh._in_flight_guard);
+                        return Err(err);
+                    }
+                };
+                (fresh, c, boot_ms)
+            }
+        } else {
+            let (fresh, boot_ms) = self.acquire_new_active_claim().await?;
+            let c = match self
+                .connect_ephemeral_worker(&fresh.pod_ip, execute_timeout)
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    self.circuit_breaker.record_failure(Instant::now());
+                    self.record_claim_error("api_error");
+                    fresh.guard.cleanup().await;
+                    drop(fresh._in_flight_guard);
+                    return Err(err);
+                }
+            };
+            (fresh, c, boot_ms)
+        };
+
+        let exec_res = self
+            .execute_rpc_on_client(
+                client,
+                RemoteStepRpcArgs {
+                    sandbox_name: &active.sandbox_name,
+                    workspace_root,
+                    step,
+                    ctx,
+                    files,
+                    ws_token,
+                    vm_boot_ms,
+                    execute_timeout,
+                },
+            )
+            .await;
+        match exec_res {
+            Ok(out) if !inner.released => {
+                inner.active = Some(active);
+                Ok(out)
+            }
+            Ok(out) => {
+                active.guard.cleanup().await;
+                drop(active._in_flight_guard);
+                Ok(out)
+            }
+            Err(err) => {
+                active.guard.cleanup().await;
+                drop(active._in_flight_guard);
+                Err(err)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -1227,6 +1646,26 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        if step_allows_run_scoped_lease(step, ctx, self.run_scoped_leases_enabled)
+            && let Some(rid) = ctx
+                .run_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
+            let ws_token = format!("ws_{}", Ulid::generate());
+            let _ws_guard = self.registry.register_workspace_confined(
+                ws_token.clone(),
+                workspace_root,
+                by_hash,
+            );
+            return self
+                .execute_with_run_lease(rid, workspace_root, step, ctx, files, ws_token)
+                .await;
+        }
+
+        // Fail fast when circuit breaker is open before doing manifest work on the strict path.
         if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now()) {
             self.record_claim_error("circuit_open");
             return Err(RunnerError::Remote(format!(
@@ -1234,146 +1673,60 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 remaining.as_millis()
             )));
         }
-        let claim_permit = self.acquire_claim_permit().await?;
+
+        // Prevent self-deadlock when max_concurrent_claims == 1 and a strict per-step
+        // isolation step (Stage::Release / IsolationTier::EphemeralVm) executes in the
+        // same run after a run-scoped leased step.
+        if self.claim_semaphore.available_permits() == 0
+            && let Some(rid) = ctx
+                .run_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && self.has_run_lease(rid).await
+        {
+            self.release_run_lease(rid).await;
+        }
+
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard =
             self.registry
                 .register_workspace_confined(ws_token.clone(), workspace_root, by_hash);
 
-        let claim_name = format!(
-            "sumex-claim-{}",
-            Ulid::generate().to_string().to_lowercase()
-        );
-        let t_boot = Instant::now();
-        let _in_flight_guard = ClaimsInFlightGuard::enter(self.claims_in_flight.clone());
-        let mut claim_guard = SandboxClaimGuard::new(
-            self.client.clone(),
-            self.claim_item_url(&claim_name),
-            self.tokens.clone(),
-            claim_name.clone(),
-        )
-        .with_cleanup_tasks(self.cleanup_tasks.clone())
-        .with_permit(claim_permit);
-        if let Err(err) = self
-            .create_claim_guarded(&claim_name, &mut claim_guard)
+        let execute_timeout =
+            compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
+        let (active, vm_boot_ms) = self.acquire_new_active_claim().await?;
+        let client = match self
+            .connect_ephemeral_worker(&active.pod_ip, execute_timeout)
             .await
         {
-            self.circuit_breaker.record_failure(Instant::now());
-            self.record_claim_error("api_error");
-            if !claim_guard.armed {
+            Ok(c) => c,
+            Err(err) => {
+                self.circuit_breaker.record_failure(Instant::now());
+                self.record_claim_error("api_error");
+                active.guard.cleanup().await;
+                drop(active._in_flight_guard);
                 return Err(err);
             }
-            claim_guard.cleanup().await;
-            return Err(err);
-        }
-
-        let exec_res = async {
-            let (sandbox_name, pod_ip) = match self.wait_for_claim_pod_ip(&claim_name).await {
-                Ok(pair) => {
-                    self.circuit_breaker.record_success();
-                    pair
-                }
-                Err(err) => {
-                    self.circuit_breaker.record_failure(Instant::now());
-                    let msg = err.to_string();
-                    let reason = if msg.contains("unreconciled") {
-                        "unreconciled"
-                    } else if msg.contains("did not become Ready") {
-                        "timeout"
-                    } else {
-                        "api_error"
-                    };
-                    self.record_claim_error(reason);
-                    return Err(err);
-                }
-            };
-            let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
-            self.record_claim_ready_ms(vm_boot_ms);
-
-            let step_json = serde_json::to_string(step)
-                .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
-
-            let execute_timeout =
-                compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
-            let mut client = match self
-                .connect_ephemeral_worker(&pod_ip, execute_timeout)
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    self.circuit_breaker.record_failure(Instant::now());
-                    self.record_claim_error("api_error");
-                    return Err(err);
-                }
-            };
-            let (unified_diff, has_unified_diff) = encode_step_diff_for_rpc(step, ctx)?;
-            let req_run_id = ctx
-                .run_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| ws_token.clone());
-            let mut rpc_req = with_bearer_auth(
-                pb::ExecuteRemoteStepRequest {
-                    run_id: req_run_id,
-                    workspace_token: ws_token,
-                    control_plane_endpoint: self.cfg.control_plane_advertise_url.clone(),
+        };
+        let exec_res = self
+            .execute_rpc_on_client(
+                client,
+                RemoteStepRpcArgs {
+                    sandbox_name: &active.sandbox_name,
+                    workspace_root,
+                    step,
+                    ctx,
                     files,
-                    step_spec_json: step_json,
-                    unified_diff,
-                    has_unified_diff,
-                    repo_id: ctx.repo_id.clone(),
+                    ws_token,
+                    vm_boot_ms,
+                    execute_timeout,
                 },
-                self.cfg.worker_auth_token.as_deref(),
             )
-            .map_err(|e| RunnerError::Remote(e.to_string()))?;
-            rpc_req.set_timeout(execute_timeout);
-            let resp = client
-                .execute_remote_step(rpc_req)
-                .await
-                .map_err(|e| {
-                    format_remote_step_rpc_error(
-                        "pool_b",
-                        &sandbox_name,
-                        &step.id,
-                        step.resources.timeout_ms,
-                        execute_timeout,
-                        &e,
-                    )
-                })?
-                .into_inner();
-
-            write_back_outputs(
-                workspace_root,
-                step,
-                resp.exit_code,
-                &resp.output_files,
-                &resp.output_blobs,
-            )?;
-
-            let worker_label = if resp.worker_id.is_empty() {
-                sandbox_name
-            } else {
-                resp.worker_id
-            };
-
-            Ok::<StepExecutionOutput, RunnerError>(StepExecutionOutput {
-                exit_code: resp.exit_code,
-                stdout: resp.stdout,
-                stderr: resp.stderr,
-                duration_ms: resp.duration_ms,
-                vm_boot_ms,
-                runner_backend: self.backend_name().to_string(),
-                worker_id: Some(worker_label),
-                l1_cache_hits: resp.l1_cache_hits,
-                blobs_fetched: resp.blobs_fetched,
-            })
-        }
-        .await;
-
-        claim_guard.cleanup().await;
+            .await;
+        active.guard.cleanup().await;
+        drop(active._in_flight_guard);
         exec_res
     }
 }
