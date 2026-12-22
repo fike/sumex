@@ -844,6 +844,7 @@ mod tests {
             diagnostics: reports,
             eval_verdicts: verdicts,
             provenance_cas_hash: "sha256:p".into(),
+            provenance_bundle_cas_hash: None,
         };
         let addendum = render_policy_review_addendum(&res, Some(&sd));
         assert!(

@@ -60,6 +60,8 @@ pub struct StoredRun {
     #[serde(default)]
     pub provenance_cas_hash: String,
     #[serde(default)]
+    pub provenance_bundle_cas_hash: String,
+    #[serde(default)]
     pub actor_json: String,
     #[serde(default)]
     pub actor_id: String,
@@ -637,6 +639,7 @@ impl CasStore {
             r#"
             SELECT run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms,
                    policy_json, steps_json, diagnostics_json, provenance_cas_hash,
+                   provenance_bundle_cas_hash,
                    actor_json, actor_id, actor_kind, model_name, session_id, attempt_number,
                    tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses,
                    eval_verdicts_json
@@ -658,6 +661,7 @@ impl CasStore {
             steps_json: r.get("steps_json"),
             diagnostics_json: r.get("diagnostics_json"),
             provenance_cas_hash: r.get("provenance_cas_hash"),
+            provenance_bundle_cas_hash: r.get("provenance_bundle_cas_hash"),
             actor_json: r.get("actor_json"),
             actor_id: r.get("actor_id"),
             actor_kind: r.get("actor_kind"),
@@ -1335,10 +1339,11 @@ where
         INSERT INTO runs
             (run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms,
              policy_json, steps_json, diagnostics_json, provenance_cas_hash,
+             provenance_bundle_cas_hash,
              actor_json, actor_id, actor_kind, model_name, session_id, attempt_number,
              tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses,
              eval_verdicts_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
             repo_id = excluded.repo_id,
             base_commit = excluded.base_commit,
@@ -1349,6 +1354,7 @@ where
             steps_json = excluded.steps_json,
             diagnostics_json = excluded.diagnostics_json,
             provenance_cas_hash = excluded.provenance_cas_hash,
+            provenance_bundle_cas_hash = excluded.provenance_bundle_cas_hash,
             actor_json = excluded.actor_json,
             actor_id = excluded.actor_id,
             actor_kind = excluded.actor_kind,
@@ -1373,6 +1379,7 @@ where
     .bind(&run.steps_json)
     .bind(&run.diagnostics_json)
     .bind(&run.provenance_cas_hash)
+    .bind(&run.provenance_bundle_cas_hash)
     .bind(&run.actor_json)
     .bind(&run.actor_id)
     .bind(&run.actor_kind)
@@ -1424,7 +1431,7 @@ async fn gc_collect_live_hashes_paged(
     let mut last_run_rowid = 0i64;
     loop {
         let rows = sqlx::query(
-            "SELECT rowid, steps_json, provenance_cas_hash FROM runs WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+            "SELECT rowid, steps_json, provenance_cas_hash, provenance_bundle_cas_hash FROM runs WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
         )
         .bind(last_run_rowid)
         .bind(page_size)
@@ -1439,6 +1446,10 @@ async fn gc_collect_live_hashes_paged(
             extract_sha256_digests(&s, &mut live_hashes);
             let prov: String = r.get("provenance_cas_hash");
             if let Ok(hex) = validate_sha256_hex(&prov) {
+                live_hashes.insert(hex);
+            }
+            let prov_bundle: String = r.get("provenance_bundle_cas_hash");
+            if let Ok(hex) = validate_sha256_hex(&prov_bundle) {
                 live_hashes.insert(hex);
             }
         }
@@ -1493,6 +1504,7 @@ async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
                     steps_json TEXT NOT NULL,
                     diagnostics_json TEXT NOT NULL,
                     provenance_cas_hash TEXT NOT NULL DEFAULT '',
+                    provenance_bundle_cas_hash TEXT NOT NULL DEFAULT '',
                     actor_json TEXT NOT NULL DEFAULT '',
                     actor_id TEXT NOT NULL DEFAULT '',
                     actor_kind TEXT NOT NULL DEFAULT '',
@@ -1578,6 +1590,23 @@ async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
             .execute(&mut *conn)
             .await?;
             record_migration(&mut conn, 4, "v4_step_queue_entries", now).await?;
+        }
+
+        if !applied.contains(&5) {
+            let cols = sqlx::query("PRAGMA table_info(runs);")
+                .fetch_all(&mut *conn)
+                .await?;
+            if !cols
+                .iter()
+                .any(|row| row.get::<String, _>("name") == "provenance_bundle_cas_hash")
+            {
+                sqlx::query(
+                    "ALTER TABLE runs ADD COLUMN provenance_bundle_cas_hash TEXT NOT NULL DEFAULT '';",
+                )
+                .execute(&mut *conn)
+                .await?;
+            }
+            record_migration(&mut conn, 5, "v5_runs_provenance_bundle", now).await?;
         }
 
         Ok::<(), anyhow::Error>(())
@@ -2995,7 +3024,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4]
+            vec![1, 2, 3, 4, 5]
         );
 
         // Reopening is idempotent and does not rewrite applied_at.
@@ -3227,6 +3256,7 @@ mod tests {
             steps_json: "[]".into(),
             diagnostics_json: "[]".into(),
             provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
             actor_json: "{}".into(),
             actor_id: "agent".into(),
             actor_kind: "AI".into(),
@@ -3674,5 +3704,74 @@ mod tests {
             }]
         );
         assert_eq!(filtered.total_steps, 5); // 2 + 1 + 0 + 1 + 1
+    }
+
+    #[tokio::test]
+    async fn migrates_v5_persists_and_gc_pins_provenance_bundle_cas_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_root = dir.path().join("cas");
+        std::fs::create_dir_all(&cas_root).unwrap();
+        let db_path = cas_root.join("index.db");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+        // Simulate a pre-v5 database lacking runs.provenance_bundle_cas_hash.
+        {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&db_url)
+                .await
+                .unwrap();
+            apply_schema_migrations(&pool).await.unwrap();
+            sqlx::query("DELETE FROM schema_migrations WHERE version = 5")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE runs DROP COLUMN provenance_bundle_cas_hash")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+
+        let cas = CasStore::open(&cas_root).await.unwrap();
+        let prov_hash = cas.put_blob(b"{\"stmt\":true}").await.unwrap();
+        let bundle_hash = cas.put_blob(b"{\"bundle\":true}").await.unwrap();
+        let orphan_hash = cas.put_blob(b"orphan").await.unwrap();
+        cas.upsert_run(&StoredRun {
+            run_id: "r-bundle".into(),
+            repo_id: "fike/sumex".into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 5,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: prov_hash.clone(),
+            provenance_bundle_cas_hash: bundle_hash.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let fetched = cas.get_run("r-bundle").await.unwrap().unwrap();
+        assert_eq!(fetched.provenance_cas_hash, prov_hash);
+        assert_eq!(fetched.provenance_bundle_cas_hash, bundle_hash);
+
+        let stats = cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 0,
+                min_blob_age_secs: 0,
+                runs_max_age_secs: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(stats.removed_blobs, 1);
+        assert!(cas.get_blob(&orphan_hash).await.is_err());
+        assert!(cas.get_blob(&prov_hash).await.is_ok());
+        assert_eq!(
+            cas.get_blob(&bundle_hash).await.unwrap(),
+            b"{\"bundle\":true}"
+        );
     }
 }

@@ -7,5 +7,6 @@ pub mod grpc;
 pub mod http_util;
 pub mod mcp;
 pub mod metrics;
+pub mod provenance;
 pub mod scheduler;
 pub mod tls;

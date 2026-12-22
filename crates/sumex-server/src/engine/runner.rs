@@ -33,7 +33,8 @@ use sumex_distill::{DistillRequest, DistilledDiagnostics, EvalVerdict, distill_o
 use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::{
     AuditActor, AuditRecord, PolicyDecision, PolicyEvaluation, PolicyFileDelta, PolicyFileOp,
-    SlsaProvenanceInput, build_slsa_provenance,
+    SlsaArtifactDigest, SlsaPolicySummary, SlsaProvenanceInput, build_slsa_provenance,
+    build_slsa_provenance_checked, is_immutable_git_commit,
 };
 use sumex_runner::{SandboxRunner, StepDispatchContext};
 use tokio::sync::{broadcast, mpsc};
@@ -44,6 +45,7 @@ pub(crate) const DEFAULT_STEP_STORED_MAX_DIAGNOSTICS: usize = 50;
 
 struct DagExecutionOutcome {
     dag: sumex_core::DagSpec,
+    pipeline_sha256: Option<String>,
     step_results: Vec<RunStepResult>,
     diagnostics: Vec<DistilledDiagnostics>,
     eval_verdicts: Vec<EvalVerdict>,
@@ -80,6 +82,8 @@ struct TerminalRunInput<'a> {
     diagnostics: Vec<DistilledDiagnostics>,
     eval_verdicts: Vec<EvalVerdict>,
     dag: Option<&'a sumex_core::DagSpec>,
+    pipeline_sha256: Option<&'a str>,
+    head_sha: Option<&'a str>,
     best_effort: bool,
 }
 
@@ -123,6 +127,17 @@ impl Drop for RunLeaseScopeGuard {
             pool_b.spawn_release_run_lease(std::mem::take(&mut self.run_id));
         }
     }
+}
+
+struct ProvenanceAuditInput<'a> {
+    run_id: &'a str,
+    sub: &'a PatchSubmission,
+    virtual_tree_hash: &'a str,
+    run_state: &'a str,
+    policy_eval: &'a PolicyEvaluation,
+    steps: &'a [RunStepResult],
+    pipeline_sha256: Option<&'a str>,
+    head_sha: Option<&'a str>,
 }
 
 struct DagRunInput<'a> {
@@ -427,6 +442,8 @@ impl SumexEngine {
                     diagnostics: vec![],
                     eval_verdicts: vec![],
                     dag: None,
+                    pipeline_sha256: None,
+                    head_sha: options.head_sha.as_deref(),
                     best_effort: false,
                 })
                 .await;
@@ -527,6 +544,8 @@ impl SumexEngine {
                         diagnostics: vec![],
                         eval_verdicts: vec![],
                         dag: None,
+                        pipeline_sha256: None,
+                        head_sha: None,
                         best_effort: true,
                     })
                     .await;
@@ -578,6 +597,8 @@ impl SumexEngine {
                                 diagnostics: vec![],
                                 eval_verdicts: vec![],
                                 dag: None,
+                                pipeline_sha256: None,
+                                head_sha: None,
                                 best_effort: true,
                             })
                             .await;
@@ -609,6 +630,8 @@ impl SumexEngine {
                                 diagnostics: vec![],
                                 eval_verdicts: vec![],
                                 dag: None,
+                                pipeline_sha256: None,
+                                head_sha: None,
                                 best_effort: true,
                             })
                             .await;
@@ -702,6 +725,8 @@ impl SumexEngine {
                                 diagnostics: vec![],
                                 eval_verdicts: vec![],
                                 dag: None,
+                                pipeline_sha256: None,
+                                head_sha: None,
                                 best_effort: true,
                             })
                             .await;
@@ -760,6 +785,8 @@ impl SumexEngine {
                         diagnostics: vec![],
                         eval_verdicts: vec![],
                         dag: None,
+                        pipeline_sha256: None,
+                        head_sha: options.head_sha.as_deref(),
                         best_effort: false,
                     })
                     .await;
@@ -883,6 +910,8 @@ impl SumexEngine {
                             diagnostics: wave_err.diagnostics,
                             eval_verdicts: vec![],
                             dag: wave_err.dag.as_deref(),
+                            pipeline_sha256: None,
+                            head_sha: options.head_sha.as_deref(),
                             best_effort: true,
                         })
                         .await;
@@ -971,6 +1000,8 @@ impl SumexEngine {
                     diagnostics: outcome.diagnostics,
                     eval_verdicts: outcome.eval_verdicts,
                     dag: Some(&outcome.dag),
+                    pipeline_sha256: outcome.pipeline_sha256.as_deref(),
+                    head_sha: options.head_sha.as_deref(),
                     best_effort: false,
                 })
                 .await;
@@ -1208,6 +1239,8 @@ impl SumexEngine {
                     diagnostics: outcome.diagnostics,
                     eval_verdicts: outcome.eval_verdicts,
                     dag: Some(&outcome.dag),
+                    pipeline_sha256: outcome.pipeline_sha256.as_deref(),
+                    head_sha: options.head_sha.as_deref(),
                     best_effort: false,
                 })
                 .await
@@ -1232,6 +1265,8 @@ impl SumexEngine {
                         diagnostics: wave_err.diagnostics,
                         eval_verdicts: vec![],
                         dag: wave_err.dag.as_deref(),
+                        pipeline_sha256: None,
+                        head_sha: options.head_sha.as_deref(),
                         best_effort: true,
                     })
                     .await;
@@ -1255,19 +1290,24 @@ impl SumexEngine {
             diagnostics,
             eval_verdicts,
             dag,
+            pipeline_sha256,
+            head_sha,
             best_effort,
         } = input;
         let prov_res = self
-            .emit_provenance_and_audit(
+            .emit_provenance_and_audit(ProvenanceAuditInput {
                 run_id,
                 sub,
                 virtual_tree_hash,
-                final_state,
-                &policy_eval,
-                &steps,
-            )
+                run_state: final_state,
+                policy_eval: &policy_eval,
+                steps: &steps,
+                pipeline_sha256,
+                head_sha,
+            })
             .await;
-        let provenance_cas_hash = apply_best_effort(best_effort, prov_res)?.unwrap_or_default();
+        let (provenance_cas_hash, provenance_bundle_cas_hash) =
+            apply_best_effort(best_effort, prov_res)?.unwrap_or_default();
         let result = RunResult {
             run_id: run_id.to_string(),
             repo_id: sub.repo_id.clone(),
@@ -1280,6 +1320,7 @@ impl SumexEngine {
             diagnostics,
             eval_verdicts,
             provenance_cas_hash: provenance_cas_hash.clone(),
+            provenance_bundle_cas_hash,
         };
         let persist_res = self.record_and_persist_run(&result, &sub.actor, dag).await;
         let _ = apply_best_effort(best_effort, persist_res)?;
@@ -1348,6 +1389,7 @@ impl SumexEngine {
                 dag: None,
             })?
         };
+        let pipeline_sha256 = Some(sumex_core::cas::sha256_hex(ts_source.as_bytes()));
 
         let dag = {
             let _dsl_permit = self
@@ -1585,6 +1627,14 @@ impl SumexEngine {
                             wave_had_execution = true;
                         }
                         passed_steps.insert(step.id.clone());
+                        let output_digests = cached
+                            .outputs
+                            .iter()
+                            .map(|o| SlsaArtifactDigest {
+                                name: format!("step/{}/{}", step.id, o.path),
+                                sha256: o.cas_hash.clone(),
+                            })
+                            .collect();
                         let summary = RunStepResult {
                             step_id: step.id.clone(),
                             state: "PASSED".to_string(),
@@ -1598,6 +1648,7 @@ impl SumexEngine {
                             worker_id: None,
                             l1_cache_hits: 0,
                             blobs_fetched: 0,
+                            output_digests,
                         };
                         if let Some(dj) = &cached.distilled_json
                             && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
@@ -1956,31 +2007,49 @@ impl SumexEngine {
                         }
                     }
 
-                    if passed && step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
-                        let cached_outputs =
-                            collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?;
-                        let entry = ActionCacheEntry {
-                            action_key,
-                            exit_code: exec.exit_code,
-                            raw_log_cas_hash: raw_log_hash.clone(),
-                            distilled_json: distilled_json.clone(),
-                            duration_ms: exec.duration_ms,
-                            outputs: cached_outputs.clone(),
-                        };
-                        let _ = cas.put_action_cache(&entry).await;
+                    let output_digests = if passed {
+                        let collected_outputs =
+                            if step.cache_policy == CachePolicy::ReadWrite && !flaky_detected {
+                                let cached_outputs =
+                                    collect_and_store_outputs(&cas, &ws_root, &step.outputs)
+                                        .await?;
+                                let entry = ActionCacheEntry {
+                                    action_key,
+                                    exit_code: exec.exit_code,
+                                    raw_log_cas_hash: raw_log_hash.clone(),
+                                    distilled_json: distilled_json.clone(),
+                                    duration_ms: exec.duration_ms,
+                                    outputs: cached_outputs.clone(),
+                                };
+                                let _ = cas.put_action_cache(&entry).await;
 
-                        if let Some(ast_key) = ast_action_key {
-                            let ast_entry = ActionCacheEntry {
-                                action_key: ast_key,
-                                exit_code: exec.exit_code,
-                                raw_log_cas_hash: raw_log_hash.clone(),
-                                distilled_json,
-                                duration_ms: exec.duration_ms,
-                                outputs: cached_outputs,
+                                if let Some(ast_key) = ast_action_key {
+                                    let ast_entry = ActionCacheEntry {
+                                        action_key: ast_key,
+                                        exit_code: exec.exit_code,
+                                        raw_log_cas_hash: raw_log_hash.clone(),
+                                        distilled_json,
+                                        duration_ms: exec.duration_ms,
+                                        outputs: cached_outputs.clone(),
+                                    };
+                                    let _ = cas.put_action_cache(&ast_entry).await;
+                                }
+                                cached_outputs
+                            } else if !step.outputs.is_empty() {
+                                collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?
+                            } else {
+                                Vec::new()
                             };
-                            let _ = cas.put_action_cache(&ast_entry).await;
-                        }
-                    }
+                        collected_outputs
+                            .iter()
+                            .map(|o| SlsaArtifactDigest {
+                                name: format!("step/{}/{}", step.id, o.path),
+                                sha256: o.cas_hash.clone(),
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
 
                     let summary = RunStepResult {
                         step_id: step.id.clone(),
@@ -1995,6 +2064,7 @@ impl SumexEngine {
                         worker_id: exec.worker_id,
                         l1_cache_hits: exec.l1_cache_hits,
                         blobs_fetched: exec.blobs_fetched,
+                        output_digests,
                     };
 
                     emit_run_event(
@@ -2149,6 +2219,7 @@ impl SumexEngine {
 
         Ok(DagExecutionOutcome {
             dag,
+            pipeline_sha256,
             step_results,
             diagnostics: all_diagnostics,
             eval_verdicts,
@@ -2158,19 +2229,31 @@ impl SumexEngine {
 
     async fn emit_provenance_and_audit(
         &self,
-        run_id: &str,
-        sub: &PatchSubmission,
-        virtual_tree_hash: &str,
-        run_state: &str,
-        policy_eval: &PolicyEvaluation,
-        steps: &[RunStepResult],
-    ) -> Result<String> {
+        input: ProvenanceAuditInput<'_>,
+    ) -> Result<(String, Option<String>)> {
+        let ProvenanceAuditInput {
+            run_id,
+            sub,
+            virtual_tree_hash,
+            run_state,
+            policy_eval,
+            steps,
+            pipeline_sha256,
+            head_sha,
+        } = input;
+        let resolved_git_commit = head_sha.filter(|s| is_immutable_git_commit(s));
         let now = unix_now_ms();
         let step_hashes: Vec<(String, String)> = steps
             .iter()
             .map(|s| (s.step_id.clone(), s.raw_log_cas_hash.clone()))
             .collect();
-        let slsa = build_slsa_provenance(&SlsaProvenanceInput {
+        let declared_outputs: Vec<SlsaArtifactDigest> = steps
+            .iter()
+            .flat_map(|s| s.output_digests.iter().cloned())
+            .collect();
+        let policy_summary = SlsaPolicySummary::from_evaluation(policy_eval);
+        let stage_labels: Vec<String> = sub.stages.iter().map(|s| s.as_str().to_string()).collect();
+        let slsa_input = SlsaProvenanceInput {
             run_id,
             repo_id: &sub.repo_id,
             base_commit: &sub.base_commit,
@@ -2179,14 +2262,52 @@ impl SumexEngine {
             actor: &sub.actor,
             step_log_hashes: &step_hashes,
             finished_on_unix_ms: now,
-            git_commit: None,
-            declared_outputs: &[],
-            pipeline_sha256: None,
-            policy_summary: None,
-            stages: &[],
-        });
+            git_commit: resolved_git_commit,
+            declared_outputs: &declared_outputs,
+            pipeline_sha256,
+            policy_summary: Some(&policy_summary),
+            stages: &stage_labels,
+        };
+        let slsa = build_slsa_provenance_checked(&slsa_input)
+            .unwrap_or_else(|_| build_slsa_provenance(&slsa_input));
         let slsa_bytes = serde_json::to_vec(&slsa)?;
         let provenance_cas_hash = self.cas.put_blob(&slsa_bytes).await?;
+
+        let provenance_bundle_cas_hash =
+            if crate::provenance::should_sign_run(&self.provenance_signing, &sub.stages, run_state)
+            {
+                match crate::provenance::sign_slsa_statement_with_cosign(
+                    &self.provenance_signing,
+                    &slsa_bytes,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        let bundle_hash = self.cas.put_blob(&outcome.bundle_bytes).await?;
+                        info!(
+                            run_id = %run_id,
+                            used_tsa_failover = outcome.used_tsa_failover,
+                            bundle = %bundle_hash,
+                            "signed SLSA v1.0 provenance statement"
+                        );
+                        Some(bundle_hash)
+                    }
+                    Err(err) if self.provenance_signing.fail_closed => {
+                        return Err(err).context("provenance signing failed in fail-closed mode");
+                    }
+                    Err(err) => {
+                        let redacted = self.redact_str(&format!("{err:#}"));
+                        warn!(
+                            run_id = %run_id,
+                            error = %redacted,
+                            "provenance signing failed (fail-open); keeping unsigned SLSA statement"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
         let mut audit = self.audit_log.lock().await;
         audit.append(AuditRecord {
@@ -2202,7 +2323,7 @@ impl SumexEngine {
             provenance_cas_hash: provenance_cas_hash.clone(),
         })?;
 
-        Ok(provenance_cas_hash)
+        Ok((provenance_cas_hash, provenance_bundle_cas_hash))
     }
 
     async fn record_and_persist_run(
@@ -2288,6 +2409,10 @@ impl SumexEngine {
             steps_json: serde_json::to_string(&result.steps)?,
             diagnostics_json: serde_json::to_string(&result.diagnostics)?,
             provenance_cas_hash: result.provenance_cas_hash.clone(),
+            provenance_bundle_cas_hash: result
+                .provenance_bundle_cas_hash
+                .clone()
+                .unwrap_or_default(),
             actor_json: serde_json::to_string(actor)?,
             actor_id: actor.identity.clone(),
             actor_kind: actor.kind.clone(),

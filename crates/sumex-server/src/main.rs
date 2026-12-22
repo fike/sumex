@@ -87,6 +87,13 @@ enum AutoMergeModeArg {
     Github,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProvenanceSigningArg {
+    Disabled,
+    CosignKeyless,
+    CosignKey,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum GitHubMergeMethodArg {
     Squash,
@@ -541,6 +548,64 @@ struct Args {
     /// Optional TLS server SAN domain override when connecting to remote workers
     #[arg(long, env = "SUMEX_GRPC_TLS_DOMAIN")]
     grpc_tls_domain: Option<String>,
+
+    /// Optional SLSA v1.0 provenance signing mode (`disabled`, `cosign-keyless`, `cosign-key`)
+    #[arg(
+        long,
+        env = "SUMEX_PROVENANCE_SIGNING",
+        value_enum,
+        default_value_t = ProvenanceSigningArg::Disabled
+    )]
+    provenance_signing: ProvenanceSigningArg,
+
+    /// Path to `cosign` executable used for provenance signing
+    #[arg(long, env = "SUMEX_PROVENANCE_COSIGN_BIN", default_value = "cosign")]
+    provenance_cosign_bin: PathBuf,
+
+    /// Path to Cosign private key used when `--provenance-signing=cosign-key`
+    #[arg(long, env = "SUMEX_PROVENANCE_COSIGN_KEY")]
+    provenance_cosign_key: Option<PathBuf>,
+
+    /// Optional RFC 3161 Timestamp Authority URL used on Rekor v2 failover
+    #[arg(long, env = "SUMEX_PROVENANCE_TSA_URL")]
+    provenance_tsa_url: Option<String>,
+
+    /// Optional Rekor transparency log URL override for Cosign signing
+    #[arg(long, env = "SUMEX_PROVENANCE_REKOR_URL")]
+    provenance_rekor_url: Option<String>,
+
+    /// Fail the run if provenance signing fails instead of keeping the unsigned statement
+    #[arg(
+        long,
+        env = "SUMEX_PROVENANCE_SIGN_FAIL_CLOSED",
+        default_value_t = false
+    )]
+    provenance_sign_fail_closed: bool,
+}
+
+fn build_provenance_signing_config(
+    args: &Args,
+) -> Result<sumex_server::provenance::ProvenanceSigningConfig> {
+    let mode = match args.provenance_signing {
+        ProvenanceSigningArg::Disabled => sumex_server::provenance::ProvenanceSigningMode::Disabled,
+        ProvenanceSigningArg::CosignKeyless => {
+            sumex_server::provenance::ProvenanceSigningMode::CosignKeyless
+        }
+        ProvenanceSigningArg::CosignKey => {
+            sumex_server::provenance::ProvenanceSigningMode::CosignKey
+        }
+    };
+    let cfg = sumex_server::provenance::ProvenanceSigningConfig {
+        mode,
+        cosign_bin: args.provenance_cosign_bin.clone(),
+        key_path: args.provenance_cosign_key.clone(),
+        tsa_url: args.provenance_tsa_url.clone(),
+        rekor_url: args.provenance_rekor_url.clone(),
+        fail_closed: args.provenance_sign_fail_closed,
+        ..sumex_server::provenance::ProvenanceSigningConfig::default()
+    };
+    sumex_server::provenance::validate_provenance_signing_config(&cfg)?;
+    Ok(cfg)
 }
 
 fn build_policy_engine(args: &Args) -> PolicyEngine {
@@ -1290,6 +1355,7 @@ async fn run_server_with_shutdown(
     }
 
     let policy = build_policy_engine(&args);
+    let provenance_signing = build_provenance_signing_config(&args)?;
     let merge_queue_config = build_merge_queue_config(&args);
     let merge_executor = build_merge_executor(&args, &merge_queue_config)?;
     let mut engine_builder = SumexEngine::new(
@@ -1311,6 +1377,7 @@ async fn run_server_with_shutdown(
     .with_gc_runs_max_age_secs((args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs))
     .with_max_concurrent_runs(args.max_concurrent_runs)
     .with_step_queue_config(step_queue_config)
+    .with_provenance_signing(provenance_signing)
     .with_http_security(sumex_server::engine::HttpSecurityConfig {
         strict_loopback_host: args.http_addr.ip().is_loopback(),
         allowed_hosts: args.http_allowed_hosts.clone(),
@@ -2634,5 +2701,57 @@ mod tests {
         assert_eq!(forced_be.mode, KernelIsolationMode::BestEffort);
         assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::off()).is_none());
         assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::best_effort()).is_some());
+    }
+
+    #[test]
+    fn issue_70_parses_and_validates_provenance_signing_flags() {
+        let def = Args::try_parse_from(["sumex-server"]).expect("default args");
+        let def_cfg = build_provenance_signing_config(&def).expect("default signing config");
+        assert_eq!(
+            def_cfg.mode,
+            sumex_server::provenance::ProvenanceSigningMode::Disabled
+        );
+        assert!(!def_cfg.fail_closed);
+
+        let keyless = Args::try_parse_from([
+            "sumex-server",
+            "--provenance-signing",
+            "cosign-keyless",
+            "--provenance-cosign-bin",
+            "/opt/bin/cosign",
+            "--provenance-rekor-url",
+            "https://rekor.sigstore.dev",
+            "--provenance-tsa-url",
+            "https://timestamp.sigstore.dev/api/v1/timestamp",
+            "--provenance-sign-fail-closed",
+        ])
+        .expect("keyless args");
+        let keyless_cfg = build_provenance_signing_config(&keyless).expect("valid keyless");
+        assert_eq!(
+            keyless_cfg.mode,
+            sumex_server::provenance::ProvenanceSigningMode::CosignKeyless
+        );
+        assert_eq!(keyless_cfg.cosign_bin, PathBuf::from("/opt/bin/cosign"));
+        assert!(keyless_cfg.fail_closed);
+
+        let key_missing =
+            Args::try_parse_from(["sumex-server", "--provenance-signing", "cosign-key"])
+                .expect("key args parsed");
+        assert!(build_provenance_signing_config(&key_missing).is_err());
+
+        let key_ok = Args::try_parse_from([
+            "sumex-server",
+            "--provenance-signing",
+            "cosign-key",
+            "--provenance-cosign-key",
+            "/keys/cosign.key",
+        ])
+        .expect("key args ok");
+        let key_cfg = build_provenance_signing_config(&key_ok).expect("valid key config");
+        assert_eq!(
+            key_cfg.mode,
+            sumex_server::provenance::ProvenanceSigningMode::CosignKey
+        );
+        assert_eq!(key_cfg.key_path, Some(PathBuf::from("/keys/cosign.key")));
     }
 }

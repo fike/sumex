@@ -29,6 +29,8 @@ pub struct RunStepResult {
     pub l1_cache_hits: u64,
     #[serde(default)]
     pub blobs_fetched: u64,
+    #[serde(default)]
+    pub output_digests: Vec<sumex_policy::SlsaArtifactDigest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +46,8 @@ pub struct RunResult {
     pub diagnostics: Vec<DistilledDiagnostics>,
     pub eval_verdicts: Vec<EvalVerdict>,
     pub provenance_cas_hash: String,
+    #[serde(default)]
+    pub provenance_bundle_cas_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]

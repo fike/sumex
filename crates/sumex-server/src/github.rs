@@ -1229,6 +1229,7 @@ export default definePipeline({
                     worker_id: None,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    output_digests: vec![],
                 },
                 RunStepResult {
                     step_id: "zero-pii-gate".into(),
@@ -1243,6 +1244,7 @@ export default definePipeline({
                     worker_id: None,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    output_digests: vec![],
                 },
             ],
             diagnostics: vec![DistilledDiagnostics {
@@ -1284,6 +1286,7 @@ export default definePipeline({
             }],
             eval_verdicts: vec![],
             provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: None,
         };
 
         let md = poller.build_evidence_markdown(&res, 9).await;
@@ -4887,6 +4890,7 @@ export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true
                 worker_id: None,
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
+                output_digests: vec![],
             }],
             diagnostics: vec![DistilledDiagnostics {
                 schema_version: "1.0".into(),
@@ -4927,6 +4931,7 @@ export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true
             }],
             eval_verdicts: vec![],
             provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: None,
         };
 
         let ev_md = poller.build_evidence_markdown(&res, 3).await;
@@ -5633,6 +5638,7 @@ export default definePipeline({
                 worker_id: None,
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
+                output_digests: vec![],
             }],
             diagnostics: diag_msg
                 .map(|m| {
@@ -5674,6 +5680,7 @@ export default definePipeline({
                 .unwrap_or_default(),
             eval_verdicts: vec![],
             provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: None,
         };
 
         // 1. RUNNER_ERROR -> PASSED on the SAME commit sha must keep RUNNER_ERROR in history,
@@ -5817,6 +5824,7 @@ export default definePipeline({
                 worker_id: None,
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
+                output_digests: vec![],
             });
         }
         let huge_head_md = poller.build_evidence_markdown(&huge_res, 9).await;
@@ -6740,6 +6748,7 @@ export default definePipeline({
                     worker_id: None,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    output_digests: vec![],
                 },
                 RunStepResult {
                     step_id: "unit".into(),
@@ -6754,6 +6763,7 @@ export default definePipeline({
                     worker_id: None,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    output_digests: vec![],
                 },
             ],
             diagnostics: vec![DistilledDiagnostics {
@@ -6792,6 +6802,7 @@ export default definePipeline({
             }],
             eval_verdicts: vec![],
             provenance_cas_hash: "sha256:p".into(),
+            provenance_bundle_cas_hash: None,
         };
         let md = poller
             .build_ref_evidence_markdown(&advisory_res, "PR #5")
