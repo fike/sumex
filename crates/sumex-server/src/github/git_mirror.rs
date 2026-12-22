@@ -981,3 +981,204 @@ impl GitHubPoller {
         )
     }
 }
+
+pub(super) const MAX_SEMANTIC_DIFF_FILES: usize = 64;
+pub(super) const MAX_SEMANTIC_DIFF_BLOB_BYTES: usize = 512 * 1024;
+
+pub(super) fn is_safe_git_rel_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains('\0')
+        || path.starts_with('/')
+        || path.starts_with('-')
+        || path.contains('\\')
+    {
+        return false;
+    }
+    !path.split('/').any(|seg| seg == "..")
+}
+
+pub(super) fn parse_name_status_z(stdout: &[u8]) -> Vec<(Option<String>, Option<String>)> {
+    let mut out = Vec::new();
+    let mut fields = stdout.split(|&b| b == 0).filter(|f| !f.is_empty());
+    while let Some(status_raw) = fields.next() {
+        let status = String::from_utf8_lossy(status_raw);
+        let first = status.as_bytes().first().copied();
+        match first {
+            Some(b'A') => {
+                if let Some(p) = fields.next() {
+                    let new_p = String::from_utf8_lossy(p).into_owned();
+                    out.push((None, Some(new_p)));
+                }
+            }
+            Some(b'D') => {
+                if let Some(p) = fields.next() {
+                    let old_p = String::from_utf8_lossy(p).into_owned();
+                    out.push((Some(old_p), None));
+                }
+            }
+            Some(b'R' | b'C') => {
+                if let (Some(old_raw), Some(new_raw)) = (fields.next(), fields.next()) {
+                    let old_p = String::from_utf8_lossy(old_raw).into_owned();
+                    let new_p = String::from_utf8_lossy(new_raw).into_owned();
+                    out.push((Some(old_p), Some(new_p)));
+                }
+            }
+            Some(b'M' | b'T') => {
+                if let Some(p) = fields.next() {
+                    let path = String::from_utf8_lossy(p).into_owned();
+                    out.push((Some(path.clone()), Some(path)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(super) async fn read_blob_text_at_commit(
+    mirror_dir: &Path,
+    sha: &str,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    if !is_safe_git_rev(sha) || !is_safe_git_rel_path(rel_path) {
+        return Ok(None);
+    }
+    let tree_out = run_git_local(
+        mirror_dir,
+        &["ls-tree", "-l", sha, "--", rel_path],
+        "ls-tree",
+    )
+    .await
+    .context("failed to inspect blob metadata for semantic AST diff")?;
+    if !tree_out.status.success() {
+        return Ok(None);
+    }
+    let listing = String::from_utf8_lossy(&tree_out.stdout);
+    let Some(entry) = listing.lines().next() else {
+        return Ok(None);
+    };
+    let mut parts = entry.split_whitespace();
+    let mode = parts.next().unwrap_or_default();
+    let obj_type = parts.next().unwrap_or_default();
+    let _oid = parts.next().unwrap_or_default();
+    let size_tok = parts.next().unwrap_or_default();
+    if obj_type != "blob" || (mode != "100644" && mode != "100755") {
+        return Ok(None);
+    }
+    let Ok(size_bytes) = size_tok.parse::<usize>() else {
+        return Ok(None);
+    };
+    if size_bytes > max_bytes {
+        return Ok(None);
+    }
+    let spec = format!("{sha}:{rel_path}");
+    let show_out = run_git_local(mirror_dir, &["show", &spec, "--"], "show")
+        .await
+        .context("failed to read blob for semantic AST diff")?;
+    if !show_out.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(show_out.stdout).ok())
+}
+
+pub(super) async fn compute_pr_semantic_ast_diff(
+    mirror_dir: &Path,
+    base_sha: &str,
+    head_sha: &str,
+    unified_diff: &str,
+) -> Option<sumex_core::SemanticDiffSummary> {
+    if !is_safe_git_rev(base_sha) || !is_safe_git_rev(head_sha) {
+        return None;
+    }
+    let range = format!("{base_sha}...{head_sha}");
+    let pairs = match run_git_local(
+        mirror_dir,
+        &["diff", "--name-status", "-z", &range, "--"],
+        "diff-name-status",
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => parse_name_status_z(&out.stdout),
+        _ => {
+            let mut fallback_paths = Vec::new();
+            sumex_diff::visit_diff_header_lines(unified_diff, |line, _is_new| {
+                if let Some(rest) = line.strip_prefix("diff --git ") {
+                    for p in sumex_diff::parse_diff_git_paths(rest) {
+                        if !fallback_paths.contains(&p) {
+                            fallback_paths.push(p);
+                        }
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            fallback_paths
+                .into_iter()
+                .map(|p| (Some(p.clone()), Some(p)))
+                .collect()
+        }
+    };
+
+    let ast_pairs: Vec<(Option<String>, Option<String>)> = pairs
+        .into_iter()
+        .filter(|(old_p, new_p)| {
+            old_p
+                .as_deref()
+                .is_some_and(|p| sumex_core::AstLanguage::from_path(Path::new(p)).is_some())
+                || new_p
+                    .as_deref()
+                    .is_some_and(|p| sumex_core::AstLanguage::from_path(Path::new(p)).is_some())
+        })
+        .collect();
+    if ast_pairs.is_empty() {
+        return None;
+    }
+    let overflow = ast_pairs.len().saturating_sub(MAX_SEMANTIC_DIFF_FILES);
+    let mut loaded: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    for (old_p, new_p) in ast_pairs.into_iter().take(MAX_SEMANTIC_DIFF_FILES) {
+        let display_path = match new_p.clone().or_else(|| old_p.clone()) {
+            Some(p) => p,
+            None => continue,
+        };
+        let base_src = match old_p {
+            Some(ref p) => {
+                read_blob_text_at_commit(mirror_dir, base_sha, p, MAX_SEMANTIC_DIFF_BLOB_BYTES)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        let head_src = match new_p {
+            Some(ref p) => {
+                read_blob_text_at_commit(mirror_dir, head_sha, p, MAX_SEMANTIC_DIFF_BLOB_BYTES)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        if base_src.is_some() || head_src.is_some() {
+            loaded.push((display_path, base_src, head_src));
+        }
+    }
+    if loaded.is_empty() {
+        return None;
+    }
+    let mut summary = tokio::task::spawn_blocking(move || {
+        let diffs: Vec<sumex_core::FileSemanticDiff> = loaded
+            .iter()
+            .filter_map(|(path, base_src, head_src)| {
+                sumex_core::diff_file_public_api(path, base_src.as_deref(), head_src.as_deref())
+            })
+            .collect();
+        sumex_core::summarize_semantic_diffs(diffs, 15)
+    })
+    .await
+    .ok()?;
+    summary.truncated_files = summary.truncated_files.saturating_add(overflow);
+    if summary.files.is_empty() {
+        return None;
+    }
+    Some(summary)
+}

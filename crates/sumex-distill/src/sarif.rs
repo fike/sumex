@@ -660,6 +660,7 @@ pub(super) fn push_unique(vec: &mut Vec<String>, item: String) {
 
 pub(super) struct SarifSecurityMetadata {
     cwes: Vec<String>,
+    ssvc: Option<String>,
     reachability: Option<String>,
     epss: Option<String>,
     kev: bool,
@@ -671,6 +672,7 @@ impl SarifSecurityMetadata {
     fn new() -> Self {
         Self {
             cwes: Vec::new(),
+            ssvc: None,
             reachability: None,
             epss: None,
             kev: false,
@@ -681,6 +683,7 @@ impl SarifSecurityMetadata {
 
     fn is_security(&self) -> bool {
         !self.cwes.is_empty()
+            || self.ssvc.is_some()
             || self.reachability.is_some()
             || self.epss.is_some()
             || self.kev
@@ -726,7 +729,34 @@ impl SarifSecurityMetadata {
                 {
                     self.reachability = Some(val.to_string());
                 }
+                if self.ssvc.is_none()
+                    && let Some(val) = lt.strip_prefix("ssvc:").map(str::trim)
+                    && !val.is_empty()
+                {
+                    self.ssvc = Some(val.to_ascii_uppercase());
+                }
             }
+        }
+        if self.ssvc.is_none()
+            && let Some(s_val) = props
+                .get("ssvc")
+                .or_else(|| props.get("ssvc_decision"))
+                .or_else(|| props.get("ssvcDecision"))
+        {
+            self.ssvc = match s_val {
+                serde_json::Value::String(s) if !s.trim().is_empty() => {
+                    Some(s.trim().to_ascii_uppercase())
+                }
+                serde_json::Value::Object(obj) => obj
+                    .get("decision")
+                    .or_else(|| obj.get("action"))
+                    .or_else(|| obj.get("priority"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_uppercase()),
+                _ => None,
+            };
         }
         if self.reachability.is_none()
             && let Some(r_val) = props
@@ -904,6 +934,9 @@ pub(super) fn extract_sarif_hint_and_security(
     let mut meta_parts = Vec::new();
     if !meta.cwes.is_empty() {
         meta_parts.push(meta.cwes.join(", "));
+    }
+    if let Some(s) = meta.ssvc {
+        meta_parts.push(format!("SSVC: {s}"));
     }
     if let Some(r) = meta.reachability {
         meta_parts.push(format!("reachability: {r}"));

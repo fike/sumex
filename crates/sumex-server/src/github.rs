@@ -5,6 +5,7 @@ mod api;
 mod auth;
 mod checks;
 mod git_mirror;
+mod review_synthesis;
 mod sticky_comment;
 
 pub use auth::{GitHubAppAuth, build_app_jwt};
@@ -9264,5 +9265,537 @@ export default definePipeline({
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_70_github_poller_publishes_review_synthesis_in_checks_and_comment() {
+        // Unit assertions for git_mirror semantic AST diff helpers.
+        assert!(git_mirror::is_safe_git_rel_path("src/lib.rs"));
+        assert!(!git_mirror::is_safe_git_rel_path(""));
+        assert!(!git_mirror::is_safe_git_rel_path("/abs.rs"));
+        assert!(!git_mirror::is_safe_git_rel_path("-flag.rs"));
+        assert!(!git_mirror::is_safe_git_rel_path("src\\win.rs"));
+        assert!(!git_mirror::is_safe_git_rel_path("src/../evil.rs"));
+        assert!(!git_mirror::is_safe_git_rel_path("a\0b.rs"));
+
+        let ns = b"A\0src/new.rs\0D\0src/old.rs\0M\0src/lib.rs\0R100\0src/a.rs\0src/b.rs\0T\0src/t.rs\0X\0skip\0";
+        let pairs = git_mirror::parse_name_status_z(ns);
+        assert_eq!(
+            pairs,
+            vec![
+                (None, Some("src/new.rs".into())),
+                (Some("src/old.rs".into()), None),
+                (Some("src/lib.rs".into()), Some("src/lib.rs".into())),
+                (Some("src/a.rs".into()), Some("src/b.rs".into())),
+                (Some("src/t.rs".into()), Some("src/t.rs".into())),
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/review-pr");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+
+        let dyn_secret = format!("ghp_{}", "q".repeat(36));
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn stable() -> u32 { 1 }\npub fn legacy() {}\npub fn changed(x: u32) -> u32 { x }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("src/internal.rs"),
+            "pub fn keep(x: u32) -> u32 { x + 1 }\n",
+        )
+        .unwrap();
+        let sarif_out = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": { "driver": { "name": "uirapia" } },
+                "results": [{
+                    "ruleId": "SEC-SSVC-1",
+                    "level": "error",
+                    "message": { "text": format!("Finding leaking {dyn_secret}") },
+                    "properties": { "ssvc": "ACT", "kev": true },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": "src/lib.rs" },
+                            "region": { "startLine": 1 }
+                        }
+                    }]
+                }]
+            }]
+        })
+        .to_string();
+        std::fs::write(repo_dir.join("findings.sarif"), &sarif_out).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step, evalStep } from "@sumex/sdk";
+export default definePipeline({
+  name: "review-synthesis-ci",
+  steps: [
+    step("sarif-scan", {
+      distiller: "sarif",
+      command: ["cat", "findings.sarif"]
+    })
+  ],
+  evals: [
+    evalStep("code-quality", {
+      rubric: "Check API clarity",
+      depends_on: ["sarif-scan"],
+      blocking: false
+    })
+  ]
+});"#,
+        )
+        .unwrap();
+
+        let git_run = |args: &[&str]| {
+            assert!(
+                hermetic_git()
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {:?} failed",
+                args
+            );
+        };
+        git_run(&["init", "-q", "-b", "main"]);
+        git_run(&["config", "user.email", "ci@sumex.dev"]);
+        git_run(&["config", "user.name", "Sumex"]);
+        git_run(&["add", "."]);
+        git_run(&["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8_lossy(
+            &hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        // Feature branch commit modifying public API and internal-only file.
+        git_run(&["checkout", "-q", "-b", "feat/review"]);
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn stable() -> u32 { 1 }\npub fn added() -> bool { true }\npub fn changed(x: u64) -> u64 { x }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("src/internal.rs"),
+            "pub fn keep(x: u32) -> u32 { x.saturating_add(1) }\n",
+        )
+        .unwrap();
+        git_run(&["add", "."]);
+        git_run(&["commit", "-q", "-m", "head"]);
+        let head_sha = String::from_utf8_lossy(
+            &hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        #[derive(Clone)]
+        struct ReviewMockState {
+            base_sha: String,
+            head_sha: String,
+            created: Arc<Mutex<Vec<(u64, Value)>>>,
+            patches: Arc<Mutex<Vec<(u64, Value)>>>,
+            comments: Arc<Mutex<Vec<Value>>>,
+        }
+        let st = ReviewMockState {
+            base_sha,
+            head_sha,
+            created: Arc::new(Mutex::new(vec![])),
+            patches: Arc::new(Mutex::new(vec![])),
+            comments: Arc::new(Mutex::new(vec![])),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": "{\"passed\":true,\"score\":0.92,\"reasoning\":\"API change looks clear\"}"
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/review-pr/pulls",
+                get(|State(s): State<ReviewMockState>| async move {
+                    Json(serde_json::json!([{
+                        "number": 42,
+                        "title": "Review synthesis PR",
+                        "base": { "sha": s.base_sha, "ref": "main" },
+                        "head": { "sha": s.head_sha, "ref": "feat/review", "repo": { "full_name": "acme/review-pr" } },
+                        "user": { "login": "fike" }
+                    }]))
+                }),
+            )
+            .route(
+                "/repos/acme/review-pr",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/review-pr/branches/main",
+                get(|State(s): State<ReviewMockState>| async move {
+                    Json(serde_json::json!({ "name": "main", "commit": { "sha": s.base_sha } }))
+                }),
+            )
+            .route(
+                "/repos/acme/review-pr/tags",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/review-pr/check-runs",
+                post(
+                    |State(s): State<ReviewMockState>, Json(v): Json<Value>| async move {
+                        let mut created = s.created.lock().await;
+                        let id = (created.len() as u64) + 3001;
+                        created.push((id, v));
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/review-pr/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/review-pr/check-runs/{id}",
+                patch(
+                    |State(s): State<ReviewMockState>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     Json(v): Json<Value>| async move {
+                        s.patches.lock().await.push((id, v));
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://github.com/acme/review-pr/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/review-pr/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/review-pr/issues/{pr}/comments",
+                get(|| async { Json(serde_json::json!([])) }).post(
+                    |State(s): State<ReviewMockState>, Json(v): Json<Value>| async move {
+                        s.comments.lock().await.push(v);
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": 42,
+                                "html_url": "https://github.com/acme/review-pr/pull/42#issuecomment-42"
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut vault = SecretVault::new();
+        vault.insert("GH_TEST_SECRET", &dyn_secret);
+        let eval_client = sumex_distill::EvalClient::try_with_timeout(
+            sumex_distill::EvalConfig {
+                base_url: format!("http://{addr}/v1"),
+                model: "judge-test".into(),
+                api_key: None,
+                allowed_models: vec![],
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            Some(eval_client),
+            vault,
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/review-pr".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(false);
+
+        poller.poll_repo("acme/review-pr").await.unwrap();
+
+        let comments = st.comments.lock().await;
+        assert_eq!(comments.len(), 1);
+        let body = comments[0]["body"].as_str().unwrap();
+        assert!(body.contains("Blast Radius: `"), "{body}");
+        assert!(body.contains("#### 🔍 Semantic AST Diff"), "{body}");
+        assert!(
+            body.contains("`+1` added · `~1` modified · `-1` removed/breaking · `1` internal-only"),
+            "{body}"
+        );
+        assert!(body.contains("pub fn added() -> bool"), "{body}");
+        assert!(body.contains("pub fn changed(x: u32) -> u32"), "{body}");
+        assert!(body.contains("#### 🧪 LLM-as-a-Judge Evals"), "{body}");
+        assert!(body.contains("API change looks clear"), "{body}");
+        assert!(body.contains("#### 🛡️ AppSec & SARIF Summary"), "{body}");
+        assert!(body.contains("`ACT`: 1"), "{body}");
+        assert!(body.contains("`KEV`: 1"), "{body}");
+        assert!(body.contains("[REDACTED_BY_SUMEX]"), "{body}");
+        assert!(!body.contains(&dyn_secret), "{body}");
+
+        let patches = st.patches.lock().await;
+        let ci_check = patches
+            .iter()
+            .rfind(|(_, v)| v["name"] == "Sumex CI (Checks API)")
+            .map(|(_, v)| v)
+            .expect("missing Sumex CI check");
+        assert!(
+            ci_check["output"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("Blast Radius ")
+        );
+        assert!(
+            ci_check["output"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("#### 🔍 Semantic AST Diff")
+        );
+
+        let created = st.created.lock().await;
+        let policy_check = created
+            .iter()
+            .rfind(|(_, v)| v["name"] == "Sumex Policy")
+            .map(|(_, v)| v)
+            .expect("missing Sumex Policy check");
+        let policy_summary = policy_check["output"]["summary"].as_str().unwrap();
+        let policy_text = policy_check["output"]["text"].as_str().unwrap();
+        assert!(policy_summary.contains("Blast Radius "), "{policy_summary}");
+        assert!(
+            policy_text.contains("**Semantic AST Diff:** `+1` added"),
+            "{policy_text}"
+        );
+        assert!(
+            policy_text.contains("**Eval Verdicts:** `1/1` passed"),
+            "{policy_text}"
+        );
+        assert!(
+            policy_text.contains("**AppSec & SARIF:** `1` finding(s)"),
+            "{policy_text}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_70_git_mirror_semantic_diff_helpers_cover_bounds_fallbacks_and_edge_cases() {
+        assert_eq!(git_mirror::MAX_SEMANTIC_DIFF_FILES, 64);
+        assert_eq!(git_mirror::MAX_SEMANTIC_DIFF_BLOB_BYTES, 524_288);
+
+        assert!(git_mirror::is_safe_git_rel_path("src/lib.rs"));
+        assert!(git_mirror::is_safe_git_rel_path("a/b.ts"));
+        for bad in [
+            "",
+            "a\0b",
+            "/abs.rs",
+            "-flag.rs",
+            "a\\b.rs",
+            "../escape.rs",
+            "a/../b.rs",
+        ] {
+            assert!(
+                !git_mirror::is_safe_git_rel_path(bad),
+                "expected unsafe path rejected: {bad:?}"
+            );
+        }
+
+        let name_status = b"A\0add.rs\0D\0del.rs\0M\0mod.rs\0T\0typ.rs\0R100\0old.rs\0new.rs\0C100\0orig.rs\0copy.rs\0X\0";
+        assert_eq!(
+            git_mirror::parse_name_status_z(name_status),
+            vec![
+                (None, Some("add.rs".into())),
+                (Some("del.rs".into()), None),
+                (Some("mod.rs".into()), Some("mod.rs".into())),
+                (Some("typ.rs".into()), Some("typ.rs".into())),
+                (Some("old.rs".into()), Some("new.rs".into())),
+                (Some("orig.rs".into()), Some("copy.rs".into())),
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_dir = dir.path().join("does-not-exist");
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&missing_dir, "-evil", "src/lib.rs", 1024)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&missing_dir, "deadbeef", "../escape.rs", 1024)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+
+        let base_lib = "pub fn base_fn() -> u8 { 1 }\n";
+        std::fs::write(repo_dir.join("src/lib.rs"), base_lib).unwrap();
+        std::fs::write(repo_dir.join("src/removed.rs"), "pub fn gone() {}\n").unwrap();
+        std::fs::write(repo_dir.join("src/renamed.rs"), "pub fn stay() {}\n").unwrap();
+        std::fs::write(repo_dir.join("src/exec.rs"), "pub fn run() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("lib.rs", repo_dir.join("src/link.rs")).unwrap();
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "src/exec.rs"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn base_fn(x: u8) -> u8 { x }\n",
+        )
+        .unwrap();
+        git(&["rm", "-q", "src/removed.rs"]);
+        std::fs::write(repo_dir.join("src/added.rs"), "pub fn brand_new() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        git(&["mv", "src/renamed.rs", "src/renamed.txt"]);
+        git(&["commit", "-q", "-m", "rename-to-txt"]);
+        let rename_to_txt_sha = git(&["rev-parse", "HEAD"]);
+
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&repo_dir, &base_sha, "src/exec.rs", 1024)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pub fn run() {}\n")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&repo_dir, &base_sha, "src/link.rs", 1024)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(
+                &repo_dir,
+                &base_sha,
+                "src/lib.rs",
+                base_lib.len()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(base_lib)
+        );
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(
+                &repo_dir,
+                &base_sha,
+                "src/lib.rs",
+                base_lib.len() - 1
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        let diff_summary =
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, &base_sha, &head_sha, "")
+                .await
+                .expect("expected semantic diff summary");
+        let paths: Vec<&str> = diff_summary.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"src/lib.rs"), "{paths:?}");
+        assert!(paths.contains(&"src/added.rs"), "{paths:?}");
+        assert!(paths.contains(&"src/removed.rs"), "{paths:?}");
+
+        let dup_diff =
+            "diff --git a/src/lib.rs b/src/lib.rs\ndiff --git a/src/lib.rs b/src/lib.rs\n";
+        assert!(
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, "-evil", &head_sha, dup_diff)
+                .await
+                .is_none()
+        );
+        assert!(
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, &base_sha, "-evil", dup_diff)
+                .await
+                .is_none()
+        );
+
+        let fallback = git_mirror::compute_pr_semantic_ast_diff(
+            &repo_dir,
+            "0123456789abcdef0123456789abcdef01234567",
+            &head_sha,
+            dup_diff,
+        )
+        .await
+        .expect("expected fallback summary");
+        assert_eq!(fallback.files.len(), 1);
+        assert_eq!(fallback.files[0].path, "src/lib.rs");
+
+        assert!(
+            git_mirror::compute_pr_semantic_ast_diff(&repo_dir, &head_sha, &rename_to_txt_sha, "")
+                .await
+                .is_none()
+        );
     }
 }

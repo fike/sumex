@@ -449,19 +449,44 @@ pub(super) fn compose_sticky_pr_comment(
 }
 
 impl GitHubPoller {
+    #[cfg(test)]
     pub(super) async fn build_evidence_markdown(
         &self,
         res: &crate::engine::RunResult,
         pr_number: u64,
     ) -> String {
-        self.build_ref_evidence_markdown(res, &format!("PR #{pr_number}"))
+        self.build_evidence_markdown_with_review(res, pr_number, None)
             .await
+    }
+
+    pub(super) async fn build_evidence_markdown_with_review(
+        &self,
+        res: &crate::engine::RunResult,
+        pr_number: u64,
+        semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
+    ) -> String {
+        self.build_ref_evidence_markdown_with_review(
+            res,
+            &format!("PR #{pr_number}"),
+            semantic_diff,
+        )
+        .await
     }
 
     pub(super) async fn build_ref_evidence_markdown(
         &self,
         res: &crate::engine::RunResult,
         ref_label: &str,
+    ) -> String {
+        self.build_ref_evidence_markdown_with_review(res, ref_label, None)
+            .await
+    }
+
+    pub(super) async fn build_ref_evidence_markdown_with_review(
+        &self,
+        res: &crate::engine::RunResult,
+        ref_label: &str,
+        semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
     ) -> String {
         let icon = if res.state == "PASSED"
             && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
@@ -492,8 +517,11 @@ impl GitHubPoller {
             utf8_prefix(&res.virtual_tree_hash, 24)
         ));
         md.push_str(&format!(
-            "- **Policy:** `{:?}` (Risk: `{:?}`) | **SLSA Provenance v1:** `{}`\n\n",
-            res.policy.decision, res.policy.risk_level, res.provenance_cas_hash
+            "- **Policy:** `{:?}` (Risk: `{:?}`, Blast Radius: `{:.2}`) | **SLSA Provenance v1:** `{}`\n\n",
+            res.policy.decision,
+            res.policy.risk_level,
+            res.policy.blast_radius_score,
+            res.provenance_cas_hash
         ));
 
         if !res.policy.violations.is_empty() {
@@ -502,6 +530,24 @@ impl GitHubPoller {
                 md.push_str(&format!("- `{v}`\n"));
             }
             md.push('\n');
+        }
+
+        let redact = |s: &str| self.engine.redact_str(s);
+        if let Some(sd) = semantic_diff
+            && let Some(section) =
+                super::review_synthesis::render_semantic_ast_diff_markdown(sd, redact)
+        {
+            md.push_str(&section);
+        }
+        if let Some(section) =
+            super::review_synthesis::render_eval_verdicts_markdown(&res.eval_verdicts, redact)
+        {
+            md.push_str(&section);
+        }
+        if let Some(section) =
+            super::review_synthesis::render_appsec_sarif_markdown(&res.diagnostics, redact)
+        {
+            md.push_str(&section);
         }
 
         let mut step_logs: HashMap<String, String> = HashMap::new();

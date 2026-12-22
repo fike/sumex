@@ -730,8 +730,8 @@ pub(super) fn check_run_verdict_for_run(
                 res.patch_to_feedback_ms
             ),
             format!(
-                "Human review required ({reason}) | Run `{}` | SLSA `{}`",
-                res.run_id, res.provenance_cas_hash
+                "Human review required ({reason}) | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
+                res.policy.blast_radius_score, res.run_id, res.provenance_cas_hash
             ),
         );
     }
@@ -744,7 +744,10 @@ pub(super) fn check_run_verdict_for_run(
     (
         conclusion,
         format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
-        format!("Run `{}` | SLSA `{}`", res.run_id, res.provenance_cas_hash),
+        format!(
+            "Blast Radius {:.2} | Run `{}` | SLSA `{}`",
+            res.policy.blast_radius_score, res.run_id, res.provenance_cas_hash
+        ),
     )
 }
 
@@ -814,8 +817,8 @@ pub(super) fn policy_check_run_verdict(
                     res.policy.risk_level
                 ),
                 format!(
-                    "Human review required ({reason}) | Run `{}` | SLSA `{}`",
-                    res.run_id, res.provenance_cas_hash
+                    "Human review required ({reason}) | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
+                    res.policy.blast_radius_score, res.run_id, res.provenance_cas_hash
                 ),
             )
         }
@@ -826,8 +829,12 @@ pub(super) fn policy_check_run_verdict(
                 res.policy.decision, res.policy.risk_level
             ),
             format!(
-                "Policy {:?} ({:?} risk) | Run `{}` | SLSA `{}`",
-                res.policy.decision, res.policy.risk_level, res.run_id, res.provenance_cas_hash
+                "Policy {:?} ({:?} risk) | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
+                res.policy.decision,
+                res.policy.risk_level,
+                res.policy.blast_radius_score,
+                res.run_id,
+                res.provenance_cas_hash
             ),
         ),
     }
@@ -1807,6 +1814,18 @@ impl GitHubPoller {
         res: &crate::engine::RunResult,
         target_url: Option<&str>,
     ) {
+        self.report_policy_check_with_review(repo, sha, res, target_url, None)
+            .await;
+    }
+
+    pub(super) async fn report_policy_check_with_review(
+        &self,
+        repo: &str,
+        sha: &str,
+        res: &crate::engine::RunResult,
+        target_url: Option<&str>,
+        semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
+    ) {
         if self.config.dry_run_status {
             return;
         }
@@ -1824,8 +1843,10 @@ impl GitHubPoller {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let review_addendum =
+            super::review_synthesis::render_policy_review_addendum(res, semantic_diff);
         let text = format!(
-            "### Sumex Policy Verdict\n\n- **Decision:** `{:?}`\n- **Risk Level:** `{:?}`\n- **Blast Radius:** `{:.2}`\n- **Violations:**\n{violations_md}\n",
+            "### Sumex Policy Verdict\n\n- **Decision:** `{:?}`\n- **Risk Level:** `{:?}`\n- **Blast Radius:** `{:.2}`\n{review_addendum}- **Violations:**\n{violations_md}\n",
             res.policy.decision, res.policy.risk_level, res.policy.blast_radius_score
         );
         let output = serde_json::json!({
