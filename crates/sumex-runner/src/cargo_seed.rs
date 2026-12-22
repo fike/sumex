@@ -222,14 +222,18 @@ fn verify_seed_tree_confined(
 }
 
 #[cfg(unix)]
+fn owner_writable_mode(mode: u32, is_dir: bool) -> Option<u32> {
+    let extra = if is_dir { 0o700 } else { 0o200 };
+    (mode & extra != extra).then_some(mode | extra)
+}
+
+#[cfg(unix)]
 fn ensure_owner_writable(path: &Path, is_dir: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path)?;
     let mut perms = meta.permissions();
-    let mode = perms.mode();
-    let extra = if is_dir { 0o700 } else { 0o200 };
-    if mode & extra != extra {
-        perms.set_mode(mode | extra);
+    if let Some(new_mode) = owner_writable_mode(perms.mode(), is_dir) {
+        perms.set_mode(new_mode);
         std::fs::set_permissions(path, perms)?;
     }
     Ok(())
@@ -1185,5 +1189,115 @@ mod tests {
             assert!(!bad.status.success());
             set_tree_writable(&seed_root, true);
         }
+    }
+
+    #[tokio::test]
+    async fn issue_246_depth_limits_owner_writable_depth1_scan_and_overlay_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Depth-1 subdirectory file catches inverted recursion guard in scan_seed_tree_confined.
+        let depth1_seed = tmp.path().join("depth1");
+        std::fs::create_dir_all(depth1_seed.join("d1")).unwrap();
+        std::fs::write(depth1_seed.join("d1/f.bin"), b"12345").unwrap();
+        assert_eq!(
+            verify_seed_tree_confined(&depth1_seed, Some(5)).unwrap(),
+            SeedScanResult::Ready(5)
+        );
+        assert_eq!(
+            verify_seed_tree_confined(&depth1_seed, Some(4)).unwrap(),
+            SeedScanResult::TooLarge
+        );
+
+        // 2. Exact MAX_SEED_SYMLINK_DEPTH (64) succeeds; 65 fails with InvalidData for scan & copy.
+        let deep_ok = tmp.path().join("deep-ok");
+        let mut cur = deep_ok.clone();
+        for i in 0..MAX_SEED_SYMLINK_DEPTH {
+            cur = cur.join(format!("l{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("leaf.bin"), b"ok").unwrap();
+        assert_eq!(
+            verify_seed_tree_confined(&deep_ok, None).unwrap(),
+            SeedScanResult::Ready(2)
+        );
+        let deep_ok_dst = tmp.path().join("deep-ok-dst");
+        copy_seed_tree(&deep_ok, &deep_ok, &deep_ok_dst, 0).unwrap();
+
+        let deep_bad = cur.join("l64");
+        std::fs::create_dir_all(&deep_bad).unwrap();
+        assert_eq!(
+            verify_seed_tree_confined(&deep_ok, None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let deep_bad_dst = tmp.path().join("deep-bad-dst");
+        assert_eq!(
+            copy_seed_tree(&deep_ok, &deep_ok, &deep_bad_dst, 0)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // 3. owner_writable_mode & ensure_owner_writable bitmask checks.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(owner_writable_mode(0o755, true), None);
+            assert_eq!(owner_writable_mode(0o555, true), Some(0o755));
+            assert_eq!(owner_writable_mode(0o644, false), None);
+            assert_eq!(owner_writable_mode(0o444, false), Some(0o644));
+
+            let ro_dir = tmp.path().join("ro-dir");
+            let ro_file = ro_dir.join("ro.bin");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            std::fs::write(&ro_file, b"ro").unwrap();
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            ensure_owner_writable(&ro_dir, true).unwrap();
+            ensure_owner_writable(&ro_file, false).unwrap();
+            assert_eq!(
+                std::fs::metadata(&ro_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                std::fs::metadata(&ro_file).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        // 4. EnvOverlayRunner::with_cargo_target_seed wires seed staging through OverlayIsolatedRunner.
+        let src = tmp.path().join("ov-src");
+        let seeds = tmp.path().join("ov-seeds");
+        let ov_target = tmp.path().join("ov-target");
+        std::fs::create_dir_all(src.join("debug/deps")).unwrap();
+        std::fs::write(src.join("debug/deps/libov.rlib"), b"overlay-seed").unwrap();
+        let fp = compute_rustc_toolchain_fingerprint("rustc 1.98.0-ov");
+        publish_cargo_target_seed(&src, &seeds, "fike/ov-seed", &fp).unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".into(),
+            ov_target.to_string_lossy().into_owned(),
+        );
+        let ov_runner = crate::OverlayIsolatedRunner::with_extra_env(extra).with_cargo_target_seed(
+            CargoTargetSeedConfig {
+                seed_root: seeds,
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: fp,
+            },
+        );
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: "fike/ov-seed".into(),
+            ..Default::default()
+        };
+        let out = ov_runner
+            .execute_step_with_context(ws.path(), &mk_step("ov", vec!["true"]), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.compile_cache_seed_outcome.as_deref(), Some("hit_copy"));
     }
 }
