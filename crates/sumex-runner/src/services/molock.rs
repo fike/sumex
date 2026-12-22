@@ -15,6 +15,10 @@ use tokio::sync::Notify;
 
 /// Maximum bytes read from any single loopback HTTP request or response.
 pub const MAX_MOLOCK_HTTP_BYTES: usize = 64 * 1024;
+
+pub(crate) fn exceeds_http_cap(current_len: usize, incoming_len: usize) -> bool {
+    current_len.saturating_add(incoming_len) > MAX_MOLOCK_HTTP_BYTES
+}
 /// Maximum injected fault delay supported by a mock route (`30s`).
 pub const MAX_MOLOCK_DELAY_MS: u64 = 30_000;
 /// Lowercase header name carrying the per-step `molock` isolation token.
@@ -238,6 +242,11 @@ pub(crate) fn clamped_delay_ms(delay_ms: u64) -> u64 {
     delay_ms.min(MAX_MOLOCK_DELAY_MS)
 }
 
+pub(crate) fn nonzero_delay(delay_ms: u64) -> Option<Duration> {
+    let clamped = clamped_delay_ms(delay_ms);
+    (clamped > 0).then(|| Duration::from_millis(clamped))
+}
+
 async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, &'static str> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
@@ -250,7 +259,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, 
         if n == 0 {
             break;
         }
-        if buf.len() + n > MAX_MOLOCK_HTTP_BYTES {
+        if exceeds_http_cap(buf.len(), n) {
             return Err("http request exceeds maximum size");
         }
         buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
@@ -361,9 +370,8 @@ async fn handle_connection(
         *slot += 1;
     }
 
-    let delay = clamped_delay_ms(route.delay_ms);
-    if delay > 0 {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
+    if let Some(delay) = nonzero_delay(route.delay_ms) {
+        tokio::time::sleep(delay).await;
     }
     if route.fault.as_deref() == Some("reset") {
         drop(stream);
@@ -434,7 +442,7 @@ pub async fn http_get_loopback(
         if read_res == 0 {
             break;
         }
-        if buf.len() + read_res > MAX_MOLOCK_HTTP_BYTES {
+        if exceeds_http_cap(buf.len(), read_res) {
             return Err(RunnerError::ServiceFailed(
                 "loopback HTTP response exceeded 64 KiB cap".into(),
             ));
@@ -449,6 +457,7 @@ pub struct EmbeddedMolockServer {
     port: u16,
     session_token: Option<String>,
     shutdown: Arc<Notify>,
+    graceful_exit: Arc<std::sync::atomic::AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -470,12 +479,17 @@ impl EmbeddedMolockServer {
         let counts = Arc::new(Mutex::new(vec![0usize; route_count]));
         let shutdown = Arc::new(Notify::new());
         let shutdown_rx = Arc::clone(&shutdown);
+        let graceful_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let graceful_rx = Arc::clone(&graceful_exit);
         let session_for_loop = session_token.clone();
 
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.notified() => break,
+                    _ = shutdown_rx.notified() => {
+                        graceful_rx.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else {
                             break;
@@ -495,6 +509,7 @@ impl EmbeddedMolockServer {
             port,
             session_token,
             shutdown,
+            graceful_exit,
             task: Some(task),
         })
     }
@@ -526,6 +541,15 @@ impl EmbeddedMolockServer {
         if let Some(handle) = self.task.take() {
             let _ = handle.await;
         }
+        if !self
+            .graceful_exit
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tracing::warn!(
+                port = self.port,
+                "embedded molock server exited before shutdown signal"
+            );
+        }
     }
 }
 
@@ -541,6 +565,41 @@ impl Drop for EmbeddedMolockServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_defaults_caps_headers_and_delay_helper() {
+        assert_eq!(MAX_MOLOCK_HTTP_BYTES, 65_536);
+        let default_route: MolockRoute =
+            serde_json::from_str(r#"{"method":"GET","path":"/d"}"#).unwrap();
+        assert_eq!(default_route.status, 200);
+        assert_eq!(default_route.content_type, "application/json");
+
+        assert!(!exceeds_http_cap(MAX_MOLOCK_HTTP_BYTES, 0));
+        assert!(!exceeds_http_cap(MAX_MOLOCK_HTTP_BYTES - 1, 1));
+        assert!(exceeds_http_cap(MAX_MOLOCK_HTTP_BYTES, 1));
+        assert!(!exceeds_http_cap(0, MAX_MOLOCK_HTTP_BYTES));
+        assert!(exceeds_http_cap(0, MAX_MOLOCK_HTTP_BYTES + 1));
+        assert!(!exceeds_http_cap(100, 100));
+
+        assert_eq!(nonzero_delay(0), None);
+        assert_eq!(nonzero_delay(10), Some(Duration::from_millis(10)));
+        assert_eq!(
+            nonzero_delay(99_999),
+            Some(Duration::from_millis(MAX_MOLOCK_DELAY_MS))
+        );
+
+        let exact_req_prefix = b"GET / HTTP/1.1\r\n\r\n";
+        let mut exact_req = exact_req_prefix.to_vec();
+        exact_req.resize(MAX_MOLOCK_HTTP_BYTES, b'x');
+        assert!(parse_http_request(&exact_req).is_ok());
+
+        let exact_resp_prefix = b"HTTP/1.1 200 OK\r\n\r\n";
+        let mut exact_resp = exact_resp_prefix.to_vec();
+        exact_resp.resize(MAX_MOLOCK_HTTP_BYTES, b'y');
+        assert!(parse_http_response(&exact_resp).is_ok());
+        exact_resp.push(b'z');
+        assert!(parse_http_response(&exact_resp).is_err());
+    }
 
     #[test]
     fn parses_http_requests_responses_and_formats_sse_and_verify() {
@@ -562,6 +621,7 @@ mod tests {
             201,
             "text/plain\r\nX-Evil: 1",
             &BTreeMap::from([
+                ("".into(), "drop-empty-key".into()),
                 ("X-Ok".into(), "val\r\nInjected: 2".into()),
                 ("Content-Length".into(), "999".into()),
                 ("Content-Type".into(), "bad".into()),
@@ -575,6 +635,7 @@ mod tests {
         assert!(resp_str.contains("Content-Length: 2\r\n"));
         assert!(resp_str.contains("X-Ok: valInjected: 2\r\n"));
         assert!(!resp_str.contains("Content-Length: 999"));
+        assert!(!resp_str.contains("drop-empty-key"));
         let parsed = parse_http_response(&resp_bytes).unwrap();
         assert_eq!(parsed.status, 201);
         assert_eq!(parsed.body, "ok");
@@ -717,7 +778,9 @@ mod tests {
             http_get_loopback(port, "/reset", Some("sec-1"), Duration::from_secs(2)).await;
         assert!(reset_res.is_err());
 
+        let graceful = Arc::clone(&srv.graceful_exit);
         srv.shutdown().await;
+        assert!(graceful.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
@@ -758,6 +821,13 @@ mod tests {
                 MAX_MOLOCK_HTTP_BYTES + 1
             );
             s2.write_all(huge.as_bytes()).await.unwrap();
+
+            let mut s3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let prefix = "POST /exact HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ";
+            let body_len = MAX_MOLOCK_HTTP_BYTES - (prefix.len() + 5 + 4);
+            let exact = format!("{prefix}{body_len:05}\r\n\r\n{}", "a".repeat(body_len));
+            assert_eq!(exact.len(), MAX_MOLOCK_HTTP_BYTES);
+            s3.write_all(exact.as_bytes()).await.unwrap();
         });
 
         let (mut srv1, _) = listener.accept().await.unwrap();
@@ -768,6 +838,10 @@ mod tests {
 
         let (mut srv2, _) = listener.accept().await.unwrap();
         assert!(read_http_request(&mut srv2).await.is_err());
+
+        let (mut srv3, _) = listener.accept().await.unwrap();
+        let exact_parsed = read_http_request(&mut srv3).await.unwrap();
+        assert_eq!(exact_parsed.path, "/exact");
         client.await.unwrap();
     }
 

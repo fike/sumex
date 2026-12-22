@@ -430,14 +430,6 @@ impl StepServicesGuard {
     }
 }
 
-impl Drop for StepServicesGuard {
-    fn drop(&mut self) {
-        while let Some(running) = self.services.pop() {
-            drop(running);
-        }
-    }
-}
-
 async fn start_single_service(
     workspace_root: &Path,
     step: &StepSpec,
@@ -771,6 +763,33 @@ mod tests {
             None,
         );
         assert_eq!(redis_env["REDIS_URL"], "redis://127.0.0.1:6380");
+
+        // External branch URL overrides DATABASE_URL for postgres only, not redis.
+        let branch =
+            ExternalBranchHandle::for_test("br-9", Some("postgres://u@127.0.0.1:5432/ephemeral"));
+        let pg_branch_env = build_service_env_vars(
+            &mk_svc("pg-ext", ServiceKind::Postgres),
+            None,
+            None,
+            Some(&branch),
+            None,
+        );
+        assert_eq!(
+            pg_branch_env["DATABASE_URL"],
+            "postgres://u@127.0.0.1:5432/ephemeral"
+        );
+        let redis_branch_env = build_service_env_vars(
+            &mk_svc("redis-ext", ServiceKind::Redis),
+            None,
+            None,
+            Some(&branch),
+            None,
+        );
+        assert!(!redis_branch_env.contains_key("DATABASE_URL"));
+        assert_eq!(
+            redis_branch_env["SUMEX_SVC_REDIS_EXT_URL"],
+            "postgres://u@127.0.0.1:5432/ephemeral"
+        );
     }
 
     #[test]
@@ -933,13 +952,10 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         std::fs::create_dir_all(&snap).unwrap();
         std::fs::write(snap.join("marker.txt"), "seed").unwrap();
 
-        // Closed port readiness timeout.
-        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = unused.local_addr().unwrap().port();
-        drop(unused);
+        // Closed privileged loopback port (port 1) triggers TCP readiness timeout without racing ephemeral ports.
         let mut timeout_svc = mk_svc("slow", ServiceKind::Redis);
         timeout_svc.startup_timeout_ms = 100;
-        let err = wait_for_service_readiness(&timeout_svc, closed_port, None, None)
+        let err = wait_for_service_readiness(&timeout_svc, 1, None, None)
             .await
             .unwrap_err();
         assert!(matches!(err, RunnerError::ServiceFailed(msg) if msg.contains("readiness check")));
@@ -996,5 +1012,154 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(closed, "subprocess port leaked on guard drop");
+    }
+
+    #[tokio::test]
+    async fn covers_molock_session_false_custom_cmd_readiness_path_and_branch_shutdown() {
+        let ws = tempfile::tempdir().unwrap();
+        let py = if Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+
+        // 1. Embedded molock with session_isolation = false omits MOLOCK_SESSION.
+        let no_sess_svc = mk_svc("open-mock", ServiceKind::Molock);
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![no_sess_svc]))
+            .await
+            .unwrap();
+        assert!(!guard.env().contains_key("MOLOCK_SESSION"));
+        guard.shutdown().await;
+
+        // 2. Embedded molock honors explicit readiness_path (fails when path returns 404).
+        let mut bad_probe = mk_svc("bad-probe", ServiceKind::Molock);
+        bad_probe.readiness_path = Some("/missing-health".into());
+        bad_probe.startup_timeout_ms = 100;
+        let err = match StepServicesGuard::start_all(ws.path(), &mk_step(vec![bad_probe])).await {
+            Ok(_) => panic!("expected readiness failure for custom readiness_path"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, RunnerError::ServiceFailed(msg) if msg.contains("readiness check")));
+
+        // 3. Custom command on molock spawns subprocess instead of embedded server.
+        let py_custom = r#"
+import http.server, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "6")
+        self.end_headers()
+        self.wfile.write(b"custom")
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+        let mut custom_molock = mk_svc("custom-mock", ServiceKind::Molock);
+        custom_molock.readiness_path = Some("/".into());
+        custom_molock.command = vec![py.into(), "-c".into(), py_custom.into(), "{port}".into()];
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![custom_molock]))
+            .await
+            .unwrap();
+        let port: u16 = guard.env()["SUMEX_SVC_CUSTOM_MOCK_PORT"].parse().unwrap();
+        let body = molock::http_get_loopback(port, "/", None, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .body;
+        assert_eq!(body, "custom");
+        guard.shutdown().await;
+
+        // 4. Neon branch hook + custom command spawns local process AND DELETEs branch on shutdown().
+        let neon_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let neon_port = neon_listener.local_addr().unwrap().port();
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted_srv = std::sync::Arc::clone(&deleted);
+        let neon_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(2), neon_listener.accept())
+                        .await
+                        .expect("timed out waiting for neon call")
+                        .unwrap();
+                let mut buf = [0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                    .await
+                    .unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let resp = if raw.starts_with("POST ") {
+                    molock::format_http_response(
+                        201,
+                        "application/json",
+                        &BTreeMap::new(),
+                        br#"{"branch":{"id":"br-drop-1"}}"#,
+                    )
+                } else {
+                    if raw.starts_with("DELETE ") {
+                        deleted_srv.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    molock::format_http_response(200, "application/json", &BTreeMap::new(), b"{}")
+                };
+                tokio::io::AsyncWriteExt::write_all(&mut stream, &resp)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut pg_hybrid = mk_svc("pg-hyb", ServiceKind::Postgres);
+        pg_hybrid.readiness_path = Some("/".into());
+        pg_hybrid.command = vec![py.into(), "-c".into(), py_custom.into(), "{port}".into()];
+        pg_hybrid.branch_hook = Some(ServiceBranchHook::Neon {
+            project_id: "p1".into(),
+            parent_branch_id: None,
+            api_base_url: format!("http://127.0.0.1:{neon_port}/api/v2"),
+        });
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![pg_hybrid]))
+            .await
+            .unwrap();
+        assert_eq!(guard.env()["SUMEX_SVC_PG_HYB_BRANCH_ID"], "br-drop-1");
+        assert!(guard.env().contains_key("SUMEX_SVC_PG_HYB_PORT"));
+        guard.shutdown().await;
+        neon_srv.await.unwrap();
+        assert!(deleted.load(std::sync::atomic::Ordering::Acquire));
+
+        // 5. Grandchild daemon started under sh is killed by RunningService::drop process-group kill.
+        let mut pgid_svc = mk_svc("grandchild", ServiceKind::Redis);
+        pgid_svc.readiness_path = Some("/".into());
+        pgid_svc.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("{py} -c \"$1\" \"$2\" & wait",),
+            "sh".into(),
+            py_custom.into(),
+            "{port}".into(),
+        ];
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![pgid_svc]))
+            .await
+            .unwrap();
+        let gc_port: u16 = guard.env()["SUMEX_SVC_GRANDCHILD_PORT"].parse().unwrap();
+        assert_eq!(
+            molock::http_get_loopback(gc_port, "/", None, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .body,
+            "custom"
+        );
+        drop(guard);
+        let mut gc_closed = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], gc_port)),
+                Duration::from_millis(50),
+            )
+            .is_err()
+            {
+                gc_closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            gc_closed,
+            "grandchild daemon leaked after RunningService::drop"
+        );
     }
 }

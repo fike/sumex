@@ -3,7 +3,7 @@
 //! External database/storage branching hooks for declarative step services:
 //! loopback Neon branch create/delete API client and Kubernetes `VolumeSnapshot` PVC manifests.
 
-use super::molock::{MAX_MOLOCK_HTTP_BYTES, parse_http_response};
+use super::molock::{exceeds_http_cap, parse_http_response};
 use crate::RunnerError;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -30,6 +30,20 @@ pub struct ExternalBranchHandle {
     api_base_url: String,
     project_id: String,
     api_key: Option<String>,
+}
+
+#[cfg(test)]
+impl ExternalBranchHandle {
+    pub(crate) fn for_test(branch_id: &str, database_url: Option<&str>) -> Self {
+        Self {
+            provider: "neon".to_string(),
+            branch_id: branch_id.to_string(),
+            database_url: database_url.map(str::to_string),
+            api_base_url: "http://127.0.0.1:9000".to_string(),
+            project_id: "p".to_string(),
+            api_key: None,
+        }
+    }
 }
 
 /// Parses an `http://` URL restricted strictly to loopback hosts (`127.0.0.1`, `localhost`, `[::1]`)
@@ -215,7 +229,7 @@ async fn send_loopback_json_request(
         if n == 0 {
             break;
         }
-        if buf.len() + n > MAX_MOLOCK_HTTP_BYTES {
+        if exceeds_http_cap(buf.len(), n) {
             return Err(RunnerError::ServiceFailed(
                 "branch_hook response exceeded 64 KiB cap".into(),
             ));
@@ -333,18 +347,22 @@ mod tests {
         for bad in [
             "https://console.neon.tech/api/v2",
             "http://example.com/api",
-            "http://user@127.0.0.1:9000",
             "http://127.0.0.1:0/api",
             "http://127.0.0.1:abc/api",
             "http://[::1/api",
             "http://[::1]evil",
             "http://127.0.0.1:9000/a b",
-            "http://",
         ] {
             assert!(
                 parse_loopback_http_url(bad).is_err(),
                 "expected error for {bad}"
             );
+        }
+        for bad_auth in ["http://user@127.0.0.1:9000", "http://"] {
+            assert!(matches!(
+                parse_loopback_http_url(bad_auth),
+                Err(RunnerError::ServiceFailed(msg)) if msg.contains("userinfo or empty host")
+            ));
         }
     }
 
@@ -405,7 +423,11 @@ mod tests {
 
         let srv = tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                        .await
+                        .expect("timed out waiting for neon request")
+                        .unwrap();
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap();
                 let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
