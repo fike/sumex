@@ -1064,6 +1064,12 @@ async fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    if let Err(err) = sumex_runner::sandbox::harden_process_non_dumpable() {
+        warn!(
+            error = %err,
+            "failed to disable process dumpability (PR_SET_DUMPABLE=0)"
+        );
+    }
 
     let raw_argv: Vec<String> = std::env::args().collect();
     for flag in detect_worker_cli_secret_flags(&raw_argv) {

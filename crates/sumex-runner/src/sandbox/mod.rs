@@ -170,6 +170,20 @@ pub struct KernelCapabilities {
     pub userns_reason: Option<String>,
 }
 
+/// Disables process dumpability (`PR_SET_DUMPABLE=0`) on Linux so same-UID child processes
+/// cannot read `/proc/<ppid>/environ` or attach `ptrace` to the control plane or worker daemon.
+pub fn harden_process_non_dumpable() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` takes only scalar integer arguments.
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Probes host Linux kernel isolation capabilities without mutating step state.
 pub fn probe_kernel_capabilities(cgroup_parent: Option<&Path>) -> KernelCapabilities {
     #[cfg(target_os = "linux")]
@@ -652,5 +666,35 @@ mod tests {
             ..PreparedStepSandbox::disabled()
         };
         assert!(sc_only.has_pre_exec_hooks());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn harden_process_non_dumpable_sets_dumpable_zero_in_child() {
+        // SAFETY: forked child performs only async-signal-safe `prctl` calls and `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: scalar `prctl` calls only; immediate `_exit`.
+            unsafe {
+                if harden_process_non_dumpable().is_err() {
+                    libc::_exit(1);
+                }
+                let dumpable = libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0);
+                libc::_exit(if dumpable == 0 { 0 } else { 2 });
+            }
+        }
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: `pid` is our forked child and `status` is valid writable memory.
+            let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert_eq!(rc, pid);
+            break;
+        }
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 }

@@ -849,6 +849,13 @@ fn build_optional_eval_client(args: &Args) -> Result<Option<EvalClient>> {
 }
 
 fn build_secret_vault(args: &Args) -> Result<SecretVault> {
+    build_secret_vault_with(args, |k| std::env::var(k).ok())
+}
+
+fn build_secret_vault_with(
+    args: &Args,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<SecretVault> {
     let mut secrets = SecretVault::load(args.secrets_file.as_deref())?;
     for (name, opt_val) in [
         ("SUMEX_GITHUB_TOKEN", args.github_token.as_deref()),
@@ -857,6 +864,17 @@ fn build_secret_vault(args: &Args) -> Result<SecretVault> {
         ("SUMEX_K8S_TOKEN", args.k8s_token.as_deref()),
     ] {
         if let Some(val) = opt_val.filter(|v| !v.trim().is_empty()) {
+            secrets.insert(name, val);
+        }
+    }
+    for name in [
+        "SUMEX_NEON_API_KEY",
+        "COSIGN_PASSWORD",
+        "COSIGN_PRIVATE_KEY",
+        "SIGSTORE_ID_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    ] {
+        if let Some(val) = lookup(name).filter(|v| !v.trim().is_empty()) {
             secrets.insert(name, val);
         }
     }
@@ -1051,6 +1069,12 @@ async fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    if let Err(err) = sumex_runner::sandbox::harden_process_non_dumpable() {
+        tracing::warn!(
+            error = %err,
+            "failed to disable process dumpability (PR_SET_DUMPABLE=0)"
+        );
+    }
 
     let raw_argv: Vec<String> = std::env::args().collect();
     for flag in detect_cli_secret_flags(&raw_argv) {
@@ -2278,6 +2302,34 @@ mod tests {
         let scrubbed = vault.redact_str(&format!("leak={file_val}"));
         assert!(!scrubbed.contains(&file_val), "vault missed k8s_token_file");
         assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
+    }
+
+    #[test]
+    fn wave_a1_build_secret_vault_redacts_neon_cosign_and_oidc_env_vars() {
+        let neon = format!("neon_env_{}", "n".repeat(20));
+        let cosign_pw = format!("cosign_pw_{}", "p".repeat(20));
+        let cosign_key = format!("cosign_key_{}", "k".repeat(20));
+        let sigstore = format!("sigstore_id_{}", "s".repeat(20));
+        let oidc = format!("actions_oidc_{}", "o".repeat(20));
+        let args = Args::parse_from(["sumex-server"]);
+        let vault = build_secret_vault_with(&args, |k| match k {
+            "SUMEX_NEON_API_KEY" => Some(neon.clone()),
+            "COSIGN_PASSWORD" => Some(cosign_pw.clone()),
+            "COSIGN_PRIVATE_KEY" => Some(cosign_key.clone()),
+            "SIGSTORE_ID_TOKEN" => Some(sigstore.clone()),
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN" => Some(oidc.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let combined = format!("{neon} {cosign_pw} {cosign_key} {sigstore} {oidc}");
+        let scrubbed = vault.redact_str(&combined);
+        for tok in [&neon, &cosign_pw, &cosign_key, &sigstore, &oidc] {
+            assert!(!scrubbed.contains(tok), "vault failed to redact {tok}");
+        }
+        assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
+
+        let empty_vault = build_secret_vault_with(&args, |_| Some("   ".to_string())).unwrap();
+        assert_eq!(empty_vault.redact_str("clean-output"), "clean-output");
     }
 
     #[test]

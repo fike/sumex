@@ -2161,4 +2161,37 @@ mod tests {
             }
         }
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn wave_a1_seccomp_blocks_x32_syscall_abi() {
+        let caps = probe_kernel_capabilities(None);
+        if !caps.seccomp_available {
+            return;
+        }
+        let py = if std::path::Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = KernelSandboxConfig {
+            mode: KernelIsolationMode::Strict,
+            enable_seccomp: true,
+            ..KernelSandboxConfig::off()
+        };
+        let runner = OverlayIsolatedRunner::with_sandbox(cfg);
+        let probe = "import ctypes; libc = ctypes.CDLL(None, use_errno=True); rc = libc.syscall(0x40000000 + 39); print(f'rc={rc} errno={ctypes.get_errno()}')";
+        let out = runner
+            .execute_step(ws.path(), &mk_step(vec![py, "-c", probe], 5_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rc=-1 errno=1");
+    }
 }
