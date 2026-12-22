@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::env::build_step_env;
-use super::sandbox::{KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox};
+use super::sandbox::{
+    KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox,
+};
+use super::services::StepServicesGuard;
 use super::{MAX_STEP_OUTPUT_BYTES, RunnerError, StepExecutionOutput};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -416,6 +419,28 @@ pub(super) fn should_create_private_tmpdir(
         && !extra_env.contains_key("TMPDIR")
 }
 
+pub(super) fn resolve_effective_sandbox_config<'a>(
+    step: &StepSpec,
+    sandbox_config: &'a KernelSandboxConfig,
+) -> Result<Cow<'a, KernelSandboxConfig>, RunnerError> {
+    if !step.services.is_empty() && sandbox_config.is_enabled() && sandbox_config.isolate_network {
+        if sandbox_config.mode == KernelIsolationMode::Strict {
+            return Err(RunnerError::ServiceFailed(format!(
+                "step '{}' cannot combine declarative services with strict isolate_network",
+                step.id
+            )));
+        }
+        tracing::warn!(
+            step_id = %step.id,
+            "disabling isolate_network for step with loopback declarative services in best-effort mode"
+        );
+        let mut cloned = sandbox_config.clone();
+        cloned.isolate_network = false;
+        return Ok(Cow::Owned(cloned));
+    }
+    Ok(Cow::Borrowed(sandbox_config))
+}
+
 pub(super) async fn execute_in_dir_with_env_and_sandbox(
     backend_name: &'static str,
     workspace_root: &Path,
@@ -433,19 +458,32 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         return Err(RunnerError::EmptyCommand(step.id.clone()));
     }
 
+    let effective_sandbox = resolve_effective_sandbox_config(step, sandbox_config)?;
+    let services_guard = StepServicesGuard::start_all(workspace_root, step).await?;
+
     let (step_tmp, effective_extra_env): (
         Option<tempfile::TempDir>,
         Cow<'_, BTreeMap<String, String>>,
-    ) = if should_create_private_tmpdir(sandbox_config, extra_env) {
-        let tmp = tempfile::Builder::new()
-            .prefix("sumex-sandbox-tmp-")
-            .tempdir()?;
+    ) = if should_create_private_tmpdir(effective_sandbox.as_ref(), extra_env)
+        || !services_guard.env().is_empty()
+    {
         let mut cloned = extra_env.clone();
-        cloned.insert(
-            "TMPDIR".to_string(),
-            tmp.path().to_string_lossy().into_owned(),
-        );
-        (Some(tmp), Cow::Owned(cloned))
+        let tmp = if should_create_private_tmpdir(effective_sandbox.as_ref(), extra_env) {
+            let t = tempfile::Builder::new()
+                .prefix("sumex-sandbox-tmp-")
+                .tempdir()?;
+            cloned.insert(
+                "TMPDIR".to_string(),
+                t.path().to_string_lossy().into_owned(),
+            );
+            Some(t)
+        } else {
+            None
+        };
+        for (k, v) in services_guard.env() {
+            cloned.insert(k.clone(), v.clone());
+        }
+        (tmp, Cow::Owned(cloned))
     } else {
         (None, Cow::Borrowed(extra_env))
     };
@@ -453,14 +491,20 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     let step_env = build_step_env(step, effective_extra_env.as_ref(), |k| {
         std::env::var(k).ok()
     });
-    let sandbox = Arc::new(PreparedStepSandbox::prepare(
-        sandbox_config,
+    let sandbox = match PreparedStepSandbox::prepare(
+        effective_sandbox.as_ref(),
         workspace_root,
         step_tmp,
         &step_env,
         &step.resources,
         &step.id,
-    )?);
+    ) {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            services_guard.shutdown().await;
+            return Err(err);
+        }
+    };
     let report = sandbox.report.clone();
 
     let clamped_timeout_ms = step.resources.timeout_ms.clamp(
@@ -472,62 +516,80 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     let deadline = t0 + total_timeout;
 
     #[cfg(unix)]
-    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+    let mut sigchld = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) {
+        Ok(s) => s,
+        Err(err) => {
+            services_guard.shutdown().await;
+            return Err(err.into());
+        }
+    };
 
     let mut stdout_acc = Vec::new();
     let mut stderr_acc = Vec::new();
     let mut stdout_truncated = false;
     let mut stderr_truncated = false;
-    let mut last_exit_code = 0;
 
-    for argv in commands {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(RunnerError::TimedOut {
-                step: step.id.clone(),
-                timeout_ms: clamped_timeout_ms,
-            });
-        };
-        if remaining.is_zero() {
-            return Err(RunnerError::TimedOut {
-                step: step.id.clone(),
-                timeout_ms: clamped_timeout_ms,
-            });
+    let exec_res: Result<i32, RunnerError> = async {
+        let mut last_exit_code = 0;
+        for argv in commands {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RunnerError::TimedOut {
+                    step: step.id.clone(),
+                    timeout_ms: clamped_timeout_ms,
+                });
+            };
+            if remaining.is_zero() {
+                return Err(RunnerError::TimedOut {
+                    step: step.id.clone(),
+                    timeout_ms: clamped_timeout_ms,
+                });
+            }
+
+            let (code, cmd_stdout, cmd_stderr) = run_single_command_with_timeout(
+                SingleCommandRequest {
+                    workdir,
+                    step_id: &step.id,
+                    argv,
+                    step_env: &step_env,
+                    sandbox: &sandbox,
+                    timeout: remaining,
+                    step_timeout_ms: clamped_timeout_ms,
+                },
+                #[cfg(unix)]
+                &mut sigchld,
+            )
+            .await?;
+
+            append_capped_output(
+                &mut stdout_acc,
+                &cmd_stdout,
+                &mut stdout_truncated,
+                MAX_STEP_OUTPUT_BYTES,
+            );
+            append_capped_output(
+                &mut stderr_acc,
+                &cmd_stderr,
+                &mut stderr_truncated,
+                MAX_STEP_OUTPUT_BYTES,
+            );
+            last_exit_code = code;
+            if code != 0 {
+                break;
+            }
         }
-
-        let (code, cmd_stdout, cmd_stderr) = run_single_command_with_timeout(
-            SingleCommandRequest {
-                workdir,
-                step_id: &step.id,
-                argv,
-                step_env: &step_env,
-                sandbox: &sandbox,
-                timeout: remaining,
-                step_timeout_ms: clamped_timeout_ms,
-            },
-            #[cfg(unix)]
-            &mut sigchld,
-        )
-        .await?;
-
-        append_capped_output(
-            &mut stdout_acc,
-            &cmd_stdout,
-            &mut stdout_truncated,
-            MAX_STEP_OUTPUT_BYTES,
-        );
-        append_capped_output(
-            &mut stderr_acc,
-            &cmd_stderr,
-            &mut stderr_truncated,
-            MAX_STEP_OUTPUT_BYTES,
-        );
-        last_exit_code = code;
-        if code != 0 {
-            break;
-        }
+        Ok(last_exit_code)
     }
+    .await;
 
+    let verify_res = match &exec_res {
+        Ok(0) => services_guard.verify_all().await,
+        _ => Ok(()),
+    };
+    services_guard.shutdown().await;
     drop(sandbox);
+
+    let last_exit_code = exec_res?;
+    verify_res?;
 
     let duration_ms = t0.elapsed().as_millis() as u64;
     Ok((

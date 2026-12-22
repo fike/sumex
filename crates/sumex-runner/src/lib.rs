@@ -10,6 +10,7 @@ mod process;
 pub mod firecracker;
 pub mod overlay;
 pub mod sandbox;
+pub mod services;
 
 pub use cache_layout::{ToolchainCacheLayout, merge_maven_opts};
 pub use env::{
@@ -27,6 +28,10 @@ pub(crate) use process::spawn_command_retrying_etxtbsy;
 pub use sandbox::{
     KernelCapabilities, KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig,
     LayerStatus, probe_kernel_capabilities,
+};
+pub use services::{
+    CowCloneMode, CowCloneResult, ExternalBranchHandle, StepServicesGuard,
+    build_k8s_volume_snapshot_pvc_manifest, clone_snapshot_dir,
 };
 
 use async_trait::async_trait;
@@ -59,6 +64,10 @@ pub enum RunnerError {
     OutputArtifact(#[from] sumex_core::PatchError),
     #[error("kernel sandbox error: {0}")]
     Sandbox(String),
+    #[error("service error: {0}")]
+    ServiceFailed(String),
+    #[error("service verification failed: {0}")]
+    ServiceVerificationFailed(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1828,5 +1837,88 @@ mod tests {
             off_overlay.last_isolation_report().unwrap(),
             KernelIsolationReport::default()
         );
+    }
+
+    #[test]
+    fn resolve_effective_sandbox_config_handles_services_and_isolate_network() {
+        let bare_step = mk_step(vec!["echo", "ok"], 5000);
+        let mut svc_step = mk_step(vec!["echo", "ok"], 5000);
+        svc_step.services.push(sumex_core::ServiceSpec {
+            name: "mock".into(),
+            kind: sumex_core::ServiceKind::Molock,
+            command: vec![],
+            config_path: None,
+            snapshot_dir: None,
+            readiness_path: None,
+            startup_timeout_ms: 5_000,
+            env: BTreeMap::new(),
+            session_isolation: false,
+            verify_requests: false,
+            branch_hook: None,
+        });
+
+        let mut strict_net = KernelSandboxConfig::strict();
+        strict_net.isolate_network = true;
+        assert!(
+            resolve_effective_sandbox_config(&bare_step, &strict_net)
+                .unwrap()
+                .isolate_network
+        );
+        assert!(matches!(
+            resolve_effective_sandbox_config(&svc_step, &strict_net),
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("strict isolate_network")
+        ));
+
+        let mut best_net = KernelSandboxConfig::best_effort();
+        best_net.isolate_network = true;
+        assert!(
+            !resolve_effective_sandbox_config(&svc_step, &best_net)
+                .unwrap()
+                .isolate_network
+        );
+
+        let mut off_net = KernelSandboxConfig::off();
+        off_net.isolate_network = true;
+        assert!(
+            resolve_effective_sandbox_config(&svc_step, &off_net)
+                .unwrap()
+                .isolate_network
+        );
+    }
+
+    #[tokio::test]
+    async fn nonzero_step_exit_preserves_exit_code_instead_of_masking_with_verify_failure() {
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "routes": [{
+                "method": "GET",
+                "path": "/must-be-called",
+                "status": 200,
+                "body": "ok",
+                "expect_calls": 1
+            }]
+        });
+        std::fs::write(ws.path().join("mock.json"), cfg.to_string()).unwrap();
+
+        let mut step = mk_step(vec!["sh", "-c", "exit 3"], 5_000);
+        step.services.push(sumex_core::ServiceSpec {
+            name: "api".into(),
+            kind: sumex_core::ServiceKind::Molock,
+            command: vec![],
+            config_path: Some("mock.json".into()),
+            snapshot_dir: None,
+            readiness_path: None,
+            startup_timeout_ms: 5_000,
+            env: BTreeMap::new(),
+            session_isolation: true,
+            verify_requests: true,
+            branch_hook: None,
+        });
+
+        let out = LocalIsolatedRunner
+            .execute_step(ws.path(), &step)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 3);
     }
 }

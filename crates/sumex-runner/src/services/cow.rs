@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Copy-on-Write (`FICLONE` reflink with recursive full-copy fallback) snapshot cloning
+//! for ephemeral step database services.
+
+use crate::RunnerError;
+use std::fs::{self, File};
+use std::path::Path;
+
+/// Copy strategy used when materializing an ephemeral snapshot directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CowCloneMode {
+    /// Every cloned regular file succeeded via kernel `FICLONE` reflink sharing extents.
+    Reflink,
+    /// At least one file fell back to full byte copy (or no regular files were present).
+    FullCopy,
+}
+
+/// Summary metrics for a snapshot directory clone operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CowCloneResult {
+    pub files_copied: usize,
+    pub files_reflinked: usize,
+    pub bytes_copied: u64,
+    pub mode: CowCloneMode,
+}
+
+#[cfg(target_os = "linux")]
+const FICLONE_IOCTL: libc::c_ulong = 0x4004_9409;
+
+#[cfg(target_os = "linux")]
+/// Attempts a kernel `FICLONE` copy-on-write reflink from `src` to `dst`.
+///
+/// # Safety
+/// Both `src` and `dst` must refer to open, valid regular file descriptors owned by the caller.
+unsafe fn try_reflink_file_ioctl(src: &File, dst: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: Caller guarantees both raw fds remain open regular files for the duration of the ioctl.
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE_IOCTL as _, src.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn compute_clone_mode(files_copied: usize, files_reflinked: usize) -> CowCloneMode {
+    if files_reflinked > 0 && files_reflinked == files_copied {
+        CowCloneMode::Reflink
+    } else {
+        CowCloneMode::FullCopy
+    }
+}
+
+fn apply_clone_stats(result: &mut CowCloneResult, reflinked: bool, bytes: u64) {
+    result.files_copied += 1;
+    if reflinked {
+        result.files_reflinked += 1;
+    }
+    result.bytes_copied += bytes;
+}
+
+fn clone_regular_file_with(
+    src: &Path,
+    dst: &Path,
+    try_reflink: impl FnOnce(&File, &File) -> std::io::Result<()>,
+) -> std::io::Result<(bool, u64)> {
+    let mut src_file = File::open(src)?;
+    let meta = src_file.metadata()?;
+    let mut dst_file = File::create(dst)?;
+
+    let reflinked = try_reflink(&src_file, &dst_file).is_ok();
+    let bytes = if reflinked {
+        meta.len()
+    } else {
+        std::io::copy(&mut src_file, &mut dst_file)?
+    };
+    dst_file.set_permissions(meta.permissions())?;
+    Ok((reflinked, bytes))
+}
+
+fn clone_regular_file(src: &Path, dst: &Path) -> std::io::Result<(bool, u64)> {
+    clone_regular_file_with(src, dst, |src_file, dst_file| {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: Both `src_file` and `dst_file` are open regular files owned by `clone_regular_file_with`.
+            unsafe { try_reflink_file_ioctl(src_file, dst_file) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (src_file, dst_file);
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        }
+    })
+}
+
+fn clone_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    result: &mut CowCloneResult,
+) -> Result<(), RunnerError> {
+    let mut entries: Vec<_> = fs::read_dir(src)
+        .map_err(|e| {
+            RunnerError::ServiceFailed(format!(
+                "failed to read snapshot dir '{}': {e}",
+                src.display()
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            RunnerError::ServiceFailed(format!(
+                "failed to iterate snapshot dir '{}': {e}",
+                src.display()
+            ))
+        })?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path).map_err(|e| {
+            RunnerError::ServiceFailed(format!(
+                "failed to stat snapshot entry '{}': {e}",
+                src_path.display()
+            ))
+        })?;
+        let ftype = meta.file_type();
+        if ftype.is_symlink() {
+            return Err(RunnerError::ServiceFailed(format!(
+                "snapshot entry '{}' must not be a symlink",
+                src_path.display()
+            )));
+        }
+        if ftype.is_dir() {
+            fs::create_dir_all(&dst_path).map_err(|e| {
+                RunnerError::ServiceFailed(format!(
+                    "failed to create dir '{}': {e}",
+                    dst_path.display()
+                ))
+            })?;
+            clone_dir_recursive(&src_path, &dst_path, result)?;
+            fs::set_permissions(&dst_path, meta.permissions()).map_err(|e| {
+                RunnerError::ServiceFailed(format!(
+                    "failed to preserve permissions on '{}': {e}",
+                    dst_path.display()
+                ))
+            })?;
+        } else if ftype.is_file() {
+            let (reflinked, bytes) = clone_regular_file(&src_path, &dst_path).map_err(|e| {
+                RunnerError::ServiceFailed(format!(
+                    "failed to clone snapshot file '{}': {e}",
+                    src_path.display()
+                ))
+            })?;
+            apply_clone_stats(result, reflinked, bytes);
+        } else {
+            return Err(RunnerError::ServiceFailed(format!(
+                "unsupported special file in snapshot dir: '{}'",
+                src_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Clones `src` snapshot directory into `dst` using Linux `FICLONE` CoW reflinks where supported,
+/// falling back cleanly to full byte copy while rejecting symlinks and special files.
+pub fn clone_snapshot_dir(src: &Path, dst: &Path) -> Result<CowCloneResult, RunnerError> {
+    let src_meta = fs::symlink_metadata(src).map_err(|e| {
+        RunnerError::ServiceFailed(format!(
+            "snapshot_dir '{}' is unreadable: {e}",
+            src.display()
+        ))
+    })?;
+    if src_meta.file_type().is_symlink() {
+        return Err(RunnerError::ServiceFailed(format!(
+            "snapshot_dir '{}' must not be a symlink",
+            src.display()
+        )));
+    }
+    if !src_meta.is_dir() {
+        return Err(RunnerError::ServiceFailed(format!(
+            "snapshot_dir '{}' must be a directory",
+            src.display()
+        )));
+    }
+    fs::create_dir_all(dst).map_err(|e| {
+        RunnerError::ServiceFailed(format!(
+            "failed to create snapshot target '{}': {e}",
+            dst.display()
+        ))
+    })?;
+
+    let mut result = CowCloneResult {
+        files_copied: 0,
+        files_reflinked: 0,
+        bytes_copied: 0,
+        mode: CowCloneMode::FullCopy,
+    };
+    clone_dir_recursive(src, dst, &mut result)?;
+    result.mode = compute_clone_mode(result.files_copied, result.files_reflinked);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_clone_mode_boundaries() {
+        assert_eq!(compute_clone_mode(0, 0), CowCloneMode::FullCopy);
+        assert_eq!(compute_clone_mode(2, 0), CowCloneMode::FullCopy);
+        assert_eq!(compute_clone_mode(2, 1), CowCloneMode::FullCopy);
+        assert_eq!(compute_clone_mode(2, 2), CowCloneMode::Reflink);
+    }
+
+    #[test]
+    fn clones_nested_snapshot_without_mutating_source_and_preserves_permissions() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let sub = src.path().join("base");
+        fs::create_dir_all(&sub).unwrap();
+        let data_file = sub.join("state.bin");
+        let payload = b"seed-postgres-page-v1";
+        fs::write(&data_file, payload).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data_file, fs::Permissions::from_mode(0o640)).unwrap();
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+
+        let target = dst.path().join("clone");
+        let stats = clone_snapshot_dir(src.path(), &target).unwrap();
+        assert_eq!(stats.files_copied, 1);
+        assert_eq!(stats.bytes_copied, payload.len() as u64);
+        assert_eq!(fs::read(target.join("base/state.bin")).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(target.join("base/state.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let dir_mode = fs::metadata(target.join("base"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o640);
+            assert_eq!(dir_mode, 0o750);
+        }
+
+        fs::write(target.join("base/state.bin"), b"mutated").unwrap();
+        assert_eq!(fs::read(&data_file).unwrap(), payload);
+    }
+
+    #[test]
+    fn clones_empty_directory_and_rejects_missing_file_and_symlinks() {
+        let empty = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let stats = clone_snapshot_dir(empty.path(), &dst.path().join("out")).unwrap();
+        assert_eq!(stats.files_copied, 0);
+        assert_eq!(stats.files_reflinked, 0);
+        assert_eq!(stats.bytes_copied, 0);
+        assert_eq!(stats.mode, CowCloneMode::FullCopy);
+
+        let missing = empty.path().join("does-not-exist");
+        assert!(clone_snapshot_dir(&missing, &dst.path().join("m")).is_err());
+
+        let file_path = empty.path().join("regular.txt");
+        fs::write(&file_path, b"x").unwrap();
+        assert!(clone_snapshot_dir(&file_path, &dst.path().join("f")).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_root = dst.path().join("root-link");
+            std::os::unix::fs::symlink(empty.path(), &link_root).unwrap();
+            assert!(matches!(
+                clone_snapshot_dir(&link_root, &dst.path().join("l1")),
+                Err(RunnerError::ServiceFailed(msg)) if msg.contains("symlink")
+            ));
+
+            let with_inner_link = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&file_path, with_inner_link.path().join("evil")).unwrap();
+            assert!(matches!(
+                clone_snapshot_dir(with_inner_link.path(), &dst.path().join("l2")),
+                Err(RunnerError::ServiceFailed(msg)) if msg.contains("symlink")
+            ));
+        }
+    }
+
+    #[test]
+    fn clone_regular_file_with_handles_reflink_and_fallback_and_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst_reflink = dir.path().join("reflink.bin");
+        let dst_copy = dir.path().join("copy.bin");
+        let payload = b"cow-payload-bytes";
+        fs::write(&src, payload).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let (reflinked, r_bytes) =
+            clone_regular_file_with(&src, &dst_reflink, |_, _| Ok(())).unwrap();
+        assert!(reflinked);
+        assert_eq!(r_bytes, payload.len() as u64);
+
+        let (copied_reflinked, c_bytes) = clone_regular_file_with(&src, &dst_copy, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap();
+        assert!(!copied_reflinked);
+        assert_eq!(c_bytes, payload.len() as u64);
+        assert_eq!(fs::read(&dst_copy).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&dst_reflink).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            assert_eq!(
+                fs::metadata(&dst_copy).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+
+        let mut stats = CowCloneResult {
+            files_copied: 0,
+            files_reflinked: 0,
+            bytes_copied: 0,
+            mode: CowCloneMode::FullCopy,
+        };
+        apply_clone_stats(&mut stats, true, 12);
+        assert_eq!(stats.files_copied, 1);
+        assert_eq!(stats.files_reflinked, 1);
+        assert_eq!(stats.bytes_copied, 12);
+        apply_clone_stats(&mut stats, false, 8);
+        assert_eq!(stats.files_copied, 2);
+        assert_eq!(stats.files_reflinked, 1);
+        assert_eq!(stats.bytes_copied, 20);
+    }
+}
