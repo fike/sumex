@@ -455,7 +455,7 @@ pub(super) fn resolve_effective_sandbox_config<'a>(
 }
 
 fn scrub_sensitive_bytes(buf: &[u8], secrets: &[String]) -> Vec<u8> {
-    if secrets.is_empty() || buf.is_empty() {
+    if secrets.is_empty() {
         return buf.to_vec();
     }
     let text = String::from_utf8_lossy(buf);

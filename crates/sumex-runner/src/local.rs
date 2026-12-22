@@ -483,3 +483,19 @@ pub(super) fn sync_overlay_declared_outputs(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_allowed_branch_hook_origins_stores_origins() {
+        let origins = vec!["http://127.0.0.1:9123".to_string()];
+        let local = LocalIsolatedRunner::with_extra_env(BTreeMap::new())
+            .with_allowed_branch_hook_origins(origins.clone());
+        assert_eq!(local.allowed_branch_hook_origins, origins);
+        let overlay = OverlayIsolatedRunner::with_extra_env(BTreeMap::new())
+            .with_allowed_branch_hook_origins(origins.clone());
+        assert_eq!(overlay.allowed_branch_hook_origins, origins);
+    }
+}

@@ -755,6 +755,17 @@ mod tests {
         assert!(!explicit_policy.ro_paths.contains(&rustup_dir));
         assert!(!explicit_policy.ro_paths.contains(&PathBuf::from("  ")));
 
+        let empty_home = tmp.path().join("empty-home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        let mut no_cargo_env = BTreeMap::new();
+        no_cargo_env.insert("HOME".into(), empty_home.to_string_lossy().into_owned());
+        let no_cargo_policy = build_landlock_policy_paths(&ws, None, &no_cargo_env, &[], &[]);
+        assert!(
+            !no_cargo_policy
+                .ro_paths
+                .contains(&empty_home.join(".cargo"))
+        );
+
         assert_eq!(
             extract_maven_repo_local("-Xmx512m -Dmaven.repo.local=/opt/m2"),
             Some(PathBuf::from("/opt/m2"))

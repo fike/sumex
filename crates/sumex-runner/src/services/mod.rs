@@ -1242,7 +1242,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                         201,
                         "application/json",
                         &BTreeMap::new(),
-                        br#"{"branch":{"id":"br-drop-1"}}"#,
+                        br#"{"branch":{"id":"br-drop-1"},"connection_uris":[{"connection_uri":"postgres://app:svc_pw_42@127.0.0.1:5432/db"}]}"#,
                     )
                 } else {
                     if raw.starts_with("DELETE ") {
@@ -1293,6 +1293,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         .unwrap();
         assert_eq!(guard.env()["SUMEX_SVC_PG_HYB_BRANCH_ID"], "br-drop-1");
         assert!(guard.env().contains_key("SUMEX_SVC_PG_HYB_PORT"));
+        assert!(StepServicesGuard::empty().redaction_values().is_empty());
+        assert_eq!(guard.redaction_values(), &["svc_pw_42".to_string()]);
         guard.shutdown().await;
         neon_srv.await.unwrap();
         assert!(deleted.load(std::sync::atomic::Ordering::Acquire));
@@ -1337,5 +1339,63 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             gc_closed,
             "grandchild daemon leaked after RunningService::drop"
         );
+
+        // 6. Strict isolate_network rejects loopback sidecar; best-effort or isolate_network=false succeeds.
+        let mut net_svc = mk_svc("net-sidecar", ServiceKind::Redis);
+        net_svc.readiness_path = Some("/".into());
+        net_svc.command = vec![py.into(), "-c".into(), py_custom.into(), "{port}".into()];
+        let strict_net = KernelSandboxConfig {
+            mode: KernelIsolationMode::Strict,
+            enable_landlock: true,
+            isolate_network: true,
+            ..KernelSandboxConfig::off()
+        };
+        let strict_err = match StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![net_svc.clone()]),
+            &strict_net,
+            None,
+            &[],
+        )
+        .await
+        {
+            Ok(_) => panic!("expected strict isolate_network sidecar rejection"),
+            Err(e) => e,
+        };
+        assert!(strict_err.to_string().contains("strict isolate_network"));
+
+        let be_net = KernelSandboxConfig {
+            mode: KernelIsolationMode::BestEffort,
+            enable_landlock: true,
+            isolate_network: true,
+            ..KernelSandboxConfig::off()
+        };
+        let be_guard = StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![net_svc.clone()]),
+            &be_net,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        be_guard.shutdown().await;
+
+        let strict_no_net = KernelSandboxConfig {
+            mode: KernelIsolationMode::Strict,
+            enable_landlock: true,
+            isolate_network: false,
+            ..KernelSandboxConfig::off()
+        };
+        let ok_guard = StepServicesGuard::start_all_with_options(
+            ws.path(),
+            &mk_step(vec![net_svc]),
+            &strict_no_net,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        ok_guard.shutdown().await;
     }
 }
