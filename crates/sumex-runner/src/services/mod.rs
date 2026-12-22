@@ -1,0 +1,1169 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Ephemeral per-step service lifecycle management: embedded `molock` HTTP/SSE/fault sidecars,
+//! CoW `reflink`/copy database snapshots, and pluggable Neon / Kubernetes `VolumeSnapshot` hooks.
+
+pub mod branch_hook;
+pub mod cow;
+pub mod molock;
+
+pub use branch_hook::{ExternalBranchHandle, build_k8s_volume_snapshot_pvc_manifest};
+pub use cow::{CowCloneMode, CowCloneResult, clone_snapshot_dir};
+pub use molock::{EmbeddedMolockServer, MolockConfig, MolockRoute};
+
+use crate::RunnerError;
+use crate::env::is_denied_static_env_var;
+use crate::process::kill_process_group;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use sumex_core::{
+    ServiceBranchHook, ServiceKind, ServiceSpec, StepSpec, normalize_service_env_prefix,
+};
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+use ulid::Ulid;
+
+fn is_safe_rel_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains('\0')
+        && !raw.starts_with('/')
+        && !raw.starts_with('\\')
+        && !sumex_diff::has_windows_drive_prefix(raw)
+        && !raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Resolves a workspace-relative path and rejects traversal or symlink escapes outside `workspace_root`.
+pub fn resolve_contained_workspace_path(
+    workspace_root: &Path,
+    rel: &str,
+) -> Result<PathBuf, RunnerError> {
+    if !is_safe_rel_path(rel) {
+        return Err(RunnerError::ServiceFailed(format!(
+            "unsafe service path '{rel}'"
+        )));
+    }
+    let canon_root = std::fs::canonicalize(workspace_root).map_err(|e| {
+        RunnerError::ServiceFailed(format!(
+            "failed to canonicalize workspace root '{}': {e}",
+            workspace_root.display()
+        ))
+    })?;
+    let candidate = workspace_root.join(rel);
+    let canon_target = std::fs::canonicalize(&candidate).map_err(|e| {
+        RunnerError::ServiceFailed(format!("failed to resolve service path '{rel}': {e}"))
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(RunnerError::ServiceFailed(format!(
+            "service path '{rel}' escapes workspace root"
+        )));
+    }
+    Ok(canon_target)
+}
+
+/// Replaces `{port}`, `{host}`, `{data_dir}`, `{config_path}`, and `{session}` placeholders in argv.
+pub fn substitute_service_placeholders(
+    args: &[String],
+    port: u16,
+    data_dir: Option<&Path>,
+    config_path: Option<&Path>,
+    session: Option<&str>,
+) -> Vec<String> {
+    let port_str = port.to_string();
+    let data_dir_str = data_dir
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let config_str = config_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let session_str = session.unwrap_or_default();
+
+    args.iter()
+        .map(|arg| {
+            arg.replace("{port}", &port_str)
+                .replace("{host}", "127.0.0.1")
+                .replace("{data_dir}", &data_dir_str)
+                .replace("{config_path}", &config_str)
+                .replace("{session}", session_str)
+        })
+        .collect()
+}
+
+/// Builds the executable argv for a service, using explicit `svc.command` when provided
+/// or returning default flags for `postgres`/`redis` (empty signals embedded `molock`).
+pub fn build_default_service_argv(
+    svc: &ServiceSpec,
+    port: u16,
+    data_dir: Option<&Path>,
+    config_path: Option<&Path>,
+    session: Option<&str>,
+) -> Vec<String> {
+    if !svc.command.is_empty() {
+        return substitute_service_placeholders(&svc.command, port, data_dir, config_path, session);
+    }
+    let port_str = port.to_string();
+    match svc.kind {
+        ServiceKind::Molock => Vec::new(),
+        ServiceKind::Postgres => {
+            let mut argv = vec![
+                "postgres".to_string(),
+                "-h".to_string(),
+                "127.0.0.1".to_string(),
+                "-p".to_string(),
+                port_str,
+            ];
+            if let Some(dir) = data_dir {
+                argv.push("-D".to_string());
+                argv.push(dir.to_string_lossy().into_owned());
+            }
+            argv
+        }
+        ServiceKind::Redis => {
+            let mut argv = vec![
+                "redis-server".to_string(),
+                "--bind".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                port_str,
+                "--save".to_string(),
+                String::new(),
+                "--appendonly".to_string(),
+                "no".to_string(),
+            ];
+            if let Some(dir) = data_dir {
+                argv.push("--dir".to_string());
+                argv.push(dir.to_string_lossy().into_owned());
+            }
+            argv
+        }
+    }
+}
+
+/// Computes environment variables injected into a step for a provisioned service.
+pub fn build_service_env_vars(
+    svc: &ServiceSpec,
+    port: Option<u16>,
+    session: Option<&str>,
+    branch_handle: Option<&ExternalBranchHandle>,
+    pvc_manifest_json: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let prefix = normalize_service_env_prefix(&svc.name);
+
+    if let Some(p) = port {
+        let port_str = p.to_string();
+        env.insert(format!("SUMEX_SVC_{prefix}_HOST"), "127.0.0.1".to_string());
+        env.insert(format!("SUMEX_SVC_{prefix}_PORT"), port_str.clone());
+        match svc.kind {
+            ServiceKind::Molock => {
+                let url = format!("http://127.0.0.1:{p}");
+                env.insert(format!("SUMEX_SVC_{prefix}_URL"), url.clone());
+                env.insert("MOLOCK_URL".to_string(), url);
+                if let Some(tok) = session {
+                    env.insert(format!("SUMEX_SVC_{prefix}_SESSION"), tok.to_string());
+                    env.insert("MOLOCK_SESSION".to_string(), tok.to_string());
+                }
+            }
+            ServiceKind::Postgres => {
+                let url = format!("postgres://postgres@127.0.0.1:{p}/postgres");
+                env.insert(format!("SUMEX_SVC_{prefix}_URL"), url.clone());
+                env.insert("PGHOST".to_string(), "127.0.0.1".to_string());
+                env.insert("PGPORT".to_string(), port_str);
+                env.insert("DATABASE_URL".to_string(), url);
+            }
+            ServiceKind::Redis => {
+                let url = format!("redis://127.0.0.1:{p}");
+                env.insert(format!("SUMEX_SVC_{prefix}_URL"), url.clone());
+                env.insert("REDIS_HOST".to_string(), "127.0.0.1".to_string());
+                env.insert("REDIS_PORT".to_string(), port_str);
+                env.insert("REDIS_URL".to_string(), url);
+            }
+        }
+    }
+
+    if let Some(handle) = branch_handle {
+        env.insert(
+            format!("SUMEX_SVC_{prefix}_BRANCH_ID"),
+            handle.branch_id.clone(),
+        );
+        env.insert(
+            format!("SUMEX_SVC_{prefix}_BRANCH_PROVIDER"),
+            handle.provider.clone(),
+        );
+        if let Some(ref db_url) = handle.database_url {
+            env.insert(format!("SUMEX_SVC_{prefix}_URL"), db_url.clone());
+            if svc.kind == ServiceKind::Postgres {
+                env.insert("DATABASE_URL".to_string(), db_url.clone());
+            }
+        }
+    }
+
+    if let Some(manifest) = pvc_manifest_json {
+        env.insert(
+            format!("SUMEX_SVC_{prefix}_PVC_MANIFEST"),
+            manifest.to_string(),
+        );
+    }
+
+    env
+}
+
+async fn allocate_loopback_port() -> Result<u16, RunnerError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+        RunnerError::ServiceFailed(format!("failed to allocate loopback port: {e}"))
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| RunnerError::ServiceFailed(format!("failed to read loopback port: {e}")))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+async fn wait_for_service_readiness(
+    svc: &ServiceSpec,
+    port: u16,
+    readiness_path: Option<&str>,
+    session: Option<&str>,
+    mut child: Option<&mut Child>,
+) -> Result<(), RunnerError> {
+    let timeout = Duration::from_millis(svc.startup_timeout_ms);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(proc_child) = child.as_deref_mut()
+            && let Some(status) = proc_child.try_wait().map_err(|e| {
+                RunnerError::ServiceFailed(format!(
+                    "failed polling service '{}' exit status: {e}",
+                    svc.name
+                ))
+            })?
+        {
+            return Err(RunnerError::ServiceFailed(format!(
+                "service '{}' exited prematurely with status {status}",
+                svc.name
+            )));
+        }
+
+        let ready = if let Some(rp) = readiness_path {
+            molock::http_get_loopback(port, rp, session, Duration::from_millis(500))
+                .await
+                .is_ok_and(|resp| (200..=399).contains(&resp.status))
+        } else {
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok())
+        };
+        if ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(RunnerError::ServiceFailed(format!(
+                "service '{}' failed readiness check on 127.0.0.1:{port} within {}ms",
+                svc.name, svc.startup_timeout_ms
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn load_molock_config(path: Option<&Path>) -> Result<MolockConfig, RunnerError> {
+    let Some(cfg_path) = path else {
+        return Ok(MolockConfig::default());
+    };
+    let raw = std::fs::read_to_string(cfg_path).map_err(|e| {
+        RunnerError::ServiceFailed(format!(
+            "failed to read molock config '{}': {e}",
+            cfg_path.display()
+        ))
+    })?;
+    serde_json::from_str(&raw).map_err(|e| {
+        RunnerError::ServiceFailed(format!(
+            "invalid molock config JSON '{}': {e}",
+            cfg_path.display()
+        ))
+    })
+}
+
+fn build_sidecar_env(
+    svc: &ServiceSpec,
+    port: u16,
+    data_dir: Option<&Path>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in ["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL"] {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(key.to_string(), val);
+        }
+    }
+    for (k, v) in &svc.env {
+        if !is_denied_static_env_var(k) && !v.contains('\0') {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env.insert("SUMEX_SVC_PORT".to_string(), port.to_string());
+    if let Some(dir) = data_dir {
+        env.insert(
+            "SUMEX_SVC_DATA_DIR".to_string(),
+            dir.to_string_lossy().into_owned(),
+        );
+    }
+    env
+}
+
+enum RunningBackend {
+    EmbeddedMolock(EmbeddedMolockServer),
+    Subprocess { child: Child, pgid: Option<u32> },
+    ExternalOnly,
+}
+
+struct RunningService {
+    name: String,
+    verify_requests: bool,
+    backend: RunningBackend,
+    branch_handle: Option<ExternalBranchHandle>,
+    snapshot_tmpdir: Option<TempDir>,
+}
+
+impl RunningService {
+    async fn shutdown(mut self) {
+        match std::mem::replace(&mut self.backend, RunningBackend::ExternalOnly) {
+            RunningBackend::EmbeddedMolock(srv) => srv.shutdown().await,
+            RunningBackend::Subprocess { mut child, pgid } => {
+                #[cfg(unix)]
+                if let Some(id) = pgid {
+                    kill_process_group(id);
+                }
+                #[cfg(not(unix))]
+                let _ = pgid;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            RunningBackend::ExternalOnly => {}
+        }
+        if let Some(handle) = self.branch_handle.take() {
+            let _ = branch_hook::teardown_neon_branch(&handle).await;
+        }
+        drop(self.snapshot_tmpdir.take());
+    }
+}
+
+impl Drop for RunningService {
+    fn drop(&mut self) {
+        if let RunningBackend::Subprocess { pgid: Some(id), .. } = self.backend {
+            #[cfg(unix)]
+            kill_process_group(id);
+            #[cfg(not(unix))]
+            let _ = id;
+        }
+        drop(self.snapshot_tmpdir.take());
+    }
+}
+
+/// RAII guard owning all ephemeral sidecar services, CoW snapshot directories, and external
+/// branch handles started for a single pipeline step.
+pub struct StepServicesGuard {
+    services: Vec<RunningService>,
+    env: BTreeMap<String, String>,
+}
+
+impl StepServicesGuard {
+    /// Returns an empty no-op guard for steps without declarative services.
+    pub fn empty() -> Self {
+        Self {
+            services: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// Starts every service declared on `step`, rolling back already-started services on error.
+    pub async fn start_all(workspace_root: &Path, step: &StepSpec) -> Result<Self, RunnerError> {
+        if step.services.is_empty() {
+            return Ok(Self::empty());
+        }
+        let mut guard = Self::empty();
+        for svc in &step.services {
+            match start_single_service(workspace_root, step, svc).await {
+                Ok((running, svc_env)) => {
+                    guard.env.extend(svc_env);
+                    guard.services.push(running);
+                }
+                Err(err) => {
+                    guard.shutdown().await;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(guard)
+    }
+
+    /// Returns the combined environment variables exported by all started services.
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    /// Verifies request expectations on every `molock` service configured with `verify_requests`.
+    pub async fn verify_all(&self) -> Result<(), RunnerError> {
+        for running in &self.services {
+            if running.verify_requests
+                && let RunningBackend::EmbeddedMolock(ref srv) = running.backend
+            {
+                srv.verify().await.map_err(|e| {
+                    RunnerError::ServiceVerificationFailed(format!(
+                        "molock service '{}' verification failed: {e}",
+                        running.name
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tears down all services in reverse startup order, including external branch deletion.
+    pub async fn shutdown(mut self) {
+        while let Some(running) = self.services.pop() {
+            running.shutdown().await;
+        }
+    }
+}
+
+async fn start_single_service(
+    workspace_root: &Path,
+    step: &StepSpec,
+    svc: &ServiceSpec,
+) -> Result<(RunningService, BTreeMap<String, String>), RunnerError> {
+    let config_path = match svc.config_path {
+        Some(ref rel) => Some(resolve_contained_workspace_path(workspace_root, rel)?),
+        None => None,
+    };
+
+    let snapshot_tmpdir = match svc.snapshot_dir {
+        Some(ref rel) => {
+            let src_dir = resolve_contained_workspace_path(workspace_root, rel)?;
+            let tmp = tempfile::Builder::new()
+                .prefix("sumex-svc-snap-")
+                .tempdir()
+                .map_err(|e| {
+                    RunnerError::ServiceFailed(format!("failed to create snapshot tempdir: {e}"))
+                })?;
+            clone_snapshot_dir(&src_dir, tmp.path())?;
+            Some(tmp)
+        }
+        None => None,
+    };
+
+    let mut branch_handle: Option<ExternalBranchHandle> = None;
+    let mut pvc_manifest_json: Option<String> = None;
+    if let Some(ref hook) = svc.branch_hook {
+        match hook {
+            ServiceBranchHook::Neon {
+                project_id,
+                parent_branch_id,
+                api_base_url,
+            } => {
+                let api_key = std::env::var("SUMEX_NEON_API_KEY").ok();
+                let branch_name = format!("sumex-{}-{}", step.id, Ulid::generate());
+                let handle = branch_hook::provision_neon_branch(
+                    project_id,
+                    parent_branch_id.as_deref(),
+                    api_base_url,
+                    &branch_name,
+                    api_key.as_deref(),
+                )
+                .await?;
+                branch_handle = Some(handle);
+            }
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class,
+                source_snapshot,
+                namespace,
+                storage_size,
+            } => {
+                let claim_name = format!(
+                    "sumex-{}-{}",
+                    svc.name.to_ascii_lowercase().replace(['_', ':', '.'], "-"),
+                    Ulid::generate().to_string().to_ascii_lowercase()
+                );
+                let manifest = build_k8s_volume_snapshot_pvc_manifest(
+                    &claim_name,
+                    snapshot_class,
+                    source_snapshot,
+                    namespace.as_deref(),
+                    storage_size,
+                );
+                pvc_manifest_json = Some(manifest.to_string());
+            }
+        }
+    }
+
+    let session_token = (svc.kind == ServiceKind::Molock && svc.session_isolation)
+        .then(|| format!("molock-{}", Ulid::generate()));
+
+    // Embedded `molock` server path when no custom `command` is supplied.
+    if svc.kind == ServiceKind::Molock && svc.command.is_empty() {
+        let cfg = load_molock_config(config_path.as_deref())?;
+        let srv = EmbeddedMolockServer::start(cfg, session_token.clone()).await?;
+        let port = srv.port();
+        let probe_path = svc.readiness_path.as_deref().unwrap_or("/__molock/health");
+        if let Err(err) =
+            wait_for_service_readiness(svc, port, Some(probe_path), session_token.as_deref(), None)
+                .await
+        {
+            srv.shutdown().await;
+            if let Some(handle) = branch_handle {
+                let _ = branch_hook::teardown_neon_branch(&handle).await;
+            }
+            return Err(err);
+        }
+        let env = build_service_env_vars(
+            svc,
+            Some(port),
+            session_token.as_deref(),
+            branch_handle.as_ref(),
+            pvc_manifest_json.as_deref(),
+        );
+        return Ok((
+            RunningService {
+                name: svc.name.clone(),
+                verify_requests: svc.verify_requests,
+                backend: RunningBackend::EmbeddedMolock(srv),
+                branch_handle,
+                snapshot_tmpdir,
+            },
+            env,
+        ));
+    }
+
+    // External-only branch hook (no local command or snapshot directory to spawn).
+    if branch_handle.is_some() && svc.command.is_empty() && snapshot_tmpdir.is_none() {
+        let env = build_service_env_vars(
+            svc,
+            None,
+            None,
+            branch_handle.as_ref(),
+            pvc_manifest_json.as_deref(),
+        );
+        return Ok((
+            RunningService {
+                name: svc.name.clone(),
+                verify_requests: false,
+                backend: RunningBackend::ExternalOnly,
+                branch_handle,
+                snapshot_tmpdir,
+            },
+            env,
+        ));
+    }
+
+    let port = allocate_loopback_port().await?;
+    let data_dir_path = snapshot_tmpdir.as_ref().map(TempDir::path);
+    let argv = build_default_service_argv(
+        svc,
+        port,
+        data_dir_path,
+        config_path.as_deref(),
+        session_token.as_deref(),
+    );
+    let (program, args) = argv.split_first().ok_or_else(|| {
+        RunnerError::ServiceFailed(format!("service '{}' resolved empty command", svc.name))
+    })?;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(build_sidecar_env(svc, port, data_dir_path));
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(handle) = branch_handle {
+                let _ = branch_hook::teardown_neon_branch(&handle).await;
+            }
+            return Err(RunnerError::ServiceFailed(format!(
+                "failed to spawn service '{}' ({program}): {e}",
+                svc.name
+            )));
+        }
+    };
+    let pgid = child.id();
+
+    if let Err(err) = wait_for_service_readiness(
+        svc,
+        port,
+        svc.readiness_path.as_deref(),
+        session_token.as_deref(),
+        Some(&mut child),
+    )
+    .await
+    {
+        #[cfg(unix)]
+        if let Some(id) = pgid {
+            kill_process_group(id);
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Some(handle) = branch_handle {
+            let _ = branch_hook::teardown_neon_branch(&handle).await;
+        }
+        return Err(err);
+    }
+
+    let env = build_service_env_vars(
+        svc,
+        Some(port),
+        session_token.as_deref(),
+        branch_handle.as_ref(),
+        pvc_manifest_json.as_deref(),
+    );
+    Ok((
+        RunningService {
+            name: svc.name.clone(),
+            verify_requests: false,
+            backend: RunningBackend::Subprocess { child, pgid },
+            branch_handle,
+            snapshot_tmpdir,
+        },
+        env,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumex_core::{
+        AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, IsolationTier,
+        ResourceLimits, Stage,
+    };
+
+    fn mk_svc(name: &str, kind: ServiceKind) -> ServiceSpec {
+        ServiceSpec {
+            name: name.into(),
+            kind,
+            command: vec![],
+            config_path: None,
+            snapshot_dir: None,
+            readiness_path: None,
+            startup_timeout_ms: 5_000,
+            env: BTreeMap::new(),
+            session_isolation: false,
+            verify_requests: false,
+            branch_hook: None,
+        }
+    }
+
+    fn mk_step(services: Vec<ServiceSpec>) -> StepSpec {
+        StepSpec {
+            id: "svc-unit".into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: BTreeMap::new(),
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+            concurrency_group: None,
+            services,
+        }
+    }
+
+    #[test]
+    fn substitutes_placeholders_builds_default_argv_and_env_vars() {
+        let substituted = substitute_service_placeholders(
+            &[
+                "{host}:{port}".into(),
+                "{data_dir}".into(),
+                "{config_path}".into(),
+                "{session}".into(),
+            ],
+            5432,
+            Some(Path::new("/tmp/d")),
+            Some(Path::new("/tmp/c.json")),
+            Some("tok-1"),
+        );
+        assert_eq!(
+            substituted,
+            vec!["127.0.0.1:5432", "/tmp/d", "/tmp/c.json", "tok-1"]
+        );
+
+        let pg_argv = build_default_service_argv(
+            &mk_svc("db", ServiceKind::Postgres),
+            5432,
+            Some(Path::new("/tmp/pg")),
+            None,
+            None,
+        );
+        assert_eq!(
+            pg_argv,
+            vec!["postgres", "-h", "127.0.0.1", "-p", "5432", "-D", "/tmp/pg"]
+        );
+
+        let redis_argv = build_default_service_argv(
+            &mk_svc("cache", ServiceKind::Redis),
+            6379,
+            Some(Path::new("/tmp/r")),
+            None,
+            None,
+        );
+        assert!(redis_argv.contains(&"redis-server".to_string()));
+        assert!(redis_argv.contains(&"6379".to_string()));
+        assert!(redis_argv.contains(&"/tmp/r".to_string()));
+
+        assert!(
+            build_default_service_argv(&mk_svc("m", ServiceKind::Molock), 8080, None, None, None)
+                .is_empty()
+        );
+
+        let mock_env = build_service_env_vars(
+            &mk_svc("stripe-mock", ServiceKind::Molock),
+            Some(8088),
+            Some("s1"),
+            None,
+            None,
+        );
+        assert_eq!(mock_env["SUMEX_SVC_STRIPE_MOCK_PORT"], "8088");
+        assert_eq!(mock_env["MOLOCK_URL"], "http://127.0.0.1:8088");
+        assert_eq!(mock_env["MOLOCK_SESSION"], "s1");
+
+        let pg_env = build_service_env_vars(
+            &mk_svc("main-db", ServiceKind::Postgres),
+            Some(5433),
+            None,
+            None,
+            Some("{\"kind\":\"PersistentVolumeClaim\"}"),
+        );
+        assert_eq!(pg_env["PGPORT"], "5433");
+        assert_eq!(
+            pg_env["DATABASE_URL"],
+            "postgres://postgres@127.0.0.1:5433/postgres"
+        );
+        assert!(pg_env.contains_key("SUMEX_SVC_MAIN_DB_PVC_MANIFEST"));
+
+        let redis_env = build_service_env_vars(
+            &mk_svc("kv", ServiceKind::Redis),
+            Some(6380),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(redis_env["REDIS_URL"], "redis://127.0.0.1:6380");
+
+        // External branch URL overrides DATABASE_URL for postgres only, not redis.
+        let branch =
+            ExternalBranchHandle::for_test("br-9", Some("postgres://u@127.0.0.1:5432/ephemeral"));
+        let pg_branch_env = build_service_env_vars(
+            &mk_svc("pg-ext", ServiceKind::Postgres),
+            None,
+            None,
+            Some(&branch),
+            None,
+        );
+        assert_eq!(
+            pg_branch_env["DATABASE_URL"],
+            "postgres://u@127.0.0.1:5432/ephemeral"
+        );
+        let redis_branch_env = build_service_env_vars(
+            &mk_svc("redis-ext", ServiceKind::Redis),
+            None,
+            None,
+            Some(&branch),
+            None,
+        );
+        assert!(!redis_branch_env.contains_key("DATABASE_URL"));
+        assert_eq!(
+            redis_branch_env["SUMEX_SVC_REDIS_EXT_URL"],
+            "postgres://u@127.0.0.1:5432/ephemeral"
+        );
+    }
+
+    #[test]
+    fn resolves_contained_workspace_path_and_rejects_escape() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("mock.json"), "{}").unwrap();
+        let ok = resolve_contained_workspace_path(ws.path(), "mock.json").unwrap();
+        assert!(ok.ends_with("mock.json"));
+
+        assert!(resolve_contained_workspace_path(ws.path(), "").is_err());
+        assert!(resolve_contained_workspace_path(ws.path(), "../x").is_err());
+        assert!(resolve_contained_workspace_path(ws.path(), "/etc/passwd").is_err());
+
+        #[cfg(unix)]
+        {
+            let secret = outside.path().join("secret.json");
+            std::fs::write(&secret, "{}").unwrap();
+            std::os::unix::fs::symlink(&secret, ws.path().join("escape.json")).unwrap();
+            assert!(matches!(
+                resolve_contained_workspace_path(ws.path(), "escape.json"),
+                Err(RunnerError::ServiceFailed(msg)) if msg.contains("escapes")
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_verifies_and_rolls_back_services_on_partial_failure() {
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "routes": [{
+                "method": "GET",
+                "path": "/ping",
+                "status": 200,
+                "body": "pong",
+                "expect_calls": 1
+            }]
+        });
+        std::fs::write(ws.path().join("molock.json"), cfg.to_string()).unwrap();
+
+        let mut molock_svc = mk_svc("api-mock", ServiceKind::Molock);
+        molock_svc.config_path = Some("molock.json".into());
+        molock_svc.session_isolation = true;
+        molock_svc.verify_requests = true;
+
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![molock_svc.clone()]))
+            .await
+            .unwrap();
+        let port: u16 = guard.env()["SUMEX_SVC_API_MOCK_PORT"].parse().unwrap();
+        let session = guard.env()["MOLOCK_SESSION"].clone();
+
+        assert!(guard.verify_all().await.is_err());
+        let resp = molock::http_get_loopback(port, "/ping", Some(&session), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "pong");
+        assert!(guard.verify_all().await.is_ok());
+        guard.shutdown().await;
+
+        // Second service exits immediately -> startup fails and rolls back first service.
+        let mut failing_svc = mk_svc("bad-svc", ServiceKind::Redis);
+        failing_svc.command = vec![
+            "python3".into(),
+            "-c".into(),
+            "import sys; sys.exit(7)".into(),
+        ];
+        let err =
+            match StepServicesGuard::start_all(ws.path(), &mk_step(vec![molock_svc, failing_svc]))
+                .await
+            {
+                Ok(_) => panic!("expected startup failure"),
+                Err(e) => e,
+            };
+        assert!(matches!(err, RunnerError::ServiceFailed(msg) if msg.contains("prematurely")));
+    }
+
+    #[tokio::test]
+    async fn starts_subprocess_with_snapshot_clone_and_k8s_pvc_manifest() {
+        let ws = tempfile::tempdir().unwrap();
+        let snap = ws.path().join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("seed.txt"), "initial-v1").unwrap();
+
+        let py_srv = r#"
+import http.server, os, sys
+port = int(sys.argv[1])
+data_dir = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = open(os.path.join(data_dir, "seed.txt"), "rb").read()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+        let mut svc = mk_svc("pg-snap", ServiceKind::Postgres);
+        svc.snapshot_dir = Some("snap".into());
+        svc.readiness_path = Some("/".into());
+        svc.command = vec![
+            "python3".into(),
+            "-c".into(),
+            py_srv.into(),
+            "{port}".into(),
+            "{data_dir}".into(),
+        ];
+        svc.branch_hook = Some(ServiceBranchHook::K8sVolumeSnapshot {
+            snapshot_class: "csi-snap".into(),
+            source_snapshot: "seed-1".into(),
+            namespace: Some("ci".into()),
+            storage_size: "1Gi".into(),
+        });
+
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![svc]))
+            .await
+            .unwrap();
+        let port: u16 = guard.env()["SUMEX_SVC_PG_SNAP_PORT"].parse().unwrap();
+        assert!(guard.env().contains_key("SUMEX_SVC_PG_SNAP_PVC_MANIFEST"));
+        let resp = molock::http_get_loopback(port, "/", None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "initial-v1");
+        guard.shutdown().await;
+    }
+
+    #[test]
+    fn build_sidecar_env_filters_denied_vars_and_load_molock_config_handles_errors() {
+        let mut svc = mk_svc("db", ServiceKind::Postgres);
+        svc.env.insert("SAFE_FLAG".into(), "yes".into());
+        svc.env.insert("LD_PRELOAD".into(), "/bad.so".into());
+        svc.env
+            .insert("GITHUB_TOKEN".into(), format!("ghp_{}", "a".repeat(36)));
+        svc.env.insert("HAS_NUL".into(), "bad\0val".into());
+        let env = build_sidecar_env(&svc, 5544, Some(Path::new("/tmp/snap-data")));
+        assert_eq!(env.get("SAFE_FLAG").map(String::as_str), Some("yes"));
+        assert_eq!(env.get("SUMEX_SVC_PORT").map(String::as_str), Some("5544"));
+        assert_eq!(
+            env.get("SUMEX_SVC_DATA_DIR").map(String::as_str),
+            Some("/tmp/snap-data")
+        );
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("GITHUB_TOKEN"));
+        assert!(!env.contains_key("HAS_NUL"));
+
+        assert!(load_molock_config(None).unwrap().routes.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_molock_config(Some(&dir.path().join("missing.json"))).is_err());
+        let bad_json = dir.path().join("bad.json");
+        std::fs::write(&bad_json, "{not-json").unwrap();
+        assert!(load_molock_config(Some(&bad_json)).is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_readiness_timeout_and_drop_cleanup_kill_subprocess_and_remove_snapshot() {
+        let ws = tempfile::tempdir().unwrap();
+        let snap = ws.path().join("snap");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("marker.txt"), "seed").unwrap();
+
+        // Closed privileged loopback port (port 1) triggers TCP readiness timeout without racing ephemeral ports.
+        let mut timeout_svc = mk_svc("slow", ServiceKind::Redis);
+        timeout_svc.startup_timeout_ms = 100;
+        let err = wait_for_service_readiness(&timeout_svc, 1, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RunnerError::ServiceFailed(msg) if msg.contains("readiness check")));
+
+        // Subprocess started with TCP-only readiness (readiness_path: None), then dropped without shutdown().
+        let py_srv = r#"
+import http.server, sys
+port = int(sys.argv[1])
+data_dir = sys.argv[2].encode()
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data_dir)))
+        self.end_headers()
+        self.wfile.write(data_dir)
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+        let mut svc = mk_svc("drop-db", ServiceKind::Postgres);
+        svc.snapshot_dir = Some("snap".into());
+        svc.command = vec![
+            "python3".into(),
+            "-c".into(),
+            py_srv.into(),
+            "{port}".into(),
+            "{data_dir}".into(),
+        ];
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![svc]))
+            .await
+            .unwrap();
+        let port: u16 = guard.env()["SUMEX_SVC_DROP_DB_PORT"].parse().unwrap();
+        let clone_dir = molock::http_get_loopback(port, "/", None, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .body;
+        assert!(Path::new(&clone_dir).exists());
+
+        drop(guard);
+        assert!(
+            !Path::new(&clone_dir).exists(),
+            "snapshot tempdir leaked on drop"
+        );
+        let mut closed = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(50),
+            )
+            .is_err()
+            {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closed, "subprocess port leaked on guard drop");
+    }
+
+    #[tokio::test]
+    async fn covers_molock_session_false_custom_cmd_readiness_path_and_branch_shutdown() {
+        let ws = tempfile::tempdir().unwrap();
+        let py = if Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+
+        // 1. Embedded molock with session_isolation = false omits MOLOCK_SESSION.
+        let no_sess_svc = mk_svc("open-mock", ServiceKind::Molock);
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![no_sess_svc]))
+            .await
+            .unwrap();
+        assert!(!guard.env().contains_key("MOLOCK_SESSION"));
+        guard.shutdown().await;
+
+        // 2. Embedded molock honors explicit readiness_path (fails when path returns 404).
+        let mut bad_probe = mk_svc("bad-probe", ServiceKind::Molock);
+        bad_probe.readiness_path = Some("/missing-health".into());
+        bad_probe.startup_timeout_ms = 100;
+        let err = match StepServicesGuard::start_all(ws.path(), &mk_step(vec![bad_probe])).await {
+            Ok(_) => panic!("expected readiness failure for custom readiness_path"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, RunnerError::ServiceFailed(msg) if msg.contains("readiness check")));
+
+        // 3. Custom command on molock spawns subprocess instead of embedded server.
+        let py_custom = r#"
+import http.server, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "6")
+        self.end_headers()
+        self.wfile.write(b"custom")
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"#;
+        let mut custom_molock = mk_svc("custom-mock", ServiceKind::Molock);
+        custom_molock.readiness_path = Some("/".into());
+        custom_molock.command = vec![py.into(), "-c".into(), py_custom.into(), "{port}".into()];
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![custom_molock]))
+            .await
+            .unwrap();
+        let port: u16 = guard.env()["SUMEX_SVC_CUSTOM_MOCK_PORT"].parse().unwrap();
+        let body = molock::http_get_loopback(port, "/", None, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .body;
+        assert_eq!(body, "custom");
+        guard.shutdown().await;
+
+        // 4. Neon branch hook + custom command spawns local process AND DELETEs branch on shutdown().
+        let neon_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let neon_port = neon_listener.local_addr().unwrap().port();
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted_srv = std::sync::Arc::clone(&deleted);
+        let neon_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(2), neon_listener.accept())
+                        .await
+                        .expect("timed out waiting for neon call")
+                        .unwrap();
+                let mut buf = [0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                    .await
+                    .unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let resp = if raw.starts_with("POST ") {
+                    molock::format_http_response(
+                        201,
+                        "application/json",
+                        &BTreeMap::new(),
+                        br#"{"branch":{"id":"br-drop-1"}}"#,
+                    )
+                } else {
+                    if raw.starts_with("DELETE ") {
+                        deleted_srv.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    molock::format_http_response(200, "application/json", &BTreeMap::new(), b"{}")
+                };
+                tokio::io::AsyncWriteExt::write_all(&mut stream, &resp)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut pg_hybrid = mk_svc("pg-hyb", ServiceKind::Postgres);
+        pg_hybrid.readiness_path = Some("/".into());
+        pg_hybrid.command = vec![py.into(), "-c".into(), py_custom.into(), "{port}".into()];
+        pg_hybrid.branch_hook = Some(ServiceBranchHook::Neon {
+            project_id: "p1".into(),
+            parent_branch_id: None,
+            api_base_url: format!("http://127.0.0.1:{neon_port}/api/v2"),
+        });
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![pg_hybrid]))
+            .await
+            .unwrap();
+        assert_eq!(guard.env()["SUMEX_SVC_PG_HYB_BRANCH_ID"], "br-drop-1");
+        assert!(guard.env().contains_key("SUMEX_SVC_PG_HYB_PORT"));
+        guard.shutdown().await;
+        neon_srv.await.unwrap();
+        assert!(deleted.load(std::sync::atomic::Ordering::Acquire));
+
+        // 5. Grandchild daemon started under sh is killed by RunningService::drop process-group kill.
+        let mut pgid_svc = mk_svc("grandchild", ServiceKind::Redis);
+        pgid_svc.readiness_path = Some("/".into());
+        pgid_svc.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("{py} -c \"$1\" \"$2\" & wait",),
+            "sh".into(),
+            py_custom.into(),
+            "{port}".into(),
+        ];
+        let guard = StepServicesGuard::start_all(ws.path(), &mk_step(vec![pgid_svc]))
+            .await
+            .unwrap();
+        let gc_port: u16 = guard.env()["SUMEX_SVC_GRANDCHILD_PORT"].parse().unwrap();
+        assert_eq!(
+            molock::http_get_loopback(gc_port, "/", None, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .body,
+            "custom"
+        );
+        drop(guard);
+        let mut gc_closed = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], gc_port)),
+                Duration::from_millis(50),
+            )
+            .is_err()
+            {
+                gc_closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            gc_closed,
+            "grandchild daemon leaked after RunningService::drop"
+        );
+    }
+}

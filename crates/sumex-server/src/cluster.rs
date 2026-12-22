@@ -128,6 +128,7 @@ mod tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         }
     }
 
@@ -4982,6 +4983,7 @@ mod issue_112_k8s_token_tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         }
     }
 
@@ -5990,6 +5992,7 @@ mod issue_112_k8s_token_tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         let out = hybrid.execute_step(&hybrid_ws, &step).await.unwrap();
         assert_eq!(out.exit_code, 0);

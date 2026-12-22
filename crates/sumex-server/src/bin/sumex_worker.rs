@@ -1507,6 +1507,7 @@ mod tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
 
         let out_a = runner.execute_step(ws_a.path(), &step).await.unwrap();

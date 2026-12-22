@@ -3348,6 +3348,7 @@ mod tests {
             isolation: "auto",
             runner_backend: "local",
             platform: "linux/x86_64",
+            services: &[],
         };
         let k_base = idx.compute_scoped_action_key(&base_in).unwrap();
         assert_ne!(
@@ -3419,6 +3420,144 @@ mod tests {
             })
             .unwrap()
         );
+
+        // Empty `services` leaves the action key identical; mutating any ServiceSpec field alters it.
+        assert_eq!(
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                services: &[],
+                ..base_in
+            })
+            .unwrap(),
+            k_base
+        );
+        let base_svc = crate::dag::ServiceSpec {
+            name: "api".into(),
+            kind: crate::dag::ServiceKind::Molock,
+            command: vec!["molock".into()],
+            config_path: Some("mock.json".into()),
+            snapshot_dir: Some("snap".into()),
+            readiness_path: Some("/health".into()),
+            startup_timeout_ms: 5_000,
+            env: std::collections::BTreeMap::from([("A".into(), "1".into())]),
+            session_isolation: false,
+            verify_requests: false,
+            branch_hook: None,
+        };
+        let key_for_svc = |svc: crate::dag::ServiceSpec| {
+            let slice = [svc];
+            idx.compute_scoped_action_key(&ActionKeyInputs {
+                services: &slice,
+                ..base_in
+            })
+            .unwrap()
+        };
+        let k_svc_base = key_for_svc(base_svc.clone());
+        assert_ne!(k_svc_base, k_base);
+        let mut s = base_svc.clone();
+        s.name = "api2".into();
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.kind = crate::dag::ServiceKind::Postgres;
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.command = vec!["other".into()];
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.config_path = Some("other.json".into());
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.config_path = None;
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.snapshot_dir = Some("other-snap".into());
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.readiness_path = Some("/ready".into());
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.startup_timeout_ms = 6_000;
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.env.insert("B".into(), "2".into());
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.session_isolation = true;
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let mut s = base_svc.clone();
+        s.verify_requests = true;
+        assert_ne!(key_for_svc(s), k_svc_base);
+        let neon_a = crate::dag::ServiceBranchHook::Neon {
+            project_id: "p1".into(),
+            parent_branch_id: Some("b1".into()),
+            api_base_url: "https://console.neon.tech/api/v2".into(),
+        };
+        let mut s_neon = base_svc.clone();
+        s_neon.branch_hook = Some(neon_a.clone());
+        let k_neon = key_for_svc(s_neon);
+        assert_ne!(k_neon, k_svc_base);
+        let mut s_neon_p = base_svc.clone();
+        s_neon_p.branch_hook = Some(crate::dag::ServiceBranchHook::Neon {
+            project_id: "p2".into(),
+            parent_branch_id: Some("b1".into()),
+            api_base_url: "https://console.neon.tech/api/v2".into(),
+        });
+        assert_ne!(key_for_svc(s_neon_p), k_neon);
+        let mut s_neon_parent = base_svc.clone();
+        s_neon_parent.branch_hook = Some(crate::dag::ServiceBranchHook::Neon {
+            project_id: "p1".into(),
+            parent_branch_id: None,
+            api_base_url: "https://console.neon.tech/api/v2".into(),
+        });
+        assert_ne!(key_for_svc(s_neon_parent), k_neon);
+        let mut s_neon_url = base_svc.clone();
+        s_neon_url.branch_hook = Some(crate::dag::ServiceBranchHook::Neon {
+            project_id: "p1".into(),
+            parent_branch_id: Some("b1".into()),
+            api_base_url: "http://127.0.0.1:9000".into(),
+        });
+        assert_ne!(key_for_svc(s_neon_url), k_neon);
+        let mut s_k8s = base_svc.clone();
+        s_k8s.branch_hook = Some(crate::dag::ServiceBranchHook::K8sVolumeSnapshot {
+            snapshot_class: "csi".into(),
+            source_snapshot: "snap-1".into(),
+            namespace: Some("ci".into()),
+            storage_size: "1Gi".into(),
+        });
+        let k_k8s = key_for_svc(s_k8s);
+        assert_ne!(k_k8s, k_svc_base);
+        assert_ne!(k_k8s, k_neon);
+        let mut s_k8s_class = base_svc.clone();
+        s_k8s_class.branch_hook = Some(crate::dag::ServiceBranchHook::K8sVolumeSnapshot {
+            snapshot_class: "csi-2".into(),
+            source_snapshot: "snap-1".into(),
+            namespace: Some("ci".into()),
+            storage_size: "1Gi".into(),
+        });
+        assert_ne!(key_for_svc(s_k8s_class), k_k8s);
+        let mut s_k8s_src = base_svc.clone();
+        s_k8s_src.branch_hook = Some(crate::dag::ServiceBranchHook::K8sVolumeSnapshot {
+            snapshot_class: "csi".into(),
+            source_snapshot: "snap-2".into(),
+            namespace: Some("ci".into()),
+            storage_size: "1Gi".into(),
+        });
+        assert_ne!(key_for_svc(s_k8s_src), k_k8s);
+        let mut s_k8s_ns = base_svc.clone();
+        s_k8s_ns.branch_hook = Some(crate::dag::ServiceBranchHook::K8sVolumeSnapshot {
+            snapshot_class: "csi".into(),
+            source_snapshot: "snap-1".into(),
+            namespace: None,
+            storage_size: "1Gi".into(),
+        });
+        assert_ne!(key_for_svc(s_k8s_ns), k_k8s);
+        let mut s_k8s_sz = base_svc;
+        s_k8s_sz.branch_hook = Some(crate::dag::ServiceBranchHook::K8sVolumeSnapshot {
+            snapshot_class: "csi".into(),
+            source_snapshot: "snap-1".into(),
+            namespace: Some("ci".into()),
+            storage_size: "2Gi".into(),
+        });
+        assert_ne!(key_for_svc(s_k8s_sz), k_k8s);
 
         #[cfg(unix)]
         {

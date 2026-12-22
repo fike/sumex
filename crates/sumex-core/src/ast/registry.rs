@@ -1790,6 +1790,7 @@ public record Pair(int a, int b) {
             isolation: "auto",
             runner_backend: "local",
             platform: "linux-x86_64",
+            services: &[],
         };
         for (rel, v1, v2_body, v3_sig) in cases {
             let full = ws.path().join(rel);

@@ -14,6 +14,9 @@ pub const MAX_FLAKINESS_RETRIES: u8 = 10;
 pub const MAX_CONCURRENCY_GROUP_LEN: usize = 64;
 pub const MIN_CONCURRENCY_LIMIT: u32 = 1;
 pub const MAX_CONCURRENCY_LIMIT: u32 = 64;
+pub const MAX_SERVICES_PER_STEP: usize = 8;
+pub const MIN_SERVICE_STARTUP_TIMEOUT_MS: u64 = 100;
+pub const MAX_SERVICE_STARTUP_TIMEOUT_MS: u64 = 120_000;
 
 #[derive(Debug, Error)]
 pub enum DagError {
@@ -94,6 +97,20 @@ pub enum DagError {
         limit: u32,
         min: u32,
         max: u32,
+    },
+    #[error("step '{step}' defines {count} services, exceeding maximum {max_allowed}")]
+    TooManyServices {
+        step: String,
+        count: usize,
+        max_allowed: usize,
+    },
+    #[error("step '{step}' defines duplicate service name '{service}'")]
+    DuplicateServiceName { step: String, service: String },
+    #[error("step '{step}' service '{service}' is invalid: {reason}")]
+    InvalidServiceConfig {
+        step: String,
+        service: String,
+        reason: &'static str,
     },
 }
 
@@ -265,6 +282,81 @@ impl Default for ResourceLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceKind {
+    Molock,
+    Postgres,
+    Redis,
+}
+
+impl ServiceKind {
+    /// Returns the canonical snake_case service kind identifier used in config and cache keys.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Molock => "molock",
+            Self::Postgres => "postgres",
+            Self::Redis => "redis",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum ServiceBranchHook {
+    Neon {
+        project_id: String,
+        #[serde(default)]
+        parent_branch_id: Option<String>,
+        #[serde(default = "default_neon_api_url")]
+        api_base_url: String,
+    },
+    K8sVolumeSnapshot {
+        snapshot_class: String,
+        source_snapshot: String,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default = "default_k8s_storage_size")]
+        storage_size: String,
+    },
+}
+
+fn default_neon_api_url() -> String {
+    "https://console.neon.tech/api/v2".to_string()
+}
+
+fn default_k8s_storage_size() -> String {
+    "1Gi".to_string()
+}
+
+fn default_service_startup_timeout_ms() -> u64 {
+    15_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub kind: ServiceKind,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub config_path: Option<String>,
+    #[serde(default)]
+    pub snapshot_dir: Option<String>,
+    #[serde(default)]
+    pub readiness_path: Option<String>,
+    #[serde(default = "default_service_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub session_isolation: bool,
+    #[serde(default)]
+    pub verify_requests: bool,
+    #[serde(default)]
+    pub branch_hook: Option<ServiceBranchHook>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepSpec {
     pub id: String,
@@ -304,6 +396,8 @@ pub struct StepSpec {
     pub isolation: IsolationTier,
     #[serde(default)]
     pub concurrency_group: Option<String>,
+    #[serde(default)]
+    pub services: Vec<ServiceSpec>,
 }
 
 fn default_workdir() -> String {
@@ -450,6 +544,7 @@ impl DagSpec {
                 }
             }
             validate_step_env(&step.id, &step.env)?;
+            validate_step_services(step)?;
             if !is_safe_relative_path_str(&step.workdir, true) {
                 return Err(DagError::UnsafePath {
                     step: step.id.clone(),
@@ -814,6 +909,235 @@ fn validate_step_env(step_id: &str, env: &BTreeMap<String, String>) -> Result<()
     Ok(())
 }
 
+/// Normalizes a service identifier into an uppercase ASCII environment variable prefix.
+pub fn normalize_service_env_prefix(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_underscore = false;
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push((b as char).to_ascii_uppercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    if out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn is_valid_branch_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_STEP_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn extract_authority_host(authority: &str) -> &str {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return "";
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return "";
+        }
+        return ipv6;
+    }
+    authority.split(':').next().unwrap_or("")
+}
+
+fn is_valid_neon_api_url(raw: &str) -> bool {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (is_https, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = extract_authority_host(authority);
+    if is_https {
+        !host.is_empty()
+    } else {
+        matches!(host, "127.0.0.1" | "localhost" | "::1")
+    }
+}
+
+fn is_valid_rfc1123_label(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 63
+        && !raw.starts_with('-')
+        && !raw.ends_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_k8s_storage_size(raw: &str) -> bool {
+    let digit_end = raw.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return false;
+    }
+    let (digits, suffix) = raw.split_at(digit_end);
+    if !digits.bytes().any(|b| b != b'0') {
+        return false;
+    }
+    matches!(
+        suffix,
+        "" | "Ki" | "Mi" | "Gi" | "Ti" | "K" | "M" | "G" | "T"
+    )
+}
+
+fn is_valid_readiness_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        && !raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        && !raw.split('/').any(|seg| seg == "..")
+}
+
+fn validate_service_branch_hook(
+    step_id: &str,
+    service: &str,
+    hook: &ServiceBranchHook,
+) -> Result<(), DagError> {
+    let invalid = |reason: &'static str| DagError::InvalidServiceConfig {
+        step: step_id.to_string(),
+        service: service.to_string(),
+        reason,
+    };
+    match hook {
+        ServiceBranchHook::Neon {
+            project_id,
+            parent_branch_id,
+            api_base_url,
+        } => {
+            if !is_valid_branch_id(project_id) {
+                return Err(invalid("neon project_id is invalid"));
+            }
+            if let Some(parent) = parent_branch_id
+                && !is_valid_branch_id(parent)
+            {
+                return Err(invalid("neon parent_branch_id is invalid"));
+            }
+            if !is_valid_neon_api_url(api_base_url) {
+                return Err(invalid(
+                    "neon api_base_url must be https:// or loopback http:// without userinfo",
+                ));
+            }
+        }
+        ServiceBranchHook::K8sVolumeSnapshot {
+            snapshot_class,
+            source_snapshot,
+            namespace,
+            storage_size,
+        } => {
+            if !is_valid_rfc1123_label(snapshot_class) {
+                return Err(invalid("snapshot_class must be a valid RFC 1123 DNS label"));
+            }
+            if !is_valid_rfc1123_label(source_snapshot) {
+                return Err(invalid(
+                    "source_snapshot must be a valid RFC 1123 DNS label",
+                ));
+            }
+            if let Some(ns) = namespace
+                && !is_valid_rfc1123_label(ns)
+            {
+                return Err(invalid("namespace must be a valid RFC 1123 DNS label"));
+            }
+            if !is_valid_k8s_storage_size(storage_size) {
+                return Err(invalid(
+                    "storage_size must be a positive Kubernetes quantity",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_step_services(step: &StepSpec) -> Result<(), DagError> {
+    if step.services.len() > MAX_SERVICES_PER_STEP {
+        return Err(DagError::TooManyServices {
+            step: step.id.clone(),
+            count: step.services.len(),
+            max_allowed: MAX_SERVICES_PER_STEP,
+        });
+    }
+    let mut seen_names = HashSet::new();
+    for svc in &step.services {
+        let invalid = |reason: &'static str| DagError::InvalidServiceConfig {
+            step: step.id.clone(),
+            service: svc.name.clone(),
+            reason,
+        };
+        if svc.name.trim().is_empty() {
+            return Err(invalid("service name must not be empty"));
+        }
+        if let Err(reason) = validate_identifier(&svc.name) {
+            return Err(invalid(reason));
+        }
+        if normalize_service_env_prefix(&svc.name).is_empty() {
+            return Err(invalid(
+                "service name must contain at least one ASCII alphanumeric character",
+            ));
+        }
+        if !seen_names.insert(svc.name.clone()) {
+            return Err(DagError::DuplicateServiceName {
+                step: step.id.clone(),
+                service: svc.name.clone(),
+            });
+        }
+        if !svc.command.is_empty() {
+            validate_argv(&step.id, &svc.command)?;
+        }
+        if let Some(ref cp) = svc.config_path
+            && !is_safe_relative_path_str(cp, false)
+        {
+            return Err(invalid(
+                "config_path must be a safe workspace-relative path",
+            ));
+        }
+        if let Some(ref sd) = svc.snapshot_dir
+            && !is_safe_relative_path_str(sd, false)
+        {
+            return Err(invalid(
+                "snapshot_dir must be a safe workspace-relative path",
+            ));
+        }
+        if let Some(ref rp) = svc.readiness_path
+            && !is_valid_readiness_path(rp)
+        {
+            return Err(invalid(
+                "readiness_path must start with '/' and contain no traversal, whitespace, or backslashes",
+            ));
+        }
+        if !(MIN_SERVICE_STARTUP_TIMEOUT_MS..=MAX_SERVICE_STARTUP_TIMEOUT_MS)
+            .contains(&svc.startup_timeout_ms)
+        {
+            return Err(invalid("startup_timeout_ms must be between 100 and 120000"));
+        }
+        validate_step_env(&step.id, &svc.env)?;
+        if svc.kind != ServiceKind::Molock && (svc.session_isolation || svc.verify_requests) {
+            return Err(invalid(
+                "session_isolation and verify_requests are only supported for molock services",
+            ));
+        }
+        if let Some(ref hook) = svc.branch_hook {
+            validate_service_branch_hook(&step.id, &svc.name, hook)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +1163,7 @@ mod tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         }
     }
 
@@ -2126,5 +2451,282 @@ mod tests {
             Some("mutation")
         );
         assert!(parsed.validate_and_plan().is_ok());
+    }
+
+    #[test]
+    fn validates_declarative_step_services_and_env_prefix() {
+        assert_eq!(normalize_service_env_prefix("api-mock_1"), "API_MOCK_1");
+        assert_eq!(normalize_service_env_prefix("db::pg--v2"), "DB_PG_V2");
+        assert_eq!(normalize_service_env_prefix("pg_"), "PG");
+        assert_eq!(normalize_service_env_prefix("___"), "");
+
+        let mk_svc = |name: &str, kind: ServiceKind| ServiceSpec {
+            name: name.into(),
+            kind,
+            command: vec![],
+            config_path: None,
+            snapshot_dir: None,
+            readiness_path: None,
+            startup_timeout_ms: default_service_startup_timeout_ms(),
+            env: BTreeMap::new(),
+            session_isolation: false,
+            verify_requests: false,
+            branch_hook: None,
+        };
+        let wrap_dag = |services: Vec<ServiceSpec>| DagSpec {
+            schema_version: "1.0".into(),
+            name: "svc-test".into(),
+            steps: vec![StepSpec {
+                services,
+                ..mk_step("it", &[])
+            }],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+
+        assert_eq!(ServiceKind::Molock.as_str(), "molock");
+        assert_eq!(ServiceKind::Postgres.as_str(), "postgres");
+        assert_eq!(ServiceKind::Redis.as_str(), "redis");
+
+        // Valid combination with defaults, Neon loopback, and K8sVolumeSnapshot.
+        let valid_json = r#"{
+            "name": "svc-json",
+            "steps": [{
+                "id": "it",
+                "command": ["cargo", "test"],
+                "services": [
+                    {
+                        "name": "stripe-mock",
+                        "kind": "molock",
+                        "config_path": ".sumex/mocks/stripe.json",
+                        "readiness_path": "/__molock/health",
+                        "session_isolation": true,
+                        "verify_requests": true,
+                        "env": { "MODE": "strict" }
+                    },
+                    {
+                        "name": "pg-neon",
+                        "kind": "postgres",
+                        "snapshot_dir": "fixtures/pg",
+                        "startup_timeout_ms": 100,
+                        "branch_hook": {
+                            "provider": "neon",
+                            "project_id": "proj_123",
+                            "parent_branch_id": "br-main",
+                            "api_base_url": "http://127.0.0.1:9000/api/v2"
+                        }
+                    },
+                    {
+                        "name": "pg-k8s",
+                        "kind": "postgres",
+                        "startup_timeout_ms": 120000,
+                        "branch_hook": {
+                            "provider": "k8s_volume_snapshot",
+                            "snapshot_class": "csi-snap-v1",
+                            "source_snapshot": "pg-seed-1",
+                            "namespace": "ci-ephemeral"
+                        }
+                    },
+                    {
+                        "name": "cache",
+                        "kind": "redis",
+                        "command": ["redis-server", "--port", "{port}"],
+                        "branch_hook": {
+                            "provider": "neon",
+                            "project_id": "proj-default"
+                        }
+                    }
+                ]
+            }]
+        }"#;
+        let parsed: DagSpec = serde_json::from_str(valid_json).unwrap();
+        assert!(parsed.validate_and_plan().is_ok());
+        assert_eq!(parsed.steps[0].services[0].startup_timeout_ms, 15_000);
+        assert!(matches!(
+            &parsed.steps[0].services[2].branch_hook,
+            Some(ServiceBranchHook::K8sVolumeSnapshot { storage_size, .. }) if storage_size == "1Gi"
+        ));
+        assert!(matches!(
+            &parsed.steps[0].services[3].branch_hook,
+            Some(ServiceBranchHook::Neon { api_base_url, .. })
+                if api_base_url == "https://console.neon.tech/api/v2"
+        ));
+
+        // Max 8 services allowed; 9 rejected.
+        let eight: Vec<_> = (0..MAX_SERVICES_PER_STEP)
+            .map(|i| mk_svc(&format!("svc-{i}"), ServiceKind::Redis))
+            .collect();
+        assert!(wrap_dag(eight.clone()).validate_and_plan().is_ok());
+        let mut nine = eight;
+        nine.push(mk_svc("svc-overflow", ServiceKind::Redis));
+        assert!(matches!(
+            wrap_dag(nine).validate_and_plan().unwrap_err(),
+            DagError::TooManyServices {
+                count: 9,
+                max_allowed: 8,
+                ..
+            }
+        ));
+
+        // Duplicate name rejected.
+        assert!(matches!(
+            wrap_dag(vec![
+                mk_svc("dup", ServiceKind::Molock),
+                mk_svc("dup", ServiceKind::Redis),
+            ])
+            .validate_and_plan()
+            .unwrap_err(),
+            DagError::DuplicateServiceName { ref service, .. } if service == "dup"
+        ));
+
+        // Invalid names, paths, timeouts, argv, env, flags.
+        for bad_name in ["", "   ", "-lead", "bad/name", "___"] {
+            assert!(matches!(
+                wrap_dag(vec![mk_svc(bad_name, ServiceKind::Molock)])
+                    .validate_and_plan()
+                    .unwrap_err(),
+                DagError::InvalidServiceConfig { .. }
+            ));
+        }
+        let mut bad_cmd = mk_svc("s", ServiceKind::Molock);
+        bad_cmd.command = vec!["   ".into()];
+        assert!(wrap_dag(vec![bad_cmd]).validate_and_plan().is_err());
+
+        for bad_path in ["", "/abs/file", "../escape", "a/../b"] {
+            let mut s1 = mk_svc("s", ServiceKind::Molock);
+            s1.config_path = Some(bad_path.into());
+            assert!(wrap_dag(vec![s1]).validate_and_plan().is_err());
+            let mut s2 = mk_svc("s", ServiceKind::Postgres);
+            s2.snapshot_dir = Some(bad_path.into());
+            assert!(wrap_dag(vec![s2]).validate_and_plan().is_err());
+        }
+
+        for bad_rp in ["health", "/a/../b", "/a b", "/a\\b", "/a\nb"] {
+            let mut s = mk_svc("s", ServiceKind::Molock);
+            s.readiness_path = Some(bad_rp.into());
+            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+        }
+        let mut ok_rp = mk_svc("s", ServiceKind::Molock);
+        ok_rp.readiness_path = Some("/healthz".into());
+        assert!(wrap_dag(vec![ok_rp]).validate_and_plan().is_ok());
+
+        for bad_timeout in [
+            MIN_SERVICE_STARTUP_TIMEOUT_MS - 1,
+            MAX_SERVICE_STARTUP_TIMEOUT_MS + 1,
+        ] {
+            let mut s = mk_svc("s", ServiceKind::Redis);
+            s.startup_timeout_ms = bad_timeout;
+            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+        }
+
+        let mut bad_env = mk_svc("s", ServiceKind::Redis);
+        bad_env.env.insert("BAD=KEY".into(), "1".into());
+        assert!(matches!(
+            wrap_dag(vec![bad_env]).validate_and_plan().unwrap_err(),
+            DagError::InvalidEnv { .. }
+        ));
+
+        for (si, vr) in [(true, false), (false, true)] {
+            let mut s = mk_svc("pg", ServiceKind::Postgres);
+            s.session_isolation = si;
+            s.verify_requests = vr;
+            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+        }
+
+        // Neon URL & ID edge cases.
+        for ok_url in [
+            "https://console.neon.tech/api/v2",
+            "http://127.0.0.1:8080/api",
+            "http://localhost:8080",
+            "http://[::1]:8080/v2",
+        ] {
+            assert!(is_valid_neon_api_url(ok_url), "expected valid: {ok_url}");
+        }
+        for bad_url in [
+            "ftp://example.com",
+            "http://example.com/api",
+            "http://127.0.0.1.evil.com",
+            "http://[::1]evil",
+            "http://[::1",
+            "https://user:pass@console.neon.tech/api",
+            "https://:443/api",
+            "https://[]/api",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://",
+        ] {
+            assert!(
+                !is_valid_neon_api_url(bad_url),
+                "expected invalid: {bad_url}"
+            );
+        }
+        for bad_hook in [
+            ServiceBranchHook::Neon {
+                project_id: "".into(),
+                parent_branch_id: None,
+                api_base_url: "https://console.neon.tech/api/v2".into(),
+            },
+            ServiceBranchHook::Neon {
+                project_id: "proj".into(),
+                parent_branch_id: Some("bad/branch".into()),
+                api_base_url: "https://console.neon.tech/api/v2".into(),
+            },
+            ServiceBranchHook::Neon {
+                project_id: "proj".into(),
+                parent_branch_id: None,
+                api_base_url: "http://evil.example/api".into(),
+            },
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class: "Bad_Class".into(),
+                source_snapshot: "snap-1".into(),
+                namespace: None,
+                storage_size: "1Gi".into(),
+            },
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class: "csi-snap".into(),
+                source_snapshot: "-snap".into(),
+                namespace: None,
+                storage_size: "1Gi".into(),
+            },
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class: "csi-snap".into(),
+                source_snapshot: "snap-".into(),
+                namespace: Some("ns-1".into()),
+                storage_size: "1Gi".into(),
+            },
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class: "csi-snap".into(),
+                source_snapshot: "snap-1".into(),
+                namespace: Some("BAD".into()),
+                storage_size: "1Gi".into(),
+            },
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class: "csi-snap".into(),
+                source_snapshot: "snap-1".into(),
+                namespace: None,
+                storage_size: "0Gi".into(),
+            },
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class: "csi-snap".into(),
+                source_snapshot: "snap-1".into(),
+                namespace: None,
+                storage_size: "10XB".into(),
+            },
+            ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class: "csi-snap".into(),
+                source_snapshot: "snap-1".into(),
+                namespace: None,
+                storage_size: "Gi".into(),
+            },
+        ] {
+            let mut s = mk_svc("pg", ServiceKind::Postgres);
+            s.branch_hook = Some(bad_hook);
+            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+        }
+        assert!(is_valid_k8s_storage_size("512Mi"));
+        assert!(is_valid_k8s_storage_size("1024"));
+        assert!(!is_valid_rfc1123_label(&"a".repeat(64)));
+        assert!(is_valid_rfc1123_label(&"a".repeat(63)));
     }
 }

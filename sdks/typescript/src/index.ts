@@ -25,6 +25,44 @@ export type DistillerKind =
 /** Execution isolation tier when running on hybrid or distributed workers. */
 export type IsolationTier = "auto" | "warm" | "ephemeral_vm";
 
+/** Ephemeral step service backend kind. */
+export type ServiceKind = "molock" | "postgres" | "redis";
+
+/** External Neon database branching hook for ephemeral step services. */
+export interface NeonBranchHook {
+  provider: "neon";
+  project_id: string;
+  parent_branch_id?: string;
+  api_base_url?: string;
+}
+
+/** Kubernetes CSI VolumeSnapshot branching hook for ephemeral step services. */
+export interface K8sVolumeSnapshotHook {
+  provider: "k8s_volume_snapshot";
+  snapshot_class: string;
+  source_snapshot: string;
+  namespace?: string;
+  storage_size?: string;
+}
+
+/** Optional external database/volume branching hook for a step service. */
+export type ServiceBranchHook = NeonBranchHook | K8sVolumeSnapshotHook;
+
+/** Declarative ephemeral sidecar service attached to a step lifecycle. */
+export interface ServiceSpec {
+  name: string;
+  kind: ServiceKind;
+  command?: string[];
+  config_path?: string;
+  snapshot_dir?: string;
+  readiness_path?: string;
+  startup_timeout_ms?: number;
+  env?: Record<string, string>;
+  session_isolation?: boolean;
+  verify_requests?: boolean;
+  branch_hook?: ServiceBranchHook;
+}
+
 /** Optional periodic or cron trigger schedule for a pipeline. */
 export interface ScheduleSpec {
   cron?: string;
@@ -76,6 +114,8 @@ export interface StepInput {
   isolation?: IsolationTier;
   /** Optional scheduling concurrency group limiting parallel execution of heavy steps. */
   concurrency_group?: string;
+  /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
+  services?: ServiceSpec[];
 }
 
 /** Fully identified pipeline step specification. */
@@ -174,6 +214,198 @@ function validateConcurrencyLimits(limits: unknown): void {
   }
 }
 
+function isSafeRelPath(raw: unknown): boolean {
+  if (typeof raw !== "string" || raw.length === 0 || raw.includes("\0")) {
+    return false;
+  }
+  if (raw.startsWith("/") || raw.startsWith("\\") || /^[A-Za-z]:/.test(raw)) {
+    return false;
+  }
+  return !raw.split(/[/\\]/).some((seg) => seg === "..");
+}
+
+function isValidNeonApiUrl(raw: string): boolean {
+  if (/[\s\u0000-\u001f\u007f]/.test(raw)) {
+    return false;
+  }
+  let isHttps = false;
+  let rest = "";
+  if (raw.startsWith("https://")) {
+    isHttps = true;
+    rest = raw.slice(8);
+  } else if (raw.startsWith("http://")) {
+    rest = raw.slice(7);
+  } else {
+    return false;
+  }
+  const authority = rest.split(/[/?#]/, 1)[0] ?? "";
+  if (authority.length === 0 || authority.includes("@")) {
+    return false;
+  }
+  let host = "";
+  if (authority.startsWith("[")) {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx === -1) {
+      return false;
+    }
+    const tail = authority.slice(closeIdx + 1);
+    if (tail.length > 0 && !tail.startsWith(":")) {
+      return false;
+    }
+    host = authority.slice(1, closeIdx);
+  } else {
+    host = authority.split(":", 1)[0] ?? "";
+  }
+  if (isHttps) {
+    return host.length > 0;
+  }
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function isValidRfc1123Label(raw: unknown): boolean {
+  return (
+    typeof raw === "string" &&
+    raw.length >= 1 &&
+    raw.length <= 63 &&
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(raw)
+  );
+}
+
+function isValidK8sStorageSize(raw: string): boolean {
+  const m = /^([0-9]+)(Ki|Mi|Gi|Ti|K|M|G|T)?$/.exec(raw);
+  return m !== null && /[1-9]/.test(m[1]);
+}
+
+function validateServiceBranchHook(stepId: string, name: string, hook: unknown): void {
+  if (hook === null || typeof hook !== "object" || Array.isArray(hook)) {
+    throw new Error(`step '${stepId}' service '${name}' branch_hook must be an object`);
+  }
+  const h = hook as Record<string, unknown>;
+  if (h.provider === "neon") {
+    if (typeof h.project_id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(h.project_id)) {
+      throw new Error(`step '${stepId}' service '${name}' neon project_id is invalid`);
+    }
+    if (
+      h.parent_branch_id !== undefined &&
+      (typeof h.parent_branch_id !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(h.parent_branch_id))
+    ) {
+      throw new Error(`step '${stepId}' service '${name}' neon parent_branch_id is invalid`);
+    }
+    if (
+      h.api_base_url !== undefined &&
+      (typeof h.api_base_url !== "string" || !isValidNeonApiUrl(h.api_base_url))
+    ) {
+      throw new Error(
+        `step '${stepId}' service '${name}' neon api_base_url must be https:// or loopback http:// without userinfo`,
+      );
+    }
+    return;
+  }
+  if (h.provider === "k8s_volume_snapshot") {
+    if (!isValidRfc1123Label(h.snapshot_class)) {
+      throw new Error(`step '${stepId}' service '${name}' snapshot_class must be a valid RFC 1123 DNS label`);
+    }
+    if (!isValidRfc1123Label(h.source_snapshot)) {
+      throw new Error(`step '${stepId}' service '${name}' source_snapshot must be a valid RFC 1123 DNS label`);
+    }
+    if (h.namespace !== undefined && !isValidRfc1123Label(h.namespace)) {
+      throw new Error(`step '${stepId}' service '${name}' namespace must be a valid RFC 1123 DNS label`);
+    }
+    if (
+      h.storage_size !== undefined &&
+      (typeof h.storage_size !== "string" || !isValidK8sStorageSize(h.storage_size))
+    ) {
+      throw new Error(`step '${stepId}' service '${name}' storage_size must be a positive Kubernetes quantity`);
+    }
+    return;
+  }
+  throw new Error(`step '${stepId}' service '${name}' has unknown branch_hook provider`);
+}
+
+function validateServices(stepId: string, services: unknown): void {
+  if (services === undefined) {
+    return;
+  }
+  if (!Array.isArray(services)) {
+    throw new Error(`step '${stepId}' services must be an array`);
+  }
+  if (services.length > 8) {
+    throw new Error(`step '${stepId}' defines ${services.length} services, exceeding maximum 8`);
+  }
+  const seen = new Set<string>();
+  for (const raw of services) {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`step '${stepId}' service entry must be an object`);
+    }
+    const svc = raw as Record<string, unknown>;
+    const name = svc.name;
+    if (
+      typeof name !== "string" ||
+      name.trim().length === 0 ||
+      name.length > 128 ||
+      name.startsWith("-") ||
+      name.startsWith(".") ||
+      !/^[A-Za-z0-9._:-]+$/.test(name) ||
+      !/[A-Za-z0-9]/.test(name)
+    ) {
+      throw new Error(`step '${stepId}' has invalid service name`);
+    }
+    if (seen.has(name)) {
+      throw new Error(`step '${stepId}' defines duplicate service name '${name}'`);
+    }
+    seen.add(name);
+    if (svc.kind !== "molock" && svc.kind !== "postgres" && svc.kind !== "redis") {
+      throw new Error(`step '${stepId}' service '${name}' has invalid kind`);
+    }
+    if (svc.command !== undefined) {
+      if (!Array.isArray(svc.command)) {
+        throw new Error(`step '${stepId}' service '${name}' command must be an array of strings`);
+      }
+      if (svc.command.length > 0) {
+        validateArgv(stepId, svc.command, `service '${name}' command`);
+      }
+    }
+    if (svc.config_path !== undefined && !isSafeRelPath(svc.config_path)) {
+      throw new Error(`step '${stepId}' service '${name}' config_path must be a safe workspace-relative path`);
+    }
+    if (svc.snapshot_dir !== undefined && !isSafeRelPath(svc.snapshot_dir)) {
+      throw new Error(`step '${stepId}' service '${name}' snapshot_dir must be a safe workspace-relative path`);
+    }
+    if (svc.readiness_path !== undefined) {
+      const rp = svc.readiness_path;
+      if (
+        typeof rp !== "string" ||
+        !rp.startsWith("/") ||
+        /[\s\u0000-\u001f\u007f\\]/.test(rp) ||
+        rp.split("/").some((seg) => seg === "..")
+      ) {
+        throw new Error(`step '${stepId}' service '${name}' has invalid readiness_path`);
+      }
+    }
+    if (svc.startup_timeout_ms !== undefined) {
+      const t = svc.startup_timeout_ms;
+      if (typeof t !== "number" || !Number.isInteger(t) || t < 100 || t > 120000) {
+        throw new Error(`step '${stepId}' service '${name}' startup_timeout_ms must be between 100 and 120000`);
+      }
+    }
+    validateStaticEnv(stepId, svc.env);
+    if (svc.session_isolation !== undefined && typeof svc.session_isolation !== "boolean") {
+      throw new Error(`step '${stepId}' service '${name}' session_isolation must be a boolean`);
+    }
+    if (svc.verify_requests !== undefined && typeof svc.verify_requests !== "boolean") {
+      throw new Error(`step '${stepId}' service '${name}' verify_requests must be a boolean`);
+    }
+    if (svc.kind !== "molock" && (svc.session_isolation === true || svc.verify_requests === true)) {
+      throw new Error(
+        `step '${stepId}' service '${name}' session_isolation and verify_requests are only supported for molock services`,
+      );
+    }
+    if (svc.branch_hook !== undefined) {
+      validateServiceBranchHook(stepId, name, svc.branch_hook);
+    }
+  }
+}
+
 function validateStepConfig(stepId: string, config: StepInput): void {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${stepId}' config must be an object`);
@@ -204,6 +436,7 @@ function validateStepConfig(stepId: string, config: StepInput): void {
   if (config.concurrency_group !== undefined) {
     validateConcurrencyGroupName(`step '${stepId}' concurrency_group`, config.concurrency_group);
   }
+  validateServices(stepId, config.services);
 }
 
 /** Defines an individual DAG execution step. */

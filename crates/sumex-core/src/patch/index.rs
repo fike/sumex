@@ -32,6 +32,7 @@ pub struct ActionKeyInputs<'a> {
     pub isolation: &'a str,
     pub runner_backend: &'a str,
     pub platform: &'a str,
+    pub services: &'a [crate::dag::ServiceSpec],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +153,7 @@ impl WorkspaceFileIndex {
             isolation: "",
             runner_backend: "",
             platform: "",
+            services: &[],
         })
     }
 
@@ -584,7 +586,69 @@ pub(super) fn init_action_hasher(
     } else {
         hash_len_bytes(&mut hasher, inputs.platform.as_bytes());
     }
+    if !inputs.services.is_empty() {
+        hash_services(&mut hasher, inputs.services);
+    }
     hasher
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            hasher.update([1]);
+            hash_len_bytes(hasher, v.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn hash_services(hasher: &mut Sha256, services: &[crate::dag::ServiceSpec]) {
+    hasher.update([0x53]);
+    hasher.update((services.len() as u64).to_le_bytes());
+    for svc in services {
+        hash_len_bytes(hasher, svc.name.as_bytes());
+        hash_len_bytes(hasher, svc.kind.as_str().as_bytes());
+        hasher.update((svc.command.len() as u64).to_le_bytes());
+        for arg in &svc.command {
+            hash_len_bytes(hasher, arg.as_bytes());
+        }
+        hash_opt_str(hasher, svc.config_path.as_deref());
+        hash_opt_str(hasher, svc.snapshot_dir.as_deref());
+        hash_opt_str(hasher, svc.readiness_path.as_deref());
+        hasher.update(svc.startup_timeout_ms.to_le_bytes());
+        hasher.update((svc.env.len() as u64).to_le_bytes());
+        for (k, v) in &svc.env {
+            hash_len_bytes(hasher, k.as_bytes());
+            hash_len_bytes(hasher, v.as_bytes());
+        }
+        hasher.update([u8::from(svc.session_isolation)]);
+        hasher.update([u8::from(svc.verify_requests)]);
+        match &svc.branch_hook {
+            None => hasher.update([0]),
+            Some(crate::dag::ServiceBranchHook::Neon {
+                project_id,
+                parent_branch_id,
+                api_base_url,
+            }) => {
+                hasher.update([1]);
+                hash_len_bytes(hasher, project_id.as_bytes());
+                hash_opt_str(hasher, parent_branch_id.as_deref());
+                hash_len_bytes(hasher, api_base_url.as_bytes());
+            }
+            Some(crate::dag::ServiceBranchHook::K8sVolumeSnapshot {
+                snapshot_class,
+                source_snapshot,
+                namespace,
+                storage_size,
+            }) => {
+                hasher.update([2]);
+                hash_len_bytes(hasher, snapshot_class.as_bytes());
+                hash_len_bytes(hasher, source_snapshot.as_bytes());
+                hash_opt_str(hasher, namespace.as_deref());
+                hash_len_bytes(hasher, storage_size.as_bytes());
+            }
+        }
+    }
 }
 
 pub(super) fn resolve_allowed_languages(

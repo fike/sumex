@@ -90,6 +90,12 @@ test("generated TypeScript declaration files export all SDK symbols", () => {
       "\"javac\"",
       "\"sarif\"",
       "IsolationTier",
+      "ServiceKind",
+      "NeonBranchHook",
+      "K8sVolumeSnapshotHook",
+      "ServiceBranchHook",
+      "ServiceSpec",
+      "services?: ServiceSpec[]",
       "StepInput",
       "commands?: string[][]",
       "env?: Record<string, string>",
@@ -230,5 +236,92 @@ test("step() and definePipeline() validate concurrency_group and concurrency_lim
         sdk.definePipeline({ name: "cg-bad", concurrency_limits: badLimits, steps: [s] }),
       );
     }
+  }
+});
+
+test("step() validates declarative services across ESM and CJS", () => {
+  for (const sdk of [{ step }, cjsSdk]) {
+    const valid = sdk.step("it", {
+      command: ["cargo", "test"],
+      services: [
+        {
+          name: "api-mock",
+          kind: "molock",
+          config_path: ".sumex/mocks/api.json",
+          readiness_path: "/__molock/health",
+          startup_timeout_ms: 5000,
+          env: { MODE: "strict" },
+          session_isolation: true,
+          verify_requests: true,
+        },
+        {
+          name: "pg-neon",
+          kind: "postgres",
+          snapshot_dir: "fixtures/pg",
+          branch_hook: {
+            provider: "neon",
+            project_id: "proj_1",
+            api_base_url: "http://127.0.0.1:9000/api/v2",
+          },
+        },
+        {
+          name: "pg-k8s",
+          kind: "postgres",
+          branch_hook: {
+            provider: "k8s_volume_snapshot",
+            snapshot_class: "csi-snap",
+            source_snapshot: "seed-1",
+            namespace: "ci",
+            storage_size: "2Gi",
+          },
+        },
+      ],
+    });
+    assert.equal(valid.services.length, 3);
+
+    const nine = Array.from({ length: 9 }, (_, i) => ({ name: `s${i}`, kind: "redis" }));
+    assert.throws(() => sdk.step("too-many", { command: ["true"], services: nine }), /exceeding maximum 8/);
+    assert.throws(
+      () => sdk.step("dup", { command: ["true"], services: [{ name: "a", kind: "redis" }, { name: "a", kind: "molock" }] }),
+      /duplicate/,
+    );
+    assert.throws(
+      () => sdk.step("bad-kind", { command: ["true"], services: [{ name: "a", kind: "mysql" }] }),
+      /invalid kind/,
+    );
+    assert.throws(
+      () => sdk.step("molock-only", { command: ["true"], services: [{ name: "pg", kind: "postgres", verify_requests: true }] }),
+      /only supported for molock/,
+    );
+    assert.throws(
+      () => sdk.step("bad-path", { command: ["true"], services: [{ name: "a", kind: "molock", config_path: "../x" }] }),
+      /safe workspace-relative/,
+    );
+    assert.throws(
+      () => sdk.step("bad-url", {
+        command: ["true"],
+        services: [{ name: "pg", kind: "postgres", branch_hook: { provider: "neon", project_id: "p", api_base_url: "http://evil.example" } }],
+      }),
+      /api_base_url/,
+    );
+    assert.throws(
+      () => sdk.step("bad-k8s", {
+        command: ["true"],
+        services: [{ name: "pg", kind: "postgres", branch_hook: { provider: "k8s_volume_snapshot", snapshot_class: "BAD", source_snapshot: "s" } }],
+      }),
+      /RFC 1123/,
+    );
+    assert.throws(
+      () => sdk.step("bad-timeout", { command: ["true"], services: [{ name: "r", kind: "redis", startup_timeout_ms: 50 }] }),
+      /100 and 120000/,
+    );
+    assert.throws(
+      () => sdk.step("bad-rp", { command: ["true"], services: [{ name: "m", kind: "molock", readiness_path: "health" }] }),
+      /readiness_path/,
+    );
+    assert.throws(
+      () => sdk.step("bad-name", { command: ["true"], services: [{ name: "___", kind: "redis" }] }),
+      /invalid service name/,
+    );
   }
 });

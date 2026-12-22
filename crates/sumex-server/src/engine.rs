@@ -1123,6 +1123,7 @@ export default definePipeline({{
                 isolation: step.isolation.as_str(),
                 runner_backend: engine.runner.backend_name(),
                 platform: &action_platform,
+                services: &step.services,
             })
             .unwrap();
 

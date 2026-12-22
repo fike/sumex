@@ -334,6 +334,11 @@ impl SandboxRunner for FirecrackerRunner {
             return Err(RunnerError::EmptyCommand(step.id.clone()));
         }
         let _ = validate_guest_workdir(&step.workdir)?;
+        if !step.services.is_empty() {
+            return Err(RunnerError::ServiceFailed(
+                "declarative services are not yet supported on the firecracker backend".into(),
+            ));
+        }
         let output_matcher = if step.outputs.is_empty() {
             None
         } else {
@@ -619,6 +624,7 @@ mod tests {
                 distiller: sumex_core::DistillerKind::Auto,
                 isolation: sumex_core::IsolationTier::Auto,
                 concurrency_group: None,
+                services: vec![],
             };
             let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
             assert!(
@@ -651,6 +657,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         let s_empty = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
         assert!(s_empty.contains("cd -- '.' || exit 1"));
@@ -689,6 +696,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         let script = build_guest_script("dGVzdA==", &step, &m1).unwrap();
         assert!(!script.contains("__SUMEX_OUT__\n"));
@@ -1121,6 +1129,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         let markers = FramingMarkers::random();
         let script_no_outs = build_guest_script("", &step, &markers).unwrap();
@@ -1256,6 +1265,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         step.env.insert("SAFE_VAR".into(), "it's ok".into());
         step.env.insert("custom-key".into(), "v1".into());
@@ -1485,6 +1495,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            services: vec![],
         };
         step.env.insert("PATH".into(), "/tmp/ws/bin".into());
         step.env.insert("HOME".into(), "/evil".into());
@@ -1677,5 +1688,53 @@ mod tests {
     fn filetime_set_modified_dir(path: &Path, time: std::time::SystemTime) {
         let dir_file = std::fs::File::open(path).unwrap();
         let _ = dir_file.set_modified(time);
+    }
+
+    #[tokio::test]
+    async fn firecracker_rejects_declarative_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = FirecrackerRunner::new(FirecrackerConfig {
+            snapshot_dir: dir.path().join("snaps"),
+            ..FirecrackerConfig::default()
+        });
+        let step = StepSpec {
+            id: "fc-svc".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![sumex_core::ServiceSpec {
+                name: "mock".into(),
+                kind: sumex_core::ServiceKind::Molock,
+                command: vec![],
+                config_path: None,
+                snapshot_dir: None,
+                readiness_path: None,
+                startup_timeout_ms: 5_000,
+                env: Default::default(),
+                session_isolation: false,
+                verify_requests: false,
+                branch_hook: None,
+            }],
+        };
+        let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
+        assert!(matches!(
+            err,
+            RunnerError::ServiceFailed(msg) if msg.contains("firecracker")
+        ));
     }
 }

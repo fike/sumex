@@ -68,11 +68,12 @@ export default definePipeline({
 | `distiller` | `"auto" \| "cargo" \| "tsc" \| "jest" \| "vitest" \| "pytest" \| "go" \| "junit" \| "maven" \| "gradle" \| "javac" \| "sarif" \| "generic"` | `"auto"` | Output parser preset for structured JSON diagnostics *(tree-sitter `AstContext` enclosing symbols)* |
 | `isolation` | `"auto" \| "warm" \| "ephemeral_vm"` | `"auto"` | Execution tier selector across Pool A warm workers and Pool B Kata microVMs (`cluster` / `hybrid` modes; falls back to Pool A when Pool B is not configured) |
 | `concurrency_group` | `string` | `undefined` | Optional scheduling group (`[A-Za-z0-9._-]`, `1..=64` chars, excluding `.`/`..`) enforcing bounded DRR-fair admission across concurrent runs and repos via `StepConcurrencyQueue` (separate from `resources.timeout_ms`; not hashed into `EXACT_CAS` keys) |
+| `services` | `ServiceSpec[]` | `[]` | Optional ephemeral sidecar services (`molock`, `postgres`, `redis`) started before the step, verified on exit `0` when requested, and torn down unconditionally (hashed into `EXACT_CAS` keys only when non-empty) |
 
 > [!WARNING]
 > **Current `StepInput` Scope & Caveats:**
 > - **`ast_early_cutoff` Boundary, Default `inputs` Trap & Language Coverage:** `AST_EARLY_CUTOFF` strictly separates self-step `inputs` (always exact-byte SHA-256 hashed so breaking a private body inside a step's own inputs never returns a `0 ms` green hit) from upstream dependency interfaces (`interface_inputs`). **Always narrow `inputs`** when setting `interface_inputs` + `ast_early_cutoff`: omitting `inputs` leaves the default `["**/*"]`, which matches every file as a self-step input and silently disables `AST_EARLY_CUTOFF`. Setting `ast_early_cutoff` on a root step with no `depends_on` is a no-op, while declaring `interface_inputs` without `depends_on` fails DAG validation. Built-in declarative `.scm` packs cover Rust (`.rs`), TypeScript/TSX (`.ts`, `.tsx`), Python (`.py`, `.pyi`), Go (`.go`), and Java (`.java`); additional grammars can be loaded on demand from CAS/toolchains cache with `--features sumex-core/wasm-grammars` ([Caching & AST Early Cutoff](../explanation/caching-and-ast-cutoff.md), [Roadmap](../explanation/roadmap.md)).
-> - **`resources` & `isolation` Boundaries:** `timeout_ms` is actively enforced across all runners. In `v0.2.0`, `vcpus` and `memory_mb` govern cluster/hybrid scheduling reservations and FinOps accounting (`compute_vcpu_ms`) and are **not** enforced via Linux `cgroups v2` on `--runner local` or `--runner overlay` (nor do `local` and `overlay` apply Linux namespaces, Landlock, or `seccomp-bpf`), while `FirecrackerRunner` uses fixed `1 vCPU` / `128 MiB` snapshot settings. Furthermore, under `--runner cluster` or `--runner hybrid` without `--k8s-api-url` + `--k8s-warm-pool`, `isolation: "ephemeral_vm"`, `stage: "release"`, and `HIGH`-risk diffs silently fall back to Pool A (or Tier 0) rather than failing closed ([Execution Tiers & MicroVMs](../explanation/isolation-and-execution-tiers.md)).
+> - **`resources` & `isolation` Boundaries:** `timeout_ms` is actively enforced across all runners. On Linux, `--runner overlay` defaults to `--kernel-isolation best-effort` (enforcing available `cgroups v2` CPU/memory/PID limits, Landlock FS confinement with private `TMPDIR`, baseline `seccomp-bpf`, and namespaces with graceful degradation logging), while `--runner local` defaults to `off` (opt-in via `--kernel-isolation best-effort|strict`); `FirecrackerRunner` uses fixed `1 vCPU` / `128 MiB` snapshot settings and does not yet support declarative `services`. Furthermore, under `--runner cluster` or `--runner hybrid` without `--k8s-api-url` + `--k8s-warm-pool`, `isolation: "ephemeral_vm"`, `stage: "release"`, and `HIGH`-risk diffs silently fall back to Pool A (or Tier 0) rather than failing closed ([Execution Tiers & MicroVMs](../explanation/isolation-and-execution-tiers.md)).
 > - **`distiller` Parsers:** Built-in `DiagnosticParser` presets parse `cargo` JSON / `rustc` text / native `cargo test` panics, `tsc`, `jest`/`vitest`, `pytest`/`ruff`/`mypy`, `go`, `junit`/`maven`/`gradle`/`javac` (XXE-safe JUnit XML + Surefire/Gradle/`javac`), `sarif` (SARIF 2.1.0), and `generic` `file:line` patterns (with 8-line tail fallback), capped at `50` stored diagnostics per step and bounded by MCP `max_diagnostics` (default `10`) plus optional `max_tokens` budget, with `tree-sitter` `.scm` `AstContext` enclosing-symbol resolution across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java.
 > - **`evalStep`, `schedule` & `import-gha` Caveats:** When `sumex-server` starts without `--eval-endpoint`, `blocking: true` `evals` gates fail closed with an explicit `SKIPPED (unconfigured)` verdict, while advisory (`blocking: false`) evals emit `SKIPPED (unconfigured)` without failing the run. `model_profile` is restricted to `--eval-model` plus any operator `--eval-allowed-model` entries. `schedule.cron` / `interval_secs` expressions are validated when the background scheduler ticks rather than during `sumex-dsl` evaluation (with `cron` taking precedence over `interval_secs`). When importing YAML via `sumex import-gha`, `run:` blocks emit `sh -ec` / `bash -eo pipefail -c` commands and `${{ secrets.* }}` references are placed in `env_allowlist`, where standard credential names are stripped by the runner's denylist below.
 
@@ -137,6 +138,54 @@ Attach a `schedule` block to `definePipeline` to trigger `stage: "scheduled"` st
 schedule: {
   cron: "20 14 * * 0", // 5-field UTC cron, or interval_secs: 3600
 }
+```
+
+## Declarative Step Services (`ServiceSpec`)
+
+Attach up to `8` ephemeral services per step (`services: [...]`) to provision deterministic `molock`-compatible HTTP/SSE/fault-injection sidecars, CoW `FICLONE` reflink (or copy-fallback) PostgreSQL/Redis snapshots, and pluggable external database/storage branching hooks. Services start before the step executes, verify `molock` expectations on exit code `0`, and are torn down unconditionally on success, failure, timeout, or cancellation.
+
+| Field | Type / Values | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `name` | `string` | *Required* | Unique service identifier within the step (`[A-Za-z0-9._:-]`, `1..=128` chars, at least one ASCII alphanumeric char, no leading `-`/`.`) |
+| `kind` | `"molock" \| "postgres" \| "redis"` | *Required* | Service runtime type; `"molock"` runs an embedded loopback HTTP/SSE/fault server unless `command` is supplied |
+| `command` | `string[]` | `[]` | Optional custom argv array supporting `{port}`, `{host}`, `{data_dir}`, `{config_path}`, and `{session}` placeholders (no shell interpolation) |
+| `config_path` | `string` | `undefined` | Workspace-relative JSON route config for `molock` (`routes[]` with `method`, `path`, `status`, `body`, `headers`, `delay_ms` capped at `30000`, `fault: "reset"`, `sse_events`, `expect_calls`) |
+| `snapshot_dir` | `string` | `undefined` | Workspace-relative snapshot directory cloned via Linux `FICLONE` CoW reflink (with recursive copy fallback; symlinks rejected) into an ephemeral tempdir |
+| `readiness_path` | `string` | `undefined` | Loopback HTTP readiness GET path starting with `/` (defaults to `/__molock/health` for embedded `molock`; TCP connect check otherwise) |
+| `startup_timeout_ms` | `number` | `15000` | Readiness wait deadline (`100..=120000` ms) |
+| `env` | `Record<string, string>` | `{}` | Static environment variables passed to custom service subprocesses (filtered through the runner credential/linker denylist) |
+| `session_isolation` | `boolean` | `false` | `molock` only: enforces a random per-step `X-Molock-Session` token (returns `403` when missing/invalid) |
+| `verify_requests` | `boolean` | `false` | `molock` only: calls `GET /__molock/requests/verify` after exit `0` and fails with `ServiceVerificationFailed` if any `expect_calls` count differs |
+| `branch_hook` | `NeonBranchHook \| K8sVolumeSnapshotHook` | `undefined` | External branching hook: `{ provider: "neon", project_id, parent_branch_id?, api_base_url? }` (`https://` or loopback `http://` without userinfo; in-process API calls support loopback `http://` with optional `SUMEX_NEON_API_KEY`) or `{ provider: "k8s_volume_snapshot", snapshot_class, source_snapshot, namespace?, storage_size? }` (RFC 1123 DNS labels; emits PVC JSON manifest) |
+
+**Injected Environment Variables:** For each service, `<PREFIX>` is `name` uppercased with non-alphanumeric runs collapsed to `_`:
+- Common: `SUMEX_SVC_<PREFIX>_HOST`, `SUMEX_SVC_<PREFIX>_PORT`, `SUMEX_SVC_<PREFIX>_URL`
+- `molock`: `MOLOCK_URL`, plus `MOLOCK_SESSION` and `SUMEX_SVC_<PREFIX>_SESSION` when `session_isolation: true`
+- `postgres`: `PGHOST`, `PGPORT`, `DATABASE_URL` *(service-provisioned directly into step env; host `DATABASE_URL` remains denied in `env`/`env_allowlist`)*
+- `redis`: `REDIS_HOST`, `REDIS_PORT`, `REDIS_URL`
+- Branch hooks: `SUMEX_SVC_<PREFIX>_BRANCH_ID`, `SUMEX_SVC_<PREFIX>_BRANCH_PROVIDER` (`neon`), and `SUMEX_SVC_<PREFIX>_PVC_MANIFEST` (`k8s_volume_snapshot`)
+
+> [!NOTE]
+> **Network Isolation & Backend Behavior:** Combining `services` with `--sandbox-isolate-network` disables `isolate_network` with a warning in `best-effort` mode so the step can reach loopback sidecars, and fails closed in `strict` mode. `FirecrackerRunner` rejects non-empty `services` explicitly. Empty `services: []` leaves `EXACT_CAS` action keys bit-for-bit unchanged.
+
+```ts
+step("integration", {
+  command: ["cargo", "test", "--test", "payments_it"],
+  services: [
+    {
+      name: "stripe-mock",
+      kind: "molock",
+      config_path: ".sumex/mocks/stripe.json",
+      session_isolation: true,
+      verify_requests: true,
+    },
+    {
+      name: "pg",
+      kind: "postgres",
+      snapshot_dir: "fixtures/pg-seed",
+    },
+  ],
+})
 ```
 
 ## Isolated Step Environment, Secret Denylist & `ToolchainCacheLayout`
