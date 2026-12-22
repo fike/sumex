@@ -1687,34 +1687,33 @@ impl GitHubPoller {
         );
 
         // Finalize any queued steps skipped due to upstream DAG failure, policy block, or runner error
-        let (unreached_conc, unreached_title, unreached_summary) = match &run_res {
-            Ok(r) if r.state == "BLOCKED_BY_POLICY" => (
-                "cancelled",
-                "Cancelled — Blocked by Policy",
-                "Step did not execute because the run was blocked by Sumex policy guardrails.",
-            ),
-            Ok(_) => (
-                "skipped",
-                "Skipped — Upstream DAG Failure",
-                "Step was skipped because an earlier dependency or wave failed.",
-            ),
-            Err(e) if crate::engine::is_run_cancelled_error(e) => (
-                "cancelled",
-                "Cancelled — Superseded by Newer Commit",
-                "Step was cancelled because a newer commit was pushed to this pull request.",
-            ),
-            Err(_) => (
-                "cancelled",
-                "Cancelled — Runner Error",
-                "Step was cancelled due to a pipeline runner error.",
-            ),
-        };
-        let redacted_runner_err = match &run_res {
-            Err(e) if !crate::engine::is_run_cancelled_error(e) => {
-                Some(self.engine.redact_str(&format!("{e:#}")))
-            }
-            _ => None,
-        };
+        let (unreached_conc, unreached_title, unreached_summary, redacted_runner_err) =
+            match &run_res {
+                Ok(r) if r.state == "BLOCKED_BY_POLICY" => (
+                    "cancelled",
+                    "Cancelled — Blocked by Policy",
+                    "Step did not execute because the run was blocked by Sumex policy guardrails.",
+                    None,
+                ),
+                Ok(_) => (
+                    "skipped",
+                    "Skipped — Upstream DAG Failure",
+                    "Step was skipped because an earlier dependency or wave failed.",
+                    None,
+                ),
+                Err(e) if crate::engine::is_run_cancelled_error(e) => (
+                    "cancelled",
+                    "Cancelled — Superseded by Newer Commit",
+                    "Step was cancelled because a newer commit was pushed to this pull request.",
+                    None,
+                ),
+                Err(e) => (
+                    "cancelled",
+                    "Cancelled — Runner Error",
+                    "Step was cancelled due to a pipeline runner error.",
+                    Some(self.engine.redact_str(&format!("{e:#}"))),
+                ),
+            };
         let timed_out_step = redacted_runner_err
             .as_deref()
             .and_then(extract_timed_out_step_id);
