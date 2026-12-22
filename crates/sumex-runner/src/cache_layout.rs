@@ -92,8 +92,150 @@ impl ToolchainCacheLayout {
                 resolve_env_or_path("CARGO_TARGET_DIR", &self.cargo_target_dir, &lookup),
             );
         }
+        env.extend(detect_offline_cargo_env(&self.root_dir, &lookup));
         env
     }
+}
+
+const MAX_INHERITED_GIT_CONFIG_ENTRIES: usize = 64;
+
+/// Returns `true` when Cargo `config.toml` content enables offline mode via
+/// `[net] offline = true` or top-level `net.offline = true`.
+pub fn cargo_config_is_offline(config_toml: &str) -> bool {
+    let mut in_net = false;
+    let mut seen_section = false;
+    let mut offline = false;
+    for raw_line in config_toml.lines() {
+        let no_comment = raw_line.split('#').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        if no_comment.starts_with('[') && no_comment.ends_with(']') {
+            seen_section = true;
+            let section = no_comment
+                .get(1..no_comment.len().saturating_sub(1))
+                .unwrap_or("")
+                .trim();
+            in_net = section == "net";
+            continue;
+        }
+        let Some((k, v)) = no_comment.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let matches_key = (in_net && key == "offline") || (!seen_section && key == "net.offline");
+        if matches_key {
+            if val == "true" {
+                offline = true;
+            } else if val == "false" {
+                offline = false;
+            }
+        }
+    }
+    offline
+}
+
+fn has_unsafe_git_config_chars(s: &str) -> bool {
+    s.contains('\0') || s.contains('\r') || s.contains('\n')
+}
+
+fn push_git_config_entry(
+    env: &mut BTreeMap<String, String>,
+    idx: &mut usize,
+    key: String,
+    val: String,
+) {
+    env.insert(format!("GIT_CONFIG_KEY_{idx}"), key);
+    env.insert(format!("GIT_CONFIG_VALUE_{idx}"), val);
+    *idx = idx.saturating_add(1);
+}
+
+fn detect_offline_cargo_env(
+    toolchains_root: &Path,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let cargo_home = lookup("CARGO_HOME")
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let fallback = toolchains_root.join("cargo");
+            fallback.is_dir().then_some(fallback)
+        });
+    let offline_from_env = lookup("CARGO_NET_OFFLINE").is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+    });
+    let offline_from_cfg = cargo_home
+        .as_ref()
+        .and_then(|ch| std::fs::read_to_string(ch.join("config.toml")).ok())
+        .is_some_and(|content| cargo_config_is_offline(&content));
+    if !offline_from_env && !offline_from_cfg {
+        return env;
+    }
+
+    env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+    let Some(ch) = cargo_home else {
+        return env;
+    };
+    let advisory_db = ch.join("advisory-db");
+    if !advisory_db.is_dir() {
+        return env;
+    }
+    let Some(db_str) = advisory_db
+        .to_str()
+        .filter(|s| !has_unsafe_git_config_chars(s))
+    else {
+        return env;
+    };
+
+    let mut idx = 0usize;
+    if let Some(count) = lookup("GIT_CONFIG_COUNT").and_then(|v| v.trim().parse::<usize>().ok()) {
+        for i in 0..count.min(MAX_INHERITED_GIT_CONFIG_ENTRIES) {
+            if let (Some(k), Some(v)) = (
+                lookup(&format!("GIT_CONFIG_KEY_{i}")),
+                lookup(&format!("GIT_CONFIG_VALUE_{i}")),
+            ) {
+                push_git_config_entry(&mut env, &mut idx, k, v);
+            }
+        }
+    }
+
+    let instead_of_key = format!("url.file://{db_str}.insteadOf");
+    for upstream in [
+        "https://github.com/RustSec/advisory-db",
+        "https://github.com/RustSec/advisory-db.git",
+        "https://github.com/rustsec/advisory-db",
+        "https://github.com/rustsec/advisory-db.git",
+    ] {
+        push_git_config_entry(
+            &mut env,
+            &mut idx,
+            instead_of_key.clone(),
+            upstream.to_string(),
+        );
+    }
+    push_git_config_entry(
+        &mut env,
+        &mut idx,
+        "safe.directory".to_string(),
+        db_str.to_string(),
+    );
+    if let Ok(canon) = std::fs::canonicalize(&advisory_db)
+        && let Some(canon_str) = canon.to_str()
+        && canon_str != db_str
+        && !has_unsafe_git_config_chars(canon_str)
+    {
+        push_git_config_entry(
+            &mut env,
+            &mut idx,
+            "safe.directory".to_string(),
+            canon_str.to_string(),
+        );
+    }
+    env.insert("GIT_CONFIG_COUNT".to_string(), idx.to_string());
+    env
 }
 
 pub(super) fn resolve_env_or_path(
@@ -253,5 +395,180 @@ pub(super) fn merge_maven_flag(existing: Option<&str>, flag: &str) -> String {
             }
         }
         None => flag.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn issue_254_cargo_config_is_offline_parses_sections_overrides_and_comments() {
+        assert!(!cargo_config_is_offline(""));
+        assert!(cargo_config_is_offline("[net]\noffline = true\n"));
+        assert!(cargo_config_is_offline("net.offline = true\n"));
+        assert!(cargo_config_is_offline(
+            "[net]\noffline = false\noffline = true # re-enable\n"
+        ));
+        assert!(!cargo_config_is_offline(
+            "[net]\noffline = true\noffline = false\n"
+        ));
+        assert!(!cargo_config_is_offline(
+            "net.offline = true\nnet.offline = false\n"
+        ));
+        assert!(!cargo_config_is_offline("[net]\n# offline = true\n"));
+        assert!(!cargo_config_is_offline("[other]\noffline = true\n"));
+        assert!(!cargo_config_is_offline("[build]\nnet.offline = true\n"));
+        assert!(!cargo_config_is_offline("malformed_without_equals\n"));
+    }
+
+    #[test]
+    fn issue_254_detect_offline_cargo_env_redirects_advisory_db_and_preserves_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let tc = dir.path().join("tc");
+        let layout = ToolchainCacheLayout::new(&tc);
+
+        // Online: no CARGO_NET_OFFLINE or GIT_CONFIG_COUNT injected.
+        let online_env = layout.env_overrides_with(false, |_| None);
+        assert!(!online_env.contains_key("CARGO_NET_OFFLINE"));
+        assert!(!online_env.contains_key("GIT_CONFIG_COUNT"));
+
+        // Offline via env without advisory-db: sets CARGO_NET_OFFLINE=true only.
+        let env_only = layout.env_overrides_with(false, |k| {
+            (k == "CARGO_NET_OFFLINE").then(|| "1".to_string())
+        });
+        assert_eq!(
+            env_only.get("CARGO_NET_OFFLINE").map(String::as_str),
+            Some("true")
+        );
+        assert!(!env_only.contains_key("GIT_CONFIG_COUNT"));
+
+        // Offline via config.toml under toolchains/cargo with symlinked advisory-db.
+        let cargo_home = tc.join("cargo");
+        let real_db = dir.path().join("real-advisory-db");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::create_dir_all(&real_db).unwrap();
+        std::fs::write(cargo_home.join("config.toml"), "[net]\noffline = true\n").unwrap();
+        let db_link = cargo_home.join("advisory-db");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_db, &db_link).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&db_link).unwrap();
+
+        let offline_env = layout.env_overrides_with(false, |k| match k {
+            "GIT_CONFIG_COUNT" => Some("1".to_string()),
+            "GIT_CONFIG_KEY_0" => Some("core.autocrlf".to_string()),
+            "GIT_CONFIG_VALUE_0" => Some("false".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            offline_env.get("CARGO_NET_OFFLINE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("core.autocrlf")
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some("false")
+        );
+        let db_str = db_link.to_str().unwrap();
+        let expected_instead = format!("url.file://{db_str}.insteadOf");
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_KEY_1").map(String::as_str),
+            Some(expected_instead.as_str())
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_VALUE_1").map(String::as_str),
+            Some("https://github.com/RustSec/advisory-db")
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_VALUE_2").map(String::as_str),
+            Some("https://github.com/RustSec/advisory-db.git")
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_VALUE_3").map(String::as_str),
+            Some("https://github.com/rustsec/advisory-db")
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_VALUE_4").map(String::as_str),
+            Some("https://github.com/rustsec/advisory-db.git")
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_KEY_5").map(String::as_str),
+            Some("safe.directory")
+        );
+        assert_eq!(
+            offline_env.get("GIT_CONFIG_VALUE_5").map(String::as_str),
+            Some(db_str)
+        );
+        #[cfg(unix)]
+        {
+            let canon = std::fs::canonicalize(&db_link).unwrap();
+            assert_eq!(
+                offline_env.get("GIT_CONFIG_KEY_6").map(String::as_str),
+                Some("safe.directory")
+            );
+            assert_eq!(
+                offline_env.get("GIT_CONFIG_VALUE_6").map(String::as_str),
+                Some(canon.to_str().unwrap())
+            );
+            assert_eq!(
+                offline_env.get("GIT_CONFIG_COUNT").map(String::as_str),
+                Some("7")
+            );
+        }
+
+        // End-to-end offline git clone using the emitted GIT_CONFIG_* redirect.
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&real_db, &["init", "-b", "main"]);
+        run_git(&real_db, &["config", "user.email", "ci@sumex.dev"]);
+        run_git(&real_db, &["config", "user.name", "Sumex"]);
+        run_git(&real_db, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(real_db.join("README.md"), "advisories").unwrap();
+        run_git(&real_db, &["add", "."]);
+        run_git(&real_db, &["commit", "-m", "seed"]);
+
+        let clone_dest = dir.path().join("cloned-db");
+        let clone_out = Command::new("git")
+            .env_clear()
+            .envs(&offline_env)
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .args([
+                "clone",
+                "--depth=1",
+                "https://github.com/RustSec/advisory-db",
+                clone_dest.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "offline redirected git clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        assert!(clone_dest.join("README.md").is_file());
     }
 }

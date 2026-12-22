@@ -75,6 +75,12 @@ tests:
         contains:
           path: spec.podTemplate.spec.containers[0].args
           content: "--share-cargo-target"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].env
+          content:
+            name: CARGO_NET_OFFLINE
+            value: "true"
       - documentIndex: 1
         isKind:
           of: SandboxWarmPool

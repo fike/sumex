@@ -245,6 +245,10 @@ spec:
             {{- if .Values.kataPool.offlineCache.enabled }}
             - name: CARGO_HOME
               value: {{ .Values.kataPool.offlineCache.cargoHome | quote }}
+            {{- if .Values.kataPool.offlineCache.cargoOffline }}
+            - name: CARGO_NET_OFFLINE
+              value: "true"
+            {{- end }}
             {{- end }}
             {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
             - name: SUMEX_AUTH_TOKEN
