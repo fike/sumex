@@ -52,6 +52,61 @@ pub const MAX_STEP_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const STEP_DIFF_ENV_VAR: &str = "SUMEX_DIFF_FILE";
 /// Maximum unified diff bytes materialized into a step workspace or transmitted over worker gRPC.
 pub const MAX_STEP_DIFF_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum partial stdout/stderr tail bytes attached to `RunnerError::TimedOut` so
+/// percent-encoded gRPC `Status` messages stay well below HTTP/2's 16 KiB header limit.
+pub const MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES: usize = 2048;
+
+const TIMEOUT_TRUNC_PREFIX: &str = "... (truncated) ...\n";
+
+/// Formats a bounded, UTF-8-safe tail of partial `stdout`/`stderr` captured before step timeout.
+pub fn format_partial_timeout_output(stdout: &[u8], stderr: &[u8], max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let clean_stream = |raw: &[u8]| -> String {
+        String::from_utf8_lossy(raw)
+            .replace('\0', "")
+            .trim()
+            .to_string()
+    };
+    let out = clean_stream(stdout);
+    let err = clean_stream(stderr);
+    let combined = match (out.is_empty(), err.is_empty()) {
+        (true, true) => return String::new(),
+        (false, true) => out,
+        (true, false) => err,
+        (false, false) => format!("[stdout]\n{out}\n[stderr]\n{err}"),
+    };
+    if combined.len() <= max_bytes {
+        return combined;
+    }
+    fn utf8_tail(s: &str, keep: usize) -> &str {
+        let min_start = s.len().saturating_sub(keep);
+        let start = s
+            .char_indices()
+            .find_map(|(idx, _)| (idx >= min_start).then_some(idx))
+            .unwrap_or(s.len());
+        s.get(start..).unwrap_or("")
+    }
+    if max_bytes <= TIMEOUT_TRUNC_PREFIX.len() {
+        return utf8_tail(&combined, max_bytes).to_string();
+    }
+    let keep = max_bytes - TIMEOUT_TRUNC_PREFIX.len();
+    format!("{TIMEOUT_TRUNC_PREFIX}{}", utf8_tail(&combined, keep))
+}
+
+/// Formats `RunnerError::TimedOut` with an optional bounded partial output tail section.
+pub fn format_timeout_error(step: &str, timeout_ms: u64, partial_output: &str) -> String {
+    let trimmed = partial_output.trim();
+    if trimmed.is_empty() {
+        format!("step '{step}' timed out after {timeout_ms}ms")
+    } else {
+        format!(
+            "step '{step}' timed out after {timeout_ms}ms\n--- partial output (tail) ---\n{trimmed}"
+        )
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum RunnerError {
     #[error("empty command for step {0}")]
@@ -60,8 +115,12 @@ pub enum RunnerError {
     InvalidWorkdir(String),
     #[error("failed to spawn process: {0}")]
     SpawnFailed(#[from] std::io::Error),
-    #[error("step '{step}' timed out after {timeout_ms}ms")]
-    TimedOut { step: String, timeout_ms: u64 },
+    #[error("{}", format_timeout_error(.step, *.timeout_ms, .partial_output))]
+    TimedOut {
+        step: String,
+        timeout_ms: u64,
+        partial_output: String,
+    },
     #[error("firecracker backend error: {0}")]
     Firecracker(String),
     #[error("remote runner error: {0}")]
@@ -1929,5 +1988,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.exit_code, 3);
+    }
+
+    #[test]
+    fn issue_254_formats_timeout_partial_output_with_utf8_tail_and_cap() {
+        assert_eq!(MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES, 2048);
+        assert_eq!(format_partial_timeout_output(b"", b"  \n", 128), "");
+        assert_eq!(format_partial_timeout_output(b"out\0", b"", 128), "out");
+        assert_eq!(format_partial_timeout_output(b"", b"err\0", 128), "err");
+        assert_eq!(
+            format_partial_timeout_output(b"out", b"err", 128),
+            "[stdout]\nout\n[stderr]\nerr"
+        );
+        assert_eq!(format_partial_timeout_output(b"out", b"", 0), "");
+
+        let multibyte = "é".repeat(40);
+        assert_eq!(
+            format_partial_timeout_output(multibyte.as_bytes(), b"", multibyte.len()),
+            multibyte
+        );
+
+        let truncated = format_partial_timeout_output(multibyte.as_bytes(), b"", 32);
+        assert_eq!(truncated.len(), 32);
+        assert!(truncated.starts_with(TIMEOUT_TRUNC_PREFIX));
+        assert!(truncated.ends_with('é'));
+
+        let exact_prefix =
+            format_partial_timeout_output(multibyte.as_bytes(), b"", TIMEOUT_TRUNC_PREFIX.len());
+        assert_eq!(exact_prefix, "é".repeat(10));
+
+        let tiny = format_partial_timeout_output(multibyte.as_bytes(), b"", 5);
+        assert_eq!(tiny, "éé");
+
+        assert_eq!(
+            format_timeout_error("deny", 120_000, "  "),
+            "step 'deny' timed out after 120000ms"
+        );
+        assert_eq!(
+            format_timeout_error("deny", 120_000, "Fetching advisory-db"),
+            "step 'deny' timed out after 120000ms\n--- partial output (tail) ---\nFetching advisory-db"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_254_timeout_captures_partial_stdout_and_stderr() {
+        let ws = tempfile::tempdir().unwrap();
+        let step = mk_step(
+            vec![
+                "sh",
+                "-c",
+                "printf 'partial-out-line\\n'; printf 'partial-err-line\\n' >&2; sleep 10",
+            ],
+            400,
+        );
+        let err = LocalIsolatedRunner
+            .execute_step(ws.path(), &step)
+            .await
+            .expect_err("step must time out");
+        match &err {
+            RunnerError::TimedOut {
+                step: s,
+                timeout_ms,
+                partial_output,
+            } => {
+                assert_eq!(s, "unit");
+                assert_eq!(*timeout_ms, 400);
+                assert!(
+                    partial_output.contains("partial-out-line"),
+                    "missing stdout in {partial_output:?}"
+                );
+                assert!(
+                    partial_output.contains("partial-err-line"),
+                    "missing stderr in {partial_output:?}"
+                );
+            }
+            other => panic!("expected RunnerError::TimedOut, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("step 'unit' timed out after 400ms"),
+            "{msg}"
+        );
+        assert!(msg.contains("--- partial output (tail) ---"), "{msg}");
     }
 }

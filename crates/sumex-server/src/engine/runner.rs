@@ -1797,6 +1797,8 @@ impl SumexEngine {
                             step: &sumex_core::StepSpec,
                             dispatch_ctx: &StepDispatchContext,
                             mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+                            secrets: &sumex_policy::SecretVault,
+                            runtime_secrets: &std::sync::RwLock<sumex_policy::SecretVault>,
                         ) -> anyhow::Result<(
                             sumex_runner::StepExecutionOutput,
                             Vec<sumex_core::patch::CollectedOutput>,
@@ -1809,7 +1811,9 @@ impl SumexEngine {
                                         reason: format!("run cancelled during step '{}'", step.id),
                                     }));
                                 }
-                                res = runner.execute_step_with_context(&overlay.merged_dir, step, dispatch_ctx) => res?,
+                                res = runner.execute_step_with_context(&overlay.merged_dir, step, dispatch_ctx) => {
+                                    res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(secrets, runtime_secrets, &e.to_string())))?
+                                }
                             };
                             let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
                                 sumex_core::patch::collect_declared_output_files(
@@ -1829,6 +1833,8 @@ impl SumexEngine {
                             &step,
                             &dispatch_ctx,
                             cancel_rx_step.clone(),
+                            &secrets,
+                            &runtime_secrets,
                         )
                         .await?;
                         let first_out =
@@ -1862,6 +1868,8 @@ impl SumexEngine {
                                     &step,
                                     &dispatch_ctx,
                                     cancel_rx_step.clone(),
+                                    &secrets,
+                                    &runtime_secrets,
                                 )
                                 .await?;
                                 total_duration_ms =
@@ -1912,7 +1920,9 @@ impl SumexEngine {
                                     reason: format!("run cancelled during step '{}'", step.id),
                                 }));
                             }
-                            res = runner.execute_step_with_context(&ws_root, &step, &dispatch_ctx) => res?,
+                            res = runner.execute_step_with_context(&ws_root, &step, &dispatch_ctx) => {
+                                res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(&secrets, &runtime_secrets, &e.to_string())))?
+                            }
                         };
                         // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
                         let clean_stdout =

@@ -181,14 +181,22 @@ pub fn build_landlock_policy_paths(
     {
         push_unique_path(&mut rw_paths, repo_local);
     }
-    if let Some(cargo_home) = step_env.get("CARGO_HOME").filter(|v| !v.trim().is_empty()) {
-        push_unique_path(&mut rw_paths, PathBuf::from(cargo_home));
-    } else if let Some(home) = step_env.get("HOME").filter(|v| !v.trim().is_empty()) {
-        let dot_cargo = PathBuf::from(home).join(".cargo");
-        if dot_cargo.exists() {
-            push_unique_path(&mut rw_paths, dot_cargo);
-        }
-    }
+    let resolved_cargo_home =
+        if let Some(cargo_home) = step_env.get("CARGO_HOME").filter(|v| !v.trim().is_empty()) {
+            let p = PathBuf::from(cargo_home);
+            push_unique_path(&mut rw_paths, p.clone());
+            Some(p)
+        } else if let Some(home) = step_env.get("HOME").filter(|v| !v.trim().is_empty()) {
+            let dot_cargo = PathBuf::from(home).join(".cargo");
+            if dot_cargo.exists() {
+                push_unique_path(&mut rw_paths, dot_cargo.clone());
+                Some(dot_cargo)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     for dev_path in SAFE_DEV_RW_PATHS {
         push_unique_path(&mut rw_paths, PathBuf::from(dev_path));
     }
@@ -219,6 +227,17 @@ pub fn build_landlock_policy_paths(
         .filter(|v| !v.trim().is_empty())
     {
         push_unique_path(&mut ro_paths, PathBuf::from(diff_file));
+    }
+    if let Some(ref cargo_home) = resolved_cargo_home {
+        let adv_db = cargo_home.join("advisory-db");
+        if let Ok(canon) = std::fs::canonicalize(&adv_db)
+            && canon.is_dir()
+        {
+            let ch_canon = std::fs::canonicalize(cargo_home).unwrap_or_else(|_| cargo_home.clone());
+            if !canon.starts_with(&ch_canon) {
+                push_unique_path(&mut ro_paths, canon);
+            }
+        }
     }
     for p in extra_ro {
         push_unique_path(&mut ro_paths, p.clone());
@@ -603,6 +622,32 @@ mod tests {
         assert!(explicit_policy.rw_paths.contains(&explicit_cargo));
         assert!(!explicit_policy.rw_paths.contains(&cargo_dir));
         assert!(explicit_policy.ro_paths.contains(&explicit_rustup));
+
+        // Symlinked advisory-db outside CARGO_HOME is added to ro_paths; in-tree dir is not duplicated.
+        #[cfg(unix)]
+        {
+            let ext_db = tmp.path().join("external-advisory-db");
+            std::fs::create_dir_all(&ext_db).unwrap();
+            std::os::unix::fs::symlink(&ext_db, explicit_cargo.join("advisory-db")).unwrap();
+            let symlink_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+            assert!(
+                symlink_policy
+                    .ro_paths
+                    .contains(&std::fs::canonicalize(&ext_db).unwrap())
+            );
+            let local_db = cargo_dir.join("advisory-db");
+            std::fs::create_dir_all(&local_db).unwrap();
+            env.insert(
+                "CARGO_HOME".into(),
+                cargo_dir.to_string_lossy().into_owned(),
+            );
+            let in_tree_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+            assert!(
+                !in_tree_policy
+                    .ro_paths
+                    .contains(&std::fs::canonicalize(&local_db).unwrap())
+            );
+        }
         assert!(!explicit_policy.ro_paths.contains(&rustup_dir));
         assert!(!explicit_policy.ro_paths.contains(&PathBuf::from("  ")));
 

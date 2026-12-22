@@ -448,8 +448,26 @@ pub(super) enum RunnerErrorCategory {
     PipelineOrGit,
 }
 
+pub(super) fn error_header_line(err_text: &str) -> &str {
+    err_text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or(err_text)
+}
+
+pub(super) fn extract_timed_out_step_id(err_text: &str) -> Option<&str> {
+    let header = error_header_line(err_text);
+    let (_, rest) = header.split_once("step '")?;
+    let (step_id, after) = rest.split_once("' timed out after ")?;
+    if step_id.is_empty() || !after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(step_id)
+}
+
 pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
-    let lower = err_text.to_ascii_lowercase();
+    let lower = error_header_line(err_text).to_ascii_lowercase();
     if [
         "concurrency group",
         "step queued in pool",
@@ -505,11 +523,12 @@ pub(super) fn runner_error_metric_pool(
     category: RunnerErrorCategory,
     err_text: &str,
 ) -> &'static str {
+    let header_lower = error_header_line(err_text).to_ascii_lowercase();
     match category {
         RunnerErrorCategory::PoolBUnavailable => "pool_b",
         RunnerErrorCategory::QueueTimeout => "queue",
         RunnerErrorCategory::WorkerTimeoutOrTransport => {
-            if err_text.to_ascii_lowercase().contains("pool_b") {
+            if header_lower.contains("pool_b") {
                 "pool_b"
             } else {
                 "pool_a"
@@ -520,11 +539,23 @@ pub(super) fn runner_error_metric_pool(
 }
 
 pub(super) fn is_non_retryable_step_timeout(err_text: &str) -> bool {
-    let lower = err_text.to_ascii_lowercase();
+    let lower = error_header_line(err_text).to_ascii_lowercase();
     lower.contains("timed out after")
         && !lower.contains("step queued in")
         && !lower.contains("concurrency group")
         && !lower.contains("did not become ready")
+}
+
+pub(super) fn runner_error_remediation_hint_for_error(
+    category: RunnerErrorCategory,
+    err_text: &str,
+) -> &'static str {
+    if category == RunnerErrorCategory::WorkerTimeoutOrTransport
+        && is_non_retryable_step_timeout(err_text)
+    {
+        return "> Step execution exceeded its configured timeout (not a `SandboxClaim` provisioning failure). Inspect the partial stdout/stderr above for hangs (such as offline Pool B network fetches like `cargo deny` updating `advisory-db`), check worker CPU/I/O saturation, or adjust `resources.timeout_ms` — this failure is **not** a `.sumex/pipeline.ts` syntax error.";
+    }
+    runner_error_remediation_hint(category)
 }
 
 pub(super) fn runner_error_remediation_hint(category: RunnerErrorCategory) -> &'static str {
@@ -578,7 +609,7 @@ pub(super) fn build_runner_error_markdown_with_attempts(
     let bounded_err = truncate(full_err, 48_000);
     let fenced_err = fenced_code_block("text", &bounded_err);
     let category = classify_runner_error(full_err);
-    let hint = runner_error_remediation_hint(category);
+    let hint = runner_error_remediation_hint_for_error(category, full_err);
     let circuit_note = if max_attempts > 0 && attempt >= max_attempts {
         format!(
             "\n\n> **Circuit Breaker Open:** Automatic retries are exhausted ({attempt}/{max_attempts}) for commit `{short_sha}`. Push a new commit to re-run CI after resolving the underlying issue."
@@ -1656,34 +1687,62 @@ impl GitHubPoller {
         );
 
         // Finalize any queued steps skipped due to upstream DAG failure, policy block, or runner error
-        let (unreached_conc, unreached_title, unreached_summary) = match &run_res {
-            Ok(r) if r.state == "BLOCKED_BY_POLICY" => (
-                "cancelled",
-                "Cancelled — Blocked by Policy",
-                "Step did not execute because the run was blocked by Sumex policy guardrails.",
-            ),
-            Ok(_) => (
-                "skipped",
-                "Skipped — Upstream DAG Failure",
-                "Step was skipped because an earlier dependency or wave failed.",
-            ),
-            Err(e) if crate::engine::is_run_cancelled_error(e) => (
-                "cancelled",
-                "Cancelled — Superseded by Newer Commit",
-                "Step was cancelled because a newer commit was pushed to this pull request.",
-            ),
-            Err(_) => (
-                "cancelled",
-                "Cancelled — Runner Error",
-                "Step was cancelled due to a pipeline runner error.",
-            ),
-        };
+        let (unreached_conc, unreached_title, unreached_summary, redacted_runner_err) =
+            match &run_res {
+                Ok(r) if r.state == "BLOCKED_BY_POLICY" => (
+                    "cancelled",
+                    "Cancelled — Blocked by Policy",
+                    "Step did not execute because the run was blocked by Sumex policy guardrails.",
+                    None,
+                ),
+                Ok(_) => (
+                    "skipped",
+                    "Skipped — Upstream DAG Failure",
+                    "Step was skipped because an earlier dependency or wave failed.",
+                    None,
+                ),
+                Err(e) if crate::engine::is_run_cancelled_error(e) => (
+                    "cancelled",
+                    "Cancelled — Superseded by Newer Commit",
+                    "Step was cancelled because a newer commit was pushed to this pull request.",
+                    None,
+                ),
+                Err(e) => (
+                    "cancelled",
+                    "Cancelled — Runner Error",
+                    "Step was cancelled due to a pipeline runner error.",
+                    Some(self.engine.redact_str(&format!("{e:#}"))),
+                ),
+            };
+        let timed_out_step = redacted_runner_err
+            .as_deref()
+            .and_then(extract_timed_out_step_id);
         for (sid, (check_id, prev_url)) in &step_checks {
             if completed_steps.contains(sid) {
                 continue;
             }
             let check_name = format!("{check_prefix} / {sid}");
             let durl = self.details_url_for(run_id.as_deref(), Some(sid));
+            let output = if timed_out_step == Some(sid.as_str())
+                && let Some(ref full_err) = redacted_runner_err
+            {
+                let header = error_header_line(full_err);
+                serde_json::json!({
+                    "title": truncate(&format!("Timed Out — {sid}"), 255),
+                    "summary": truncate(header, 500),
+                    "text": fenced_code_block("text", &truncate(full_err, 48_000)),
+                })
+            } else {
+                serde_json::json!({
+                    "title": truncate(unreached_title, 255),
+                    "summary": unreached_summary,
+                })
+            };
+            let conclusion = if timed_out_step == Some(sid.as_str()) {
+                "timed_out"
+            } else {
+                unreached_conc
+            };
             if let Some(maybe_url) = self
                 .patch_check_run_ext(
                     repo,
@@ -1691,12 +1750,9 @@ impl GitHubPoller {
                         check_id: *check_id,
                         check_name: &check_name,
                         status: "completed",
-                        conclusion: Some(unreached_conc),
+                        conclusion: Some(conclusion),
                         details_url: durl.as_deref(),
-                        output: serde_json::json!({
-                            "title": truncate(unreached_title, 255),
-                            "summary": unreached_summary,
-                        }),
+                        output,
                     },
                 )
                 .await

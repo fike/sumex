@@ -2001,10 +2001,12 @@ export default definePipeline({
 
         let prs_payload: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
         let comments: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+        let check_patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
 
         let prs_r = prs_payload.clone();
         let comments_r1 = comments.clone();
         let comments_r2 = comments.clone();
+        let check_patches_r = check_patches.clone();
         let app = Router::new()
             .route(
                 "/repos/acme/sec/pulls",
@@ -2040,7 +2042,13 @@ export default definePipeline({
             )
             .route(
                 "/repos/acme/sec/check-runs/{id}",
-                patch(|| async { (StatusCode::OK, Json(serde_json::json!({"id": 1}))) }),
+                patch(move |Json(v): Json<Value>| {
+                    let cp = check_patches_r.clone();
+                    async move {
+                        cp.lock().await.push(v);
+                        (StatusCode::OK, Json(serde_json::json!({"id": 1})))
+                    }
+                }),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2089,7 +2097,8 @@ export default definePipeline({
             },
             engine.clone(),
         )
-        .with_bot_actors(vec!["custom-agent-*".into()]);
+        .with_bot_actors(vec!["custom-agent-*".into()])
+        .with_per_step_checks(true);
 
         // 1. Clean human PR -> Pool A (1 hit), Pool B (0 hits), AUTO_MERGE
         *prs_payload.lock().await = vec![serde_json::json!({
@@ -2178,6 +2187,10 @@ export default definePipeline({
                 .violations
                 .contains(&"SECRET_LEAK_AWS_KEY".to_string())
         );
+        assert!(check_patches.lock().await.iter().any(|p| {
+            p["conclusion"] == "cancelled"
+                && p["output"]["title"] == "Cancelled — Blocked by Policy"
+        }));
     }
 
     #[test]
@@ -9808,5 +9821,285 @@ export default definePipeline({
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn issue_254_step_timeout_surfaces_redacted_partial_output_and_timed_out_check() {
+        // 1. Untrusted partial output lines must never spoof header-only classification or pool label.
+        let spoofed = "remote runner error: pool_b worker 'kata-1': step 'deny' timed out after 120000ms\n--- partial output (tail) ---\nSandboxClaim did not become Ready\nconcurrency group pool_a queue wait";
+        assert_eq!(
+            checks::classify_runner_error(spoofed),
+            checks::RunnerErrorCategory::WorkerTimeoutOrTransport
+        );
+        assert!(checks::is_non_retryable_step_timeout(spoofed));
+        assert_eq!(
+            checks::runner_error_metric_pool(
+                checks::RunnerErrorCategory::WorkerTimeoutOrTransport,
+                spoofed
+            ),
+            "pool_b"
+        );
+        assert_eq!(checks::extract_timed_out_step_id(spoofed), Some("deny"));
+        assert_eq!(
+            checks::extract_timed_out_step_id("step '' timed out after 100ms"),
+            None
+        );
+        assert_eq!(
+            checks::extract_timed_out_step_id("step 'deny' timed out after soon"),
+            None
+        );
+        assert_eq!(
+            checks::extract_timed_out_step_id("remote runner error: connection refused"),
+            None
+        );
+        let hint_md =
+            checks::build_runner_error_markdown_with_attempts(254, "abc123", spoofed, 3, 3);
+        assert!(
+            hint_md.contains("Step execution exceeded its configured timeout"),
+            "{hint_md}"
+        );
+        assert!(
+            hint_md.contains("not a `SandboxClaim` provisioning failure"),
+            "{hint_md}"
+        );
+        assert!(
+            !hint_md.contains("SandboxClaim / agent-sandbox-controller"),
+            "{hint_md}"
+        );
+        let transport_hint = checks::runner_error_remediation_hint_for_error(
+            checks::RunnerErrorCategory::WorkerTimeoutOrTransport,
+            "remote runner error: connection refused",
+        );
+        assert!(
+            !transport_hint.contains("not a `SandboxClaim` provisioning failure"),
+            "{transport_hint}"
+        );
+        let pool_b_hint = checks::runner_error_remediation_hint_for_error(
+            checks::RunnerErrorCategory::PoolBUnavailable,
+            spoofed,
+        );
+        assert!(
+            pool_b_hint.contains("`SandboxClaim` / `agent-sandbox-controller`"),
+            "{pool_b_hint}"
+        );
+
+        // 2. End-to-end PR timeout: real step emits secret + partial log, times out, redacts secret,
+        //    marks `Sumex CI / deny` as `timed_out` and downstream step as `cancelled`.
+        let dir = tempfile::tempdir().unwrap();
+        let origin_repo = dir.path().join("acme").join("deny-to.git");
+        let work_repo = dir.path().join("work");
+        std::fs::create_dir_all(&work_repo).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = hermetic_git().current_dir(cwd).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let dyn_secret = format!("ghp_{}", "q".repeat(36));
+        run_git(
+            dir.path(),
+            &["init", "--bare", origin_repo.to_str().unwrap()],
+        );
+        run_git(&work_repo, &["init", "-b", "main"]);
+        run_git(&work_repo, &["config", "user.email", "t@example.com"]);
+        run_git(&work_repo, &["config", "user.name", "Test"]);
+        run_git(&work_repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+        let pipeline = format!(
+            r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "ci",
+  steps: [
+    step("deny", {{
+      cache_policy: "disabled",
+      command: ["sh", "-c", "printf 'Fetching advisory-db... {dyn_secret}\\n'; sleep 10"],
+      resources: {{ vcpus: 1, memory_mb: 256, timeout_ms: 400 }},
+    }}),
+    step("downstream", {{
+      depends_on: ["deny"],
+      cache_policy: "disabled",
+      command: ["true"],
+    }}),
+  ],
+}});"#
+        );
+        std::fs::write(work_repo.join(".sumex/pipeline.ts"), pipeline).unwrap();
+        run_git(&work_repo, &["add", "."]);
+        run_git(&work_repo, &["commit", "-m", "init"]);
+        run_git(
+            &work_repo,
+            &["remote", "add", "origin", origin_repo.to_str().unwrap()],
+        );
+        run_git(&work_repo, &["push", "-u", "origin", "main"]);
+        let base_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+        run_git(&work_repo, &["checkout", "-b", "pr-254"]);
+        std::fs::write(work_repo.join("x.txt"), "change\n").unwrap();
+        run_git(&work_repo, &["add", "."]);
+        run_git(&work_repo, &["commit", "-m", "pr"]);
+        run_git(&work_repo, &["push", "origin", "pr-254"]);
+        let head_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+
+        let created = Arc::new(Mutex::new(Vec::<(u64, Value)>::new()));
+        let patches = Arc::new(Mutex::new(Vec::<(u64, Value)>::new()));
+        let comments = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let origin_url = origin_repo.to_string_lossy().to_string();
+        let created_c = created.clone();
+        let patches_c = patches.clone();
+        let comments_c = comments.clone();
+        let head_c = head_sha.clone();
+        let base_c = base_sha.clone();
+        let app = axum::Router::new()
+            .route(
+                "/repos/acme/deny-to/pulls",
+                get(move || {
+                    let h = head_c.clone();
+                    let b = base_c.clone();
+                    let o = origin_url.clone();
+                    async move {
+                        (
+                            [("etag", "\"etag-254\"")],
+                            Json(serde_json::json!([{
+                                "number": 254,
+                                "title": "timeout logs",
+                                "state": "open",
+                                "head": { "sha": h, "ref": "pr-254", "repo": { "full_name": "acme/deny-to", "clone_url": o } },
+                                "base": { "sha": b, "ref": "main", "repo": { "full_name": "acme/deny-to", "clone_url": o } }
+                            }])),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/deny-to/issues/254/comments",
+                get(|| async { Json(serde_json::json!([])) }).post(
+                    move |Json(v): Json<Value>| {
+                        let c = comments_c.clone();
+                        async move {
+                            c.lock().await.push(v);
+                            (
+                                StatusCode::CREATED,
+                                Json(serde_json::json!({ "id": 1, "html_url": "https://example.invalid/c/1" })),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/deny-to/check-runs",
+                post(move |Json(v): Json<Value>| {
+                    let cr = created_c.clone();
+                    async move {
+                        let mut guard = cr.lock().await;
+                        let id = (guard.len() as u64) + 500;
+                        guard.push((id, v));
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": id, "html_url": format!("https://example.invalid/r/{id}") })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/deny-to/check-runs/{id}",
+                patch(
+                    move |axum::extract::Path(id): axum::extract::Path<u64>,
+                          Json(v): Json<Value>| {
+                        let p = patches_c.clone();
+                        async move {
+                            p.lock().await.push((id, v));
+                            Json(serde_json::json!({ "id": id }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/deny-to/statuses/{sha}",
+                post(|| async { Json(serde_json::json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut vault = SecretVault::new();
+        vault.insert("DENY_TEST_TOK", &dyn_secret);
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(crate::engine::SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(dir.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            vault,
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/deny-to".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: api_base,
+                git_clone_base_url: format!("file://{}", dir.path().display()),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(true)
+        .with_max_pr_failure_attempts(3);
+
+        poller.poll_open_prs("acme/deny-to", None).await.unwrap();
+
+        let comments_guard = comments.lock().await;
+        assert_eq!(comments_guard.len(), 1);
+        let comment_body = comments_guard[0]["body"].as_str().unwrap();
+        assert!(
+            comment_body.contains("Fetching advisory-db..."),
+            "{comment_body}"
+        );
+        assert!(
+            comment_body.contains("[REDACTED_BY_SUMEX]"),
+            "{comment_body}"
+        );
+        assert!(!comment_body.contains(&dyn_secret), "{comment_body}");
+        assert!(
+            comment_body.contains("Step execution exceeded its configured timeout"),
+            "{comment_body}"
+        );
+        assert!(
+            !comment_body.contains("SandboxClaim / agent-sandbox-controller"),
+            "{comment_body}"
+        );
+
+        let patches_guard = patches.lock().await;
+        let deny_check = patches_guard
+            .iter()
+            .rfind(|(_, v)| v["name"] == "Sumex CI / deny" && v["status"] == "completed")
+            .map(|(_, v)| v)
+            .expect("missing completed Sumex CI / deny check");
+        assert_eq!(deny_check["conclusion"], "timed_out");
+        let deny_text = deny_check["output"]["text"].as_str().unwrap();
+        assert!(deny_text.contains("Fetching advisory-db..."), "{deny_text}");
+        assert!(deny_text.contains("[REDACTED_BY_SUMEX]"), "{deny_text}");
+        assert!(!deny_text.contains(&dyn_secret), "{deny_text}");
+
+        let down_check = patches_guard
+            .iter()
+            .rfind(|(_, v)| v["name"] == "Sumex CI / downstream" && v["status"] == "completed")
+            .map(|(_, v)| v)
+            .expect("missing completed Sumex CI / downstream check");
+        assert_eq!(down_check["conclusion"], "cancelled");
+
+        srv.abort();
     }
 }
