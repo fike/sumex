@@ -8626,4 +8626,102 @@ mod issue_112_k8s_token_tests {
         worker_srv.abort();
         k8s_srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_254_remote_worker_propagates_timeout_partial_output_via_grpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("README.md"), "ok\n").unwrap();
+
+        let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+        let worker_endpoint = format!("http://{worker_addr}");
+
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        let svc = WorkerNodeServiceImpl::new(
+            "kata-254".to_string(),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            l1,
+            1,
+        );
+        let worker_srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    worker_listener,
+                ))
+                .await
+                .unwrap();
+        });
+
+        let mut client =
+            pb::worker_node_service_client::WorkerNodeServiceClient::connect(worker_endpoint)
+                .await
+                .unwrap();
+        let step = sumex_core::StepSpec {
+            id: "deny".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf 'remote-partial-out\\n'; printf 'remote-partial-err\\n' >&2; sleep 10"
+                    .into(),
+            ],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits {
+                vcpus: 1,
+                memory_mb: 256,
+                timeout_ms: 400,
+            },
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+        let req = pb::ExecuteRemoteStepRequest {
+            run_id: "run-254".into(),
+            workspace_token: "ws-254".into(),
+            control_plane_endpoint: String::new(),
+            files: vec![],
+            step_spec_json: serde_json::to_string(&step).unwrap(),
+            unified_diff: Vec::new(),
+            has_unified_diff: false,
+            repo_id: "acme/deny".into(),
+        };
+        let status = client
+            .execute_remote_step(req)
+            .await
+            .expect_err("remote step must time out");
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        let mapped = format_remote_step_rpc_error(
+            "pool_b",
+            "kata-254",
+            "deny",
+            400,
+            Duration::from_secs(30),
+            &status,
+        );
+        let msg = mapped.to_string();
+        assert!(
+            msg.starts_with(
+                "remote runner error: pool_b worker 'kata-254': step 'deny' timed out after 400ms"
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains("remote-partial-out"), "{msg}");
+        assert!(msg.contains("remote-partial-err"), "{msg}");
+
+        worker_srv.abort();
+    }
 }
