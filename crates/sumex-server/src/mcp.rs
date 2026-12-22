@@ -837,9 +837,13 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(r_sse.status(), StatusCode::OK);
-        let b_sse = axum::body::to_bytes(r_sse.into_body(), usize::MAX)
-            .await
-            .unwrap();
+        let b_sse = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(r_sse.into_body(), usize::MAX),
+        )
+        .await
+        .expect("SSE stream must close promptly")
+        .unwrap();
         let sse_text = String::from_utf8_lossy(&b_sse);
         assert!(sse_text.contains("event: run_completed"));
         assert!(sse_text.contains(&fail_run_id));
@@ -1197,9 +1201,13 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
+        let body_bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(resp.into_body(), 1024 * 1024),
+        )
+        .await
+        .expect("SSE stream must close promptly")
+        .unwrap();
         let body_str = String::from_utf8_lossy(&body_bytes);
         assert!(body_str.contains("event: run_completed"));
         assert!(body_str.contains(&run.run_id));
@@ -1575,10 +1583,14 @@ export default definePipeline({
             .await
             .unwrap();
         let replay_text = String::from_utf8(
-            axum::body::to_bytes(replay_resp.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .to_vec(),
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                axum::body::to_bytes(replay_resp.into_body(), usize::MAX),
+            )
+            .await
+            .expect("SSE stream must close promptly")
+            .unwrap()
+            .to_vec(),
         )
         .unwrap();
         let replay_data_line = replay_text

@@ -100,6 +100,10 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--concurrency-group-limit` | `SUMEX_CONCURRENCY_GROUP_LIMITS` | `[]` | Repeatable or comma-separated `GROUP=LIMIT` caps (`1..=64`) enforced by the DRR `StepConcurrencyQueue` (server policy caps pipeline hints via `min`) |
 | `--max-queued-steps` | `SUMEX_MAX_QUEUED_STEPS` | `256` | Maximum queued steps allowed across all `concurrency_group` queues before returning overload (must be `>= 1`) |
 | `--step-queue-wait-timeout-secs` | `SUMEX_STEP_QUEUE_WAIT_TIMEOUT_SECS` | `1800` | Maximum seconds a step may wait in a `concurrency_group` queue, separate from per-step `resources.timeout_ms` (must be `>= 1`) |
+| `--merge-queue-depth` | `SUMEX_MERGE_QUEUE_DEPTH` | `4` | Maximum speculative prefix depth `[P1]`, `[P1+P2]`, ..., `[P1..Pk]` evaluated concurrently per `(repo_id, base_commit)` lane (clamped `1..=16`) |
+| `--auto-merge-mode` | `SUMEX_AUTO_MERGE_MODE` | `disabled` | Opt-in merge executor for promoted `AutoMerge` items: `disabled`, `git-ff` (atomic CAS `git update-ref`), or `github` (PR merge REST API) |
+| `--auto-merge-branch` | `SUMEX_AUTO_MERGE_BRANCH` | `main` | Target branch ref updated by `--auto-merge-mode git-ff` |
+| `--github-merge-method` | `SUMEX_GITHUB_MERGE_METHOD` | `squash` | Pull request merge method used by `--auto-merge-mode github` (`squash`, `merge`, or `rebase`) |
 | `--control-plane-advertise-url` | `SUMEX_CONTROL_PLANE_ADVERTISE_URL` | `http://...` (or `https://...` when gRPC TLS is configured) | Control Plane gRPC URL advertised to remote workers for `FetchBlobs` |
 | `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods (must be paired with `--k8s-warm-pool`) |
 | `--k8s-namespace` | `SUMEX_K8S_NAMESPACE` | `default` | Kubernetes namespace hosting `SandboxWarmPool` / `SandboxClaim` resources |
@@ -194,7 +198,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/mcp` | `POST` | Yes | JSON-RPC 2.0 Streamable HTTP dispatch (`protocolVersion: "2025-03-26"`, single or batched requests, `initialize`, `notifications/initialized` -> `202 Accepted`, `ping`, `tools/list`, `tools/call`) |
 | `/mcp` | `GET` | Yes | Server-Sent Events (SSE) endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
 | `/audit/verify` | `GET` | Yes | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
-| `/queue` | `GET` | Yes | Merge queue state snapshot (`active`, `merged`, `rejected`; `merge_queue.rs` also tracks internal `passed_ready` cascades, while `v0.2.0` evaluates `pre_pr` patches individually against their own `base_commit`, with stacked `[P1+P2]` batch execution tracked in [`#67`](https://github.com/fike/sumex/issues/67)) |
+| `/queue` | `GET` | Yes | Merge queue state snapshot (`active`, `merged`, `rejected`; `active` items transition `PENDING` -> `SPECULATING` -> `PASSED_WAITING_HEAD` before cascading promotion to `MERGED` and optional auto-merge after combined `PolicyEngine` re-evaluation) |
 | `/github/status` | `GET` | Yes | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
 | `/scheduler/status` | `GET` | Yes | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
 | `/cluster/status` | `GET` | Yes | Distributed worker & Pool A queue telemetry (`queued_steps` used by KEDA `ScaledObject`, `total_workers`, `total_slots`, `effective_slots`, `in_flight_slots`, and per-worker `pressure` snapshots) |

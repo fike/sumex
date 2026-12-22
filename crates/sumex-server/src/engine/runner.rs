@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::merge_queue_exec::{
+    AutoMergeMode, MergeCommitRequest, MergeEntryMeta, MergeExecutionStatus, PolicyStackLayer,
+    evaluate_combined_stack_policy, promoted_layer_from_meta,
+};
 use super::pipeline_io::{
     collect_and_store_outputs, eval_should_run, is_single_normal_component,
     normalize_rel_path_for_check, overwrite_trusted_pipeline_ts, read_confined_pipeline_ts,
@@ -18,10 +22,12 @@ use super::{SumexEngine, pb};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{
-    ActionCacheEntry, CachePolicy, QueueItemStatus, QueuedPatch, StoredRun, VirtualWorkspace,
+    ActionCacheEntry, CachePolicy, PatchError, QueueItemStatus, QueuedPatch, StackPatch, StoredRun,
+    VirtualWorkspace,
 };
 use sumex_distill::{DistillRequest, DistilledDiagnostics, EvalVerdict, distill_output};
 use sumex_dsl::evaluate_pipeline_ts;
@@ -35,6 +41,58 @@ use tracing::{info, warn};
 use ulid::Ulid;
 
 pub(crate) const DEFAULT_STEP_STORED_MAX_DIAGNOSTICS: usize = 50;
+
+struct DagExecutionOutcome {
+    dag: sumex_core::DagSpec,
+    step_results: Vec<RunStepResult>,
+    diagnostics: Vec<DistilledDiagnostics>,
+    eval_verdicts: Vec<EvalVerdict>,
+    any_failed: bool,
+}
+
+struct WaveFailure {
+    err: anyhow::Error,
+    step_results: Vec<RunStepResult>,
+    diagnostics: Vec<DistilledDiagnostics>,
+    dag: Option<Box<sumex_core::DagSpec>>,
+}
+
+struct SingleRunInput {
+    run_id: String,
+    sub: PatchSubmission,
+    options: TrustedExecutionOptions,
+    observer: Option<mpsc::Sender<pb::RunEvent>>,
+    ws: VirtualWorkspace,
+    policy_eval: PolicyEvaluation,
+    t0: Instant,
+}
+
+struct TerminalRunInput<'a> {
+    run_id: &'a str,
+    sub: &'a PatchSubmission,
+    tx: &'a broadcast::Sender<pb::RunEvent>,
+    observer: Option<&'a mpsc::Sender<pb::RunEvent>>,
+    virtual_tree_hash: &'a str,
+    final_state: &'a str,
+    patch_to_feedback_ms: u64,
+    policy_eval: PolicyEvaluation,
+    steps: Vec<RunStepResult>,
+    diagnostics: Vec<DistilledDiagnostics>,
+    eval_verdicts: Vec<EvalVerdict>,
+    dag: Option<&'a sumex_core::DagSpec>,
+    best_effort: bool,
+}
+
+struct DagRunInput<'a> {
+    run_id: &'a str,
+    tx: &'a broadcast::Sender<pb::RunEvent>,
+    sub: &'a PatchSubmission,
+    options: &'a TrustedExecutionOptions,
+    observer: Option<&'a mpsc::Sender<pb::RunEvent>>,
+    ws: &'a VirtualWorkspace,
+    policy_eval: &'a PolicyEvaluation,
+    cancel_rx_run: Option<tokio::sync::watch::Receiver<bool>>,
+}
 
 /// Composes `unified_diff` with synthetic unified-diff entries for UTF-8 untracked `extra_files`
 /// not already represented in `unified_diff`, returning `None` if the result exceeds `max_bytes`.
@@ -186,11 +244,31 @@ impl SumexEngine {
             fn drop(&mut self) {
                 self.engine.unregister_events(&self.run_id);
                 if self.queued_in_mq {
+                    let lane_key = self
+                        .engine
+                        .merge_coordinator
+                        .take_entry(&self.run_id)
+                        .map(|m| m.lane_key);
+                    let (invalidated, lane_has_more) = {
+                        let mut mq = self
+                            .engine
+                            .merge_queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let report = mq.report_outcome_for_epoch(&self.run_id, None, false);
+                        let has_more = lane_key
+                            .as_ref()
+                            .is_some_and(|lk| lane_has_pending_entries(&mq, lk));
+                        (report.invalidated_patch_ids, has_more)
+                    };
+                    if let Some(lk) = lane_key {
+                        self.engine
+                            .merge_coordinator
+                            .clear_lane_if_empty(&lk, lane_has_more);
+                    }
                     self.engine
-                        .merge_queue
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .report_outcome(&self.run_id, false);
+                        .merge_coordinator
+                        .cancel_invalidated(&invalidated);
                     self.queued_in_mq = false;
                 }
             }
@@ -230,12 +308,12 @@ impl SumexEngine {
         options: TrustedExecutionOptions,
         observer: Option<mpsc::Sender<pb::RunEvent>>,
     ) -> Result<RunResult> {
-        let base_repo = options.trusted_base_repo;
+        let base_repo = options.trusted_base_repo.clone();
         let t0 = Instant::now();
         let run_id = run_id.to_string();
 
         let is_agent = sub.actor.kind == "AGENT";
-        let ws = VirtualWorkspace::materialize_with_options(
+        let initial_ws = VirtualWorkspace::materialize_with_options(
             base_repo.as_deref(),
             &sub.base_commit,
             &sub.unified_diff,
@@ -244,27 +322,8 @@ impl SumexEngine {
         )
         .context("failed to materialize virtual workspace")?;
 
-        if sub.speculative_queue {
-            let mut mq = self
-                .merge_queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if mq.enqueue(QueuedPatch {
-                patch_id: run_id.clone(),
-                repo_id: sub.repo_id.clone(),
-                base_commit: sub.base_commit.clone(),
-                touched_paths: ws.touched_paths.clone(),
-                unified_diff: sub.unified_diff.clone(),
-                extra_files: sub.extra_files.clone(),
-                status: QueueItemStatus::Pending,
-            }) {
-                *queued_in_mq = true;
-                let _ = mq.plan_speculative_batches(4);
-            }
-        }
-
-        // 1. Policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
-        let mut preimages = ws.extra_file_preimages.clone();
+        // 1. Individual policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
+        let mut preimages = initial_ws.extra_file_preimages.clone();
         let policy_files: Vec<PolicyFileDelta> = sub
             .extra_files
             .iter()
@@ -288,13 +347,607 @@ impl SumexEngine {
                 }
             })
             .collect();
-        let mut policy_eval = self.policy.evaluate_patch(
+        let individual_policy = self.evaluate_patch_with_options(
             is_agent,
-            &ws.touched_paths,
+            &initial_ws.touched_paths,
             &sub.unified_diff,
             &policy_files,
+            &initial_ws.root,
+            &options,
         );
-        let touched_pipeline_in_diff = ws.touched_paths.iter().any(|p| {
+
+        // Hard block on critical policy violations before enqueueing or executing untrusted code.
+        if individual_policy.decision == PolicyDecision::Block {
+            emit_run_event(
+                tx,
+                observer.as_ref(),
+                pb::RunEvent {
+                    run_id: run_id.clone(),
+                    timestamp_unix_ms: unix_now_ms(),
+                    payload: Some(pb::run_event::Payload::PolicyEvaluated(
+                        pb::PolicyEvaluatedEvent {
+                            policy: Some(policy_to_pb(&individual_policy)),
+                        },
+                    )),
+                },
+            );
+            return self
+                .finalize_terminal_run(TerminalRunInput {
+                    run_id: &run_id,
+                    sub: &sub,
+                    tx,
+                    observer: observer.as_ref(),
+                    virtual_tree_hash: &initial_ws.virtual_tree_hash,
+                    final_state: "BLOCKED_BY_POLICY",
+                    patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                    policy_eval: individual_policy,
+                    steps: vec![],
+                    diagnostics: vec![],
+                    eval_verdicts: vec![],
+                    dag: None,
+                    best_effort: false,
+                })
+                .await;
+        }
+
+        if !sub.speculative_queue {
+            return self
+                .execute_single_non_queued(
+                    tx,
+                    SingleRunInput {
+                        run_id,
+                        sub,
+                        options,
+                        observer,
+                        ws: initial_ws,
+                        policy_eval: individual_policy,
+                        t0,
+                    },
+                )
+                .await;
+        }
+
+        // Speculative OCC merge queue execution path: `[P1]`, `[P1+P2]`, `[P1..Pk]`.
+        let lane_key = (sub.repo_id.clone(), sub.base_commit.clone());
+        let enqueued = {
+            let mut mq = self
+                .merge_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mq.enqueue(QueuedPatch {
+                patch_id: run_id.clone(),
+                repo_id: sub.repo_id.clone(),
+                base_commit: sub.base_commit.clone(),
+                touched_paths: initial_ws.touched_paths.clone(),
+                unified_diff: sub.unified_diff.clone(),
+                extra_files: sub.extra_files.clone(),
+                status: QueueItemStatus::Pending,
+            })
+        };
+        if !enqueued {
+            return self
+                .execute_single_non_queued(
+                    tx,
+                    SingleRunInput {
+                        run_id,
+                        sub,
+                        options,
+                        observer,
+                        ws: initial_ws,
+                        policy_eval: individual_policy,
+                        t0,
+                    },
+                )
+                .await;
+        }
+        *queued_in_mq = true;
+        self.merge_coordinator.register_entry(
+            run_id.clone(),
+            MergeEntryMeta {
+                lane_key: lane_key.clone(),
+                apply_unified_diff: !sub.preapplied_diff,
+                is_agent,
+                base_repo: base_repo.clone(),
+                touched_paths: initial_ws.touched_paths.clone(),
+                policy_files: policy_files.clone(),
+                individual_policy: individual_policy.clone(),
+                pr_number: options.pr_number,
+                head_sha: options.head_sha.clone(),
+                epoch_cancel_tx: None,
+            },
+        );
+
+        let mut initial_ws_opt = Some(initial_ws);
+        let mut ext_cancel_rx = options.cancel_rx.clone();
+        let mut respec_retries: usize = 0;
+
+        loop {
+            let notified = self.merge_coordinator.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if ext_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                let err = anyhow::Error::new(RunCancelledError {
+                    reason: "run cancelled before starting speculative batch".to_string(),
+                });
+                self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                let _ = self
+                    .finalize_terminal_run(TerminalRunInput {
+                        run_id: &run_id,
+                        sub: &sub,
+                        tx,
+                        observer: observer.as_ref(),
+                        virtual_tree_hash: "",
+                        final_state: "CANCELLED",
+                        patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                        policy_eval: individual_policy,
+                        steps: vec![],
+                        diagnostics: vec![],
+                        eval_verdicts: vec![],
+                        dag: None,
+                        best_effort: true,
+                    })
+                    .await;
+                return Err(err);
+            }
+
+            let max_depth = self.merge_queue_config.effective_depth().max(1);
+            let stack_opt = {
+                let mut mq = self
+                    .merge_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = mq.plan_speculative_batches(max_depth);
+                mq.patch_stack_for(&run_id, max_depth)
+            };
+
+            let Some(stack) = stack_opt else {
+                let in_queue = {
+                    let mq = self
+                        .merge_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue_contains_patch(&mq, &run_id)
+                };
+                if !in_queue {
+                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                    return Err(anyhow::anyhow!(
+                        "speculative merge queue entry '{run_id}' disappeared before completion"
+                    ));
+                }
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut ext_cancel_rx) => {
+                        let err = anyhow::Error::new(RunCancelledError {
+                            reason: "run cancelled while waiting for speculative merge slot".to_string(),
+                        });
+                        self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                        let _ = self
+                            .finalize_terminal_run(TerminalRunInput {
+                                run_id: &run_id,
+                                sub: &sub,
+                                tx,
+                                observer: observer.as_ref(),
+                                virtual_tree_hash: "",
+                                final_state: "CANCELLED",
+                                patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                                policy_eval: individual_policy,
+                                steps: vec![],
+                                diagnostics: vec![],
+                                eval_verdicts: vec![],
+                                dag: None,
+                                best_effort: true,
+                            })
+                            .await;
+                        return Err(err);
+                    }
+                    () = &mut notified => continue,
+                }
+            };
+
+            if stack.has_path_conflict {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut ext_cancel_rx) => {
+                        let err = anyhow::Error::new(RunCancelledError {
+                            reason: "run cancelled while waiting for conflicting patch ahead".to_string(),
+                        });
+                        self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                        let _ = self
+                            .finalize_terminal_run(TerminalRunInput {
+                                run_id: &run_id,
+                                sub: &sub,
+                                tx,
+                                observer: observer.as_ref(),
+                                virtual_tree_hash: "",
+                                final_state: "CANCELLED",
+                                patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                                policy_eval: individual_policy,
+                                steps: vec![],
+                                diagnostics: vec![],
+                                eval_verdicts: vec![],
+                                dag: None,
+                                best_effort: true,
+                            })
+                            .await;
+                        return Err(err);
+                    }
+                    () = &mut notified => continue,
+                }
+            }
+
+            let epoch = stack.speculation_epoch;
+            let promoted = self.merge_coordinator.promoted_layers(&lane_key);
+            let total_layers = promoted.len().saturating_add(stack.patches.len());
+
+            // Collect per-patch metadata for all active stack layers so we preserve apply flags and policies.
+            let mut layer_metas: Vec<(bool, bool, Vec<String>, Vec<PolicyFileDelta>)> =
+                Vec::with_capacity(stack.patches.len());
+            for p in &stack.patches {
+                if let Some(m) = self.merge_coordinator.entry_meta(&p.patch_id) {
+                    layer_metas.push((
+                        m.apply_unified_diff,
+                        m.is_agent,
+                        m.touched_paths,
+                        m.policy_files,
+                    ));
+                } else {
+                    layer_metas.push((true, false, p.touched_paths.clone(), Vec::new()));
+                }
+            }
+
+            let active_ws = if total_layers == 1
+                && let Some(reused) = initial_ws_opt.take()
+            {
+                reused
+            } else {
+                let mut stack_layers: Vec<StackPatch<'_>> = Vec::with_capacity(total_layers);
+                for pr in &promoted {
+                    stack_layers.push(StackPatch {
+                        patch_id: &pr.patch_id,
+                        unified_diff: &pr.unified_diff,
+                        extra_files: &pr.extra_files,
+                        apply_unified_diff: pr.apply_unified_diff,
+                    });
+                }
+                for (p, (apply_diff, _, _, _)) in stack.patches.iter().zip(layer_metas.iter()) {
+                    stack_layers.push(StackPatch {
+                        patch_id: &p.patch_id,
+                        unified_diff: &p.unified_diff,
+                        extra_files: &p.extra_files,
+                        apply_unified_diff: *apply_diff,
+                    });
+                }
+                match VirtualWorkspace::materialize_stack(
+                    base_repo.as_deref(),
+                    &sub.base_commit,
+                    &stack_layers,
+                ) {
+                    Ok(ws) => ws,
+                    Err(PatchError::StackConflict { patch_id, reason }) => {
+                        if should_wait_after_stack_conflict(stack.patches.len()) {
+                            tokio::select! {
+                                biased;
+                                () = wait_for_shutdown(&mut ext_cancel_rx) => {
+                                    let err = anyhow::Error::new(RunCancelledError {
+                                        reason: "run cancelled after stack conflict wait".to_string(),
+                                    });
+                                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                                    return Err(err);
+                                }
+                                () = &mut notified => continue,
+                            }
+                        }
+                        self.reject_and_cleanup_queue_entry(
+                            &run_id,
+                            &lane_key,
+                            Some(epoch),
+                            queued_in_mq,
+                        );
+                        let conflict_msg =
+                            format!("stacked patch conflict on '{patch_id}': {reason}");
+                        let _ = self
+                            .finalize_terminal_run(TerminalRunInput {
+                                run_id: &run_id,
+                                sub: &sub,
+                                tx,
+                                observer: observer.as_ref(),
+                                virtual_tree_hash: "",
+                                final_state: "FAILED",
+                                patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                                policy_eval: individual_policy,
+                                steps: vec![],
+                                diagnostics: vec![],
+                                eval_verdicts: vec![],
+                                dag: None,
+                                best_effort: true,
+                            })
+                            .await;
+                        return Err(anyhow::anyhow!(conflict_msg));
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e)
+                            .context("failed to materialize stacked virtual workspace"));
+                    }
+                }
+            };
+
+            // Re-evaluate combined PolicyEngine across all layers in this speculative stack.
+            let policy_eval = if total_layers == 1 {
+                individual_policy.clone()
+            } else {
+                let mut policy_layers: Vec<PolicyStackLayer<'_>> = Vec::with_capacity(total_layers);
+                for pr in &promoted {
+                    policy_layers.push(PolicyStackLayer {
+                        is_agent: pr.is_agent,
+                        touched_paths: &pr.touched_paths,
+                        unified_diff: &pr.unified_diff,
+                        file_deltas: &pr.policy_files,
+                    });
+                }
+                for (p, (_, layer_agent, layer_paths, layer_deltas)) in
+                    stack.patches.iter().zip(layer_metas.iter())
+                {
+                    policy_layers.push(PolicyStackLayer {
+                        is_agent: *layer_agent,
+                        touched_paths: layer_paths,
+                        unified_diff: &p.unified_diff,
+                        file_deltas: layer_deltas,
+                    });
+                }
+                let combined = evaluate_combined_stack_policy(&self.policy, &policy_layers);
+                preserve_individual_policy_floor(
+                    combined,
+                    &individual_policy,
+                    options.force_high_risk_isolation,
+                )
+            };
+            if policy_eval.decision == PolicyDecision::Block {
+                self.reject_and_cleanup_queue_entry(&run_id, &lane_key, Some(epoch), queued_in_mq);
+                return self
+                    .finalize_terminal_run(TerminalRunInput {
+                        run_id: &run_id,
+                        sub: &sub,
+                        tx,
+                        observer: observer.as_ref(),
+                        virtual_tree_hash: &active_ws.virtual_tree_hash,
+                        final_state: "BLOCKED_BY_POLICY",
+                        patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                        policy_eval,
+                        steps: vec![],
+                        diagnostics: vec![],
+                        eval_verdicts: vec![],
+                        dag: None,
+                        best_effort: false,
+                    })
+                    .await;
+            }
+
+            emit_run_event(
+                tx,
+                observer.as_ref(),
+                pb::RunEvent {
+                    run_id: run_id.clone(),
+                    timestamp_unix_ms: unix_now_ms(),
+                    payload: Some(pb::run_event::Payload::PolicyEvaluated(
+                        pb::PolicyEvaluatedEvent {
+                            policy: Some(policy_to_pb(&policy_eval)),
+                        },
+                    )),
+                },
+            );
+
+            // Register epoch-scoped invalidation cancel channel and verify epoch did not race.
+            let (epoch_cancel_tx, mut epoch_cancel_rx) = tokio::sync::watch::channel(false);
+            self.merge_coordinator
+                .register_epoch_cancel(&run_id, epoch, epoch_cancel_tx);
+            let epoch_still_valid = {
+                let mq = self
+                    .merge_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                mq.speculation_epoch(&run_id) == Some(epoch)
+            };
+            if !epoch_still_valid {
+                self.merge_coordinator.clear_epoch_cancel(&run_id, epoch);
+                respec_retries = respec_retries.saturating_add(1);
+                if exceeded_respec_retries(respec_retries) {
+                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                    drop(active_ws);
+                    return Err(anyhow::anyhow!(
+                        "speculative merge queue exceeded max re-speculation retries ({MAX_SPECULATION_RETRIES})"
+                    ));
+                }
+                continue;
+            }
+
+            let was_respec_invalidation = Arc::new(AtomicBool::new(false));
+            let was_respec_fwd = Arc::clone(&was_respec_invalidation);
+            let (combined_tx, combined_rx) = tokio::sync::watch::channel(false);
+            let mut ext_fwd = ext_cancel_rx.clone();
+            let fwd_handle = tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut ext_fwd) => {
+                        let _ = combined_tx.send(true);
+                    }
+                    changed = epoch_cancel_rx.changed() => {
+                        if changed.is_ok() && *epoch_cancel_rx.borrow() {
+                            was_respec_fwd.store(true, Ordering::Release);
+                            let _ = combined_tx.send(true);
+                        }
+                    }
+                }
+            });
+
+            let exec_res = self
+                .run_dag_and_evals(DagRunInput {
+                    run_id: &run_id,
+                    tx,
+                    sub: &sub,
+                    options: &options,
+                    observer: observer.as_ref(),
+                    ws: &active_ws,
+                    policy_eval: &policy_eval,
+                    cancel_rx_run: Some(combined_rx),
+                })
+                .await;
+
+            fwd_handle.abort();
+            self.merge_coordinator.clear_epoch_cancel(&run_id, epoch);
+
+            let outcome = match exec_res {
+                Ok(out) => out,
+                Err(wave_err) => {
+                    let ext_cancelled = ext_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
+                    if should_retry_after_wave_error(
+                        is_run_cancelled_error(&wave_err.err),
+                        was_respec_invalidation.load(Ordering::Acquire),
+                        ext_cancelled,
+                    ) {
+                        drop(active_ws);
+                        respec_retries = respec_retries.saturating_add(1);
+                        if exceeded_respec_retries(respec_retries) {
+                            self.reject_and_cleanup_queue_entry(
+                                &run_id,
+                                &lane_key,
+                                None,
+                                queued_in_mq,
+                            );
+                            return Err(anyhow::anyhow!(
+                                "speculative merge queue exceeded max re-speculation retries ({MAX_SPECULATION_RETRIES})"
+                            ));
+                        }
+                        continue;
+                    }
+                    let expected = if ext_cancelled { None } else { Some(epoch) };
+                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, expected, queued_in_mq);
+                    let term_state = if is_run_cancelled_error(&wave_err.err) {
+                        "CANCELLED"
+                    } else {
+                        "FAILED"
+                    };
+                    let _ = self
+                        .finalize_terminal_run(TerminalRunInput {
+                            run_id: &run_id,
+                            sub: &sub,
+                            tx,
+                            observer: observer.as_ref(),
+                            virtual_tree_hash: &active_ws.virtual_tree_hash,
+                            final_state: term_state,
+                            patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                            policy_eval,
+                            steps: wave_err.step_results,
+                            diagnostics: wave_err.diagnostics,
+                            eval_verdicts: vec![],
+                            dag: wave_err.dag.as_deref(),
+                            best_effort: true,
+                        })
+                        .await;
+                    drop(active_ws);
+                    return Err(wave_err.err);
+                }
+            };
+
+            let passed = !outcome.any_failed;
+            let (report, lane_has_more) = {
+                let mut mq = self
+                    .merge_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let report = mq.report_outcome_for_epoch(&run_id, Some(epoch), passed);
+                let has_more = lane_has_pending_entries(&mq, &lane_key);
+                (report, has_more)
+            };
+            if !report.accepted {
+                drop(active_ws);
+                respec_retries = respec_retries.saturating_add(1);
+                if exceeded_respec_retries(respec_retries) {
+                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
+                    return Err(anyhow::anyhow!(
+                        "speculative merge queue exceeded max re-speculation retries ({MAX_SPECULATION_RETRIES})"
+                    ));
+                }
+                continue;
+            }
+            *queued_in_mq = false;
+
+            if !passed {
+                let _ = self.merge_coordinator.take_entry(&run_id);
+                self.merge_coordinator
+                    .clear_lane_if_empty(&lane_key, lane_has_more);
+                self.merge_coordinator
+                    .cancel_invalidated(&report.invalidated_patch_ids);
+            } else if report.status_after == Some(QueueItemStatus::Merged) {
+                let mut promoted_pairs = Vec::with_capacity(report.promoted_patches.len());
+                let mut promoted_layers = Vec::with_capacity(report.promoted_patches.len());
+                for p in &report.promoted_patches {
+                    if let Some(meta) = self.merge_coordinator.take_entry(&p.patch_id) {
+                        promoted_layers.push(promoted_layer_from_meta(p, &meta));
+                        promoted_pairs.push((p.clone(), meta));
+                    }
+                }
+                self.merge_coordinator.record_promoted_layers(
+                    &lane_key,
+                    promoted_layers,
+                    lane_has_more,
+                );
+                if self.merge_queue_config.auto_merge_mode != AutoMergeMode::Disabled
+                    && !promoted_pairs.is_empty()
+                {
+                    self.execute_promoted_merges(
+                        &lane_key,
+                        &promoted_pairs,
+                        &active_ws.virtual_tree_hash,
+                        &sub.actor,
+                        lane_has_more,
+                    )
+                    .await;
+                }
+                self.merge_coordinator.notify_waiters();
+            } else {
+                // PassedWaitingHead: keep MergeEntryMeta registered until lane head promotes it.
+                self.merge_coordinator.notify_waiters();
+            }
+
+            let final_state = if outcome.any_failed {
+                "FAILED"
+            } else {
+                "PASSED"
+            };
+            return self
+                .finalize_terminal_run(TerminalRunInput {
+                    run_id: &run_id,
+                    sub: &sub,
+                    tx,
+                    observer: observer.as_ref(),
+                    virtual_tree_hash: &active_ws.virtual_tree_hash,
+                    final_state,
+                    patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                    policy_eval,
+                    steps: outcome.step_results,
+                    diagnostics: outcome.diagnostics,
+                    eval_verdicts: outcome.eval_verdicts,
+                    dag: Some(&outcome.dag),
+                    best_effort: false,
+                })
+                .await;
+        }
+    }
+
+    fn evaluate_patch_with_options(
+        &self,
+        is_agent: bool,
+        touched_paths: &[String],
+        unified_diff: &str,
+        policy_files: &[PolicyFileDelta],
+        ws_root: &Path,
+        options: &TrustedExecutionOptions,
+    ) -> PolicyEvaluation {
+        let mut policy_eval =
+            self.policy
+                .evaluate_patch(is_agent, touched_paths, unified_diff, policy_files);
+        let touched_pipeline_in_diff = touched_paths.iter().any(|p| {
             let norm = normalize_rel_path_for_check(p);
             norm.eq_ignore_ascii_case(".sumex")
                 || norm
@@ -306,7 +959,7 @@ impl SumexEngine {
                 .trusted_pipeline_ts
                 .as_deref()
                 .is_some_and(|trusted_ts| {
-                    let p = ws.root.join(".sumex").join("pipeline.ts");
+                    let p = ws_root.join(".sumex").join("pipeline.ts");
                     match std::fs::symlink_metadata(&p) {
                         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => true,
                         Ok(_) => std::fs::read_to_string(&p).ok().as_deref() != Some(trusted_ts),
@@ -331,6 +984,142 @@ impl SumexEngine {
                 }
             }
         }
+        policy_eval
+    }
+
+    fn reject_and_cleanup_queue_entry(
+        &self,
+        run_id: &str,
+        lane_key: &(String, String),
+        expected_epoch: Option<u64>,
+        queued_in_mq: &mut bool,
+    ) {
+        if !*queued_in_mq {
+            return;
+        }
+        let (report, lane_has_more) = {
+            let mut mq = self
+                .merge_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let report = mq.report_outcome_for_epoch(run_id, expected_epoch, false);
+            let has_more = lane_has_pending_entries(&mq, lane_key);
+            (report, has_more)
+        };
+        let _ = self.merge_coordinator.take_entry(run_id);
+        self.merge_coordinator
+            .clear_lane_if_empty(lane_key, lane_has_more);
+        if report.accepted {
+            self.merge_coordinator
+                .cancel_invalidated(&report.invalidated_patch_ids);
+        } else {
+            self.merge_coordinator.notify_waiters();
+        }
+        *queued_in_mq = false;
+    }
+
+    async fn execute_promoted_merges(
+        &self,
+        lane_key: &(String, String),
+        promoted: &[(QueuedPatch, MergeEntryMeta)],
+        virtual_tree_hash: &str,
+        actor: &AuditActor,
+        lane_has_more: bool,
+    ) {
+        let layers: Vec<PolicyStackLayer<'_>> = promoted
+            .iter()
+            .map(|(p, m)| PolicyStackLayer {
+                is_agent: m.is_agent,
+                touched_paths: &m.touched_paths,
+                unified_diff: &p.unified_diff,
+                file_deltas: &m.policy_files,
+            })
+            .collect();
+        let combined_policy = evaluate_combined_stack_policy(&self.policy, &layers);
+        let mut current_base = self
+            .merge_coordinator
+            .lane_head_oid(lane_key)
+            .or_else(|| promoted.first().map(|(p, _)| p.base_commit.clone()))
+            .unwrap_or_default();
+        let mut advanced_oid: Option<String> = None;
+
+        for (patch, meta) in promoted {
+            let receipt = if let Some(gated) =
+                merge_gate_receipt(&meta.individual_policy.decision, &combined_policy.decision)
+            {
+                gated
+            } else {
+                let req = MergeCommitRequest {
+                    patch_id: patch.patch_id.clone(),
+                    repo_id: patch.repo_id.clone(),
+                    base_commit: current_base.clone(),
+                    base_repo: meta.base_repo.clone(),
+                    unified_diff: patch.unified_diff.clone(),
+                    extra_files: patch.extra_files.clone(),
+                    apply_unified_diff: meta.apply_unified_diff,
+                    target_branch: self.merge_queue_config.auto_merge_branch.clone(),
+                    pr_number: meta.pr_number,
+                    head_sha: meta.head_sha.clone(),
+                    virtual_tree_hash: virtual_tree_hash.to_string(),
+                };
+                self.merge_executor.execute_merge(&req).await
+            };
+
+            if receipt.status == MergeExecutionStatus::Merged
+                && let Some(ref oid) = receipt.commit_oid
+            {
+                current_base = oid.clone();
+                advanced_oid = Some(oid.clone());
+            }
+
+            let audit_state = match receipt.status {
+                MergeExecutionStatus::Merged => "AUTO_MERGED",
+                MergeExecutionStatus::HeldForReview => "MERGE_HELD_FOR_REVIEW",
+                MergeExecutionStatus::Blocked => "MERGE_BLOCKED",
+                MergeExecutionStatus::Failed => "MERGE_FAILED",
+                MergeExecutionStatus::Disabled => "MERGE_DISABLED",
+            };
+            let mut audit = self.audit_log.lock().await;
+            let _ = audit.append(AuditRecord {
+                timestamp_unix_ms: unix_now_ms(),
+                actor: actor.clone(),
+                run_id: patch.patch_id.clone(),
+                repo_id: patch.repo_id.clone(),
+                base_commit: patch.base_commit.clone(),
+                virtual_tree_hash: virtual_tree_hash.to_string(),
+                run_state: audit_state.to_string(),
+                policy_decision: format!("{:?}", combined_policy.decision).to_uppercase(),
+                risk_level: format!("{:?}", combined_policy.risk_level).to_uppercase(),
+                provenance_cas_hash: receipt.commit_oid.clone().unwrap_or_default(),
+            });
+            if receipt.status == MergeExecutionStatus::Failed {
+                warn!(
+                    patch_id = %patch.patch_id,
+                    repo_id = %patch.repo_id,
+                    message = %receipt.message,
+                    "auto-merge execution failed; stopping cascade"
+                );
+                break;
+            }
+        }
+        self.merge_coordinator
+            .set_lane_head_oid(lane_key, advanced_oid, lane_has_more);
+    }
+
+    async fn execute_single_non_queued(
+        &self,
+        tx: &broadcast::Sender<pb::RunEvent>,
+        input: SingleRunInput,
+    ) -> Result<RunResult> {
+        let SingleRunInput {
+            run_id,
+            sub,
+            options,
+            observer,
+            ws,
+            policy_eval,
+            t0,
+        } = input;
         emit_run_event(
             tx,
             observer.as_ref(),
@@ -344,64 +1133,168 @@ impl SumexEngine {
                 )),
             },
         );
-
-        // Hard block on critical policy violations (e.g. secret leaks) before running untrusted code
-        if policy_eval.decision == PolicyDecision::Block {
-            let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
-            let provenance_cas_hash = self
-                .emit_provenance_and_audit(
-                    &run_id,
-                    &sub,
-                    &ws.virtual_tree_hash,
-                    "BLOCKED_BY_POLICY",
-                    &policy_eval,
-                    &[],
-                )
-                .await?;
-
-            if *queued_in_mq {
-                self.merge_queue
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .report_outcome(&run_id, false);
-                *queued_in_mq = false;
-            }
-
-            let result = RunResult {
-                run_id,
-                repo_id: sub.repo_id,
-                base_commit: sub.base_commit,
-                virtual_tree_hash: ws.virtual_tree_hash,
-                state: "BLOCKED_BY_POLICY".to_string(),
-                patch_to_feedback_ms,
-                policy: policy_eval,
-                steps: vec![],
-                diagnostics: vec![],
-                eval_verdicts: vec![],
-                provenance_cas_hash,
-            };
-            self.record_and_persist_run(&result, &sub.actor, None)
-                .await?;
-            emit_run_event(
+        let cancel_rx = options.cancel_rx.clone();
+        match self
+            .run_dag_and_evals(DagRunInput {
+                run_id: &run_id,
                 tx,
-                observer.as_ref(),
-                run_result_to_completed_event(&result),
-            );
-            return Ok(result);
+                sub: &sub,
+                options: &options,
+                observer: observer.as_ref(),
+                ws: &ws,
+                policy_eval: &policy_eval,
+                cancel_rx_run: cancel_rx,
+            })
+            .await
+        {
+            Ok(outcome) => {
+                let final_state = if outcome.any_failed {
+                    "FAILED"
+                } else {
+                    "PASSED"
+                };
+                self.finalize_terminal_run(TerminalRunInput {
+                    run_id: &run_id,
+                    sub: &sub,
+                    tx,
+                    observer: observer.as_ref(),
+                    virtual_tree_hash: &ws.virtual_tree_hash,
+                    final_state,
+                    patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                    policy_eval,
+                    steps: outcome.step_results,
+                    diagnostics: outcome.diagnostics,
+                    eval_verdicts: outcome.eval_verdicts,
+                    dag: Some(&outcome.dag),
+                    best_effort: false,
+                })
+                .await
+            }
+            Err(wave_err) => {
+                let term_state = if is_run_cancelled_error(&wave_err.err) {
+                    "CANCELLED"
+                } else {
+                    "FAILED"
+                };
+                let _ = self
+                    .finalize_terminal_run(TerminalRunInput {
+                        run_id: &run_id,
+                        sub: &sub,
+                        tx,
+                        observer: observer.as_ref(),
+                        virtual_tree_hash: &ws.virtual_tree_hash,
+                        final_state: term_state,
+                        patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                        policy_eval,
+                        steps: wave_err.step_results,
+                        diagnostics: wave_err.diagnostics,
+                        eval_verdicts: vec![],
+                        dag: wave_err.dag.as_deref(),
+                        best_effort: true,
+                    })
+                    .await;
+                drop(ws);
+                Err(wave_err.err)
+            }
         }
+    }
 
+    async fn finalize_terminal_run(&self, input: TerminalRunInput<'_>) -> Result<RunResult> {
+        let TerminalRunInput {
+            run_id,
+            sub,
+            tx,
+            observer,
+            virtual_tree_hash,
+            final_state,
+            patch_to_feedback_ms,
+            policy_eval,
+            steps,
+            diagnostics,
+            eval_verdicts,
+            dag,
+            best_effort,
+        } = input;
+        let prov_res = self
+            .emit_provenance_and_audit(
+                run_id,
+                sub,
+                virtual_tree_hash,
+                final_state,
+                &policy_eval,
+                &steps,
+            )
+            .await;
+        let provenance_cas_hash = apply_best_effort(best_effort, prov_res)?.unwrap_or_default();
+        let result = RunResult {
+            run_id: run_id.to_string(),
+            repo_id: sub.repo_id.clone(),
+            base_commit: sub.base_commit.clone(),
+            virtual_tree_hash: virtual_tree_hash.to_string(),
+            state: final_state.to_string(),
+            patch_to_feedback_ms,
+            policy: policy_eval,
+            steps,
+            diagnostics,
+            eval_verdicts,
+            provenance_cas_hash: provenance_cas_hash.clone(),
+        };
+        let persist_res = self.record_and_persist_run(&result, &sub.actor, dag).await;
+        let _ = apply_best_effort(best_effort, persist_res)?;
+        emit_run_event(tx, observer, run_result_to_completed_event(&result));
+        if matches!(final_state, "PASSED" | "FAILED") {
+            info!(
+                run_id = %result.run_id,
+                state = %result.state,
+                patch_to_feedback_ms = result.patch_to_feedback_ms,
+                provenance = %result.provenance_cas_hash,
+                "completed speculative patch run"
+            );
+        }
+        Ok(result)
+    }
+
+    async fn run_dag_and_evals(
+        &self,
+        input: DagRunInput<'_>,
+    ) -> std::result::Result<DagExecutionOutcome, WaveFailure> {
+        let DagRunInput {
+            run_id,
+            tx,
+            sub,
+            options,
+            observer,
+            ws,
+            policy_eval,
+            mut cancel_rx_run,
+        } = input;
         // 2. Load and evaluate `.sumex/pipeline.ts` via oxc + rquickjs sandbox
         let mut pinned_pipeline_written = false;
         let ts_source = if let Some(ref trusted_ts) = options.trusted_pipeline_ts {
-            overwrite_trusted_pipeline_ts(&ws.root, trusted_ts)?;
+            overwrite_trusted_pipeline_ts(&ws.root, trusted_ts).map_err(|err| WaveFailure {
+                err,
+                step_results: vec![],
+                diagnostics: vec![],
+                dag: None,
+            })?;
             pinned_pipeline_written = true;
             trusted_ts.clone()
         } else if options.force_high_risk_isolation {
-            return Err(anyhow::anyhow!(
-                "missing trusted .sumex/pipeline.ts on base commit for untrusted PR"
-            ));
+            return Err(WaveFailure {
+                err: anyhow::anyhow!(
+                    "missing trusted .sumex/pipeline.ts on base commit for untrusted PR"
+                ),
+                step_results: vec![],
+                diagnostics: vec![],
+                dag: None,
+            });
         } else {
-            read_confined_pipeline_ts(&ws.root)?
+            read_confined_pipeline_ts(&ws.root).map_err(|err| WaveFailure {
+                err,
+                step_results: vec![],
+                diagnostics: vec![],
+                dag: None,
+            })?
         };
 
         let dag = {
@@ -409,30 +1302,63 @@ impl SumexEngine {
                 .dsl_eval_semaphore
                 .acquire()
                 .await
-                .map_err(|_| anyhow::anyhow!("DSL evaluation semaphore closed"))?;
+                .map_err(|_| WaveFailure {
+                    err: anyhow::anyhow!("DSL evaluation semaphore closed"),
+                    step_results: vec![],
+                    diagnostics: vec![],
+                    dag: None,
+                })?;
             tokio::task::spawn_blocking(move || evaluate_pipeline_ts(&ts_source))
                 .await
-                .context("DSL evaluation task panicked")?
-                .context("failed to evaluate .sumex/pipeline.ts")?
+                .context("DSL evaluation task panicked")
+                .map_err(|err| WaveFailure {
+                    err,
+                    step_results: vec![],
+                    diagnostics: vec![],
+                    dag: None,
+                })?
+                .context("failed to evaluate .sumex/pipeline.ts")
+                .map_err(|err| WaveFailure {
+                    err,
+                    step_results: vec![],
+                    diagnostics: vec![],
+                    dag: None,
+                })?
         };
         for target in &sub.target_steps {
             let known =
                 dag.step_by_id(target).is_some() || dag.evals.iter().any(|e| &e.id == target);
             if !known {
-                return Err(anyhow::anyhow!("unknown target step or eval '{target}'"));
+                return Err(WaveFailure {
+                    err: anyhow::anyhow!("unknown target step or eval '{target}'"),
+                    step_results: vec![],
+                    diagnostics: vec![],
+                    dag: Some(Box::new(dag)),
+                });
             }
         }
         let waves = if !sub.target_steps.is_empty() {
-            dag.validate_and_plan()?
+            dag.validate_and_plan()
         } else {
-            dag.plan_for_stages(&sub.stages)?
-        };
+            dag.plan_for_stages(&sub.stages)
+        }
+        .map_err(|e| WaveFailure {
+            err: anyhow::Error::from(e),
+            step_results: vec![],
+            diagnostics: vec![],
+            dag: Some(Box::new(dag.clone())),
+        })?;
 
         let mut step_results = Vec::new();
         let mut all_diagnostics = Vec::new();
         let mut any_failed = false;
         let mut file_index = if pinned_pipeline_written {
-            sumex_core::WorkspaceFileIndex::scan(&ws.root)?
+            sumex_core::WorkspaceFileIndex::scan(&ws.root).map_err(|e| WaveFailure {
+                err: anyhow::Error::from(e),
+                step_results: vec![],
+                diagnostics: vec![],
+                dag: Some(Box::new(dag.clone())),
+            })?
         } else {
             ws.initial_index.clone()
         };
@@ -440,12 +1366,11 @@ impl SumexEngine {
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
         let action_platform = resolve_action_platform();
-        let mut cancel_rx_run = options.cancel_rx.clone();
         let step_pr_key = options
             .pr_key
             .clone()
             .or_else(|| sub.actor.session_id.clone())
-            .unwrap_or_else(|| run_id.clone());
+            .unwrap_or_else(|| run_id.to_string());
         let any_step_requests_diff = dag.steps.iter().any(|s| {
             s.env_allowlist
                 .iter()
@@ -465,59 +1390,32 @@ impl SumexEngine {
         } else {
             (None, None)
         };
+        let run_id = run_id.to_string();
+        let observer_owned = observer.cloned();
 
         for wave in waves {
             if cancel_rx_run.as_ref().is_some_and(|rx| *rx.borrow()) {
-                let err = anyhow::Error::new(RunCancelledError {
-                    reason: "run superseded before starting next wave".to_string(),
-                });
-                let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
-                if *queued_in_mq {
-                    self.merge_queue
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .report_outcome(&run_id, false);
-                    *queued_in_mq = false;
-                }
-                let provenance_cas_hash = self
-                    .emit_provenance_and_audit(
-                        &run_id,
-                        &sub,
-                        &ws.virtual_tree_hash,
-                        "CANCELLED",
-                        &policy_eval,
-                        &step_results,
-                    )
-                    .await
-                    .unwrap_or_default();
-                let cancelled_result = RunResult {
-                    run_id: run_id.clone(),
-                    repo_id: sub.repo_id.clone(),
-                    base_commit: sub.base_commit.clone(),
-                    virtual_tree_hash: ws.virtual_tree_hash.clone(),
-                    state: "CANCELLED".to_string(),
-                    patch_to_feedback_ms,
-                    policy: policy_eval.clone(),
-                    steps: step_results,
+                return Err(WaveFailure {
+                    err: anyhow::Error::new(RunCancelledError {
+                        reason: "run superseded before starting next wave".to_string(),
+                    }),
+                    step_results,
                     diagnostics: all_diagnostics,
-                    eval_verdicts: vec![],
-                    provenance_cas_hash,
-                };
-                let _ = self
-                    .record_and_persist_run(&cancelled_result, &sub.actor, Some(&dag))
-                    .await;
-                emit_run_event(
-                    tx,
-                    observer.as_ref(),
-                    run_result_to_completed_event(&cancelled_result),
-                );
-                drop(ws);
-                return Err(err);
+                    dag: Some(Box::new(dag)),
+                });
             }
             if wave_had_execution {
-                file_index = sumex_core::WorkspaceFileIndex::scan(&ws.root)?;
+                file_index =
+                    sumex_core::WorkspaceFileIndex::scan(&ws.root).map_err(|e| WaveFailure {
+                        err: anyhow::Error::from(e),
+                        step_results: step_results.clone(),
+                        diagnostics: all_diagnostics.clone(),
+                        dag: Some(Box::new(dag.clone())),
+                    })?;
                 wave_had_execution = false;
             }
+            let observer = &observer_owned;
+            let options = cancel_rx_run.clone();
             let mut wave_join_set = tokio::task::JoinSet::new();
             for step_id in wave {
                 if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
@@ -556,18 +1454,33 @@ impl SumexEngine {
                     runner_backend: self.runner.backend_name(),
                     platform: &action_platform,
                 };
-                let action_key = file_index.compute_scoped_action_key(&key_inputs)?;
+                let action_key =
+                    file_index
+                        .compute_scoped_action_key(&key_inputs)
+                        .map_err(|e| WaveFailure {
+                            err: anyhow::Error::from(e),
+                            step_results: step_results.clone(),
+                            diagnostics: all_diagnostics.clone(),
+                            dag: Some(Box::new(dag.clone())),
+                        })?;
                 let all_deps_passed = !step.depends_on.is_empty()
                     && dag
                         .transitive_dependencies(&step.id)
                         .iter()
                         .all(|dep| passed_steps.contains(dep));
                 let ast_action_key = if step.ast_early_cutoff.enabled && all_deps_passed {
-                    file_index.compute_ast_action_key(
-                        &ws.root,
-                        &key_inputs,
-                        &step.ast_early_cutoff.languages,
-                    )?
+                    file_index
+                        .compute_ast_action_key(
+                            &ws.root,
+                            &key_inputs,
+                            &step.ast_early_cutoff.languages,
+                        )
+                        .map_err(|e| WaveFailure {
+                            err: anyhow::Error::from(e),
+                            step_results: step_results.clone(),
+                            diagnostics: all_diagnostics.clone(),
+                            dag: Some(Box::new(dag.clone())),
+                        })?
                 } else {
                     None
                 };
@@ -579,14 +1492,26 @@ impl SumexEngine {
                     let cached_hit = if let Some(c) = self
                         .cas
                         .get_action_cache(&action_key)
-                        .await?
+                        .await
+                        .map_err(|err| WaveFailure {
+                            err,
+                            step_results: step_results.clone(),
+                            diagnostics: all_diagnostics.clone(),
+                            dag: Some(Box::new(dag.clone())),
+                        })?
                         .filter(|c| c.exit_code == 0)
                     {
                         Some((c, "EXACT_CAS"))
                     } else if let Some(ref ast_key) = ast_action_key {
                         self.cas
                             .get_action_cache(ast_key)
-                            .await?
+                            .await
+                            .map_err(|err| WaveFailure {
+                                err,
+                                step_results: step_results.clone(),
+                                diagnostics: all_diagnostics.clone(),
+                                dag: Some(Box::new(dag.clone())),
+                            })?
                             .filter(|c| c.exit_code == 0)
                             .map(|c| (c, "AST_EARLY_CUTOFF"))
                     } else {
@@ -594,7 +1519,14 @@ impl SumexEngine {
                     };
 
                     if let Some((cached, hit_kind)) = cached_hit
-                        && restore_cached_outputs(&self.cas, &ws.root, &cached.outputs).await?
+                        && restore_cached_outputs(&self.cas, &ws.root, &cached.outputs)
+                            .await
+                            .map_err(|err| WaveFailure {
+                                err,
+                                step_results: step_results.clone(),
+                                diagnostics: all_diagnostics.clone(),
+                                dag: Some(Box::new(dag.clone())),
+                            })?
                     {
                         if !cached.outputs.is_empty() {
                             wave_had_execution = true;
@@ -659,7 +1591,7 @@ impl SumexEngine {
                 let runtime_secrets = self.runtime_secrets.clone();
                 let step_queue = self.step_queue.clone();
                 let metrics_step = self.metrics.clone();
-                let cancel_rx_step = options.cancel_rx.clone();
+                let cancel_rx_step = options.clone();
                 let repo_id_step = sub.repo_id.clone();
                 let pr_key_step = step_pr_key.clone();
                 let pipeline_group_limit = step
@@ -1082,53 +2014,12 @@ impl SumexEngine {
             if let Some(err) = wave_runner_err {
                 wave_join_set.abort_all();
                 while wave_join_set.join_next().await.is_some() {}
-                let term_state = if is_run_cancelled_error(&err) {
-                    "CANCELLED"
-                } else {
-                    "FAILED"
-                };
-                let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
-                if *queued_in_mq {
-                    self.merge_queue
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .report_outcome(&run_id, false);
-                    *queued_in_mq = false;
-                }
-                let provenance_cas_hash = self
-                    .emit_provenance_and_audit(
-                        &run_id,
-                        &sub,
-                        &ws.virtual_tree_hash,
-                        term_state,
-                        &policy_eval,
-                        &step_results,
-                    )
-                    .await
-                    .unwrap_or_default();
-                let failed_result = RunResult {
-                    run_id: run_id.clone(),
-                    repo_id: sub.repo_id.clone(),
-                    base_commit: sub.base_commit.clone(),
-                    virtual_tree_hash: ws.virtual_tree_hash.clone(),
-                    state: term_state.to_string(),
-                    patch_to_feedback_ms,
-                    policy: policy_eval.clone(),
-                    steps: step_results,
+                return Err(WaveFailure {
+                    err,
+                    step_results,
                     diagnostics: all_diagnostics,
-                    eval_verdicts: vec![],
-                    provenance_cas_hash,
-                };
-                let _ = self
-                    .record_and_persist_run(&failed_result, &sub.actor, Some(&dag))
-                    .await;
-                emit_run_event(
-                    tx,
-                    observer.as_ref(),
-                    run_result_to_completed_event(&failed_result),
-                );
-                drop(ws);
-                return Err(err);
+                    dag: Some(Box::new(dag)),
+                });
             }
 
             if any_failed {
@@ -1144,7 +2035,7 @@ impl SumexEngine {
                 let redacted_summary_json = self.redact_str(&raw_summary_json);
                 let redacted_diff = self.redact_str(&sub.unified_diff);
                 for eval_spec in &dag.evals {
-                    if !eval_should_run(eval_spec, &dag, &sub, &passed_steps) {
+                    if !eval_should_run(eval_spec, &dag, sub, &passed_steps) {
                         continue;
                     }
                     let mut redacted_spec = eval_spec.clone();
@@ -1178,7 +2069,7 @@ impl SumexEngine {
                 }
             } else {
                 for eval_spec in &dag.evals {
-                    if !eval_should_run(eval_spec, &dag, &sub, &passed_steps) {
+                    if !eval_should_run(eval_spec, &dag, sub, &passed_steps) {
                         continue;
                     }
                     let reasoning = if eval_spec.blocking {
@@ -1202,61 +2093,13 @@ impl SumexEngine {
             }
         }
 
-        let patch_to_feedback_ms = t0.elapsed().as_millis() as u64;
-        let final_state = if any_failed { "FAILED" } else { "PASSED" }.to_string();
-
-        if *queued_in_mq {
-            self.merge_queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .report_outcome(&run_id, !any_failed);
-            *queued_in_mq = false;
-        }
-
-        // 4. Emit SLSA Provenance v1.0 attestation into CAS + append immutable Audit Trail
-        let provenance_cas_hash = self
-            .emit_provenance_and_audit(
-                &run_id,
-                &sub,
-                &ws.virtual_tree_hash,
-                &final_state,
-                &policy_eval,
-                &step_results,
-            )
-            .await?;
-
-        let result = RunResult {
-            run_id: run_id.clone(),
-            repo_id: sub.repo_id,
-            base_commit: sub.base_commit,
-            virtual_tree_hash: ws.virtual_tree_hash,
-            state: final_state.clone(),
-            patch_to_feedback_ms,
-            policy: policy_eval,
-            steps: step_results,
+        Ok(DagExecutionOutcome {
+            dag,
+            step_results,
             diagnostics: all_diagnostics,
             eval_verdicts,
-            provenance_cas_hash: provenance_cas_hash.clone(),
-        };
-
-        self.record_and_persist_run(&result, &sub.actor, Some(&dag))
-            .await?;
-
-        emit_run_event(
-            tx,
-            observer.as_ref(),
-            run_result_to_completed_event(&result),
-        );
-
-        info!(
-            run_id = %result.run_id,
-            state = %result.state,
-            patch_to_feedback_ms = result.patch_to_feedback_ms,
-            provenance = %result.provenance_cas_hash,
-            "completed speculative patch run"
-        );
-
-        Ok(result)
+            any_failed,
+        })
     }
 
     async fn emit_provenance_and_audit(
@@ -1479,5 +2322,261 @@ impl SumexEngine {
             "no base repo directory found; running purely from extra_files"
         );
         None
+    }
+}
+
+fn apply_best_effort<T>(best_effort: bool, res: Result<T>) -> Result<Option<T>> {
+    if best_effort {
+        Ok(res.ok())
+    } else {
+        res.map(Some)
+    }
+}
+
+fn queue_contains_patch(mq: &sumex_core::SpeculativeMergeQueue, patch_id: &str) -> bool {
+    mq.snapshot().0.iter().any(|p| p.patch_id == patch_id)
+}
+
+fn lane_has_pending_entries(
+    mq: &sumex_core::SpeculativeMergeQueue,
+    lane_key: &(String, String),
+) -> bool {
+    mq.snapshot()
+        .0
+        .iter()
+        .any(|p| p.repo_id == lane_key.0 && p.base_commit == lane_key.1)
+}
+
+const MAX_SPECULATION_RETRIES: usize = 16;
+
+fn exceeded_respec_retries(retries: usize) -> bool {
+    retries >= MAX_SPECULATION_RETRIES
+}
+
+fn should_wait_after_stack_conflict(stack_len: usize) -> bool {
+    stack_len > 1
+}
+
+fn preserve_individual_policy_floor(
+    mut combined: PolicyEvaluation,
+    individual: &PolicyEvaluation,
+    force_high_risk_isolation: bool,
+) -> PolicyEvaluation {
+    if force_high_risk_isolation {
+        combined.risk_level = sumex_policy::RiskLevel::High;
+    }
+    if individual.decision == PolicyDecision::HumanReviewRequired
+        && combined.decision == PolicyDecision::AutoMerge
+    {
+        combined.decision = PolicyDecision::HumanReviewRequired;
+    }
+    combined
+}
+
+fn should_retry_after_wave_error(
+    is_cancelled: bool,
+    was_respec: bool,
+    ext_cancelled: bool,
+) -> bool {
+    is_cancelled && was_respec && !ext_cancelled
+}
+
+fn merge_gate_receipt(
+    individual: &PolicyDecision,
+    combined: &PolicyDecision,
+) -> Option<super::merge_queue_exec::MergeExecutionReceipt> {
+    if *individual == PolicyDecision::Block || *combined == PolicyDecision::Block {
+        Some(super::merge_queue_exec::MergeExecutionReceipt {
+            status: MergeExecutionStatus::Blocked,
+            commit_oid: None,
+            message: "auto-merge blocked by combined policy evaluation".to_string(),
+        })
+    } else if *individual != PolicyDecision::AutoMerge || *combined != PolicyDecision::AutoMerge {
+        Some(super::merge_queue_exec::MergeExecutionReceipt {
+            status: MergeExecutionStatus::HeldForReview,
+            commit_oid: None,
+            message: "auto-merge held for human review after combined policy evaluation"
+                .to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod merge_queue_runner_tests {
+    use super::*;
+    use sumex_core::{QueuedPatch, SpeculativeMergeQueue};
+
+    fn dummy_patch(id: &str, repo: &str, base: &str) -> QueuedPatch {
+        QueuedPatch {
+            patch_id: id.to_string(),
+            repo_id: repo.to_string(),
+            base_commit: base.to_string(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            touched_paths: vec![],
+            status: sumex_core::QueueItemStatus::Pending,
+        }
+    }
+
+    #[test]
+    fn issue_67_runner_helper_predicates_and_policy_gates() {
+        let mut mq = SpeculativeMergeQueue::new();
+        assert!(!queue_contains_patch(&mq, "P1"));
+        let lane = ("org/repo".to_string(), "base1".to_string());
+        assert!(!lane_has_pending_entries(&mq, &lane));
+        mq.enqueue(dummy_patch("P1", "org/other", "base1"));
+        assert!(!queue_contains_patch(&mq, "P2"));
+        assert!(queue_contains_patch(&mq, "P1"));
+        assert!(!lane_has_pending_entries(&mq, &lane));
+        mq.enqueue(dummy_patch("P2", "org/repo", "base2"));
+        assert!(!lane_has_pending_entries(&mq, &lane));
+        mq.enqueue(dummy_patch("P3", "org/repo", "base1"));
+        assert!(lane_has_pending_entries(&mq, &lane));
+
+        assert!(!exceeded_respec_retries(0));
+        assert!(!exceeded_respec_retries(MAX_SPECULATION_RETRIES - 1));
+        assert!(exceeded_respec_retries(MAX_SPECULATION_RETRIES));
+        assert!(exceeded_respec_retries(MAX_SPECULATION_RETRIES + 1));
+
+        assert!(!should_wait_after_stack_conflict(0));
+        assert!(!should_wait_after_stack_conflict(1));
+        assert!(should_wait_after_stack_conflict(2));
+
+        let mk_eval = |risk: sumex_policy::RiskLevel, decision: PolicyDecision| PolicyEvaluation {
+            risk_level: risk,
+            decision,
+            violations: vec![],
+            blast_radius_score: 0.0,
+        };
+        let floored = preserve_individual_policy_floor(
+            mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(
+                sumex_policy::RiskLevel::Medium,
+                PolicyDecision::HumanReviewRequired,
+            ),
+            true,
+        );
+        assert_eq!(floored.risk_level, sumex_policy::RiskLevel::High);
+        assert_eq!(floored.decision, PolicyDecision::HumanReviewRequired);
+
+        let keep_auto = preserve_individual_policy_floor(
+            mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            false,
+        );
+        assert_eq!(keep_auto.risk_level, sumex_policy::RiskLevel::Low);
+        assert_eq!(keep_auto.decision, PolicyDecision::AutoMerge);
+
+        let keep_block = preserve_individual_policy_floor(
+            mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block),
+            &mk_eval(
+                sumex_policy::RiskLevel::Medium,
+                PolicyDecision::HumanReviewRequired,
+            ),
+            false,
+        );
+        assert_eq!(keep_block.decision, PolicyDecision::Block);
+
+        assert!(should_retry_after_wave_error(true, true, false));
+        assert!(!should_retry_after_wave_error(false, true, false));
+        assert!(!should_retry_after_wave_error(true, false, false));
+        assert!(!should_retry_after_wave_error(true, true, true));
+
+        assert_eq!(
+            merge_gate_receipt(&PolicyDecision::Block, &PolicyDecision::AutoMerge)
+                .unwrap()
+                .status,
+            MergeExecutionStatus::Blocked
+        );
+        assert_eq!(
+            merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::Block)
+                .unwrap()
+                .status,
+            MergeExecutionStatus::Blocked
+        );
+        assert_eq!(
+            merge_gate_receipt(
+                &PolicyDecision::HumanReviewRequired,
+                &PolicyDecision::AutoMerge
+            )
+            .unwrap()
+            .status,
+            MergeExecutionStatus::HeldForReview
+        );
+        assert_eq!(
+            merge_gate_receipt(
+                &PolicyDecision::AutoMerge,
+                &PolicyDecision::HumanReviewRequired
+            )
+            .unwrap()
+            .status,
+            MergeExecutionStatus::HeldForReview
+        );
+        assert!(
+            merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::AutoMerge).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_67_reject_cleanup_idempotency_and_finalize_best_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let eng = SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            Some(dir.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+
+        let lane = ("org/repo".to_string(), "base1".to_string());
+        eng.merge_queue
+            .lock()
+            .unwrap()
+            .enqueue(dummy_patch("Q1", &lane.0, &lane.1));
+        eng.merge_coordinator.register_entry(
+            "Q1".into(),
+            MergeEntryMeta {
+                lane_key: lane.clone(),
+                apply_unified_diff: false,
+                is_agent: false,
+                base_repo: None,
+                touched_paths: vec![],
+                policy_files: vec![],
+                individual_policy: eng.policy.evaluate_patch(false, &[], "", &[]),
+                pr_number: None,
+                head_sha: None,
+                epoch_cancel_tx: None,
+            },
+        );
+        let mut not_queued = false;
+        eng.reject_and_cleanup_queue_entry("Q1", &lane, None, &mut not_queued);
+        assert!(!not_queued);
+        assert!(eng.merge_coordinator.entry_meta("Q1").is_some());
+        assert_eq!(eng.merge_queue.lock().unwrap().snapshot().0.len(), 1);
+
+        let mut queued = true;
+        eng.reject_and_cleanup_queue_entry("Q1", &lane, None, &mut queued);
+        assert!(!queued);
+        assert!(eng.merge_coordinator.entry_meta("Q1").is_none());
+        let (rem, _, rejected) = eng.merge_queue.lock().unwrap().snapshot();
+        assert!(rem.is_empty());
+        assert_eq!(rejected, vec!["Q1"]);
+
+        // apply_best_effort swallows errors only when best_effort is true.
+        assert_eq!(apply_best_effort(false, Ok(42)).unwrap(), Some(42));
+        assert!(apply_best_effort::<i32>(false, Err(anyhow::anyhow!("boom"))).is_err());
+        assert_eq!(apply_best_effort(true, Ok(42)).unwrap(), Some(42));
+        assert_eq!(
+            apply_best_effort::<i32>(true, Err(anyhow::anyhow!("boom"))).unwrap(),
+            None
+        );
     }
 }

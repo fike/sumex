@@ -43,6 +43,20 @@ enum HybridLocalBackend {
     Local,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AutoMergeModeArg {
+    Disabled,
+    GitFf,
+    Github,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum GitHubMergeMethodArg {
+    Squash,
+    Merge,
+    Rebase,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "sumex-server",
@@ -399,6 +413,36 @@ struct Args {
     )]
     step_queue_wait_timeout_secs: u64,
 
+    /// Maximum speculative prefix depth evaluated concurrently per `(repo_id, base_commit)` lane
+    #[arg(
+        long,
+        env = "SUMEX_MERGE_QUEUE_DEPTH",
+        default_value_t = sumex_server::engine::DEFAULT_MAX_SPECULATIVE_DEPTH
+    )]
+    merge_queue_depth: usize,
+
+    /// Opt-in auto-merge executor for promoted `AutoMerge` items in `SpeculativeMergeQueue`
+    #[arg(
+        long,
+        env = "SUMEX_AUTO_MERGE_MODE",
+        value_enum,
+        default_value_t = AutoMergeModeArg::Disabled
+    )]
+    auto_merge_mode: AutoMergeModeArg,
+
+    /// Target branch ref updated by `--auto-merge-mode git-ff`
+    #[arg(long, env = "SUMEX_AUTO_MERGE_BRANCH", default_value = "main")]
+    auto_merge_branch: String,
+
+    /// Pull request merge method used by `--auto-merge-mode github`
+    #[arg(
+        long,
+        env = "SUMEX_GITHUB_MERGE_METHOD",
+        value_enum,
+        default_value_t = GitHubMergeMethodArg::Squash
+    )]
+    github_merge_method: GitHubMergeMethodArg,
+
     /// Concurrent local execution slots before spilling over when `--runner hybrid`
     #[arg(long, env = "SUMEX_LOCAL_SLOTS", default_value_t = 4)]
     local_slots: usize,
@@ -459,6 +503,57 @@ fn build_policy_engine(args: &Args) -> PolicyEngine {
         policy.sensitive_path_prefixes = custom_prefixes;
     }
     policy
+}
+
+fn build_merge_queue_config(args: &Args) -> sumex_server::engine::MergeQueueConfig {
+    let auto_merge_mode = match args.auto_merge_mode {
+        AutoMergeModeArg::Disabled => sumex_server::engine::AutoMergeMode::Disabled,
+        AutoMergeModeArg::GitFf => sumex_server::engine::AutoMergeMode::GitFastForward,
+        AutoMergeModeArg::Github => sumex_server::engine::AutoMergeMode::GitHubApi,
+    };
+    let github_merge_method = match args.github_merge_method {
+        GitHubMergeMethodArg::Squash => sumex_server::engine::GitHubMergeMethod::Squash,
+        GitHubMergeMethodArg::Merge => sumex_server::engine::GitHubMergeMethod::Merge,
+        GitHubMergeMethodArg::Rebase => sumex_server::engine::GitHubMergeMethod::Rebase,
+    };
+    sumex_server::engine::MergeQueueConfig {
+        max_speculative_depth: args
+            .merge_queue_depth
+            .clamp(1, sumex_server::engine::MAX_SPECULATIVE_DEPTH),
+        auto_merge_mode,
+        auto_merge_branch: args.auto_merge_branch.clone(),
+        github_merge_method,
+    }
+}
+
+fn build_merge_executor(
+    args: &Args,
+    cfg: &sumex_server::engine::MergeQueueConfig,
+) -> Result<Arc<dyn sumex_server::engine::MergeExecutor>> {
+    match cfg.auto_merge_mode {
+        sumex_server::engine::AutoMergeMode::Disabled => {
+            Ok(Arc::new(sumex_server::engine::NoopMergeExecutor))
+        }
+        sumex_server::engine::AutoMergeMode::GitFastForward => {
+            Ok(Arc::new(sumex_server::engine::GitFastForwardMergeExecutor))
+        }
+        sumex_server::engine::AutoMergeMode::GitHubApi => {
+            let token = args
+                .github_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .context(
+                    "--github-token (GITHUB_TOKEN) is required for --auto-merge-mode github",
+                )?;
+            let exec = sumex_server::engine::GitHubApiMergeExecutor::new(
+                args.github_api_url.clone(),
+                token.to_string(),
+                cfg.github_merge_method,
+            )?;
+            Ok(Arc::new(exec))
+        }
+    }
 }
 
 fn default_advertise_url_with_tls(
@@ -1048,6 +1143,8 @@ async fn run_server_with_shutdown(
     }
 
     let policy = build_policy_engine(&args);
+    let merge_queue_config = build_merge_queue_config(&args);
+    let merge_executor = build_merge_executor(&args, &merge_queue_config)?;
     let mut engine_builder = SumexEngine::new(
         cas,
         runner.clone(),
@@ -1060,6 +1157,8 @@ async fn run_server_with_shutdown(
     .with_runtime_secrets(runtime_secrets)
     .with_shutdown(shutdown_rx.clone())
     .with_policy(policy)
+    .with_merge_queue_config(merge_queue_config)
+    .with_merge_executor(merge_executor)
     .with_gc_max_age_secs(args.gc_max_age_secs)
     .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
     .with_gc_runs_max_age_secs((args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs))
@@ -2247,5 +2346,89 @@ mod tests {
         )
         .await
         .expect("hung listener after shutdown must drain-timeout cleanly");
+    }
+
+    #[test]
+    fn issue_67_parses_merge_queue_flags_and_builds_executors() {
+        let defaults = Args::try_parse_from(["sumex-server"]).expect("default args");
+        assert_eq!(defaults.merge_queue_depth, 4);
+        assert!(matches!(
+            defaults.auto_merge_mode,
+            AutoMergeModeArg::Disabled
+        ));
+        assert_eq!(defaults.auto_merge_branch, "main");
+        assert!(matches!(
+            defaults.github_merge_method,
+            GitHubMergeMethodArg::Squash
+        ));
+        let default_cfg = build_merge_queue_config(&defaults);
+        assert_eq!(default_cfg.max_speculative_depth, 4);
+        assert_eq!(
+            default_cfg.auto_merge_mode,
+            sumex_server::engine::AutoMergeMode::Disabled
+        );
+        assert!(build_merge_executor(&defaults, &default_cfg).is_ok());
+
+        let git_ff = Args::try_parse_from([
+            "sumex-server",
+            "--merge-queue-depth",
+            "99",
+            "--auto-merge-mode",
+            "git-ff",
+            "--auto-merge-branch",
+            "release/v0.3",
+        ])
+        .expect("git-ff args");
+        let git_ff_cfg = build_merge_queue_config(&git_ff);
+        assert_eq!(
+            git_ff_cfg.max_speculative_depth,
+            sumex_server::engine::MAX_SPECULATIVE_DEPTH
+        );
+        assert_eq!(
+            git_ff_cfg.auto_merge_mode,
+            sumex_server::engine::AutoMergeMode::GitFastForward
+        );
+        assert_eq!(git_ff_cfg.auto_merge_branch, "release/v0.3");
+        assert!(build_merge_executor(&git_ff, &git_ff_cfg).is_ok());
+
+        let gh_no_tok = Args::try_parse_from([
+            "sumex-server",
+            "--merge-queue-depth",
+            "0",
+            "--auto-merge-mode",
+            "github",
+            "--github-merge-method",
+            "rebase",
+        ])
+        .expect("github args without token");
+        let gh_cfg = build_merge_queue_config(&gh_no_tok);
+        assert_eq!(gh_cfg.max_speculative_depth, 1);
+        assert_eq!(
+            gh_cfg.auto_merge_mode,
+            sumex_server::engine::AutoMergeMode::GitHubApi
+        );
+        assert_eq!(
+            gh_cfg.github_merge_method,
+            sumex_server::engine::GitHubMergeMethod::Rebase
+        );
+        assert!(build_merge_executor(&gh_no_tok, &gh_cfg).is_err());
+
+        let dyn_tok = format!("ghp_{}", "d".repeat(36));
+        let gh_with_tok = Args::try_parse_from([
+            "sumex-server",
+            "--auto-merge-mode",
+            "github",
+            "--github-token",
+            &dyn_tok,
+            "--github-merge-method",
+            "merge",
+        ])
+        .expect("github args with token");
+        let gh_with_tok_cfg = build_merge_queue_config(&gh_with_tok);
+        assert_eq!(
+            gh_with_tok_cfg.github_merge_method,
+            sumex_server::engine::GitHubMergeMethod::Merge
+        );
+        assert!(build_merge_executor(&gh_with_tok, &gh_with_tok_cfg).is_ok());
     }
 }

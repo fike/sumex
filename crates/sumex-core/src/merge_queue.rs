@@ -1,12 +1,13 @@
 use crate::patch::FileDelta;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum QueueItemStatus {
     Pending,
     Speculating,
+    PassedWaitingHead,
     Merged,
     Rejected,
 }
@@ -31,6 +32,26 @@ pub struct SpeculativeBatch {
     pub has_path_conflict: bool,
 }
 
+/// Ordered prefix stack plan for a single queued patch in its `(repo_id, base_commit)` lane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchStackPlan {
+    pub batch_id: String,
+    pub patches: Vec<QueuedPatch>,
+    pub has_path_conflict: bool,
+    pub conflicting_paths: Vec<String>,
+    pub speculation_epoch: u64,
+}
+
+/// Result returned when recording a speculative outcome in [`SpeculativeMergeQueue`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MergeOutcomeReport {
+    pub accepted: bool,
+    pub status_after: Option<QueueItemStatus>,
+    pub promoted_patches: Vec<QueuedPatch>,
+    pub ejected_patch_id: Option<String>,
+    pub invalidated_patch_ids: Vec<String>,
+}
+
 pub const MAX_MERGE_QUEUE_HISTORY: usize = 1024;
 
 /// Optimistic Concurrency Control (OCC) Speculative Merge Queue.
@@ -42,6 +63,8 @@ pub struct SpeculativeMergeQueue {
     merged: VecDeque<String>,
     rejected: VecDeque<String>,
     passed_ready: HashSet<String>,
+    epochs: HashMap<String, u64>,
+    next_epoch: u64,
     max_history: usize,
 }
 
@@ -68,6 +91,8 @@ impl SpeculativeMergeQueue {
             merged: VecDeque::new(),
             rejected: VecDeque::new(),
             passed_ready: HashSet::new(),
+            epochs: HashMap::new(),
+            next_epoch: 0,
             max_history: max_history.max(1),
         }
     }
@@ -113,6 +138,8 @@ impl SpeculativeMergeQueue {
                 }
                 if item.status == QueueItemStatus::Pending {
                     item.status = QueueItemStatus::Speculating;
+                    self.next_epoch = self.next_epoch.saturating_add(1);
+                    self.epochs.insert(item.patch_id.clone(), self.next_epoch);
                 }
                 prefix_has_conflict |= item.touched_paths.iter().any(|p| seen_paths.contains(p));
                 for p in &item.touched_paths {
@@ -130,23 +157,93 @@ impl SpeculativeMergeQueue {
         batches
     }
 
+    /// Returns the current speculation epoch assigned to `patch_id`, if actively speculating.
+    pub fn speculation_epoch(&self, patch_id: &str) -> Option<u64> {
+        self.epochs.get(patch_id).copied()
+    }
+
+    /// Returns the ordered prefix stack `[P1..Pk]` ending at `patch_id` within its
+    /// `(repo_id, base_commit)` lane, or `None` if absent or beyond `max_depth`.
+    pub fn patch_stack_for(&self, patch_id: &str, max_depth: usize) -> Option<PatchStackPlan> {
+        if max_depth == 0 {
+            return None;
+        }
+        let target = self.queue.iter().find(|p| p.patch_id == patch_id)?;
+        let lane_repo = &target.repo_id;
+        let lane_base = &target.base_commit;
+
+        let mut patches = Vec::new();
+        let mut ids = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut conflicts: BTreeSet<String> = BTreeSet::new();
+
+        for item in &self.queue {
+            if &item.repo_id != lane_repo || &item.base_commit != lane_base {
+                continue;
+            }
+            for p in &item.touched_paths {
+                if seen_paths.contains(p) {
+                    conflicts.insert(p.clone());
+                }
+            }
+            for p in &item.touched_paths {
+                seen_paths.insert(p.clone());
+            }
+            ids.push(item.patch_id.clone());
+            patches.push(item.clone());
+            if item.patch_id == patch_id {
+                break;
+            }
+            if patches.len() >= max_depth {
+                return None;
+            }
+        }
+        let conflicting_paths: Vec<String> = conflicts.into_iter().collect();
+        let has_path_conflict = !conflicting_paths.is_empty();
+        let speculation_epoch = self.epochs.get(patch_id).copied().unwrap_or(0);
+        Some(PatchStackPlan {
+            batch_id: format!("spec_{}_{}", patches.len(), ids.join("+")),
+            patches,
+            has_path_conflict,
+            conflicting_paths,
+            speculation_epoch,
+        })
+    }
+
     /// Records the outcome of a patch in the queue:
+    /// - Passing outcomes require `status == QueueItemStatus::Speculating`.
     /// - If `patch_id` passed and is at the head of its `(repo_id, base_commit)` lane,
     ///   it is promoted to `Merged` and popped along with any contiguous subsequent
-    ///   same-lane patches already recorded in `passed_ready`.
-    /// - If `patch_id` passed out of order (`!is_lane_head`), it is recorded in `passed_ready`
-    ///   until its lane head clears.
+    ///   same-lane patches already recorded as `PassedWaitingHead`.
+    /// - If `patch_id` passed out of order (`!is_lane_head`), it transitions to
+    ///   `PassedWaitingHead` until its lane head clears.
     /// - If any patch `patch_id` failed, it is ejected (`Rejected`), and all subsequent
-    ///   speculative patches in the same `(repo_id, base_commit)` lane are reset to `Pending`
-    ///   and invalidated from `passed_ready` so the next `plan_speculative_batches` re-speculates cleanly.
+    ///   same-lane patches are reset to `Pending` with cleared epochs and invalidated from
+    ///   `passed_ready` so the next `plan_speculative_batches` re-speculates cleanly.
     pub fn report_outcome(&mut self, patch_id: &str, passed: bool) {
+        let _ = self.report_outcome_for_epoch(patch_id, None, passed);
+    }
+
+    /// Epoch-checked variant of [`Self::report_outcome`] returning a structured promotion/invalidation report.
+    pub fn report_outcome_for_epoch(
+        &mut self,
+        patch_id: &str,
+        expected_epoch: Option<u64>,
+        passed: bool,
+    ) -> MergeOutcomeReport {
         let Some(pos) = self.queue.iter().position(|p| p.patch_id == patch_id) else {
-            return;
+            return MergeOutcomeReport::default();
         };
+        if expected_epoch.is_some_and(|exp| self.epochs.get(patch_id).copied() != Some(exp)) {
+            return MergeOutcomeReport::default();
+        }
         if passed {
             let Some(entry) = self.queue.get(pos) else {
-                return;
+                return MergeOutcomeReport::default();
             };
+            if entry.status != QueueItemStatus::Speculating {
+                return MergeOutcomeReport::default();
+            }
             let lane_repo = entry.repo_id.clone();
             let lane_base = entry.base_commit.clone();
             let is_lane_head = !self
@@ -155,39 +252,82 @@ impl SpeculativeMergeQueue {
                 .take(pos)
                 .any(|p| p.repo_id == lane_repo && p.base_commit == lane_base);
             if !is_lane_head {
+                if let Some(item) = self.queue.get_mut(pos) {
+                    item.status = QueueItemStatus::PassedWaitingHead;
+                }
                 self.passed_ready.insert(patch_id.to_string());
-                return;
+                return MergeOutcomeReport {
+                    accepted: true,
+                    status_after: Some(QueueItemStatus::PassedWaitingHead),
+                    ..MergeOutcomeReport::default()
+                };
             }
+            let mut promoted_patches = Vec::new();
             if let Some(mut done) = self.queue.remove(pos) {
                 done.status = QueueItemStatus::Merged;
-                push_bounded(&mut self.merged, self.max_history, done.patch_id);
+                self.passed_ready.remove(&done.patch_id);
+                self.epochs.remove(&done.patch_id);
+                push_bounded(&mut self.merged, self.max_history, done.patch_id.clone());
+                promoted_patches.push(done);
             }
-            while let Some((next_pos, next_id)) =
+            while let Some((next_pos, next_id, next_ready)) =
                 self.queue.iter().enumerate().find_map(|(idx, item)| {
-                    (item.repo_id == lane_repo && item.base_commit == lane_base)
-                        .then(|| (idx, item.patch_id.clone()))
+                    (item.repo_id == lane_repo && item.base_commit == lane_base).then(|| {
+                        (
+                            idx,
+                            item.patch_id.clone(),
+                            item.status == QueueItemStatus::PassedWaitingHead,
+                        )
+                    })
                 })
             {
-                if !self.passed_ready.remove(&next_id) {
+                if !next_ready {
                     break;
                 }
+                self.passed_ready.remove(&next_id);
+                self.epochs.remove(&next_id);
                 if let Some(mut next_done) = self.queue.remove(next_pos) {
                     next_done.status = QueueItemStatus::Merged;
-                    push_bounded(&mut self.merged, self.max_history, next_done.patch_id);
+                    push_bounded(
+                        &mut self.merged,
+                        self.max_history,
+                        next_done.patch_id.clone(),
+                    );
+                    promoted_patches.push(next_done);
                 }
+            }
+            MergeOutcomeReport {
+                accepted: true,
+                status_after: Some(QueueItemStatus::Merged),
+                promoted_patches,
+                ..MergeOutcomeReport::default()
             }
         } else if let Some(mut failed) = self.queue.remove(pos) {
             self.passed_ready.remove(&failed.patch_id);
+            self.epochs.remove(&failed.patch_id);
             failed.status = QueueItemStatus::Rejected;
+            let ejected_id = failed.patch_id;
             let lane_repo = failed.repo_id;
             let lane_base = failed.base_commit;
-            push_bounded(&mut self.rejected, self.max_history, failed.patch_id);
+            push_bounded(&mut self.rejected, self.max_history, ejected_id.clone());
+            let mut invalidated_patch_ids = Vec::new();
             for item in self.queue.iter_mut().skip(pos) {
                 if item.repo_id == lane_repo && item.base_commit == lane_base {
                     item.status = QueueItemStatus::Pending;
                     self.passed_ready.remove(&item.patch_id);
+                    self.epochs.remove(&item.patch_id);
+                    invalidated_patch_ids.push(item.patch_id.clone());
                 }
             }
+            MergeOutcomeReport {
+                accepted: true,
+                status_after: Some(QueueItemStatus::Rejected),
+                promoted_patches: Vec::new(),
+                ejected_patch_id: Some(ejected_id),
+                invalidated_patch_ids,
+            }
+        } else {
+            MergeOutcomeReport::default()
         }
     }
 
@@ -411,14 +551,20 @@ mod tests {
         assert_eq!(q3.snapshot().1, vec!["A1", "A2", "B1", "B2"]);
         assert!(q3.passed_ready.is_empty());
 
-        // 4. Failing a patch previously recorded in passed_ready clears it from passed_ready.
+        // 4. Failing a patch previously recorded as PassedWaitingHead clears it from passed_ready.
         let mut q4 = SpeculativeMergeQueue::new();
         assert!(q4.enqueue(mk_patch("R1", &["src/a.rs"])));
         assert!(q4.enqueue(mk_patch("R2", &["src/b.rs"])));
+        let _ = q4.plan_speculative_batches(4);
         q4.report_outcome("R2", true);
         assert!(q4.passed_ready.contains("R2"));
+        assert_eq!(
+            q4.snapshot().0[1].status,
+            QueueItemStatus::PassedWaitingHead
+        );
         q4.report_outcome("R2", false);
         assert!(q4.passed_ready.is_empty());
+        assert!(q4.speculation_epoch("R2").is_none());
     }
 
     #[test]
@@ -429,14 +575,17 @@ mod tests {
         let mut clamped = SpeculativeMergeQueue::with_max_history(0);
         assert_eq!(clamped.max_history, 1);
         assert!(clamped.enqueue(mk_patch("C1", &["src/a.rs"])));
+        let _ = clamped.plan_speculative_batches(4);
         clamped.report_outcome("C1", true);
         assert!(clamped.enqueue(mk_patch("C2", &["src/b.rs"])));
+        let _ = clamped.plan_speculative_batches(4);
         clamped.report_outcome("C2", true);
         assert_eq!(clamped.snapshot().1, vec!["C2"]);
 
         let mut q = SpeculativeMergeQueue::with_max_history(2);
         for id in ["M1", "M2", "M3"] {
             assert!(q.enqueue(mk_patch(id, &["src/m.rs"])));
+            let _ = q.plan_speculative_batches(4);
             q.report_outcome(id, true);
         }
         assert_eq!(q.snapshot().1, vec!["M2", "M3"]);
@@ -444,6 +593,7 @@ mod tests {
         // Cascade path also obeys bound.
         assert!(q.enqueue(mk_patch("K1", &["src/k1.rs"])));
         assert!(q.enqueue(mk_patch("K2", &["src/k2.rs"])));
+        let _ = q.plan_speculative_batches(4);
         q.report_outcome("K2", true);
         q.report_outcome("K1", true);
         assert_eq!(q.snapshot().1, vec!["K1", "K2"]);
@@ -453,5 +603,123 @@ mod tests {
             q.report_outcome(id, false);
         }
         assert_eq!(q.snapshot().2, vec!["X2", "X3"]);
+    }
+
+    #[test]
+    fn issue_67_guards_speculating_state_epochs_and_stack_plans() {
+        let mut q = SpeculativeMergeQueue::new();
+        assert!(q.enqueue(mk_patch("P1", &["src/a.rs"])));
+        assert!(q.enqueue(mk_patch_scoped("other/repo", "abc", "O1", &["src/a.rs"])));
+        assert!(q.enqueue(mk_patch("P2", &["src/b.rs"])));
+        assert!(q.enqueue(mk_patch("P3", &["src/a.rs", "src/c.rs"])));
+
+        // Pending guard: report_outcome(..., true) must be rejected before planning.
+        let premature = q.report_outcome_for_epoch("P1", None, true);
+        assert!(!premature.accepted);
+        assert_eq!(q.snapshot().0[0].status, QueueItemStatus::Pending);
+        assert!(q.speculation_epoch("P1").is_none());
+
+        // Missing patch and zero depth return default / None.
+        assert!(!q.report_outcome_for_epoch("MISSING", None, true).accepted);
+        assert!(q.patch_stack_for("P1", 0).is_none());
+        assert!(q.patch_stack_for("MISSING", 4).is_none());
+
+        // Plan up to depth 2 per lane; P3 is beyond max_depth and remains Pending.
+        let _ = q.plan_speculative_batches(2);
+        let e1 = q.speculation_epoch("P1").expect("P1 epoch");
+        let e2 = q.speculation_epoch("P2").expect("P2 epoch");
+        assert_ne!(e1, e2);
+        assert!(q.speculation_epoch("P3").is_none());
+        assert!(q.patch_stack_for("P3", 2).is_none());
+
+        let stack_p2 = q.patch_stack_for("P2", 2).expect("P2 stack plan");
+        assert_eq!(stack_p2.batch_id, "spec_2_P1+P2");
+        assert_eq!(stack_p2.speculation_epoch, e2);
+        assert!(!stack_p2.has_path_conflict);
+        assert!(stack_p2.conflicting_paths.is_empty());
+        assert_eq!(
+            stack_p2
+                .patches
+                .iter()
+                .map(|p| p.patch_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P1", "P2"]
+        );
+
+        let stack_p3 = q.patch_stack_for("P3", 3).expect("P3 stack plan");
+        assert_eq!(stack_p3.batch_id, "spec_3_P1+P2+P3");
+        assert!(stack_p3.has_path_conflict);
+        assert_eq!(stack_p3.conflicting_paths, vec!["src/a.rs"]);
+        assert_eq!(stack_p3.speculation_epoch, 0);
+
+        // Stale epoch is rejected on both pass and fail.
+        assert!(
+            !q.report_outcome_for_epoch("P1", Some(e1 + 99), true)
+                .accepted
+        );
+        assert!(
+            !q.report_outcome_for_epoch("P1", Some(e1 + 99), false)
+                .accepted
+        );
+
+        // Out-of-order pass transitions P2 to PassedWaitingHead and rejects duplicate pass.
+        let p2_report = q.report_outcome_for_epoch("P2", Some(e2), true);
+        assert!(p2_report.accepted);
+        assert_eq!(
+            p2_report.status_after,
+            Some(QueueItemStatus::PassedWaitingHead)
+        );
+        assert!(p2_report.promoted_patches.is_empty());
+        assert_eq!(q.snapshot().0[2].status, QueueItemStatus::PassedWaitingHead);
+        assert!(!q.report_outcome_for_epoch("P2", Some(e2), true).accepted);
+
+        // Re-planning preserves PassedWaitingHead status and epoch.
+        let _ = q.plan_speculative_batches(3);
+        let e3 = q.speculation_epoch("P3").expect("P3 epoch");
+        assert_eq!(q.speculation_epoch("P2"), Some(e2));
+        assert_eq!(q.snapshot().0[2].status, QueueItemStatus::PassedWaitingHead);
+
+        // Failure at P1 ejects P1 and invalidates P2 and P3 (clearing epochs and PassedWaitingHead).
+        let p1_fail = q.report_outcome_for_epoch("P1", Some(e1), false);
+        assert!(p1_fail.accepted);
+        assert_eq!(p1_fail.status_after, Some(QueueItemStatus::Rejected));
+        assert_eq!(p1_fail.ejected_patch_id.as_deref(), Some("P1"));
+        assert_eq!(p1_fail.invalidated_patch_ids, vec!["P2", "P3"]);
+        assert!(q.speculation_epoch("P1").is_none());
+        assert!(q.speculation_epoch("P2").is_none());
+        assert!(q.speculation_epoch("P3").is_none());
+        assert_eq!(q.snapshot().0[1].status, QueueItemStatus::Pending);
+        assert_eq!(q.snapshot().0[2].status, QueueItemStatus::Pending);
+
+        // Re-plan assigns fresh epochs strictly greater than previous ones; stale e2/e3 rejected.
+        let _ = q.plan_speculative_batches(4);
+        let e2_new = q.speculation_epoch("P2").expect("new P2 epoch");
+        let e3_new = q.speculation_epoch("P3").expect("new P3 epoch");
+        assert!(e2_new > e3);
+        assert!(e3_new > e2_new);
+        assert!(!q.report_outcome_for_epoch("P2", Some(e2), true).accepted);
+        assert!(!q.report_outcome_for_epoch("P3", Some(e3), true).accepted);
+
+        // Out-of-order P3 then head P2 cascades [P2, P3] cleanly in order.
+        let p3_wait = q.report_outcome_for_epoch("P3", Some(e3_new), true);
+        assert_eq!(
+            p3_wait.status_after,
+            Some(QueueItemStatus::PassedWaitingHead)
+        );
+        let p2_merge = q.report_outcome_for_epoch("P2", Some(e2_new), true);
+        assert!(p2_merge.accepted);
+        assert_eq!(p2_merge.status_after, Some(QueueItemStatus::Merged));
+        assert_eq!(
+            p2_merge
+                .promoted_patches
+                .iter()
+                .map(|p| p.patch_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P2", "P3"]
+        );
+        assert!(q.speculation_epoch("P2").is_none());
+        assert!(q.speculation_epoch("P3").is_none());
+        assert_eq!(q.snapshot().0.len(), 1);
+        assert_eq!(q.snapshot().0[0].patch_id, "O1");
     }
 }

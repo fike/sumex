@@ -16,6 +16,15 @@ use tempfile::TempDir;
 
 /// Maximum permitted byte size for an untracked local `.sumex/pipeline.ts` carry-over (256 KiB).
 pub(super) const MAX_LOCAL_PIPELINE_BYTES: u64 = 262_144;
+/// Single ordered patch layer composed by [`VirtualWorkspace::materialize_stack`].
+#[derive(Debug, Clone, Copy)]
+pub struct StackPatch<'a> {
+    pub patch_id: &'a str,
+    pub unified_diff: &'a str,
+    pub extra_files: &'a [FileDelta],
+    pub apply_unified_diff: bool,
+}
+
 /// Ephemeral virtual workspace materialized from a base repo + unified diff + extra deltas.
 pub struct VirtualWorkspace {
     _dir: TempDir,
@@ -68,6 +77,46 @@ impl VirtualWorkspace {
         apply_unified_diff: bool,
         provider: &dyn WorkspaceProvider,
     ) -> Result<Self, PatchError> {
+        let single = [StackPatch {
+            patch_id: "",
+            unified_diff,
+            extra_files,
+            apply_unified_diff,
+        }];
+        Self::materialize_layers_with_provider(base_repo, base_commit, &single, false, provider)
+    }
+
+    /// Materializes an ordered stack of patch layers `[P1, ..., Pk]` over a single extracted base.
+    pub fn materialize_stack(
+        base_repo: Option<&Path>,
+        base_commit: &str,
+        layers: &[StackPatch<'_>],
+    ) -> Result<Self, PatchError> {
+        Self::materialize_stack_with_provider(
+            base_repo,
+            base_commit,
+            layers,
+            global_workspace_provider(),
+        )
+    }
+
+    /// Materializes an ordered stack of patch layers using a custom [`WorkspaceProvider`].
+    pub fn materialize_stack_with_provider(
+        base_repo: Option<&Path>,
+        base_commit: &str,
+        layers: &[StackPatch<'_>],
+        provider: &dyn WorkspaceProvider,
+    ) -> Result<Self, PatchError> {
+        Self::materialize_layers_with_provider(base_repo, base_commit, layers, true, provider)
+    }
+
+    fn materialize_layers_with_provider(
+        base_repo: Option<&Path>,
+        base_commit: &str,
+        layers: &[StackPatch<'_>],
+        is_stack: bool,
+        provider: &dyn WorkspaceProvider,
+    ) -> Result<Self, PatchError> {
         if !base_commit.is_empty() {
             validate_base_commit(base_commit)?;
         }
@@ -94,90 +143,103 @@ impl VirtualWorkspace {
 
         validate_workspace_symlinks(&root)?;
 
-        let mut diff_parse_incomplete = false;
-        if !unified_diff.trim().is_empty() {
-            let diff_paths = extract_touched_paths_from_diff(unified_diff);
-            if apply_unified_diff {
-                if diff_paths.is_empty()
-                    || diff_paths.iter().any(|p| {
-                        p.contains('\u{FFFD}')
-                            || crate::boundary::WorkspaceRelPath::parse(p).is_err()
-                    })
-                {
-                    diff_parse_incomplete = true;
-                }
-                index_refresh_paths.extend(diff_paths.iter().cloned());
-            }
-            touched_paths.extend(diff_paths);
-
-            if apply_unified_diff {
-                if contains_git_binary_patch(unified_diff) {
-                    return Err(PatchError::GitApplyFailed(
-                        "GIT binary patches are not permitted; use extra_files instead".into(),
-                    ));
-                }
-                let mut patch_tmp = tempfile::NamedTempFile::new()?;
-                let mut patch_bytes = unified_diff.as_bytes().to_vec();
-                if !unified_diff.ends_with('\n') {
-                    patch_bytes.push(b'\n');
-                }
-                patch_tmp.write_all(&patch_bytes)?;
-                patch_tmp.flush()?;
-                let out = git_command(&root)
-                    .arg("apply")
-                    .arg("--whitespace=nowarn")
-                    .arg(patch_tmp.path())
-                    .output()?;
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                    return Err(PatchError::GitApplyFailed(stderr));
-                }
-            }
-        }
-
-        validate_workspace_symlinks(&root)?;
-
         let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
         let mut base_extra_preimages: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-        for delta in extra_files {
-            let rel = validate_rel_workspace_path(&delta.path)?;
-            ensure_no_symlink_in_path(&root, &rel, matches!(delta.op, FileDeltaOp::Upsert))?;
-            let norm_key = rel.to_string_lossy().to_string();
-            let orig_bytes = match base_extra_preimages.get(&norm_key) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let loaded = if let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
-                        && meta.is_file()
+        let mut diff_parse_incomplete = false;
+
+        for layer in layers {
+            if !layer.unified_diff.trim().is_empty() {
+                let diff_paths = extract_touched_paths_from_diff(layer.unified_diff);
+                if layer.apply_unified_diff {
+                    if diff_paths.is_empty()
+                        || diff_paths.iter().any(|p| {
+                            p.contains('\u{FFFD}')
+                                || crate::boundary::WorkspaceRelPath::parse(p).is_err()
+                        })
                     {
-                        Some(ws_cap_dir.read(&rel)?)
-                    } else {
-                        None
-                    };
-                    base_extra_preimages.insert(norm_key.clone(), loaded.clone());
-                    loaded
+                        diff_parse_incomplete = true;
+                    }
+                    index_refresh_paths.extend(diff_paths.iter().cloned());
                 }
-            };
-            if let Some(bytes) = orig_bytes {
-                extra_file_preimages
-                    .entry(norm_key.clone())
-                    .or_insert_with(|| bytes.clone());
-                extra_file_preimages
-                    .entry(delta.path.clone())
-                    .or_insert(bytes);
-            }
-            touched_paths.push(norm_key.clone());
-            index_refresh_paths.push(norm_key);
-            match delta.op {
-                FileDeltaOp::Upsert => {
-                    write_confined_file(&ws_cap_dir, &rel, &delta.content, delta.mode)?;
-                }
-                FileDeltaOp::Delete => {
-                    if let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
-                        && !meta.file_type().is_dir()
-                    {
-                        ws_cap_dir.remove_file(&rel)?;
+                touched_paths.extend(diff_paths);
+
+                if layer.apply_unified_diff {
+                    if contains_git_binary_patch(layer.unified_diff) {
+                        return Err(PatchError::GitApplyFailed(
+                            "GIT binary patches are not permitted; use extra_files instead".into(),
+                        ));
+                    }
+                    let mut patch_tmp = tempfile::NamedTempFile::new()?;
+                    let mut patch_bytes = layer.unified_diff.as_bytes().to_vec();
+                    if !layer.unified_diff.ends_with('\n') {
+                        patch_bytes.push(b'\n');
+                    }
+                    patch_tmp.write_all(&patch_bytes)?;
+                    patch_tmp.flush()?;
+                    let out = git_command(&root)
+                        .arg("apply")
+                        .arg("--whitespace=nowarn")
+                        .arg(patch_tmp.path())
+                        .output()?;
+                    if !out.status.success() {
+                        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                        if is_stack {
+                            return Err(PatchError::StackConflict {
+                                patch_id: layer.patch_id.to_string(),
+                                reason: stderr,
+                            });
+                        }
+                        return Err(PatchError::GitApplyFailed(stderr));
                     }
                 }
+            }
+
+            validate_workspace_symlinks(&root)?;
+
+            for delta in layer.extra_files {
+                let rel = validate_rel_workspace_path(&delta.path)?;
+                ensure_no_symlink_in_path(&root, &rel, matches!(delta.op, FileDeltaOp::Upsert))?;
+                let norm_key = rel.to_string_lossy().to_string();
+                let orig_bytes = match base_extra_preimages.get(&norm_key) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let loaded = if let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
+                            && meta.is_file()
+                        {
+                            Some(ws_cap_dir.read(&rel)?)
+                        } else {
+                            None
+                        };
+                        base_extra_preimages.insert(norm_key.clone(), loaded.clone());
+                        loaded
+                    }
+                };
+                if let Some(bytes) = orig_bytes {
+                    extra_file_preimages
+                        .entry(norm_key.clone())
+                        .or_insert_with(|| bytes.clone());
+                    extra_file_preimages
+                        .entry(delta.path.clone())
+                        .or_insert(bytes);
+                }
+                touched_paths.push(norm_key.clone());
+                index_refresh_paths.push(norm_key);
+                match delta.op {
+                    FileDeltaOp::Upsert => {
+                        write_confined_file(&ws_cap_dir, &rel, &delta.content, delta.mode)?;
+                    }
+                    FileDeltaOp::Delete => {
+                        if let Ok(meta) = ws_cap_dir.symlink_metadata(&rel)
+                            && !meta.file_type().is_dir()
+                        {
+                            ws_cap_dir.remove_file(&rel)?;
+                        }
+                    }
+                }
+            }
+
+            if is_stack {
+                validate_workspace_symlinks(&root)?;
             }
         }
 
