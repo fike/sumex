@@ -11,7 +11,7 @@ Sumex lets a single `.sumex/pipeline.ts` span both ends of that spectrum—from 
 
 ### Why Risk-Tiered Isolation (and What Is a MicroVM)?
 
-Instead of choosing between a **10–22 second cloud VM tax on every keystroke** or **running untrusted fork PRs on a shared host kernel**, **Risk-Tiered Isolation** routes each step according to trust and lifecycle stage: routine `pre_pr` steps stay on fast Copy-on-Write or warm container Pods (`Pool A`), while `HIGH`-risk diffs, `release` builds, and `isolation: "ephemeral_vm"` steps route into **MicroVMs**—lightweight KVM hardware virtual machines (`Firecracker` or `Kata Cloud Hypervisor`) that give every step a dedicated Linux kernel without full PC BIOS/PCI boot overhead. *(See [Why Risk-Tiered Isolation & What Is a MicroVM?](./why-these-technologies.md#5-why-risk-tiered-isolation-and-what-is-a-microvm).)*
+Instead of choosing between a **10–22 second cloud VM tax on every keystroke** or **running untrusted fork PRs on a shared host kernel**, **Risk-Tiered Isolation** routes each step according to trust and lifecycle stage: routine `pre_pr` steps stay on fast Copy-on-Write or warm container Pods (`Pool A`), while `HIGH`-risk diffs, `release` builds, and `isolation: "ephemeral_vm"` steps route into **MicroVMs**—lightweight KVM hardware virtual machines (`Firecracker` or `Kata Cloud Hypervisor`) that give every step a dedicated Linux kernel without full PC BIOS/PCI boot overhead. *(See [Why Risk-Tiered Isolation & What Is a MicroVM?](./why-these-technologies.md#6-why-risk-tiered-isolation-and-what-is-a-microvm).)*
 
 ![Why Risk-Tiered Isolation: Processes, Containers, MicroVMs, and Cloud VMs](../assets/diagram-containers-vs-microvms.svg)
 

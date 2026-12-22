@@ -50,7 +50,7 @@ Full DSL schema details live in [TypeScript Pipeline DSL & `@sumex/sdk`](../refe
 > - **Why TypeScript instead of YAML:** YAML encourages copy-paste sprawl, lacks static IDE type-checking, and breeds shell-injection bugs via stringly-typed `${{ ... }}` interpolation. Running `sumex-dsl` inside `oxc` + `rquickjs` keeps TypeScript authoring ergonomics while guaranteeing Starlark-class determinism and hermetic security with **zero Node.js runtime**.
 > - **Why a DAG instead of a linear script:** Grouping steps into topological waves via `depends_on` reduces wait time from the *sum* of all jobs to the *critical path*, fails fast when upstream waves break, and lets `EXACT_CAS` / `AST_EARLY_CUTOFF` prune unaffected subgraphs in `0 ms`.
 >
-> See [Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, ASTs, Risk-Tiered Isolation & MicroVMs](./why-these-technologies.md) for concrete comparisons.
+> See [Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, CAS, ASTs, Risk-Tiered Isolation & MicroVMs](./why-these-technologies.md) for concrete comparisons.
 
 ---
 
