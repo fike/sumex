@@ -407,6 +407,15 @@ pub(super) async fn run_single_command_with_timeout(
     Ok((status.code().unwrap_or(-1), stdout, stderr))
 }
 
+pub(super) fn should_create_private_tmpdir(
+    sandbox_config: &KernelSandboxConfig,
+    extra_env: &BTreeMap<String, String>,
+) -> bool {
+    sandbox_config.is_enabled()
+        && sandbox_config.enable_landlock
+        && !extra_env.contains_key("TMPDIR")
+}
+
 pub(super) async fn execute_in_dir_with_env_and_sandbox(
     backend_name: &'static str,
     workspace_root: &Path,
@@ -427,10 +436,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     let (step_tmp, effective_extra_env): (
         Option<tempfile::TempDir>,
         Cow<'_, BTreeMap<String, String>>,
-    ) = if sandbox_config.is_enabled()
-        && sandbox_config.enable_landlock
-        && !extra_env.contains_key("TMPDIR")
-    {
+    ) = if should_create_private_tmpdir(sandbox_config, extra_env) {
         let tmp = tempfile::Builder::new()
             .prefix("sumex-sandbox-tmp-")
             .tempdir()?;

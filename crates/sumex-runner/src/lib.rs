@@ -1550,7 +1550,11 @@ mod tests {
             .last_isolation_report()
             .expect("isolation report recorded");
         if caps.landlock_abi.is_some() {
-            assert!(report.landlock.is_enforced());
+            let abi = caps.landlock_abi.unwrap();
+            assert_eq!(
+                report.landlock,
+                LayerStatus::Enforced(format!("abi-v{abi}"))
+            );
             assert_ne!(out_read.exit_code, 0);
             assert!(
                 String::from_utf8_lossy(&out_read.stderr).contains("Permission denied"),
@@ -1607,11 +1611,25 @@ mod tests {
                 String::from_utf8_lossy(&out_sub.stderr)
             );
             assert!(String::from_utf8_lossy(&out_sub.stdout).contains("name = \"k\""));
+
+            // Single-layer Landlock sets NoNewPrivs=1 even without seccomp.
+            let ll_only_cfg = KernelSandboxConfig {
+                mode: KernelIsolationMode::Strict,
+                enable_landlock: true,
+                ..KernelSandboxConfig::off()
+            };
+            let ll_only = OverlayIsolatedRunner::with_sandbox(ll_only_cfg);
+            let ll_out = ll_only
+                .execute_step(ws.path(), &mk_step(vec!["cat", "/proc/self/status"], 5000))
+                .await
+                .unwrap();
+            assert_eq!(ll_out.exit_code, 0);
+            assert!(String::from_utf8_lossy(&ll_out.stdout).contains("NoNewPrivs:\t1"));
         }
 
         // 2. Seccomp-BPF filter sets NoNewPrivs=1 and Seccomp=2.
         if caps.seccomp_available {
-            assert!(report.seccomp.is_enforced());
+            assert_eq!(report.seccomp, LayerStatus::Enforced("denylist(45)".into()));
             let out_sc = runner
                 .execute_step(ws.path(), &mk_step(vec!["cat", "/proc/self/status"], 5000))
                 .await
@@ -1620,11 +1638,34 @@ mod tests {
             let status = String::from_utf8_lossy(&out_sc.stdout);
             assert!(status.contains("NoNewPrivs:\t1"));
             assert!(status.contains("Seccomp:\t2"));
+
+            // Single-layer seccomp sets NoNewPrivs=1 and Seccomp=2 even without Landlock.
+            let sc_only_cfg = KernelSandboxConfig {
+                mode: KernelIsolationMode::Strict,
+                enable_seccomp: true,
+                ..KernelSandboxConfig::off()
+            };
+            let sc_only = OverlayIsolatedRunner::with_sandbox(sc_only_cfg);
+            let sc_out = sc_only
+                .execute_step(ws.path(), &mk_step(vec!["cat", "/proc/self/status"], 5000))
+                .await
+                .unwrap();
+            assert_eq!(sc_out.exit_code, 0);
+            let sc_status = String::from_utf8_lossy(&sc_out.stdout);
+            assert!(sc_status.contains("NoNewPrivs:\t1"));
+            assert!(sc_status.contains("Seccomp:\t2"));
         }
 
         // 3. Cgroups v2 enforces cpu.max/memory.max and removes step cgroup directory on exit.
         if caps.cgroup_v2_dir.is_some() {
-            assert!(report.cgroups.is_enforced());
+            assert!(
+                matches!(
+                    &report.cgroups,
+                    LayerStatus::Enforced(s) if s.contains("cpu=1") && s.contains("mem=256MiB")
+                ),
+                "unexpected cgroup report: {:?}",
+                report.cgroups
+            );
             let mut cg_step = mk_step(
                 vec![
                     "sh",
@@ -1643,6 +1684,15 @@ mod tests {
                 String::from_utf8_lossy(&out_cg.stderr)
             );
             let cg_stdout = String::from_utf8_lossy(&out_cg.stdout);
+            let cg_report = runner.last_isolation_report().unwrap();
+            assert!(
+                matches!(
+                    &cg_report.cgroups,
+                    LayerStatus::Enforced(s) if s.contains("cpu=2") && s.contains("mem=128MiB")
+                ),
+                "unexpected cgroup report: {:?}",
+                cg_report.cgroups
+            );
             let mut lines = cg_stdout.lines();
             let cg_rel = lines.next().expect("cgroup path line");
             assert!(cg_rel.contains("sumex-step-"), "got cgroup '{cg_rel}'");
@@ -1664,6 +1714,7 @@ mod tests {
         let mut bad_cg_be = KernelSandboxConfig::best_effort();
         bad_cg_be.cgroup_parent = Some(PathBuf::from("/sys/fs/cgroup/does-not-exist-sumex"));
         let be_runner = OverlayIsolatedRunner::with_sandbox(bad_cg_be);
+        assert!(be_runner.last_isolation_report().is_none());
         let be_out = be_runner
             .execute_step(ws.path(), &mk_step(vec!["echo", "degraded-ok"], 5000))
             .await
@@ -1698,7 +1749,8 @@ mod tests {
             extra_rw_paths: Vec::new(),
         };
         if strict_supported.is_enabled() {
-            let local_sandboxed = LocalIsolatedRunner::with_sandbox(strict_supported);
+            let local_sandboxed = LocalIsolatedRunner::with_sandbox(strict_supported.clone());
+            assert!(local_sandboxed.last_isolation_report().is_none());
             let out_local = local_sandboxed
                 .execute_step(ws.path(), &mk_step(vec!["echo", "strict-local"], 5000))
                 .await
@@ -1708,13 +1760,44 @@ mod tests {
                 String::from_utf8_lossy(&out_local.stdout).trim(),
                 "strict-local"
             );
-            assert!(
-                !local_sandboxed
-                    .last_isolation_report()
-                    .unwrap()
-                    .has_degraded()
-            );
+            let local_rep = local_sandboxed.last_isolation_report().unwrap();
+            assert_ne!(local_rep, KernelIsolationReport::default());
+            assert!(!local_rep.has_degraded());
+
+            let local_env_sandboxed =
+                LocalIsolatedRunner::with_extra_env(BTreeMap::new()).with_sandbox(strict_supported);
+            assert!(local_env_sandboxed.last_isolation_report().is_none());
+            let out_local_env = local_env_sandboxed
+                .execute_step(ws.path(), &mk_step(vec!["echo", "strict-env"], 5000))
+                .await
+                .unwrap();
+            assert_eq!(out_local_env.exit_code, 0);
+            let local_env_rep = local_env_sandboxed.last_isolation_report().unwrap();
+            assert_ne!(local_env_rep, KernelIsolationReport::default());
+            assert!(!local_env_rep.has_degraded());
         }
+
+        // Verify should_create_private_tmpdir covers all 4 combinations.
+        let mut preset_tmp = BTreeMap::new();
+        preset_tmp.insert("TMPDIR".to_string(), "/custom/tmp".to_string());
+        let no_ll = KernelSandboxConfig {
+            mode: KernelIsolationMode::BestEffort,
+            enable_seccomp: true,
+            ..KernelSandboxConfig::off()
+        };
+        assert!(should_create_private_tmpdir(
+            &KernelSandboxConfig::best_effort(),
+            &BTreeMap::new()
+        ));
+        assert!(!should_create_private_tmpdir(
+            &KernelSandboxConfig::off(),
+            &BTreeMap::new()
+        ));
+        assert!(!should_create_private_tmpdir(&no_ll, &BTreeMap::new()));
+        assert!(!should_create_private_tmpdir(
+            &KernelSandboxConfig::best_effort(),
+            &preset_tmp
+        ));
 
         // Verify EnvOverlayRunner::default() enables BestEffort and with_sandbox overrides cleanly.
         let default_overlay = EnvOverlayRunner::default();

@@ -31,7 +31,7 @@ pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 
 /// Builds a classic BPF seccomp filter that enforces `expected_arch` and rejects every syscall
-/// number in `denied_syscalls` with `SECCOMP_RET_ERRNO | errno_val`.
+/// number in `denied_syscalls` with `SECCOMP_RET_ERRNO + errno_val`.
 pub fn build_seccomp_bpf(
     expected_arch: u32,
     denied_syscalls: &[u32],
@@ -44,7 +44,7 @@ pub fn build_seccomp_bpf(
             u8::MAX
         ));
     }
-    let deny_ret = SECCOMP_RET_ERRNO | u32::from(errno_val);
+    let deny_ret = SECCOMP_RET_ERRNO + u32::from(errno_val);
     let mut filter = Vec::with_capacity(denied_syscalls.len() + 6);
     // Load `seccomp_data.arch` (offset 4).
     filter.push(SockFilter {
@@ -97,6 +97,11 @@ pub fn build_seccomp_bpf(
         k: deny_ret,
     });
     Ok(filter)
+}
+
+/// Parses the return code of `prctl(PR_GET_SECCOMP)`.
+pub fn parse_pr_get_seccomp_rc(rc: i32) -> bool {
+    rc >= 0
 }
 
 #[cfg(all(
@@ -163,11 +168,14 @@ fn target_arch_and_denylist() -> (u32, Vec<u32>) {
     (arch, list)
 }
 
-/// Returns `true` when the kernel supports `prctl(PR_GET_SECCOMP)`.
+/// Calls `prctl(PR_GET_SECCOMP)` directly.
+///
+/// # Safety
+/// Takes no pointers and queries the calling thread's seccomp mode.
 #[cfg(target_os = "linux")]
-pub fn probe_seccomp_available() -> bool {
+pub(crate) unsafe fn syscall_pr_get_seccomp() -> i32 {
     // SAFETY: `prctl(PR_GET_SECCOMP)` takes no pointers and reports the current thread's mode.
-    unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) >= 0 }
+    unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) }
 }
 
 #[cfg(target_os = "linux")]
@@ -178,30 +186,36 @@ pub(crate) struct PreparedSeccomp {
 
 #[cfg(target_os = "linux")]
 impl PreparedSeccomp {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(crate) fn build() -> Result<Self, String> {
-        if !probe_seccomp_available() {
+        // SAFETY: read-only seccomp mode query.
+        if !parse_pr_get_seccomp_rc(unsafe { syscall_pr_get_seccomp() }) {
             return Err("seccomp is unavailable on this kernel".into());
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let (arch, denied) = target_arch_and_denylist();
-        let count = denied.len();
-        let filter = build_seccomp_bpf(arch, &denied, libc::EPERM as u16)?;
-        Ok(Self {
-            filter,
-            summary: format!("denylist({count})"),
-        })
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub(crate) fn build() -> Result<Self, String> {
-        Err("baseline seccomp-bpf filter is only defined for x86_64 and aarch64".into())
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return Err("baseline seccomp-bpf filter is only defined for x86_64 and aarch64".into());
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let count = denied.len();
+            let filter = build_seccomp_bpf(arch, &denied, libc::EPERM as u16)?;
+            Ok(Self {
+                filter,
+                summary: format!("denylist({count})"),
+            })
+        }
     }
 
     pub(crate) fn summary(&self) -> &str {
         &self.summary
     }
 
-    pub(crate) fn install_pre_exec(&self) -> std::io::Result<()> {
+    /// Installs the prepared seccomp-bpf filter in the calling forked child process.
+    ///
+    /// # Safety
+    /// Must only be called in a freshly forked child process after `PR_SET_NO_NEW_PRIVS` and
+    /// before `execve`. `self.filter` must remain live and unmodified for the syscall duration.
+    pub(crate) unsafe fn install_pre_exec(&self) -> std::io::Result<()> {
         let len = u16::try_from(self.filter.len()).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -228,20 +242,6 @@ impl PreparedSeccomp {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) struct PreparedSeccomp;
-
-#[cfg(not(target_os = "linux"))]
-impl PreparedSeccomp {
-    pub(crate) fn build() -> Result<Self, String> {
-        Err("seccomp unavailable on non-Linux host".into())
-    }
-
-    pub(crate) fn summary(&self) -> &str {
-        "unavailable"
     }
 }
 
@@ -275,31 +275,26 @@ mod tests {
     }
 
     #[test]
-    fn bpf_builder_enforces_arch_blocks_all_denied_and_allows_others() {
+    fn bpf_builder_enforces_arch_blocks_all_denied_and_checks_boundaries() {
         let denied = [101u32, 165, 321, 425];
         let filter = build_seccomp_bpf(AUDIT_ARCH_X86_64, &denied, 1).unwrap();
 
-        // Wrong architecture (e.g. 32-bit compat or aarch64) is always rejected.
         assert_eq!(
             eval_bpf(&filter, AUDIT_ARCH_AARCH64, 0),
             SECCOMP_RET_ERRNO | 1
         );
         assert_eq!(eval_bpf(&filter, 0x4000_0003, 1), SECCOMP_RET_ERRNO | 1);
 
-        // Every denied syscall returns EPERM.
         for nr in denied {
             assert_eq!(
                 eval_bpf(&filter, AUDIT_ARCH_X86_64, nr),
                 SECCOMP_RET_ERRNO | 1
             );
         }
-
-        // Normal syscalls (read=0, write=1, execve=59) are allowed.
         for nr in [0u32, 1, 59, 257] {
             assert_eq!(eval_bpf(&filter, AUDIT_ARCH_X86_64, nr), SECCOMP_RET_ALLOW);
         }
 
-        // Empty denylist still enforces arch check and allows matching arch.
         let empty = build_seccomp_bpf(AUDIT_ARCH_AARCH64, &[], 1).unwrap();
         assert_eq!(eval_bpf(&empty, AUDIT_ARCH_AARCH64, 63), SECCOMP_RET_ALLOW);
         assert_eq!(
@@ -307,8 +302,38 @@ mod tests {
             SECCOMP_RET_ERRNO | 1
         );
 
-        // Denylist exceeding single-jump u8 offset fails cleanly.
+        // Exact boundary: 255 fits in u8 jump offset, 256 is rejected.
+        let exact_max: Vec<u32> = (0..255).collect();
+        let max_filter = build_seccomp_bpf(AUDIT_ARCH_X86_64, &exact_max, 1).unwrap();
+        assert_eq!(
+            eval_bpf(&max_filter, AUDIT_ARCH_X86_64, 0),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            eval_bpf(&max_filter, AUDIT_ARCH_X86_64, 254),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            eval_bpf(&max_filter, AUDIT_ARCH_X86_64, 255),
+            SECCOMP_RET_ALLOW
+        );
+
         let too_many: Vec<u32> = (0..256).collect();
         assert!(build_seccomp_bpf(AUDIT_ARCH_X86_64, &too_many, 1).is_err());
+
+        assert!(!parse_pr_get_seccomp_rc(-1));
+        assert!(parse_pr_get_seccomp_rc(0));
+        assert!(parse_pr_get_seccomp_rc(2));
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            // SAFETY: read-only seccomp mode query.
+            assert!(parse_pr_get_seccomp_rc(unsafe { syscall_pr_get_seccomp() }));
+            let built = PreparedSeccomp::build().unwrap();
+            assert_eq!(built.summary(), "denylist(45)");
+        }
     }
 }

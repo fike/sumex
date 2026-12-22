@@ -180,7 +180,9 @@ pub fn probe_kernel_capabilities(cgroup_parent: Option<&Path>) -> KernelCapabili
                 Err(_) => (None, Vec::new()),
             };
         let landlock_abi = landlock::probe_landlock_abi();
-        let seccomp_available = seccomp::probe_seccomp_available();
+        // SAFETY: read-only seccomp mode query.
+        let seccomp_available =
+            seccomp::parse_pr_get_seccomp_rc(unsafe { seccomp::syscall_pr_get_seccomp() });
         let (userns_available, userns_reason) = match namespaces::probe_namespace_privilege() {
             Ok(_) => (true, None),
             Err(reason) => (false, Some(reason)),
@@ -234,9 +236,13 @@ fn handle_layer_error(
 pub(crate) struct PreparedStepSandbox {
     pub(crate) report: KernelIsolationReport,
     _step_tmp: Option<TempDir>,
+    #[cfg(target_os = "linux")]
     cgroup: Option<cgroups::CgroupV2Guard>,
+    #[cfg(target_os = "linux")]
     landlock: Option<landlock::PreparedLandlock>,
+    #[cfg(target_os = "linux")]
     seccomp: Option<seccomp::PreparedSeccomp>,
+    #[cfg(target_os = "linux")]
     namespaces: Option<namespaces::NamespacePlan>,
 }
 
@@ -245,9 +251,13 @@ impl PreparedStepSandbox {
         Self {
             report: KernelIsolationReport::default(),
             _step_tmp: None,
+            #[cfg(target_os = "linux")]
             cgroup: None,
+            #[cfg(target_os = "linux")]
             landlock: None,
+            #[cfg(target_os = "linux")]
             seccomp: None,
+            #[cfg(target_os = "linux")]
             namespaces: None,
         }
     }
@@ -264,108 +274,170 @@ impl PreparedStepSandbox {
             return Ok(Self::disabled());
         }
 
-        let mut report = KernelIsolationReport::default();
+        #[cfg(target_os = "linux")]
+        {
+            let mut report = KernelIsolationReport::default();
 
-        let cgroup = if config.enable_cgroups {
-            match cgroups::discover_delegated_cgroup_parent(config.cgroup_parent.as_deref())
-                .and_then(|(parent, controllers)| {
-                    cgroups::CgroupV2Guard::create(&parent, &controllers, step_id, resources)
-                }) {
-                Ok(guard) => {
-                    report.cgroups = LayerStatus::Enforced(guard.summary().to_string());
-                    Some(guard)
+            let cgroup = if config.enable_cgroups {
+                match cgroups::discover_delegated_cgroup_parent(config.cgroup_parent.as_deref())
+                    .and_then(|(parent, controllers)| {
+                        cgroups::CgroupV2Guard::create(&parent, &controllers, step_id, resources)
+                    }) {
+                    Ok(guard) => {
+                        report.cgroups = LayerStatus::Enforced(guard.summary().to_string());
+                        Some(guard)
+                    }
+                    Err(reason) => {
+                        report.cgroups =
+                            handle_layer_error(config.mode, "cgroups", step_id, reason)?;
+                        None
+                    }
                 }
-                Err(reason) => {
-                    report.cgroups = handle_layer_error(config.mode, "cgroups", step_id, reason)?;
-                    None
+            } else {
+                None
+            };
+
+            let namespaces = if config.enable_namespaces {
+                match namespaces::prepare_namespace_plan(config.isolate_network) {
+                    Ok(plan) => {
+                        report.namespaces = LayerStatus::Enforced(plan.summary().to_string());
+                        Some(plan)
+                    }
+                    Err(reason) => {
+                        report.namespaces =
+                            handle_layer_error(config.mode, "namespaces", step_id, reason)?;
+                        None
+                    }
                 }
+            } else {
+                None
+            };
+
+            let landlock = if config.enable_landlock {
+                let paths = landlock::build_landlock_policy_paths(
+                    workspace_root,
+                    step_tmp.as_ref().map(TempDir::path),
+                    step_env,
+                    &config.extra_ro_paths,
+                    &config.extra_rw_paths,
+                );
+                match landlock::PreparedLandlock::build(&paths) {
+                    Ok(prepared) => {
+                        report.landlock = LayerStatus::Enforced(format!("abi-v{}", prepared.abi()));
+                        Some(prepared)
+                    }
+                    Err(reason) => {
+                        report.landlock =
+                            handle_layer_error(config.mode, "landlock", step_id, reason)?;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let seccomp = if config.enable_seccomp {
+                match seccomp::PreparedSeccomp::build() {
+                    Ok(prepared) => {
+                        report.seccomp = LayerStatus::Enforced(prepared.summary().to_string());
+                        Some(prepared)
+                    }
+                    Err(reason) => {
+                        report.seccomp =
+                            handle_layer_error(config.mode, "seccomp", step_id, reason)?;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            Ok(Self {
+                report,
+                _step_tmp: step_tmp,
+                cgroup,
+                landlock,
+                seccomp,
+                namespaces,
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (workspace_root, step_env, resources);
+            let mut report = KernelIsolationReport::default();
+            if config.enable_cgroups {
+                report.cgroups = handle_layer_error(
+                    config.mode,
+                    "cgroups",
+                    step_id,
+                    "cgroups v2 unavailable on non-Linux host".into(),
+                )?;
             }
-        } else {
-            None
-        };
-
-        let namespaces = if config.enable_namespaces {
-            match namespaces::prepare_namespace_plan(config.isolate_network) {
-                Ok(plan) => {
-                    report.namespaces = LayerStatus::Enforced(plan.summary().to_string());
-                    Some(plan)
-                }
-                Err(reason) => {
-                    report.namespaces =
-                        handle_layer_error(config.mode, "namespaces", step_id, reason)?;
-                    None
-                }
+            if config.enable_namespaces {
+                report.namespaces = handle_layer_error(
+                    config.mode,
+                    "namespaces",
+                    step_id,
+                    "Linux namespaces unavailable on non-Linux host".into(),
+                )?;
             }
-        } else {
-            None
-        };
-
-        let landlock = if config.enable_landlock {
-            let paths = landlock::build_landlock_policy_paths(
-                workspace_root,
-                step_tmp.as_ref().map(TempDir::path),
-                step_env,
-                &config.extra_ro_paths,
-                &config.extra_rw_paths,
-            );
-            match landlock::PreparedLandlock::build(&paths) {
-                Ok(prepared) => {
-                    report.landlock = LayerStatus::Enforced(format!("abi-v{}", prepared.abi()));
-                    Some(prepared)
-                }
-                Err(reason) => {
-                    report.landlock = handle_layer_error(config.mode, "landlock", step_id, reason)?;
-                    None
-                }
+            if config.enable_landlock {
+                report.landlock = handle_layer_error(
+                    config.mode,
+                    "landlock",
+                    step_id,
+                    "Landlock unavailable on non-Linux host".into(),
+                )?;
             }
-        } else {
-            None
-        };
-
-        let seccomp = if config.enable_seccomp {
-            match seccomp::PreparedSeccomp::build() {
-                Ok(prepared) => {
-                    report.seccomp = LayerStatus::Enforced(prepared.summary().to_string());
-                    Some(prepared)
-                }
-                Err(reason) => {
-                    report.seccomp = handle_layer_error(config.mode, "seccomp", step_id, reason)?;
-                    None
-                }
+            if config.enable_seccomp {
+                report.seccomp = handle_layer_error(
+                    config.mode,
+                    "seccomp",
+                    step_id,
+                    "seccomp unavailable on non-Linux host".into(),
+                )?;
             }
-        } else {
-            None
-        };
-
-        Ok(Self {
-            report,
-            _step_tmp: step_tmp,
-            cgroup,
-            landlock,
-            seccomp,
-            namespaces,
-        })
+            Ok(Self {
+                report,
+                _step_tmp: step_tmp,
+            })
+        }
     }
 
     pub(crate) fn has_pre_exec_hooks(&self) -> bool {
-        self.cgroup.is_some()
-            || self.namespaces.is_some()
-            || self.landlock.is_some()
-            || self.seccomp.is_some()
+        #[cfg(target_os = "linux")]
+        {
+            self.cgroup.is_some()
+                || self.namespaces.is_some()
+                || self.landlock.is_some()
+                || self.seccomp.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     /// Applies prepared isolation layers inside the child process after `fork()`.
     ///
-    /// # Safety / Signal-Safety
-    /// Must only call async-signal-safe syscalls on pre-opened fds and pre-formatted buffers.
-    /// Zero heap allocations, zero locks, and zero logging are permitted here.
+    /// # Safety
+    /// Must only be called in a freshly forked child process before `execve`. Performs only
+    /// async-signal-safe syscalls on pre-opened fds and pre-formatted buffers without allocating
+    /// or acquiring locks.
     #[cfg(target_os = "linux")]
-    pub(crate) fn apply_in_pre_exec(&self) -> std::io::Result<()> {
+    pub(crate) unsafe fn apply_in_pre_exec(&self) -> std::io::Result<()> {
         if let Some(ref cg) = self.cgroup {
-            cg.attach_self_pre_exec()?;
+            // SAFETY: caller guarantees post-fork pre-exec context; `cg` remains owned by parent.
+            unsafe {
+                cg.attach_self_pre_exec()?;
+            }
         }
         if let Some(ref ns) = self.namespaces {
-            namespaces::apply_namespaces_pre_exec(ns)?;
+            // SAFETY: caller guarantees post-fork pre-exec context; `ns` buffers are immutable.
+            unsafe {
+                namespaces::apply_namespaces_pre_exec(ns)?;
+            }
         }
         if self.landlock.is_some() || self.seccomp.is_some() {
             // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes only scalar integer args
@@ -376,10 +448,16 @@ impl PreparedStepSandbox {
             }
         }
         if let Some(ref ll) = self.landlock {
-            ll.restrict_self_pre_exec()?;
+            // SAFETY: `PR_SET_NO_NEW_PRIVS` was just set above; `ll` stays owned by parent.
+            unsafe {
+                ll.restrict_self_pre_exec()?;
+            }
         }
         if let Some(ref sc) = self.seccomp {
-            sc.install_pre_exec()?;
+            // SAFETY: `PR_SET_NO_NEW_PRIVS` was just set above; `sc` filter stays owned by parent.
+            unsafe {
+                sc.install_pre_exec()?;
+            }
         }
         Ok(())
     }
@@ -388,6 +466,21 @@ impl PreparedStepSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn single_layer_config(layer: &str) -> KernelSandboxConfig {
+        let mut cfg = KernelSandboxConfig {
+            mode: KernelIsolationMode::BestEffort,
+            ..KernelSandboxConfig::off()
+        };
+        match layer {
+            "cgroups" => cfg.enable_cgroups = true,
+            "landlock" => cfg.enable_landlock = true,
+            "seccomp" => cfg.enable_seccomp = true,
+            "namespaces" => cfg.enable_namespaces = true,
+            _ => panic!("unknown layer {layer}"),
+        }
+        cfg
+    }
 
     #[test]
     fn kernel_isolation_mode_parses_and_formats_canonically() {
@@ -423,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_config_constructors_and_report_flags_behave_precisely() {
+    fn sandbox_config_constructors_and_report_flags_cover_every_layer() {
         let off = KernelSandboxConfig::off();
         assert!(!off.is_enabled());
         assert_eq!(off.mode, KernelIsolationMode::Off);
@@ -436,6 +529,13 @@ mod tests {
         );
         assert!(!be.isolate_network);
 
+        for layer in ["cgroups", "landlock", "seccomp", "namespaces"] {
+            assert!(
+                single_layer_config(layer).is_enabled(),
+                "single layer '{layer}' must count as enabled"
+            );
+        }
+
         let strict = KernelSandboxConfig::strict();
         assert!(strict.is_enabled());
         assert_eq!(strict.mode, KernelIsolationMode::Strict);
@@ -447,15 +547,31 @@ mod tests {
         empty_strict.enable_namespaces = false;
         assert!(!empty_strict.is_enabled());
 
-        let mut report = KernelIsolationReport::default();
-        assert!(!report.has_degraded());
-        assert!(!report.cgroups.is_enforced());
-        report.landlock = LayerStatus::Enforced("abi-v3".into());
-        assert!(report.landlock.is_enforced());
-        assert!(!report.has_degraded());
-        report.namespaces = LayerStatus::Degraded("apparmor".into());
-        assert!(report.namespaces.is_degraded());
-        assert!(report.has_degraded());
+        let base = KernelIsolationReport::default();
+        assert!(!base.has_degraded());
+        assert!(!base.cgroups.is_enforced());
+
+        for field in ["cgroups", "landlock", "seccomp", "namespaces"] {
+            let mut rep = KernelIsolationReport::default();
+            match field {
+                "cgroups" => rep.cgroups = LayerStatus::Degraded("d".into()),
+                "landlock" => rep.landlock = LayerStatus::Degraded("d".into()),
+                "seccomp" => rep.seccomp = LayerStatus::Degraded("d".into()),
+                "namespaces" => rep.namespaces = LayerStatus::Degraded("d".into()),
+                _ => unreachable!(),
+            }
+            assert!(
+                rep.has_degraded(),
+                "degraded '{field}' must set has_degraded"
+            );
+        }
+
+        let enforced = KernelIsolationReport {
+            landlock: LayerStatus::Enforced("abi-v3".into()),
+            ..KernelIsolationReport::default()
+        };
+        assert!(enforced.landlock.is_enforced());
+        assert!(!enforced.has_degraded());
 
         let err = handle_layer_error(
             KernelIsolationMode::Strict,
@@ -496,5 +612,45 @@ mod tests {
         assert!(!caps.platform.is_empty());
         #[cfg(target_os = "linux")]
         assert_eq!(caps.platform, "linux");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn has_pre_exec_hooks_detects_each_individual_linux_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let procs_file = tmp.path().join("cgroup.procs");
+        std::fs::write(&procs_file, "").unwrap();
+        let cg_guard =
+            cgroups::CgroupV2Guard::from_test_file(tmp.path().to_path_buf(), &procs_file);
+        let cg_only = PreparedStepSandbox {
+            cgroup: Some(cg_guard),
+            ..PreparedStepSandbox::disabled()
+        };
+        assert!(cg_only.has_pre_exec_hooks());
+
+        let ns_only = PreparedStepSandbox {
+            namespaces: Some(namespaces::build_namespace_plan(
+                namespaces::NamespacePrivilege::Root,
+                0,
+                0,
+                false,
+            )),
+            ..PreparedStepSandbox::disabled()
+        };
+        assert!(ns_only.has_pre_exec_hooks());
+
+        let ll_paths =
+            landlock::build_landlock_policy_paths(tmp.path(), None, &BTreeMap::new(), &[], &[]);
+        let ll_only = PreparedStepSandbox {
+            landlock: Some(landlock::PreparedLandlock::build(&ll_paths).unwrap()),
+            ..PreparedStepSandbox::disabled()
+        };
+        assert!(ll_only.has_pre_exec_hooks());
+
+        let sc_only = PreparedStepSandbox {
+            seccomp: Some(seccomp::PreparedSeccomp::build().unwrap()),
+            ..PreparedStepSandbox::disabled()
+        };
+        assert!(sc_only.has_pre_exec_hooks());
     }
 }

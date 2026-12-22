@@ -7,41 +7,34 @@ use crate::cache_layout::split_quoted_flags;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[cfg(any(target_os = "linux", test))]
-pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-#[cfg(any(target_os = "linux", test))]
+pub const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1;
 pub const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 8;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
-#[cfg(any(target_os = "linux", test))]
 pub const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 
+const ABI_V1_FS_MASK: u64 = 0x1FFF;
+const RO_DIR_MASK: u64 = 0x000D;
+const RO_FILE_MASK: u64 = 0x0005;
+const RW_DEVICE_DENY_MASK: u64 = 0x0840;
+const RW_FILE_BASE_MASK: u64 = 0x0007;
+
 #[cfg(target_os = "linux")]
-const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
 #[cfg(target_os = "linux")]
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+#[cfg(target_os = "linux")]
+const OPEN_PATH_CLOEXEC: libc::c_int = libc::O_PATH + libc::O_CLOEXEC;
 
 const RW_TOOLCHAIN_ENV_VARS: &[&str] = &[
     "CARGO_TARGET_DIR",
@@ -97,59 +90,44 @@ const SYSTEM_RO_PATHS: &[&str] = &[
 ];
 
 /// Returns the Landlock filesystem access bitmask handled for a given kernel ABI version.
-#[cfg(any(target_os = "linux", test))]
 pub fn handled_access_fs_for_abi(abi: u32) -> u64 {
-    let mut mask = LANDLOCK_ACCESS_FS_EXECUTE
-        | LANDLOCK_ACCESS_FS_WRITE_FILE
-        | LANDLOCK_ACCESS_FS_READ_FILE
-        | LANDLOCK_ACCESS_FS_READ_DIR
-        | LANDLOCK_ACCESS_FS_REMOVE_DIR
-        | LANDLOCK_ACCESS_FS_REMOVE_FILE
-        | LANDLOCK_ACCESS_FS_MAKE_CHAR
-        | LANDLOCK_ACCESS_FS_MAKE_DIR
-        | LANDLOCK_ACCESS_FS_MAKE_REG
-        | LANDLOCK_ACCESS_FS_MAKE_SOCK
-        | LANDLOCK_ACCESS_FS_MAKE_FIFO
-        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
-        | LANDLOCK_ACCESS_FS_MAKE_SYM;
+    let mut mask = ABI_V1_FS_MASK;
     if abi >= 2 {
-        mask |= LANDLOCK_ACCESS_FS_REFER;
+        mask += LANDLOCK_ACCESS_FS_REFER;
     }
     if abi >= 3 {
-        mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        mask += LANDLOCK_ACCESS_FS_TRUNCATE;
     }
     mask
 }
 
 /// Read-only access mask for directories.
-#[cfg(any(target_os = "linux", test))]
 pub fn ro_dir_access() -> u64 {
-    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+    RO_DIR_MASK
 }
 
 /// Read-only access mask for regular files.
-#[cfg(any(target_os = "linux", test))]
 pub fn ro_file_access() -> u64 {
-    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE
+    RO_FILE_MASK
 }
 
 /// Read-write access mask for directories (explicitly denies `MAKE_CHAR` and `MAKE_BLOCK`).
-#[cfg(any(target_os = "linux", test))]
 pub fn rw_dir_access(abi: u32) -> u64 {
-    let mut mask = handled_access_fs_for_abi(abi);
-    mask &= !(LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK);
-    mask
+    handled_access_fs_for_abi(abi) & !RW_DEVICE_DENY_MASK
 }
 
 /// Read-write access mask for regular files.
-#[cfg(any(target_os = "linux", test))]
 pub fn rw_file_access(abi: u32) -> u64 {
-    let mut mask =
-        LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    let mut mask = RW_FILE_BASE_MASK;
     if abi >= 3 {
-        mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        mask += LANDLOCK_ACCESS_FS_TRUNCATE;
     }
     mask
+}
+
+/// Parses the raw `landlock_create_ruleset(NULL, 0, VERSION)` return code into an ABI version.
+pub fn parse_landlock_abi_rc(rc: i64) -> Option<u32> {
+    (rc > 0).then(|| u32::try_from(rc).ok()).flatten()
 }
 
 /// Extracts `-Dmaven.repo.local=<path>` from `MAVEN_OPTS` respecting shell quotes.
@@ -262,28 +240,37 @@ struct LandlockPathBeneathAttr {
     parent_fd: libc::c_int,
 }
 
-/// Probes the kernel's supported Landlock ABI version, returning `None` if unavailable.
+/// Issues `landlock_create_ruleset(NULL, 0, VERSION)` directly.
+///
+/// # Safety
+/// Takes no dereferenced pointers and performs a read-only kernel capability query.
 #[cfg(target_os = "linux")]
-pub fn probe_landlock_abi() -> Option<u32> {
+unsafe fn syscall_landlock_abi() -> libc::c_long {
     // SAFETY: passing `(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` queries the Landlock ABI
     // version without allocating a ruleset fd or dereferencing any pointer.
-    let abi = unsafe {
+    unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             std::ptr::null::<LandlockRulesetAttr>(),
             0usize,
             LANDLOCK_CREATE_RULESET_VERSION,
         )
-    };
-    if abi > 0 {
-        u32::try_from(abi).ok()
-    } else {
-        None
     }
 }
 
+/// Probes the kernel's supported Landlock ABI version, returning `None` if unavailable.
 #[cfg(target_os = "linux")]
-fn add_path_rule(
+pub fn probe_landlock_abi() -> Option<u32> {
+    // SAFETY: read-only kernel ABI query.
+    parse_landlock_abi_rc(unsafe { syscall_landlock_abi() })
+}
+
+/// Adds a single `LANDLOCK_RULE_PATH_BENEATH` rule via raw Linux syscalls.
+///
+/// # Safety
+/// `ruleset_fd` must be a valid open Landlock ruleset descriptor owned by the caller.
+#[cfg(target_os = "linux")]
+unsafe fn syscall_add_path_rule(
     ruleset_fd: libc::c_int,
     path: &Path,
     dir_access: u64,
@@ -294,7 +281,7 @@ fn add_path_rule(
     };
     // SAFETY: `cpath` is a valid NUL-terminated path; `O_PATH | O_CLOEXEC` opens without
     // reading file data and follows symlinks so `/bin` and `/etc/resolv.conf` resolve cleanly.
-    let path_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    let path_fd = unsafe { libc::open(cpath.as_ptr(), OPEN_PATH_CLOEXEC) };
     if path_fd < 0 {
         let err = std::io::Error::last_os_error();
         if matches!(
@@ -359,6 +346,44 @@ fn add_path_rule(
     Ok(())
 }
 
+/// Creates a new `FD_CLOEXEC` Landlock ruleset descriptor handling `handled_access_fs`.
+///
+/// # Safety
+/// Returns a uniquely owned `OwnedFd` valid until closed or dropped.
+#[cfg(target_os = "linux")]
+unsafe fn syscall_create_ruleset(handled_access_fs: u64) -> Result<std::os::fd::OwnedFd, String> {
+    use std::os::fd::FromRawFd;
+
+    let attr = LandlockRulesetAttr { handled_access_fs };
+    // SAFETY: `attr` is initialized and valid for the duration of `landlock_create_ruleset`.
+    let raw_fd = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &raw const attr,
+            std::mem::size_of::<LandlockRulesetAttr>(),
+            0u32,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "landlock_create_ruleset failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let fd = libc::c_int::try_from(raw_fd)
+        .map_err(|_| "landlock ruleset fd out of range".to_string())?;
+    // SAFETY: `fd` was just returned by `landlock_create_ruleset` with no other owner.
+    let ruleset_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `fd` is valid and `F_SETFD`/`FD_CLOEXEC` takes a scalar flag argument.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(format!(
+            "set FD_CLOEXEC on landlock ruleset fd: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(ruleset_fd)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct PreparedLandlock {
     ruleset_fd: std::os::fd::OwnedFd,
@@ -368,51 +393,26 @@ pub(crate) struct PreparedLandlock {
 #[cfg(target_os = "linux")]
 impl PreparedLandlock {
     pub(crate) fn build(paths: &LandlockPolicyPaths) -> Result<Self, String> {
-        use std::os::fd::FromRawFd;
+        use std::os::fd::AsRawFd;
 
         let abi = probe_landlock_abi()
             .ok_or_else(|| "Landlock LSM is unavailable on this kernel".to_string())?;
-        let attr = LandlockRulesetAttr {
-            handled_access_fs: handled_access_fs_for_abi(abi),
-        };
-        // SAFETY: `attr` is initialized and valid for the duration of `landlock_create_ruleset`.
-        let raw_fd = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &raw const attr,
-                std::mem::size_of::<LandlockRulesetAttr>(),
-                0u32,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(format!(
-                "landlock_create_ruleset failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let fd = libc::c_int::try_from(raw_fd)
-            .map_err(|_| "landlock ruleset fd out of range".to_string())?;
-        // SAFETY: `fd` was just returned by `landlock_create_ruleset` with no other owner.
-        let ruleset_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        // Ensure ruleset fd never leaks into exec'd step processes.
-        // SAFETY: `fd` is valid and `F_SETFD`/`FD_CLOEXEC` takes a scalar flag argument.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(format!(
-                "set FD_CLOEXEC on landlock ruleset fd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        // SAFETY: returns a uniquely owned Landlock ruleset descriptor.
+        let ruleset_fd = unsafe { syscall_create_ruleset(handled_access_fs_for_abi(abi)) }?;
+        let fd = ruleset_fd.as_raw_fd();
 
         let rw_dir = rw_dir_access(abi);
         let rw_file = rw_file_access(abi);
         for p in &paths.rw_paths {
-            add_path_rule(fd, p, rw_dir, rw_file)?;
+            // SAFETY: `fd` is valid and owned by `ruleset_fd` for the duration of this loop.
+            unsafe { syscall_add_path_rule(fd, p, rw_dir, rw_file) }?;
         }
 
         let ro_dir = ro_dir_access();
         let ro_file = ro_file_access();
         for p in &paths.ro_paths {
-            add_path_rule(fd, p, ro_dir, ro_file)?;
+            // SAFETY: `fd` is valid and owned by `ruleset_fd` for the duration of this loop.
+            unsafe { syscall_add_path_rule(fd, p, ro_dir, ro_file) }?;
         }
 
         Ok(Self { ruleset_fd, abi })
@@ -422,7 +422,12 @@ impl PreparedLandlock {
         self.abi
     }
 
-    pub(crate) fn restrict_self_pre_exec(&self) -> std::io::Result<()> {
+    /// Applies the prepared Landlock ruleset to the calling forked child process.
+    ///
+    /// # Safety
+    /// Must only be called in a freshly forked child process after `PR_SET_NO_NEW_PRIVS` and
+    /// before `execve`.
+    pub(crate) unsafe fn restrict_self_pre_exec(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
         let fd = self.ruleset_fd.as_raw_fd();
@@ -438,45 +443,63 @@ impl PreparedLandlock {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) struct PreparedLandlock;
-
-#[cfg(not(target_os = "linux"))]
-impl PreparedLandlock {
-    pub(crate) fn build(_paths: &LandlockPolicyPaths) -> Result<Self, String> {
-        Err("Landlock unavailable on non-Linux host".into())
-    }
-
-    pub(crate) fn abi(&self) -> u32 {
-        0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn landlock_abi_masks_and_rw_policy_exclude_device_creation() {
-        let v1 = handled_access_fs_for_abi(1);
-        let v2 = handled_access_fs_for_abi(2);
-        let v3 = handled_access_fs_for_abi(3);
-        assert_eq!(v1 & LANDLOCK_ACCESS_FS_REFER, 0);
-        assert_eq!(v1 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
-        assert_ne!(v2 & LANDLOCK_ACCESS_FS_REFER, 0);
-        assert_eq!(v2 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
-        assert_ne!(v3 & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+    fn landlock_abi_masks_and_rw_policy_match_exact_bits() {
+        assert_eq!(handled_access_fs_for_abi(1), 0x1FFF);
+        assert_eq!(handled_access_fs_for_abi(2), 0x3FFF);
+        assert_eq!(handled_access_fs_for_abi(3), 0x7FFF);
 
-        let rw_dir = rw_dir_access(3);
-        assert_eq!(rw_dir & LANDLOCK_ACCESS_FS_MAKE_CHAR, 0);
-        assert_eq!(rw_dir & LANDLOCK_ACCESS_FS_MAKE_BLOCK, 0);
-        assert_ne!(rw_dir & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
-        assert_ne!(rw_dir & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_eq!(ro_dir_access(), 0x000D);
+        assert_eq!(ro_file_access(), 0x0005);
+        assert_eq!(rw_dir_access(3), 0x77BF);
+        assert_eq!(rw_file_access(2), 0x0007);
+        assert_eq!(rw_file_access(3), 0x4007);
 
-        assert_eq!(ro_file_access() & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
-        assert_eq!(ro_dir_access() & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
-        assert_eq!(rw_file_access(2) & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
-        assert_ne!(rw_file_access(3) & LANDLOCK_ACCESS_FS_TRUNCATE, 0);
+        assert_eq!(
+            ABI_V1_FS_MASK,
+            LANDLOCK_ACCESS_FS_EXECUTE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+                | LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_READ_DIR
+                | LANDLOCK_ACCESS_FS_REMOVE_DIR
+                | LANDLOCK_ACCESS_FS_REMOVE_FILE
+                | LANDLOCK_ACCESS_FS_MAKE_CHAR
+                | LANDLOCK_ACCESS_FS_MAKE_DIR
+                | LANDLOCK_ACCESS_FS_MAKE_REG
+                | LANDLOCK_ACCESS_FS_MAKE_SOCK
+                | LANDLOCK_ACCESS_FS_MAKE_FIFO
+                | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+                | LANDLOCK_ACCESS_FS_MAKE_SYM
+        );
+        assert_eq!(
+            RO_DIR_MASK,
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+        );
+        assert_eq!(
+            RO_FILE_MASK,
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE
+        );
+        assert_eq!(
+            RW_DEVICE_DENY_MASK,
+            LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+        );
+        assert_eq!(
+            RW_FILE_BASE_MASK,
+            LANDLOCK_ACCESS_FS_EXECUTE
+                | LANDLOCK_ACCESS_FS_READ_FILE
+                | LANDLOCK_ACCESS_FS_WRITE_FILE
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(OPEN_PATH_CLOEXEC, libc::O_PATH | libc::O_CLOEXEC);
+
+        assert_eq!(parse_landlock_abi_rc(-1), None);
+        assert_eq!(parse_landlock_abi_rc(0), None);
+        assert_eq!(parse_landlock_abi_rc(1), Some(1));
+        assert_eq!(parse_landlock_abi_rc(5), Some(5));
     }
 
     #[test]
@@ -487,21 +510,53 @@ mod tests {
         let fake_home = tmp.path().join("home");
         let cargo_dir = fake_home.join(".cargo");
         let rustup_dir = fake_home.join(".rustup");
+        let explicit_cargo = tmp.path().join("explicit-cargo");
+        let explicit_rustup = tmp.path().join("explicit-rustup");
+        let target_dir = tmp.path().join("target-cache");
         let m2_dir = tmp.path().join("m2 repo");
         let diff_file = tmp.path().join("changes.diff");
         let bin_dir = tmp.path().join("custom-bin");
-        for d in [&ws, &step_tmp, &cargo_dir, &rustup_dir, &m2_dir, &bin_dir] {
+        let missing_bin = tmp.path().join("does-not-exist");
+        for d in [
+            &ws,
+            &step_tmp,
+            &cargo_dir,
+            &rustup_dir,
+            &explicit_cargo,
+            &explicit_rustup,
+            &target_dir,
+            &m2_dir,
+            &bin_dir,
+        ] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(&diff_file, "diff").unwrap();
 
+        let mut unique = Vec::new();
+        push_unique_path(&mut unique, PathBuf::new());
+        push_unique_path(&mut unique, ws.clone());
+        push_unique_path(&mut unique, ws.clone());
+        push_unique_path(&mut unique, step_tmp.clone());
+        assert_eq!(unique, vec![ws.clone(), step_tmp.clone()]);
+
+        // Fallback to $HOME/.cargo and $HOME/.rustup when explicit vars are blank.
         let mut env = BTreeMap::new();
         env.insert("HOME".into(), fake_home.to_string_lossy().into_owned());
+        env.insert(
+            "CARGO_TARGET_DIR".into(),
+            target_dir.to_string_lossy().into_owned(),
+        );
+        env.insert("GOCACHE".into(), "   ".into());
+        env.insert("CARGO_HOME".into(), "   ".into());
+        env.insert("RUSTUP_HOME".into(), "   ".into());
         env.insert(
             "MAVEN_OPTS".into(),
             format!("-Xmx1g \"-Dmaven.repo.local={}\"", m2_dir.display()),
         );
-        env.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+        env.insert(
+            "PATH".into(),
+            format!("{}:{}", bin_dir.display(), missing_bin.display()),
+        );
         env.insert(
             crate::STEP_DIFF_ENV_VAR.into(),
             diff_file.to_string_lossy().into_owned(),
@@ -516,14 +571,17 @@ mod tests {
         );
         assert!(policy.rw_paths.contains(&ws));
         assert!(policy.rw_paths.contains(&step_tmp));
+        assert!(policy.rw_paths.contains(&target_dir));
         assert!(policy.rw_paths.contains(&cargo_dir));
         assert!(policy.rw_paths.contains(&m2_dir));
         assert!(policy.rw_paths.contains(&PathBuf::from("/extra/rw")));
         assert!(policy.rw_paths.contains(&PathBuf::from("/dev/null")));
+        assert!(!policy.rw_paths.contains(&PathBuf::from("   ")));
         assert!(!policy.rw_paths.contains(&fake_home));
 
         assert!(policy.ro_paths.contains(&rustup_dir));
         assert!(policy.ro_paths.contains(&bin_dir));
+        assert!(!policy.ro_paths.contains(&missing_bin));
         assert!(policy.ro_paths.contains(&diff_file));
         assert!(policy.ro_paths.contains(&PathBuf::from("/extra/ro")));
         assert!(!policy.ro_paths.contains(&fake_home));
@@ -531,10 +589,38 @@ mod tests {
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/ssh")));
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/kubernetes")));
 
+        // Explicit CARGO_HOME / RUSTUP_HOME override $HOME fallback; whitespace diff ignored.
+        env.insert(
+            "CARGO_HOME".into(),
+            explicit_cargo.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "RUSTUP_HOME".into(),
+            explicit_rustup.to_string_lossy().into_owned(),
+        );
+        env.insert(crate::STEP_DIFF_ENV_VAR.into(), "  ".into());
+        let explicit_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+        assert!(explicit_policy.rw_paths.contains(&explicit_cargo));
+        assert!(!explicit_policy.rw_paths.contains(&cargo_dir));
+        assert!(explicit_policy.ro_paths.contains(&explicit_rustup));
+        assert!(!explicit_policy.ro_paths.contains(&rustup_dir));
+        assert!(!explicit_policy.ro_paths.contains(&PathBuf::from("  ")));
+
         assert_eq!(
             extract_maven_repo_local("-Xmx512m -Dmaven.repo.local=/opt/m2"),
             Some(PathBuf::from("/opt/m2"))
         );
         assert_eq!(extract_maven_repo_local("-Xmx512m"), None);
+
+        #[cfg(target_os = "linux")]
+        {
+            let abi = probe_landlock_abi().expect("Landlock ABI on Linux 5.13+");
+            // SAFETY: read-only kernel ABI query.
+            let direct_abi = parse_landlock_abi_rc(unsafe { syscall_landlock_abi() }).unwrap();
+            assert_eq!(abi, direct_abi);
+            assert!(abi >= 1);
+            let built = PreparedLandlock::build(&policy).unwrap();
+            assert_eq!(built.abi(), abi);
+        }
     }
 }

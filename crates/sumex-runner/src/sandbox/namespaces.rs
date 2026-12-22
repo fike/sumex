@@ -3,6 +3,13 @@
 //! Linux namespace isolation (mount, UTS, IPC, optional network, and unprivileged userns
 //! when permitted by host policy) with a one-time pre-fork capability probe.
 
+const CLONE_FLAG_NEWNS: i32 = 0x0002_0000;
+const CLONE_FLAG_NEWUTS: i32 = 0x0400_0000;
+const CLONE_FLAG_NEWIPC: i32 = 0x0800_0000;
+const CLONE_FLAG_NEWUSER: i32 = 0x1000_0000;
+const CLONE_FLAG_NEWNET: i32 = 0x4000_0000;
+const BASE_UNSHARE_FLAGS: i32 = CLONE_FLAG_NEWNS + CLONE_FLAG_NEWUTS + CLONE_FLAG_NEWIPC;
+
 /// Formats a single-entry `/proc/self/{uid,gid}_map` identity mapping (`<id> <id> 1\n`).
 pub fn format_single_id_map(id: u32) -> String {
     format!("{id} {id} 1\n")
@@ -18,45 +25,102 @@ pub fn parse_sysctl_bool(raw: &str) -> Option<bool> {
 }
 
 /// Computes `unshare(2)` clone flags for mount/UTS/IPC and optional user/network namespaces.
-#[cfg(target_os = "linux")]
-pub fn compute_unshare_flags(needs_userns: bool, isolate_network: bool) -> libc::c_int {
-    let mut flags = libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
-    if needs_userns {
-        flags |= libc::CLONE_NEWUSER;
-    }
-    if isolate_network {
-        flags |= libc::CLONE_NEWNET;
-    }
-    flags
-}
-
-/// Non-Linux helper mirror for cross-platform unit tests.
-#[cfg(not(target_os = "linux"))]
 pub fn compute_unshare_flags(needs_userns: bool, isolate_network: bool) -> i32 {
-    const NEWNS: i32 = 0x0002_0000;
-    const NEWUTS: i32 = 0x0400_0000;
-    const NEWIPC: i32 = 0x0800_0000;
-    const NEWUSER: i32 = 0x1000_0000;
-    const NEWNET: i32 = 0x4000_0000;
-    let mut flags = NEWNS | NEWUTS | NEWIPC;
+    let mut flags = BASE_UNSHARE_FLAGS;
     if needs_userns {
-        flags |= NEWUSER;
+        flags += CLONE_FLAG_NEWUSER;
     }
     if isolate_network {
-        flags |= NEWNET;
+        flags += CLONE_FLAG_NEWNET;
     }
     flags
 }
 
-#[cfg(target_os = "linux")]
+/// Privilege level determined before calling `unshare(2)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NamespacePrivilege {
     Root,
     UnprivilegedUserns,
 }
 
+/// Evaluates EUID and sysctl flags before running the one-time userns fork probe.
+/// Returns `Ok(Some(Root))` when EUID is 0, `Ok(None)` when unprivileged userns probing should run,
+/// or `Err(reason)` when sysctl policy forbids unprivileged user namespaces.
+pub(crate) fn classify_namespace_sysctls(
+    euid: u32,
+    userns_clone: Option<&str>,
+    apparmor_restrict: Option<&str>,
+) -> Result<Option<NamespacePrivilege>, String> {
+    if euid == 0 {
+        return Ok(Some(NamespacePrivilege::Root));
+    }
+    if let Some(raw) = userns_clone
+        && parse_sysctl_bool(raw) == Some(false)
+    {
+        return Err("unprivileged user namespaces disabled (unprivileged_userns_clone=0)".into());
+    }
+    if let Some(raw) = apparmor_restrict
+        && parse_sysctl_bool(raw) == Some(true)
+    {
+        return Err(
+            "unprivileged user namespaces restricted by AppArmor (apparmor_restrict_unprivileged_userns=1)".into(),
+        );
+    }
+    Ok(None)
+}
+
+/// Pre-allocated namespace isolation plan applied after `fork()`.
+pub(crate) struct NamespacePlan {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    flags: i32,
+    needs_userns: bool,
+    isolate_network: bool,
+    uid_map_bytes: Vec<u8>,
+    gid_map_bytes: Vec<u8>,
+    summary: String,
+}
+
+impl NamespacePlan {
+    pub(crate) fn summary(&self) -> &str {
+        &self.summary
+    }
+}
+
+/// Constructs a `NamespacePlan` from already-probed privilege and IDs.
+pub(crate) fn build_namespace_plan(
+    privilege: NamespacePrivilege,
+    uid: u32,
+    gid: u32,
+    isolate_network: bool,
+) -> NamespacePlan {
+    let needs_userns = privilege == NamespacePrivilege::UnprivilegedUserns;
+    let flags = compute_unshare_flags(needs_userns, isolate_network);
+    let mut parts = Vec::new();
+    if needs_userns {
+        parts.push("user");
+    }
+    parts.push("mnt");
+    parts.push("uts");
+    parts.push("ipc");
+    if isolate_network {
+        parts.push("net");
+    }
+    NamespacePlan {
+        flags,
+        needs_userns,
+        isolate_network,
+        uid_map_bytes: format_single_id_map(uid).into_bytes(),
+        gid_map_bytes: format_single_id_map(gid).into_bytes(),
+        summary: parts.join("+"),
+    }
+}
+
+/// Writes `bytes` to a `/proc/self/*` control file using async-signal-safe syscalls.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated path and `bytes` must remain readable for the syscall.
 #[cfg(target_os = "linux")]
-fn write_proc_bytes(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
+unsafe fn write_proc_bytes(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
     // SAFETY: `path` is a valid static NUL-terminated `/proc/self/*` path.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
     if fd < 0 {
@@ -75,13 +139,16 @@ fn write_proc_bytes(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Performs a one-time forked child probe to verify `unshare(CLONE_NEWUSER)` + `uid_map`.
+///
+/// # Safety
+/// The forked child runs only async-signal-safe syscalls and exits immediately via `_exit`.
 #[cfg(target_os = "linux")]
-fn probe_userns_via_fork() -> Result<(), String> {
+unsafe fn probe_userns_via_fork() -> Result<(), String> {
     // SAFETY: `geteuid()` is always safe and returns the caller's effective UID.
     let uid = unsafe { libc::geteuid() };
     let uid_map = format_single_id_map(uid);
-    // SAFETY: `fork()` creates a minimal single-threaded probe child that performs only
-    // async-signal-safe syscalls and exits immediately via `_exit`.
+    // SAFETY: `fork()` creates a minimal child that calls only async-signal-safe syscalls.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!(
@@ -120,8 +187,7 @@ fn probe_userns_via_fork() -> Result<(), String> {
     if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
         Ok(())
     } else if libc::WIFEXITED(status) {
-        let code = libc::WEXITSTATUS(status);
-        let detail = match code {
+        let detail = match libc::WEXITSTATUS(status) {
             10 => "unshare(CLONE_NEWUSER) denied",
             11 => "write /proc/self/setgroups denied",
             12 => "write /proc/self/uid_map denied",
@@ -140,74 +206,40 @@ pub(crate) fn probe_namespace_privilege() -> Result<NamespacePrivilege, String> 
     CACHED
         .get_or_init(|| {
             // SAFETY: `geteuid()` takes no pointers and cannot fail.
-            if unsafe { libc::geteuid() } == 0 {
-                return Ok(NamespacePrivilege::Root);
-            }
-            if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
-                && parse_sysctl_bool(&raw) == Some(false)
-            {
-                return Err("unprivileged user namespaces disabled (unprivileged_userns_clone=0)".into());
-            }
-            if let Ok(raw) =
+            let euid = unsafe { libc::geteuid() };
+            let userns_clone =
+                std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone").ok();
+            let apparmor_restrict =
                 std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-                && parse_sysctl_bool(&raw) == Some(true)
-            {
-                return Err(
-                    "unprivileged user namespaces restricted by AppArmor (apparmor_restrict_unprivileged_userns=1)".into(),
-                );
+                    .ok();
+            if let Some(priv_level) = classify_namespace_sysctls(
+                euid,
+                userns_clone.as_deref(),
+                apparmor_restrict.as_deref(),
+            )? {
+                return Ok(priv_level);
             }
-            probe_userns_via_fork()?;
+            // SAFETY: forked probe performs only async-signal-safe syscalls and calls `_exit`.
+            unsafe { probe_userns_via_fork()? };
             Ok(NamespacePrivilege::UnprivilegedUserns)
         })
         .clone()
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) struct NamespacePlan {
-    flags: libc::c_int,
-    needs_userns: bool,
-    isolate_network: bool,
-    uid_map_bytes: Vec<u8>,
-    gid_map_bytes: Vec<u8>,
-    summary: String,
-}
-
-#[cfg(target_os = "linux")]
-impl NamespacePlan {
-    pub(crate) fn summary(&self) -> &str {
-        &self.summary
-    }
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn prepare_namespace_plan(isolate_network: bool) -> Result<NamespacePlan, String> {
     let privilege = probe_namespace_privilege()?;
-    let needs_userns = privilege == NamespacePrivilege::UnprivilegedUserns;
     // SAFETY: `geteuid()` and `getegid()` take no pointers and cannot fail.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let flags = compute_unshare_flags(needs_userns, isolate_network);
-    let mut parts = Vec::new();
-    if needs_userns {
-        parts.push("user");
-    }
-    parts.push("mnt");
-    parts.push("uts");
-    parts.push("ipc");
-    if isolate_network {
-        parts.push("net");
-    }
-    Ok(NamespacePlan {
-        flags,
-        needs_userns,
-        isolate_network,
-        uid_map_bytes: format_single_id_map(uid).into_bytes(),
-        gid_map_bytes: format_single_id_map(gid).into_bytes(),
-        summary: parts.join("+"),
-    })
+    Ok(build_namespace_plan(privilege, uid, gid, isolate_network))
 }
 
+/// Brings up `lo` inside a freshly unshared network namespace.
+///
+/// # Safety
+/// Must only be called in a freshly forked child process after `unshare(CLONE_NEWNET)`.
 #[cfg(target_os = "linux")]
-fn bring_up_loopback() -> std::io::Result<()> {
+unsafe fn bring_up_loopback() -> std::io::Result<()> {
     // SAFETY: opens an AF_INET datagram socket solely for loopback flag ioctls and closes it.
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if sock < 0 {
@@ -245,16 +277,23 @@ fn bring_up_loopback() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Applies the prepared namespace plan inside a freshly forked child process.
+///
+/// # Safety
+/// Must only be called in a freshly forked child process before `execve`.
 #[cfg(target_os = "linux")]
-pub(crate) fn apply_namespaces_pre_exec(plan: &NamespacePlan) -> std::io::Result<()> {
+pub(crate) unsafe fn apply_namespaces_pre_exec(plan: &NamespacePlan) -> std::io::Result<()> {
     // SAFETY: `plan.flags` contains only pre-validated `CLONE_NEW*` flags.
     if unsafe { libc::unshare(plan.flags) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     if plan.needs_userns {
-        write_proc_bytes(c"/proc/self/setgroups", b"deny")?;
-        write_proc_bytes(c"/proc/self/uid_map", &plan.uid_map_bytes)?;
-        write_proc_bytes(c"/proc/self/gid_map", &plan.gid_map_bytes)?;
+        // SAFETY: static/pre-allocated buffers written inside freshly unshared userns.
+        unsafe {
+            write_proc_bytes(c"/proc/self/setgroups", b"deny")?;
+            write_proc_bytes(c"/proc/self/uid_map", &plan.uid_map_bytes)?;
+            write_proc_bytes(c"/proc/self/gid_map", &plan.gid_map_bytes)?;
+        }
     }
     // SAFETY: remounts `/` privately inside the child's new mount namespace so mounts cannot
     // propagate back to the host namespace.
@@ -271,24 +310,12 @@ pub(crate) fn apply_namespaces_pre_exec(plan: &NamespacePlan) -> std::io::Result
         return Err(std::io::Error::last_os_error());
     }
     if plan.isolate_network {
-        bring_up_loopback()?;
+        // SAFETY: called immediately after `unshare(CLONE_NEWNET)`.
+        unsafe {
+            bring_up_loopback()?;
+        }
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) struct NamespacePlan;
-
-#[cfg(not(target_os = "linux"))]
-impl NamespacePlan {
-    pub(crate) fn summary(&self) -> &str {
-        "unavailable"
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn prepare_namespace_plan(_isolate_network: bool) -> Result<NamespacePlan, String> {
-    Err("Linux namespaces unavailable on non-Linux host".into())
 }
 
 #[cfg(test)]
@@ -296,7 +323,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_id_maps_parses_sysctls_and_computes_unshare_flags() {
+    fn formats_id_maps_sysctls_unshare_flags_and_plans() {
         assert_eq!(format_single_id_map(1000), "1000 1000 1\n");
         assert_eq!(format_single_id_map(0), "0 0 1\n");
 
@@ -304,18 +331,59 @@ mod tests {
         assert_eq!(parse_sysctl_bool("1\n"), Some(true));
         assert_eq!(parse_sysctl_bool("2"), None);
 
-        #[cfg(target_os = "linux")]
-        {
-            let base = compute_unshare_flags(false, false);
-            assert_ne!(base & libc::CLONE_NEWNS, 0);
-            assert_ne!(base & libc::CLONE_NEWUTS, 0);
-            assert_ne!(base & libc::CLONE_NEWIPC, 0);
-            assert_eq!(base & libc::CLONE_NEWUSER, 0);
-            assert_eq!(base & libc::CLONE_NEWNET, 0);
+        assert_eq!(
+            BASE_UNSHARE_FLAGS,
+            CLONE_FLAG_NEWNS | CLONE_FLAG_NEWUTS | CLONE_FLAG_NEWIPC
+        );
+        let base = compute_unshare_flags(false, false);
+        assert_eq!(base, BASE_UNSHARE_FLAGS);
+        assert_eq!(
+            compute_unshare_flags(true, false),
+            BASE_UNSHARE_FLAGS + CLONE_FLAG_NEWUSER
+        );
+        assert_eq!(
+            compute_unshare_flags(false, true),
+            BASE_UNSHARE_FLAGS + CLONE_FLAG_NEWNET
+        );
+        assert_eq!(
+            compute_unshare_flags(true, true),
+            BASE_UNSHARE_FLAGS + CLONE_FLAG_NEWUSER + CLONE_FLAG_NEWNET
+        );
 
-            let full = compute_unshare_flags(true, true);
-            assert_ne!(full & libc::CLONE_NEWUSER, 0);
-            assert_ne!(full & libc::CLONE_NEWNET, 0);
-        }
+        assert_eq!(
+            classify_namespace_sysctls(0, Some("0"), Some("1")).unwrap(),
+            Some(NamespacePrivilege::Root)
+        );
+        assert!(classify_namespace_sysctls(1000, Some("0"), Some("0")).is_err());
+        assert!(classify_namespace_sysctls(1000, Some("1"), Some("1")).is_err());
+        assert_eq!(
+            classify_namespace_sysctls(1000, Some("1"), Some("0")).unwrap(),
+            None
+        );
+        assert_eq!(classify_namespace_sysctls(1000, None, None).unwrap(), None);
+
+        let root_no_net = build_namespace_plan(NamespacePrivilege::Root, 0, 0, false);
+        assert_eq!(root_no_net.summary(), "mnt+uts+ipc");
+        assert!(!root_no_net.needs_userns);
+        assert!(!root_no_net.isolate_network);
+        assert_eq!(root_no_net.flags, BASE_UNSHARE_FLAGS);
+        assert_eq!(root_no_net.uid_map_bytes, b"0 0 1\n");
+        assert_eq!(root_no_net.gid_map_bytes, b"0 0 1\n");
+
+        let root_net = build_namespace_plan(NamespacePrivilege::Root, 0, 0, true);
+        assert_eq!(root_net.summary(), "mnt+uts+ipc+net");
+        assert!(root_net.isolate_network);
+        assert_eq!(root_net.flags, BASE_UNSHARE_FLAGS + CLONE_FLAG_NEWNET);
+
+        let user_net =
+            build_namespace_plan(NamespacePrivilege::UnprivilegedUserns, 1000, 1001, true);
+        assert_eq!(user_net.summary(), "user+mnt+uts+ipc+net");
+        assert!(user_net.needs_userns);
+        assert_eq!(
+            user_net.flags,
+            BASE_UNSHARE_FLAGS + CLONE_FLAG_NEWUSER + CLONE_FLAG_NEWNET
+        );
+        assert_eq!(user_net.uid_map_bytes, b"1000 1000 1\n");
+        assert_eq!(user_net.gid_map_bytes, b"1001 1001 1\n");
     }
 }

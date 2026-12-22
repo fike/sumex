@@ -53,23 +53,11 @@ fn resolve_kernel_sandbox_config(
     cfg
 }
 
-fn log_kernel_sandbox_capabilities(cfg: &KernelSandboxConfig) {
-    if !cfg.is_enabled() {
-        return;
-    }
-    let caps = probe_kernel_capabilities(cfg.cgroup_parent.as_deref());
-    info!(
-        mode = cfg.mode.as_str(),
-        platform = caps.platform,
-        cgroup_v2_dir = ?caps.cgroup_v2_dir,
-        cgroup_controllers = ?caps.cgroup_controllers,
-        landlock_abi = ?caps.landlock_abi,
-        seccomp_available = caps.seccomp_available,
-        userns_available = caps.userns_available,
-        userns_reason = ?caps.userns_reason,
-        isolate_network = cfg.isolate_network,
-        "configured Linux kernel isolation for worker runner"
-    );
+fn kernel_sandbox_startup_capabilities(
+    cfg: &KernelSandboxConfig,
+) -> Option<sumex_runner::KernelCapabilities> {
+    cfg.is_enabled()
+        .then(|| probe_kernel_capabilities(cfg.cgroup_parent.as_deref()))
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -1056,12 +1044,21 @@ async fn run_worker_with_shutdown(
                 args.sandbox_isolate_network,
                 args.sandbox_cgroup_parent.clone(),
             );
-            log_kernel_sandbox_capabilities(&sandbox_cfg);
-            if extra_env.is_empty() && !sandbox_cfg.is_enabled() {
-                Arc::new(LocalIsolatedRunner)
-            } else {
-                Arc::new(LocalIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg))
+            if let Some(caps) = kernel_sandbox_startup_capabilities(&sandbox_cfg) {
+                info!(
+                    mode = sandbox_cfg.mode.as_str(),
+                    platform = caps.platform,
+                    cgroup_v2_dir = ?caps.cgroup_v2_dir,
+                    cgroup_controllers = ?caps.cgroup_controllers,
+                    landlock_abi = ?caps.landlock_abi,
+                    seccomp_available = caps.seccomp_available,
+                    userns_available = caps.userns_available,
+                    userns_reason = ?caps.userns_reason,
+                    isolate_network = sandbox_cfg.isolate_network,
+                    "configured Linux kernel isolation for worker local runner"
+                );
             }
+            Arc::new(LocalIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg))
         }
         WorkerRunnerBackend::Overlay => {
             let sandbox_cfg = resolve_kernel_sandbox_config(
@@ -1070,7 +1067,20 @@ async fn run_worker_with_shutdown(
                 args.sandbox_isolate_network,
                 args.sandbox_cgroup_parent.clone(),
             );
-            log_kernel_sandbox_capabilities(&sandbox_cfg);
+            if let Some(caps) = kernel_sandbox_startup_capabilities(&sandbox_cfg) {
+                info!(
+                    mode = sandbox_cfg.mode.as_str(),
+                    platform = caps.platform,
+                    cgroup_v2_dir = ?caps.cgroup_v2_dir,
+                    cgroup_controllers = ?caps.cgroup_controllers,
+                    landlock_abi = ?caps.landlock_abi,
+                    seccomp_available = caps.seccomp_available,
+                    userns_available = caps.userns_available,
+                    userns_reason = ?caps.userns_reason,
+                    isolate_network = sandbox_cfg.isolate_network,
+                    "configured Linux kernel isolation for worker overlay runner"
+                );
+            }
             Arc::new(OverlayIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg))
         }
         WorkerRunnerBackend::Firecracker => {
@@ -2118,5 +2128,7 @@ mod tests {
             None,
         );
         assert_eq!(forced_be.mode, KernelIsolationMode::BestEffort);
+        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::off()).is_none());
+        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::best_effort()).is_some());
     }
 }
