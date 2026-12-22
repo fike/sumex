@@ -312,6 +312,7 @@ spec:
           image: ghcr.io/fike/sumex-worker:v0.2.0
           args:
             - "--listen-addr=0.0.0.0:50052"
+            - "--allowed-control-plane-url=http://sumex-control-plane.sumex-system.svc.cluster.local:50051"
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
             - "--max-slots=1"

@@ -8845,4 +8845,139 @@ mod issue_112_k8s_token_tests {
 
         worker_srv.abort();
     }
+
+    #[tokio::test]
+    async fn wave_a2_worker_auth_host_allowlist_and_ssrf_fail_closed() {
+        use pb::worker_registry_service_server::WorkerRegistryService;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // 1. Host, suffix, IPv4 CIDR, and IPv6 CIDR matching.
+        let allowed = vec![
+            "worker-1.internal".to_string(),
+            ".svc.cluster.local".to_string(),
+            "10.0.0.0/8".to_string(),
+            "fd00::/8".to_string(),
+            "   ".to_string(),
+        ];
+        assert!(registry::worker_endpoint_host_allowed(
+            "http://anything.example:50052",
+            &[]
+        ));
+        assert!(registry::worker_endpoint_host_allowed(
+            "http://WORKER-1.internal:50052",
+            &allowed
+        ));
+        assert!(registry::worker_endpoint_host_allowed(
+            "http://w0.sumex.svc.cluster.local:50052",
+            &allowed
+        ));
+        assert!(!registry::worker_endpoint_host_allowed(
+            "http://.svc.cluster.local:50052",
+            &allowed
+        ));
+        assert!(registry::worker_endpoint_host_allowed(
+            "http://10.42.1.5:50052",
+            &allowed
+        ));
+        assert!(!registry::worker_endpoint_host_allowed(
+            "http://192.168.1.5:50052",
+            &allowed
+        ));
+        assert!(registry::worker_endpoint_host_allowed(
+            "http://[fd12:3456::1]:50052",
+            &allowed
+        ));
+        assert!(!registry::worker_endpoint_host_allowed(
+            "http://[fe80::1]:50052",
+            &allowed
+        ));
+        assert!(!registry::worker_endpoint_host_allowed(
+            "http://evil.example:50052",
+            &allowed
+        ));
+        assert!(!registry::worker_endpoint_host_allowed(
+            "not-a-url",
+            &allowed
+        ));
+        assert!(registry::worker_endpoint_host_allowed(
+            "http://192.0.2.1:50052",
+            &["0.0.0.0/0".into()]
+        ));
+        assert!(registry::worker_endpoint_host_allowed(
+            "http://[2001:db8::1]:50052",
+            &["::/0".into()]
+        ));
+
+        // 2. Dedicated worker token rejects client token; disallowed host returns PermissionDenied.
+        let worker_tok = format!("wk_{}", "w".repeat(24));
+        let client_tok = format!("cl_{}", "c".repeat(24));
+        let svc = WorkerRegistryGrpcService::new(reg)
+            .with_auth_token(Some(worker_tok.clone()))
+            .with_allowed_worker_hosts(vec!["10.0.0.0/8".into()]);
+
+        let make_reg_req = |tok: &str, ep: &str| {
+            let mut r = Request::new(pb::RegisterWorkerRequest {
+                worker_id: "w-1".into(),
+                endpoint: ep.into(),
+                pool: "warm".into(),
+                backend: "local".into(),
+                max_slots: 1,
+                capacity_vcpus: 1,
+                capacity_memory_mb: 512,
+                boot_nonce: String::new(),
+            });
+            r.metadata_mut()
+                .insert("authorization", format!("Bearer {tok}").parse().unwrap());
+            r
+        };
+        assert_eq!(
+            svc.register_worker(make_reg_req(&client_tok, "http://10.0.0.2:50052"))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            svc.register_worker(make_reg_req(&worker_tok, "http://192.168.1.2:50052"))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert!(
+            svc.register_worker(make_reg_req(&worker_tok, "http://10.0.0.2:50052"))
+                .await
+                .unwrap()
+                .into_inner()
+                .accepted
+        );
+
+        // 3. Worker SSRF fail-closed when allowlist is empty.
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        let node_dev = WorkerNodeServiceImpl::new(
+            "w-dev".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1.clone(),
+            1,
+        );
+        let err_ssrf = node_dev
+            .get_registry_client("http://169.254.169.254:80")
+            .await
+            .unwrap_err();
+        assert_eq!(err_ssrf.code(), tonic::Code::PermissionDenied);
+        assert!(err_ssrf.message().contains("loopback"));
+
+        let node_strict =
+            WorkerNodeServiceImpl::new("w-strict".into(), Arc::new(LocalIsolatedRunner), l1, 1)
+                .with_require_allowed_control_plane(true);
+        let err_strict = node_strict
+            .get_registry_client("http://127.0.0.1:50051")
+            .await
+            .unwrap_err();
+        assert_eq!(err_strict.code(), tonic::Code::PermissionDenied);
+        assert!(err_strict.message().contains("--allowed-control-plane-url"));
+    }
 }

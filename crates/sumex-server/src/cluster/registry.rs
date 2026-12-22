@@ -1187,11 +1187,86 @@ impl Drop for QueueWaiterGuard<'_> {
         self.registry.slot_notify.notify_waiters();
     }
 }
+fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((addr_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Ok(net_ip), Ok(prefix)) = (
+        addr_str.parse::<std::net::IpAddr>(),
+        prefix_str.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (std::net::IpAddr::V4(v4), std::net::IpAddr::V4(net)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(v4) & mask) == (u32::from(net) & mask)
+        }
+        (std::net::IpAddr::V6(v6), std::net::IpAddr::V6(net)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(v6) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether a worker gRPC endpoint host matches an optional host/suffix/CIDR allowlist.
+pub(crate) fn worker_endpoint_host_allowed(endpoint: &str, allowed_hosts: &[String]) -> bool {
+    if allowed_hosts.is_empty() {
+        return true;
+    }
+    let Ok(parsed) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .to_ascii_lowercase();
+    let parsed_ip = host.parse::<std::net::IpAddr>().ok();
+    for entry in allowed_hosts {
+        let pat = entry.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('/') {
+            if parsed_ip.is_some_and(|ip| ip_in_cidr(ip, &pat)) {
+                return true;
+            }
+            continue;
+        }
+        let norm_pat = pat
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&pat);
+        if norm_pat.starts_with('.') {
+            if host.ends_with(norm_pat) && host.len() > norm_pat.len() {
+                return true;
+            }
+        } else if host == norm_pat {
+            return true;
+        }
+    }
+    false
+}
+
 /// gRPC service exposed by `sumex-server` for worker registration, heartbeats, and CAS blob sync.
 pub struct WorkerRegistryGrpcService {
     pub(super) registry: Arc<WorkerRegistry>,
     pub(super) auth_token: Option<String>,
     pub(super) require_tls: bool,
+    pub(super) allowed_worker_hosts: Vec<String>,
 }
 
 impl WorkerRegistryGrpcService {
@@ -1200,6 +1275,7 @@ impl WorkerRegistryGrpcService {
             registry,
             auth_token: None,
             require_tls: false,
+            allowed_worker_hosts: Vec::new(),
         }
     }
 
@@ -1210,6 +1286,11 @@ impl WorkerRegistryGrpcService {
 
     pub fn with_require_tls(mut self, require_tls: bool) -> Self {
         self.require_tls = require_tls;
+        self
+    }
+
+    pub fn with_allowed_worker_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_worker_hosts = hosts;
         self
     }
 
@@ -1233,6 +1314,11 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         }
         validate_grpc_endpoint_url(&req.endpoint, self.require_tls)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if !worker_endpoint_host_allowed(&req.endpoint, &self.allowed_worker_hosts) {
+            return Err(Status::permission_denied(
+                "worker endpoint host is not in --allowed-worker-hosts allowlist",
+            ));
+        }
         self.registry.register_worker(&req);
         info!(
             worker_id = %req.worker_id,

@@ -233,6 +233,10 @@ struct Args {
     #[arg(long, env = "SUMEX_AUTH_TOKEN")]
     auth_token: Option<String>,
 
+    /// Dedicated Bearer token authenticating Control Plane <-> Worker gRPC RPCs (takes precedence over --auth-token)
+    #[arg(long, env = "SUMEX_WORKER_AUTH_TOKEN")]
+    worker_auth_token: Option<String>,
+
     /// Explicitly allow unauthenticated non-loopback binds (development only; insecure)
     #[arg(long, env = "SUMEX_ALLOW_UNAUTHENTICATED", default_value_t = false)]
     allow_unauthenticated: bool,
@@ -980,16 +984,37 @@ fn validate_worker_listener_auth(
     Ok(())
 }
 
+fn validate_worker_control_plane_allowlist(
+    listen_addr: SocketAddr,
+    control_plane_url: Option<&str>,
+    allowed_control_plane_urls: &[String],
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    if !listen_addr.ip().is_loopback()
+        && !allow_unauthenticated
+        && control_plane_url.is_none()
+        && allowed_control_plane_urls.is_empty()
+    {
+        anyhow::bail!(
+            "refusing non-loopback worker bind {listen_addr} without --allowed-control-plane-url or --control-plane-url (or pass --allow-unauthenticated for development)"
+        );
+    }
+    Ok(())
+}
+
 fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
+    const SECRET_FLAGS: &[&str] = &["--auth-token", "--worker-auth-token"];
     let mut found = Vec::new();
     for arg in argv {
-        if (arg == "--auth-token"
-            || arg
-                .strip_prefix("--auth-token")
-                .is_some_and(|rest| rest.starts_with('=')))
-            && !found.contains(&"--auth-token")
-        {
-            found.push("--auth-token");
+        for flag in SECRET_FLAGS {
+            if (arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('=')))
+                && !found.contains(flag)
+            {
+                found.push(*flag);
+            }
         }
     }
     found
@@ -1087,6 +1112,11 @@ async fn run_worker_with_shutdown(
     external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
+    validate_auth_token_arg(args.worker_auth_token.as_deref())?;
+    let effective_auth_token = args
+        .worker_auth_token
+        .clone()
+        .or_else(|| args.auth_token.clone());
     let gc_config = resolve_cargo_target_gc_config(&args);
     let cargo_seed_config = resolve_cargo_target_seed_config(&args)?;
     let tls_opts = worker_grpc_tls_options(&args);
@@ -1096,8 +1126,14 @@ async fn run_worker_with_shutdown(
     let grpc_mtls = grpc_server_tls.is_some() && args.grpc_ca_cert.is_some();
     validate_worker_listener_auth(
         args.listen_addr,
-        args.auth_token.as_deref(),
+        effective_auth_token.as_deref(),
         grpc_mtls,
+        args.allow_unauthenticated,
+    )?;
+    validate_worker_control_plane_allowlist(
+        args.listen_addr,
+        args.control_plane_url.as_deref(),
+        &args.allowed_control_plane_urls,
         args.allow_unauthenticated,
     )?;
 
@@ -1236,8 +1272,11 @@ async fn run_worker_with_shutdown(
             l1_cas.clone(),
             args.max_slots,
         )
-        .with_auth_token(args.auth_token.clone())
+        .with_auth_token(effective_auth_token.clone())
         .with_grpc_tls(grpc_client_tls.clone())
+        .with_require_allowed_control_plane(
+            !args.listen_addr.ip().is_loopback() && !args.allow_unauthenticated,
+        )
         .with_allowed_control_plane_endpoints(&allowed_cp_urls)?,
     );
 
@@ -1352,7 +1391,7 @@ async fn run_worker_with_shutdown(
         let node = node_svc.clone();
         let hb_secs = args.heartbeat_secs.max(1);
         let reg_req = register_req.clone();
-        let auth_tok = args.auth_token.clone();
+        let auth_tok = effective_auth_token.clone();
         let client_tls = grpc_client_tls.clone();
         let disk_probe_path = args.data_dir.clone();
         let cargo_bytes_hb = cargo_target_bytes.clone();
@@ -2402,5 +2441,37 @@ mod tests {
             .unwrap()
             .expect("live rustc seed config expected");
         assert!(live_cfg.toolchain_fingerprint.starts_with("rustc-"));
+    }
+
+    #[test]
+    fn wave_a2_worker_token_flag_and_control_plane_allowlist_validation() {
+        let argv = vec!["sumex-worker".into(), "--worker-auth-token=secret".into()];
+        assert_eq!(
+            detect_worker_cli_secret_flags(&argv),
+            vec!["--worker-auth-token"]
+        );
+        let non_loopback: SocketAddr = "0.0.0.0:50052".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:50052".parse().unwrap();
+        assert!(validate_worker_control_plane_allowlist(non_loopback, None, &[], false).is_err());
+        assert!(validate_worker_control_plane_allowlist(non_loopback, None, &[], true).is_ok());
+        assert!(validate_worker_control_plane_allowlist(loopback, None, &[], false).is_ok());
+        assert!(
+            validate_worker_control_plane_allowlist(
+                non_loopback,
+                Some("http://cp:50051"),
+                &[],
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_worker_control_plane_allowlist(
+                non_loopback,
+                None,
+                &["http://cp:50051".into()],
+                false
+            )
+            .is_ok()
+        );
     }
 }
