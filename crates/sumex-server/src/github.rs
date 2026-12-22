@@ -116,6 +116,7 @@ pub struct GitHubPoller {
         std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(in crate::github) rate_limit_until_ms: RwLock<u64>,
     pub(in crate::github) per_step_checks: bool,
+    pub(in crate::github) check_run_retry_base_ms: u64,
     pub(in crate::github) details_base_url: Option<String>,
     pub(in crate::github) bot_actors: Vec<String>,
     pub(in crate::github) git_network_timeout: Duration,
@@ -201,6 +202,7 @@ impl GitHubPoller {
             mirror_locks: std::sync::Mutex::new(HashMap::new()),
             rate_limit_until_ms: RwLock::new(0),
             per_step_checks: false,
+            check_run_retry_base_ms: checks::DEFAULT_CHECK_RUN_RETRY_BASE_MS,
             details_base_url: None,
             bot_actors: Vec::new(),
             git_network_timeout: DEFAULT_GIT_NETWORK_TIMEOUT,
@@ -215,6 +217,12 @@ impl GitHubPoller {
     /// Enables or disables live per-step GitHub Check Runs (`Sumex CI / <step>`).
     pub fn with_per_step_checks(mut self, enabled: bool) -> Self {
         self.per_step_checks = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_check_run_retry_base_ms(mut self, base_ms: u64) -> Self {
+        self.check_run_retry_base_ms = base_ms;
         self
     }
 
@@ -3671,9 +3679,15 @@ export default definePipeline({{
                                 Json(serde_json::json!({ "message": "title too long" })),
                             );
                         }
-                        // Fail PATCH on overall Check Run (900) -> forces complete_check_run_inner fallback POST
-                        // Fail PATCH on alpha Check Run (901) -> must NOT suppress `Sumex CI / alpha` Commit Status!
-                        if id == 900 || (id == 901 && v["status"] == "completed") {
+                        // Return 404 on overall Check Run (900) -> forces complete_check_run_inner fallback POST
+                        // Fail PATCH with 500 on alpha Check Run (901) -> must NOT duplicate or suppress fallback Commit Status!
+                        if id == 900 {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "message": "check run not found" })),
+                            );
+                        }
+                        if id == 901 && v["status"] == "completed" {
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 Json(serde_json::json!({ "message": "patch failed" })),
@@ -3744,9 +3758,10 @@ export default definePipeline({{
             },
             engine,
         )
-        .with_per_step_checks(true);
+        .with_per_step_checks(true)
+        .with_check_run_retry_base_ms(1);
 
-        poller.poll_repo("acme/fallback").await.unwrap();
+        let _ = poller.poll_repo("acme/fallback").await;
 
         let title_cap_id = poller
             .start_check_run(
@@ -7889,10 +7904,13 @@ export default definePipeline({
         // 4. Write API backoff gating: 0 HTTP calls while rate_limit_until_ms is in the future.
         let writes_before = write_calls.load(Ordering::SeqCst);
         *poller.rate_limit_until_ms.write().await = unix_now_ms() + 60_000;
-        let _ = poller
-            .post_commit_status("acme/demo", missing_sha, "Sumex CI", "pending", "d", None)
-            .await;
         assert!(
+            poller
+                .post_commit_status("acme/demo", missing_sha, "Sumex CI", "pending", "d", None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
             poller
                 .create_check_run_ext(CreateCheckRunParams {
                     repo: "acme/demo",
@@ -7903,10 +7921,10 @@ export default definePipeline({
                     details_url: None,
                     output: serde_json::json!({ "title": "t", "summary": "s" }),
                 })
-                .await
-                .is_none()
+                .await,
+            Err(checks::CheckRunWriteError::RateLimited)
         );
-        assert!(
+        assert_eq!(
             poller
                 .patch_check_run_ext(
                     "acme/demo",
@@ -7919,8 +7937,8 @@ export default definePipeline({
                         output: serde_json::json!({ "title": "t", "summary": "s" }),
                     },
                 )
-                .await
-                .is_none()
+                .await,
+            Err(checks::CheckRunWriteError::RateLimited)
         );
         assert_eq!(write_calls.load(Ordering::SeqCst), writes_before);
     }
@@ -7970,7 +7988,7 @@ export default definePipeline({
         let next_post_id = Arc::new(AtomicU64::new(900));
         let get_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0)); // 0=2-page, 1=404
         let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let patch_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let patch_mode = Arc::new(std::sync::atomic::AtomicU16::new(200));
         let base_url_slot = Arc::new(std::sync::Mutex::new(String::new()));
 
         let gm = get_mode.clone();
@@ -7979,7 +7997,7 @@ export default definePipeline({
         let p_vec = posts.clone();
         let npid = next_post_id.clone();
         let pt_vec = patches.clone();
-        let pf = patch_fail.clone();
+        let pm = patch_mode.clone();
 
         let app = Router::new()
             .route(
@@ -8056,11 +8074,14 @@ export default definePipeline({
                 "/repos/acme/app/check-runs/{id}",
                 patch(move |AxPath(id): AxPath<u64>, axum::Json(v): axum::Json<serde_json::Value>| {
                     let pt_vec = pt_vec.clone();
-                    let pf = pf.clone();
+                    let pm = pm.clone();
                     async move {
-                        if pf.load(Ordering::SeqCst) {
+                        let code = pm.load(Ordering::SeqCst);
+                        if code != 200 {
+                            let status = StatusCode::from_u16(code)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                             return (
-                                StatusCode::INTERNAL_SERVER_ERROR,
+                                status,
                                 axum::Json(serde_json::json!({ "message": "err" })),
                             );
                         }
@@ -8110,7 +8131,8 @@ export default definePipeline({
             },
             engine,
         )
-        .with_per_step_checks(true);
+        .with_per_step_checks(true)
+        .with_check_run_retry_base_ms(1);
 
         // 1. start_check_run reuses 202 and cancels duplicate 101 without POST.
         let started_id = poller
@@ -8147,11 +8169,15 @@ export default definePipeline({
             trusted_pipeline_ts: Some(pipeline_ts.into()),
             ..crate::engine::TrustedExecutionOptions::default()
         };
-        let (_res, urls) = poller
+        let (_res, step_checks_outcome) = poller
             .execute_with_live_step_checks("acme/app", sha, "Sumex CI", dir.path(), sub, opts)
             .await;
+        assert!(step_checks_outcome.unresolved_checks.is_empty());
         assert_eq!(
-            urls.get("lint").map(String::as_str),
+            step_checks_outcome
+                .step_urls
+                .get("lint")
+                .map(String::as_str),
             Some("https://gh.test/402")
         );
         assert!(
@@ -8191,9 +8217,16 @@ export default definePipeline({
             .await;
         assert_eq!(fallback_id, Some(900));
 
-        // 4. Fallback to POST when PATCH returns 500.
+        // 4. OPS-C1: reuse existing check id on PATCH 500 (no duplicate POST); fall back to POST on PATCH 404.
         get_mode.store(0, Ordering::SeqCst);
-        patch_fail.store(true, Ordering::SeqCst);
+        patch_mode.store(500, Ordering::SeqCst);
+        let reused_id = poller
+            .start_check_run("acme/app", "Sumex CI (Checks API)", sha, "Running", "desc")
+            .await;
+        assert_eq!(reused_id, Some(202));
+        assert_eq!(posts.lock().await.len(), 1);
+
+        patch_mode.store(404, Ordering::SeqCst);
         let fallback_id2 = poller
             .start_check_run("acme/app", "Sumex CI (Checks API)", sha, "Running", "desc")
             .await;
@@ -10230,5 +10263,454 @@ export default definePipeline({{
         assert!(escaped.contains("!\\[img\\]"), "{escaped}");
         assert_eq!(sticky_comment::unescape_table_cell(&escaped), raw_cell);
         assert_eq!(sticky_comment::unescape_table_cell(r"\a"), r"\a");
+    }
+
+    #[tokio::test]
+    async fn wave_b1_ops_c1_classified_retries_401_refresh_reconciliation_and_seen_shas() {
+        use axum::routing::{get, patch, post};
+        use axum::{Json, Router, extract::State};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::sync::Mutex;
+
+        // 1. Pure helpers truth tables.
+        let empty_hdr = reqwest::header::HeaderMap::new();
+        let mut rl_hdr = reqwest::header::HeaderMap::new();
+        rl_hdr.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert_eq!(
+            checks::classify_check_run_http_error(
+                reqwest::StatusCode::NOT_FOUND,
+                &empty_hdr,
+                "",
+                ""
+            ),
+            checks::CheckRunWriteError::NotFound
+        );
+        assert_eq!(
+            checks::classify_check_run_http_error(
+                reqwest::StatusCode::UNAUTHORIZED,
+                &empty_hdr,
+                "",
+                ""
+            ),
+            checks::CheckRunWriteError::Unauthorized
+        );
+        assert_eq!(
+            checks::classify_check_run_http_error(reqwest::StatusCode::FORBIDDEN, &rl_hdr, "", ""),
+            checks::CheckRunWriteError::RateLimited
+        );
+        assert_eq!(
+            checks::classify_check_run_http_error(
+                reqwest::StatusCode::FORBIDDEN,
+                &empty_hdr,
+                "forbidden",
+                "forbidden"
+            ),
+            checks::CheckRunWriteError::PermissionDenied
+        );
+        assert!(matches!(
+            checks::classify_check_run_http_error(
+                reqwest::StatusCode::BAD_GATEWAY,
+                &empty_hdr,
+                "bad gw",
+                "bad gw"
+            ),
+            checks::CheckRunWriteError::Transient(_)
+        ));
+        assert!(matches!(
+            checks::classify_check_run_http_error(
+                reqwest::StatusCode::REQUEST_TIMEOUT,
+                &empty_hdr,
+                "timeout",
+                "timeout"
+            ),
+            checks::CheckRunWriteError::Transient(_)
+        ));
+        assert!(matches!(
+            checks::classify_check_run_http_error(
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                &empty_hdr,
+                "invalid",
+                "invalid"
+            ),
+            checks::CheckRunWriteError::ClientError(_)
+        ));
+        assert!(checks::should_retry_check_run_write(
+            &checks::CheckRunWriteError::Transient("x".into())
+        ));
+        assert!(!checks::should_retry_check_run_write(
+            &checks::CheckRunWriteError::NotFound
+        ));
+        assert!(!checks::should_retry_check_run_write(
+            &checks::CheckRunWriteError::RateLimited
+        ));
+        assert_eq!(checks::check_run_retry_delay_ms(250, 1), 250);
+        assert_eq!(checks::check_run_retry_delay_ms(250, 2), 500);
+        assert_eq!(checks::check_run_retry_delay_ms(250, 3), 1000);
+        assert_eq!(checks::check_run_retry_delay_ms(1000, 5), 2000);
+        assert!(
+            checks::check_terminal_delivery_status(
+                true,
+                true,
+                &Err(anyhow::anyhow!("boom")),
+                &Err(anyhow::anyhow!("boom")),
+                &["lint".into()],
+            )
+            .is_ok()
+        );
+        assert!(
+            checks::check_terminal_delivery_status(
+                false,
+                true,
+                &Err(anyhow::anyhow!("patch failed")),
+                &Ok(()),
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            checks::check_terminal_delivery_status(
+                false,
+                true,
+                &Ok(None),
+                &Ok(()),
+                &["lint".into()],
+            )
+            .is_err()
+        );
+        assert!(
+            checks::check_terminal_delivery_status(
+                false,
+                false,
+                &Ok(None),
+                &Err(anyhow::anyhow!("status failed")),
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            checks::check_terminal_delivery_status(false, true, &Ok(None), &Ok(()), &[]).is_ok()
+        );
+
+        // 2. Generate ephemeral RSA key for 401 refresh testing.
+        let key_out = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success());
+        let pem_bytes = key_out.stdout;
+
+        #[derive(Clone)]
+        struct RetryMock {
+            token_seq: Arc<AtomicU32>,
+            patch_attempts: Arc<AtomicU32>,
+            status_attempts: Arc<AtomicU32>,
+            post_checks: Arc<Mutex<Vec<serde_json::Value>>>,
+            patched_checks: Arc<Mutex<Vec<(u64, serde_json::Value)>>>,
+            sha: String,
+            persist_500_for_700: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_bare = repos_root.join("acme/retry.git");
+        let work_repo = dir.path().join("work");
+        std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+        let pipe = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "retry-test",
+  steps: [step("ok", { command: ["true"], cache_policy: "disabled" })]
+});"#;
+        std::fs::write(work_repo.join(".sumex/pipeline.ts"), pipe).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            assert!(
+                hermetic_git()
+                    .args(&args)
+                    .current_dir(&work_repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha = String::from_utf8(
+            hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work_repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        std::fs::create_dir_all(repo_bare.parent().unwrap()).unwrap();
+        assert!(
+            hermetic_git()
+                .args([
+                    "clone",
+                    "--bare",
+                    work_repo.to_str().unwrap(),
+                    repo_bare.to_str().unwrap()
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let st = RetryMock {
+            token_seq: Arc::new(AtomicU32::new(0)),
+            patch_attempts: Arc::new(AtomicU32::new(0)),
+            status_attempts: Arc::new(AtomicU32::new(0)),
+            post_checks: Arc::new(Mutex::new(Vec::new())),
+            patched_checks: Arc::new(Mutex::new(Vec::new())),
+            sha: sha.clone(),
+            persist_500_for_700: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/app/installations/{id}/access_tokens",
+                post(|State(s): State<RetryMock>| async move {
+                    let n = s.token_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let tok = format!("ghs_retry_{n}");
+                    (
+                        axum::http::StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "token": tok,
+                            "expires_at": "2099-01-01T00:00:00Z"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/retry/pulls",
+                get(|State(s): State<RetryMock>| async move {
+                    Json(serde_json::json!([{
+                        "number": 11,
+                        "title": "Retry test PR",
+                        "head": { "sha": s.sha, "ref": "feat/retry", "repo": { "full_name": "acme/retry" } },
+                        "user": { "login": "fike" }
+                    }]))
+                }),
+            )
+            .route(
+                "/repos/acme/retry/commits/{sha}/check-runs",
+                get(|| async { Json(serde_json::json!({ "check_runs": [] })) }),
+            )
+            .route(
+                "/repos/acme/retry/check-runs",
+                post(
+                    |State(s): State<RetryMock>, Json(v): Json<serde_json::Value>| async move {
+                        let name = v["name"].as_str().unwrap_or("");
+                        let id = if name == "Sumex CI (Checks API)" {
+                            700
+                        } else {
+                            701
+                        };
+                        s.post_checks.lock().await.push(v);
+                        (
+                            axum::http::StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://gh.test/acme/retry/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/retry/check-runs/{id}",
+                patch(
+                    |State(s): State<RetryMock>,
+                     axum::extract::Path(id): axum::extract::Path<u64>,
+                     headers: axum::http::HeaderMap,
+                     Json(v): Json<serde_json::Value>| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or("");
+                        if id == 700 {
+                            if s.persist_500_for_700.load(Ordering::SeqCst)
+                                && v["status"] == "completed"
+                            {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({ "message": "persistent 500" })),
+                                );
+                            }
+                            s.patched_checks.lock().await.push((id, v));
+                            return (
+                                axum::http::StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "id": id,
+                                    "html_url": "https://gh.test/acme/retry/runs/700"
+                                })),
+                            );
+                        }
+                        if id == 701 && v["status"] == "completed" {
+                            let n = s.patch_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Attempt 1: 401 forcing token refresh; Attempts 2..4: 500 exhausting StepFinished retries;
+                            // Attempt 5 (post-run reconciliation pass): 200 OK with real PASSED verdict!
+                            if n == 1 && auth.ends_with("ghs_retry_1") {
+                                return (
+                                    axum::http::StatusCode::UNAUTHORIZED,
+                                    Json(serde_json::json!({ "message": "bad creds" })),
+                                );
+                            }
+                            if n <= 4 {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({ "message": "transient 500" })),
+                                );
+                            }
+                        }
+                        s.patched_checks.lock().await.push((id, v));
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "html_url": format!("https://gh.test/acme/retry/runs/{id}")
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/retry/statuses/{sha}",
+                post(|State(s): State<RetryMock>| async move {
+                    let n = s.status_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "message": "status transient 500" })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::CREATED,
+                        Json(serde_json::json!({ "id": 1 })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/retry/issues/{pr}/comments",
+                get(|| async { Json(Vec::<serde_json::Value>::new()) }).post(|| async {
+                    (
+                        axum::http::StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "id": 1,
+                            "html_url": "https://gh.test/acme/retry/pull/11#issuecomment-1"
+                        })),
+                    )
+                }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/retry".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "42".into(),
+                    private_key_pem: pem_bytes,
+                    installation_id: Some(7),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(true)
+        .with_check_run_retry_base_ms(1);
+
+        // First poll: id 701 gets 401 -> token refresh -> 2x 500 -> reconciled post-run as success (no duplicate POST!).
+        // id 700 gets persistent 500 -> must NOT duplicate POST AND must NOT persist (repo, sha) in seen_shas!
+        poller.poll_open_prs("acme/retry", None).await.unwrap();
+        assert!(
+            !poller
+                .seen_shas
+                .read()
+                .await
+                .contains(&("acme/retry".into(), sha.clone())),
+            "seen_shas must NOT be persisted when terminal Check Run delivery failed"
+        );
+        assert!(st.token_seq.load(Ordering::SeqCst) >= 2);
+        {
+            let posts = st.post_checks.lock().await;
+            let overall_posts = posts
+                .iter()
+                .filter(|v| v["name"] == "Sumex CI (Checks API)")
+                .count();
+            let step_posts = posts
+                .iter()
+                .filter(|v| v["name"] == "Sumex CI / ok")
+                .count();
+            assert_eq!(
+                overall_posts, 1,
+                "must not duplicate overall Check Run POST"
+            );
+            assert_eq!(step_posts, 1, "must not duplicate step Check Run POST");
+        }
+        {
+            let patches = st.patched_checks.lock().await;
+            assert!(
+                patches.iter().any(|(id, v)| *id == 701
+                    && v["status"] == "completed"
+                    && v["conclusion"] == "success"),
+                "post-run reconciliation must report real PASSED conclusion for step ok: {patches:?}"
+            );
+            assert!(
+                !patches
+                    .iter()
+                    .any(|(id, v)| *id == 701 && v["conclusion"] == "skipped"),
+                "must not overwrite finished step with skipped: {patches:?}"
+            );
+        }
+
+        // Second poll once 700 recovers: clear backoff, succeed, and persist seen_shas!
+        st.persist_500_for_700.store(false, Ordering::SeqCst);
+        poller.pr_failures.write().await.clear();
+        poller.poll_open_prs("acme/retry", None).await.unwrap();
+        assert!(
+            poller
+                .seen_shas
+                .read()
+                .await
+                .contains(&("acme/retry".into(), sha)),
+            "seen_shas must be persisted once terminal Check Run delivery succeeds"
+        );
+        srv.abort();
     }
 }

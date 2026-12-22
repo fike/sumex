@@ -13,6 +13,120 @@ use std::path::Path;
 use tracing::{info, warn};
 
 const MAX_CHECK_RUN_PAGES: usize = 5;
+pub(super) const DEFAULT_CHECK_RUN_RETRY_BASE_MS: u64 = 250;
+const MAX_CHECK_RUN_WRITE_ATTEMPTS: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CheckRunWriteError {
+    DryRun,
+    RateLimited,
+    NotFound,
+    Unauthorized,
+    PermissionDenied,
+    Transient(String),
+    ClientError(String),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct StepChecksOutcome {
+    pub(super) step_urls: HashMap<String, String>,
+    pub(super) unresolved_checks: Vec<String>,
+}
+
+pub(super) fn classify_check_run_http_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+    sanitized_body: &str,
+) -> CheckRunWriteError {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return CheckRunWriteError::NotFound;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return CheckRunWriteError::Unauthorized;
+    }
+    if super::api::is_rate_limit_response(status, headers, body) {
+        return CheckRunWriteError::RateLimited;
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return CheckRunWriteError::PermissionDenied;
+    }
+    if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+        return CheckRunWriteError::Transient(format!("HTTP {status}: {sanitized_body}"));
+    }
+    CheckRunWriteError::ClientError(format!("HTTP {status}: {sanitized_body}"))
+}
+
+pub(super) fn should_retry_check_run_write(err: &CheckRunWriteError) -> bool {
+    matches!(err, CheckRunWriteError::Transient(_))
+}
+
+pub(super) fn check_run_retry_delay_ms(base_ms: u64, attempt: u32) -> u64 {
+    base_ms
+        .saturating_mul(1u64 << attempt.saturating_sub(1).min(4))
+        .min(2_000)
+}
+
+pub(super) fn check_terminal_delivery_status(
+    dry_run: bool,
+    had_check_run: bool,
+    check_res: &Result<Option<String>>,
+    status_res: &Result<()>,
+    unresolved_checks: &[String],
+) -> Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    if had_check_run && let Err(e) = check_res {
+        anyhow::bail!("terminal Check Run delivery failed: {e:#}");
+    }
+    if !unresolved_checks.is_empty() {
+        anyhow::bail!(
+            "unresolved step Check Run delivery failure(s): {}",
+            unresolved_checks.join(", ")
+        );
+    }
+    if !had_check_run && let Err(e) = status_res {
+        anyhow::bail!("terminal Commit Status delivery failed: {e:#}");
+    }
+    Ok(())
+}
+
+fn build_check_run_payload(
+    check_name: &str,
+    sha: Option<&str>,
+    status: &str,
+    conclusion: Option<&str>,
+    details_url: Option<&str>,
+    output: serde_json::Value,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "name": check_name,
+        "status": status,
+        "output": clamp_check_run_output(output),
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(head_sha) = sha {
+            obj.insert(
+                "head_sha".to_string(),
+                serde_json::Value::String(head_sha.to_string()),
+            );
+        }
+        if let Some(conc) = conclusion {
+            obj.insert(
+                "conclusion".to_string(),
+                serde_json::Value::String(conc.to_string()),
+            );
+        }
+        if let Some(durl) = details_url {
+            obj.insert(
+                "details_url".to_string(),
+                serde_json::Value::String(durl.to_string()),
+            );
+        }
+    }
+    body
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ExistingCheckRun {
@@ -1080,21 +1194,23 @@ impl GitHubPoller {
         description: &str,
         target_url: Option<&str>,
     ) -> Result<()> {
+        let clamped_desc = truncate(description, 138);
         if self.config.dry_run_status {
             info!(
                 repo = %repo,
                 sha = %sha,
                 context = %context,
                 state = %state,
-                description = %description,
+                description = %clamped_desc,
                 target_url = ?target_url,
                 "[dry-run] would post GitHub Commit Status"
             );
             return Ok(());
         }
         validate_repo_slug(repo)?;
-        if self.rate_limit_remaining_ms().await > 0 {
-            return Ok(());
+        let rem_ms = self.rate_limit_remaining_ms().await;
+        if rem_ms > 0 {
+            anyhow::bail!("GitHub commit status skipped due to rate-limit backoff ({rem_ms} ms)");
         }
 
         let url = format!(
@@ -1106,7 +1222,7 @@ impl GitHubPoller {
         let mut body = serde_json::json!({
             "state": state,
             "context": context,
-            "description": description,
+            "description": clamped_desc,
         });
         if let Some(turl) = target_url
             && let Some(obj) = body.as_object_mut()
@@ -1117,31 +1233,65 @@ impl GitHubPoller {
             );
         }
 
-        let mut req = self
-            .http_client()?
-            .post(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&body);
-
-        let token = self.resolve_auth_token(repo).await.ok().flatten();
-        if let Some(tok) = &token {
-            req = req.bearer_auth(tok);
-        }
-
-        let resp = req.send().await?;
-        self.record_rate_limit(resp.status(), resp.headers()).await;
-        if !resp.status().is_success() {
+        let mut attempt: u32 = 0;
+        let mut refreshed_401 = false;
+        loop {
+            let mut req = self
+                .http_client()?
+                .post(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .json(&body);
+            let token = self.resolve_auth_token(repo).await.ok().flatten();
+            if let Some(tok) = &token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    attempt = attempt.saturating_add(1);
+                    let sanitized = self.sanitize_error(&e.to_string(), token.as_deref());
+                    warn!(repo = %repo, sha = %sha, context = %context, attempt, error = %sanitized, "GitHub commit status transport error");
+                    if attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
+                        let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        continue;
+                    }
+                    anyhow::bail!("failed to post GitHub commit status ({context}): {sanitized}");
+                }
+            };
             let status = resp.status();
-            let text = self.sanitize_error(
-                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+            let headers = resp.headers().clone();
+            if status.is_success() {
+                self.record_rate_limit(status, &headers).await;
+                return Ok(());
+            }
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
                     .await
-                    .unwrap_or_default(),
-                token.as_deref(),
-            );
-            warn!(repo = %repo, sha = %sha, %status, body = %text, "failed to post GitHub commit status");
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                .await;
+            let sanitized = self.sanitize_error(&raw_body, token.as_deref());
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && self.config.app_auth.is_some()
+                && !refreshed_401
+            {
+                refreshed_401 = true;
+                self.invalidate_auth_token(repo).await;
+                warn!(repo = %repo, sha = %sha, context = %context, "GitHub commit status got 401; refreshed token and retrying");
+                continue;
+            }
+            attempt = attempt.saturating_add(1);
+            let err = classify_check_run_http_error(status, &headers, &raw_body, &sanitized);
+            warn!(repo = %repo, sha = %sha, context = %context, %status, attempt, body = %sanitized, "failed to post GitHub commit status");
+            if should_retry_check_run_write(&err) && attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
+                let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                continue;
+            }
+            anyhow::bail!("failed to post GitHub commit status ({context}): {err:?}");
         }
-        Ok(())
     }
 
     pub(super) async fn read_clean_cas_log(&self, cas_hash: &str) -> String {
@@ -1212,127 +1362,157 @@ impl GitHubPoller {
         }
     }
 
+    async fn send_check_run_write(
+        &self,
+        repo: &str,
+        method: reqwest::Method,
+        url: &str,
+        body: &serde_json::Value,
+        context_label: &str,
+    ) -> std::result::Result<serde_json::Value, CheckRunWriteError> {
+        if self.config.dry_run_status {
+            return Err(CheckRunWriteError::DryRun);
+        }
+        if let Err(e) = validate_repo_slug(repo) {
+            return Err(CheckRunWriteError::ClientError(e.to_string()));
+        }
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Err(CheckRunWriteError::RateLimited);
+        }
+        let mut attempt: u32 = 0;
+        let mut refreshed_401 = false;
+        loop {
+            let client = self
+                .http_client()
+                .map_err(|e| CheckRunWriteError::ClientError(e.to_string()))?;
+            let mut req = client
+                .request(method.clone(), url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .json(body);
+            let token = self.resolve_auth_token(repo).await.ok().flatten();
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    attempt = attempt.saturating_add(1);
+                    let sanitized = self.sanitize_error(&e.to_string(), token.as_deref());
+                    warn!(repo = %repo, %method, attempt, error = %sanitized, context = context_label, "GitHub Check Run write transport error");
+                    if attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
+                        let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        continue;
+                    }
+                    return Err(CheckRunWriteError::Transient(sanitized));
+                }
+            };
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            if status.is_success() {
+                self.record_rate_limit(status, &headers).await;
+                return crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await
+                .map_err(|e| {
+                    let sanitized = self.sanitize_error(&e.to_string(), token.as_deref());
+                    warn!(repo = %repo, %method, %status, error = %sanitized, context = context_label, "GitHub Check Run response decode failed");
+                    CheckRunWriteError::Transient(sanitized)
+                });
+            }
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                .await;
+            let sanitized = self.sanitize_error(&raw_body, token.as_deref());
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && self.config.app_auth.is_some()
+                && !refreshed_401
+            {
+                refreshed_401 = true;
+                self.invalidate_auth_token(repo).await;
+                warn!(repo = %repo, %method, context = context_label, "GitHub Check Run write got 401; refreshed token and retrying");
+                continue;
+            }
+            attempt = attempt.saturating_add(1);
+            let err = classify_check_run_http_error(status, &headers, &raw_body, &sanitized);
+            warn!(repo = %repo, %method, %status, attempt, error = %sanitized, context = context_label, "GitHub Check Run write failed");
+            if should_retry_check_run_write(&err) && attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
+                let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
     pub(super) async fn create_check_run_ext(
         &self,
         params: CreateCheckRunParams<'_>,
-    ) -> Option<(u64, Option<String>)> {
-        if self.config.dry_run_status
-            || validate_repo_slug(params.repo).is_err()
-            || self.rate_limit_remaining_ms().await > 0
-        {
-            return None;
-        }
+    ) -> std::result::Result<(u64, Option<String>), CheckRunWriteError> {
         let url = format!(
             "{}/repos/{}/check-runs",
             self.config.api_base_url.trim_end_matches('/'),
             params.repo
         );
-        let mut body = serde_json::json!({
-            "name": params.check_name,
-            "head_sha": params.sha,
-            "status": params.status,
-            "output": clamp_check_run_output(params.output),
-        });
-        if let Some(obj) = body.as_object_mut() {
-            if let Some(conc) = params.conclusion {
-                obj.insert(
-                    "conclusion".to_string(),
-                    serde_json::Value::String(conc.to_string()),
-                );
-            }
-            if let Some(durl) = params.details_url {
-                obj.insert(
-                    "details_url".to_string(),
-                    serde_json::Value::String(durl.to_string()),
-                );
-            }
-        }
-        let mut req = self
-            .http_client()
-            .ok()?
-            .post(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&body);
-        if let Some(tok) = self.resolve_auth_token(params.repo).await.ok().flatten() {
-            req = req.bearer_auth(tok);
-        }
-        let resp = req.send().await.ok()?;
-        self.record_rate_limit(resp.status(), resp.headers()).await;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let val: serde_json::Value =
-            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
-                .await
-                .ok()?;
-        let id = val.get("id").and_then(|v| v.as_u64())?;
+        let body = build_check_run_payload(
+            params.check_name,
+            Some(params.sha),
+            params.status,
+            params.conclusion,
+            params.details_url,
+            params.output,
+        );
+        let val = self
+            .send_check_run_write(
+                params.repo,
+                reqwest::Method::POST,
+                &url,
+                &body,
+                params.check_name,
+            )
+            .await?;
+        let id = val.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+            CheckRunWriteError::Transient("missing check run id in response".into())
+        })?;
         let html_url = val
             .get("html_url")
             .and_then(|v| v.as_str())
             .map(String::from);
-        Some((id, html_url))
+        Ok((id, html_url))
     }
 
     pub(super) async fn patch_check_run_ext(
         &self,
         repo: &str,
         patch: CheckRunPatch<'_>,
-    ) -> Option<Option<String>> {
-        if self.config.dry_run_status
-            || validate_repo_slug(repo).is_err()
-            || self.rate_limit_remaining_ms().await > 0
-        {
-            return None;
-        }
+    ) -> std::result::Result<Option<String>, CheckRunWriteError> {
         let url = format!(
             "{}/repos/{}/check-runs/{}",
             self.config.api_base_url.trim_end_matches('/'),
             repo,
             patch.check_id
         );
-        let mut body = serde_json::json!({
-            "name": patch.check_name,
-            "status": patch.status,
-            "output": clamp_check_run_output(patch.output),
-        });
-        if let Some(obj) = body.as_object_mut() {
-            if let Some(conc) = patch.conclusion {
-                obj.insert(
-                    "conclusion".to_string(),
-                    serde_json::Value::String(conc.to_string()),
-                );
-            }
-            if let Some(durl) = patch.details_url {
-                obj.insert(
-                    "details_url".to_string(),
-                    serde_json::Value::String(durl.to_string()),
-                );
-            }
-        }
-        let mut req = self
-            .http_client()
-            .ok()?
-            .patch(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&body);
-        if let Some(tok) = self.resolve_auth_token(repo).await.ok().flatten() {
-            req = req.bearer_auth(tok);
-        }
-        let resp = req.send().await.ok()?;
-        self.record_rate_limit(resp.status(), resp.headers()).await;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let html_url = crate::http_util::read_capped_json::<serde_json::Value>(
-            resp,
-            crate::http_util::MAX_API_RESPONSE_BYTES,
-        )
-        .await
-        .ok()
-        .and_then(|v| v.get("html_url").and_then(|u| u.as_str()).map(String::from));
-        Some(html_url)
+        let body = build_check_run_payload(
+            patch.check_name,
+            None,
+            patch.status,
+            patch.conclusion,
+            patch.details_url,
+            patch.output,
+        );
+        let val = self
+            .send_check_run_write(repo, reqwest::Method::PATCH, &url, &body, patch.check_name)
+            .await?;
+        Ok(val
+            .get("html_url")
+            .and_then(|u| u.as_str())
+            .map(String::from))
     }
 
     pub(super) async fn list_in_flight_check_runs(
@@ -1437,13 +1617,13 @@ impl GitHubPoller {
         mirror_path: &Path,
         sub: PatchSubmission,
         options: TrustedExecutionOptions,
-    ) -> (Result<crate::engine::RunResult>, HashMap<String, String>) {
+    ) -> (Result<crate::engine::RunResult>, StepChecksOutcome) {
         if !self.per_step_checks || self.config.dry_run_status {
             return (
                 self.engine
                     .execute_patch_with_options(sub, options, None)
                     .await,
-                HashMap::new(),
+                StepChecksOutcome::default(),
             );
         }
 
@@ -1482,7 +1662,7 @@ impl GitHubPoller {
                     "Superseded by a newer Sumex CI run on this commit.",
                 )
                 .await;
-                if let Some(maybe_url) = self
+                match self
                     .patch_check_run_ext(
                         repo,
                         CheckRunPatch {
@@ -1496,11 +1676,19 @@ impl GitHubPoller {
                     )
                     .await
                 {
-                    step_checks.insert(
-                        spec.id.clone(),
-                        (newest.id, maybe_url.or_else(|| newest.html_url.clone())),
-                    );
-                    continue;
+                    Ok(maybe_url) => {
+                        step_checks.insert(
+                            spec.id.clone(),
+                            (newest.id, maybe_url.or_else(|| newest.html_url.clone())),
+                        );
+                        continue;
+                    }
+                    Err(CheckRunWriteError::NotFound) => {}
+                    Err(err) => {
+                        warn!(repo = %repo, sha = %sha, check_id = newest.id, %check_name, ?err, "reusing existing step Check Run after transient PATCH failure to avoid duplicate");
+                        step_checks.insert(spec.id.clone(), (newest.id, newest.html_url.clone()));
+                        continue;
+                    }
                 }
             }
             match self
@@ -1515,19 +1703,19 @@ impl GitHubPoller {
                 })
                 .await
             {
-                Some((id, url)) => {
+                Ok((id, url)) => {
                     step_checks.insert(spec.id.clone(), (id, url));
                 }
-                None if idx == 0 => {
+                Err(_) if idx == 0 => {
                     // Token lacks Checks API write permission (or transient error); fall back cleanly.
                     return (
                         self.engine
                             .execute_patch_with_options(sub, options, None)
                             .await,
-                        HashMap::new(),
+                        StepChecksOutcome::default(),
                     );
                 }
-                None => {}
+                Err(_) => {}
             }
         }
         let step_prefix = format!("{check_prefix} / ");
@@ -1669,7 +1857,7 @@ impl GitHubPoller {
                         let durl = self.details_url_for(run_id.as_deref(), Some(&sid));
 
                         if let Some((check_id, prev_url)) = step_checks.get(&sid) {
-                            if let Some(maybe_url) = self
+                            match self
                                 .patch_check_run_ext(
                                     repo,
                                     CheckRunPatch {
@@ -1678,17 +1866,39 @@ impl GitHubPoller {
                                         status: "completed",
                                         conclusion: Some(conclusion),
                                         details_url: durl.as_deref(),
-                                        output,
+                                        output: output.clone(),
                                     },
                                 )
                                 .await
                             {
-                                step_urls.insert(
-                                    sid.clone(),
-                                    maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
-                                );
+                                Ok(maybe_url) => {
+                                    step_urls.insert(
+                                        sid.clone(),
+                                        maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
+                                    );
+                                    completed_steps.insert(sid);
+                                }
+                                Err(CheckRunWriteError::NotFound) => {
+                                    if let Ok((_, maybe_url)) = self
+                                        .create_check_run_ext(CreateCheckRunParams {
+                                            repo,
+                                            check_name: &check_name,
+                                            sha,
+                                            status: "completed",
+                                            conclusion: Some(conclusion),
+                                            details_url: durl.as_deref(),
+                                            output,
+                                        })
+                                        .await
+                                    {
+                                        step_urls
+                                            .insert(sid.clone(), maybe_url.unwrap_or_default());
+                                        completed_steps.insert(sid);
+                                    }
+                                }
+                                Err(_) => {}
                             }
-                        } else if let Some((_, maybe_url)) = self
+                        } else if let Ok((_, maybe_url)) = self
                             .create_check_run_ext(CreateCheckRunParams {
                                 repo,
                                 check_name: &check_name,
@@ -1702,8 +1912,8 @@ impl GitHubPoller {
                         {
                             // Fallback creation when pipeline changed dynamically on commit
                             step_urls.insert(sid.clone(), maybe_url.unwrap_or_default());
+                            completed_steps.insert(sid);
                         }
-                        completed_steps.insert(sid);
                     }
                     _ => {}
                 }
@@ -1716,7 +1926,29 @@ impl GitHubPoller {
             consume_events
         );
 
-        // Finalize any queued steps skipped due to upstream DAG failure, policy block, or runner error
+        let finished_steps_by_id: HashMap<&str, &crate::engine::RunStepResult> = run_res
+            .as_ref()
+            .ok()
+            .map(|r| r.steps.iter().map(|s| (s.step_id.as_str(), s)).collect())
+            .unwrap_or_default();
+        let diags_by_step: HashMap<&str, &sumex_distill::DistilledDiagnostics> = run_res
+            .as_ref()
+            .ok()
+            .map(|r| {
+                r.diagnostics
+                    .iter()
+                    .map(|d| (d.step_id.as_str(), d))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(ref r) = run_res
+            && run_id.is_none()
+        {
+            run_id = Some(r.run_id.clone());
+        }
+
+        // Finalize any queued steps skipped due to upstream DAG failure, policy block, or runner error,
+        // and reconcile any finished steps whose live PATCH failed or whose event was dropped.
         let (unreached_conc, unreached_title, unreached_summary, redacted_runner_err) =
             match &run_res {
                 Ok(r) if r.state == "BLOCKED_BY_POLICY" => (
@@ -1747,33 +1979,58 @@ impl GitHubPoller {
         let timed_out_step = redacted_runner_err
             .as_deref()
             .and_then(extract_timed_out_step_id);
+        let mut unresolved_checks = Vec::new();
         for (sid, (check_id, prev_url)) in &step_checks {
             if completed_steps.contains(sid) {
                 continue;
             }
             let check_name = format!("{check_prefix} / {sid}");
             let durl = self.details_url_for(run_id.as_deref(), Some(sid));
-            let output = if timed_out_step == Some(sid.as_str())
-                && let Some(ref full_err) = redacted_runner_err
-            {
-                let header = error_header_line(full_err);
-                serde_json::json!({
-                    "title": truncate(&format!("Timed Out — {sid}"), 255),
-                    "summary": truncate(header, 500),
-                    "text": fenced_code_block("text", &truncate(full_err, 48_000)),
-                })
-            } else {
-                serde_json::json!({
-                    "title": truncate(unreached_title, 255),
-                    "summary": unreached_summary,
-                })
-            };
-            let conclusion = if timed_out_step == Some(sid.as_str()) {
-                "timed_out"
-            } else {
-                unreached_conc
-            };
-            if let Some(maybe_url) = self
+            let (conclusion, output) =
+                if let Some(step) = finished_steps_by_id.get(sid.as_str()).copied() {
+                    let summary = crate::engine::step_to_pb(step);
+                    let clean_log = self.read_clean_cas_log(&step.raw_log_cas_hash).await;
+                    let diag_opt = diags_by_step
+                        .get(sid.as_str())
+                        .copied()
+                        .or_else(|| step_diags.get(sid));
+                    let out = build_step_check_output_with_redactor(
+                        &summary,
+                        spec_by_id.get(sid),
+                        diag_opt,
+                        &clean_log,
+                        &|s| self.engine.redact_str(s),
+                    );
+                    let conc = if step.state == "PASSED" {
+                        "success"
+                    } else {
+                        "failure"
+                    };
+                    (conc, out)
+                } else {
+                    let out = if timed_out_step == Some(sid.as_str())
+                        && let Some(ref full_err) = redacted_runner_err
+                    {
+                        let header = error_header_line(full_err);
+                        serde_json::json!({
+                            "title": truncate(&format!("Timed Out — {sid}"), 255),
+                            "summary": truncate(header, 500),
+                            "text": fenced_code_block("text", &truncate(full_err, 48_000)),
+                        })
+                    } else {
+                        serde_json::json!({
+                            "title": truncate(unreached_title, 255),
+                            "summary": unreached_summary,
+                        })
+                    };
+                    let conc = if timed_out_step == Some(sid.as_str()) {
+                        "timed_out"
+                    } else {
+                        unreached_conc
+                    };
+                    (conc, out)
+                };
+            match self
                 .patch_check_run_ext(
                     repo,
                     CheckRunPatch {
@@ -1782,19 +2039,96 @@ impl GitHubPoller {
                         status: "completed",
                         conclusion: Some(conclusion),
                         details_url: durl.as_deref(),
-                        output,
+                        output: output.clone(),
                     },
                 )
                 .await
             {
-                step_urls.insert(
-                    sid.clone(),
-                    maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
+                Ok(maybe_url) => {
+                    step_urls.insert(
+                        sid.clone(),
+                        maybe_url.or_else(|| prev_url.clone()).unwrap_or_default(),
+                    );
+                    completed_steps.insert(sid.clone());
+                }
+                Err(CheckRunWriteError::NotFound) => {
+                    match self
+                        .create_check_run_ext(CreateCheckRunParams {
+                            repo,
+                            check_name: &check_name,
+                            sha,
+                            status: "completed",
+                            conclusion: Some(conclusion),
+                            details_url: durl.as_deref(),
+                            output,
+                        })
+                        .await
+                    {
+                        Ok((_, maybe_url)) => {
+                            step_urls.insert(sid.clone(), maybe_url.unwrap_or_default());
+                            completed_steps.insert(sid.clone());
+                        }
+                        Err(_) => unresolved_checks.push(sid.clone()),
+                    }
+                }
+                Err(_) => unresolved_checks.push(sid.clone()),
+            }
+        }
+        if let Ok(ref r) = run_res
+            && !step_checks.is_empty()
+        {
+            for step in &r.steps {
+                if step_checks.contains_key(&step.step_id)
+                    || completed_steps.contains(&step.step_id)
+                {
+                    continue;
+                }
+                let sid = &step.step_id;
+                let check_name = format!("{check_prefix} / {sid}");
+                let durl = self.details_url_for(run_id.as_deref(), Some(sid));
+                let summary = crate::engine::step_to_pb(step);
+                let clean_log = self.read_clean_cas_log(&step.raw_log_cas_hash).await;
+                let diag_opt = diags_by_step
+                    .get(sid.as_str())
+                    .copied()
+                    .or_else(|| step_diags.get(sid));
+                let output = build_step_check_output_with_redactor(
+                    &summary,
+                    spec_by_id.get(sid),
+                    diag_opt,
+                    &clean_log,
+                    &|s| self.engine.redact_str(s),
                 );
+                let conclusion = if step.state == "PASSED" {
+                    "success"
+                } else {
+                    "failure"
+                };
+                if let Ok((_, maybe_url)) = self
+                    .create_check_run_ext(CreateCheckRunParams {
+                        repo,
+                        check_name: &check_name,
+                        sha,
+                        status: "completed",
+                        conclusion: Some(conclusion),
+                        details_url: durl.as_deref(),
+                        output,
+                    })
+                    .await
+                {
+                    step_urls.insert(sid.clone(), maybe_url.unwrap_or_default());
+                    completed_steps.insert(sid.clone());
+                }
             }
         }
 
-        (run_res, step_urls)
+        (
+            run_res,
+            StepChecksOutcome {
+                step_urls,
+                unresolved_checks,
+            },
+        )
     }
 
     pub(super) async fn start_check_run(
@@ -1821,7 +2155,7 @@ impl GitHubPoller {
                 "Superseded by a newer Sumex CI run on this commit.",
             )
             .await;
-            if self
+            match self
                 .patch_check_run_ext(
                     repo,
                     CheckRunPatch {
@@ -1834,10 +2168,16 @@ impl GitHubPoller {
                     },
                 )
                 .await
-                .is_some()
             {
-                info!(repo = %repo, sha = %sha, check_run_id = newest.id, check_name, "reused existing in-progress GitHub Check Run");
-                return Some(newest.id);
+                Ok(_) => {
+                    info!(repo = %repo, sha = %sha, check_run_id = newest.id, check_name, "reused existing in-progress GitHub Check Run");
+                    return Some(newest.id);
+                }
+                Err(CheckRunWriteError::NotFound) => {}
+                Err(err) => {
+                    warn!(repo = %repo, sha = %sha, check_run_id = newest.id, check_name, ?err, "reusing existing Check Run id after PATCH error to avoid duplicate");
+                    return Some(newest.id);
+                }
             }
         }
         self.create_check_run_ext(CreateCheckRunParams {
@@ -1850,6 +2190,7 @@ impl GitHubPoller {
             output,
         })
         .await
+        .ok()
         .map(|(id, _)| {
             info!(repo = %repo, sha = %sha, check_run_id = id, check_name, "started in-progress GitHub Check Run");
             id
@@ -1953,7 +2294,7 @@ impl GitHubPoller {
                 output,
             })
             .await
-            .is_some()
+            .is_ok()
         {
             return;
         }
@@ -1999,8 +2340,8 @@ impl GitHubPoller {
             return Ok(None);
         }
 
-        if let Some(id) = params.check_run_id
-            && let Some(html_url_opt) = self
+        if let Some(id) = params.check_run_id {
+            match self
                 .patch_check_run_ext(
                     params.repo,
                     CheckRunPatch {
@@ -2013,18 +2354,37 @@ impl GitHubPoller {
                     },
                 )
                 .await
-        {
-            info!(
-                repo = %params.repo,
-                sha = %params.sha,
-                check_run_id = id,
-                conclusion = params.conclusion,
-                "updated GitHub Check Run to completed"
-            );
-            return Ok(html_url_opt);
+            {
+                Ok(html_url_opt) => {
+                    info!(
+                        repo = %params.repo,
+                        sha = %params.sha,
+                        check_run_id = id,
+                        conclusion = params.conclusion,
+                        "updated GitHub Check Run to completed"
+                    );
+                    return Ok(html_url_opt);
+                }
+                Err(CheckRunWriteError::DryRun) => return Ok(None),
+                Err(CheckRunWriteError::NotFound) => {
+                    warn!(
+                        repo = %params.repo,
+                        sha = %params.sha,
+                        check_run_id = id,
+                        check_name = params.check_name,
+                        "Check Run returned 404 on PATCH; falling back to POST creation"
+                    );
+                }
+                Err(err) => {
+                    anyhow::bail!(
+                        "failed updating GitHub Check Run {id} ({}): {err:?}",
+                        params.check_name
+                    );
+                }
+            }
         }
 
-        if let Some((_, html_url)) = self
+        match self
             .create_check_run_ext(CreateCheckRunParams {
                 repo: params.repo,
                 check_name: params.check_name,
@@ -2041,14 +2401,20 @@ impl GitHubPoller {
             })
             .await
         {
-            info!(
-                repo = %params.repo,
-                sha = %params.sha,
-                conclusion = params.conclusion,
-                "posted native GitHub Check Run"
-            );
-            return Ok(html_url);
+            Ok((_, html_url)) => {
+                info!(
+                    repo = %params.repo,
+                    sha = %params.sha,
+                    conclusion = params.conclusion,
+                    "posted native GitHub Check Run"
+                );
+                Ok(html_url)
+            }
+            Err(CheckRunWriteError::DryRun) => Ok(None),
+            Err(err) => anyhow::bail!(
+                "failed creating GitHub Check Run ({}): {err:?}",
+                params.check_name
+            ),
         }
-        Ok(None)
     }
 }
