@@ -91,6 +91,82 @@ tests:
           path: spec.podTemplate.spec.containers[0].args
           content: "--share-cargo-target"
 
+  - it: mounts compileCacheSeed strictly readOnly with PVC and wires worker flags
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.shareCargoTarget: true
+      kataPool.compileCacheSeed.enabled: true
+      kataPool.compileCacheSeed.existingClaim: target-seed-pvc
+      kataPool.compileCacheSeed.mode: overlay
+      kataPool.compileCacheSeed.maxCopyMb: 1024
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--cargo-target-seed-dir=/var/cache/sumex-target-seed"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--cargo-target-seed-mode=overlay"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--cargo-target-seed-max-copy-mb=1024"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].volumeMounts
+          content:
+            name: compile-cache-seed
+            mountPath: /var/cache/sumex-target-seed
+            readOnly: true
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.volumes
+          content:
+            name: compile-cache-seed
+            persistentVolumeClaim:
+              claimName: target-seed-pvc
+              readOnly: true
+
+  - it: mounts compileCacheSeed from OCI imageVolume with readOnly mount
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.shareCargoTarget: true
+      kataPool.compileCacheSeed.enabled: true
+      kataPool.compileCacheSeed.imageVolume.image: ghcr.io/fike/cargo-target-seed:v1
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].volumeMounts
+          content:
+            name: compile-cache-seed
+            mountPath: /var/cache/sumex-target-seed
+            readOnly: true
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.volumes
+          content:
+            name: compile-cache-seed
+            image:
+              reference: ghcr.io/fike/cargo-target-seed:v1
+              pullPolicy: IfNotPresent
+
+  - it: rejects compileCacheSeed when shareCargoTarget is false
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.shareCargoTarget: false
+      kataPool.compileCacheSeed.enabled: true
+      kataPool.compileCacheSeed.existingClaim: target-seed-pvc
+    asserts:
+      - failedTemplate:
+          errorMessage: "kataPool.compileCacheSeed.enabled requires kataPool.shareCargoTarget=true"
+
   - it: rejects offlineCache.cargoHome outside /var/lib/sumex-worker
     templates:
       - templates/kata-sandbox.yaml

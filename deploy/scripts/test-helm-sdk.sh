@@ -623,6 +623,29 @@ if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPo
   echo "error: Helm accepted kataPool.offlineCache.cargoHome outside /var/lib/sumex-worker" >&2
   exit 1
 fi
+SEED_YAML="$(run_helm template sumex "$CHART_REL" \
+  --set kataPool.enabled=true \
+  --set kataPool.shareCargoTarget=true \
+  --set kataPool.compileCacheSeed.enabled=true \
+  --set kataPool.compileCacheSeed.existingClaim=seed-pvc \
+  --set kataPool.compileCacheSeed.mode=overlay \
+  --set kataPool.compileCacheSeed.maxCopyMb=1024)"
+grep -q -- "--cargo-target-seed-dir=/var/cache/sumex-target-seed" <<< "$SEED_YAML"
+grep -q -- "--cargo-target-seed-mode=overlay" <<< "$SEED_YAML"
+grep -q -- "--cargo-target-seed-max-copy-mb=1024" <<< "$SEED_YAML"
+grep -q "readOnly: true" <<< "$SEED_YAML"
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.shareCargoTarget=false --set kataPool.compileCacheSeed.enabled=true --set kataPool.compileCacheSeed.existingClaim=seed-pvc >/dev/null 2>&1; then
+  echo "error: Helm accepted kataPool.compileCacheSeed.enabled=true when shareCargoTarget=false" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.compileCacheSeed.enabled=true >/dev/null 2>&1; then
+  echo "error: Helm accepted kataPool.compileCacheSeed.enabled=true without existingClaim or imageVolume.image" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.compileCacheSeed.enabled=true --set kataPool.compileCacheSeed.existingClaim=c1 --set kataPool.compileCacheSeed.imageVolume.image=img:v1 >/dev/null 2>&1; then
+  echo "error: Helm accepted both kataPool.compileCacheSeed.existingClaim and imageVolume.image simultaneously" >&2
+  exit 1
+fi
 }
 
 suite_hydrate_and_audit_scripts() {

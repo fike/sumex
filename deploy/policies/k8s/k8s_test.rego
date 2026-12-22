@@ -291,3 +291,68 @@ test_overlay_daemonset_dev_kvm_denied if {
 	some msg in res
 	contains(msg, "/dev/kvm")
 }
+
+test_sandbox_compile_cache_seed_readonly_passes if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+					"volumeMounts": [{"name": "compile-cache-seed", "mountPath": "/var/cache/sumex-target-seed", "readOnly": true}],
+				}],
+				"volumes": [{"name": "compile-cache-seed", "persistentVolumeClaim": {"claimName": "seed-pvc", "readOnly": true}}],
+			}},
+		},
+	}
+	count(res) == 0
+}
+
+test_sandbox_compile_cache_seed_writable_mount_denied if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+					"volumeMounts": [{"name": "compile-cache-seed", "mountPath": "/var/cache/sumex-target-seed", "readOnly": false}],
+				}],
+				"volumes": [{"name": "compile-cache-seed", "persistentVolumeClaim": {"claimName": "seed-pvc", "readOnly": true}}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "volumeMount 'compile-cache-seed' must set readOnly: true")
+}
+
+test_sandbox_compile_cache_seed_writable_pvc_denied if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+					"volumeMounts": [{"name": "compile-cache-seed", "mountPath": "/var/cache/sumex-target-seed", "readOnly": true}],
+				}],
+				"volumes": [{"name": "compile-cache-seed", "persistentVolumeClaim": {"claimName": "seed-pvc"}}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "persistentVolumeClaim.readOnly: true")
+}

@@ -359,6 +359,24 @@
             "resources": { "type": "object" }
           }
         },
+        "compileCacheSeed": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mountPath": { "type": "string", "minLength": 1 },
+            "mode": { "type": "string", "enum": ["auto", "overlay", "copy"] },
+            "maxCopyMb": { "type": "integer", "minimum": 1 },
+            "existingClaim": { "type": "string" },
+            "subPath": { "type": "string" },
+            "imageVolume": {
+              "type": "object",
+              "properties": {
+                "image": { "type": "string" },
+                "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+              }
+            }
+          }
+        },
         "extraInitContainers": { "type": "array", "items": { "type": "object" } },
         "extraVolumes": { "type": "array", "items": { "type": "object" } },
         "extraVolumeMounts": { "type": "array", "items": { "type": "object" } }
@@ -576,6 +594,65 @@
                       }
                     },
                     "required": ["maxUnavailable"]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "compileCacheSeed": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "const": true }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["compileCacheSeed"]
+          }
+        },
+        "required": ["kataPool"]
+      },
+      "then": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "compileCacheSeed": {
+                "type": "object",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "minLength": 1 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "maxLength": 0 }
+                        }
+                      }
+                    },
+                    "required": ["existingClaim"]
+                  },
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "maxLength": 0 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "minLength": 1 }
+                        },
+                        "required": ["image"]
+                      }
+                    },
+                    "required": ["imageVolume"]
                   }
                 ]
               }
