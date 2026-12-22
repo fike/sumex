@@ -275,6 +275,10 @@ pub(super) fn parse_sticky_history(comment_body: &str) -> Vec<StickyRunEntry> {
     entries
 }
 
+pub(super) fn neutralize_sticky_markers(raw: &str) -> String {
+    raw.replace("<!-- sumex-ci-", "<! -- sumex-ci-")
+}
+
 pub(super) fn escape_table_cell(raw: &str) -> String {
     let collapsed = raw
         .replace(['\r', '\n', '\t'], " ")
@@ -287,6 +291,8 @@ pub(super) fn escape_table_cell(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '|' => out.push_str("\\|"),
             '`' => out.push_str("\\`"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -302,7 +308,7 @@ pub(super) fn unescape_table_cell(escaped: &str) -> String {
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.peek().copied() {
-                Some(next) if matches!(next, '\\' | '|' | '`') => {
+                Some(next) if matches!(next, '\\' | '|' | '`' | '[' | ']') => {
                     chars.next();
                     out.push(next);
                 }
@@ -498,11 +504,11 @@ impl GitHubPoller {
             "❌"
         };
         let head_entry = sticky_entry_for_run_result(res);
+        let head_prefix = format!(
+            "{STICKY_EVIDENCE_MARKER}\n{}\n",
+            encode_sticky_head_tag(&head_entry)
+        );
         let mut md = String::new();
-        md.push_str(STICKY_EVIDENCE_MARKER);
-        md.push('\n');
-        md.push_str(&encode_sticky_head_tag(&head_entry));
-        md.push('\n');
         md.push_str(&format!(
             "### {icon} Sumex CI — {ref_label} (`{}`)\n\n",
             res.state
@@ -645,7 +651,7 @@ impl GitHubPoller {
                 s.step_id, s.state, s.duration_ms, s.cache_hit, block
             ));
         }
-        md
+        format!("{head_prefix}{}", neutralize_sticky_markers(&md))
     }
 
     pub(super) async fn upsert_pr_evidence_comment(

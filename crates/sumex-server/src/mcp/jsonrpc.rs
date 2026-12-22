@@ -1,29 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::HttpState;
 use super::tools::{ToolDispatchError, dispatch_tool, mcp_tool_definitions};
-use super::{HttpState, validate_origin_and_host};
 use crate::engine::SumexEngine;
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 pub(super) const MAX_JSONRPC_BATCH_SIZE: usize = 32;
 pub(super) async fn handle_mcp_post(
     State(state): State<HttpState>,
-    headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
-    if !state.engine.verify_bearer(auth) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if let Err(code) = validate_origin_and_host(&headers, state.engine.http_security()) {
-        return code.into_response();
-    }
-
     let raw: Value = match payload {
         Ok(Json(v)) => v,
         Err(e) => {

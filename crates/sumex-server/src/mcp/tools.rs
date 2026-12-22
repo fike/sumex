@@ -303,8 +303,9 @@ pub(super) async fn dispatch_tool(
             let summary = engine
                 .finops_summary(repo_id, since_ms)
                 .await
-                .map_err(|e| ToolDispatchError::Execution(e.to_string()))?;
-            serde_json::to_value(&summary).map_err(|e| ToolDispatchError::Execution(e.to_string()))
+                .map_err(|e| ToolDispatchError::Execution(engine.redact_str(&e.to_string())))?;
+            serde_json::to_value(&summary)
+                .map_err(|e| ToolDispatchError::Execution(engine.redact_str(&e.to_string())))
         }
         other => Err(ToolDispatchError::InvalidParams(format!(
             "unknown MCP tool: {other}"

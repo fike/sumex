@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{
-    ActionCacheEntry, CachePolicy, PatchError, QueueItemStatus, QueuedPatch, StackPatch, StoredRun,
-    VirtualWorkspace,
+    ActionCacheEntry, CachePolicy, PatchError, QueueItemStatus, QueuedPatch, StackPatch, Stage,
+    StoredRun, VirtualWorkspace,
 };
 use sumex_distill::{DistillRequest, DistilledDiagnostics, EvalVerdict, distill_output};
 use sumex_dsl::evaluate_pipeline_ts;
@@ -136,8 +136,40 @@ struct ProvenanceAuditInput<'a> {
     run_state: &'a str,
     policy_eval: &'a PolicyEvaluation,
     steps: &'a [RunStepResult],
+    dag: Option<&'a sumex_core::DagSpec>,
     pipeline_sha256: Option<&'a str>,
     head_sha: Option<&'a str>,
+}
+
+pub(crate) fn collect_effective_run_stages(
+    requested: &[Stage],
+    steps: &[RunStepResult],
+    dag: Option<&sumex_core::DagSpec>,
+) -> Vec<Stage> {
+    let mut stages = requested.to_vec();
+    if let Some(dag_spec) = dag {
+        for step in steps {
+            if let Some(spec) = dag_spec.step_by_id(&step.step_id)
+                && !stages.contains(&spec.stage)
+            {
+                stages.push(spec.stage);
+            }
+        }
+    }
+    stages
+}
+
+pub(crate) fn build_slsa_statement_for_run(
+    input: &SlsaProvenanceInput<'_>,
+    fail_closed: bool,
+) -> Result<sumex_policy::SlsaStatement> {
+    match build_slsa_provenance_checked(input) {
+        Ok(stmt) => Ok(stmt),
+        Err(err) if fail_closed => Err(anyhow::anyhow!(
+            "invalid SLSA provenance input in fail-closed mode: {err}"
+        )),
+        Err(_) => Ok(build_slsa_provenance(input)),
+    }
 }
 
 struct DagRunInput<'a> {
@@ -1302,6 +1334,7 @@ impl SumexEngine {
                 run_state: final_state,
                 policy_eval: &policy_eval,
                 steps: &steps,
+                dag,
                 pipeline_sha256,
                 head_sha,
             })
@@ -2253,6 +2286,7 @@ impl SumexEngine {
             run_state,
             policy_eval,
             steps,
+            dag,
             pipeline_sha256,
             head_sha,
         } = input;
@@ -2267,7 +2301,11 @@ impl SumexEngine {
             .flat_map(|s| s.output_digests.iter().cloned())
             .collect();
         let policy_summary = SlsaPolicySummary::from_evaluation(policy_eval);
-        let stage_labels: Vec<String> = sub.stages.iter().map(|s| s.as_str().to_string()).collect();
+        let effective_stages = collect_effective_run_stages(&sub.stages, steps, dag);
+        let stage_labels: Vec<String> = effective_stages
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect();
         let slsa_input = SlsaProvenanceInput {
             run_id,
             repo_id: &sub.repo_id,
@@ -2283,46 +2321,68 @@ impl SumexEngine {
             policy_summary: Some(&policy_summary),
             stages: &stage_labels,
         };
-        let slsa = build_slsa_provenance_checked(&slsa_input)
-            .unwrap_or_else(|_| build_slsa_provenance(&slsa_input));
+        let will_sign = crate::provenance::should_sign_run(
+            &self.provenance_signing,
+            &effective_stages,
+            run_state,
+        );
+        let slsa = build_slsa_statement_for_run(
+            &slsa_input,
+            self.provenance_signing.fail_closed && will_sign,
+        )
+        .map_err(|err| anyhow::anyhow!("{}", self.redact_str(&format!("{err:#}"))))?;
         let slsa_bytes = serde_json::to_vec(&slsa)?;
         let provenance_cas_hash = self.cas.put_blob(&slsa_bytes).await?;
 
-        let provenance_bundle_cas_hash =
-            if crate::provenance::should_sign_run(&self.provenance_signing, &sub.stages, run_state)
+        let provenance_bundle_cas_hash = if will_sign {
+            match crate::provenance::sign_slsa_statement_with_cosign(
+                &self.provenance_signing,
+                &slsa_bytes,
+            )
+            .await
             {
-                match crate::provenance::sign_slsa_statement_with_cosign(
-                    &self.provenance_signing,
-                    &slsa_bytes,
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        let bundle_hash = self.cas.put_blob(&outcome.bundle_bytes).await?;
-                        info!(
-                            run_id = %run_id,
-                            used_tsa_failover = outcome.used_tsa_failover,
-                            bundle = %bundle_hash,
-                            "signed SLSA v1.0 provenance statement"
-                        );
-                        Some(bundle_hash)
-                    }
-                    Err(err) if self.provenance_signing.fail_closed => {
-                        return Err(err).context("provenance signing failed in fail-closed mode");
-                    }
-                    Err(err) => {
-                        let redacted = self.redact_str(&format!("{err:#}"));
-                        warn!(
-                            run_id = %run_id,
-                            error = %redacted,
-                            "provenance signing failed (fail-open); keeping unsigned SLSA statement"
-                        );
-                        None
-                    }
+                Ok(outcome) => {
+                    let bundle_hash = self.cas.put_blob(&outcome.bundle_bytes).await?;
+                    info!(
+                        run_id = %run_id,
+                        used_tsa_failover = outcome.used_tsa_failover,
+                        bundle = %bundle_hash,
+                        "signed SLSA v1.0 provenance statement"
+                    );
+                    Some(bundle_hash)
                 }
-            } else {
-                None
-            };
+                Err(err) if self.provenance_signing.fail_closed => {
+                    let redacted = self.redact_str(&format!("{err:#}"));
+                    let mut audit = self.audit_log.lock().await;
+                    let _ = audit.append(AuditRecord {
+                        timestamp_unix_ms: now,
+                        actor: sub.actor.clone(),
+                        run_id: run_id.to_string(),
+                        repo_id: sub.repo_id.clone(),
+                        base_commit: sub.base_commit.clone(),
+                        virtual_tree_hash: virtual_tree_hash.to_string(),
+                        run_state: "PROVENANCE_SIGNING_FAILED".to_string(),
+                        policy_decision: format!("{:?}", policy_eval.decision).to_uppercase(),
+                        risk_level: format!("{:?}", policy_eval.risk_level).to_uppercase(),
+                        provenance_cas_hash: provenance_cas_hash.clone(),
+                    });
+                    return Err(anyhow::anyhow!(
+                        "provenance signing failed in fail-closed mode: {redacted}"
+                    ));
+                }
+                Err(err) => {
+                    let redacted = self.redact_str(&format!("{err:#}"));
+                    warn!(
+                        run_id = %run_id,
+                        error = %redacted,
+                        "provenance signing failed (fail-open); keeping unsigned SLSA statement"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let mut audit = self.audit_log.lock().await;
         audit.append(AuditRecord {

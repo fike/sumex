@@ -124,6 +124,7 @@ pub(super) async fn require_bearer_middleware(
     if !state.engine.verify_bearer(auth) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    validate_origin_and_host(request.headers(), state.engine.http_security())?;
     if !state.rate_limiter.allow() {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
@@ -158,18 +159,26 @@ pub(super) fn is_loopback_name(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-pub(super) fn extract_host_name(raw_host: &str) -> Result<String, StatusCode> {
+pub(super) fn extract_host_and_port(raw_host: &str) -> Result<(String, Option<u16>), StatusCode> {
     let trimmed = raw_host.trim();
     if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '\\'))
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '\\' | '?' | '#')
+        })
     {
         return Err(StatusCode::FORBIDDEN);
     }
     let parsed =
         reqwest::Url::parse(&format!("http://{trimmed}")).map_err(|_| StatusCode::FORBIDDEN)?;
-    parsed
+    if parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let hostname = parsed
         .host_str()
         .map(|h| {
             h.strip_prefix('[')
@@ -177,38 +186,65 @@ pub(super) fn extract_host_name(raw_host: &str) -> Result<String, StatusCode> {
                 .unwrap_or(h)
                 .to_ascii_lowercase()
         })
-        .ok_or(StatusCode::FORBIDDEN)
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let port = if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (_, tail) = after_open.split_once(']').ok_or(StatusCode::FORBIDDEN)?;
+        if tail.is_empty() {
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            if port_str.is_empty() {
+                None
+            } else {
+                Some(port_str.parse::<u16>().map_err(|_| StatusCode::FORBIDDEN)?)
+            }
+        } else {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    } else if let Some((_, port_str)) = trimmed.rsplit_once(':') {
+        if port_str.is_empty() {
+            None
+        } else {
+            Some(port_str.parse::<u16>().map_err(|_| StatusCode::FORBIDDEN)?)
+        }
+    } else {
+        None
+    };
+    Ok((hostname, port))
 }
 
 pub(super) fn validate_origin_and_host(
     headers: &HeaderMap,
     cfg: &crate::engine::HttpSecurityConfig,
 ) -> Result<(), StatusCode> {
-    let request_host = if let Some(hv) = headers.get("host") {
-        let raw = hv.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-        let hostname = extract_host_name(raw)?;
-        let allowed_host = cfg.allowed_hosts.iter().any(|h| {
-            h.trim()
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(h.trim())
-                .eq_ignore_ascii_case(&hostname)
-        });
-        if cfg.strict_loopback_host && !is_loopback_name(&hostname) && !allowed_host {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        if !cfg.strict_loopback_host && !cfg.allowed_hosts.is_empty() && !allowed_host {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Some(hostname)
-    } else {
-        None
+    let Some(hv) = headers.get("host") else {
+        return Err(StatusCode::FORBIDDEN);
     };
+    let raw = hv.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+    let (hostname, request_port) = extract_host_and_port(raw)?;
+    let allowed_host = cfg.allowed_hosts.iter().any(|h| {
+        h.trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h.trim())
+            .eq_ignore_ascii_case(&hostname)
+    });
+    if cfg.strict_loopback_host && !is_loopback_name(&hostname) && !allowed_host {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !cfg.strict_loopback_host && !cfg.allowed_hosts.is_empty() && !allowed_host {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     if let Some(ov) = headers.get("origin") {
         let raw_origin = ov.to_str().map_err(|_| StatusCode::FORBIDDEN)?.trim();
         let parsed = reqwest::Url::parse(raw_origin).map_err(|_| StatusCode::FORBIDDEN)?;
-        if !matches!(parsed.scheme(), "http" | "https") {
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
             return Err(StatusCode::FORBIDDEN);
         }
         let origin_host = parsed
@@ -220,17 +256,39 @@ pub(super) fn validate_origin_and_host(
                     .to_ascii_lowercase()
             })
             .ok_or(StatusCode::FORBIDDEN)?;
-        let norm_origin = raw_origin.trim_end_matches('/').to_ascii_lowercase();
+        let origin_port = parsed.port_or_known_default();
         let explicitly_allowed = cfg.allowed_origins.iter().any(|a| {
-            let trimmed = a.trim().trim_end_matches('/').to_ascii_lowercase();
-            trimmed == norm_origin || trimmed == origin_host
+            let trimmed = a.trim().trim_end_matches('/');
+            let Ok(allowed_url) = reqwest::Url::parse(trimmed) else {
+                return false;
+            };
+            if !matches!(allowed_url.scheme(), "http" | "https")
+                || !allowed_url.username().is_empty()
+                || allowed_url.password().is_some()
+                || allowed_url.path() != "/"
+                || allowed_url.query().is_some()
+                || allowed_url.fragment().is_some()
+            {
+                return false;
+            }
+            let Some(allowed_host) = allowed_url.host_str().map(|h| {
+                h.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(h)
+                    .to_ascii_lowercase()
+            }) else {
+                return false;
+            };
+            allowed_url.scheme() == parsed.scheme()
+                && allowed_host.eq_ignore_ascii_case(&origin_host)
+                && allowed_url.port_or_known_default() == origin_port
         });
-        let same_origin = request_host
-            .as_deref()
-            .is_some_and(|rh| rh.eq_ignore_ascii_case(&origin_host));
-        let loopback_ok =
-            is_loopback_name(&origin_host) && request_host.as_deref().is_none_or(is_loopback_name);
-        if !explicitly_allowed && !same_origin && !loopback_ok {
+        let req_effective_port =
+            request_port.unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        let same_origin_or_loopback = origin_port == Some(req_effective_port)
+            && (hostname.eq_ignore_ascii_case(&origin_host)
+                || (is_loopback_name(&origin_host) && is_loopback_name(&hostname)));
+        if !explicitly_allowed && !same_origin_or_loopback {
             return Err(StatusCode::FORBIDDEN);
         }
     }
@@ -372,10 +430,7 @@ pub(super) async fn get_run_http(
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
-pub(super) async fn run_gc(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    if let Err(code) = validate_origin_and_host(&headers, state.engine.http_security()) {
-        return code.into_response();
-    }
+pub(super) async fn run_gc(State(state): State<HttpState>) -> Response {
     match state
         .engine
         .run_gc_cycle(state.engine.gc_max_age_secs())
@@ -446,6 +501,7 @@ mod tests {
             .oneshot(
                 Request::get("/cluster/status")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -513,6 +569,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(call_body.clone()))
                     .unwrap(),
@@ -535,6 +592,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(call_body))
                     .unwrap(),
@@ -563,6 +621,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(status_body))
                     .unwrap(),
@@ -577,6 +636,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/audit/verify")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -603,6 +663,7 @@ export default definePipeline({
                 .oneshot(
                     Request::post("/mcp")
                         .header("authorization", "Bearer secret-tok")
+                        .header("host", "127.0.0.1:8080")
                         .header("content-type", "application/json")
                         .body(Body::from(body))
                         .unwrap(),
@@ -634,6 +695,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(ast_body))
                     .unwrap(),
@@ -659,6 +721,7 @@ export default definePipeline({
                 .oneshot(
                     Request::get(path)
                         .header("authorization", "Bearer secret-tok")
+                        .header("host", "127.0.0.1:8080")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -672,6 +735,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/admin/gc")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -701,6 +765,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(fail_body))
                     .unwrap(),
@@ -727,6 +792,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(diag_body))
                     .unwrap(),
@@ -754,6 +820,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(sec_body))
                     .unwrap(),
@@ -774,6 +841,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/scheduler/status")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -803,6 +871,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/runs/run_does_not_exist")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -815,6 +884,7 @@ export default definePipeline({
             .oneshot(
                 Request::get(format!("/runs/{fail_run_id}"))
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -831,6 +901,7 @@ export default definePipeline({
             .oneshot(
                 Request::get(format!("/runs/{fail_run_id}/events"))
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -930,6 +1001,7 @@ export default definePipeline({
                     .oneshot(
                         Request::post("/mcp")
                             .header("authorization", "Bearer tok")
+                            .header("host", "127.0.0.1:8080")
                             .header("content-type", "application/json")
                             .body(Body::from(body))
                             .unwrap(),
@@ -1072,7 +1144,8 @@ export default definePipeline({
             let mut builder = Request::builder()
                 .method(*method)
                 .uri(*path)
-                .header("authorization", "Bearer secret-tok");
+                .header("authorization", "Bearer secret-tok")
+                .header("host", "127.0.0.1:8080");
             if *method == "POST" && *path == "/mcp" {
                 builder = builder.header("content-type", "application/json");
             }
@@ -1124,6 +1197,7 @@ export default definePipeline({
                 Request::builder()
                     .method("POST")
                     .uri("/admin/gc")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1195,6 +1269,7 @@ export default definePipeline({
                 Request::builder()
                     .method("GET")
                     .uri(format!("/runs/{}/events", run.run_id))
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1219,6 +1294,7 @@ export default definePipeline({
                 Request::builder()
                     .method("POST")
                     .uri("/admin/gc")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1232,6 +1308,7 @@ export default definePipeline({
                 Request::builder()
                     .method("GET")
                     .uri("/runs/run_does_not_exist/events")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1271,6 +1348,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from("{not-json"))
                     .unwrap(),
@@ -1292,6 +1370,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
@@ -1312,6 +1391,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"jsonrpc":"2.0","id":77,"method":"ping"}"#))
                     .unwrap(),
@@ -1334,6 +1414,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#))
                     .unwrap(),
@@ -1354,6 +1435,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#,
@@ -1375,6 +1457,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":12,"method":"ping"}]"#,
@@ -1416,6 +1499,7 @@ export default definePipeline({
                 .oneshot(
                     Request::post("/mcp")
                         .header("authorization", "Bearer secret-tok")
+                        .header("host", "127.0.0.1:8080")
                         .header("content-type", "application/json")
                         .body(Body::from(bad_op_body))
                         .unwrap(),
@@ -1455,6 +1539,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(bad_mode_body))
                     .unwrap(),
@@ -1497,6 +1582,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(exec_body))
                     .unwrap(),
@@ -1520,6 +1606,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"jsonrpc":"2.0","id":24,"method":"tools/list"}"#,
@@ -1547,6 +1634,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/mcp")
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1577,6 +1665,7 @@ export default definePipeline({
             .oneshot(
                 Request::get(format!("/runs/{run_id}/events"))
                     .header("authorization", "Bearer secret-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1680,6 +1769,7 @@ export default definePipeline({
                 .oneshot(
                     Request::get(bad_q)
                         .header("authorization", "Bearer finops-tok")
+                        .header("host", "127.0.0.1:8080")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -1734,6 +1824,7 @@ export default definePipeline({
                 .oneshot(
                     Request::post("/mcp")
                         .header("authorization", "Bearer finops-tok")
+                        .header("host", "127.0.0.1:8080")
                         .header("content-type", "application/json")
                         .body(Body::from(body))
                         .unwrap(),
@@ -1749,6 +1840,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/metrics")
                     .header("authorization", "Bearer finops-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1801,6 +1893,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/finops")
                     .header("authorization", "Bearer finops-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1824,6 +1917,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/finops?repo_id=org/repo-one")
                     .header("authorization", "Bearer finops-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1852,6 +1946,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer finops-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(mcp_finops_body))
                     .unwrap(),
@@ -1874,6 +1969,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer finops-tok")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
@@ -1915,6 +2011,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/finops")
                     .header("authorization", "Bearer finops-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1935,6 +2032,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/metrics")
                     .header("authorization", "Bearer finops-tok")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2037,6 +2135,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer tok-lim")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&too_many).unwrap()))
                     .unwrap(),
@@ -2061,6 +2160,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer tok-lim")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&ok_batch).unwrap()))
                     .unwrap(),
@@ -2075,6 +2175,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/mcp")
                     .header("authorization", "Bearer tok-lim")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2086,6 +2187,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/mcp")
                     .header("authorization", "Bearer tok-lim")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2101,6 +2203,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/mcp")
                     .header("authorization", "Bearer tok-lim")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2116,6 +2219,7 @@ export default definePipeline({
             .oneshot(
                 Request::post("/mcp")
                     .header("authorization", "Bearer tok-lim")
+                    .header("host", "127.0.0.1:8080")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
@@ -2154,6 +2258,7 @@ export default definePipeline({
                 .oneshot(
                     Request::get("/cluster/status")
                         .header("authorization", "Bearer tok-lim")
+                        .header("host", "127.0.0.1:8080")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -2200,6 +2305,7 @@ export default definePipeline({
                 Request::builder()
                     .method("POST")
                     .uri("/admin/gc")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2220,6 +2326,7 @@ export default definePipeline({
                 Request::builder()
                     .method("GET")
                     .uri("/audit/verify")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2263,6 +2370,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/mcp")
                     .header("authorization", "Bearer tok-shut")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2275,6 +2383,7 @@ export default definePipeline({
             .oneshot(
                 Request::get("/runs/run-live/events")
                     .header("authorization", "Bearer tok-shut")
+                    .header("host", "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2301,5 +2410,185 @@ export default definePipeline({
             .await
             .expect("run events SSE must close promptly on shutdown")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wave_a2_global_host_origin_cross_port_and_finops_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let dyn_secret = format!("ghp_{}", "f".repeat(36));
+        let cas_dir = dir.path().join(format!("cas_{dyn_secret}"));
+        let cas = CasStore::open(&cas_dir).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let mut vault = SecretVault::new();
+        vault.insert("FINOPS_ERR_SEC", &dyn_secret);
+        let sec = crate::engine::HttpSecurityConfig {
+            strict_loopback_host: true,
+            allowed_hosts: vec!["ci.internal".into(), "[::1]".into()],
+            allowed_origins: vec!["https://ui.internal".into()],
+            ..crate::engine::HttpSecurityConfig::default()
+        };
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                Some("tok-sec".into()),
+                audit,
+                None,
+                vault,
+            )
+            .with_http_security(sec),
+        );
+        let app = build_http_router(engine.clone(), None, None);
+
+        // 1. Missing Host header fails closed (403) across protected routes, while /healthz stays open.
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        for (method, path) in [("GET", "/metrics"), ("GET", "/finops"), ("POST", "/mcp")] {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", "Bearer tok-sec");
+            let body = if method == "POST" {
+                b = b.header("content-type", "application/json");
+                Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            } else {
+                Body::empty()
+            };
+            assert_eq!(
+                app.clone()
+                    .oneshot(b.body(body).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 without Host for {method} {path}"
+            );
+        }
+
+        // 2. Host parsing edge cases (IPv6, invalid port, userinfo, path, trailing colon, bad chars).
+        assert_eq!(
+            extract_host_and_port("[::1]:8080"),
+            Ok(("::1".into(), Some(8080)))
+        );
+        assert_eq!(extract_host_and_port("[::1]"), Ok(("::1".into(), None)));
+        assert_eq!(
+            extract_host_and_port("ci.internal:443"),
+            Ok(("ci.internal".into(), Some(443)))
+        );
+        assert_eq!(
+            extract_host_and_port("ci.internal:"),
+            Ok(("ci.internal".into(), None))
+        );
+        assert_eq!(extract_host_and_port("[::1]:"), Ok(("::1".into(), None)));
+        for bad_host in [
+            "",
+            "evil.example/path",
+            "user@127.0.0.1:8080",
+            "127.0.0.1:notaport",
+            "[::1]:notaport",
+            "[::1]extra",
+            "127.0.0.1?q=1",
+            "127.0.0.1#frag",
+            "127.0.0.1\\x",
+            "127.0.0.1 8080",
+        ] {
+            assert_eq!(
+                extract_host_and_port(bad_host),
+                Err(StatusCode::FORBIDDEN),
+                "expected FORBIDDEN for bad host '{bad_host}'"
+            );
+        }
+
+        // 3. Cross-port loopback Origin rejected; same-port loopback accepted.
+        let mut h_cross_port = HeaderMap::new();
+        h_cross_port.insert("host", "127.0.0.1:8080".parse().unwrap());
+        h_cross_port.insert("origin", "http://127.0.0.1:3000".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_cross_port, engine.http_security()),
+            Err(StatusCode::FORBIDDEN)
+        );
+        h_cross_port.insert("origin", "http://localhost".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_cross_port, engine.http_security()),
+            Err(StatusCode::FORBIDDEN)
+        );
+        h_cross_port.insert("origin", "http://localhost:8080".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_cross_port, engine.http_security()),
+            Ok(())
+        );
+        h_cross_port.insert("origin", "http://127.0.0.1:8080".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_cross_port, engine.http_security()),
+            Ok(())
+        );
+
+        // 4. Explicit allowed_origins checks scheme, host, and effective port strictly.
+        let mut h_allow = HeaderMap::new();
+        h_allow.insert("host", "ci.internal:8080".parse().unwrap());
+        for (origin, expected) in [
+            ("https://ui.internal", Ok(())),
+            ("https://ui.internal:443", Ok(())),
+            ("https://ui.internal/", Ok(())),
+            ("http://ui.internal", Err(StatusCode::FORBIDDEN)),
+            ("https://ui.internal:8443", Err(StatusCode::FORBIDDEN)),
+            ("https://ui.internal/sub", Err(StatusCode::FORBIDDEN)),
+            ("https://user@ui.internal", Err(StatusCode::FORBIDDEN)),
+            ("ftp://ui.internal", Err(StatusCode::FORBIDDEN)),
+        ] {
+            h_allow.insert("origin", origin.parse().unwrap());
+            assert_eq!(
+                validate_origin_and_host(&h_allow, engine.http_security()),
+                expected,
+                "origin '{origin}'"
+            );
+        }
+
+        // 5. Default-port HTTPS reverse proxy case (Host without explicit port).
+        let mut h_tls = HeaderMap::new();
+        h_tls.insert("host", "ci.internal".parse().unwrap());
+        h_tls.insert("origin", "https://ci.internal".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_tls, engine.http_security()),
+            Ok(())
+        );
+        h_tls.insert("origin", "https://ci.internal:8443".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_tls, engine.http_security()),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        // 6. Strict non-loopback mode rejects hosts outside non-empty allowed_hosts.
+        let non_loopback_cfg = crate::engine::HttpSecurityConfig {
+            strict_loopback_host: false,
+            allowed_hosts: vec!["ci.internal".into()],
+            ..crate::engine::HttpSecurityConfig::default()
+        };
+        let mut h_nl = HeaderMap::new();
+        h_nl.insert("host", "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_nl, &non_loopback_cfg),
+            Err(StatusCode::FORBIDDEN)
+        );
+        h_nl.insert("host", "ci.internal".parse().unwrap());
+        assert_eq!(validate_origin_and_host(&h_nl, &non_loopback_cfg), Ok(()));
+
+        // 7. get_finops MCP tool redacts engine errors.
+        std::fs::remove_dir_all(&cas_dir).unwrap();
+        std::fs::write(&cas_dir, b"not a directory").unwrap();
+        let err = tools::dispatch_tool(&engine, "get_finops", json!({})).await;
+        match err {
+            Err(tools::ToolDispatchError::Execution(msg)) => {
+                assert!(!msg.contains(&dyn_secret), "{msg}");
+            }
+            _ => panic!("expected redacted ToolDispatchError::Execution from get_finops"),
+        }
     }
 }

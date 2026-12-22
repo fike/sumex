@@ -546,7 +546,7 @@ mod tests {
         assert!(appsec_md.contains("`TRACK`: 1"));
         assert!(appsec_md.contains("`KEV`: 1"));
         assert!(appsec_md.contains("pkg/a.rs:2"));
-        assert!(appsec_md.contains("[REDACTED_BY_SUMEX]"));
+        assert!(appsec_md.contains("\\[REDACTED_BY_SUMEX\\]"));
         assert!(!appsec_md.contains(&dyn_secret));
         assert!(appsec_md.contains("\\| &lt;b&gt;tag&lt;/b&gt;"));
         assert!(appsec_md.contains("Showing top 15 of 18"));
@@ -666,7 +666,7 @@ mod tests {
         assert!(eval_md.contains("✅ PASS"));
         assert!(eval_md.contains("❌ FAIL"));
         assert!(eval_md.contains("`0.95`"));
-        assert!(eval_md.contains("[REDACTED_BY_SUMEX]"));
+        assert!(eval_md.contains("\\[REDACTED_BY_SUMEX\\]"));
         assert!(!eval_md.contains(&dyn_secret));
         assert!(eval_md.contains("\\| &lt;script&gt;"));
 

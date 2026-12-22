@@ -76,6 +76,15 @@ pub(super) fn order_existing_check_runs(map: &mut HashMap<String, Vec<ExistingCh
 pub fn build_check_run_annotations(
     diagnostics: &[sumex_distill::DistilledDiagnostics],
 ) -> Vec<serde_json::Value> {
+    build_check_run_annotations_with_redactor(diagnostics, &|s| s.to_string())
+}
+
+/// Converts distilled diagnostics into GitHub Checks API `output.annotations` (capped at 50 items),
+/// redacting `path`, `title`, and `message` fields through `redact`.
+pub fn build_check_run_annotations_with_redactor(
+    diagnostics: &[sumex_distill::DistilledDiagnostics],
+    redact: &dyn Fn(&str) -> String,
+) -> Vec<serde_json::Value> {
     let mut annotations = Vec::new();
     for report in diagnostics {
         for diag in &report.diagnostics {
@@ -109,12 +118,12 @@ pub fn build_check_run_annotations(
                 _ => diag.message.clone(),
             };
             annotations.push(serde_json::json!({
-                "path": path,
+                "path": redact(&path),
                 "start_line": line,
                 "end_line": end_line,
                 "annotation_level": annotation_level,
-                "title": truncate(&title, 250),
-                "message": truncate(&message, 60000),
+                "title": truncate(&redact(&title), 250),
+                "message": truncate(&redact(&message), 60000),
             }));
         }
     }
@@ -249,6 +258,24 @@ pub(super) fn format_console_log_section(raw_clean_log: &str, max_bytes: usize) 
     )
 }
 
+pub(super) fn sanitize_untrusted_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '!' if chars.peek().copied() == Some('[') => {
+                out.push_str("\\![");
+                chars.next();
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub(super) fn append_diagnostics_markdown(
     md: &mut String,
     report: &sumex_distill::DistilledDiagnostics,
@@ -264,7 +291,10 @@ pub(super) fn append_diagnostics_markdown(
         if let Some(hint) = &d.hint
             && !hint.trim().is_empty()
         {
-            md.push_str(&format!("{indent}  - *Hint:* {}\n", hint.trim()));
+            md.push_str(&format!(
+                "{indent}  - *Hint:* {}\n",
+                sanitize_untrusted_markdown(hint.trim())
+            ));
         }
         if let Some(ctx) = &d.ast_context
             && !ctx.snippet.trim().is_empty()
@@ -409,7 +439,7 @@ pub(super) fn build_step_check_output_with_redactor(
         "text": truncate(&text_md, 60000),
     });
     if let Some(report) = diag_opt {
-        let anns = build_check_run_annotations(std::slice::from_ref(report));
+        let anns = build_check_run_annotations_with_redactor(std::slice::from_ref(report), redact);
         if !anns.is_empty()
             && let Some(obj) = out.as_object_mut()
         {
@@ -716,9 +746,9 @@ pub(super) fn format_diagnostic_bullet(
     let code = d
         .code
         .as_deref()
-        .map(|c| format!("[`{c}`] "))
+        .map(|c| format!("[`{}`] ", super::sticky_comment::sanitize_code_cell(c)))
         .unwrap_or_default();
-    format!("{prefix}{code}{}", d.message)
+    format!("{prefix}{code}{}", sanitize_untrusted_markdown(&d.message))
 }
 
 pub(super) fn tail_non_empty_lines(raw: &str, max_lines: usize) -> String {
@@ -1121,7 +1151,7 @@ impl GitHubPoller {
                 if raw.trim().is_empty() {
                     "(empty output — exit 0)".to_string()
                 } else {
-                    raw
+                    self.engine.redact_str(&raw)
                 }
             }
             Err(_) => "(log not found in CAS)".to_string(),
@@ -1836,7 +1866,9 @@ impl GitHubPoller {
         evidence_md: &str,
     ) -> Result<Option<String>> {
         let (conclusion, title, summary) = check_run_verdict_for_run(res);
-        let annotations = build_check_run_annotations(&res.diagnostics);
+        let annotations = build_check_run_annotations_with_redactor(&res.diagnostics, &|s| {
+            self.engine.redact_str(s)
+        });
         let mut output = serde_json::json!({
             "title": truncate(&title, 255),
             "summary": truncate(&summary, 60000),
