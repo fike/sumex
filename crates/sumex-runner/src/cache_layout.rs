@@ -98,6 +98,18 @@ impl ToolchainCacheLayout {
 }
 
 const MAX_INHERITED_GIT_CONFIG_ENTRIES: usize = 64;
+pub(crate) const CARGO_DENY_DEFAULT_ADVISORY_DB_DIR: &str = "advisory-db-3157b0e258782691";
+
+fn ensure_offline_cargo_deny_advisory_db(cargo_home: &Path, advisory_db: &Path) -> Option<PathBuf> {
+    let advisory_dbs = cargo_home.join("advisory-dbs");
+    std::fs::create_dir_all(&advisory_dbs).ok()?;
+    let deny_link = advisory_dbs.join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+    if deny_link.symlink_metadata().is_err() {
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(advisory_db, &deny_link);
+    }
+    deny_link.is_dir().then_some(deny_link)
+}
 
 /// Returns `true` when Cargo `config.toml` content enables offline mode via
 /// `[net] offline = true` or top-level `net.offline = true`.
@@ -232,6 +244,18 @@ fn detect_offline_cargo_env(
             &mut idx,
             "safe.directory".to_string(),
             canon_str.to_string(),
+        );
+    }
+    if let Some(deny_link) = ensure_offline_cargo_deny_advisory_db(&ch, &advisory_db)
+        && let Some(deny_str) = deny_link
+            .to_str()
+            .filter(|s| !has_unsafe_git_config_chars(s))
+    {
+        push_git_config_entry(
+            &mut env,
+            &mut idx,
+            "safe.directory".to_string(),
+            deny_str.to_string(),
         );
     }
     env.insert("GIT_CONFIG_COUNT".to_string(), idx.to_string());
@@ -514,6 +538,10 @@ mod tests {
         #[cfg(unix)]
         {
             let canon = std::fs::canonicalize(&db_link).unwrap();
+            let deny_link = cargo_home
+                .join("advisory-dbs")
+                .join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+            assert!(deny_link.is_dir());
             assert_eq!(
                 offline_env.get("GIT_CONFIG_KEY_6").map(String::as_str),
                 Some("safe.directory")
@@ -523,8 +551,30 @@ mod tests {
                 Some(canon.to_str().unwrap())
             );
             assert_eq!(
+                offline_env.get("GIT_CONFIG_KEY_7").map(String::as_str),
+                Some("safe.directory")
+            );
+            assert_eq!(
+                offline_env.get("GIT_CONFIG_VALUE_7").map(String::as_str),
+                Some(deny_link.to_str().unwrap())
+            );
+            assert_eq!(
                 offline_env.get("GIT_CONFIG_COUNT").map(String::as_str),
-                Some("7")
+                Some("8")
+            );
+            // Idempotent when symlink already exists.
+            assert_eq!(
+                ensure_offline_cargo_deny_advisory_db(&cargo_home, &db_link),
+                Some(deny_link.clone())
+            );
+            assert_eq!(std::fs::canonicalize(&deny_link).unwrap(), canon);
+            // Returns None when advisory-dbs cannot be created (blocked by regular file).
+            let blocked_cargo = dir.path().join("blocked-cargo");
+            std::fs::create_dir_all(&blocked_cargo).unwrap();
+            std::fs::write(blocked_cargo.join("advisory-dbs"), b"not-a-dir").unwrap();
+            assert_eq!(
+                ensure_offline_cargo_deny_advisory_db(&blocked_cargo, &db_link),
+                None
             );
         }
 

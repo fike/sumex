@@ -169,7 +169,7 @@ pub fn resolve_action_env(step: &StepSpec) -> ResolvedActionEnv {
         .env_allowlist
         .iter()
         .map(|key| {
-            let val = (!is_denied_allowlist_env_var(key))
+            let val = (!is_denied_allowlist_env_var(key) && !is_protected_runner_env_var(key))
                 .then(|| std::env::var(key).ok())
                 .flatten();
             (key.clone(), val)
@@ -178,7 +178,11 @@ pub fn resolve_action_env(step: &StepSpec) -> ResolvedActionEnv {
     let static_env: Vec<(String, String)> = step
         .env
         .iter()
-        .filter(|(key, val)| !is_denied_static_env_var(key) && !val.contains('\0'))
+        .filter(|(key, val)| {
+            !is_denied_static_env_var(key)
+                && !is_protected_runner_env_var(key)
+                && !val.contains('\0')
+        })
         .map(|(key, val)| (key.clone(), val.clone()))
         .collect();
     (allowlisted, static_env)

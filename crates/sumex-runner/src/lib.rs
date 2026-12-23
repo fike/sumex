@@ -32,6 +32,7 @@ pub use local::{
     resolve_contained_workdir,
 };
 pub use overlay::{OverlayBackend, OverlayMount};
+pub use process::retry_spawn_on_etxtbsy;
 pub(crate) use process::spawn_command_retrying_etxtbsy;
 pub use sandbox::{
     KernelCapabilities, KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig,
@@ -1064,19 +1065,26 @@ mod tests {
             }
         }
 
-        // Verify resolve_allowlisted_env suppresses denied secrets while keeping normal env names.
+        // Verify resolve_allowlisted_env suppresses denied secrets and protected runner vars while keeping normal env names.
         let mut env_step = mk_step(vec!["true"], 5000);
         let denied_var = format!("{}_{}", "GITHUB", "TOKEN");
         env_step.env_allowlist = vec![
             denied_var.clone(),
             "PATH".to_string(),
+            "CARGO_PKG_NAME".to_string(),
             "SUMEX_MISSING_ENV_XYZ".to_string(),
         ];
         let resolved = resolve_allowlisted_env(&env_step);
         assert_eq!(resolved[0], (denied_var, None));
-        assert_eq!(resolved[1].0, "PATH");
-        assert!(resolved[1].1.is_some());
-        assert_eq!(resolved[2], ("SUMEX_MISSING_ENV_XYZ".to_string(), None));
+        assert_eq!(resolved[1], ("PATH".to_string(), None));
+        assert_eq!(
+            resolved[2],
+            (
+                "CARGO_PKG_NAME".to_string(),
+                Some("sumex-runner".to_string())
+            )
+        );
+        assert_eq!(resolved[3], ("SUMEX_MISSING_ENV_XYZ".to_string(), None));
     }
 
     #[tokio::test]
@@ -1153,10 +1161,6 @@ mod tests {
             vec![
                 ("SUMEX_TEST_VAR".to_string(), None),
                 ("static:A_VAR".to_string(), Some("1".to_string())),
-                (
-                    "static:CARGO_TARGET_DIR".to_string(),
-                    Some("/host/escape".to_string()),
-                ),
                 ("static:Z_VAR".to_string(), Some("2".to_string())),
             ]
         );
@@ -1166,7 +1170,6 @@ mod tests {
             static_only,
             vec![
                 ("A_VAR".to_string(), "1".to_string()),
-                ("CARGO_TARGET_DIR".to_string(), "/host/escape".to_string()),
                 ("Z_VAR".to_string(), "2".to_string()),
             ]
         );

@@ -276,6 +276,10 @@ pub fn build_landlock_policy_paths(
         push_safe_derived_path(&mut ro_paths, PathBuf::from(diff_file));
     }
     if let Some(ref cargo_home) = resolved_cargo_home {
+        let adv_dbs = cargo_home.join("advisory-dbs");
+        if adv_dbs.is_dir() {
+            push_safe_derived_path(&mut rw_paths, adv_dbs);
+        }
         let adv_db = cargo_home.join("advisory-db");
         if let Ok(canon) = std::fs::canonicalize(&adv_db)
             && canon.is_dir()
@@ -727,18 +731,32 @@ mod tests {
                 .contains(&PathBuf::from("/tmp/../etc"))
         );
 
-        // Symlinked advisory-db outside CARGO_HOME is added to ro_paths; in-tree dir is not duplicated.
+        // Symlinked advisory-db outside CARGO_HOME is added to ro_paths; advisory-dbs is RW for db.lock; in-tree dir is not duplicated.
         #[cfg(unix)]
         {
             let ext_db = tmp.path().join("external-advisory-db");
             std::fs::create_dir_all(&ext_db).unwrap();
+            let ext_canon = std::fs::canonicalize(&ext_db).unwrap();
             std::os::unix::fs::symlink(&ext_db, explicit_cargo.join("advisory-db")).unwrap();
+            let adv_dbs = explicit_cargo.join("advisory-dbs");
+            std::fs::create_dir_all(&adv_dbs).unwrap();
+            std::os::unix::fs::symlink(
+                &ext_db,
+                adv_dbs.join(crate::cache_layout::CARGO_DENY_DEFAULT_ADVISORY_DB_DIR),
+            )
+            .unwrap();
             let symlink_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
-            assert!(
-                symlink_policy
-                    .ro_paths
-                    .contains(&std::fs::canonicalize(&ext_db).unwrap())
-            );
+            assert!(symlink_policy.ro_paths.contains(&ext_canon));
+            assert!(symlink_policy.rw_paths.contains(&adv_dbs));
+            assert!(!symlink_policy.rw_paths.contains(&ext_canon));
+
+            env.insert("CARGO_NET_OFFLINE".into(), "true".into());
+            let offline_adv_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+            assert!(offline_adv_policy.rw_paths.contains(&adv_dbs));
+            assert!(offline_adv_policy.ro_paths.contains(&ext_canon));
+            assert!(!offline_adv_policy.rw_paths.contains(&ext_canon));
+            env.remove("CARGO_NET_OFFLINE");
+
             let local_db = cargo_dir.join("advisory-db");
             std::fs::create_dir_all(&local_db).unwrap();
             env.insert(
