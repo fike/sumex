@@ -167,6 +167,10 @@ impl SandboxRunner for LocalIsolatedRunner {
         "local_isolated"
     }
 
+    fn isolates_workspace(&self) -> bool {
+        false
+    }
+
     async fn execute_step(
         &self,
         workspace_root: &Path,
@@ -203,6 +207,10 @@ impl SandboxRunner for LocalIsolatedRunner {
 impl SandboxRunner for EnvLocalRunner {
     fn backend_name(&self) -> &'static str {
         "local_isolated"
+    }
+
+    fn isolates_workspace(&self) -> bool {
+        false
     }
 
     async fn execute_step(

@@ -65,6 +65,7 @@ pub(super) async fn read_pipeline_ts_from_commit(
 pub(super) async fn evaluate_commit_dag(
     mirror_dir: &Path,
     sha: &str,
+    dsl_eval_semaphore: &tokio::sync::Semaphore,
 ) -> Option<sumex_core::DagSpec> {
     if !is_safe_git_rev(sha) {
         return None;
@@ -76,12 +77,20 @@ pub(super) async fn evaluate_commit_dag(
     if !out.status.success() {
         return None;
     }
-    let ts = String::from_utf8_lossy(&out.stdout);
-    evaluate_pipeline_ts(&ts).ok()
+    let ts = String::from_utf8_lossy(&out.stdout).into_owned();
+    let _permit = dsl_eval_semaphore.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || evaluate_pipeline_ts(&ts))
+        .await
+        .ok()?
+        .ok()
 }
 
-pub(super) async fn repo_commit_has_release_stage(mirror_dir: &Path, sha: &str) -> bool {
-    evaluate_commit_dag(mirror_dir, sha)
+pub(super) async fn repo_commit_has_release_stage(
+    mirror_dir: &Path,
+    sha: &str,
+    dsl_eval_semaphore: &tokio::sync::Semaphore,
+) -> bool {
+    evaluate_commit_dag(mirror_dir, sha, dsl_eval_semaphore)
         .await
         .map(|dag| dag.steps.iter().any(|s| s.stage == Stage::Release))
         .unwrap_or(false)
@@ -110,8 +119,17 @@ pub(super) fn plan_steps_from_dag(
     ordered
 }
 
-pub(super) fn load_planned_steps_from_ts(ts: &str, stages: &[Stage]) -> Vec<sumex_core::StepSpec> {
-    let Ok(dag) = evaluate_pipeline_ts(ts) else {
+pub(super) async fn load_planned_steps_from_ts(
+    ts: &str,
+    stages: &[Stage],
+    dsl_eval_semaphore: &tokio::sync::Semaphore,
+) -> Vec<sumex_core::StepSpec> {
+    let ts_owned = ts.to_string();
+    let Ok(_permit) = dsl_eval_semaphore.acquire().await else {
+        return Vec::new();
+    };
+    let Ok(Ok(dag)) = tokio::task::spawn_blocking(move || evaluate_pipeline_ts(&ts_owned)).await
+    else {
         return Vec::new();
     };
     plan_steps_from_dag(&dag, stages)
@@ -121,8 +139,9 @@ pub(super) async fn load_planned_steps_for_commit(
     mirror_dir: &Path,
     sha: &str,
     stages: &[Stage],
+    dsl_eval_semaphore: &tokio::sync::Semaphore,
 ) -> Vec<sumex_core::StepSpec> {
-    let Some(dag) = evaluate_commit_dag(mirror_dir, sha).await else {
+    let Some(dag) = evaluate_commit_dag(mirror_dir, sha, dsl_eval_semaphore).await else {
         return Vec::new();
     };
     plan_steps_from_dag(&dag, stages)

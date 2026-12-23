@@ -563,6 +563,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                                 ..Default::default()
                             };
                             let _ = engine.cas.upsert_run(&stored).await;
+                            engine.invalidate_metrics_finops_cache().await;
                         }
                         let ev = pb::RunEvent {
                             run_id: run_id_bg.clone(),

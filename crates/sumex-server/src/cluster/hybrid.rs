@@ -89,6 +89,14 @@ impl SandboxRunner for TieredClusterRunner {
         }
     }
 
+    fn isolates_workspace(&self) -> bool {
+        self.warm_pool.isolates_workspace()
+            && self
+                .ephemeral_pool
+                .as_ref()
+                .is_none_or(|p| p.isolates_workspace())
+    }
+
     async fn execute_step(
         &self,
         workspace_root: &Path,
@@ -352,6 +360,15 @@ impl HybridSpilloverRunner {
 impl SandboxRunner for HybridSpilloverRunner {
     fn backend_name(&self) -> &'static str {
         "hybrid_local_spillover"
+    }
+
+    fn isolates_workspace(&self) -> bool {
+        self.local_runner.isolates_workspace()
+            && self.remote_pool_a.isolates_workspace()
+            && self
+                .ephemeral_pool_b
+                .as_ref()
+                .is_none_or(|p| p.isolates_workspace())
     }
 
     async fn execute_step(

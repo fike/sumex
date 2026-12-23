@@ -2277,7 +2277,8 @@ impl GitHubPoller {
             )
             .await?;
 
-        if !repo_commit_has_release_stage(&mirror_path, sha).await {
+        if !repo_commit_has_release_stage(&mirror_path, sha, &self.engine.dsl_eval_semaphore).await
+        {
             info!(repo = %repo, tag = %tag, "skipping tag without release-stage steps in .sumex/pipeline.ts");
             return Ok(());
         }

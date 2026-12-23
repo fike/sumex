@@ -1609,6 +1609,20 @@ async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
             record_migration(&mut conn, 5, "v5_runs_provenance_bundle", now).await?;
         }
 
+        if !applied.contains(&6) {
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_action_cache_created_at ON action_cache(created_at);",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_runs_state_created ON runs(state, created_at);",
+            )
+            .execute(&mut *conn)
+            .await?;
+            record_migration(&mut conn, 6, "v6_perf_indexes", now).await?;
+        }
+
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -3024,7 +3038,17 @@ mod tests {
                 .unwrap();
         assert_eq!(
             mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        let idx_names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_action_cache_created_at', 'idx_runs_state_created') ORDER BY name",
+        )
+        .fetch_all(&cas.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            idx_names,
+            vec!["idx_action_cache_created_at", "idx_runs_state_created"]
         );
 
         // Reopening is idempotent and does not rewrite applied_at.

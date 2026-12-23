@@ -30,7 +30,6 @@ use sumex_core::{
     StoredRun, VirtualWorkspace,
 };
 use sumex_distill::{DistillRequest, DistilledDiagnostics, EvalVerdict, distill_output};
-use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::{
     AuditActor, AuditRecord, PolicyDecision, PolicyEvaluation, PolicyFileDelta, PolicyFileOp,
     SlsaArtifactDigest, SlsaPolicySummary, SlsaProvenanceInput, build_slsa_provenance,
@@ -1601,34 +1600,15 @@ impl SumexEngine {
         };
         let pipeline_sha256 = Some(sumex_core::cas::sha256_hex(ts_source.as_bytes()));
 
-        let dag = {
-            let _dsl_permit = self
-                .dsl_eval_semaphore
-                .acquire()
-                .await
-                .map_err(|_| WaveFailure {
-                    err: anyhow::anyhow!("DSL evaluation semaphore closed"),
-                    step_results: vec![],
-                    diagnostics: vec![],
-                    dag: None,
-                })?;
-            tokio::task::spawn_blocking(move || evaluate_pipeline_ts(&ts_source))
-                .await
-                .context("DSL evaluation task panicked")
-                .map_err(|err| WaveFailure {
-                    err,
-                    step_results: vec![],
-                    diagnostics: vec![],
-                    dag: None,
-                })?
-                .context("failed to evaluate .sumex/pipeline.ts")
-                .map_err(|err| WaveFailure {
-                    err,
-                    step_results: vec![],
-                    diagnostics: vec![],
-                    dag: None,
-                })?
-        };
+        let dag = self
+            .evaluate_pipeline_ts_offloaded(ts_source)
+            .await
+            .map_err(|err| WaveFailure {
+                err,
+                step_results: vec![],
+                diagnostics: vec![],
+                dag: None,
+            })?;
         for target in &sub.target_steps {
             let known =
                 dag.step_by_id(target).is_some() || dag.evals.iter().any(|e| &e.id == target);
@@ -1657,7 +1637,21 @@ impl SumexEngine {
         let mut all_diagnostics = Vec::new();
         let mut any_failed = false;
         let mut file_index = if pinned_pipeline_written {
-            sumex_core::WorkspaceFileIndex::scan(&ws.root).map_err(|e| WaveFailure {
+            let mut idx = ws.initial_index.clone();
+            let ws_root = ws.root.clone();
+            tokio::task::spawn_blocking(move || {
+                idx.refresh_paths(&ws_root, &[".sumex/pipeline.ts".to_string()])?;
+                Ok::<_, std::io::Error>(idx)
+            })
+            .await
+            .context("workspace index refresh task panicked")
+            .map_err(|err| WaveFailure {
+                err,
+                step_results: vec![],
+                diagnostics: vec![],
+                dag: Some(Box::new(dag.clone())),
+            })?
+            .map_err(|e| WaveFailure {
                 err: anyhow::Error::from(e),
                 step_results: vec![],
                 diagnostics: vec![],
@@ -1666,7 +1660,8 @@ impl SumexEngine {
         } else {
             ws.initial_index.clone()
         };
-        let mut wave_had_execution = false;
+        let mut wave_dirty_paths: Vec<String> = Vec::new();
+        let mut wave_requires_full_scan = false;
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
         let force_high_risk_isolation = options.force_high_risk_isolation;
@@ -1709,15 +1704,51 @@ impl SumexEngine {
                     dag: Some(Box::new(dag)),
                 });
             }
-            if wave_had_execution {
-                file_index =
-                    sumex_core::WorkspaceFileIndex::scan(&ws.root).map_err(|e| WaveFailure {
-                        err: anyhow::Error::from(e),
-                        step_results: step_results.clone(),
-                        diagnostics: all_diagnostics.clone(),
-                        dag: Some(Box::new(dag.clone())),
-                    })?;
-                wave_had_execution = false;
+            if wave_requires_full_scan {
+                let ws_root = ws.root.clone();
+                file_index = tokio::task::spawn_blocking(move || {
+                    sumex_core::WorkspaceFileIndex::scan(&ws_root)
+                })
+                .await
+                .context("workspace index scan task panicked")
+                .map_err(|err| WaveFailure {
+                    err,
+                    step_results: step_results.clone(),
+                    diagnostics: all_diagnostics.clone(),
+                    dag: Some(Box::new(dag.clone())),
+                })?
+                .map_err(|e| WaveFailure {
+                    err: anyhow::Error::from(e),
+                    step_results: step_results.clone(),
+                    diagnostics: all_diagnostics.clone(),
+                    dag: Some(Box::new(dag.clone())),
+                })?;
+                wave_requires_full_scan = false;
+                wave_dirty_paths.clear();
+            } else if !wave_dirty_paths.is_empty() {
+                let mut dirty = std::mem::take(&mut wave_dirty_paths);
+                dirty.sort();
+                dirty.dedup();
+                let mut idx = file_index;
+                let ws_root = ws.root.clone();
+                file_index = tokio::task::spawn_blocking(move || {
+                    idx.refresh_paths(&ws_root, &dirty)?;
+                    Ok::<_, std::io::Error>(idx)
+                })
+                .await
+                .context("workspace index refresh task panicked")
+                .map_err(|err| WaveFailure {
+                    err,
+                    step_results: step_results.clone(),
+                    diagnostics: all_diagnostics.clone(),
+                    dag: Some(Box::new(dag.clone())),
+                })?
+                .map_err(|e| WaveFailure {
+                    err: anyhow::Error::from(e),
+                    step_results: step_results.clone(),
+                    diagnostics: all_diagnostics.clone(),
+                    dag: Some(Box::new(dag.clone())),
+                })?;
             }
             let observer = &observer_owned;
             let options = cancel_rx_run.clone();
@@ -1835,7 +1866,7 @@ impl SumexEngine {
                             })?
                     {
                         if !cached.outputs.is_empty() {
-                            wave_had_execution = true;
+                            wave_dirty_paths.extend(cached.outputs.iter().map(|o| o.path.clone()));
                         }
                         passed_steps.insert(step.id.clone());
                         let output_digests = cached
@@ -2230,51 +2261,54 @@ impl SumexEngine {
                         }
                     }
 
-                    let output_digests = if passed {
+                    let (output_digests, written_outputs) = if passed {
                         let collected_outputs = if allow_cache_write
                             && step.cache_policy == CachePolicy::ReadWrite
                             && !flaky_detected
                         {
-                                let cached_outputs =
-                                    collect_and_store_outputs(&cas, &ws_root, &step.outputs)
-                                        .await?;
-                                let entry = ActionCacheEntry {
-                                    action_key,
+                            let cached_outputs =
+                                collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?;
+                            let entry = ActionCacheEntry {
+                                action_key,
+                                exit_code: exec.exit_code,
+                                raw_log_cas_hash: raw_log_hash.clone(),
+                                distilled_json: distilled_json.clone(),
+                                duration_ms: exec.duration_ms,
+                                outputs: cached_outputs.clone(),
+                            };
+                            let _ = cas.put_action_cache(&entry).await;
+
+                            if let Some(ast_key) = ast_action_key {
+                                let ast_entry = ActionCacheEntry {
+                                    action_key: ast_key,
                                     exit_code: exec.exit_code,
                                     raw_log_cas_hash: raw_log_hash.clone(),
-                                    distilled_json: distilled_json.clone(),
+                                    distilled_json,
                                     duration_ms: exec.duration_ms,
                                     outputs: cached_outputs.clone(),
                                 };
-                                let _ = cas.put_action_cache(&entry).await;
-
-                                if let Some(ast_key) = ast_action_key {
-                                    let ast_entry = ActionCacheEntry {
-                                        action_key: ast_key,
-                                        exit_code: exec.exit_code,
-                                        raw_log_cas_hash: raw_log_hash.clone(),
-                                        distilled_json,
-                                        duration_ms: exec.duration_ms,
-                                        outputs: cached_outputs.clone(),
-                                    };
-                                    let _ = cas.put_action_cache(&ast_entry).await;
-                                }
-                                cached_outputs
-                            } else if !step.outputs.is_empty() {
-                                collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?
-                            } else {
-                                Vec::new()
-                            };
-                        collected_outputs
+                                let _ = cas.put_action_cache(&ast_entry).await;
+                            }
+                            cached_outputs
+                        } else if !step.outputs.is_empty() {
+                            collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?
+                        } else {
+                            Vec::new()
+                        };
+                        let paths: Vec<String> =
+                            collected_outputs.iter().map(|o| o.path.clone()).collect();
+                        let digests = collected_outputs
                             .iter()
                             .map(|o| SlsaArtifactDigest {
                                 name: format!("step/{}/{}", step.id, o.path),
                                 sha256: o.cas_hash.clone(),
                             })
-                            .collect()
+                            .collect();
+                        (digests, paths)
                     } else {
-                        Vec::new()
+                        (Vec::new(), Vec::new())
                     };
+                    let mutated_in_place = !retry_enabled && !runner.isolates_workspace();
 
                     let summary = RunStepResult {
                         step_id: step.id.clone(),
@@ -2306,16 +2340,13 @@ impl SumexEngine {
                         },
                     );
 
-                    Ok::<(RunStepResult, Option<DistilledDiagnostics>), anyhow::Error>((
-                        summary,
-                        distilled_opt,
-                    ))
+                    Ok::<
+                        (RunStepResult, Option<DistilledDiagnostics>, Vec<String>, bool),
+                        anyhow::Error,
+                    >((summary, distilled_opt, written_outputs, mutated_in_place))
                 });
             }
 
-            if !wave_join_set.is_empty() {
-                wave_had_execution = true;
-            }
             let mut wave_runner_err: Option<anyhow::Error> = None;
             loop {
                 let next_joined = if wave_join_set.is_empty() {
@@ -2336,7 +2367,12 @@ impl SumexEngine {
                     break;
                 };
                 match joined {
-                    Ok(Ok((summary, diag_opt))) => {
+                    Ok(Ok((summary, diag_opt, written_outputs, mutated_in_place))) => {
+                        if mutated_in_place {
+                            wave_requires_full_scan = true;
+                        } else if !written_outputs.is_empty() {
+                            wave_dirty_paths.extend(written_outputs);
+                        }
                         if summary.state == "PASSED" {
                             passed_steps.insert(summary.step_id.clone());
                         } else {
@@ -2683,6 +2719,7 @@ impl SumexEngine {
         if let Some(ref sid) = session_id {
             let now_ms = unix_now_ms();
             let attempt_number = self.cas.upsert_run_with_attempt(&stored).await?;
+            self.invalidate_metrics_finops_cache().await;
             stored.attempt_number = attempt_number;
             let mut map = self.session_attempts.lock().await;
             if result.state == "PASSED" {
@@ -2701,7 +2738,9 @@ impl SumexEngine {
             }
             Ok(())
         } else {
-            self.cas.upsert_run(&stored).await
+            self.cas.upsert_run(&stored).await?;
+            self.invalidate_metrics_finops_cache().await;
+            Ok(())
         }
     }
 
