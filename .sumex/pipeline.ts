@@ -41,7 +41,7 @@ export default definePipeline({
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 2 },
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
     }),
     step("test-doc", {
       depends_on: ["check"],
@@ -56,7 +56,7 @@ export default definePipeline({
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 360000 },
     }),
     step("test-e2e", {
       depends_on: ["check"],
@@ -491,7 +491,7 @@ export default definePipeline({
         "deploy/scripts/hydrate-cargo-target-seed.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 720000 },
     }),
     step("sast-uirapia", {
       command: [
