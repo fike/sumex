@@ -185,8 +185,8 @@ impl<K: Eq + Hash + Clone, V> BoundedCursorMap<K, V> {
     }
 
     pub(in crate::github) fn insert_bounded(&mut self, key: K, value: V, max_entries: usize) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, value);
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key.clone()) {
+            e.insert(value);
             return;
         }
         if max_entries == 0 {

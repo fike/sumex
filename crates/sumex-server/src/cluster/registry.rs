@@ -281,6 +281,14 @@ impl WorkerPoolState {
     }
 }
 
+pub(super) enum AcquireWaitMode {
+    Bounded(Duration),
+    Queued {
+        no_worker_timeout: Duration,
+        max_queue_wait: Option<Duration>,
+    },
+}
+
 pub(super) struct QueuedWaiter {
     pub(super) ticket_id: u64,
     pub(super) pool: String,
@@ -747,6 +755,7 @@ impl WorkerRegistry {
         slot_load.max(cpu_load).max(mem_load)
     }
 
+    #[cfg(test)]
     pub(super) fn try_reserve_resources(
         self: &Arc<Self>,
         pool: &str,
@@ -987,9 +996,7 @@ impl WorkerRegistry {
         pool: &str,
         repo_id: &str,
         demand: StepResourceDemand,
-        timeout: Duration,
-        wait_while_workers_active: bool,
-        max_queue_wait: Option<Duration>,
+        mode: AcquireWaitMode,
         excluded_workers: &HashSet<String>,
     ) -> Result<WorkerSlotLease, RunnerError> {
         if let Some(lease) = self.try_reserve_fast_path(pool, repo_id, demand, excluded_workers) {
@@ -997,11 +1004,19 @@ impl WorkerRegistry {
         }
 
         let queue_guard = QueueWaiterGuard::enter(self, pool, demand);
-        let bounded_deadline = (!wait_while_workers_active).then(|| Instant::now() + timeout);
-        let queue_deadline = if wait_while_workers_active {
-            max_queue_wait.map(|d| Instant::now() + d)
-        } else {
-            None
+        let (bounded_deadline, no_worker_timeout, queue_deadline, max_queue_wait) = match mode {
+            AcquireWaitMode::Bounded(timeout) => {
+                (Some(Instant::now() + timeout), timeout, None, None)
+            }
+            AcquireWaitMode::Queued {
+                no_worker_timeout,
+                max_queue_wait,
+            } => (
+                None,
+                no_worker_timeout,
+                max_queue_wait.map(|d| Instant::now() + d),
+                max_queue_wait,
+            ),
         };
         let mut no_worker_since: Option<Instant> = None;
 
@@ -1027,7 +1042,7 @@ impl WorkerRegistry {
                 if now >= deadline {
                     return Err(RunnerError::Remote(format!(
                         "no ready worker available in pool '{pool}' within {}ms",
-                        timeout.as_millis()
+                        no_worker_timeout.as_millis()
                     )));
                 }
                 (deadline - now).min(Duration::from_millis(200))
@@ -1040,13 +1055,13 @@ impl WorkerRegistry {
                 } else {
                     let since = *no_worker_since.get_or_insert(now);
                     let elapsed = now.saturating_duration_since(since);
-                    if elapsed >= timeout {
+                    if elapsed >= no_worker_timeout {
                         return Err(RunnerError::Remote(format!(
                             "no ready worker available in pool '{pool}' within {}ms (0 healthy workers registered)",
-                            timeout.as_millis()
+                            no_worker_timeout.as_millis()
                         )));
                     }
-                    Some(timeout - elapsed)
+                    Some(no_worker_timeout - elapsed)
                 };
 
                 let queue_remaining = if let Some(q_deadline) = queue_deadline {
@@ -1101,7 +1116,11 @@ impl WorkerRegistry {
     ) -> Result<WorkerSlotLease, RunnerError> {
         let empty = HashSet::new();
         self.acquire_worker_resources_with_bounds(
-            pool, repo_id, demand, timeout, false, None, &empty,
+            pool,
+            repo_id,
+            demand,
+            AcquireWaitMode::Bounded(timeout),
+            &empty,
         )
         .await
     }
@@ -1155,9 +1174,10 @@ impl WorkerRegistry {
             pool,
             repo_id,
             demand,
-            no_worker_timeout,
-            true,
-            max_queue_wait,
+            AcquireWaitMode::Queued {
+                no_worker_timeout,
+                max_queue_wait,
+            },
             excluded_workers,
         )
         .await

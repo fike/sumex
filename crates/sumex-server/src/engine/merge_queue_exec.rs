@@ -2143,9 +2143,11 @@ mod tests {
 
         let p2_saw_p1_once = Arc::new(AtomicBool::new(false));
         let p2_saw_clean_retry = Arc::new(AtomicBool::new(false));
+        let p1_started = Arc::new(Notify::new());
         let p2_first_started = Arc::new(Notify::new());
         let p2_first_release = Arc::new(Notify::new());
         let p1_done_flag = Arc::new(AtomicBool::new(false));
+        let s_p1_start = p1_started.clone();
         let s_p2_saw_p1 = p2_saw_p1_once.clone();
         let s_p2_clean = p2_saw_clean_retry.clone();
         let s_p2_start = p2_first_started.clone();
@@ -2157,6 +2159,7 @@ mod tests {
             on_step: Arc::new(move |ws, _step| {
                 let has_p1 = ws.join("p1.txt").exists();
                 let has_p2 = ws.join("p2.txt").exists();
+                let p1_start = s_p1_start.clone();
                 let saw_p1 = s_p2_saw_p1.clone();
                 let clean = s_p2_clean.clone();
                 let p2_start = s_p2_start.clone();
@@ -2174,6 +2177,7 @@ mod tests {
                         clean.store(true, Ordering::Release);
                         0
                     } else {
+                        p1_start.notify_one();
                         while !p1_done.load(Ordering::Acquire) {
                             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                         }
@@ -2207,6 +2211,7 @@ mod tests {
                 .await
             })
         };
+        wait_notify(&p1_started, "p1_started").await;
         let h2 = {
             let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
             tokio::spawn(async move {
