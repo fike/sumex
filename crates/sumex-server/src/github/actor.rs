@@ -752,10 +752,9 @@ impl GitHubPoller {
             if let Err(e) = self.poll_default_branch(repo, token.as_deref()).await {
                 warn!(repo = %repo, error = %e, "GitHub default-branch poll failed");
             }
-            if self.rate_limit_remaining_ms().await > 0 {
-                return;
-            }
-            if let Err(e) = self.poll_release_tags(repo, token.as_deref()).await {
+            if self.rate_limit_remaining_ms().await == 0
+                && let Err(e) = self.poll_release_tags(repo, token.as_deref()).await
+            {
                 warn!(repo = %repo, error = %e, "GitHub release tag poll failed");
             }
         };

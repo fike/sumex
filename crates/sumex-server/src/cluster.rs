@@ -10083,6 +10083,23 @@ mod issue_112_k8s_token_tests {
         tokio::time::timeout(Duration::from_millis(200), &mut notified_drop)
             .await
             .expect("reducing active_slots must wake slot_notify immediately");
+
+        // Same-pool, same-capacity re-registration while available > 0 must NOT wake slot_notify
+        // (kills `w.pool == pool` -> `!=` in WorkerRegistry::register_worker).
+        let notified_same_pool = registry.slot_notify.notified();
+        tokio::pin!(notified_same_pool);
+        notified_same_pool.as_mut().enable();
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            boot_nonce: "n2".into(),
+            ..reg_n1.clone()
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut notified_same_pool)
+                .await
+                .is_err(),
+            "same-pool same-capacity re-registration with available > 0 must suppress slot_notify"
+        );
+
         let lease_ok = registry
             .try_reserve_resources("warm", "org/a", StepResourceDemand::default())
             .expect("reservation must succeed once active_slots drops below effective_slots");
