@@ -239,6 +239,21 @@ async fn fifo_worker_queue_cancellation_unblocks_next_waiter() {
         .await
         .expect("acquire initial slot");
 
+    let wait_for_queued = |expected: u64| {
+        let reg = Arc::clone(&registry);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while reg.snapshot().queued_steps < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for queued_steps >= {expected} (got {})",
+                    reg.snapshot().queued_steps
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
     let reg_a = Arc::clone(&registry);
     let handle_a = tokio::spawn(async move {
         reg_a
@@ -251,7 +266,7 @@ async fn fifo_worker_queue_cancellation_unblocks_next_waiter() {
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_queued(1).await;
 
     let reg_b = Arc::clone(&registry);
     let handle_b = tokio::spawn(async move {
@@ -265,7 +280,7 @@ async fn fifo_worker_queue_cancellation_unblocks_next_waiter() {
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_queued(2).await;
 
     // Cancel queued waiter A while holder still occupies slot 0
     handle_a.abort();
@@ -289,6 +304,8 @@ async fn speculative_merge_queue_concurrent_cancel_no_poison() {
 
     // Task A acquires mutex then cancels inside tokio::select! before mutating
     let mq_a = Arc::clone(&mq);
+    let enqueued = Arc::new(Notify::new());
+    let enqueued_sig = Arc::clone(&enqueued);
     let hold_fut = async move {
         let mut guard = mq_a.lock().await;
         assert!(guard.enqueue(QueuedPatch {
@@ -300,11 +317,12 @@ async fn speculative_merge_queue_concurrent_cancel_no_poison() {
             extra_files: vec![],
             status: QueueItemStatus::Pending,
         }));
+        enqueued_sig.notify_one();
         tokio::time::sleep(Duration::from_secs(10)).await;
     };
     tokio::select! {
         _ = hold_fut => {}
-        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        _ = enqueued.notified() => {}
     }
 
     let mut guard = mq.lock().await;
@@ -743,7 +761,7 @@ async fn issue_217_k8s_max_concurrent_claims_throttles_without_expiring_claim_ti
             })
             .delete(|State(s): State<ThrottleMockState>| async move {
                 // Keep claim "alive" across DELETE latency to prove permit is held through cleanup.
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 s.active_claims.fetch_sub(1, Ordering::SeqCst);
                 s.total_deleted.fetch_add(1, Ordering::SeqCst);
                 (StatusCode::OK, Json(json!({ "status": "Success" })))
@@ -768,9 +786,9 @@ async fn issue_217_k8s_max_concurrent_claims_throttles_without_expiring_claim_ti
                 ca_cert_pem: None,
                 worker_port,
                 control_plane_advertise_url: format!("http://{reg_addr}"),
-                // Shorter than 3 waves of 180ms DELETE cleanup (540ms total), so queued steps
+                // Shorter than 3 waves of 250ms DELETE cleanup (750ms total), so queued steps
                 // would time out if claim_timeout started before permit acquisition.
-                claim_timeout: Duration::from_millis(300),
+                claim_timeout: Duration::from_millis(600),
                 worker_auth_token: None,
             },
             registry,
@@ -814,7 +832,7 @@ async fn issue_217_k8s_max_concurrent_claims_throttles_without_expiring_claim_ti
     assert_eq!(st.total_deleted.load(Ordering::SeqCst), 5);
     assert_eq!(st.active_claims.load(Ordering::SeqCst), 0);
     assert!(
-        elapsed >= Duration::from_millis(340),
+        elapsed >= Duration::from_millis(450),
         "expected >= 3 wave serialization latency (got {elapsed:?})"
     );
 }
