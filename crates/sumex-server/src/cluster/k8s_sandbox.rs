@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::endpoint::{
-    DEFAULT_EXECUTE_RPC_OVERHEAD, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_GRPC_MESSAGE_BYTES,
-    PING_RPC_TIMEOUT, compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls,
-    format_grpc_endpoint, format_remote_step_rpc_error, validate_k8s_api_url,
-    validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+    DEFAULT_EXECUTE_RPC_OVERHEAD, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_EXECUTE_RPC_TIMEOUT,
+    MAX_GRPC_MESSAGE_BYTES, PING_RPC_TIMEOUT, compute_execute_rpc_timeout,
+    configure_grpc_endpoint_with_tls, format_grpc_endpoint, format_remote_step_rpc_error,
+    validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
 use super::manifest::{build_workspace_manifest, encode_step_diff_for_rpc, write_back_outputs};
 use super::registry::WorkerRegistry;
@@ -637,11 +637,20 @@ const LEASE_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) struct ActiveRunClaim {
     pub(super) sandbox_name: String,
     pub(super) client: pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
+    pub(super) dispatch_slots: Option<Arc<Semaphore>>,
     pub(super) _in_flight_guard: ClaimsInFlightGuard,
     pub(super) guard: SandboxClaimGuard,
 }
 
+pub(super) fn dispatch_slots_for_worker(max_slots: u32) -> Option<Arc<Semaphore>> {
+    let n = std::num::NonZeroUsize::new(usize::try_from(max_slots).ok()?)?;
+    Some(Arc::new(Semaphore::new(n.get())))
+}
+
 async fn cleanup_active_claim_arc(active: Arc<ActiveRunClaim>) {
+    if let Some(ref sem) = active.dispatch_slots {
+        sem.close();
+    }
     if let Ok(owned) = Arc::try_unwrap(active) {
         owned.guard.cleanup().await;
         drop(owned._in_flight_guard);
@@ -1483,7 +1492,6 @@ impl K8sSandboxPoolRunner {
     pub(super) async fn connect_ephemeral_worker(
         &self,
         pod_ip: &str,
-        rpc_timeout: Duration,
     ) -> Result<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>, RunnerError> {
         let parsed_ip = validate_pod_ip(pod_ip).map_err(|e| RunnerError::Remote(e.to_string()))?;
         let endpoint = format_grpc_endpoint(
@@ -1506,7 +1514,7 @@ impl K8sSandboxPoolRunner {
                 Duration::from_secs(3).min(remaining.max(Duration::from_millis(100)));
             match configure_grpc_endpoint_with_tls(
                 &endpoint,
-                rpc_timeout,
+                MAX_EXECUTE_RPC_TIMEOUT,
                 self.grpc_client_tls.as_ref(),
             )
             .map_err(|e| RunnerError::Remote(format!("invalid endpoint {endpoint}: {e}")))?
@@ -1546,27 +1554,24 @@ impl K8sSandboxPoolRunner {
         )))
     }
 
-    pub(super) async fn ping_cached_worker(
+    pub(super) async fn probe_worker_ping(
         &self,
         client: &pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
-    ) -> bool {
+    ) -> Option<u32> {
         let mut client = client.clone();
-        let Ok(mut ping_req) = with_bearer_auth(
+        let mut ping_req = with_bearer_auth(
             pb::WorkerPingRequest {},
             self.cfg.worker_auth_token.as_deref(),
-        ) else {
-            return false;
-        };
+        )
+        .ok()?;
         ping_req.set_timeout(PING_RPC_TIMEOUT.min(LEASE_PROBE_CONNECT_TIMEOUT));
-        client
-            .ping(ping_req)
-            .await
-            .is_ok_and(|resp| resp.get_ref().ready)
+        let inner = client.ping(ping_req).await.ok()?.into_inner();
+        inner.ready.then_some(inner.max_slots)
     }
 
     pub(super) async fn acquire_new_active_claim(
         &self,
-        rpc_timeout: Duration,
+        probe_slots: bool,
     ) -> Result<(ActiveRunClaim, u64), RunnerError> {
         let _probe_guard = match self
             .circuit_breaker
@@ -1624,7 +1629,7 @@ impl K8sSandboxPoolRunner {
                 return Err(err);
             }
         };
-        let client = match self.connect_ephemeral_worker(&pod_ip, rpc_timeout).await {
+        let client = match self.connect_ephemeral_worker(&pod_ip).await {
             Ok(c) => {
                 // Only reset the circuit breaker once gRPC transport to the Kata pod succeeds.
                 self.circuit_breaker.record_success();
@@ -1637,12 +1642,19 @@ impl K8sSandboxPoolRunner {
                 return Err(err);
             }
         };
+        let dispatch_slots = if probe_slots {
+            let max_slots = self.probe_worker_ping(&client).await.unwrap_or(0);
+            dispatch_slots_for_worker(max_slots)
+        } else {
+            None
+        };
         let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
         self.record_claim_ready_ms(vm_boot_ms);
         Ok((
             ActiveRunClaim {
                 sandbox_name,
                 client,
+                dispatch_slots,
                 _in_flight_guard: in_flight_guard,
                 guard: claim_guard,
             },
@@ -1758,38 +1770,67 @@ impl K8sSandboxPoolRunner {
         let execute_timeout =
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
 
-        let (active, vm_boot_ms) = {
-            let mut inner = lease.state.lock().await;
-            if inner.released {
-                return Err(RunnerError::Remote(format!(
-                    "Pool B run-scoped lease for run '{run_id}' was already released"
-                )));
-            }
-            if let Some(existing) = inner.active.clone() {
-                if self.ping_cached_worker(&existing.client).await {
-                    self.record_lease_reuse();
-                    (existing, 0u64)
-                } else {
-                    let stale = inner.active.take();
-                    drop(existing);
-                    if let Some(stale) = stale {
-                        cleanup_active_claim_arc(stale).await;
+        let (active, vm_boot_ms, _dispatch_permit) = loop {
+            let (candidate, boot_ms, reused) = {
+                let mut inner = lease.state.lock().await;
+                if inner.released {
+                    return Err(RunnerError::Remote(format!(
+                        "Pool B run-scoped lease for run '{run_id}' was already released"
+                    )));
+                }
+                if let Some(existing) = inner.active.clone() {
+                    if self.probe_worker_ping(&existing.client).await.is_some() {
+                        (existing, 0u64, true)
+                    } else {
+                        let stale = inner.active.take();
+                        drop(existing);
+                        if let Some(stale) = stale {
+                            cleanup_active_claim_arc(stale).await;
+                        }
+                        let (fresh, boot_ms) = self.acquire_new_active_claim(true).await?;
+                        let arc = Arc::new(fresh);
+                        inner.active = Some(Arc::clone(&arc));
+                        (arc, boot_ms, false)
                     }
-                    let (fresh, boot_ms) = self.acquire_new_active_claim(execute_timeout).await?;
+                } else {
+                    let (fresh, boot_ms) = self.acquire_new_active_claim(true).await?;
                     let arc = Arc::new(fresh);
                     inner.active = Some(Arc::clone(&arc));
-                    (arc, boot_ms)
+                    (arc, boot_ms, false)
+                }
+            };
+
+            let permit = if let Some(sem) = candidate.dispatch_slots.clone() {
+                let mut shutdown_rx = self.shutdown_rx.clone();
+                let acquired = tokio::select! {
+                    biased;
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
+                        return Err(RunnerError::Remote(format!(
+                            "server shutting down while waiting for Pool B slot on '{}'",
+                            candidate.sandbox_name
+                        )));
+                    }
+                    res = sem.acquire_owned() => res,
+                };
+                match acquired {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        drop(candidate);
+                        continue;
+                    }
                 }
             } else {
-                let (fresh, boot_ms) = self.acquire_new_active_claim(execute_timeout).await?;
-                let arc = Arc::new(fresh);
-                inner.active = Some(Arc::clone(&arc));
-                (arc, boot_ms)
+                None
+            };
+            if reused {
+                self.record_lease_reuse();
             }
+            break (candidate, boot_ms, permit);
         };
 
         // Release `lease.state` before dispatching the RPC so parallel steps in the same wave
-        // execute concurrently over the multiplexed tonic HTTP/2 Channel.
+        // execute concurrently up to the worker's advertised `max_slots` without starting
+        // per-step RPC deadlines while queued behind a 1-slot Kata pod.
         let exec_res = self
             .execute_rpc_on_client(
                 active.client.clone(),
@@ -1823,6 +1864,7 @@ impl K8sSandboxPoolRunner {
                 cleanup_active_claim_arc(evicted).await;
             }
         }
+        drop(_dispatch_permit);
         exec_res
     }
 }
@@ -1898,7 +1940,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
 
         let execute_timeout =
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
-        let (active, vm_boot_ms) = self.acquire_new_active_claim(execute_timeout).await?;
+        let (active, vm_boot_ms) = self.acquire_new_active_claim(false).await?;
         let exec_res = self
             .execute_rpc_on_client(
                 active.client.clone(),
