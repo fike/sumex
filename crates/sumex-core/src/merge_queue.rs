@@ -331,6 +331,33 @@ impl SpeculativeMergeQueue {
         }
     }
 
+    /// Demotes promoted patches whose external auto-merge did not succeed (moving them from
+    /// `merged` to `rejected`) and invalidates all remaining active entries in `(repo_id, base_commit)`
+    /// so in-flight downstream speculations re-evaluate against the real unmerged base.
+    pub fn demote_unmerged_and_invalidate_lane(
+        &mut self,
+        repo_id: &str,
+        base_commit: &str,
+        unmerged_patch_ids: &[String],
+    ) -> Vec<String> {
+        for id in unmerged_patch_ids {
+            self.merged.retain(|m| m != id);
+            if !self.rejected.contains(id) {
+                push_bounded(&mut self.rejected, self.max_history, id.clone());
+            }
+        }
+        let mut invalidated = Vec::new();
+        for item in &mut self.queue {
+            if item.repo_id == repo_id && item.base_commit == base_commit {
+                item.status = QueueItemStatus::Pending;
+                self.passed_ready.remove(&item.patch_id);
+                self.epochs.remove(&item.patch_id);
+                invalidated.push(item.patch_id.clone());
+            }
+        }
+        invalidated
+    }
+
     pub fn snapshot(&self) -> (Vec<QueuedPatch>, Vec<String>, Vec<String>) {
         (
             self.queue.iter().cloned().collect(),
@@ -721,5 +748,48 @@ mod tests {
         assert!(q.speculation_epoch("P3").is_none());
         assert_eq!(q.snapshot().0.len(), 1);
         assert_eq!(q.snapshot().0[0].patch_id, "O1");
+    }
+
+    #[test]
+    fn demote_unmerged_and_invalidate_lane_moves_to_rejected_and_resets_same_lane() {
+        let mut q = SpeculativeMergeQueue::new();
+        assert!(q.enqueue(mk_patch_scoped("org/a", "base1", "P1", &["a.rs"])));
+        assert!(q.enqueue(mk_patch_scoped("org/a", "base1", "P2", &["b.rs"])));
+        assert!(q.enqueue(mk_patch_scoped("org/a", "base1", "P3", &["c.rs"])));
+        assert!(q.enqueue(mk_patch_scoped("org/b", "base2", "O1", &["z.rs"])));
+
+        let _ = q.plan_speculative_batches(4);
+        let e1 = q.speculation_epoch("P1").unwrap();
+        let e2 = q.speculation_epoch("P2").unwrap();
+        let e3 = q.speculation_epoch("P3").unwrap();
+        let eo = q.speculation_epoch("O1").unwrap();
+
+        // P2 passed out of order, P1 promotes head.
+        assert_eq!(
+            q.report_outcome_for_epoch("P2", Some(e2), true)
+                .status_after,
+            Some(QueueItemStatus::PassedWaitingHead)
+        );
+        let r1 = q.report_outcome_for_epoch("P1", Some(e1), true);
+        assert_eq!(r1.status_after, Some(QueueItemStatus::Merged));
+        assert_eq!(q.snapshot().1, vec!["P1", "P2"]);
+
+        // External merge failed on P1 (and skipped P2); P3 must reset while O1 stays untouched.
+        let invalidated = q.demote_unmerged_and_invalidate_lane(
+            "org/a",
+            "base1",
+            &["P1".to_string(), "P2".to_string(), "P1".to_string()],
+        );
+        assert_eq!(invalidated, vec!["P3"]);
+        let (active, merged, rejected) = q.snapshot();
+        assert!(merged.is_empty());
+        assert_eq!(rejected, vec!["P1", "P2"]);
+        let p3 = active.iter().find(|p| p.patch_id == "P3").unwrap();
+        assert_eq!(p3.status, QueueItemStatus::Pending);
+        assert!(q.speculation_epoch("P3").is_none());
+        let _ = e3;
+        let o1 = active.iter().find(|p| p.patch_id == "O1").unwrap();
+        assert_eq!(o1.status, QueueItemStatus::Speculating);
+        assert_eq!(q.speculation_epoch("O1"), Some(eo));
     }
 }

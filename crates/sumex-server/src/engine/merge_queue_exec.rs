@@ -14,6 +14,11 @@ use tokio::sync::{Notify, watch};
 pub const DEFAULT_MAX_SPECULATIVE_DEPTH: usize = 4;
 pub const MAX_SPECULATIVE_DEPTH: usize = 16;
 pub const MAX_PROMOTED_LAYERS_PER_LANE: usize = 64;
+pub const DEFAULT_MERGE_QUEUE_WAIT_TIMEOUT_MS: u64 = 1_800_000;
+
+fn default_merge_queue_wait_timeout_ms() -> u64 {
+    DEFAULT_MERGE_QUEUE_WAIT_TIMEOUT_MS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -49,6 +54,8 @@ pub struct MergeQueueConfig {
     pub auto_merge_mode: AutoMergeMode,
     pub auto_merge_branch: String,
     pub github_merge_method: GitHubMergeMethod,
+    #[serde(default = "default_merge_queue_wait_timeout_ms")]
+    pub wait_timeout_ms: u64,
 }
 
 impl Default for MergeQueueConfig {
@@ -58,6 +65,7 @@ impl Default for MergeQueueConfig {
             auto_merge_mode: AutoMergeMode::Disabled,
             auto_merge_branch: "main".to_string(),
             github_merge_method: GitHubMergeMethod::Squash,
+            wait_timeout_ms: DEFAULT_MERGE_QUEUE_WAIT_TIMEOUT_MS,
         }
     }
 }
@@ -65,6 +73,10 @@ impl Default for MergeQueueConfig {
 impl MergeQueueConfig {
     pub fn effective_depth(&self) -> usize {
         self.max_speculative_depth.clamp(1, MAX_SPECULATIVE_DEPTH)
+    }
+
+    pub fn effective_wait_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.wait_timeout_ms.max(1))
     }
 }
 
@@ -2095,5 +2107,325 @@ mod tests {
         assert!(rem.is_empty());
         assert_eq!(merged, vec!["D1", "D2"]);
         assert!(rejected.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave_b4_failed_auto_merge_does_not_promote_layer_and_respeculates_downstream() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FailFirstExecutor {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl MergeExecutor for FailFirstExecutor {
+            async fn execute_merge(&self, req: &MergeCommitRequest) -> MergeExecutionReceipt {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if req.patch_id == "P1" && n == 0 {
+                    MergeExecutionReceipt {
+                        status: MergeExecutionStatus::Failed,
+                        commit_oid: None,
+                        message: "simulated merge failure on P1".to_string(),
+                    }
+                } else {
+                    MergeExecutionReceipt {
+                        status: MergeExecutionStatus::Merged,
+                        commit_oid: Some("f".repeat(40)),
+                        message: "merged".to_string(),
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo-fail-merge");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+
+        let p2_saw_p1_once = Arc::new(AtomicBool::new(false));
+        let p2_saw_clean_retry = Arc::new(AtomicBool::new(false));
+        let p2_first_started = Arc::new(Notify::new());
+        let p2_first_release = Arc::new(Notify::new());
+        let p1_done_flag = Arc::new(AtomicBool::new(false));
+        let s_p2_saw_p1 = p2_saw_p1_once.clone();
+        let s_p2_clean = p2_saw_clean_retry.clone();
+        let s_p2_start = p2_first_started.clone();
+        let s_p2_rel = p2_first_release.clone();
+        let s_p1_done = p1_done_flag.clone();
+
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let has_p1 = ws.join("p1.txt").exists();
+                let has_p2 = ws.join("p2.txt").exists();
+                let saw_p1 = s_p2_saw_p1.clone();
+                let clean = s_p2_clean.clone();
+                let p2_start = s_p2_start.clone();
+                let p2_rel = s_p2_rel.clone();
+                let p1_done = s_p1_done.clone();
+                Box::pin(async move {
+                    if has_p1 && has_p2 {
+                        saw_p1.store(true, Ordering::Release);
+                        p2_start.notify_one();
+                        p2_rel.notified().await;
+                        // Give P1 time to return MERGE_FAILED and invalidate P2.
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        0
+                    } else if !has_p1 && has_p2 {
+                        clean.store(true, Ordering::Release);
+                        0
+                    } else {
+                        while !p1_done.load(Ordering::Acquire) {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        0
+                    }
+                })
+            }),
+        });
+        let cfg = MergeQueueConfig {
+            auto_merge_mode: AutoMergeMode::GitFastForward,
+            ..Default::default()
+        };
+        let (eng, audit_path) = mk_engine(
+            dir.path(),
+            &dir.path().join("data"),
+            runner,
+            cfg,
+            Arc::new(FailFirstExecutor {
+                calls: AtomicUsize::new(0),
+            }),
+        );
+
+        let h1 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                    None,
+                    Some("P1".into()),
+                )
+                .await
+            })
+        };
+        let h2 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                    None,
+                    Some("P2".into()),
+                )
+                .await
+            })
+        };
+
+        wait_notify(&p2_first_started, "p2_first_started").await;
+        p1_done_flag.store(true, Ordering::Release);
+        assert_eq!(
+            with_timeout("p1_done", h1).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        p2_first_release.notify_one();
+        assert_eq!(
+            with_timeout("p2_done", h2).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+
+        assert!(
+            p2_saw_p1_once.load(Ordering::Acquire),
+            "P2 should initially speculate atop P1"
+        );
+        assert!(
+            p2_saw_clean_retry.load(Ordering::Acquire),
+            "P2 must re-speculate without unmerged P1 layer after P1 auto-merge fails"
+        );
+        let lane = (repo.to_string_lossy().to_string(), base_oid);
+        assert!(eng.merge_coordinator.promoted_layers(&lane).is_empty());
+        let (rem, merged, rejected) = eng.merge_queue.lock().unwrap().snapshot();
+        assert!(rem.is_empty());
+        assert_eq!(merged, vec!["P2"]);
+        assert_eq!(rejected, vec!["P1"]);
+        let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(audit_text.contains("MERGE_FAILED"));
+        assert!(audit_text.contains("AUTO_MERGED"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave_b4_merge_queue_waiter_releases_run_permit_and_honors_wait_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        let base_a = seed_pipeline_repo(&repo_a, "check");
+        let base_b = seed_pipeline_repo(&repo_b, "check");
+
+        let p1_started = Arc::new(Notify::new());
+        let p1_release = Arc::new(Notify::new());
+        let s1 = p1_started.clone();
+        let r1 = p1_release.clone();
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let is_p1 = ws.join("p1.txt").exists() && !ws.join("p2.txt").exists();
+                let s1 = s1.clone();
+                let r1 = r1.clone();
+                Box::pin(async move {
+                    if is_p1 {
+                        s1.notify_one();
+                        r1.notified().await;
+                    }
+                    0
+                })
+            }),
+        });
+
+        let cfg_a = MergeQueueConfig {
+            max_speculative_depth: 1,
+            wait_timeout_ms: 5_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg_a.effective_wait_timeout(),
+            std::time::Duration::from_millis(5_000)
+        );
+        let (eng_raw, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data-a"),
+            runner.clone(),
+            cfg_a,
+            Arc::new(NoopMergeExecutor),
+        );
+        let eng = Arc::new(
+            Arc::try_unwrap(eng_raw)
+                .ok()
+                .expect("unique engine")
+                .with_max_concurrent_runs(2),
+        );
+
+        let h1 = {
+            let (eng, repo, base) = (eng.clone(), repo_a.clone(), base_a.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                    None,
+                    Some("Q1".into()),
+                )
+                .await
+            })
+        };
+        wait_notify(&p1_started, "q1_started").await;
+
+        let h2 = {
+            let (eng, repo, base) = (eng.clone(), repo_a.clone(), base_a.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                    None,
+                    Some("Q2".into()),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while eng.merge_coordinator.entry_meta("Q2").is_none()
+                || eng.active_run_semaphore.available_permits() < 1
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("parked waiter Q2 must release active_run_semaphore permit");
+
+        // Repo B succeeds immediately using the permit released by parked Q2.
+        let r3 = with_timeout(
+            "q3_repo_b",
+            eng.execute_patch_with_events_and_id(
+                mk_submission(&repo_b, &base_b, "b1", "", vec![mk_upsert("p3.txt", "3\n")]),
+                None,
+                Some("Q3".into()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.state, "PASSED");
+
+        p1_release.notify_one();
+        assert_eq!(
+            with_timeout("q1_done", h1).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        assert_eq!(
+            with_timeout("q2_done", h2).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+
+        // Part B: wait timeout rejects and cleans up parked waiter cleanly.
+        let t1_started = Arc::new(Notify::new());
+        let t1_release = Arc::new(Notify::new());
+        let ts1 = t1_started.clone();
+        let tr1 = t1_release.clone();
+        let runner_t = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let is_t1 = ws.join("t1.txt").exists();
+                let ts1 = ts1.clone();
+                let tr1 = tr1.clone();
+                Box::pin(async move {
+                    if is_t1 {
+                        ts1.notify_one();
+                        tr1.notified().await;
+                    }
+                    0
+                })
+            }),
+        });
+        let cfg_t = MergeQueueConfig {
+            max_speculative_depth: 1,
+            wait_timeout_ms: 80,
+            ..Default::default()
+        };
+        let (eng_t, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data-t"),
+            runner_t,
+            cfg_t,
+            Arc::new(NoopMergeExecutor),
+        );
+        let ht1 = {
+            let (eng, repo, base) = (eng_t.clone(), repo_a.clone(), base_a.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "t1", "", vec![mk_upsert("t1.txt", "1\n")]),
+                    None,
+                    Some("T1".into()),
+                )
+                .await
+            })
+        };
+        wait_notify(&t1_started, "t1_started").await;
+        let t2_err = with_timeout(
+            "t2_timeout",
+            eng_t.execute_patch_with_events_and_id(
+                mk_submission(&repo_a, &base_a, "t2", "", vec![mk_upsert("t2.txt", "2\n")]),
+                None,
+                Some("T2".into()),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            t2_err
+                .to_string()
+                .contains("speculative merge queue wait timed out"),
+            "unexpected timeout error: {t2_err}"
+        );
+        assert!(eng_t.merge_coordinator.entry_meta("T2").is_none());
+        t1_release.notify_one();
+        assert_eq!(
+            with_timeout("t1_done", ht1).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        assert!(eng_t.merge_queue.lock().unwrap().snapshot().0.is_empty());
     }
 }

@@ -667,6 +667,7 @@ fn build_merge_queue_config(args: &Args) -> sumex_server::engine::MergeQueueConf
         auto_merge_mode,
         auto_merge_branch: args.auto_merge_branch.clone(),
         github_merge_method,
+        ..Default::default()
     }
 }
 
