@@ -37,7 +37,7 @@ pub(super) struct GhRepoRef {
     pub(super) full_name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct GhPullRequest {
     pub(super) number: u64,
     pub(super) title: String,
@@ -49,7 +49,7 @@ pub(super) struct GhPullRequest {
     pub(super) author_association: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct GhPrHead {
     pub(super) sha: String,
     #[serde(rename = "ref")]
@@ -58,7 +58,7 @@ pub(super) struct GhPrHead {
     pub(super) repo: Option<GhRepoRef>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct GhPrBase {
     pub(super) sha: String,
     #[serde(default, rename = "ref")]
@@ -67,11 +67,51 @@ pub(super) struct GhPrBase {
     pub(super) repo: Option<GhRepoRef>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct GhUser {
     pub(super) login: String,
     #[serde(default, rename = "type")]
     pub(super) user_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct GhCheckSuiteApp {
+    pub(super) id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct GhCheckSuite {
+    pub(super) id: u64,
+    pub(super) status: String,
+    #[serde(default)]
+    pub(super) conclusion: Option<String>,
+    #[serde(default)]
+    pub(super) created_at: Option<String>,
+    #[serde(default)]
+    pub(super) updated_at: Option<String>,
+    #[serde(default)]
+    pub(super) latest_check_runs_count: u64,
+    #[serde(default)]
+    pub(super) app: Option<GhCheckSuiteApp>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct GhCheckSuitesResponse {
+    #[serde(default)]
+    pub(super) check_suites: Vec<GhCheckSuite>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct GhIssueComment {
+    pub(super) id: u64,
+    #[serde(default)]
+    pub(super) body: Option<String>,
+    #[serde(default)]
+    pub(super) author_association: Option<String>,
+    #[serde(default)]
+    pub(super) user: Option<GhUser>,
+    #[serde(default)]
+    pub(super) performed_via_github_app: Option<serde_json::Value>,
 }
 
 pub(super) enum PaginatedFetch<T> {
@@ -597,5 +637,115 @@ impl GitHubPoller {
             .await
             .insert(repo.to_string(), (branch.clone(), unix_now_ms()));
         branch
+    }
+
+    pub(super) async fn fetch_commit_check_suites(
+        &self,
+        repo: &str,
+        sha: &str,
+        app_id: u64,
+        token: Option<&str>,
+    ) -> Result<Option<Vec<GhCheckSuite>>> {
+        validate_repo_slug(repo)?;
+        if !is_safe_git_rev(sha) {
+            anyhow::bail!("unsafe commit revision '{sha}' for {repo}");
+        }
+        if self.rate_limit_remaining_ms().await > 0 {
+            return Ok(None);
+        }
+        let url = format!(
+            "{}/repos/{}/commits/{}/check-suites?app_id={}&per_page=100",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            sha,
+            app_id
+        );
+        let etag_key = format!("check-suites:{repo}:{sha}");
+        let mut active_token = token.map(String::from);
+        let mut retried_401 = false;
+        let resp = loop {
+            let mut req = self
+                .http_client()?
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(tok) = active_token.as_deref() {
+                req = req.bearer_auth(tok);
+            }
+            if let Some(etag) = self.etags.read().await.get(&etag_key) {
+                req = req.header("If-None-Match", etag);
+            }
+            let r = req
+                .send()
+                .await
+                .context("GitHub API GET commit check-suites failed")?;
+            if r.status() == StatusCode::UNAUTHORIZED
+                && self.config.app_auth.is_some()
+                && !retried_401
+            {
+                retried_401 = true;
+                self.invalidate_auth_token(repo).await;
+                active_token = self.resolve_auth_token(repo).await?;
+                continue;
+            }
+            break r;
+        };
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if status == StatusCode::NOT_MODIFIED {
+            self.record_rate_limit(status, &headers).await;
+            self.telemetry.write().await.not_modified_304_hits += 1;
+            return Ok(None);
+        }
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                .await;
+            self.etags.write().await.remove(&etag_key);
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                .await;
+            self.etags.write().await.remove(&etag_key);
+            let body = self.sanitize_error(&raw_body, active_token.as_deref());
+            anyhow::bail!("GitHub API {url} returned {status}: {body}");
+        }
+        self.record_rate_limit(status, &headers).await;
+        let response_etag = headers
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let parsed: GhCheckSuitesResponse = match crate::http_util::read_capped_json(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok(doc) => doc,
+            Err(e) => {
+                self.etags.write().await.remove(&etag_key);
+                return Err(e);
+            }
+        };
+        if let Some(etag) = response_etag {
+            self.etags.write().await.insert(etag_key, etag);
+        }
+        let matching = parsed
+            .check_suites
+            .into_iter()
+            .filter(|suite| suite.app.as_ref().is_some_and(|a| a.id == app_id))
+            .collect();
+        Ok(Some(matching))
     }
 }

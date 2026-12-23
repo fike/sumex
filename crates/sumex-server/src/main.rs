@@ -289,6 +289,15 @@ struct Args {
     )]
     github_per_step_checks: bool,
 
+    /// Allow trusted PR maintainers (`OWNER`, `MEMBER`, `COLLABORATOR`) to trigger re-runs via `/recheck` or `/sumex rerun` comments
+    #[arg(
+        long,
+        env = "SUMEX_GITHUB_RECHECK_COMMENTS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    github_recheck_comments: bool,
+
     /// Optional external base URL attached as `details_url` on GitHub Check Runs
     #[arg(long, env = "SUMEX_GITHUB_DETAILS_BASE_URL")]
     github_details_base_url: Option<String>,
@@ -1510,6 +1519,7 @@ async fn run_server_with_shutdown(
                 engine.clone(),
             )
             .with_per_step_checks(args.github_per_step_checks)
+            .with_recheck_comments(args.github_recheck_comments)
             .with_details_base_url(args.github_details_base_url.clone())
             .with_bot_actors(args.github_bot_actors.clone()),
         );
@@ -2073,6 +2083,7 @@ mod tests {
             );
         }
         assert!(defaults.github_bot_actors.is_empty());
+        assert!(defaults.github_recheck_comments);
         assert_eq!(defaults.gc_min_blob_age_secs, 300);
         assert_eq!(defaults.gc_runs_max_age_secs, 2_592_000);
 
@@ -2089,12 +2100,15 @@ mod tests {
             "infra/,db/migrations/",
             "--github-bot-actor",
             "claude-bot,devin-*",
+            "--github-recheck-comments",
+            "false",
             "--gc-min-blob-age-secs",
             "60",
             "--gc-runs-max-age-secs",
             "0",
         ])
         .unwrap();
+        assert!(!custom.github_recheck_comments);
         assert_eq!(custom.gc_min_blob_age_secs, 60);
         assert_eq!(custom.gc_runs_max_age_secs, 0);
         let policy = build_policy_engine(&custom);

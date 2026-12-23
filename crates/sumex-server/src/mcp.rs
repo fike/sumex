@@ -101,6 +101,7 @@ pub fn build_http_router(
         .route("/runs/{run_id}", get(get_run_http))
         .route("/runs/{run_id}/events", get(stream_run_events_sse))
         .route("/admin/gc", post(run_gc))
+        .route("/admin/github/rerun", post(admin_github_rerun))
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -407,6 +408,67 @@ pub(super) async fn get_run_http(
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
+#[derive(Debug, Deserialize)]
+pub(super) struct AdminGitHubRerunRequest {
+    pub(super) repo: String,
+    pub(super) pr_number: u64,
+    #[serde(default)]
+    pub(super) head_sha: Option<String>,
+}
+
+pub(super) async fn admin_github_rerun(
+    State(state): State<HttpState>,
+    body: Result<Json<AdminGitHubRerunRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(req) = match body {
+        Ok(j) => j,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "error": format!("invalid request JSON: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let Some(poller) = state.github_poller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "error", "error": "GitHub poller is not enabled" })),
+        )
+            .into_response();
+    };
+    match poller
+        .request_pr_rerun(&req.repo, req.pr_number, req.head_sha.as_deref())
+        .await
+    {
+        Ok(res) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "accepted",
+                "repo": res.repo,
+                "pr_number": res.pr_number,
+                "head_sha": res.head_sha,
+                "cleared_failures": res.cleared_failures,
+                "cleared_seen_keys": res.cleared_seen_keys,
+            })),
+        )
+            .into_response(),
+        Err(crate::github::AdminRerunError::InvalidInput(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "error": msg })),
+        )
+            .into_response(),
+        Err(crate::github::AdminRerunError::RepoNotMonitored(repo)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "status": "error",
+                "error": format!("repository '{repo}' is not monitored")
+            })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) async fn run_gc(State(state): State<HttpState>) -> Response {
     match state
         .engine
@@ -2580,5 +2642,318 @@ export default definePipeline({
             }
             _ => panic!("expected redacted ToolDispatchError::Execution from get_finops"),
         }
+    }
+
+    #[tokio::test]
+    async fn issue_261_admin_github_rerun_endpoint_auth_validation_and_trigger() {
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::process::Command;
+
+        let post_rerun =
+            |app: Router, tok: Option<&str>, host: &str, origin: Option<&str>, body: &str| {
+                let mut builder = Request::post("/admin/github/rerun")
+                    .header("host", host)
+                    .header("content-type", "application/json");
+                if let Some(t) = tok {
+                    builder = builder.header("authorization", format!("Bearer {t}"));
+                }
+                if let Some(o) = origin {
+                    builder = builder.header("origin", o);
+                }
+                let req = builder.body(Body::from(body.to_string())).unwrap();
+                async move { app.oneshot(req).await.unwrap() }
+            };
+
+        // 1. Poller disabled -> 401/403/503/400 checks
+        let (no_poller_app, _tmp1) = mk_test_router(Some("adm-tok")).await;
+        assert_eq!(
+            post_rerun(
+                no_poller_app.clone(),
+                None,
+                "127.0.0.1:8080",
+                None,
+                r#"{"repo":"acme/demo","pr_number":1}"#
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_rerun(
+                no_poller_app.clone(),
+                Some("adm-tok"),
+                "evil.example",
+                None,
+                r#"{"repo":"acme/demo","pr_number":1}"#
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_rerun(
+                no_poller_app.clone(),
+                Some("adm-tok"),
+                "127.0.0.1:8080",
+                Some("http://evil.example"),
+                r#"{"repo":"acme/demo","pr_number":1}"#
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_rerun(
+                no_poller_app.clone(),
+                Some("adm-tok"),
+                "127.0.0.1:8080",
+                None,
+                "{bad json"
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post_rerun(
+                no_poller_app,
+                Some("adm-tok"),
+                "127.0.0.1:8080",
+                None,
+                r#"{"repo":"acme/demo","pr_number":1}"#
+            )
+            .await
+            .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // 2. Live mock GitHub poller
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/adm");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "adm-rerun",
+  steps: [step("ok", { command: ["echo", "adm-ok"], cache_policy: "disabled" })]
+});"#,
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha1 = String::from_utf8_lossy(
+            &Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        let gh_sha = sha1.clone();
+        let gh_app = Router::new()
+            .route(
+                "/repos/acme/adm/pulls",
+                get(move |headers: HeaderMap| {
+                    let s = gh_sha.clone();
+                    async move {
+                        if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                            == Some("\"adm-e1\"")
+                        {
+                            return StatusCode::NOT_MODIFIED.into_response();
+                        }
+                        let mut resp = Json(json!([{
+                            "number": 42,
+                            "title": "Admin rerun PR",
+                            "head": { "sha": s, "ref": "feat/adm", "repo": { "full_name": "acme/adm" } },
+                            "base": { "sha": s, "ref": "main", "repo": { "full_name": "acme/adm" } },
+                            "user": { "login": "fike" },
+                            "author_association": "OWNER"
+                        }]))
+                        .into_response();
+                        resp.headers_mut()
+                            .insert("etag", "\"adm-e1\"".parse().unwrap());
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/adm/issues/{pr}/comments",
+                get(|| async { Json(json!([])) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({ "id": 1, "html_url": "https://github.com/acme/adm/pull/42#issuecomment-1" })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/adm/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/adm/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(json!({ "id": 1 }))) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, gh_app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("adm-tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = Arc::new(
+            GitHubPoller::new(
+                crate::github::GitHubConfig {
+                    repos: vec!["acme/adm".into()],
+                    token: Some("pat_adm".into()),
+                    app_auth: None,
+                    poll_interval_secs: 60,
+                    api_base_url: format!("http://{addr}"),
+                    git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                    mirrors_dir: dir.path().join("mirrors"),
+                    state_path: Some(dir.path().join("state.json")),
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                engine.clone(),
+            )
+            .with_recheck_comments(false),
+        );
+        assert_eq!(poller.monitored_repos(), &["acme/adm".to_string()]);
+        let app = build_http_router(engine, Some(poller.clone()), None);
+
+        // Input validation & unmonitored repo
+        for (body, expected) in [
+            (
+                r#"{"repo":"../bad","pr_number":1}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"repo":"acme/adm","pr_number":0}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"repo":"acme/adm","pr_number":1,"head_sha":"--exec=bad"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"repo":"acme/other","pr_number":1}"#,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            assert_eq!(
+                post_rerun(app.clone(), Some("adm-tok"), "127.0.0.1:8080", None, body)
+                    .await
+                    .status(),
+                expected,
+                "body={body}"
+            );
+        }
+
+        // Initial poll evaluates PR #42 once
+        poller.poll_repo("acme/adm").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+
+        // Stale head_sha request is accepted, does not re-run PR #42 (different SHA)
+        let stale_resp = post_rerun(
+            app.clone(),
+            Some("adm-tok"),
+            "127.0.0.1:8080",
+            None,
+            r#"{"repo":"ACME/ADM","pr_number":42,"head_sha":"0000000000000000000000000000000000000000"}"#,
+        )
+        .await;
+        assert_eq!(stale_resp.status(), StatusCode::ACCEPTED);
+        let stale_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(stale_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stale_json["repo"], "acme/adm");
+        assert_eq!(stale_json["cleared_seen_keys"], 0);
+        poller.poll_repo("acme/adm").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+
+        // Matching admin rerun (with head_sha omitted) clears seen state and triggers fresh run!
+        let ok_resp = post_rerun(
+            app.clone(),
+            Some("adm-tok"),
+            "127.0.0.1:8080",
+            None,
+            r#"{"repo":"acme/adm","pr_number":42}"#,
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+        let ok_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_json["status"], "accepted");
+        assert_eq!(ok_json["pr_number"], 42);
+        assert_eq!(ok_json["cleared_seen_keys"], 1);
+        poller.poll_repo("acme/adm").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 2);
+        assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 1);
+
+        // Matching head_sha with uppercase hex clears and triggers re-run too
+        let upper_sha = sha1.to_ascii_uppercase();
+        let upper_resp = post_rerun(
+            app,
+            Some("adm-tok"),
+            "127.0.0.1:8080",
+            None,
+            &format!(r#"{{"repo":"acme/adm","pr_number":42,"head_sha":"{upper_sha}"}}"#),
+        )
+        .await;
+        assert_eq!(upper_resp.status(), StatusCode::ACCEPTED);
+        let upper_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(upper_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(upper_json["head_sha"], sha1);
+        assert_eq!(upper_json["cleared_seen_keys"], 1);
+        poller.poll_repo("acme/adm").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 3);
+        assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 2);
+        srv.abort();
     }
 }

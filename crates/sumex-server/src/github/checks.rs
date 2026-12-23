@@ -756,7 +756,7 @@ pub(super) fn build_runner_error_markdown_with_attempts(
     let hint = runner_error_remediation_hint_for_error(category, full_err);
     let circuit_note = if max_attempts > 0 && attempt >= max_attempts {
         format!(
-            "\n\n> **Circuit Breaker Open:** Automatic retries are exhausted ({attempt}/{max_attempts}) for commit `{short_sha}`. Push a new commit to re-run CI after resolving the underlying issue."
+            "\n\n> **Circuit Breaker Open:** Automatic retries are exhausted ({attempt}/{max_attempts}) for commit `{short_sha}`. Click **Re-run** in GitHub Checks, comment `/recheck` (trusted maintainer), call `POST /admin/github/rerun`, or push a new commit to re-run CI after resolving the underlying issue."
         )
     } else if max_attempts > 0 && attempt > 0 {
         format!("\n\n- **Attempt:** `{attempt}/{max_attempts}`")

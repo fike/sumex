@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::api::{
-    GhBranchInfo, GhPullRequest, GhTagInfo, GhUser, MAX_RATE_LIMIT_BACKOFF_MS, PaginatedFetch,
+    GhBranchInfo, GhCheckSuite, GhIssueComment, GhPullRequest, GhTagInfo, GhUser,
+    MAX_RATE_LIMIT_BACKOFF_MS, PaginatedFetch, parse_rfc3339_utc_ms,
 };
 use super::checks::{truncate, utf8_prefix};
 use super::git_mirror::{
@@ -175,6 +176,242 @@ pub(super) fn is_pr_backoff_active(now_ms: u64, next_retry_ms: u64) -> bool {
     now_ms < next_retry_ms
 }
 
+/// Result returned after queuing a manual PR re-run via [`GitHubPoller::request_pr_rerun`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AdminRerunResult {
+    pub repo: String,
+    pub pr_number: u64,
+    pub head_sha: Option<String>,
+    pub cleared_failures: usize,
+    pub cleared_seen_keys: usize,
+}
+
+/// Validation errors returned by [`GitHubPoller::request_pr_rerun`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminRerunError {
+    InvalidInput(String),
+    RepoNotMonitored(String),
+}
+
+impl std::fmt::Display for AdminRerunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "{msg}"),
+            Self::RepoNotMonitored(repo) => {
+                write!(f, "repository '{repo}' is not monitored by GitHubPoller")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AdminRerunError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckSuitePollDecision {
+    NoAction,
+    SeedBaseline(u64),
+    TriggerRerun(u64),
+}
+
+pub(super) fn check_suite_cursor_key(repo: &str, pr_number: u64, head_sha: &str) -> String {
+    format!("{repo}#{pr_number}@{head_sha}")
+}
+
+pub(super) fn recheck_comment_cursor_key(repo: &str, pr_number: u64) -> String {
+    format!("{repo}#{pr_number}")
+}
+
+pub(super) fn insert_cursor_u64(map: &mut HashMap<String, u64>, key: String, val: u64) {
+    if map.len() >= MAX_CURSOR_ENTRIES
+        && !map.contains_key(&key)
+        && let Some(oldest) = map.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, val);
+}
+
+pub(super) fn parse_recheck_comment_command(body: &str) -> bool {
+    if body.contains(super::sticky_comment::STICKY_EVIDENCE_MARKER) {
+        return false;
+    }
+    let mut fence: Option<(char, usize)> = None;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if let Some((fc, flen)) = fence {
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            if count >= flen && trimmed.chars().all(|c| c == fc) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let count = trimmed.chars().take_while(|&c| c == first).count();
+            if count >= 3 {
+                fence = Some((first, count));
+                continue;
+            }
+        }
+        if trimmed.starts_with('>') {
+            continue;
+        }
+        let tokens: Vec<String> = trimmed
+            .split_ascii_whitespace()
+            .map(|tok| tok.to_ascii_lowercase())
+            .collect();
+        match tokens.as_slice() {
+            [cmd] if cmd == "/recheck" => return true,
+            [cmd, arg]
+                if cmd == "/sumex" && matches!(arg.as_str(), "rerun" | "re-run" | "recheck") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn is_trusted_recheck_commenter(comment: &GhIssueComment) -> bool {
+    if comment.performed_via_github_app.is_some() {
+        return false;
+    }
+    let Some(user) = comment.user.as_ref() else {
+        return false;
+    };
+    let login = user.login.trim();
+    if login.is_empty() || login.to_ascii_lowercase().ends_with("[bot]") {
+        return false;
+    }
+    if user
+        .user_type
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("bot"))
+    {
+        return false;
+    }
+    comment
+        .author_association
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .is_some_and(|assoc| matches!(assoc.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR"))
+}
+
+pub(super) fn latest_trusted_recheck_comment_id(
+    comments: &[GhIssueComment],
+    last_handled_id: u64,
+) -> Option<u64> {
+    comments
+        .iter()
+        .filter(|c| {
+            c.id > last_handled_id
+                && is_trusted_recheck_commenter(c)
+                && c.body.as_deref().is_some_and(parse_recheck_comment_command)
+        })
+        .map(|c| c.id)
+        .max()
+}
+
+pub(super) fn evaluate_check_suite_rerun(
+    suites: &[GhCheckSuite],
+    app_id: u64,
+    prev_handled_ms: u64,
+) -> CheckSuitePollDecision {
+    let newest = suites
+        .iter()
+        .filter(|suite| {
+            suite.app.as_ref().is_some_and(|a| a.id == app_id)
+                && suite.status.trim().eq_ignore_ascii_case("queued")
+                && suite.conclusion.is_none()
+        })
+        .filter_map(|suite| {
+            let updated_ms = suite.updated_at.as_deref().and_then(parse_rfc3339_utc_ms)?;
+            let created_ms = suite.created_at.as_deref().and_then(parse_rfc3339_utc_ms);
+            Some((
+                updated_ms,
+                suite.id,
+                created_ms,
+                suite.latest_check_runs_count,
+            ))
+        })
+        .max_by_key(|(updated_ms, id, _, _)| (*updated_ms, *id));
+
+    let Some((updated_ms, _, created_ms, check_runs_count)) = newest else {
+        return CheckSuitePollDecision::NoAction;
+    };
+    if updated_ms <= prev_handled_ms {
+        return CheckSuitePollDecision::NoAction;
+    }
+    if check_runs_count == 0 && created_ms.is_some_and(|c| updated_ms <= c) {
+        CheckSuitePollDecision::SeedBaseline(updated_ms)
+    } else {
+        CheckSuitePollDecision::TriggerRerun(updated_ms)
+    }
+}
+
+pub(super) fn clear_pr_seen_state(
+    seen_shas: &mut HashSet<(String, String)>,
+    seen_pr_keys: &mut HashSet<(String, u64, String, String)>,
+    repo: &str,
+    pr_number: u64,
+    head_sha: Option<&str>,
+) -> usize {
+    let mut affected_shas: HashSet<String> = HashSet::new();
+    if let Some(sha) = head_sha {
+        affected_shas.insert(sha.to_string());
+    }
+    let before_keys = seen_pr_keys.len();
+    seen_pr_keys.retain(|(r, n, h, _)| {
+        let matches_pr = r == repo && *n == pr_number;
+        let matches_sha = head_sha.is_none_or(|s| s == h);
+        if matches_pr && matches_sha {
+            affected_shas.insert(h.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let removed_keys = before_keys.saturating_sub(seen_pr_keys.len());
+    let mut removed_shas = 0usize;
+    for sha in affected_shas {
+        let still_referenced = seen_pr_keys
+            .iter()
+            .any(|(r, _, h, _)| r == repo && h == &sha);
+        if !still_referenced && seen_shas.remove(&(repo.to_string(), sha)) {
+            removed_shas = removed_shas.saturating_add(1);
+        }
+    }
+    if removed_keys > 0 {
+        removed_keys
+    } else {
+        removed_shas
+    }
+}
+
+pub(super) fn prune_closed_pr_etags(
+    etags: &mut HashMap<String, String>,
+    repo: &str,
+    open_prs: &[GhPullRequest],
+) {
+    let open_numbers: HashSet<u64> = open_prs.iter().map(|p| p.number).collect();
+    let open_shas: HashSet<&str> = open_prs.iter().map(|p| p.head.sha.as_str()).collect();
+    let comment_prefix = format!("pr-comments:{repo}:");
+    let suite_prefix = format!("check-suites:{repo}:");
+    etags.retain(|k, _| {
+        if let Some(num_str) = k.strip_prefix(&comment_prefix) {
+            num_str
+                .parse::<u64>()
+                .is_ok_and(|n| open_numbers.contains(&n))
+        } else if let Some(sha) = k.strip_prefix(&suite_prefix) {
+            open_shas.contains(sha)
+        } else {
+            true
+        }
+    });
+}
+
 impl GitHubPoller {
     pub(super) async fn persist_cursors(&self) {
         let Some(path) = self.config.state_path.clone() else {
@@ -256,6 +493,7 @@ impl GitHubPoller {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {}
+                    () = self.wake_notify.notified() => {}
                     () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
                 }
                 let rem = self.rate_limit_remaining_ms().await;
@@ -328,6 +566,280 @@ impl GitHubPoller {
         Ok(())
     }
 
+    pub(super) async fn advance_handled_recheck_comment_id(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+    ) {
+        let key = recheck_comment_cursor_key(repo, pr_number);
+        let updated = {
+            let mut cur = self.cursors.write().await;
+            let prev = cur
+                .handled_recheck_comment_id
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
+            if comment_id > prev {
+                insert_cursor_u64(&mut cur.handled_recheck_comment_id, key, comment_id);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.persist_cursors().await;
+        }
+    }
+
+    pub(super) async fn check_suite_rerun_requested(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+        token: Option<&str>,
+    ) -> Option<u64> {
+        let app_id = self
+            .config
+            .app_auth
+            .as_ref()
+            .and_then(|a| a.app_id.trim().parse::<u64>().ok())?;
+        let suites = match self
+            .fetch_commit_check_suites(repo, head_sha, app_id, token)
+            .await
+        {
+            Ok(Some(s)) => s,
+            Ok(None) => return None,
+            Err(e) => {
+                let redacted = self.sanitize_error(&format!("{e:#}"), token);
+                warn!(
+                    repo = %repo,
+                    pr = pr_number,
+                    sha = %head_sha,
+                    error = %redacted,
+                    "failed polling GitHub check-suites for manual re-run"
+                );
+                return None;
+            }
+        };
+        let key = check_suite_cursor_key(repo, pr_number, head_sha);
+        let prev_ms = self
+            .cursors
+            .read()
+            .await
+            .handled_check_suite_ms
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        match evaluate_check_suite_rerun(&suites, app_id, prev_ms) {
+            CheckSuitePollDecision::NoAction => None,
+            CheckSuitePollDecision::SeedBaseline(ts_ms) => {
+                insert_cursor_u64(
+                    &mut self.cursors.write().await.handled_check_suite_ms,
+                    key,
+                    ts_ms,
+                );
+                self.persist_cursors().await;
+                None
+            }
+            CheckSuitePollDecision::TriggerRerun(ts_ms) => {
+                insert_cursor_u64(
+                    &mut self.cursors.write().await.handled_check_suite_ms,
+                    key,
+                    ts_ms,
+                );
+                self.persist_cursors().await;
+                Some(ts_ms)
+            }
+        }
+    }
+
+    pub(super) async fn check_pr_recheck_comment(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        token: Option<&str>,
+    ) -> Option<u64> {
+        if !self.recheck_comments {
+            return None;
+        }
+        let url = format!(
+            "{}/repos/{}/issues/{}/comments?per_page=100",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            pr_number
+        );
+        let etag_key = format!("pr-comments:{repo}:{pr_number}");
+        let cached_etag = self.etags.read().await.get(&etag_key).cloned();
+        let fetched = match self
+            .fetch_paginated_json_with_401_retry::<GhIssueComment>(
+                repo,
+                &url,
+                token,
+                cached_etag.as_deref(),
+                true,
+                false,
+            )
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                self.etags.write().await.remove(&etag_key);
+                let redacted = self.sanitize_error(&format!("{e:#}"), token);
+                warn!(
+                    repo = %repo,
+                    pr = pr_number,
+                    error = %redacted,
+                    "failed polling PR comments for /recheck command"
+                );
+                return None;
+            }
+        };
+        let (comments, response_etag, truncated, cycle_detected) = match fetched {
+            PaginatedFetch::NotModified | PaginatedFetch::NotFound => return None,
+            PaginatedFetch::Items {
+                items,
+                etag,
+                truncated,
+                cycle_detected,
+            } => (items, etag, truncated, cycle_detected),
+        };
+        if !truncated && !cycle_detected {
+            if let Some(etag) = response_etag {
+                self.etags.write().await.insert(etag_key, etag);
+            }
+        } else {
+            self.etags.write().await.remove(&etag_key);
+        }
+        let key = recheck_comment_cursor_key(repo, pr_number);
+        let last_handled_id = self
+            .cursors
+            .read()
+            .await
+            .handled_recheck_comment_id
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        let comment_id = latest_trusted_recheck_comment_id(&comments, last_handled_id)?;
+        self.advance_handled_recheck_comment_id(repo, pr_number, comment_id)
+            .await;
+        Some(comment_id)
+    }
+
+    /// Validates and queues a manual PR re-run, clearing circuit-breaker and seen state.
+    pub async fn request_pr_rerun(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: Option<&str>,
+    ) -> std::result::Result<AdminRerunResult, AdminRerunError> {
+        let trimmed_repo = repo.trim();
+        validate_repo_slug(trimmed_repo).map_err(|e| {
+            AdminRerunError::InvalidInput(format!("invalid repo '{trimmed_repo}': {e}"))
+        })?;
+        if pr_number == 0 {
+            return Err(AdminRerunError::InvalidInput(
+                "pr_number must be >= 1".to_string(),
+            ));
+        }
+        let normalized_sha = match head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sha) => {
+                if !is_safe_git_rev(sha) {
+                    return Err(AdminRerunError::InvalidInput(format!(
+                        "invalid head_sha '{sha}'"
+                    )));
+                }
+                Some(sha.to_ascii_lowercase())
+            }
+            None => None,
+        };
+        let canonical_repo = self
+            .config
+            .repos
+            .iter()
+            .find(|r| r.eq_ignore_ascii_case(trimmed_repo))
+            .cloned()
+            .ok_or_else(|| AdminRerunError::RepoNotMonitored(trimmed_repo.to_string()))?;
+
+        let cleared_failures = {
+            let mut failures = self.pr_failures.write().await;
+            let before = failures.len();
+            failures.retain(|(r, n, s), _| {
+                let matches = r == &canonical_repo
+                    && *n == pr_number
+                    && normalized_sha
+                        .as_deref()
+                        .is_none_or(|sha| s.eq_ignore_ascii_case(sha));
+                !matches
+            });
+            before.saturating_sub(failures.len())
+        };
+
+        let cached_sha = if normalized_sha.is_none() {
+            self.open_prs_cache
+                .read()
+                .await
+                .get(&canonical_repo)
+                .and_then(|prs| prs.iter().find(|p| p.number == pr_number))
+                .map(|p| p.head.sha.clone())
+        } else {
+            None
+        };
+        let cleared_seen_keys = {
+            let mut seen_shas = self.seen_shas.write().await;
+            let mut cur = self.cursors.write().await;
+            let mut cleared = clear_pr_seen_state(
+                &mut seen_shas,
+                &mut cur.seen_pr_keys,
+                &canonical_repo,
+                pr_number,
+                normalized_sha.as_deref(),
+            );
+            if let Some(ref csha) = cached_sha
+                && !cur
+                    .seen_pr_keys
+                    .iter()
+                    .any(|(r, _, h, _)| r == &canonical_repo && h == csha)
+                && seen_shas.remove(&(canonical_repo.clone(), csha.clone()))
+            {
+                cleared = cleared.saturating_add(1);
+            }
+            cleared
+        };
+        self.persist_cursors().await;
+        self.etags
+            .write()
+            .await
+            .remove(&format!("pulls:{canonical_repo}"));
+        {
+            let mut pending = self.pending_admin_reruns.write().await;
+            let pending_key = (canonical_repo.clone(), pr_number);
+            if pending.len() >= MAX_PR_FAILURE_ENTRIES
+                && !pending.contains_key(&pending_key)
+                && let Some(evict) = pending.keys().next().cloned()
+            {
+                pending.remove(&evict);
+            }
+            pending.insert(pending_key, normalized_sha.clone());
+        }
+        self.wake_notify.notify_one();
+        info!(
+            repo = %canonical_repo,
+            pr = pr_number,
+            head_sha = ?normalized_sha,
+            cleared_failures,
+            cleared_seen_keys,
+            "queued manual PR re-run via admin API"
+        );
+        Ok(AdminRerunResult {
+            repo: canonical_repo,
+            pr_number,
+            head_sha: normalized_sha,
+            cleared_failures,
+            cleared_seen_keys,
+        })
+    }
+
     pub(super) async fn poll_open_prs(&self, repo: &str, token: Option<&str>) -> Result<()> {
         validate_repo_slug(repo)?;
         let url = format!(
@@ -355,14 +867,44 @@ impl GitHubPoller {
                 return Err(e);
             }
         };
-        let (prs, response_etag, truncated, _cycle) = match fetched {
-            PaginatedFetch::NotModified | PaginatedFetch::NotFound => return Ok(()),
+        let (prs, response_etag, truncated, from_pulls_cache) = match fetched {
+            PaginatedFetch::NotFound => {
+                self.open_prs_cache.write().await.remove(repo);
+                return Ok(());
+            }
+            PaginatedFetch::NotModified => {
+                let cached = self
+                    .open_prs_cache
+                    .read()
+                    .await
+                    .get(repo)
+                    .cloned()
+                    .unwrap_or_default();
+                if cached.is_empty() {
+                    return Ok(());
+                }
+                (cached, None, false, true)
+            }
             PaginatedFetch::Items {
                 items,
                 etag,
                 truncated,
-                cycle_detected,
-            } => (items, etag, truncated, cycle_detected),
+                cycle_detected: _,
+            } => {
+                self.open_prs_cache
+                    .write()
+                    .await
+                    .insert(repo.to_string(), items.clone());
+                if !truncated {
+                    let open_numbers: HashSet<u64> = items.iter().map(|p| p.number).collect();
+                    prune_closed_pr_etags(&mut *self.etags.write().await, repo, &items);
+                    self.pending_admin_reruns
+                        .write()
+                        .await
+                        .retain(|(r, n), _| r != repo || open_numbers.contains(n));
+                }
+                (items, etag, truncated, false)
+            }
         };
 
         let mut all_succeeded = true;
@@ -376,6 +918,19 @@ impl GitHubPoller {
                 pr.head.sha.clone(),
                 base_sha.clone(),
             );
+            let fail_key = (repo.to_string(), pr.number, pr.head.sha.clone());
+            let mut manual_rerun_reason: Option<&'static str> = None;
+            if let Some(expected_sha) = self
+                .pending_admin_reruns
+                .write()
+                .await
+                .remove(&(repo.to_string(), pr.number))
+                && expected_sha
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case(&pr.head.sha))
+            {
+                manual_rerun_reason = Some("admin_api");
+            }
             let already_seen = {
                 let seen_shas = self.seen_shas.read().await;
                 if !seen_shas.contains(&key) {
@@ -391,11 +946,55 @@ impl GitHubPoller {
                     }
                 }
             };
-            if already_seen {
-                continue;
+            let circuit_breaker_open = self
+                .pr_failures
+                .read()
+                .await
+                .get(&fail_key)
+                .is_some_and(|backoff| backoff.attempts >= self.max_pr_failure_attempts);
+            if manual_rerun_reason.is_none() && (already_seen || circuit_breaker_open) {
+                if self
+                    .check_suite_rerun_requested(repo, pr.number, &pr.head.sha, token)
+                    .await
+                    .is_some()
+                {
+                    manual_rerun_reason = Some("check_suite_rerequested");
+                } else if self
+                    .check_pr_recheck_comment(repo, pr.number, token)
+                    .await
+                    .is_some()
+                {
+                    manual_rerun_reason = Some("comment_recheck");
+                } else {
+                    continue;
+                }
             }
 
-            let fail_key = (repo.to_string(), pr.number, pr.head.sha.clone());
+            if let Some(reason) = manual_rerun_reason {
+                self.pr_failures.write().await.remove(&fail_key);
+                let cleared_seen = {
+                    let mut seen_shas = self.seen_shas.write().await;
+                    let mut cur = self.cursors.write().await;
+                    clear_pr_seen_state(
+                        &mut seen_shas,
+                        &mut cur.seen_pr_keys,
+                        repo,
+                        pr.number,
+                        Some(&pr.head.sha),
+                    )
+                };
+                self.persist_cursors().await;
+                self.telemetry.write().await.manual_reruns_triggered += 1;
+                info!(
+                    repo = %repo,
+                    pr = pr.number,
+                    sha = %pr.head.sha,
+                    reason,
+                    cleared_seen,
+                    "triggering manual Sumex CI re-run for PR"
+                );
+            }
+
             // Immediately cancel any obsolete in-flight run for an older SHA on this PR and reset
             // stale failure backoff entries so a fresh commit starts cleanly at attempt 1.
             self.cancel_superseded_pr_run(repo, pr.number, &pr.head.sha);
@@ -487,11 +1086,15 @@ impl GitHubPoller {
             }
         }
 
-        if all_succeeded && !truncated {
-            if let Some(etag) = response_etag {
-                self.etags.write().await.insert(etag_key, etag);
+        if !from_pulls_cache {
+            if all_succeeded && !truncated {
+                if let Some(etag) = response_etag {
+                    self.etags.write().await.insert(etag_key, etag);
+                }
+            } else {
+                self.etags.write().await.remove(&etag_key);
             }
-        } else {
+        } else if !all_succeeded {
             self.etags.write().await.remove(&etag_key);
         }
 
