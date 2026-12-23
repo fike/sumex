@@ -347,9 +347,10 @@ impl WorkerRegistry {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev_entry = state.workers.get(&req.worker_id);
-            let is_new = prev_entry.is_none();
-            let prev_available = prev_entry
+            let prev_available = state
+                .workers
+                .get(&req.worker_id)
+                .filter(|w| w.pool == pool)
                 .map(|w| {
                     w.effective_slots
                         .saturating_sub(w.in_flight.max(w.reported_active_slots))
@@ -440,7 +441,7 @@ impl WorkerRegistry {
                     consecutive_transport_failures: preserved_failures,
                 },
             );
-            is_new || topology_changed || new_available > prev_available
+            new_available > prev_available
         };
         if topology_changed {
             self.topology_version.fetch_add(1, Ordering::Release);

@@ -756,14 +756,26 @@ mod tests {
         assert!(q.enqueue(mk_patch_scoped("org/a", "base1", "P1", &["a.rs"])));
         assert!(q.enqueue(mk_patch_scoped("org/a", "base1", "P2", &["b.rs"])));
         assert!(q.enqueue(mk_patch_scoped("org/a", "base1", "P3", &["c.rs"])));
+        assert!(q.enqueue(mk_patch_scoped("org/b", "base2", "K1", &["k.rs"])));
         assert!(q.enqueue(mk_patch_scoped("org/b", "base2", "O1", &["z.rs"])));
+        assert!(q.enqueue(mk_patch_scoped("org/a", "base2", "B2", &["m.rs"])));
+        assert!(q.enqueue(mk_patch_scoped("org/b", "base1", "R2", &["n.rs"])));
 
         let _ = q.plan_speculative_batches(4);
         let e1 = q.speculation_epoch("P1").unwrap();
         let e2 = q.speculation_epoch("P2").unwrap();
         let e3 = q.speculation_epoch("P3").unwrap();
+        let ek = q.speculation_epoch("K1").unwrap();
         let eo = q.speculation_epoch("O1").unwrap();
+        let eb2 = q.speculation_epoch("B2").unwrap();
+        let er2 = q.speculation_epoch("R2").unwrap();
 
+        // K1 merges cleanly in another lane and must stay in `merged`.
+        assert_eq!(
+            q.report_outcome_for_epoch("K1", Some(ek), true)
+                .status_after,
+            Some(QueueItemStatus::Merged)
+        );
         // P2 passed out of order, P1 promotes head.
         assert_eq!(
             q.report_outcome_for_epoch("P2", Some(e2), true)
@@ -772,9 +784,9 @@ mod tests {
         );
         let r1 = q.report_outcome_for_epoch("P1", Some(e1), true);
         assert_eq!(r1.status_after, Some(QueueItemStatus::Merged));
-        assert_eq!(q.snapshot().1, vec!["P1", "P2"]);
+        assert_eq!(q.snapshot().1, vec!["K1", "P1", "P2"]);
 
-        // External merge failed on P1 (and skipped P2); P3 must reset while O1 stays untouched.
+        // External merge failed on P1 (and skipped P2); P3 must reset while other lanes stay untouched.
         let invalidated = q.demote_unmerged_and_invalidate_lane(
             "org/a",
             "base1",
@@ -782,14 +794,16 @@ mod tests {
         );
         assert_eq!(invalidated, vec!["P3"]);
         let (active, merged, rejected) = q.snapshot();
-        assert!(merged.is_empty());
+        assert_eq!(merged, vec!["K1"]);
         assert_eq!(rejected, vec!["P1", "P2"]);
         let p3 = active.iter().find(|p| p.patch_id == "P3").unwrap();
         assert_eq!(p3.status, QueueItemStatus::Pending);
         assert!(q.speculation_epoch("P3").is_none());
         let _ = e3;
-        let o1 = active.iter().find(|p| p.patch_id == "O1").unwrap();
-        assert_eq!(o1.status, QueueItemStatus::Speculating);
-        assert_eq!(q.speculation_epoch("O1"), Some(eo));
+        for (id, expected_epoch) in [("O1", eo), ("B2", eb2), ("R2", er2)] {
+            let entry = active.iter().find(|p| p.patch_id == id).unwrap();
+            assert_eq!(entry.status, QueueItemStatus::Speculating);
+            assert_eq!(q.speculation_epoch(id), Some(expected_epoch));
+        }
     }
 }

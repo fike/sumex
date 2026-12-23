@@ -1973,7 +1973,13 @@ mod tests {
 
         // Hold the only worker slot for 80ms (> 50ms no_worker_timeout) while 3 tasks queue up.
         let holder = registry
-            .acquire_worker_resources_queued("warm", "org/fifo", demand, no_worker_timeout)
+            .acquire_worker_resources_queued_bounded(
+                "warm",
+                "org/fifo",
+                demand,
+                no_worker_timeout,
+                Some(Duration::from_secs(5)),
+            )
             .await
             .unwrap();
 
@@ -1984,7 +1990,13 @@ mod tests {
             let obs = observed.clone();
             handles.push(tokio::spawn(async move {
                 let lease = reg
-                    .acquire_worker_resources_queued("warm", "org/fifo", demand, no_worker_timeout)
+                    .acquire_worker_resources_queued_bounded(
+                        "warm",
+                        "org/fifo",
+                        demand,
+                        no_worker_timeout,
+                        Some(Duration::from_secs(5)),
+                    )
                     .await?;
                 let remaining_queued = reg.snapshot().queued_steps;
                 obs.lock().unwrap().push((task_id, remaining_queued));
@@ -2064,6 +2076,7 @@ mod tests {
 
         let mut runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url);
         runner.wait_timeout = Duration::from_millis(50);
+        runner.queue_timeout = Duration::from_secs(5);
         let runner = Arc::new(runner);
 
         let ctx = StepDispatchContext {
@@ -2114,7 +2127,7 @@ mod tests {
 
         // Case 1: Late arrival cannot steal a newly freed slot on fast path while a waiter is queued.
         let holder = registry
-            .acquire_worker_resources_queued(
+            .acquire_worker_resources_queued_bounded(
                 "warm",
                 "org/repo",
                 StepResourceDemand {
@@ -2122,6 +2135,7 @@ mod tests {
                     memory_mb: 1024,
                 },
                 Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
             )
             .await
             .unwrap();
@@ -2132,7 +2146,7 @@ mod tests {
             let ord = order.clone();
             tokio::spawn(async move {
                 let lease = reg
-                    .acquire_worker_resources_queued(
+                    .acquire_worker_resources_queued_bounded(
                         "warm",
                         "org/repo",
                         StepResourceDemand {
@@ -2140,6 +2154,7 @@ mod tests {
                             memory_mb: 1024,
                         },
                         Duration::from_secs(5),
+                        Some(Duration::from_secs(5)),
                     )
                     .await
                     .unwrap();
@@ -2157,7 +2172,7 @@ mod tests {
             let ord = order.clone();
             async move {
                 let lease = reg
-                    .acquire_worker_resources_queued(
+                    .acquire_worker_resources_queued_bounded(
                         "warm",
                         "org/repo",
                         StepResourceDemand {
@@ -2165,6 +2180,7 @@ mod tests {
                             memory_mb: 256,
                         },
                         Duration::from_secs(5),
+                        Some(Duration::from_secs(5)),
                     )
                     .await
                     .unwrap();
@@ -2178,7 +2194,7 @@ mod tests {
 
         // Case 2: Small latecomer cannot cut ahead of a larger queued waiter even if partial vCPUs are free.
         let partial_holder = registry
-            .acquire_worker_resources_queued(
+            .acquire_worker_resources_queued_bounded(
                 "warm",
                 "org/repo",
                 StepResourceDemand {
@@ -2186,6 +2202,7 @@ mod tests {
                     memory_mb: 512,
                 },
                 Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
             )
             .await
             .unwrap();
@@ -2196,7 +2213,7 @@ mod tests {
             let ord = order2.clone();
             tokio::spawn(async move {
                 let lease = reg
-                    .acquire_worker_resources_queued(
+                    .acquire_worker_resources_queued_bounded(
                         "warm",
                         "org/repo",
                         StepResourceDemand {
@@ -2204,6 +2221,7 @@ mod tests {
                             memory_mb: 1024,
                         },
                         Duration::from_secs(5),
+                        Some(Duration::from_secs(5)),
                     )
                     .await
                     .unwrap();
@@ -2219,7 +2237,7 @@ mod tests {
             let ord = order2.clone();
             tokio::spawn(async move {
                 let lease = reg
-                    .acquire_worker_resources_queued(
+                    .acquire_worker_resources_queued_bounded(
                         "warm",
                         "org/repo",
                         StepResourceDemand {
@@ -2227,6 +2245,7 @@ mod tests {
                             memory_mb: 256,
                         },
                         Duration::from_secs(5),
+                        Some(Duration::from_secs(5)),
                     )
                     .await
                     .unwrap();
@@ -2288,7 +2307,7 @@ mod tests {
         // Hold 2 of 4 vCPUs: 2 vCPUs are free, so a 1-vCPU second waiter can immediately acquire
         // as soon as the 4-vCPU FIFO head is cancelled — without partial_holder ever changing!
         let partial_holder = registry
-            .acquire_worker_resources_queued(
+            .acquire_worker_resources_queued_bounded(
                 "warm",
                 "org/repo",
                 StepResourceDemand {
@@ -2296,6 +2315,7 @@ mod tests {
                     memory_mb: 512,
                 },
                 Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
             )
             .await
             .unwrap();
@@ -2305,11 +2325,12 @@ mod tests {
             let reg = registry.clone();
             tokio::spawn(async move {
                 tokio::select! {
-                    res = reg.acquire_worker_resources_queued(
+                    res = reg.acquire_worker_resources_queued_bounded(
                         "warm",
                         "org/repo",
                         StepResourceDemand { vcpus: 4, memory_mb: 1024 },
                         Duration::from_secs(5),
+                        Some(Duration::from_secs(5)),
                     ) => Some(res),
                     _ = cancel_rx => None,
                 }
@@ -2320,7 +2341,7 @@ mod tests {
         let second_handle = {
             let reg = registry.clone();
             tokio::spawn(async move {
-                reg.acquire_worker_resources_queued(
+                reg.acquire_worker_resources_queued_bounded(
                     "warm",
                     "org/repo",
                     StepResourceDemand {
@@ -2328,6 +2349,7 @@ mod tests {
                         memory_mb: 256,
                     },
                     Duration::from_secs(5),
+                    Some(Duration::from_secs(5)),
                 )
                 .await
             })
@@ -7334,7 +7356,8 @@ mod issue_112_k8s_token_tests {
         });
         let runner =
             RemoteWorkerPoolRunner::new(registry.clone(), "non-idem", "http://127.0.0.1:1")
-                .with_no_worker_timeout(Duration::from_millis(500));
+                .with_no_worker_timeout(Duration::from_millis(500))
+                .with_queue_timeout(Duration::from_secs(3));
         let ctx_non_idem = StepDispatchContext {
             repo_id: pick_repo_routing_first("w-fail", "w-peer"),
             ..StepDispatchContext::default()
@@ -7374,7 +7397,8 @@ mod issue_112_k8s_token_tests {
             boot_nonce: "o1".into(),
         });
         let runner2 = RemoteWorkerPoolRunner::new(reg2, "drain-pool", "http://127.0.0.1:1")
-            .with_no_worker_timeout(Duration::from_millis(500));
+            .with_no_worker_timeout(Duration::from_millis(500))
+            .with_queue_timeout(Duration::from_secs(3));
         let ctx_drain = StepDispatchContext {
             repo_id: pick_repo_routing_first("w-drain", "w-ok"),
             ..StepDispatchContext::default()
@@ -7406,7 +7430,8 @@ mod issue_112_k8s_token_tests {
             boot_nonce: "s1".into(),
         });
         let runner_seed = RemoteWorkerPoolRunner::new(reg_seed, "seed-pool", "http://127.0.0.1:1")
-            .with_no_worker_timeout(Duration::from_millis(500));
+            .with_no_worker_timeout(Duration::from_millis(500))
+            .with_queue_timeout(Duration::from_secs(3));
         let out_seed = runner_seed
             .execute_step_with_context(&ws, &post_step, &StepDispatchContext::default())
             .await
@@ -7445,7 +7470,8 @@ mod issue_112_k8s_token_tests {
             boot_nonce: "o2".into(),
         });
         let runner3 = RemoteWorkerPoolRunner::new(reg3, "prepr-pool", "http://127.0.0.1:1")
-            .with_no_worker_timeout(Duration::from_millis(500));
+            .with_no_worker_timeout(Duration::from_millis(500))
+            .with_queue_timeout(Duration::from_secs(3));
         let pre_step = super::tests::mk_test_step("check", vec!["echo", "ok"]);
         let ctx_prepr = StepDispatchContext {
             repo_id: pick_repo_routing_first("w-fail2", "w-ok2"),
@@ -7470,7 +7496,7 @@ mod issue_112_k8s_token_tests {
 
         // Occupy both workers with 1-vCPU leases so an oversized (8-vCPU) head waiter must queue.
         let holder_1 = registry
-            .acquire_worker_resources_queued(
+            .acquire_worker_resources_queued_bounded(
                 "bf",
                 "org/repo-1",
                 StepResourceDemand {
@@ -7478,11 +7504,12 @@ mod issue_112_k8s_token_tests {
                     memory_mb: 512,
                 },
                 Duration::from_secs(5),
+                Some(Duration::from_secs(3)),
             )
             .await
             .unwrap();
         let holder_2 = registry
-            .acquire_worker_resources_queued(
+            .acquire_worker_resources_queued_bounded(
                 "bf",
                 "org/repo-2",
                 StepResourceDemand {
@@ -7490,6 +7517,7 @@ mod issue_112_k8s_token_tests {
                     memory_mb: 512,
                 },
                 Duration::from_secs(5),
+                Some(Duration::from_secs(3)),
             )
             .await
             .unwrap();
@@ -7499,7 +7527,7 @@ mod issue_112_k8s_token_tests {
         let reg_head = registry.clone();
         let head_task = tokio::spawn(async move {
             reg_head
-                .acquire_worker_resources_queued(
+                .acquire_worker_resources_queued_bounded(
                     "bf",
                     "org/big",
                     StepResourceDemand {
@@ -7507,6 +7535,7 @@ mod issue_112_k8s_token_tests {
                         memory_mb: 8192,
                     },
                     Duration::from_secs(5),
+                    Some(Duration::from_secs(3)),
                 )
                 .await
                 .unwrap()
@@ -7516,7 +7545,7 @@ mod issue_112_k8s_token_tests {
         // Smaller waiter behind oversized head waiter must backfill onto the non-reserved worker.
         let backfill_lease = tokio::time::timeout(
             Duration::from_secs(1),
-            registry.acquire_worker_resources_queued(
+            registry.acquire_worker_resources_queued_bounded(
                 "bf",
                 "org/small",
                 StepResourceDemand {
@@ -7524,6 +7553,7 @@ mod issue_112_k8s_token_tests {
                     memory_mb: 512,
                 },
                 Duration::from_secs(5),
+                Some(Duration::from_secs(3)),
             ),
         )
         .await
@@ -8541,7 +8571,9 @@ mod issue_112_k8s_token_tests {
             capacity_memory_mb: 512,
             boot_nonce: "n-ctx".into(),
         });
-        let runner = RemoteWorkerPoolRunner::new(registry, "warm", "http://127.0.0.1:1");
+        let runner = RemoteWorkerPoolRunner::new(registry, "warm", "http://127.0.0.1:1")
+            .with_no_worker_timeout(Duration::from_secs(2))
+            .with_queue_timeout(Duration::from_secs(2));
         let ws = tempfile::tempdir().unwrap();
         let step = StepSpec {
             id: "ctx-step".into(),
@@ -10167,7 +10199,8 @@ mod issue_112_k8s_token_tests {
             boot_nonce: "p1".into(),
         });
         let runner = RemoteWorkerPoolRunner::new(reg2.clone(), "debounce", "http://127.0.0.1:1")
-            .with_no_worker_timeout(Duration::from_millis(500));
+            .with_no_worker_timeout(Duration::from_millis(500))
+            .with_queue_timeout(Duration::from_secs(3));
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let step = super::tests::mk_test_step("check", vec!["echo", "ok"]);
@@ -10205,5 +10238,158 @@ mod issue_112_k8s_token_tests {
             .unwrap();
         assert_eq!(out3.exit_code, 0);
         assert_eq!(reg2.active_worker_count("debounce"), 1);
+
+        // 5. Additional mutant killers: register_worker capacity bump notify,
+        //    has_other_active_worker matrix, try_reserve_fast_path, bounded/queued
+        //    deadlines, and single-worker pool non-exclusion on transient retry.
+        use std::collections::HashSet;
+        let empty_set = HashSet::new();
+        assert!(!reg2.has_other_active_worker("empty-pool", &empty_set));
+        assert!(!reg2.has_other_active_worker("debounce", &HashSet::from(["w-peer".to_string()])));
+        assert!(!reg2.has_other_active_worker("other-pool", &empty_set));
+        assert!(reg2.has_other_active_worker("*", &empty_set));
+        assert!(reg2.has_other_active_worker("debounce", &empty_set));
+
+        let fast_lease = reg2.try_reserve_fast_path(
+            "debounce",
+            "org/fast",
+            StepResourceDemand::default(),
+            &empty_set,
+        );
+        assert!(fast_lease.is_some());
+        drop(fast_lease);
+
+        // Re-registering w-peer with increased max_slots (1 -> 2) wakes slot_notify immediately.
+        let notified_bump = reg2.slot_notify.notified();
+        tokio::pin!(notified_bump);
+        notified_bump.as_mut().enable();
+        reg2.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-peer".into(),
+            endpoint: "http://127.0.0.1:55999".into(),
+            pool: "debounce".into(),
+            backend: "mock".into(),
+            max_slots: 2,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "p1".into(),
+        });
+        tokio::time::timeout(Duration::from_millis(200), &mut notified_bump)
+            .await
+            .expect("increasing max_slots on re-register must wake slot_notify");
+
+        // Bounded acquire waits full timeout duration (kills `+ -> -` deadline mutant).
+        let t_b = Instant::now();
+        assert!(
+            reg2.acquire_worker_resources(
+                "empty-b",
+                "org/a",
+                StepResourceDemand::default(),
+                Duration::from_millis(80),
+            )
+            .await
+            .is_err()
+        );
+        assert!(t_b.elapsed() >= Duration::from_millis(60));
+
+        // Mid-wait wakeup during no_worker_timeout uses remaining time (kills `- -> +` mutant).
+        let reg_q = reg2.clone();
+        let waker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            reg_q.slot_notify.notify_waiters();
+        });
+        let t_q = Instant::now();
+        assert!(
+            reg2.acquire_worker_resources_queued(
+                "empty-q",
+                "org/a",
+                StepResourceDemand::default(),
+                Duration::from_millis(120),
+            )
+            .await
+            .is_err()
+        );
+        waker.await.unwrap();
+        let q_elapsed = t_q.elapsed();
+        assert!(
+            q_elapsed >= Duration::from_millis(100) && q_elapsed < Duration::from_millis(200),
+            "expected no_worker_timeout near 120ms after mid-wait notify, got {q_elapsed:?}"
+        );
+
+        // Single-worker pool must NOT exclude its sole worker on retry after 1 transient Unavailable.
+        struct FlakyOnceSvc {
+            calls: Arc<AtomicUsize>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for FlakyOnceSvc {
+            async fn ping(
+                &self,
+                _req: Request<pb::WorkerPingRequest>,
+            ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+                Ok(Response::new(pb::WorkerPingResponse {
+                    worker_id: "solo".into(),
+                    backend: "mock".into(),
+                    ready: false,
+                    kernel_release: String::new(),
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                _req: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(Status::unavailable("one-time blip"))
+                } else {
+                    Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                        exit_code: 0,
+                        stdout: b"solo-ok".to_vec(),
+                        stderr: Vec::new(),
+                        duration_ms: 1,
+                        vm_boot_ms: 0,
+                        runner_backend: "mock".into(),
+                        worker_id: "w-solo".into(),
+                        output_files: Vec::new(),
+                        output_blobs: Vec::new(),
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: String::new(),
+                        compile_cache_seed_ms: 0,
+                    }))
+                }
+            }
+        }
+        let solo_calls = Arc::new(AtomicUsize::new(0));
+        let solo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let solo_ep = format!("http://{}", solo_listener.local_addr().unwrap());
+        let solo_svc = pb::worker_node_service_server::WorkerNodeServiceServer::new(FlakyOnceSvc {
+            calls: solo_calls.clone(),
+        });
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(solo_svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    solo_listener,
+                ))
+                .await;
+        });
+        reg2.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-solo".into(),
+            endpoint: solo_ep,
+            pool: "solo".into(),
+            backend: "mock".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "solo1".into(),
+        });
+        let solo_runner = RemoteWorkerPoolRunner::new(reg2.clone(), "solo", "http://127.0.0.1:1")
+            .with_no_worker_timeout(Duration::from_millis(300))
+            .with_queue_timeout(Duration::from_millis(300));
+        let solo_out = solo_runner
+            .execute_step_with_context(&ws, &step, &StepDispatchContext::default())
+            .await
+            .unwrap();
+        assert_eq!(solo_out.exit_code, 0);
+        assert_eq!(solo_calls.load(Ordering::SeqCst), 2);
     }
 }

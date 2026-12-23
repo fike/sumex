@@ -841,6 +841,14 @@ mod tests {
         assert_eq!(GitHubMergeMethod::Merge.as_api_str(), "merge");
         assert_eq!(GitHubMergeMethod::Rebase.as_api_str(), "rebase");
 
+        let cfg_deser: MergeQueueConfig = serde_json::from_str(
+            r#"{"max_speculative_depth":4,"auto_merge_mode":"disabled","auto_merge_branch":"main","github_merge_method":"squash"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_deser.wait_timeout_ms,
+            DEFAULT_MERGE_QUEUE_WAIT_TIMEOUT_MS
+        );
         assert!(is_valid_git_oid(&"a".repeat(40)));
         assert!(is_valid_git_oid(&"b".repeat(64)));
         for bad in [

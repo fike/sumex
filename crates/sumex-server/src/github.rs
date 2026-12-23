@@ -7423,6 +7423,20 @@ export default definePipeline({
             map_roundtrip.get(&"k3".to_string()).map(String::as_str),
             Some("v3")
         );
+
+        // BoundedCursorSet::remove preserves FIFO order and insert_cursor_tag inserts tags.
+        assert!(small_set.remove(&"c".to_string()));
+        assert_eq!(
+            small_set.iter().cloned().collect::<Vec<_>>(),
+            vec!["b".to_string(), "d".to_string()]
+        );
+        let mut tag_map = HashMap::new();
+        insert_cursor_tag(&mut tag_map, "a/b", "v1.0.0".to_string());
+        assert!(
+            tag_map
+                .get("a/b")
+                .is_some_and(|set| set.contains(&"v1.0.0".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -12913,6 +12927,10 @@ export default definePipeline({
         let pah_br = par_all_hit.clone();
         let par_sha_c = par_sha.clone();
         let par_sha_br = par_sha.clone();
+        let par_tags_calls = Arc::new(AtomicUsize::new(0));
+        let ptc = par_tags_calls.clone();
+        let rl_tags_calls = Arc::new(AtomicUsize::new(0));
+        let rtc = rl_tags_calls.clone();
 
         // 2. Concurrent repos in spawn_with_shutdown.
         let repo_barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -13004,7 +13022,36 @@ export default definePipeline({
             )
             .route(
                 "/repos/acme/par/tags",
+                get(move || {
+                    let ptc = ptc.clone();
+                    async move {
+                        ptc.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!([]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/rl/pulls",
                 get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/rl/branches/main",
+                get(|| async {
+                    let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+                    resp.headers_mut()
+                        .insert("retry-after", "30".parse().unwrap());
+                    resp
+                }),
+            )
+            .route(
+                "/repos/acme/rl/tags",
+                get(move || {
+                    let rtc = rtc.clone();
+                    async move {
+                        rtc.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!([]))
+                    }
+                }),
             )
             .route(
                 "/repos/acme/par/statuses/{sha}",
@@ -13200,6 +13247,12 @@ export default definePipeline({
             2,
             "both PRs and default-branch poll must proceed concurrently"
         );
+        assert_eq!(par_tags_calls.load(Ordering::SeqCst), 1);
+
+        // Rate-limited default-branch poll must skip poll_release_tags.
+        let rl_poller = mk_poller(vec!["acme/rl".into()]);
+        rl_poller.poll_repo("acme/rl").await.unwrap();
+        assert_eq!(rl_tags_calls.load(Ordering::SeqCst), 0);
 
         // Verify spawn_with_shutdown polls multiple repos concurrently.
         let multi_poller = mk_poller(vec!["acme/r1".into(), "acme/r2".into()]);
@@ -13477,6 +13530,157 @@ export default definePipeline({
         .await;
         assert!(poller.rate_limit_remaining_ms().await > 0);
         assert_eq!(pr9_calls.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_b4_poller_cursor_matching_failure_cap_and_exp_backoff() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sha = "c".repeat(40);
+        let sha_srv = sha.clone();
+        let check_posts = Arc::new(AtomicUsize::new(0));
+        let cp = check_posts.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/bk/pulls",
+                get(move || {
+                    let s = sha_srv.clone();
+                    async move {
+                        Json(serde_json::json!([{
+                            "number": 1,
+                            "title": "bk",
+                            "head": { "sha": s, "ref": "f", "repo": { "full_name": "acme/bk" } },
+                            "base": { "sha": "d".repeat(40), "ref": "main", "repo": { "full_name": "acme/bk" } },
+                            "user": { "login": "fike" },
+                            "author_association": "OWNER"
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/bk/check-runs",
+                post(move || {
+                    let cp = cp.clone();
+                    async move {
+                        cp.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 })))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/bk/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/bk/check-runs/{id}",
+                axum::routing::patch(|| async { Json(serde_json::json!({})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/bk".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: format!("file://{}", dir.path().join("missing").display()),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_max_pr_failure_attempts(3)
+        .with_pr_failure_initial_backoff(Duration::from_millis(2_000))
+        .with_supersede_watch_interval(None);
+
+        // 1. seen_shas + unrelated seen_pr_keys (matching only repo OR only sha) still skips PR.
+        poller
+            .seen_shas
+            .write()
+            .await
+            .insert(("acme/bk".into(), sha.clone()));
+        poller.cursors.write().await.seen_pr_keys.insert((
+            "acme/bk".into(),
+            99,
+            "e".repeat(40),
+            "base".into(),
+        ));
+        poller.cursors.write().await.seen_pr_keys.insert((
+            "other/repo".into(),
+            99,
+            sha.clone(),
+            "base".into(),
+        ));
+        poller.poll_open_prs("acme/bk", None).await.unwrap();
+        assert!(poller.telemetry.read().await.evaluated_prs.is_empty());
+        assert_eq!(check_posts.load(Ordering::SeqCst), 0);
+
+        // 2. MAX_PR_FAILURE_ENTRIES eviction + non-eviction on existing fail_key + exp shift `<<`.
+        poller.seen_shas.write().await.clear();
+        poller.cursors.write().await.seen_pr_keys.clear();
+        {
+            let mut failures = poller.pr_failures.write().await;
+            for i in 0..MAX_PR_FAILURE_ENTRIES {
+                failures.insert(
+                    ("old/repo".into(), i as u64, "sha".into()),
+                    PrFailureBackoff {
+                        attempts: 1,
+                        next_retry_ms: (i as u64).saturating_add(1),
+                    },
+                );
+            }
+        }
+        let fail_key = ("acme/bk".to_string(), 1u64, sha.clone());
+        poller.poll_open_prs("acme/bk", None).await.unwrap();
+        {
+            let mut failures = poller.pr_failures.write().await;
+            assert_eq!(failures.len(), MAX_PR_FAILURE_ENTRIES);
+            assert!(!failures.contains_key(&("old/repo".into(), 0, "sha".into())));
+            assert!(failures.contains_key(&("old/repo".into(), 1, "sha".into())));
+            let entry = failures.get_mut(&fail_key).expect("fail_key recorded");
+            assert_eq!(entry.attempts, 1);
+            entry.next_retry_ms = 0;
+        }
+        let t_before = unix_now_ms();
+        poller.poll_open_prs("acme/bk", None).await.unwrap();
+        {
+            let failures = poller.pr_failures.read().await;
+            assert_eq!(failures.len(), MAX_PR_FAILURE_ENTRIES);
+            assert!(
+                failures.contains_key(&("old/repo".into(), 1, "sha".into())),
+                "updating existing fail_key must not evict another entry"
+            );
+            let entry = failures.get(&fail_key).expect("fail_key present");
+            assert_eq!(entry.attempts, 2);
+            assert!(
+                entry.next_retry_ms >= t_before.saturating_add(3_500),
+                "expected exponential backoff >= 3500ms on attempt 2, got {}ms",
+                entry.next_retry_ms.saturating_sub(t_before)
+            );
+        }
 
         srv.abort();
     }
