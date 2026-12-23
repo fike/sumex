@@ -1405,6 +1405,7 @@ async fn run_server_with_shutdown(
         }
     };
 
+    let mut k8s_reaper_handle = None;
     if let Some(ref k8s) = k8s_runner_handle {
         let now_secs = sumex_core::cas::unix_now_ms() / 1000;
         match k8s.reap_orphaned_claims(now_secs).await {
@@ -1419,6 +1420,10 @@ async fn run_server_with_shutdown(
                 tracing::warn!(error = %e, "failed reaping orphaned Kubernetes SandboxClaims on startup");
             }
         }
+        k8s_reaper_handle = k8s.spawn_periodic_reaper(
+            Duration::from_secs(sumex_server::cluster::DEFAULT_K8S_REAPER_INTERVAL_SECS),
+            Some(shutdown_rx.clone()),
+        );
     }
 
     let policy = build_policy_engine(&args);
@@ -1591,9 +1596,14 @@ async fn run_server_with_shutdown(
     .await?;
 
     let _ = tokio::time::timeout(Duration::from_secs(15), async {
-        for handle in [gc_handle, scheduler_handle, poller_handle]
-            .into_iter()
-            .flatten()
+        for handle in [
+            gc_handle,
+            scheduler_handle,
+            poller_handle,
+            k8s_reaper_handle,
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = handle.await;
         }
