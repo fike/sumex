@@ -1718,25 +1718,16 @@ impl GitHubPoller {
                     })
                     .collect();
             if !remaining.is_empty() {
-                let prepared: Vec<Result<(String, u64, Option<String>), CheckRunWriteError>> =
-                    futures::stream::iter(remaining)
-                        .map(|(spec, entries)| async move {
-                            self.prepare_single_step_check_run(
-                                repo,
-                                sha,
-                                check_prefix,
-                                &spec,
-                                entries,
-                            )
+                let prepared = futures::stream::iter(remaining)
+                    .map(|(spec, entries)| async move {
+                        self.prepare_single_step_check_run(repo, sha, check_prefix, &spec, entries)
                             .await
-                        })
-                        .buffer_unordered(MAX_CONCURRENT_CHECK_RUN_UPDATES)
-                        .collect()
-                        .await;
-                for res in prepared {
-                    if let Ok((sid, id, url)) = res {
-                        step_checks.insert(sid, (id, url));
-                    }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_CHECK_RUN_UPDATES)
+                    .collect::<Vec<_>>()
+                    .await;
+                for (sid, id, url) in prepared.into_iter().flatten() {
+                    step_checks.insert(sid, (id, url));
                 }
             }
         }
@@ -1793,8 +1784,8 @@ impl GitHubPoller {
             Finished {
                 step_id: String,
                 run_id: Option<String>,
-                summary: crate::engine::pb::StepSummary,
-                diag: Option<sumex_distill::DistilledDiagnostics>,
+                summary: Box<crate::engine::pb::StepSummary>,
+                diag: Option<Box<sumex_distill::DistilledDiagnostics>>,
                 existing_check: Option<(u64, Option<String>)>,
             },
         }
@@ -1952,7 +1943,7 @@ impl GitHubPoller {
                                 let (conclusion, output) = build_completed_step_payload(
                                     &summary,
                                     spec_opt.as_ref(),
-                                    diag.as_ref(),
+                                    diag.as_deref(),
                                     &clean_log,
                                     &|s| self.engine.redact_str(s),
                                 );
@@ -2095,14 +2086,14 @@ impl GitHubPoller {
                                     continue;
                                 };
                                 let sid = summary.step_id.clone();
-                                let diag = step_diags.get(&sid).cloned();
+                                let diag = step_diags.get(&sid).cloned().map(Box::new);
                                 let existing_check = step_checks.get(&sid).cloned();
                                 enqueue(
                                     sid,
                                     LiveStepEvent::Finished {
                                         step_id: summary.step_id.clone(),
                                         run_id: run_id.clone(),
-                                        summary,
+                                        summary: Box::new(summary),
                                         diag,
                                         existing_check,
                                     },
@@ -2192,6 +2183,12 @@ impl GitHubPoller {
         let timed_out_step = redacted_runner_err
             .as_deref()
             .and_then(extract_timed_out_step_id);
+        struct ReconcileResult {
+            sid: String,
+            maybe_url: Option<String>,
+            resolved: bool,
+            fetched_cache: Option<(String, String)>,
+        }
         let mut unresolved_checks = Vec::new();
         let reconcile_items: Vec<(String, u64, Option<String>, Option<String>)> = step_checks
             .iter()
@@ -2205,188 +2202,85 @@ impl GitHubPoller {
             .collect();
         if !reconcile_items.is_empty() {
             let run_id_ref = run_id.as_deref();
-            let results: Vec<(String, Option<String>, bool, Option<(String, String)>)> =
-                futures::stream::iter(reconcile_items)
-                    .map(|(sid, check_id, prev_url, cached_log_opt)| {
-                        let check_name = format!("{check_prefix} / {sid}");
-                        let durl = self.details_url_for(run_id_ref, Some(&sid));
-                        let finished_step = finished_steps_by_id.get(sid.as_str()).copied();
-                        let diag_opt = diags_by_step
-                            .get(sid.as_str())
-                            .copied()
-                            .or_else(|| step_diags.get(&sid));
-                        let spec_opt = spec_by_id.get(&sid);
-                        let redacted_runner_err_ref = redacted_runner_err.as_deref();
-                        async move {
-                            let mut fetched_cache = None;
-                            let (conclusion, output) = if let Some(step) = finished_step {
-                                let summary = crate::engine::step_to_pb(step);
-                                let clean_log = match cached_log_opt {
-                                    Some(log) => log,
-                                    None => {
-                                        let loaded =
-                                            self.read_clean_cas_log(&step.raw_log_cas_hash).await;
-                                        if !step.raw_log_cas_hash.is_empty() {
-                                            fetched_cache = Some((
-                                                step.raw_log_cas_hash.clone(),
-                                                loaded.clone(),
-                                            ));
-                                        }
-                                        loaded
-                                    }
-                                };
-                                build_completed_step_payload(
-                                    &summary,
-                                    spec_opt,
-                                    diag_opt,
-                                    &clean_log,
-                                    &|s| self.engine.redact_str(s),
-                                )
-                            } else {
-                                let out = if timed_out_step == Some(sid.as_str())
-                                    && let Some(full_err) = redacted_runner_err_ref
-                                {
-                                    let header = error_header_line(full_err);
-                                    serde_json::json!({
-                                        "title": truncate(&format!("Timed Out — {sid}"), 255),
-                                        "summary": truncate(header, 500),
-                                        "text": fenced_code_block("text", &truncate(full_err, 48_000)),
-                                    })
-                                } else {
-                                    serde_json::json!({
-                                        "title": truncate(unreached_title, 255),
-                                        "summary": unreached_summary,
-                                    })
-                                };
-                                let conc = if timed_out_step == Some(sid.as_str()) {
-                                    "timed_out"
-                                } else {
-                                    unreached_conc
-                                };
-                                (conc, out)
-                            };
-                            match self
-                                .patch_check_run_ext(
-                                    repo,
-                                    CheckRunPatch {
-                                        check_id,
-                                        check_name: &check_name,
-                                        status: "completed",
-                                        conclusion: Some(conclusion),
-                                        details_url: durl.as_deref(),
-                                        output: output.clone(),
-                                    },
-                                )
-                                .await
-                            {
-                                Ok(maybe_url) => (
-                                    sid,
-                                    Some(maybe_url.or(prev_url).unwrap_or_default()),
-                                    true,
-                                    fetched_cache,
-                                ),
-                                Err(CheckRunWriteError::NotFound) => {
-                                    match self
-                                        .create_check_run_ext(CreateCheckRunParams {
-                                            repo,
-                                            check_name: &check_name,
-                                            sha,
-                                            status: "completed",
-                                            conclusion: Some(conclusion),
-                                            details_url: durl.as_deref(),
-                                            output,
-                                        })
-                                        .await
-                                    {
-                                        Ok((_, maybe_url)) => (
-                                            sid,
-                                            Some(maybe_url.unwrap_or_default()),
-                                            true,
-                                            fetched_cache,
-                                        ),
-                                        Err(_) => (sid, None, false, fetched_cache),
-                                    }
-                                }
-                                Err(_) => (sid, None, false, fetched_cache),
-                            }
-                        }
-                    })
-                    .buffer_unordered(MAX_CONCURRENT_CHECK_RUN_UPDATES)
-                    .collect()
-                    .await;
-            for (sid, maybe_url, resolved, fetched_cache) in results {
-                if let Some((hash, text)) = fetched_cache {
-                    step_logs.insert(hash, text);
-                }
-                if resolved {
-                    if let Some(url) = maybe_url {
-                        step_urls.insert(sid.clone(), url);
-                    }
-                    completed_steps.insert(sid);
-                } else {
-                    unresolved_checks.push(sid);
-                }
-            }
-        }
-        if let Ok(ref r) = run_res
-            && !step_checks.is_empty()
-        {
-            let dynamic_items: Vec<(
-                crate::engine::RunStepResult,
-                Option<String>,
-                Option<sumex_distill::DistilledDiagnostics>,
-                Option<sumex_core::StepSpec>,
-            )> = r
-                .steps
-                .iter()
-                .filter(|step| {
-                    !step_checks.contains_key(&step.step_id)
-                        && !completed_steps.contains(&step.step_id)
-                })
-                .map(|step| {
-                    let cached = step_logs.get(&step.raw_log_cas_hash).cloned();
-                    let diag = diags_by_step
-                        .get(step.step_id.as_str())
+            let results: Vec<ReconcileResult> = futures::stream::iter(reconcile_items)
+                .map(|(sid, check_id, prev_url, cached_log_opt)| {
+                    let check_name = format!("{check_prefix} / {sid}");
+                    let durl = self.details_url_for(run_id_ref, Some(&sid));
+                    let finished_step = finished_steps_by_id.get(sid.as_str()).copied();
+                    let diag_opt = diags_by_step
+                        .get(sid.as_str())
                         .copied()
-                        .cloned()
-                        .or_else(|| step_diags.get(&step.step_id).cloned());
-                    let spec = spec_by_id.get(&step.step_id).cloned();
-                    (step.clone(), cached, diag, spec)
-                })
-                .collect();
-            if !dynamic_items.is_empty() {
-                let run_id_ref = run_id.as_deref();
-                let dyn_results: Vec<(String, Option<String>, Option<(String, String)>)> =
-                    futures::stream::iter(dynamic_items)
-                        .map(|(step, cached_log_opt, diag_opt, spec_opt)| {
-                            let sid = step.step_id.clone();
-                            let check_name = format!("{check_prefix} / {sid}");
-                            let durl = self.details_url_for(run_id_ref, Some(&sid));
-                            let summary = crate::engine::step_to_pb(&step);
-                            async move {
-                                let mut fetched_cache = None;
-                                let clean_log = match cached_log_opt {
-                                    Some(log) => log,
-                                    None => {
-                                        let loaded =
-                                            self.read_clean_cas_log(&step.raw_log_cas_hash).await;
-                                        if !step.raw_log_cas_hash.is_empty() {
-                                            fetched_cache = Some((
-                                                step.raw_log_cas_hash.clone(),
-                                                loaded.clone(),
-                                            ));
-                                        }
-                                        loaded
+                        .or_else(|| step_diags.get(&sid));
+                    let spec_opt = spec_by_id.get(&sid);
+                    let redacted_runner_err_ref = redacted_runner_err.as_deref();
+                    async move {
+                        let mut fetched_cache = None;
+                        let (conclusion, output) = if let Some(step) = finished_step {
+                            let summary = crate::engine::step_to_pb(step);
+                            let clean_log = match cached_log_opt {
+                                Some(log) => log,
+                                None => {
+                                    let loaded =
+                                        self.read_clean_cas_log(&step.raw_log_cas_hash).await;
+                                    if !step.raw_log_cas_hash.is_empty() {
+                                        fetched_cache =
+                                            Some((step.raw_log_cas_hash.clone(), loaded.clone()));
                                     }
-                                };
-                                let (conclusion, output) = build_completed_step_payload(
-                                    &summary,
-                                    spec_opt.as_ref(),
-                                    diag_opt.as_ref(),
-                                    &clean_log,
-                                    &|s| self.engine.redact_str(s),
-                                );
-                                let url = self
+                                    loaded
+                                }
+                            };
+                            build_completed_step_payload(
+                                &summary,
+                                spec_opt,
+                                diag_opt,
+                                &clean_log,
+                                &|s| self.engine.redact_str(s),
+                            )
+                        } else {
+                            let out = if timed_out_step == Some(sid.as_str())
+                                && let Some(full_err) = redacted_runner_err_ref
+                            {
+                                let header = error_header_line(full_err);
+                                serde_json::json!({
+                                    "title": truncate(&format!("Timed Out — {sid}"), 255),
+                                    "summary": truncate(header, 500),
+                                    "text": fenced_code_block("text", &truncate(full_err, 48_000)),
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "title": truncate(unreached_title, 255),
+                                    "summary": unreached_summary,
+                                })
+                            };
+                            let conc = if timed_out_step == Some(sid.as_str()) {
+                                "timed_out"
+                            } else {
+                                unreached_conc
+                            };
+                            (conc, out)
+                        };
+                        match self
+                            .patch_check_run_ext(
+                                repo,
+                                CheckRunPatch {
+                                    check_id,
+                                    check_name: &check_name,
+                                    status: "completed",
+                                    conclusion: Some(conclusion),
+                                    details_url: durl.as_deref(),
+                                    output: output.clone(),
+                                },
+                            )
+                            .await
+                        {
+                            Ok(maybe_url) => ReconcileResult {
+                                sid,
+                                maybe_url: Some(maybe_url.or(prev_url).unwrap_or_default()),
+                                resolved: true,
+                                fetched_cache,
+                            },
+                            Err(CheckRunWriteError::NotFound) => {
+                                match self
                                     .create_check_run_ext(CreateCheckRunParams {
                                         repo,
                                         check_name: &check_name,
@@ -2397,21 +2291,140 @@ impl GitHubPoller {
                                         output,
                                     })
                                     .await
-                                    .ok()
-                                    .map(|(_, maybe_url)| maybe_url.unwrap_or_default());
-                                (sid, url, fetched_cache)
+                                {
+                                    Ok((_, maybe_url)) => ReconcileResult {
+                                        sid,
+                                        maybe_url: Some(maybe_url.unwrap_or_default()),
+                                        resolved: true,
+                                        fetched_cache,
+                                    },
+                                    Err(_) => ReconcileResult {
+                                        sid,
+                                        maybe_url: None,
+                                        resolved: false,
+                                        fetched_cache,
+                                    },
+                                }
                             }
-                        })
-                        .buffer_unordered(MAX_CONCURRENT_CHECK_RUN_UPDATES)
-                        .collect()
-                        .await;
-                for (sid, maybe_url, fetched_cache) in dyn_results {
-                    if let Some((hash, text)) = fetched_cache {
+                            Err(_) => ReconcileResult {
+                                sid,
+                                maybe_url: None,
+                                resolved: false,
+                                fetched_cache,
+                            },
+                        }
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_CHECK_RUN_UPDATES)
+                .collect()
+                .await;
+            for item in results {
+                if let Some((hash, text)) = item.fetched_cache {
+                    step_logs.insert(hash, text);
+                }
+                if item.resolved {
+                    if let Some(url) = item.maybe_url {
+                        step_urls.insert(item.sid.clone(), url);
+                    }
+                    completed_steps.insert(item.sid);
+                } else {
+                    unresolved_checks.push(item.sid);
+                }
+            }
+        }
+        if let Ok(ref r) = run_res
+            && !step_checks.is_empty()
+        {
+            struct DynamicCheckItem {
+                step: crate::engine::RunStepResult,
+                cached_log: Option<String>,
+                diag: Option<sumex_distill::DistilledDiagnostics>,
+                spec: Option<sumex_core::StepSpec>,
+            }
+            struct DynamicCheckResult {
+                sid: String,
+                url: Option<String>,
+                fetched_cache: Option<(String, String)>,
+            }
+            let dynamic_items: Vec<DynamicCheckItem> = r
+                .steps
+                .iter()
+                .filter(|step| {
+                    !step_checks.contains_key(&step.step_id)
+                        && !completed_steps.contains(&step.step_id)
+                })
+                .map(|step| DynamicCheckItem {
+                    step: step.clone(),
+                    cached_log: step_logs.get(&step.raw_log_cas_hash).cloned(),
+                    diag: diags_by_step
+                        .get(step.step_id.as_str())
+                        .copied()
+                        .cloned()
+                        .or_else(|| step_diags.get(&step.step_id).cloned()),
+                    spec: spec_by_id.get(&step.step_id).cloned(),
+                })
+                .collect();
+            if !dynamic_items.is_empty() {
+                let run_id_ref = run_id.as_deref();
+                let dyn_results: Vec<DynamicCheckResult> = futures::stream::iter(dynamic_items)
+                    .map(|item| {
+                        let sid = item.step.step_id.clone();
+                        let check_name = format!("{check_prefix} / {sid}");
+                        let durl = self.details_url_for(run_id_ref, Some(&sid));
+                        let summary = crate::engine::step_to_pb(&item.step);
+                        async move {
+                            let mut fetched_cache = None;
+                            let clean_log = match item.cached_log {
+                                Some(log) => log,
+                                None => {
+                                    let loaded =
+                                        self.read_clean_cas_log(&item.step.raw_log_cas_hash).await;
+                                    if !item.step.raw_log_cas_hash.is_empty() {
+                                        fetched_cache = Some((
+                                            item.step.raw_log_cas_hash.clone(),
+                                            loaded.clone(),
+                                        ));
+                                    }
+                                    loaded
+                                }
+                            };
+                            let (conclusion, output) = build_completed_step_payload(
+                                &summary,
+                                item.spec.as_ref(),
+                                item.diag.as_ref(),
+                                &clean_log,
+                                &|s| self.engine.redact_str(s),
+                            );
+                            let url = self
+                                .create_check_run_ext(CreateCheckRunParams {
+                                    repo,
+                                    check_name: &check_name,
+                                    sha,
+                                    status: "completed",
+                                    conclusion: Some(conclusion),
+                                    details_url: durl.as_deref(),
+                                    output,
+                                })
+                                .await
+                                .ok()
+                                .map(|(_, maybe_url)| maybe_url.unwrap_or_default());
+                            DynamicCheckResult {
+                                sid,
+                                url,
+                                fetched_cache,
+                            }
+                        }
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_CHECK_RUN_UPDATES)
+                    .collect()
+                    .await;
+                for item in dyn_results {
+                    if let Some((hash, text)) = item.fetched_cache {
                         step_logs.insert(hash, text);
                     }
-                    if let Some(url) = maybe_url {
-                        step_urls.insert(sid.clone(), url);
-                        completed_steps.insert(sid);
+                    if let Some(url) = item.url {
+                        step_urls.insert(item.sid.clone(), url);
+                        completed_steps.insert(item.sid);
                     }
                 }
             }

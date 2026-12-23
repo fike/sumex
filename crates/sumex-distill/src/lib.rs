@@ -3103,7 +3103,7 @@ pkg/other.go:7:3: syntax error\n";
         apply_token_budget_to_reports(&mut multi, target_tokens);
         assert_eq!(multi.len(), 2);
         assert!(multi[0].truncated_count >= 1);
-        assert!(multi[0].diagnostics.len() >= 1);
+        assert!(!multi[0].diagnostics.is_empty());
         assert_eq!(multi[1].diagnostics.len(), 1);
         assert_eq!(multi[1].diagnostics[0].message, "keep me");
 
