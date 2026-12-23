@@ -892,14 +892,8 @@ impl GitHubPoller {
                         existing_comment = Some((cid, old_body));
                     }
                 }
-                if max_trusted_recheck_id > 0 {
-                    self.advance_handled_recheck_comment_id(
-                        repo,
-                        pr_number,
-                        max_trusted_recheck_id,
-                    )
+                self.advance_handled_recheck_comment_id(repo, pr_number, max_trusted_recheck_id)
                     .await;
-                }
             }
             Ok(PaginatedFetch::NotFound | PaginatedFetch::NotModified) => {}
             Err(err) => {

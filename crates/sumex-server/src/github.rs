@@ -11568,7 +11568,7 @@ export default definePipeline({
             CheckSuitePollDecision::TriggerRerun(t1_ms)
         );
 
-        // 5. clear_pr_seen_state (single PR, legacy seen_shas-only, shared SHA across 2 PRs)
+        // 5. clear_pr_seen_state (single PR, legacy seen_shas-only, shared SHA across 2 PRs, distinct repo/sha)
         let mut seen_shas = HashSet::new();
         let mut seen_pr_keys = HashSet::new();
         seen_shas.insert(("acme/r".to_string(), "sha1".to_string()));
@@ -11583,6 +11583,18 @@ export default definePipeline({
             2,
             "sha1".to_string(),
             "base2".to_string(),
+        ));
+        seen_pr_keys.insert((
+            "other/r".to_string(),
+            9,
+            "sha_other".to_string(),
+            "base_o".to_string(),
+        ));
+        seen_pr_keys.insert((
+            "acme/r".to_string(),
+            3,
+            "sha2".to_string(),
+            "base3".to_string(),
         ));
         assert_eq!(
             clear_pr_seen_state(&mut seen_shas, &mut seen_pr_keys, "acme/r", 1, Some("sha1")),
@@ -11628,6 +11640,15 @@ export default definePipeline({
                 Some("legacy")
             ),
             0
+        );
+        // Display impl for AdminRerunError
+        assert_eq!(
+            AdminRerunError::InvalidInput("bad input".into()).to_string(),
+            "bad input"
+        );
+        assert_eq!(
+            AdminRerunError::RepoNotMonitored("acme/missing".into()).to_string(),
+            "repository 'acme/missing' is not monitored by GitHubPoller"
         );
 
         // 6. insert_cursor_u64 eviction
@@ -12173,10 +12194,24 @@ export default definePipeline({
         poller.poll_repo("acme/rc").await.unwrap();
         assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
         assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 0);
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get("pr-comments:acme/rc:9")
+                .map(String::as_str),
+            Some("\"cm-e2\"")
+        );
 
         // Next poll hits ETag 304 on comments too.
+        let hits_before = poller.telemetry.read().await.not_modified_304_hits;
         poller.poll_repo("acme/rc").await.unwrap();
         assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+        assert!(
+            poller.telemetry.read().await.not_modified_304_hits >= hits_before + 2,
+            "expected 304 on both pulls and pr-comments"
+        );
 
         // Trusted COLLABORATOR posts /recheck -> triggers re-run.
         *st.comments_etag.lock().await = "\"cm-e3\"".into();
@@ -12251,6 +12286,496 @@ export default definePipeline({
         restarted.poll_repo("acme/rc").await.unwrap();
         assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 1);
         assert_eq!(restarted.telemetry.read().await.manual_reruns_triggered, 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_261_mutant_killers_401_rate_limit_etag_truncation_and_request_pr_rerun_isolation()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success());
+        let pem_bytes = key_out.stdout;
+
+        let tok_calls = Arc::new(AtomicUsize::new(0));
+        let suite_calls = Arc::new(AtomicUsize::new(0));
+        let tc = tok_calls.clone();
+        let sc = suite_calls.clone();
+        let cycle_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let cus = cycle_url_slot.clone();
+        let cus_pulls = cycle_url_slot.clone();
+
+        let app = Router::new()
+            .route(
+                "/app/installations/88/access_tokens",
+                post(move || {
+                    let tc = tc.clone();
+                    async move {
+                        let n = tc.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({ "token": format!("ghs_{n}_{}", "q".repeat(16)) })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/mk/commits/{sha}/check-suites",
+                get(move || {
+                    let sc = sc.clone();
+                    async move {
+                        let n = sc.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 || n == 2 || n == 3 {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        Json(serde_json::json!({
+                            "check_suites": [{
+                                "id": 1,
+                                "status": "completed",
+                                "conclusion": "success",
+                                "app": { "id": 777 }
+                            }]
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/mk/issues/1/comments",
+                get(move || {
+                    let cus = cus.clone();
+                    async move {
+                        let base = cus.lock().await.clone();
+                        let mut resp = Json(serde_json::json!([])).into_response();
+                        let link = format!("<{base}/repos/acme/mk/issues/1/comments>; rel=\"next\"");
+                        resp.headers_mut().insert("link", link.parse().unwrap());
+                        resp.headers_mut().insert("etag", "\"cyc-e1\"".parse().unwrap());
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/mk/pulls",
+                get(move || {
+                    let cus_pulls = cus_pulls.clone();
+                    async move {
+                        let base = cus_pulls.lock().await.clone();
+                        let mut resp = Json(serde_json::json!([])).into_response();
+                        let link = format!("<{base}/repos/acme/mk/pulls>; rel=\"next\"");
+                        resp.headers_mut().insert("link", link.parse().unwrap());
+                        resp
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        *cycle_url_slot.lock().await = base_url.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("mk_state.json");
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/mk".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "777".into(),
+                    private_key_pem: pem_bytes,
+                    installation_id: Some(88),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: base_url,
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: Some(state_path.clone()),
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // 1. advance_handled_recheck_comment_id does NOT persist when comment_id == prev.
+        poller
+            .advance_handled_recheck_comment_id("acme/mk", 1, 0)
+            .await;
+        assert!(
+            !state_path.exists(),
+            "cursor state must not be written when comment_id == prev"
+        );
+        poller
+            .advance_handled_recheck_comment_id("acme/mk", 1, 5)
+            .await;
+        assert!(state_path.exists());
+        std::fs::remove_file(&state_path).unwrap();
+        poller
+            .advance_handled_recheck_comment_id("acme/mk", 1, 5)
+            .await;
+        assert!(
+            !state_path.exists(),
+            "cursor state must not be rewritten when comment_id == prev (5 == 5)"
+        );
+
+        // 2. fetch_commit_check_suites retries once on 401 and terminates on persistent 401.
+        let tok0 = poller.resolve_auth_token("acme/mk").await.unwrap();
+        let first_ok = poller
+            .fetch_commit_check_suites("acme/mk", &"a".repeat(40), 777, tok0.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(first_ok.unwrap().len(), 1);
+        assert_eq!(tok_calls.load(Ordering::SeqCst), 2);
+        let persistent_401 = poller
+            .fetch_commit_check_suites("acme/mk", &"b".repeat(40), 777, tok0.as_deref())
+            .await;
+        assert!(
+            persistent_401.is_err(),
+            "persistent 401 must bail after 1 retry"
+        );
+        assert_eq!(suite_calls.load(Ordering::SeqCst), 4);
+
+        // 3. fetch_commit_check_suites short-circuits during active rate-limit backoff.
+        *poller.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(60_000);
+        let rl = poller
+            .fetch_commit_check_suites("acme/mk", &"c".repeat(40), 777, None)
+            .await
+            .unwrap();
+        assert!(rl.is_none());
+        assert_eq!(suite_calls.load(Ordering::SeqCst), 4);
+        *poller.rate_limit_until_ms.write().await = 0;
+
+        // 4. check_pr_recheck_comment clears ETag when pagination hits cycle/truncation.
+        poller
+            .etags
+            .write()
+            .await
+            .insert("pr-comments:acme/mk:1".into(), "\"stale\"".into());
+        assert!(
+            poller
+                .check_pr_recheck_comment("acme/mk", 1, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            !poller
+                .etags
+                .read()
+                .await
+                .contains_key("pr-comments:acme/mk:1")
+        );
+
+        // 5. poll_open_prs does NOT prune pending_admin_reruns when pulls pagination is truncated.
+        poller
+            .pending_admin_reruns
+            .write()
+            .await
+            .insert(("acme/mk".into(), 777), None);
+        poller
+            .pending_admin_reruns
+            .write()
+            .await
+            .insert(("other/repo".into(), 99), None);
+        poller.poll_open_prs("acme/mk", None).await.unwrap();
+        assert!(
+            poller
+                .pending_admin_reruns
+                .read()
+                .await
+                .contains_key(&("acme/mk".into(), 777)),
+            "truncated pulls must not prune pending_admin_reruns"
+        );
+        assert!(
+            poller
+                .pending_admin_reruns
+                .read()
+                .await
+                .contains_key(&("other/repo".into(), 99))
+        );
+
+        // 6. request_pr_rerun isolates cleared_failures across repo/pr/sha, handles legacy
+        // open_prs_cache clearing with shared/distinct SHAs, and bounds pending_admin_reruns.
+        let s1 = "1".repeat(40);
+        let s2 = "2".repeat(40);
+        {
+            let mut f = poller.pr_failures.write().await;
+            let b = PrFailureBackoff {
+                attempts: 3,
+                next_retry_ms: u64::MAX,
+            };
+            f.insert(("acme/mk".into(), 42, s1.clone()), b);
+            f.insert(("acme/mk".into(), 42, s2.clone()), b);
+            f.insert(("acme/mk".into(), 99, s1.clone()), b);
+            f.insert(("other/repo".into(), 42, s1.clone()), b);
+        }
+        let r_sha = poller
+            .request_pr_rerun("acme/mk", 42, Some(&s1))
+            .await
+            .unwrap();
+        assert_eq!(r_sha.cleared_failures, 1);
+        {
+            let f = poller.pr_failures.read().await;
+            assert!(!f.contains_key(&("acme/mk".into(), 42, s1.clone())));
+            assert!(f.contains_key(&("acme/mk".into(), 42, s2.clone())));
+            assert!(f.contains_key(&("acme/mk".into(), 99, s1.clone())));
+            assert!(f.contains_key(&("other/repo".into(), 42, s1.clone())));
+        }
+
+        // open_prs_cache lookup with 2 PRs: PR #99 first, PR #42 second; shared SHA blocks removal.
+        poller.open_prs_cache.write().await.insert(
+            "acme/mk".into(),
+            vec![
+                GhPullRequest {
+                    number: 99,
+                    title: "other".into(),
+                    head: GhPrHead {
+                        sha: s2.clone(),
+                        git_ref: "b".into(),
+                        repo: None,
+                    },
+                    base: None,
+                    user: None,
+                    author_association: None,
+                },
+                GhPullRequest {
+                    number: 42,
+                    title: "target".into(),
+                    head: GhPrHead {
+                        sha: s1.clone(),
+                        git_ref: "a".into(),
+                        repo: None,
+                    },
+                    base: None,
+                    user: None,
+                    author_association: None,
+                },
+            ],
+        );
+        poller.seen_shas.write().await.clear();
+        poller.cursors.write().await.seen_pr_keys.clear();
+        poller
+            .seen_shas
+            .write()
+            .await
+            .insert(("acme/mk".into(), s1.clone()));
+        poller.cursors.write().await.seen_pr_keys.insert((
+            "acme/mk".into(),
+            99,
+            s1.clone(),
+            "base".into(),
+        ));
+        let r_shared = poller.request_pr_rerun("acme/mk", 42, None).await.unwrap();
+        assert_eq!(r_shared.cleared_seen_keys, 0);
+        assert!(
+            poller
+                .seen_shas
+                .read()
+                .await
+                .contains(&("acme/mk".into(), s1.clone()))
+        );
+
+        // Distinct repo/sha in seen_pr_keys must NOT block removal of ("acme/mk", s1).
+        poller.cursors.write().await.seen_pr_keys.clear();
+        poller.cursors.write().await.seen_pr_keys.insert((
+            "other/repo".into(),
+            99,
+            s1.clone(),
+            "base".into(),
+        ));
+        poller.cursors.write().await.seen_pr_keys.insert((
+            "acme/mk".into(),
+            99,
+            s2.clone(),
+            "base".into(),
+        ));
+        let r_legacy = poller.request_pr_rerun("acme/mk", 42, None).await.unwrap();
+        assert_eq!(r_legacy.cleared_seen_keys, 1);
+        assert!(
+            !poller
+                .seen_shas
+                .read()
+                .await
+                .contains(&("acme/mk".into(), s1.clone()))
+        );
+
+        // pending_admin_reruns cap: updating existing key does not evict; inserting new key caps size.
+        {
+            let mut p = poller.pending_admin_reruns.write().await;
+            p.clear();
+            for i in 1..=MAX_PR_FAILURE_ENTRIES as u64 {
+                p.insert(("acme/mk".into(), i), None);
+            }
+        }
+        poller.request_pr_rerun("acme/mk", 1, None).await.unwrap();
+        assert_eq!(
+            poller.pending_admin_reruns.read().await.len(),
+            MAX_PR_FAILURE_ENTRIES
+        );
+        assert!(
+            poller
+                .pending_admin_reruns
+                .read()
+                .await
+                .contains_key(&("acme/mk".into(), 2))
+        );
+        poller
+            .request_pr_rerun("acme/mk", 99_999, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            poller.pending_admin_reruns.read().await.len(),
+            MAX_PR_FAILURE_ENTRIES
+        );
+        assert!(
+            poller
+                .pending_admin_reruns
+                .read()
+                .await
+                .contains_key(&("acme/mk".into(), 99_999))
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_261_poll_open_prs_prunes_closed_pending_reruns_and_non_cycle_truncation() {
+        use axum::extract::Query;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let bs = base_slot.clone();
+        let mode = Arc::new(Mutex::new("single"));
+        let md = mode.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/pr/pulls",
+                get(move || {
+                    let md = md.clone();
+                    async move {
+                        if *md.lock().await == "single" {
+                            Json(serde_json::json!([{
+                                "number": 42,
+                                "title": "open",
+                                "head": { "sha": "a".repeat(40), "ref": "f", "repo": { "full_name": "acme/pr" } },
+                                "base": { "sha": "b".repeat(40), "ref": "main", "repo": { "full_name": "acme/pr" } },
+                                "user": { "login": "fike" },
+                                "author_association": "OWNER"
+                            }]))
+                            .into_response()
+                        } else {
+                            Json(serde_json::json!([])).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/pr/issues/42/comments",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let bs = bs.clone();
+                    async move {
+                        let page: usize = q.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                        let base = bs.lock().await.clone();
+                        let mut resp = Json(serde_json::json!([])).into_response();
+                        let next_page = page + 1;
+                        let link = format!(
+                            "<{base}/repos/acme/pr/issues/42/comments?page={next_page}>; rel=\"next\""
+                        );
+                        resp.headers_mut().insert("link", link.parse().unwrap());
+                        resp.headers_mut().insert("etag", "\"trunc-e1\"".parse().unwrap());
+                        resp
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        *base_slot.lock().await = base_url.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/pr".into()],
+                token: Some("pat".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: base_url,
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Mark PR #42 as already seen so poll_open_prs calls check_pr_recheck_comment.
+        poller
+            .seen_shas
+            .write()
+            .await
+            .insert(("acme/pr".into(), "a".repeat(40)));
+        poller
+            .pending_admin_reruns
+            .write()
+            .await
+            .insert(("acme/pr".into(), 777), None);
+        poller
+            .pending_admin_reruns
+            .write()
+            .await
+            .insert(("other/repo".into(), 888), None);
+        poller
+            .etags
+            .write()
+            .await
+            .insert("pr-comments:acme/pr:42".into(), "\"old\"".into());
+
+        poller.poll_open_prs("acme/pr", Some("pat")).await.unwrap();
+        let pending = poller.pending_admin_reruns.read().await;
+        assert!(!pending.contains_key(&("acme/pr".into(), 777)));
+        assert!(pending.contains_key(&("other/repo".into(), 888)));
+        drop(pending);
+        assert!(
+            !poller
+                .etags
+                .read()
+                .await
+                .contains_key("pr-comments:acme/pr:42"),
+            "non-cyclic truncated comment pagination must not cache ETag"
+        );
         srv.abort();
     }
 }

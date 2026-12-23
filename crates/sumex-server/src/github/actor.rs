@@ -254,7 +254,7 @@ pub(super) fn parse_recheck_comment_command(body: &str) -> bool {
                 continue;
             }
         }
-        if trimmed.is_empty() || trimmed.starts_with('>') {
+        if trimmed.starts_with('>') {
             continue;
         }
         let tokens: Vec<String> = trimmed
