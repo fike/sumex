@@ -968,7 +968,7 @@ impl GitHubPoller {
                 }))
             }));
 
-        let (run_res, step_check_urls) = self
+        let (run_res, step_checks_outcome) = self
             .execute_with_live_step_checks(
                 repo,
                 &pr.head.sha,
@@ -1036,7 +1036,7 @@ impl GitHubPoller {
                     .flatten();
 
                 // Complete native GitHub Check Run (`PATCH` in-progress -> completed)
-                let _ = self
+                let check_res = self
                     .complete_res_check_run(
                         repo,
                         "Sumex CI (Checks API)",
@@ -1047,7 +1047,7 @@ impl GitHubPoller {
                     )
                     .await;
 
-                let _ = self
+                let status_res = self
                     .post_run_commit_status(
                         repo,
                         &pr.head.sha,
@@ -1072,7 +1072,7 @@ impl GitHubPoller {
                     repo,
                     &pr.head.sha,
                     &res,
-                    &step_check_urls,
+                    &step_checks_outcome.step_urls,
                     evidence_url.as_deref(),
                 )
                 .await;
@@ -1089,6 +1089,14 @@ impl GitHubPoller {
                     },
                     MAX_TELEMETRY_RECORDS,
                 );
+
+                super::checks::check_terminal_delivery_status(
+                    self.config.dry_run_status,
+                    check_run_id.is_some(),
+                    &check_res,
+                    &status_res,
+                    &step_checks_outcome.unresolved_checks,
+                )?;
             }
             Err(e) if crate::engine::is_run_cancelled_error(&e) => {
                 let _ = self
@@ -1244,7 +1252,7 @@ impl GitHubPoller {
             origin_ref: Some(format!("https://github.com/{repo}/tree/{branch}")),
         };
 
-        let (run_res, step_check_urls) = self
+        let (run_res, step_checks_outcome) = self
             .execute_with_live_step_checks(
                 repo,
                 sha,
@@ -1302,7 +1310,7 @@ impl GitHubPoller {
         let evidence_md = self
             .build_ref_evidence_markdown(&res, &format!("Branch `{branch}`"))
             .await;
-        let check_url = self
+        let check_res = self
             .complete_res_check_run(
                 repo,
                 "Sumex CI/CD (Checks API)",
@@ -1311,30 +1319,28 @@ impl GitHubPoller {
                 &res,
                 &evidence_md,
             )
-            .await
-            .ok()
-            .flatten();
+            .await;
+        let check_url = check_res.as_ref().ok().and_then(|u| u.as_deref());
 
-        let _ = self
+        let status_res = self
             .post_run_commit_status(
                 repo,
                 sha,
                 "Sumex CI",
                 &res,
                 "Branch CI/CD passed",
-                check_url.as_deref(),
+                check_url,
             )
             .await;
 
-        self.report_policy_check(repo, sha, &res, check_url.as_deref())
-            .await;
+        self.report_policy_check(repo, sha, &res, check_url).await;
 
         self.post_missing_step_commit_statuses(
             repo,
             sha,
             &res,
-            &step_check_urls,
-            check_url.as_deref(),
+            &step_checks_outcome.step_urls,
+            check_url,
         )
         .await;
 
@@ -1351,6 +1357,14 @@ impl GitHubPoller {
             },
             MAX_TELEMETRY_RECORDS,
         );
+
+        super::checks::check_terminal_delivery_status(
+            self.config.dry_run_status,
+            check_run_id.is_some(),
+            &check_res,
+            &status_res,
+            &step_checks_outcome.unresolved_checks,
+        )?;
 
         Ok(())
     }
@@ -1417,7 +1431,7 @@ impl GitHubPoller {
             origin_ref: Some(format!("https://github.com/{repo}/releases/tag/{tag}")),
         };
 
-        let (run_res, _step_check_urls) = self
+        let (run_res, step_checks_outcome) = self
             .execute_with_live_step_checks(
                 repo,
                 sha,
@@ -1475,7 +1489,7 @@ impl GitHubPoller {
         let evidence_md = self
             .build_ref_evidence_markdown(&res, &format!("Tag `{tag}`"))
             .await;
-        let check_url = self
+        let check_res = self
             .complete_res_check_run(
                 repo,
                 "Sumex Release (Checks API)",
@@ -1484,18 +1498,17 @@ impl GitHubPoller {
                 &res,
                 &evidence_md,
             )
-            .await
-            .ok()
-            .flatten();
+            .await;
+        let check_url = check_res.as_ref().ok().and_then(|u| u.as_deref());
 
-        let _ = self
+        let status_res = self
             .post_run_commit_status(
                 repo,
                 sha,
                 "Sumex Release",
                 &res,
                 &format!("Release {tag} passed"),
-                check_url.as_deref(),
+                check_url,
             )
             .await;
 
@@ -1512,6 +1525,14 @@ impl GitHubPoller {
             },
             MAX_TELEMETRY_RECORDS,
         );
+
+        super::checks::check_terminal_delivery_status(
+            self.config.dry_run_status,
+            check_run_id.is_some(),
+            &check_res,
+            &status_res,
+            &step_checks_outcome.unresolved_checks,
+        )?;
 
         Ok(())
     }
