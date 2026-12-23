@@ -726,6 +726,120 @@ impl GitHubPoller {
         Some(comment_id)
     }
 
+    /// Validates and queues a manual PR re-run, clearing circuit-breaker and seen state.
+    pub async fn request_pr_rerun(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: Option<&str>,
+    ) -> std::result::Result<AdminRerunResult, AdminRerunError> {
+        let trimmed_repo = repo.trim();
+        validate_repo_slug(trimmed_repo).map_err(|e| {
+            AdminRerunError::InvalidInput(format!("invalid repo '{trimmed_repo}': {e}"))
+        })?;
+        if pr_number == 0 {
+            return Err(AdminRerunError::InvalidInput(
+                "pr_number must be >= 1".to_string(),
+            ));
+        }
+        let normalized_sha = match head_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sha) => {
+                if !is_safe_git_rev(sha) {
+                    return Err(AdminRerunError::InvalidInput(format!(
+                        "invalid head_sha '{sha}'"
+                    )));
+                }
+                Some(sha.to_ascii_lowercase())
+            }
+            None => None,
+        };
+        let canonical_repo = self
+            .config
+            .repos
+            .iter()
+            .find(|r| r.eq_ignore_ascii_case(trimmed_repo))
+            .cloned()
+            .ok_or_else(|| AdminRerunError::RepoNotMonitored(trimmed_repo.to_string()))?;
+
+        let cleared_failures = {
+            let mut failures = self.pr_failures.write().await;
+            let before = failures.len();
+            failures.retain(|(r, n, s), _| {
+                let matches = r == &canonical_repo
+                    && *n == pr_number
+                    && normalized_sha
+                        .as_deref()
+                        .is_none_or(|sha| s.eq_ignore_ascii_case(sha));
+                !matches
+            });
+            before.saturating_sub(failures.len())
+        };
+
+        let cached_sha = if normalized_sha.is_none() {
+            self.open_prs_cache
+                .read()
+                .await
+                .get(&canonical_repo)
+                .and_then(|prs| prs.iter().find(|p| p.number == pr_number))
+                .map(|p| p.head.sha.clone())
+        } else {
+            None
+        };
+        let cleared_seen_keys = {
+            let mut seen_shas = self.seen_shas.write().await;
+            let mut cur = self.cursors.write().await;
+            let mut cleared = clear_pr_seen_state(
+                &mut seen_shas,
+                &mut cur.seen_pr_keys,
+                &canonical_repo,
+                pr_number,
+                normalized_sha.as_deref(),
+            );
+            if let Some(ref csha) = cached_sha
+                && !cur
+                    .seen_pr_keys
+                    .iter()
+                    .any(|(r, _, h, _)| r == &canonical_repo && h == csha)
+                && seen_shas.remove(&(canonical_repo.clone(), csha.clone()))
+            {
+                cleared = cleared.saturating_add(1);
+            }
+            cleared
+        };
+        self.persist_cursors().await;
+        self.etags
+            .write()
+            .await
+            .remove(&format!("pulls:{canonical_repo}"));
+        {
+            let mut pending = self.pending_admin_reruns.write().await;
+            let pending_key = (canonical_repo.clone(), pr_number);
+            if pending.len() >= MAX_PR_FAILURE_ENTRIES
+                && !pending.contains_key(&pending_key)
+                && let Some(evict) = pending.keys().next().cloned()
+            {
+                pending.remove(&evict);
+            }
+            pending.insert(pending_key, normalized_sha.clone());
+        }
+        self.wake_notify.notify_one();
+        info!(
+            repo = %canonical_repo,
+            pr = pr_number,
+            head_sha = ?normalized_sha,
+            cleared_failures,
+            cleared_seen_keys,
+            "queued manual PR re-run via admin API"
+        );
+        Ok(AdminRerunResult {
+            repo: canonical_repo,
+            pr_number,
+            head_sha: normalized_sha,
+            cleared_failures,
+            cleared_seen_keys,
+        })
+    }
+
     pub(super) async fn poll_open_prs(&self, repo: &str, token: Option<&str>) -> Result<()> {
         validate_repo_slug(repo)?;
         let url = format!(
