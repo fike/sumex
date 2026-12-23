@@ -86,6 +86,8 @@ impl ControlPlaneService {
         tokio::time::timeout(timeout, async {
             loop {
                 let notified = self.drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self
                     .active_async_runs
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -1632,5 +1634,39 @@ export default definePipeline({
         let text = String::from_utf8(lc.chunk).unwrap();
         assert!(!text.contains(&dyn_secret), "{text}");
         assert!(text.contains("[REDACTED_BY_SUMEX]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn wave_b3_drain_async_runs_wakes_and_respects_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine);
+        svc.active_async_runs
+            .store(1, std::sync::atomic::Ordering::Release);
+        assert!(
+            !svc.drain_async_runs(std::time::Duration::from_millis(40))
+                .await
+        );
+        let svc_wait = svc.clone();
+        let waiter = tokio::spawn(async move {
+            svc_wait
+                .drain_async_runs(std::time::Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        svc.active_async_runs
+            .store(0, std::sync::atomic::Ordering::Release);
+        svc.drain_notify.notify_waiters();
+        assert!(waiter.await.unwrap());
     }
 }

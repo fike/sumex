@@ -35,12 +35,21 @@ pub struct ExternalBranchHandle {
 #[cfg(test)]
 impl ExternalBranchHandle {
     pub(crate) fn for_test(branch_id: &str, database_url: Option<&str>) -> Self {
+        Self::for_test_endpoint("http://127.0.0.1:9000", "p", branch_id, database_url)
+    }
+
+    pub(crate) fn for_test_endpoint(
+        api_base_url: &str,
+        project_id: &str,
+        branch_id: &str,
+        database_url: Option<&str>,
+    ) -> Self {
         Self {
             provider: "neon".to_string(),
             branch_id: branch_id.to_string(),
             database_url: database_url.map(str::to_string),
-            api_base_url: "http://127.0.0.1:9000".to_string(),
-            project_id: "p".to_string(),
+            api_base_url: api_base_url.to_string(),
+            project_id: project_id.to_string(),
             api_key: None,
         }
     }

@@ -381,18 +381,52 @@ impl CgroupV2Guard {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_cgroup_procs_pids(raw: &str, self_pid: u32) -> Vec<i32> {
+    raw.lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 1 && pid != self_pid)
+        .filter_map(|pid| i32::try_from(pid).ok())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn kill_cgroup_processes_with(step_dir: &Path, self_pid: u32, mut kill_pid: impl FnMut(i32)) {
+    let kill_path = step_dir.join("cgroup.kill");
+    if kill_path.exists() && std::fs::write(&kill_path, "1").is_ok() {
+        return;
+    }
+    let Ok(procs_raw) = std::fs::read_to_string(step_dir.join("cgroup.procs")) else {
+        return;
+    };
+    for pid in parse_cgroup_procs_pids(&procs_raw, self_pid) {
+        kill_pid(pid);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_cgroup_processes(step_dir: &Path) {
+    kill_cgroup_processes_with(step_dir, std::process::id(), |pid| {
+        // SAFETY: `pid` is strictly > 1 and != self_pid parsed from this step's `cgroup.procs`.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for CgroupV2Guard {
     fn drop(&mut self) {
         if !self.remove_on_drop {
             return;
         }
         let kill_path = self.step_dir.join("cgroup.kill");
-        if kill_path.exists() {
-            let _ = std::fs::write(&kill_path, "1");
-        }
-        for _ in 0..20 {
+        kill_cgroup_processes(&self.step_dir);
+        for attempt in 0..20 {
             if std::fs::remove_dir(&self.step_dir).is_ok() {
                 return;
+            }
+            if attempt == 0 && !kill_path.exists() {
+                kill_cgroup_processes(&self.step_dir);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -670,5 +704,21 @@ mod tests {
         );
         drop(kill_guard);
         assert_eq!(std::fs::read_to_string(&kill_file).unwrap(), "1");
+
+        // Pre-5.14 fallback parses cgroup.procs (skipping 0, 1, self_pid, and invalid lines).
+        assert_eq!(
+            parse_cgroup_procs_pids("0\n1\nbad\n42\n99\n42\n-5\n", 99),
+            vec![42, 42]
+        );
+        let mut killed_with_kill_file = Vec::new();
+        kill_cgroup_processes_with(&kill_dir, 99, |pid| killed_with_kill_file.push(pid));
+        assert!(killed_with_kill_file.is_empty());
+
+        let fallback_dir = root.join("fallback-cg");
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        std::fs::write(fallback_dir.join("cgroup.procs"), "1\n1234\n99\n5678\n").unwrap();
+        let mut killed = Vec::new();
+        kill_cgroup_processes_with(&fallback_dir, 99, |pid| killed.push(pid));
+        assert_eq!(killed, vec![1234, 5678]);
     }
 }
