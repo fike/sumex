@@ -17,10 +17,10 @@ use crate::RunnerError;
 use crate::env::{is_denied_static_env_var, is_protected_runner_env_var};
 use crate::process::kill_process_group;
 use crate::sandbox::{KernelIsolationMode, KernelSandboxConfig, PreparedStepSandbox};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sumex_core::{
     ServiceBranchHook, ServiceKind, ServiceSpec, StepSpec, normalize_service_env_prefix,
@@ -214,16 +214,62 @@ pub fn build_service_env_vars(
     env
 }
 
+const LOOPBACK_PORT_RESERVATION_TTL: Duration = Duration::from_secs(10);
+const MAX_LOOPBACK_PORT_ATTEMPTS: usize = 32;
+static RECENT_LOOPBACK_PORTS: OnceLock<Mutex<HashMap<u16, Instant>>> = OnceLock::new();
+
+fn claim_loopback_port_slot(
+    reserved: &mut HashMap<u16, Instant>,
+    port: u16,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    reserved.retain(|_, expires_at| *expires_at > now);
+    if reserved.contains_key(&port) {
+        return false;
+    }
+    reserved.insert(port, now + ttl);
+    true
+}
+
+async fn allocate_loopback_port_from(
+    reserved: &Mutex<HashMap<u16, Instant>>,
+    ttl: Duration,
+    max_attempts: usize,
+) -> Result<u16, RunnerError> {
+    let mut held_listeners = Vec::new();
+    for _ in 0..max_attempts {
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+            RunnerError::ServiceFailed(format!("failed to allocate loopback port: {e}"))
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| RunnerError::ServiceFailed(format!("failed to read loopback port: {e}")))?
+            .port();
+        let claimed = {
+            let mut guard = reserved.lock().unwrap_or_else(|p| p.into_inner());
+            claim_loopback_port_slot(&mut guard, port, Instant::now(), ttl)
+        };
+        if claimed {
+            drop(listener);
+            drop(held_listeners);
+            return Ok(port);
+        }
+        held_listeners.push(listener);
+    }
+    Err(RunnerError::ServiceFailed(format!(
+        "failed to allocate non-colliding loopback port after {max_attempts} attempts"
+    )))
+}
+
 async fn allocate_loopback_port() -> Result<u16, RunnerError> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
-        RunnerError::ServiceFailed(format!("failed to allocate loopback port: {e}"))
-    })?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| RunnerError::ServiceFailed(format!("failed to read loopback port: {e}")))?
-        .port();
-    drop(listener);
-    Ok(port)
+    let reserved = RECENT_LOOPBACK_PORTS.get_or_init(|| Mutex::new(HashMap::new()));
+    allocate_loopback_port_from(
+        reserved,
+        LOOPBACK_PORT_RESERVATION_TTL,
+        MAX_LOOPBACK_PORT_ATTEMPTS,
+    )
+    .await
 }
 
 async fn wait_for_service_readiness(
@@ -1455,5 +1501,61 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             req.starts_with("DELETE /projects/proj-drop/branches/br-drop-1 HTTP/1.1"),
             "unexpected request: {req}"
         );
+    }
+
+    #[tokio::test]
+    async fn wave_c2_loopback_port_allocator_avoids_recent_collisions_and_prunes_expired() {
+        let mut reserved = HashMap::new();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(10);
+
+        assert!(claim_loopback_port_slot(&mut reserved, 41_000, t0, ttl));
+        assert!(!claim_loopback_port_slot(
+            &mut reserved,
+            41_000,
+            t0 + ttl - Duration::from_millis(1),
+            ttl
+        ));
+        assert!(claim_loopback_port_slot(
+            &mut reserved,
+            41_000,
+            t0 + ttl,
+            ttl
+        ));
+        assert!(claim_loopback_port_slot(
+            &mut reserved,
+            41_001,
+            t0 + ttl + ttl + Duration::from_millis(1),
+            ttl
+        ));
+        assert_eq!(reserved.len(), 1);
+        assert!(reserved.contains_key(&41_001));
+
+        let pool = Mutex::new(HashMap::new());
+        let p1 = allocate_loopback_port_from(&pool, ttl, MAX_LOOPBACK_PORT_ATTEMPTS)
+            .await
+            .unwrap();
+        let p2 = allocate_loopback_port_from(&pool, ttl, MAX_LOOPBACK_PORT_ATTEMPTS)
+            .await
+            .unwrap();
+        assert!(p1 > 1);
+        assert!(p2 > 1);
+        assert_ne!(p1, p2);
+        {
+            let guard = pool.lock().unwrap();
+            assert!(guard.contains_key(&p1));
+            assert!(guard.contains_key(&p2));
+        }
+
+        let err = allocate_loopback_port_from(&pool, ttl, 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RunnerError::ServiceFailed(_)));
+
+        let g1 = allocate_loopback_port().await.unwrap();
+        let g2 = allocate_loopback_port().await.unwrap();
+        assert!(g1 > 1);
+        assert!(g2 > 1);
+        assert_ne!(g1, g2);
     }
 }
