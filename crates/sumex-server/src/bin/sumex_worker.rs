@@ -1141,6 +1141,10 @@ fn resolve_l1_cas_max_bytes(l1_cas_max_gb: u64) -> u64 {
     l1_cas_max_gb.saturating_mul(BYTES_PER_GIB)
 }
 
+fn should_start_gc_task(has_cargo_gc: bool, l1_max_bytes: u64) -> bool {
+    has_cargo_gc || l1_max_bytes != 0
+}
+
 fn resolve_cargo_target_gc_config(args: &Args) -> Option<(PathBuf, u64, Duration, Duration)> {
     if !args.share_cargo_target || args.no_toolchain_cache {
         return None;
@@ -1400,7 +1404,7 @@ async fn run_worker_with_shutdown(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let l1_cas_gc_interval = Duration::from_secs(args.cargo_target_gc_interval_secs.max(10));
-    let gc_handle = if gc_config.is_some() || l1_cas.max_bytes() > 0 {
+    let gc_handle = if should_start_gc_task(gc_config.is_some(), l1_cas.max_bytes()) {
         if let Some((ref cargo_target_root, max_cargo_target_bytes, cargo_idle_max_age, _)) =
             gc_config
         {
@@ -1429,7 +1433,7 @@ async fn run_worker_with_shutdown(
                 );
             }
         }
-        if l1_cas.max_bytes() > 0 {
+        {
             let l1_init = l1_cas.clone();
             if let Ok(report) =
                 tokio::task::spawn_blocking(move || l1_init.evict_lru_to_quota()).await
@@ -1490,7 +1494,7 @@ async fn run_worker_with_shutdown(
                         );
                     }
                 }
-                if l1_bg.max_bytes() > 0 {
+                {
                     let l1_iter = l1_bg.clone();
                     if let Ok(report) =
                         tokio::task::spawn_blocking(move || l1_iter.evict_lru_to_quota()).await
@@ -2557,6 +2561,11 @@ mod tests {
             resolve_l1_cas_max_bytes(custom.l1_cas_max_gb),
             25 * BYTES_PER_GIB
         );
+
+        assert!(!should_start_gc_task(false, 0));
+        assert!(should_start_gc_task(true, 0));
+        assert!(should_start_gc_task(false, 1));
+        assert!(should_start_gc_task(true, 1));
     }
 
     #[test]

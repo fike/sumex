@@ -506,4 +506,31 @@ mod tests {
             .with_allowed_branch_hook_origins(origins.clone());
         assert_eq!(overlay.allowed_branch_hook_origins, origins);
     }
+
+    #[test]
+    fn env_runners_release_cargo_target_slot_evicts_seed_overlay() {
+        let base = tempfile::tempdir().unwrap();
+        let slot_dir = tempfile::tempdir().unwrap();
+        let slot_key = std::fs::canonicalize(slot_dir.path()).unwrap();
+
+        let local = LocalIsolatedRunner::with_extra_env(BTreeMap::new());
+        let m_local = OverlayMount::copy_fallback(base.path()).unwrap();
+        local
+            .seed_overlays
+            .lock()
+            .unwrap()
+            .insert(slot_key.clone(), m_local);
+        assert!(local.release_cargo_target_slot(slot_dir.path()));
+        assert!(local.seed_overlays.lock().unwrap().is_empty());
+
+        let overlay = OverlayIsolatedRunner::with_extra_env(BTreeMap::new());
+        let m_overlay = OverlayMount::copy_fallback(base.path()).unwrap();
+        overlay
+            .seed_overlays
+            .lock()
+            .unwrap()
+            .insert(slot_key, m_overlay);
+        assert!(overlay.release_cargo_target_slot(slot_dir.path()));
+        assert!(overlay.seed_overlays.lock().unwrap().is_empty());
+    }
 }

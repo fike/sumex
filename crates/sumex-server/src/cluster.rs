@@ -5117,6 +5117,7 @@ mod tests {
         }
         // Under/exact quota (40 bytes) removes nothing.
         let lru_exact = L1CasStore::open(lru_dir.path()).unwrap().with_max_bytes(40);
+        assert_eq!(lru_exact.max_bytes(), 40);
         let rep_exact = lru_exact.evict_lru_to_quota();
         assert_eq!(rep_exact.bytes_before, 40);
         assert_eq!(rep_exact.bytes_after, 40);
@@ -5145,6 +5146,99 @@ mod tests {
         assert_eq!(rep_tight.bytes_after, 0);
         assert_eq!(rep_tight.entries_removed, 2);
         assert_eq!(lru_tight.blob_count(), 0);
+
+        // 6. Exercise every branch of shared publish_temp_object_with helper.
+        let lock = std::sync::Mutex::new(());
+        let mut removed = 0usize;
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Ok(()),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Ok(()),
+                || true,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || false,
+                || removed += 1,
+            )
+            .is_err()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || true,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .is_err()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || Ok(()),
+                || true,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert_eq!(removed, 8);
     }
 
     #[tokio::test]

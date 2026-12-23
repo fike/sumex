@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
 use tracing::warn;
 
 pub const SEEDED_MARKER_FILENAME: &str = ".sumex-seeded";
@@ -15,6 +16,20 @@ const OVERLAY_SUBDIR: &str = ".overlay";
 const MAX_SEED_SYMLINK_DEPTH: usize = 64;
 const SEED_GENERATIONS_DIR: &str = ".generations";
 const RETAINED_SEED_GENERATIONS: usize = 3;
+static SEED_GEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn next_seed_generation_name(toolchain_fingerprint: &str) -> String {
+    let ts_ns = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEED_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{toolchain_fingerprint}-{ts_ns:020}-{seq:08}-{}",
+        ulid::Ulid::generate()
+    )
+}
 
 /// Strategy for staging a read-only base `CARGO_TARGET_DIR` seed into an ephemeral worker slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -606,7 +621,7 @@ pub fn publish_cargo_target_seed(
             .tempdir_in(&gens_dir)?;
         copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0)?;
 
-        let gen_name = format!("{toolchain_fingerprint}-{}", ulid::Ulid::generate());
+        let gen_name = next_seed_generation_name(toolchain_fingerprint);
         let gen_dir = gens_dir.join(&gen_name);
         let staged_path = staging_dir.keep();
         if let Err(err) = std::fs::rename(&staged_path, &gen_dir) {
@@ -629,7 +644,7 @@ pub fn publish_cargo_target_seed(
         let legacy_backup =
             if std::fs::symlink_metadata(&final_link).is_ok_and(|m| m.file_type().is_dir()) {
                 let backup_name = format!(
-                    "{toolchain_fingerprint}-00000000000000000000000000-legacy-{}",
+                    "{toolchain_fingerprint}-00000000000000000000-legacy-{}",
                     ulid::Ulid::generate()
                 );
                 let backup_path = gens_dir.join(backup_name);

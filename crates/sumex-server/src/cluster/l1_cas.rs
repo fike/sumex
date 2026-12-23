@@ -52,7 +52,58 @@ pub(super) fn copy_or_reflink_file_with(
 }
 
 pub(super) fn copy_or_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    copy_or_reflink_file_with(src, dst, sumex_runner::try_reflink_files)
+    copy_or_reflink_file_with(src, dst, |s, d| {
+        sumex_runner::try_reflink_files(s, d).is_ok()
+    })
+}
+
+pub(super) fn publish_temp_object_with<FLink, FRename, FExists, FRemove>(
+    publish_lock: &std::sync::Mutex<()>,
+    hex: &str,
+    mut hard_link: FLink,
+    mut rename: FRename,
+    mut exists: FExists,
+    mut remove_tmp: FRemove,
+) -> Result<bool, RunnerError>
+where
+    FLink: FnMut() -> std::io::Result<()>,
+    FRename: FnMut() -> std::io::Result<()>,
+    FExists: FnMut() -> bool,
+    FRemove: FnMut(),
+{
+    match hard_link() {
+        Ok(()) => {
+            remove_tmp();
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            remove_tmp();
+            Ok(false)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let _publish_guard = publish_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let existed = exists();
+            if rename().is_err() && !exists() {
+                remove_tmp();
+                return Err(RunnerError::Remote(format!(
+                    "failed persisting L1 CAS blob {hex}"
+                )));
+            }
+            remove_tmp();
+            Ok(!existed)
+        }
+        Err(err) => {
+            remove_tmp();
+            if !exists() {
+                return Err(RunnerError::Remote(format!(
+                    "failed persisting L1 CAS blob {hex}: {err}"
+                )));
+            }
+            Ok(false)
+        }
+    }
 }
 
 pub(super) fn touch_path_mtime(path: &Path, now: SystemTime, min_age: Duration) -> bool {
@@ -396,36 +447,25 @@ impl L1CasStore {
                 let _ = self.objects_cap_dir.remove_file(&tmp_rel);
                 return Err(err.into());
             }
-            match self
-                .objects_cap_dir
-                .hard_link(&tmp_rel, &self.objects_cap_dir, &variant_rel)
-            {
-                Ok(()) => {
-                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                    let _publish_guard = self
-                        .publish_lock
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if self
-                        .objects_cap_dir
+            if publish_temp_object_with(
+                &self.publish_lock,
+                parsed.hex(),
+                || {
+                    self.objects_cap_dir
+                        .hard_link(&tmp_rel, &self.objects_cap_dir, &variant_rel)
+                },
+                || {
+                    self.objects_cap_dir
                         .rename(&tmp_rel, &self.objects_cap_dir, &variant_rel)
-                        .is_err()
-                        && !self.objects_cap_dir.exists(&variant_rel)
-                    {
-                        let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                        return Ok(canonical_path);
-                    }
+                },
+                || self.objects_cap_dir.exists(&variant_rel),
+                || {
                     let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                }
-                Err(_) => {
-                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                    return Ok(canonical_path);
-                }
+                },
+            )
+            .is_err()
+            {
+                return Ok(canonical_path);
             }
             Ok(variant_path)
         }
@@ -613,49 +653,24 @@ impl L1CasStore {
             let _ = self.objects_cap_dir.remove_file(&tmp_rel);
             return Err(err.into());
         }
-        match self
-            .objects_cap_dir
-            .hard_link(&tmp_rel, &self.objects_cap_dir, &rel_path)
-        {
-            Ok(()) => {
-                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                self.blob_count.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                let _publish_guard = self
-                    .publish_lock
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let existed = self.objects_cap_dir.exists(&rel_path);
-                if self
-                    .objects_cap_dir
+        let inserted = publish_temp_object_with(
+            &self.publish_lock,
+            expected.hex(),
+            || {
+                self.objects_cap_dir
+                    .hard_link(&tmp_rel, &self.objects_cap_dir, &rel_path)
+            },
+            || {
+                self.objects_cap_dir
                     .rename(&tmp_rel, &self.objects_cap_dir, &rel_path)
-                    .is_err()
-                    && !self.objects_cap_dir.exists(&rel_path)
-                {
-                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                    return Err(RunnerError::Remote(format!(
-                        "failed persisting L1 CAS blob {}",
-                        expected.hex()
-                    )));
-                }
+            },
+            || self.objects_cap_dir.exists(&rel_path),
+            || {
                 let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                if !existed {
-                    self.blob_count.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Err(err) => {
-                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                if !self.objects_cap_dir.exists(&rel_path) {
-                    return Err(RunnerError::Remote(format!(
-                        "failed persisting L1 CAS blob {}: {err}",
-                        expected.hex()
-                    )));
-                }
-            }
+            },
+        )?;
+        if inserted {
+            self.blob_count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
