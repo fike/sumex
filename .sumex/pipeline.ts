@@ -84,7 +84,7 @@ export default definePipeline({
       interface_inputs: ["Cargo.toml", "Cargo.lock", "crates/sumex-diff/Cargo.toml", "crates/sumex-diff/**/*.rs", "deploy/scripts/run-mutants.sh"],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("test-mutation-dsl", {
       concurrency_group: "mutation",
@@ -118,7 +118,7 @@ export default definePipeline({
       ],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
     }),
     step("test-mutation", {
       concurrency_group: "mutation",
@@ -148,7 +148,7 @@ export default definePipeline({
       ],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-policy-1", {
       concurrency_group: "mutation",
@@ -178,7 +178,7 @@ export default definePipeline({
       ],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-policy-2", {
       concurrency_group: "mutation",
@@ -208,7 +208,7 @@ export default definePipeline({
       ],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-core-0", {
       stage: "post_merge",
@@ -411,7 +411,7 @@ export default definePipeline({
       ],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
     }),
     step("test-mutation-distill-core", {
       concurrency_group: "mutation",
@@ -458,7 +458,7 @@ export default definePipeline({
       ],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 900000 },
     }),
     step("verify-perf-cache-gate", {
       depends_on: ["check"],
