@@ -28,6 +28,7 @@ const PROTECTED_HTTP_ROUTES: &[&str] = &[
     "/runs/{run_id}",
     "/runs/{run_id}/events",
     "/admin/gc",
+    "/admin/github/rerun",
     "/mcp",
 ];
 
@@ -166,6 +167,11 @@ async fn http_sse_mcp_default_deny_auth_matrix() {
             reqwest::StatusCode::NOT_FOUND,
         ),
         ("POST", "/admin/gc", reqwest::StatusCode::OK),
+        (
+            "POST",
+            "/admin/github/rerun",
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ),
         ("POST", "/mcp", reqwest::StatusCode::OK),
         ("GET", "/mcp", reqwest::StatusCode::OK),
     ];
@@ -194,6 +200,12 @@ async fn http_sse_mcp_default_deny_auth_matrix() {
                     "method": "ping"
                 }));
             }
+            if *method == "POST" && *path == "/admin/github/rerun" {
+                req = req.json(&serde_json::json!({
+                    "repo": "acme/demo",
+                    "pr_number": 1
+                }));
+            }
             let resp = req
                 .send()
                 .await
@@ -216,6 +228,12 @@ async fn http_sse_mcp_default_deny_auth_matrix() {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "ping"
+            }));
+        }
+        if *method == "POST" && *path == "/admin/github/rerun" {
+            ok_req = ok_req.json(&serde_json::json!({
+                "repo": "acme/demo",
+                "pr_number": 1
             }));
         }
         if *method == "GET" && *path == "/mcp" {
@@ -252,6 +270,12 @@ async fn http_sse_mcp_default_deny_auth_matrix() {
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "ping"
+                }));
+            }
+            if *method == "POST" && *path == "/admin/github/rerun" {
+                req = req.json(&serde_json::json!({
+                    "repo": "acme/demo",
+                    "pr_number": 1
                 }));
             }
             if *method == "GET" && *path == "/mcp" {
