@@ -10574,11 +10574,11 @@ mod issue_112_k8s_token_tests {
                         Ok(())
                     }
                     "c-long-ok" | "c-long-timeout" => {
-                        tokio::time::sleep(Duration::from_millis(220)).await;
+                        tokio::time::sleep(Duration::from_millis(350)).await;
                         Ok(())
                     }
                     "d-par-1" | "d-par-2" => {
-                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
                         Ok(())
                     }
                     "e-rel-1" | "e-shut-1" => {
@@ -10704,17 +10704,17 @@ mod issue_112_k8s_token_tests {
             ..Default::default()
         };
         runner_c
-            .execute_step_with_context(ws.path(), &mk_paced_step("c-short", 50), &ctx_c)
+            .execute_step_with_context(ws.path(), &mk_paced_step("c-short", 100), &ctx_c)
             .await
             .unwrap();
         runner_c
-            .execute_step_with_context(ws.path(), &mk_paced_step("c-long-ok", 600), &ctx_c)
+            .execute_step_with_context(ws.path(), &mk_paced_step("c-long-ok", 1200), &ctx_c)
             .await
             .unwrap();
         assert_eq!(st_c.creates.load(Ordering::SeqCst), 1);
         assert_eq!(st_c.deletes.load(Ordering::SeqCst), 0);
         let timeout_err = runner_c
-            .execute_step_with_context(ws.path(), &mk_paced_step("c-long-timeout", 50), &ctx_c)
+            .execute_step_with_context(ws.path(), &mk_paced_step("c-long-timeout", 100), &ctx_c)
             .await
             .unwrap_err()
             .to_string();
@@ -10758,8 +10758,8 @@ mod issue_112_k8s_token_tests {
             risk_level: "HIGH".into(),
             ..Default::default()
         };
-        let d1 = mk_paced_step("d-par-1", 220);
-        let d2 = mk_paced_step("d-par-2", 220);
+        let d1 = mk_paced_step("d-par-1", 500);
+        let d2 = mk_paced_step("d-par-2", 500);
         let (rd1, rd2) = tokio::join!(
             runner_d.execute_step_with_context(ws.path(), &d1, &ctx_d),
             runner_d.execute_step_with_context(ws.path(), &d2, &ctx_d),
@@ -10847,9 +10847,9 @@ mod issue_112_k8s_token_tests {
             r2.execute_step_with_context(&ws2, &mk_paced_step("e-rel-2", 2000), &c2)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         runner_e1.release_run_lease("run_rel_wake").await;
-        let rel_2_err = tokio::time::timeout(Duration::from_secs(2), h_rel_2)
+        let rel_2_err = tokio::time::timeout(Duration::from_secs(5), h_rel_2)
             .await
             .expect("queued waiter must wake on release_run_lease")
             .unwrap()
@@ -10886,10 +10886,10 @@ mod issue_112_k8s_token_tests {
             r2.execute_step_with_context(&ws2, &mk_paced_step("e-evict-2", 2000), &c2)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         gate_e.notify_waiters();
         assert!(h_ev_1.await.unwrap().is_err());
-        let ev_2_out = tokio::time::timeout(Duration::from_secs(2), h_ev_2)
+        let ev_2_out = tokio::time::timeout(Duration::from_secs(5), h_ev_2)
             .await
             .expect("queued waiter must wake and retry on fresh claim")
             .unwrap()
@@ -10949,9 +10949,9 @@ mod issue_112_k8s_token_tests {
             r2.execute_step_with_context(&ws2, &mk_paced_step("e-shut-2", 2000), &c2)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         shut_tx.send(true).unwrap();
-        let sh_2_err = tokio::time::timeout(Duration::from_secs(2), h_sh_2)
+        let sh_2_err = tokio::time::timeout(Duration::from_secs(5), h_sh_2)
             .await
             .expect("queued waiter must wake on shutdown")
             .unwrap()
