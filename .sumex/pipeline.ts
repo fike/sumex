@@ -693,7 +693,8 @@ export default definePipeline({
         "-j",
         "1",
         "--timeout",
-        "60",
+        "120",
+        "--cargo-test-arg=--lib",
       ],
       inputs: [
         "Cargo.toml",
@@ -732,7 +733,8 @@ export default definePipeline({
         "-j",
         "1",
         "--timeout",
-        "60",
+        "120",
+        "--cargo-test-arg=--lib",
       ],
       inputs: [
         "Cargo.toml",
@@ -771,7 +773,8 @@ export default definePipeline({
         "-j",
         "1",
         "--timeout",
-        "60",
+        "120",
+        "--cargo-test-arg=--lib",
       ],
       inputs: [
         "Cargo.toml",

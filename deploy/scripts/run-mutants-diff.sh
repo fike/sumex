@@ -12,6 +12,7 @@ TIMEOUT="${SUMEX_MUTANTS_TIMEOUT:-30}"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 SHARD=""
 PACKAGES=()
+CARGO_TEST_ARGS=()
 MANIFEST_PATH=""
 LIST_ONLY=0
 NO_WORKSPACE=0
@@ -31,6 +32,7 @@ Options:
   --test-tool <MODE>      Test runner mode: auto, cargo, or nextest (default: auto)
   --shard <K/N>           Run only shard K of N (passed through to cargo mutants)
   --package, -p <CRATE>   Limit mutation testing to specific package (repeatable)
+  --cargo-test-arg <ARG>  Pass an extra argument to cargo test/nextest (repeatable)
   --manifest-path <PATH>  Path to Cargo.toml (implies no --workspace flag)
   --list-only             List mutants matched by the diff without running tests
   -h, --help              Show this help message
@@ -109,6 +111,15 @@ while [[ $# -gt 0 ]]; do
       PACKAGES+=("$2")
       NO_WORKSPACE=1
       shift 2
+      ;;
+    --cargo-test-arg)
+      require_arg "$1" "$#"
+      CARGO_TEST_ARGS+=("$2")
+      shift 2
+      ;;
+    --cargo-test-arg=*)
+      CARGO_TEST_ARGS+=("${1#--cargo-test-arg=}")
+      shift
       ;;
     --manifest-path)
       require_arg "$1" "$#"
@@ -226,6 +237,10 @@ fi
 if [[ -n "$SHARD" ]]; then
   CMD+=(--shard "$SHARD")
 fi
+
+for arg in "${CARGO_TEST_ARGS[@]+"${CARGO_TEST_ARGS[@]}"}"; do
+  CMD+=(--cargo-test-arg="$arg")
+done
 
 echo "[mutants-diff] Running diff mutants (source=${DIFF_SOURCE})."
 "${CMD[@]}"
