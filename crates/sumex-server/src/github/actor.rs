@@ -32,7 +32,6 @@ pub(super) const PR_FAILURE_INITIAL_BACKOFF_MS: u64 = 60_000;
 pub(super) const DEFAULT_BRANCH_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
 pub(super) const MAX_TELEMETRY_RECORDS: usize = 500;
 pub(super) const MAX_CURSOR_ENTRIES: usize = 10_000;
-pub(super) const MAX_CONCURRENT_REPO_POLLS: usize = 4;
 pub(super) const DEFAULT_MAX_CONCURRENT_PR_POLLS: usize = 4;
 
 /// FIFO-bounded set preserving insertion order for deterministic eviction and JSON array compatibility.
@@ -650,7 +649,58 @@ impl GitHubPoller {
         let _ = self.spawn_with_shutdown(shutdown_rx);
     }
 
-    /// Spawns a shutdown-aware background outbound polling loop (interrupts backoff sleeps promptly).
+    pub(super) fn repo_wake_notify(&self, repo: &str) -> Arc<tokio::sync::Notify> {
+        let mut map = self
+            .repo_wake_notifies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(repo.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    pub(super) async fn run_repo_poll_loop(
+        self: Arc<Self>,
+        repo: String,
+        mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) {
+        let mut ticker =
+            tokio::time::interval(Duration::from_secs(self.config.poll_interval_secs.max(1)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let wake = self.repo_wake_notify(&repo);
+        loop {
+            tokio::select! {
+                biased;
+                () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                _ = ticker.tick() => {}
+                () = wake.notified() => {}
+            }
+            if let Some(delay_ms) = std::num::NonZeroU64::new(self.rate_limit_remaining_ms().await)
+            {
+                tokio::select! {
+                    biased;
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                    () = tokio::time::sleep(Duration::from_millis(delay_ms.get().min(MAX_RATE_LIMIT_BACKOFF_MS))) => {}
+                }
+            }
+            if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                break;
+            }
+            let poll_fut = async {
+                if let Err(e) = self.poll_repo(&repo).await {
+                    let redacted_err = self.sanitize_error(&format!("{e:#}"), None);
+                    warn!(repo = %repo, error = %redacted_err, "GitHub poll cycle failed");
+                }
+            };
+            tokio::select! {
+                biased;
+                () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                () = poll_fut => {}
+            }
+        }
+    }
+
+    /// Spawns shutdown-aware independent polling loops (one per configured repository).
     pub fn spawn_with_shutdown(
         self: Arc<Self>,
         mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
@@ -663,43 +713,18 @@ impl GitHubPoller {
                 dry_run = self.config.dry_run_status,
                 "starting GitHub outbound ETag poller"
             );
-            let mut ticker =
-                tokio::time::interval(Duration::from_secs(self.config.poll_interval_secs.max(1)));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
-                    () = self.wake_notify.notified() => {}
-                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
-                }
-                let rem = self.rate_limit_remaining_ms().await;
-                if rem > 0 {
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_millis(rem.min(MAX_RATE_LIMIT_BACKOFF_MS))) => {}
-                        () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
-                    }
-                }
-                let me = Arc::clone(&self);
-                let sd_loop = shutdown_rx.clone();
-                let poll_cycle = futures::stream::iter(self.config.repos.iter())
-                    .for_each_concurrent(MAX_CONCURRENT_REPO_POLLS, |repo| {
-                        let me = Arc::clone(&me);
-                        let sd = sd_loop.clone();
-                        async move {
-                            if sd.as_ref().is_some_and(|rx| *rx.borrow()) {
-                                return;
-                            }
-                            if let Err(e) = me.poll_repo(repo).await {
-                                let redacted_err = me.sanitize_error(&format!("{e:#}"), None);
-                                warn!(repo = %repo, error = %redacted_err, "GitHub poll cycle failed");
-                            }
-                        }
-                    });
-                tokio::select! {
-                    biased;
-                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
-                    () = poll_cycle => {}
-                }
+            if self.config.repos.is_empty() {
+                crate::engine::wait_for_shutdown(&mut shutdown_rx).await;
+                return;
+            }
+            let mut handles = Vec::with_capacity(self.config.repos.len());
+            for repo in self.config.repos.clone() {
+                handles.push(tokio::spawn(
+                    Arc::clone(&self).run_repo_poll_loop(repo, shutdown_rx.clone()),
+                ));
+            }
+            for h in handles {
+                let _ = h.await;
             }
         }))
     }
@@ -1018,7 +1043,7 @@ impl GitHubPoller {
             }
             pending.insert(pending_key, normalized_sha.clone());
         }
-        self.wake_notify.notify_one();
+        self.repo_wake_notify(&canonical_repo).notify_one();
         info!(
             repo = %canonical_repo,
             pr = pr_number,

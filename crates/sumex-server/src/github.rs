@@ -105,7 +105,8 @@ pub struct GitHubPoller {
     pub(in crate::github) etags: RwLock<HashMap<String, String>>,
     pub(in crate::github) open_prs_cache: RwLock<HashMap<String, Vec<api::GhPullRequest>>>,
     pub(in crate::github) pending_admin_reruns: RwLock<HashMap<(String, u64), Option<String>>>,
-    pub(in crate::github) wake_notify: Arc<tokio::sync::Notify>,
+    pub(in crate::github) repo_wake_notifies:
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     pub(in crate::github) recheck_comments: bool,
     pub(in crate::github) seen_shas: RwLock<BoundedCursorSet<(String, String)>>,
     pub(in crate::github) cursors: RwLock<PollerCursorState>,
@@ -200,7 +201,7 @@ impl GitHubPoller {
             etags: RwLock::new(HashMap::new()),
             open_prs_cache: RwLock::new(HashMap::new()),
             pending_admin_reruns: RwLock::new(HashMap::new()),
-            wake_notify: Arc::new(tokio::sync::Notify::new()),
+            repo_wake_notifies: std::sync::Mutex::new(HashMap::new()),
             recheck_comments: true,
             seen_shas: RwLock::new(seen_pr_shas),
             cursors: RwLock::new(loaded_cursors),
@@ -14218,6 +14219,360 @@ export default definePipeline({
                 entry.next_retry_ms.saturating_sub(t_before)
             );
         }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_c3_poller_independent_repo_loops_avoid_head_of_line_blocking() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::{get, patch, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BlockingSlowRunner {
+            slow_entered: Arc<tokio::sync::Notify>,
+            slow_gate: Arc<tokio::sync::Notify>,
+            slow_done: Arc<AtomicUsize>,
+            fast_runs: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl sumex_runner::SandboxRunner for BlockingSlowRunner {
+            fn backend_name(&self) -> &'static str {
+                "blocking_slow_mock"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                step: &sumex_core::StepSpec,
+            ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
+            {
+                if step.id == "slow-step" {
+                    self.slow_entered.notify_waiters();
+                    self.slow_gate.notified().await;
+                    self.slow_done.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.fast_runs.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(sumex_runner::StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "blocking_slow_mock".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_bare_repo = |owner_repo: &str, step_id: &str| {
+            let parts: Vec<&str> = owner_repo.split('/').collect();
+            let repo_dir = dir.path().join("src").join(parts[1]);
+            let bare_dir = dir.path().join(parts[0]).join(parts[1]);
+            std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+            std::fs::create_dir_all(bare_dir.parent().unwrap()).unwrap();
+            std::fs::write(
+                repo_dir.join(".sumex/pipeline.ts"),
+                format!(
+                    r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "ci",
+  steps: [step("{step_id}", {{ cache_policy: "disabled", resources: {{ timeout_ms: 5000 }}, command: ["echo", "ok"] }})],
+}});"#
+                ),
+            )
+            .unwrap();
+            let run = |dir_p: &Path, args: &[&str]| {
+                assert!(
+                    hermetic_git()
+                        .args(args)
+                        .current_dir(dir_p)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            run(&repo_dir, &["init", "-b", "main"]);
+            run(&repo_dir, &["config", "user.name", "Sumex Test"]);
+            run(&repo_dir, &["config", "user.email", "test@example.com"]);
+            run(&repo_dir, &["add", "."]);
+            run(&repo_dir, &["commit", "-m", "init"]);
+            let sha = String::from_utf8_lossy(
+                &hermetic_git()
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            run(
+                dir.path(),
+                &[
+                    "clone",
+                    "--bare",
+                    repo_dir.to_str().unwrap(),
+                    bare_dir.to_str().unwrap(),
+                ],
+            );
+            sha
+        };
+
+        let slow_sha = make_bare_repo("acme/slow", "slow-step");
+        let fast_sha = make_bare_repo("acme/fast", "fast-step");
+
+        let fast_pull_hits = Arc::new(AtomicUsize::new(0));
+        let fph = fast_pull_hits.clone();
+        let fail_pull_hits = Arc::new(AtomicUsize::new(0));
+        let flph = fail_pull_hits.clone();
+        let slow_sha_c = slow_sha.clone();
+        let fast_sha_c = fast_sha.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/slow/pulls",
+                get(move || {
+                    let sha = slow_sha_c.clone();
+                    async move {
+                        Json(serde_json::json!([{
+                            "number": 1,
+                            "title": "slow pr",
+                            "head": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/slow" } },
+                            "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/slow" } },
+                            "user": { "login": "fike" },
+                            "author_association": "OWNER"
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/fast/pulls",
+                get(move || {
+                    let fph = fph.clone();
+                    let sha = fast_sha_c.clone();
+                    async move {
+                        fph.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!([{
+                            "number": 1,
+                            "title": "fast pr",
+                            "head": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/fast" } },
+                            "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/fast" } },
+                            "user": { "login": "fike" },
+                            "author_association": "OWNER"
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/fail/pulls",
+                get(move || {
+                    let flph = flph.clone();
+                    async move {
+                        flph.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "message": "boom" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/{repo}/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/{repo}/check-runs/{id}",
+                patch(|| async { Json(serde_json::json!({})) }),
+            )
+            .route(
+                "/repos/acme/{repo}/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let slow_entered = Arc::new(tokio::sync::Notify::new());
+        let slow_gate = Arc::new(tokio::sync::Notify::new());
+        let slow_done = Arc::new(AtomicUsize::new(0));
+        let fast_runs = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(BlockingSlowRunner {
+            slow_entered: slow_entered.clone(),
+            slow_gate: slow_gate.clone(),
+            slow_done: slow_done.clone(),
+            fast_runs: fast_runs.clone(),
+        });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            runner,
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        let mk_poller = |repos: Vec<String>, interval_secs: u64, mirrors_name: &str| {
+            Arc::new(
+                GitHubPoller::new(
+                    GitHubConfig {
+                        repos,
+                        token: None,
+                        app_auth: None,
+                        poll_interval_secs: interval_secs,
+                        api_base_url: base_url.clone(),
+                        git_clone_base_url: format!("file://{}", dir.path().display()),
+                        mirrors_dir: dir.path().join(mirrors_name),
+                        state_path: None,
+                        seed_initial_refs: true,
+                        dry_run_status: false,
+                    },
+                    engine.clone(),
+                )
+                .with_supersede_watch_interval(None),
+            )
+        };
+
+        // (a) Empty repos list stays alive until shutdown signal, then exits cleanly.
+        let empty_poller = mk_poller(vec![], 60, "mirrors-empty");
+        let (empty_tx, empty_rx) = tokio::sync::watch::channel(false);
+        let empty_h = empty_poller.spawn_with_shutdown(Some(empty_rx)).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!empty_h.is_finished());
+        empty_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), empty_h)
+            .await
+            .expect("empty poller must exit promptly on shutdown")
+            .unwrap();
+
+        // (b) Cross-repo non-blocking + targeted repo_wake_notify under long interval (60s).
+        let poller_b = mk_poller(
+            vec!["acme/slow".into(), "acme/fast".into()],
+            60,
+            "mirrors-b",
+        );
+        let (tx_b, rx_b) = tokio::sync::watch::channel(false);
+        let h_b = poller_b.clone().spawn_with_shutdown(Some(rx_b)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), slow_entered.notified())
+            .await
+            .expect("acme/slow must start executing");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fast_runs.load(Ordering::SeqCst) < 1
+                || poller_b.telemetry.read().await.evaluated_prs.is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("acme/fast must finish first run while acme/slow is blocked");
+        assert_eq!(slow_done.load(Ordering::SeqCst), 0);
+
+        poller_b
+            .request_pr_rerun("acme/fast", 1, None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fast_runs.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("request_pr_rerun must wake acme/fast immediately while acme/slow is blocked");
+        assert_eq!(slow_done.load(Ordering::SeqCst), 0);
+
+        slow_gate.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slow_done.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("acme/slow must complete once released");
+        tx_b.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), h_b)
+            .await
+            .expect("poller_b must shut down cleanly")
+            .unwrap();
+
+        // (c) Independent periodic ticks (1s) and failing repo isolation while acme/slow blocks.
+        slow_done.store(0, Ordering::SeqCst);
+        fast_pull_hits.store(0, Ordering::SeqCst);
+        fail_pull_hits.store(0, Ordering::SeqCst);
+        let poller_c = mk_poller(
+            vec!["acme/slow".into(), "acme/fast".into(), "acme/fail".into()],
+            1,
+            "mirrors-c",
+        );
+        let (tx_c, rx_c) = tokio::sync::watch::channel(false);
+        let h_c = poller_c.spawn_with_shutdown(Some(rx_c)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), slow_entered.notified())
+            .await
+            .expect("acme/slow must block in case (c)");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fast_pull_hits.load(Ordering::SeqCst) < 2
+                || fail_pull_hits.load(Ordering::SeqCst) < 1
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect(
+            "acme/fast must keep ticking independently while acme/slow blocks and acme/fail errors",
+        );
+        assert_eq!(slow_done.load(Ordering::SeqCst), 0);
+
+        slow_gate.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slow_done.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("acme/slow must finish in case (c)");
+        tx_c.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), h_c)
+            .await
+            .expect("poller_c must shut down cleanly")
+            .unwrap();
+
+        // (d) Active rate-limit backoff delays polling until window expires.
+        fast_pull_hits.store(0, Ordering::SeqCst);
+        let poller_d = mk_poller(vec!["acme/fast".into()], 60, "mirrors-d");
+        *poller_d.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(300);
+        let (tx_d, rx_d) = tokio::sync::watch::channel(false);
+        let h_d = poller_d.spawn_with_shutdown(Some(rx_d)).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            fast_pull_hits.load(Ordering::SeqCst),
+            0,
+            "poller must wait out active rate-limit backoff before polling"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fast_pull_hits.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("poller must resume polling once rate-limit backoff expires");
+        tx_d.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), h_d)
+            .await
+            .expect("poller_d must shut down cleanly")
+            .unwrap();
 
         srv.abort();
     }
