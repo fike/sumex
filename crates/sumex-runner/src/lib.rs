@@ -17,9 +17,10 @@ pub use cache_layout::{ToolchainCacheLayout, merge_maven_opts};
 pub use cargo_seed::{
     CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedOutcome, CargoTargetSeedReport,
     SEEDED_MARKER_FILENAME, compute_rustc_toolchain_fingerprint,
-    detect_local_rustc_toolchain_fingerprint, publish_cargo_target_seed, resolve_confined_seed_dir,
+    detect_local_rustc_toolchain_fingerprint, is_cargo_seed_overlay_merged_dir,
+    publish_cargo_target_seed, resolve_confined_seed_dir,
 };
-pub use cargo_slots::file_matches_path_inode;
+pub use cargo_slots::{file_matches_path_inode, parse_cargo_slot_lock_id};
 pub use env::{
     ResolvedActionEnv, is_denied_allowlist_env_var, resolve_action_env, resolve_allowlisted_env,
 };

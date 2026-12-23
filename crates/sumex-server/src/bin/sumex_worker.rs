@@ -724,17 +724,6 @@ fn acquire_idle_slot_lock(lock_path: &Path) -> SlotLockStatus {
     }
 }
 
-fn is_overlay_merged_dir(entry: &walkdir::DirEntry) -> bool {
-    entry.file_type().is_dir()
-        && entry.file_name() == "merged"
-        && entry
-            .path()
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            == Some(std::ffi::OsStr::new(".overlay"))
-}
-
 fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
     let mut total = 0u64;
     let mut newest = std::fs::symlink_metadata(root)
@@ -743,7 +732,9 @@ fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !is_overlay_merged_dir(e))
+        .filter_entry(|e| {
+            !sumex_runner::is_cargo_seed_overlay_merged_dir(e.path(), e.file_type().is_dir())
+        })
         .filter_map(Result::ok)
     {
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -806,11 +797,6 @@ fn remove_gc_candidate(
         let _ = f.unlock();
     }
     removed.then_some(reclaimed)
-}
-
-fn parse_slot_lock_id(name: &str) -> Option<&str> {
-    let id = name.strip_prefix(".slot-")?.strip_suffix(".lock")?;
-    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 fn sweep_cargo_target_dir(
@@ -969,7 +955,7 @@ fn sweep_cargo_target_dir(
             if let Ok(read) = std::fs::read_dir(&scope) {
                 for entry in read.filter_map(Result::ok) {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let Some(slot_id) = parse_slot_lock_id(&name) else {
+                    let Some(slot_id) = sumex_runner::parse_cargo_slot_lock_id(&name) else {
                         continue;
                     };
                     let lock_path = entry.path();
@@ -2516,11 +2502,20 @@ mod tests {
         assert!(!locked_scope.exists());
 
         // Helper rejects non-numeric and malformed lock names.
-        assert_eq!(parse_slot_lock_id(".slot-0.lock"), Some("0"));
-        assert_eq!(parse_slot_lock_id(".slot-42.lock"), Some("42"));
-        assert_eq!(parse_slot_lock_id(".slot-.lock"), None);
-        assert_eq!(parse_slot_lock_id(".slot-abc.lock"), None);
-        assert_eq!(parse_slot_lock_id("keep.lock"), None);
+        assert_eq!(
+            sumex_runner::parse_cargo_slot_lock_id(".slot-0.lock"),
+            Some("0")
+        );
+        assert_eq!(
+            sumex_runner::parse_cargo_slot_lock_id(".slot-42.lock"),
+            Some("42")
+        );
+        assert_eq!(sumex_runner::parse_cargo_slot_lock_id(".slot-.lock"), None);
+        assert_eq!(
+            sumex_runner::parse_cargo_slot_lock_id(".slot-abc.lock"),
+            None
+        );
+        assert_eq!(sumex_runner::parse_cargo_slot_lock_id("keep.lock"), None);
 
         // Unlinked/replaced fd fails acquire_idle_slot_lock inode check.
         let stale_path = root.path().join(".slot-stale.lock");

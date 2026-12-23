@@ -122,7 +122,14 @@ impl Drop for CargoTargetSlotGuard {
     }
 }
 
-const MAX_LOCK_INODE_RETRIES: usize = 8;
+const MAX_LOCK_INODE_RETRIES: usize = 4;
+const MAX_CARGO_TARGET_SLOTS: usize = 64;
+
+/// Extracts the numeric slot ID from a `.slot-<digits>.lock` filename.
+pub fn parse_cargo_slot_lock_id(name: &str) -> Option<&str> {
+    let id = name.strip_prefix(".slot-")?.strip_suffix(".lock")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
 
 /// Returns `true` when `file` still refers to the same filesystem entry (`dev`, `ino`) as `path`.
 pub fn file_matches_path_inode(file: &File, path: &Path) -> bool {
@@ -198,7 +205,7 @@ impl CargoTargetSlotAllocator {
         std::fs::create_dir_all(&scope_dir)?;
         let canon_scope = std::fs::canonicalize(&scope_dir).unwrap_or_else(|_| scope_dir.clone());
 
-        for slot_id in 0usize.. {
+        for slot_id in 0..MAX_CARGO_TARGET_SLOTS {
             {
                 let active = self
                     .active
@@ -371,6 +378,13 @@ mod tests {
         // Recreate path with a new inode; the old fd must no longer match.
         std::fs::write(&lock_path, b"replaced").unwrap();
         assert!(!file_matches_path_inode(&file, &lock_path));
+
+        assert_eq!(parse_cargo_slot_lock_id(".slot-0.lock"), Some("0"));
+        assert_eq!(parse_cargo_slot_lock_id(".slot-42.lock"), Some("42"));
+        assert_eq!(parse_cargo_slot_lock_id(".slot-.lock"), None);
+        assert_eq!(parse_cargo_slot_lock_id(".slot-abc.lock"), None);
+        assert_eq!(parse_cargo_slot_lock_id("keep.lock"), None);
+        assert_eq!(parse_cargo_slot_lock_id(".slot-0"), None);
     }
 
     #[test]

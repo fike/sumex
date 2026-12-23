@@ -330,6 +330,17 @@ fn copy_seed_tree(
     Ok(())
 }
 
+/// Returns `true` when `path` is a `merged` directory nested directly under a slot's `.overlay/<tmp>/` tree.
+pub fn is_cargo_seed_overlay_merged_dir(path: &Path, is_dir: bool) -> bool {
+    is_dir
+        && path.file_name() == Some(std::ffi::OsStr::new("merged"))
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(OVERLAY_SUBDIR))
+}
+
 fn normalize_slot_key(slot_dir: &Path) -> PathBuf {
     std::fs::canonicalize(slot_dir).unwrap_or_else(|_| slot_dir.to_path_buf())
 }
@@ -1680,13 +1691,14 @@ mod tests {
         let slot_a_alias = tmp.path().join("slot-a-alias");
         std::os::unix::fs::symlink(&slot_a, &slot_a_alias).unwrap();
 
+        let canon_slot_a = std::fs::canonicalize(&slot_a).unwrap();
+        assert_eq!(normalize_slot_key(&slot_a_alias), canon_slot_a);
+
         let map: Mutex<HashMap<PathBuf, OverlayMount>> = Mutex::new(HashMap::new());
         assert!(evict_seed_overlay_for_slot(&map, &slot_a));
 
         let m_ok = OverlayMount::copy_fallback(&src).unwrap();
-        map.lock()
-            .unwrap()
-            .insert(normalize_slot_key(&slot_a), m_ok);
+        map.lock().unwrap().insert(canon_slot_a, m_ok);
         let mut called = 0usize;
         assert!(evict_seed_overlay_with(&map, &slot_a_alias, |m| {
             called += 1;
@@ -1706,5 +1718,23 @@ mod tests {
         let env_ovl = crate::OverlayIsolatedRunner::with_extra_env(BTreeMap::new());
         assert!(env_local.release_cargo_target_slot(&slot_a));
         assert!(env_ovl.release_cargo_target_slot(&slot_a));
+
+        assert!(is_cargo_seed_overlay_merged_dir(
+            Path::new("/tmp/slot-0/.overlay/tmp1/merged"),
+            true
+        ));
+        assert!(!is_cargo_seed_overlay_merged_dir(
+            Path::new("/tmp/slot-0/.overlay/tmp1/merged"),
+            false
+        ));
+        assert!(!is_cargo_seed_overlay_merged_dir(
+            Path::new("/tmp/slot-0/.overlay/tmp1/upper"),
+            true
+        ));
+        assert!(!is_cargo_seed_overlay_merged_dir(
+            Path::new("/tmp/slot-0/other/tmp1/merged"),
+            true
+        ));
+        assert!(!is_cargo_seed_overlay_merged_dir(Path::new("merged"), true));
     }
 }
