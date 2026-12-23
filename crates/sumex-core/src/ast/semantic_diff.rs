@@ -2,7 +2,7 @@
 
 //! Polyglot Semantic AST Diff over public API signatures extracted by `tree-sitter`.
 
-use super::{AstLanguage, extract_public_signatures_checked};
+use super::{AstLanguage, extract_public_signatures_for_diff};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -113,18 +113,34 @@ fn clean_ident_token(raw: &str) -> &str {
     raw.get(..end).unwrap_or(raw).trim()
 }
 
+fn is_rust_mod_ident(seg: &str) -> bool {
+    let ident = seg.strip_prefix("r#").unwrap_or(seg);
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn strip_rust_mod_prefix(mut sig: &str) -> (String, &str) {
     let mut prefix = String::new();
     while let Some(after_mod) = sig.strip_prefix("mod ") {
-        let Some((mod_seg, rest)) = after_mod.split_once("::") else {
-            break;
-        };
-        let mod_name = mod_seg.trim();
-        if mod_name.is_empty() || mod_name.contains(' ') {
+        let mut segments = Vec::new();
+        let mut rest = after_mod;
+        while let Some((seg, next_rest)) = rest.split_once("::") {
+            let mod_name = seg.trim();
+            if !is_rust_mod_ident(mod_name) {
+                break;
+            }
+            segments.push(mod_name);
+            rest = next_rest;
+        }
+        if segments.is_empty() {
             break;
         }
         prefix.push_str("mod ");
-        prefix.push_str(mod_name);
+        prefix.push_str(&segments.join("::"));
         prefix.push_str("::");
         sig = rest.trim_start();
     }
@@ -144,6 +160,17 @@ fn skip_leading_modifiers(raw: &str) -> &str {
         let Some((tok, rest)) = s.split_once(char::is_whitespace) else {
             return s;
         };
+        if tok == "extern" {
+            let trimmed = rest.trim_start();
+            if let Some(after_quote) = trimmed.strip_prefix('"')
+                && let Some((_, after_abi)) = after_quote.split_once('"')
+            {
+                s = after_abi;
+            } else {
+                s = rest;
+            }
+            continue;
+        }
         let is_modifier = matches!(
             tok,
             "pub"
@@ -152,7 +179,6 @@ fn skip_leading_modifiers(raw: &str) -> &str {
                 | "declare"
                 | "async"
                 | "unsafe"
-                | "extern"
                 | "abstract"
                 | "static"
                 | "final"
@@ -160,12 +186,24 @@ fn skip_leading_modifiers(raw: &str) -> &str {
                 | "protected"
                 | "readonly"
                 | "override"
+                | "sealed"
+                | "non-sealed"
+                | "synchronized"
+                | "native"
+                | "strictfp"
+                | "transient"
+                | "volatile"
         );
         if is_modifier {
             s = rest;
             continue;
         }
-        if tok == "const" && rest.trim_start().starts_with("fn ") {
+        if tok == "const"
+            && matches!(
+                rest.split_whitespace().next(),
+                Some("fn" | "enum" | "unsafe" | "extern")
+            )
+        {
             s = rest;
             continue;
         }
@@ -315,11 +353,11 @@ pub fn diff_file_public_api(
 
     let before_opt = match base_source {
         None => Some(Vec::new()),
-        Some(src) => extract_public_signatures_checked(lang, src),
+        Some(src) => extract_public_signatures_for_diff(lang, src),
     };
     let after_opt = match head_source {
         None => Some(Vec::new()),
-        Some(src) => extract_public_signatures_checked(lang, src),
+        Some(src) => extract_public_signatures_for_diff(lang, src),
     };
 
     let (Some(before), Some(after)) = (before_opt, after_opt) else {
@@ -681,5 +719,179 @@ mod tests {
         );
         assert!(ob.is_empty());
         assert_eq!(oa, vec!["pub fn d()".to_string()]);
+    }
+
+    #[test]
+    fn wave_c1_header_only_nested_mods_and_polyglot_modifiers() {
+        // 1. Body-only changes to pub async fn, pub const fn, -> impl Trait (top-level & impl),
+        // and private const fn helpers must stay internal_only in PR semantic diffs while
+        // public_api_hash still changes for HashSound AST_EARLY_CUTOFF.
+        let base_rs = r#"
+            const fn helper() -> usize { 1 }
+            pub const fn size() -> usize { helper() + 1 }
+            pub async fn fetch(id: u32) -> u32 { id + 1 }
+            pub fn items() -> impl Iterator<Item = u8> { [1u8, 2u8].into_iter() }
+            pub struct Svc;
+            impl Svc {
+                pub const fn cap(&self) -> usize { helper() }
+                pub async fn run(&self, x: u8) -> u8 { x }
+                pub fn iter(&self) -> impl Iterator<Item = u8> { [1u8].into_iter() }
+            }
+        "#;
+        let head_body_only = r#"
+            const fn helper() -> usize { 42 }
+            pub const fn size() -> usize { helper() * 2 }
+            pub async fn fetch(id: u32) -> u32 { id.saturating_add(9) }
+            pub fn items() -> impl Iterator<Item = u8> { [3u8, 4u8].into_iter() }
+            pub struct Svc;
+            impl Svc {
+                pub const fn cap(&self) -> usize { helper() + 10 }
+                pub async fn run(&self, x: u8) -> u8 { x.wrapping_add(1) }
+                pub fn iter(&self) -> impl Iterator<Item = u8> { [9u8].into_iter() }
+            }
+        "#;
+        let internal_diff =
+            diff_file_public_api("src/lib.rs", Some(base_rs), Some(head_body_only)).unwrap();
+        assert!(internal_diff.internal_only, "{internal_diff:?}");
+        assert!(internal_diff.added.is_empty());
+        assert!(internal_diff.removed.is_empty());
+        assert!(internal_diff.modified.is_empty());
+        assert_ne!(
+            super::super::public_api_hash(AstLanguage::Rust, base_rs),
+            super::super::public_api_hash(AstLanguage::Rust, head_body_only),
+            "HashSound public_api_hash must remain sensitive to opaque/const bodies"
+        );
+
+        // Signature changes on those same items must be reported header-only (no body leak).
+        let head_sig_change = r#"
+            const fn helper() -> usize { 1 }
+            pub const fn size(extra: usize) -> usize { helper() + extra }
+            pub async fn fetch(id: u64) -> u64 { id }
+            pub fn items() -> impl Iterator<Item = u16> { [1u16].into_iter() }
+            pub struct Svc;
+            impl Svc {
+                pub const fn cap(&self, scale: usize) -> usize { helper() * scale }
+                pub async fn run(&self, x: u16) -> u16 { x }
+                pub fn iter(&self) -> impl Iterator<Item = u16> { [1u16].into_iter() }
+            }
+        "#;
+        let sig_diff =
+            diff_file_public_api("src/lib.rs", Some(base_rs), Some(head_sig_change)).unwrap();
+        assert!(!sig_diff.internal_only);
+        assert_eq!(sig_diff.modified.len(), 6, "{sig_diff:?}");
+        for m in &sig_diff.modified {
+            assert!(!m.before.contains("helper()"), "body leaked: {m:?}");
+            assert!(!m.after.contains("helper()"), "body leaked: {m:?}");
+            assert!(!m.before.contains('{'), "block leaked: {m:?}");
+            assert!(!m.after.contains('{'), "block leaked: {m:?}");
+        }
+
+        // 2. Nested Rust modules, raw idents, invalid mod segments.
+        assert_eq!(
+            signature_symbol_key("mod outer::inner::pub fn greet()"),
+            Some("mod outer::inner::fn:greet".into())
+        );
+        assert_eq!(
+            signature_symbol_key("mod outer::r#type::pub const fn val() -> u8"),
+            Some("mod outer::r#type::fn:val".into())
+        );
+        assert_eq!(
+            signature_symbol_key("mod 1bad::pub fn nope()"),
+            Some("mod:1bad".into())
+        );
+        assert_eq!(
+            signature_symbol_key("mod outer::r#::pub fn nope()"),
+            Some("mod outer::method:nope".into())
+        );
+        assert_eq!(
+            signature_symbol_key("mod _inner_2::pub fn ok()"),
+            Some("mod _inner_2::fn:ok".into())
+        );
+        assert_eq!(
+            signature_symbol_key("mod bad$name::pub fn nope()"),
+            Some("mod:bad$name".into())
+        );
+
+        // 3. Polyglot modifiers: Rust extern ABI & const unsafe extern, TS export const enum, Java modifiers.
+        assert_eq!(
+            signature_symbol_key("pub extern \"C\" fn abi_call(x: i32)"),
+            Some("fn:abi_call".into())
+        );
+        assert_eq!(
+            signature_symbol_key("pub const unsafe extern \"C-unwind\" fn raw_op()"),
+            Some("fn:raw_op".into())
+        );
+        assert_eq!(
+            signature_symbol_key("pub const unsafe fn safe_wrap()"),
+            Some("fn:safe_wrap".into())
+        );
+        assert_eq!(
+            signature_symbol_key("pub extern fn bare_extern()"),
+            Some("fn:bare_extern".into())
+        );
+        assert_eq!(
+            signature_symbol_key("pub const LIMIT: usize = 8;"),
+            Some("const:LIMIT".into())
+        );
+        assert_eq!(
+            signature_symbol_key("export const enum Status { Ok }"),
+            Some("enum:Status".into())
+        );
+        assert_eq!(
+            signature_symbol_key("export const VALUE = 1;"),
+            Some("const:VALUE".into())
+        );
+        assert_eq!(
+            signature_symbol_key("public sealed interface Shape {}"),
+            Some("interface:Shape".into())
+        );
+        assert_eq!(
+            signature_symbol_key("public non-sealed class Circle {}"),
+            Some("class:Circle".into())
+        );
+        assert_eq!(
+            signature_symbol_key("public synchronized void tick()"),
+            Some("method:tick".into())
+        );
+        assert_eq!(
+            signature_symbol_key("public native int sys()"),
+            Some("method:sys".into())
+        );
+        assert_eq!(
+            signature_symbol_key("public strictfp double fp()"),
+            Some("method:fp".into())
+        );
+        assert_eq!(
+            skip_leading_modifiers("public synchronized void tick()"),
+            "void tick()"
+        );
+        assert_eq!(
+            skip_leading_modifiers("public native int sys()"),
+            "int sys()"
+        );
+        assert_eq!(
+            skip_leading_modifiers("public strictfp double fp()"),
+            "double fp()"
+        );
+        assert_eq!(
+            skip_leading_modifiers("public transient volatile int field()"),
+            "int field()"
+        );
+        assert_eq!(
+            skip_leading_modifiers("extern \"unterminated fn bad()"),
+            "\"unterminated fn bad()"
+        );
+        assert_eq!(
+            signature_symbol_key("public transient static volatile int count;"),
+            None
+        );
+        assert_eq!(
+            signature_symbol_key("public transient volatile int field()"),
+            Some("method:field".into())
+        );
+        assert_eq!(
+            signature_symbol_key("extern \"unterminated fn bad()"),
+            Some("method:bad".into())
+        );
     }
 }
