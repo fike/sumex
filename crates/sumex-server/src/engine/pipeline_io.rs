@@ -103,11 +103,15 @@ pub(super) fn redact_str_dual(
     runtime_secrets: &std::sync::RwLock<SecretVault>,
     input: &str,
 ) -> String {
-    let pass1 = runtime_secrets
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .redact_str(input);
-    secrets.redact_str(&pass1)
+    let pass1 = {
+        let rt = runtime_secrets.read().unwrap_or_else(|p| p.into_inner());
+        match rt.redact_cow(input) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(s) => Some(s),
+        }
+    };
+    let target = pass1.as_deref().unwrap_or(input);
+    secrets.redact_cow(target).into_owned()
 }
 
 pub(super) fn redact_bytes_dual(
@@ -115,6 +119,23 @@ pub(super) fn redact_bytes_dual(
     runtime_secrets: &std::sync::RwLock<SecretVault>,
     input: &[u8],
 ) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(text) = std::str::from_utf8(input) {
+        let pass1 = {
+            let rt = runtime_secrets.read().unwrap_or_else(|p| p.into_inner());
+            match rt.redact_cow(text) {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(s) => Some(s),
+            }
+        };
+        let target = pass1.as_deref().unwrap_or(text);
+        return match secrets.redact_cow(target) {
+            std::borrow::Cow::Borrowed(s) => s.as_bytes().to_vec(),
+            std::borrow::Cow::Owned(s) => s.into_bytes(),
+        };
+    }
     let pass1 = runtime_secrets
         .read()
         .unwrap_or_else(|p| p.into_inner())
