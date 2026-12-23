@@ -8,6 +8,7 @@ mod git_mirror;
 mod review_synthesis;
 mod sticky_comment;
 
+pub use actor::{AdminRerunError, AdminRerunResult};
 pub use auth::{GitHubAppAuth, build_app_jwt};
 pub use checks::{build_check_run_annotations, strip_ansi_codes};
 
@@ -50,6 +51,8 @@ pub struct PollerTelemetry {
     pub evaluated_events: Vec<EvaluatedEventRecord>,
     #[serde(default)]
     pub rate_limit_until_unix_ms: u64,
+    #[serde(default)]
+    pub manual_reruns_triggered: u64,
     pub last_poll_unix_ms: u64,
 }
 
@@ -84,6 +87,10 @@ pub(in crate::github) struct PollerCursorState {
     pub(in crate::github) branch_heads: HashMap<String, String>,
     #[serde(default)]
     pub(in crate::github) seen_tags: HashMap<String, HashSet<String>>,
+    #[serde(default)]
+    pub(in crate::github) handled_check_suite_ms: HashMap<String, u64>,
+    #[serde(default)]
+    pub(in crate::github) handled_recheck_comment_id: HashMap<String, u64>,
 }
 
 pub(in crate::github) struct ActivePrRun {
@@ -96,6 +103,10 @@ pub struct GitHubPoller {
     pub(in crate::github) engine: Arc<SumexEngine>,
     pub(in crate::github) http: std::result::Result<reqwest::Client, String>,
     pub(in crate::github) etags: RwLock<HashMap<String, String>>,
+    pub(in crate::github) open_prs_cache: RwLock<HashMap<String, Vec<api::GhPullRequest>>>,
+    pub(in crate::github) pending_admin_reruns: RwLock<HashMap<(String, u64), Option<String>>>,
+    pub(in crate::github) wake_notify: Arc<tokio::sync::Notify>,
+    pub(in crate::github) recheck_comments: bool,
     pub(in crate::github) seen_shas: RwLock<HashSet<(String, String)>>,
     pub(in crate::github) cursors: RwLock<PollerCursorState>,
     pub(in crate::github) cursor_persist_lock: Arc<tokio::sync::Mutex<()>>,
@@ -186,6 +197,10 @@ impl GitHubPoller {
             engine,
             http,
             etags: RwLock::new(HashMap::new()),
+            open_prs_cache: RwLock::new(HashMap::new()),
+            pending_admin_reruns: RwLock::new(HashMap::new()),
+            wake_notify: Arc::new(tokio::sync::Notify::new()),
+            recheck_comments: true,
             seen_shas: RwLock::new(seen_pr_shas),
             cursors: RwLock::new(loaded_cursors),
             cursor_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -218,6 +233,17 @@ impl GitHubPoller {
     pub fn with_per_step_checks(mut self, enabled: bool) -> Self {
         self.per_step_checks = enabled;
         self
+    }
+
+    /// Enables or disables trusted `/recheck` and `/sumex rerun` PR comment triggers.
+    pub fn with_recheck_comments(mut self, enabled: bool) -> Self {
+        self.recheck_comments = enabled;
+        self
+    }
+
+    /// Returns the list of repositories monitored by this poller.
+    pub fn monitored_repos(&self) -> &[String] {
+        &self.config.repos
     }
 
     #[cfg(test)]
@@ -11275,6 +11301,956 @@ export default definePipeline({
         assert_eq!(descs.len(), 1);
         assert!(descs[0].len() <= 138);
         assert!(descs[0].ends_with("..."));
+        srv.abort();
+    }
+
+    #[test]
+    fn issue_261_pure_helpers_recheck_parser_trust_check_suite_and_cursor_isolation() {
+        // 1. parse_recheck_comment_command
+        assert!(parse_recheck_comment_command("/recheck"));
+        assert!(parse_recheck_comment_command("  /RECHECK  \n"));
+        assert!(parse_recheck_comment_command(
+            "Please re-run:\n/sumex rerun"
+        ));
+        assert!(parse_recheck_comment_command("/sumex re-run"));
+        assert!(parse_recheck_comment_command("/SUMEX   RECHECK"));
+        assert!(!parse_recheck_comment_command("/recheck extra"));
+        assert!(!parse_recheck_comment_command("/sumex"));
+        assert!(!parse_recheck_comment_command("/sumex status"));
+        assert!(!parse_recheck_comment_command("/sumex rerun now"));
+        assert!(!parse_recheck_comment_command("> /recheck"));
+        assert!(!parse_recheck_comment_command("```\n/recheck\n```"));
+        assert!(!parse_recheck_comment_command("~~~\n/sumex rerun\n~~~"));
+        assert!(parse_recheck_comment_command("```\nhello\n```\n/recheck"));
+        assert!(parse_recheck_comment_command(
+            "````\n```\n/recheck\n```\n````\n/sumex re-run"
+        ));
+        assert!(!parse_recheck_comment_command("````\n```\n/recheck\n````"));
+        assert!(!parse_recheck_comment_command(
+            "<!-- sumex-ci-evidence -->\n/recheck"
+        ));
+        assert!(!parse_recheck_comment_command(""));
+
+        // 2. is_trusted_recheck_commenter
+        let mk_comment = |id: u64,
+                          login: Option<&str>,
+                          user_type: Option<&str>,
+                          assoc: Option<&str>,
+                          via_app: bool,
+                          body: &str| GhIssueComment {
+            id,
+            body: Some(body.to_string()),
+            author_association: assoc.map(String::from),
+            user: login.map(|l| GhUser {
+                login: l.to_string(),
+                user_type: user_type.map(String::from),
+            }),
+            performed_via_github_app: via_app.then(|| serde_json::json!({ "id": 99 })),
+        };
+        for assoc in ["OWNER", "member", " Collaborator "] {
+            assert!(
+                is_trusted_recheck_commenter(&mk_comment(
+                    1,
+                    Some("alice"),
+                    Some("User"),
+                    Some(assoc),
+                    false,
+                    "/recheck"
+                )),
+                "expected trusted association {assoc}"
+            );
+        }
+        for untrusted in [
+            None,
+            Some("NONE"),
+            Some("FIRST_TIME_CONTRIBUTOR"),
+            Some("FIRST_TIMER"),
+            Some("CONTRIBUTOR"),
+            Some("MANNEQUIN"),
+            Some(""),
+        ] {
+            assert!(
+                !is_trusted_recheck_commenter(&mk_comment(
+                    2,
+                    Some("mallory"),
+                    Some("User"),
+                    untrusted,
+                    false,
+                    "/recheck"
+                )),
+                "expected untrusted association {untrusted:?}"
+            );
+        }
+        assert!(!is_trusted_recheck_commenter(&mk_comment(
+            3,
+            None,
+            None,
+            Some("OWNER"),
+            false,
+            "/recheck"
+        )));
+        assert!(!is_trusted_recheck_commenter(&mk_comment(
+            4,
+            Some("   "),
+            Some("User"),
+            Some("OWNER"),
+            false,
+            "/recheck"
+        )));
+        assert!(!is_trusted_recheck_commenter(&mk_comment(
+            5,
+            Some("renovate[BOT]"),
+            Some("User"),
+            Some("OWNER"),
+            false,
+            "/recheck"
+        )));
+        assert!(!is_trusted_recheck_commenter(&mk_comment(
+            6,
+            Some("helper"),
+            Some("Bot"),
+            Some("OWNER"),
+            false,
+            "/recheck"
+        )));
+        assert!(!is_trusted_recheck_commenter(&mk_comment(
+            7,
+            Some("alice"),
+            Some("User"),
+            Some("OWNER"),
+            true,
+            "/recheck"
+        )));
+
+        // 3. latest_trusted_recheck_comment_id
+        let comments = vec![
+            mk_comment(
+                5,
+                Some("owner"),
+                Some("User"),
+                Some("OWNER"),
+                false,
+                "/recheck",
+            ),
+            mk_comment(
+                8,
+                Some("ext"),
+                Some("User"),
+                Some("NONE"),
+                false,
+                "/recheck",
+            ),
+            mk_comment(9, Some("owner"), Some("User"), Some("OWNER"), false, "lgtm"),
+            mk_comment(
+                12,
+                Some("collab"),
+                Some("User"),
+                Some("COLLABORATOR"),
+                false,
+                "/sumex rerun",
+            ),
+            mk_comment(
+                15,
+                Some("bot[bot]"),
+                Some("Bot"),
+                Some("MEMBER"),
+                false,
+                "/recheck",
+            ),
+        ];
+        assert_eq!(latest_trusted_recheck_comment_id(&comments, 5), Some(12));
+        assert_eq!(latest_trusted_recheck_comment_id(&comments, 12), None);
+        assert_eq!(latest_trusted_recheck_comment_id(&comments, 11), Some(12));
+        assert_eq!(latest_trusted_recheck_comment_id(&comments, 0), Some(12));
+
+        // 4. evaluate_check_suite_rerun
+        let mk_suite = |id: u64,
+                        app_id: Option<u64>,
+                        status: &str,
+                        conclusion: Option<&str>,
+                        created_at: Option<&str>,
+                        updated_at: Option<&str>,
+                        runs: u64| GhCheckSuite {
+            id,
+            status: status.to_string(),
+            conclusion: conclusion.map(String::from),
+            created_at: created_at.map(String::from),
+            updated_at: updated_at.map(String::from),
+            latest_check_runs_count: runs,
+            app: app_id.map(|a| GhCheckSuiteApp { id: a }),
+        };
+        let t0 = "2026-12-22T10:00:00Z";
+        let t1 = "2026-12-22T10:05:00Z";
+        let t0_ms = parse_rfc3339_utc_ms(t0).unwrap();
+        let t1_ms = parse_rfc3339_utc_ms(t1).unwrap();
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[mk_suite(1, Some(99), "queued", None, Some(t0), Some(t1), 3)],
+                42,
+                0
+            ),
+            CheckSuitePollDecision::NoAction
+        );
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[mk_suite(
+                    1,
+                    Some(42),
+                    "completed",
+                    Some("success"),
+                    Some(t0),
+                    Some(t1),
+                    3
+                )],
+                42,
+                0
+            ),
+            CheckSuitePollDecision::NoAction
+        );
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[mk_suite(
+                    1,
+                    Some(42),
+                    "queued",
+                    Some("failure"),
+                    Some(t0),
+                    Some(t1),
+                    3
+                )],
+                42,
+                0
+            ),
+            CheckSuitePollDecision::NoAction
+        );
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[mk_suite(1, Some(42), "QUEUED", None, Some(t0), Some(t0), 0)],
+                42,
+                0
+            ),
+            CheckSuitePollDecision::SeedBaseline(t0_ms)
+        );
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[mk_suite(1, Some(42), "queued", None, Some(t0), Some(t1), 0)],
+                42,
+                0
+            ),
+            CheckSuitePollDecision::TriggerRerun(t1_ms)
+        );
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[mk_suite(1, Some(42), "queued", None, Some(t0), Some(t0), 5)],
+                42,
+                0
+            ),
+            CheckSuitePollDecision::TriggerRerun(t0_ms)
+        );
+        // Exact boundary updated_ms == prev_handled_ms => NoAction
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[mk_suite(1, Some(42), "queued", None, Some(t0), Some(t1), 5)],
+                42,
+                t1_ms
+            ),
+            CheckSuitePollDecision::NoAction
+        );
+        assert_eq!(
+            evaluate_check_suite_rerun(
+                &[
+                    mk_suite(1, Some(42), "queued", None, Some(t0), Some(t0), 1),
+                    mk_suite(2, Some(42), "queued", None, Some(t0), Some(t1), 2),
+                ],
+                42,
+                t0_ms
+            ),
+            CheckSuitePollDecision::TriggerRerun(t1_ms)
+        );
+
+        // 5. clear_pr_seen_state (single PR, legacy seen_shas-only, shared SHA across 2 PRs)
+        let mut seen_shas = HashSet::new();
+        let mut seen_pr_keys = HashSet::new();
+        seen_shas.insert(("acme/r".to_string(), "sha1".to_string()));
+        seen_pr_keys.insert((
+            "acme/r".to_string(),
+            1,
+            "sha1".to_string(),
+            "base1".to_string(),
+        ));
+        seen_pr_keys.insert((
+            "acme/r".to_string(),
+            2,
+            "sha1".to_string(),
+            "base2".to_string(),
+        ));
+        assert_eq!(
+            clear_pr_seen_state(&mut seen_shas, &mut seen_pr_keys, "acme/r", 1, Some("sha1")),
+            1
+        );
+        assert!(seen_shas.contains(&("acme/r".to_string(), "sha1".to_string())));
+        assert!(!seen_pr_keys.contains(&(
+            "acme/r".to_string(),
+            1,
+            "sha1".to_string(),
+            "base1".to_string()
+        )));
+        assert!(seen_pr_keys.contains(&(
+            "acme/r".to_string(),
+            2,
+            "sha1".to_string(),
+            "base2".to_string()
+        )));
+        assert_eq!(
+            clear_pr_seen_state(&mut seen_shas, &mut seen_pr_keys, "acme/r", 2, None),
+            1
+        );
+        assert!(!seen_shas.contains(&("acme/r".to_string(), "sha1".to_string())));
+        // Legacy seen_shas-only entry
+        seen_shas.insert(("acme/r".to_string(), "legacy".to_string()));
+        assert_eq!(
+            clear_pr_seen_state(
+                &mut seen_shas,
+                &mut seen_pr_keys,
+                "acme/r",
+                9,
+                Some("legacy")
+            ),
+            1
+        );
+        assert!(!seen_shas.contains(&("acme/r".to_string(), "legacy".to_string())));
+        assert_eq!(
+            clear_pr_seen_state(
+                &mut seen_shas,
+                &mut seen_pr_keys,
+                "acme/r",
+                9,
+                Some("legacy")
+            ),
+            0
+        );
+
+        // 6. insert_cursor_u64 eviction
+        let mut cursor_map = HashMap::new();
+        for i in 0..MAX_CURSOR_ENTRIES {
+            insert_cursor_u64(&mut cursor_map, format!("k{i}"), (i + 1) as u64);
+        }
+        assert_eq!(cursor_map.len(), MAX_CURSOR_ENTRIES);
+        insert_cursor_u64(&mut cursor_map, "new".to_string(), 999_999);
+        assert_eq!(cursor_map.len(), MAX_CURSOR_ENTRIES);
+        assert!(!cursor_map.contains_key("k0"));
+        assert_eq!(cursor_map.get("new"), Some(&999_999));
+
+        // 7. prune_closed_pr_etags & cursor key formats
+        assert_eq!(check_suite_cursor_key("acme/r", 7, "abc"), "acme/r#7@abc");
+        assert_eq!(recheck_comment_cursor_key("acme/r", 7), "acme/r#7");
+        let open = vec![GhPullRequest {
+            number: 10,
+            title: "open".into(),
+            head: GhPrHead {
+                sha: "sha_open".into(),
+                git_ref: "feat".into(),
+                repo: None,
+            },
+            base: None,
+            user: None,
+            author_association: None,
+        }];
+        let mut etags = HashMap::new();
+        etags.insert("pr-comments:acme/r:10".into(), "e1".into());
+        etags.insert("pr-comments:acme/r:11".into(), "e2".into());
+        etags.insert("check-suites:acme/r:sha_open".into(), "e3".into());
+        etags.insert("check-suites:acme/r:sha_closed".into(), "e4".into());
+        etags.insert("pr-comments:other/r:99".into(), "e5".into());
+        etags.insert("pulls:acme/r".into(), "e6".into());
+        prune_closed_pr_etags(&mut etags, "acme/r", &open);
+        assert!(etags.contains_key("pr-comments:acme/r:10"));
+        assert!(!etags.contains_key("pr-comments:acme/r:11"));
+        assert!(etags.contains_key("check-suites:acme/r:sha_open"));
+        assert!(!etags.contains_key("check-suites:acme/r:sha_closed"));
+        assert!(etags.contains_key("pr-comments:other/r:99"));
+        assert!(etags.contains_key("pulls:acme/r"));
+
+        // 8. Circuit breaker message mentions manual re-run paths
+        let cb_md = build_runner_error_markdown_with_attempts(311, "7edbbeade1f9", "boom", 3, 3);
+        assert!(cb_md.contains("Circuit Breaker Open"));
+        assert!(cb_md.contains("Re-run"));
+        assert!(cb_md.contains("/recheck"));
+        assert!(cb_md.contains("POST /admin/github/rerun"));
+    }
+
+    #[tokio::test]
+    async fn issue_261_check_suite_rerun_etag_circuit_breaker_and_restart_persistence() {
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success());
+        let pem_bytes = key_out.stdout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/cs");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "cs-rerun",
+  steps: [step("ok", { command: ["echo", "cs-ok"], cache_policy: "disabled" })]
+});"#,
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                hermetic_git()
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha1 = String::from_utf8_lossy(
+            &hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        #[derive(Clone)]
+        struct CsState {
+            head_sha: String,
+            suite_json: Arc<Mutex<(String, Value)>>,
+            suite_inm_seen: Arc<Mutex<Vec<Option<String>>>>,
+            pulls_etag: Arc<Mutex<String>>,
+            check_runs_posted: Arc<Mutex<usize>>,
+        }
+        let st = CsState {
+            head_sha: sha1.clone(),
+            suite_json: Arc::new(Mutex::new((
+                "\"cs-e1\"".into(),
+                serde_json::json!({
+                    "check_suites": [{
+                        "id": 1001,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "created_at": "2026-12-22T10:00:00Z",
+                        "updated_at": "2026-12-22T10:01:00Z",
+                        "latest_check_runs_count": 1,
+                        "app": { "id": 777 }
+                    }]
+                }),
+            ))),
+            suite_inm_seen: Arc::new(Mutex::new(Vec::new())),
+            pulls_etag: Arc::new(Mutex::new("\"p-e1\"".into())),
+            check_runs_posted: Arc::new(Mutex::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/app/installations/88/access_tokens",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({ "token": format!("ghs_{}", "z".repeat(20)) })),
+                    )
+                }),
+            )
+            .route(
+                "/app",
+                get(|| async { Json(serde_json::json!({ "id": 777, "slug": "sumex-test" })) }),
+            )
+            .route(
+                "/repos/acme/cs/pulls",
+                get(|State(s): State<CsState>, headers: HeaderMap| async move {
+                    let cur = s.pulls_etag.lock().await.clone();
+                    if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                        == Some(cur.as_str())
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut resp = Json(serde_json::json!([{
+                        "number": 5,
+                        "title": "CS test",
+                        "head": { "sha": s.head_sha, "ref": "feat/cs", "repo": { "full_name": "acme/cs" } },
+                        "base": { "sha": s.head_sha, "ref": "main", "repo": { "full_name": "acme/cs" } },
+                        "user": { "login": "fike" },
+                        "author_association": "OWNER"
+                    }]))
+                    .into_response();
+                    resp.headers_mut().insert("etag", cur.parse().unwrap());
+                    resp
+                }),
+            )
+            .route(
+                "/repos/acme/cs/commits/{sha}/check-suites",
+                get(|State(s): State<CsState>, headers: HeaderMap| async move {
+                    let inm = headers
+                        .get("if-none-match")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    s.suite_inm_seen.lock().await.push(inm.clone());
+                    let (etag, body) = s.suite_json.lock().await.clone();
+                    if inm.as_deref() == Some(etag.as_str()) {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let mut resp = Json(body).into_response();
+                    resp.headers_mut().insert("etag", etag.parse().unwrap());
+                    resp
+                }),
+            )
+            .route(
+                "/repos/acme/cs/commits/{sha}/check-runs",
+                get(|| async { Json(serde_json::json!({ "check_runs": [] })) }),
+            )
+            .route(
+                "/repos/acme/cs/check-runs",
+                post(|State(s): State<CsState>| async move {
+                    *s.check_runs_posted.lock().await += 1;
+                    (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 })))
+                }),
+            )
+            .route(
+                "/repos/acme/cs/check-runs/{id}",
+                patch(|| async { (StatusCode::OK, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/cs/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/cs/issues/{pr}/comments",
+                get(|| async { Json(serde_json::json!([])) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({ "id": 1, "html_url": "https://github.com/acme/cs/pull/5#issuecomment-1" })),
+                    )
+                }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_path = dir.path().join("poller_state.json");
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let mk_poller = || {
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: vec!["acme/cs".into()],
+                    token: None,
+                    app_auth: Some(GitHubAppAuth {
+                        app_id: "777".into(),
+                        private_key_pem: pem_bytes.clone(),
+                        installation_id: Some(88),
+                    }),
+                    poll_interval_secs: 60,
+                    api_base_url: format!("http://{addr}"),
+                    git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                    mirrors_dir: dir.path().join("mirrors"),
+                    state_path: Some(state_path.clone()),
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                engine.clone(),
+            )
+            .with_recheck_comments(false)
+        };
+
+        let poller = mk_poller();
+        // Poll 1: initial PR evaluation
+        poller.poll_repo("acme/cs").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+        assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 0);
+
+        // Poll 2: pulls returns 304, check-suites returns 200 completed -> no re-run
+        poller.poll_repo("acme/cs").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+
+        // Poll 3: check-suites returns 304 Not Modified via ETag
+        let hits_before = poller.telemetry.read().await.not_modified_304_hits;
+        poller.poll_repo("acme/cs").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+        assert!(poller.telemetry.read().await.not_modified_304_hits >= hits_before + 2);
+        assert_eq!(
+            st.suite_inm_seen
+                .lock()
+                .await
+                .last()
+                .and_then(|v| v.as_deref()),
+            Some("\"cs-e1\"")
+        );
+
+        // Poll 4: User clicks Re-run -> CheckSuite transitions to queued with newer updated_at
+        *st.suite_json.lock().await = (
+            "\"cs-e2\"".into(),
+            serde_json::json!({
+                "check_suites": [
+                    {
+                        "id": 9999,
+                        "status": "queued",
+                        "conclusion": null,
+                        "created_at": "2026-12-22T10:00:00Z",
+                        "updated_at": "2026-12-22T23:00:00Z",
+                        "latest_check_runs_count": 5,
+                        "app": { "id": 12345 }
+                    },
+                    {
+                        "id": 1001,
+                        "status": "queued",
+                        "conclusion": null,
+                        "created_at": "2026-12-22T10:00:00Z",
+                        "updated_at": "2026-12-22T10:15:00Z",
+                        "latest_check_runs_count": 1,
+                        "app": { "id": 777 }
+                    }
+                ]
+            }),
+        );
+        poller.poll_repo("acme/cs").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 2);
+        assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 1);
+
+        // Simulate restart with persisted cursor state: must NOT re-run same queued timestamp
+        let restarted = mk_poller();
+        restarted.poll_repo("acme/cs").await.unwrap();
+        assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 0);
+        assert_eq!(restarted.telemetry.read().await.manual_reruns_triggered, 0);
+
+        // Simulate circuit-broken PR with untouched initial queued suite (latest_check_runs_count=0, updated==created)
+        let fail_key = ("acme/cs".to_string(), 5u64, sha1.clone());
+        restarted.seen_shas.write().await.clear();
+        restarted.cursors.write().await.seen_pr_keys.clear();
+        restarted
+            .cursors
+            .write()
+            .await
+            .handled_check_suite_ms
+            .clear();
+        restarted.pr_failures.write().await.insert(
+            fail_key.clone(),
+            PrFailureBackoff {
+                attempts: restarted.max_pr_failure_attempts,
+                next_retry_ms: u64::MAX,
+            },
+        );
+        *st.pulls_etag.lock().await = "\"p-e2\"".into();
+        *st.suite_json.lock().await = (
+            "\"cs-e3\"".into(),
+            serde_json::json!({
+                "check_suites": [{
+                    "id": 1001,
+                    "status": "queued",
+                    "conclusion": null,
+                    "created_at": "2026-12-22T11:00:00Z",
+                    "updated_at": "2026-12-22T11:00:00Z",
+                    "latest_check_runs_count": 0,
+                    "app": { "id": 777 }
+                }]
+            }),
+        );
+        restarted.poll_repo("acme/cs").await.unwrap();
+        assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 0);
+        assert!(restarted.pr_failures.read().await.contains_key(&fail_key));
+
+        // Now user clicks Re-run on that suite -> updated_at bumps past created_at -> clears circuit breaker & re-runs!
+        *st.suite_json.lock().await = (
+            "\"cs-e4\"".into(),
+            serde_json::json!({
+                "check_suites": [{
+                    "id": 1001,
+                    "status": "queued",
+                    "conclusion": null,
+                    "created_at": "2026-12-22T11:00:00Z",
+                    "updated_at": "2026-12-22T11:02:00Z",
+                    "latest_check_runs_count": 0,
+                    "app": { "id": 777 }
+                }]
+            }),
+        );
+        restarted.poll_repo("acme/cs").await.unwrap();
+        assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 1);
+        assert_eq!(restarted.telemetry.read().await.manual_reruns_triggered, 1);
+        assert!(!restarted.pr_failures.read().await.contains_key(&fail_key));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_261_recheck_comments_security_etag_disable_and_new_commit_absorption() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/rc");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "rc-rerun",
+  steps: [step("ok", { command: ["echo", "rc-ok"], cache_policy: "disabled" })]
+});"#,
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                hermetic_git()
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha1 = String::from_utf8_lossy(
+            &hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        #[derive(Clone)]
+        struct RcState {
+            head_sha: Arc<Mutex<String>>,
+            pulls_etag: Arc<Mutex<String>>,
+            comments_etag: Arc<Mutex<String>>,
+            comments: Arc<Mutex<Vec<Value>>>,
+            comment_gets: Arc<Mutex<usize>>,
+        }
+        let st = RcState {
+            head_sha: Arc::new(Mutex::new(sha1.clone())),
+            pulls_etag: Arc::new(Mutex::new("\"pr-e1\"".into())),
+            comments_etag: Arc::new(Mutex::new("\"cm-e1\"".into())),
+            comments: Arc::new(Mutex::new(Vec::new())),
+            comment_gets: Arc::new(Mutex::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/rc/pulls",
+                get(|State(s): State<RcState>, headers: HeaderMap| async move {
+                    let cur = s.pulls_etag.lock().await.clone();
+                    if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                        == Some(cur.as_str())
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let sha = s.head_sha.lock().await.clone();
+                    let mut resp = Json(serde_json::json!([{
+                        "number": 9,
+                        "title": "RC test",
+                        "head": { "sha": sha, "ref": "feat/rc", "repo": { "full_name": "acme/rc" } },
+                        "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/rc" } },
+                        "user": { "login": "fike" },
+                        "author_association": "OWNER"
+                    }]))
+                    .into_response();
+                    resp.headers_mut().insert("etag", cur.parse().unwrap());
+                    resp
+                }),
+            )
+            .route(
+                "/repos/acme/rc/issues/{pr}/comments",
+                get(|State(s): State<RcState>, headers: HeaderMap| async move {
+                    *s.comment_gets.lock().await += 1;
+                    let cur = s.comments_etag.lock().await.clone();
+                    if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                        == Some(cur.as_str())
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    let body = s.comments.lock().await.clone();
+                    let mut resp = Json(body).into_response();
+                    resp.headers_mut().insert("etag", cur.parse().unwrap());
+                    resp
+                })
+                .post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({ "id": 1, "html_url": "https://github.com/acme/rc/pull/9#issuecomment-1" })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/rc/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/rc/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_path = dir.path().join("rc_state.json");
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let mk_poller = |enabled: bool| {
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: vec!["acme/rc".into()],
+                    token: Some("pat_rc".into()),
+                    app_auth: None,
+                    poll_interval_secs: 60,
+                    api_base_url: format!("http://{addr}"),
+                    git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                    mirrors_dir: dir.path().join("mirrors"),
+                    state_path: Some(state_path.clone()),
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                engine.clone(),
+            )
+            .with_recheck_comments(enabled)
+        };
+
+        let poller = mk_poller(true);
+        poller.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+
+        // Untrusted commenters, bots, code blocks, and quotes MUST be ignored.
+        *st.comments_etag.lock().await = "\"cm-e2\"".into();
+        *st.comments.lock().await = vec![
+            serde_json::json!({ "id": 10, "body": "/recheck", "author_association": "NONE", "user": { "login": "ext", "type": "User" } }),
+            serde_json::json!({ "id": 11, "body": "/recheck", "author_association": "FIRST_TIME_CONTRIBUTOR", "user": { "login": "newbie", "type": "User" } }),
+            serde_json::json!({ "id": 12, "body": "/recheck", "author_association": "CONTRIBUTOR", "user": { "login": "contrib", "type": "User" } }),
+            serde_json::json!({ "id": 13, "body": "/recheck", "author_association": "OWNER", "user": { "login": "bot[bot]", "type": "Bot" } }),
+            serde_json::json!({ "id": 14, "body": "/recheck", "author_association": "OWNER", "user": { "login": "appuser", "type": "User" }, "performed_via_github_app": { "id": 99 } }),
+            serde_json::json!({ "id": 15, "body": "```\n/recheck\n```\n> /sumex rerun", "author_association": "OWNER", "user": { "login": "fike", "type": "User" } }),
+        ];
+        poller.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+        assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 0);
+
+        // Next poll hits ETag 304 on comments too.
+        poller.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+
+        // Trusted COLLABORATOR posts /recheck -> triggers re-run.
+        *st.comments_etag.lock().await = "\"cm-e3\"".into();
+        st.comments.lock().await.push(serde_json::json!({
+            "id": 20,
+            "body": "/recheck",
+            "author_association": "COLLABORATOR",
+            "user": { "login": "alice", "type": "User" }
+        }));
+        poller.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 2);
+        assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 1);
+
+        // Restart with persisted state must NOT replay comment 20.
+        let restarted = mk_poller(true);
+        restarted.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 0);
+        assert_eq!(restarted.telemetry.read().await.manual_reruns_triggered, 0);
+
+        // Disabling recheck comments skips polling comments completely for already-seen PRs.
+        *st.comments_etag.lock().await = "\"cm-e4\"".into();
+        st.comments.lock().await.push(serde_json::json!({
+            "id": 25,
+            "body": "/sumex rerun",
+            "author_association": "OWNER",
+            "user": { "login": "fike", "type": "User" }
+        }));
+        let disabled = mk_poller(false);
+        let gets_before = *st.comment_gets.lock().await;
+        disabled.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(*st.comment_gets.lock().await, gets_before);
+        assert_eq!(disabled.telemetry.read().await.evaluated_prs.len(), 0);
+
+        // Pre-existing /recheck comment (id=25) posted before a new commit is absorbed during upsert_pr_evidence_comment.
+        std::fs::write(repo_dir.join("README.md"), "new commit\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-q", "-m", "second"]] {
+            assert!(
+                hermetic_git()
+                    .args(&args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let sha2 = String::from_utf8_lossy(
+            &hermetic_git()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        *st.head_sha.lock().await = sha2;
+        *st.pulls_etag.lock().await = "\"pr-e2\"".into();
+        restarted.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 1);
+        assert_eq!(restarted.telemetry.read().await.manual_reruns_triggered, 0);
+        assert_eq!(
+            restarted
+                .cursors
+                .read()
+                .await
+                .handled_recheck_comment_id
+                .get("acme/rc#9")
+                .copied(),
+            Some(25)
+        );
+        // Subsequent poll must NOT trigger a duplicate run from comment 25.
+        restarted.poll_repo("acme/rc").await.unwrap();
+        assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 1);
+        assert_eq!(restarted.telemetry.read().await.manual_reruns_triggered, 0);
         srv.abort();
     }
 }

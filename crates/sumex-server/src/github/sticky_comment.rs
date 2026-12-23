@@ -868,8 +868,20 @@ impl GitHubPoller {
             Ok(PaginatedFetch::Items {
                 items: comments, ..
             }) => {
+                let mut max_trusted_recheck_id = 0u64;
                 for c in comments {
-                    if is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
+                    if let Ok(parsed) =
+                        serde_json::from_value::<super::api::GhIssueComment>(c.clone())
+                        && super::actor::is_trusted_recheck_commenter(&parsed)
+                        && parsed
+                            .body
+                            .as_deref()
+                            .is_some_and(super::actor::parse_recheck_comment_command)
+                    {
+                        max_trusted_recheck_id = max_trusted_recheck_id.max(parsed.id);
+                    }
+                    if existing_comment.is_none()
+                        && is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
                         && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
                     {
                         let old_body = c
@@ -878,8 +890,15 @@ impl GitHubPoller {
                             .unwrap_or_default()
                             .to_string();
                         existing_comment = Some((cid, old_body));
-                        break;
                     }
+                }
+                if max_trusted_recheck_id > 0 {
+                    self.advance_handled_recheck_comment_id(
+                        repo,
+                        pr_number,
+                        max_trusted_recheck_id,
+                    )
+                    .await;
                 }
             }
             Ok(PaginatedFetch::NotFound | PaginatedFetch::NotModified) => {}
