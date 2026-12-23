@@ -144,6 +144,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--github-clone-url` | `SUMEX_GITHUB_CLONE_URL` | `https://github.com` | Git clone base URL or local fixture path override |
 | `--github-dry-run` | `SUMEX_GITHUB_DRY_RUN` | `false` | Log GitHub Commit Status updates without posting to GitHub |
 | `--github-per-step-checks` | `SUMEX_GITHUB_PER_STEP_CHECKS` | `true` | Publish granular `Sumex CI / <step>` Check Runs with console logs (`true` \| `false`) |
+| `--github-recheck-comments` | `SUMEX_GITHUB_RECHECK_COMMENTS` | `true` | Allow trusted PR maintainers (`OWNER`, `MEMBER`, `COLLABORATOR`) to trigger manual re-runs via `/recheck` or `/sumex rerun` comments (`true` \| `false`) |
 | `--github-details-base-url` | `SUMEX_GITHUB_DETAILS_BASE_URL` | `None` | Optional external base URL attached as `details_url` on GitHub Check Runs |
 | `--github-bot-actor` *(alias `--github-agent-actor`)* | `SUMEX_GITHUB_BOT_ACTORS` | `[]` | Repeatable or comma-separated GitHub logins or glob patterns treated as `AGENT` actors alongside `[bot]` and `type=Bot` |
 | `--eval-endpoint` | `SUMEX_EVAL_ENDPOINT` | `None` | OpenAI-compatible base URL (e.g. local vLLM/Ollama) for `evals` gates (no userinfo/`?`/`#`; requires `https://` for non-loopback hosts when `--eval-api-key` is set) |
@@ -217,7 +218,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/mcp` | `GET` | Yes | Server-Sent Events (SSE) endpoint discovery stream (`event: endpoint`, `data: /mcp`) |
 | `/audit/verify` | `GET` | Yes | Verifies integrity across the entire hash-chained `audit.jsonl` ledger |
 | `/queue` | `GET` | Yes | Merge queue state snapshot (`active`, `merged`, `rejected`; `active` items transition `PENDING` -> `SPECULATING` -> `PASSED_WAITING_HEAD` before cascading promotion to `MERGED` and optional auto-merge after combined `PolicyEngine` re-evaluation) |
-| `/github/status` | `GET` | Yes | Outbound poller telemetry (`auth_mode`, ETag `304` hits, PR/branch/tag counters) |
+| `/github/status` | `GET` | Yes | Outbound poller telemetry (`auth_mode`, ETag `304` hits, `manual_reruns_triggered`, PR/branch/tag counters) |
 | `/scheduler/status` | `GET` | Yes | Cron/interval scheduler telemetry (`total_ticks`, `triggered_runs`, `recent_runs`) |
 | `/cluster/status` | `GET` | Yes | Distributed worker & Pool A queue telemetry (`queued_steps` used by KEDA `ScaledObject`, `total_workers`, `total_slots`, `effective_slots`, `in_flight_slots`, and per-worker `pressure` snapshots) |
 | `/metrics` | `GET` | Yes | Prometheus `0.0.4` text exposition (`text/plain; version=0.0.4; charset=utf-8`) covering run/cache/step/token/vCPU/latency/compression/convergence metrics (counters seeded monotonically from SQLite on startup, including `sumex_steps_executed_total` and OTel `sumex.steps_executed_total`), persistent SQLite FinOps gauges (`sumex_finops_steps_total`, `sumex_finops_github_prs_distinct{repo}`, `sumex_finops_github_pr_runs{repo,state}`, `sumex_finops_runs_by_trigger{trigger,state}` — no unbounded `pr_number` label), Pool A/step queue gauges & `sumex_queue_wait_ms`, worker pressure (`sumex_worker_effective_slots`, `sumex_worker_psi_{cpu,io}_some10`, `sumex_worker_mem_available_bytes`, `sumex_worker_disk_used_ratio`, `sumex_worker_cargo_target_bytes`), Pool B health (`sumex_pool_b_claims_in_flight`, `sumex_pool_b_claim_ready_ms`, `sumex_pool_b_lease_reuses_total`, `sumex_pool_b_compile_cache_seed_total{outcome}`, `sumex_pool_b_compile_cache_seed_ms`, `sumex_pool_b_claim_errors_total`, `sumex_pool_b_circuit_breaker_open`), and `sumex_runner_errors_total` *(also mirrored to OTLP when `--otlp-endpoint` is set)* |
@@ -225,6 +226,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/runs/{run_id}` | `GET` | Yes | Persisted run verdict, step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, `provenance_cas_hash`, and optional `provenance_bundle_cas_hash` JSON |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events (`step_queued`, `step_started`, `step_finished`, `diagnostics_ready`, `policy_evaluated`, `run_completed` with optional `provenance_bundle_cas_hash`, `log_chunk`) |
 | `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`), `--gc-min-blob-age-secs` (`300 s`), and `--gc-runs-max-age-secs` (`2592000 s`) |
+| `/admin/github/rerun` | `POST` | Yes | Clears circuit-breaker/seen state and queues an immediate manual PR re-run for `{ "repo": "owner/repo", "pr_number": 42, "head_sha"?: "<sha>" }` (`202 Accepted`, `400` invalid input, `404` unmonitored repo, `503` poller disabled) |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
 

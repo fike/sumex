@@ -56,7 +56,24 @@ Once polling starts, Sumex maps repository events directly to pipeline stages in
 | **Release Tag (`v*`)** | `release` | Runs hermetic release packaging and attestation steps |
 | **Pipeline `schedule`** | `scheduled` | Triggered periodically by the background cron/interval scheduler |
 
-Inspect poller telemetry and ETag `304` hit counts via `GET /github/status`. For example, Sumex runs `post_merge` in production on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
+Inspect poller telemetry and ETag `304` hit counts (including `manual_reruns_triggered`) via `GET /github/status`. For example, Sumex runs `post_merge` in production on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
+
+### Re-running CI Manually (Zero Webhooks)
+
+When a PR run finishes or trips the `RUNNER_ERROR` circuit breaker (`3/3` attempts exhausted), you can trigger a fresh run on the same commit without pushing a new commit or enabling inbound webhooks:
+
+1. **GitHub UI Re-run button:** When authenticated as a GitHub App (`--github-app-id`), Sumex polls `GET /repos/{repo}/commits/{sha}/check-suites?app_id={app_id}` with conditional `If-None-Match` ETags for already-evaluated or circuit-broken open PRs. Clicking **Re-run** transitions the Check Suite back to `queued` with a newer `updated_at`, clearing circuit-breaker/seen state once and persisting the handled timestamp in `github_poller_state.json`.
+2. **PR comment command (`/recheck` or `/sumex rerun`):** Enabled by default (`--github-recheck-comments=true`, disable with `--github-recheck-comments=false`). Only trusted human maintainers (`OWNER`, `MEMBER`, or `COLLABORATOR`, excluding bots and GitHub Apps) can trigger a re-run; commands inside blockquotes, fenced code blocks, or Sumex's own evidence comment are ignored, and handled comment IDs are persisted so restarts never replay them.
+3. **Authenticated Admin API (`POST /admin/github/rerun`):** Operators can force a re-run immediately with Bearer auth:
+
+   ```bash
+   curl -sS -X POST http://127.0.0.1:8080/admin/github/rerun \
+     -H "Authorization: Bearer $SUMEX_AUTH_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"repo":"owner/repo","pr_number":42}'
+   ```
+
+   An optional `"head_sha"` field restricts the trigger to a specific commit so stale requests cannot re-run a newer push.
 
 ### GitHub Branch Rulesets & Human Review Workflow
 
@@ -138,4 +155,5 @@ sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
 | **`Sumex Policy` stops with `action_required`** | Diff touched `.sumex/` from a bot/MCP actor, dropped test assertions, hit `blast_radius_score >= 0.5`, or skipped tests under `--require-tests-on-src-change` | Review the PR diff and `Sumex Policy` check output; restore assertions or review and push as a human maintainer |
 | **`Sumex Policy` fails with `BLOCK` immediately** | Staged diff or `extra_files` matched a credential pattern (API token, cloud key, PEM header) or contained a `GIT binary patch` | Remove the secret or binary hunk before resubmitting; use `SUMEX_SECRET_*` only for runtime output scrubbing, never inside patches |
 | **No GitHub Check Runs appear after opening a PR** | Poller interval hasn't fired, `--github-app-private-key` lacks permissions, or App lacks `Checks` / `Pull requests` write scope | Inspect `GET /github/status`, confirm GitHub App permissions and key file readability (`0600`), or adjust `--github-poll-secs` |
+| **Circuit breaker opened (`3/3` retries exhausted) on a PR commit** | Repeated `RUNNER_ERROR` failures or a step timeout opened the per-SHA circuit breaker | Fix the underlying runner/timeout issue, then click **Re-run** in GitHub Checks (GitHub App mode), comment `/recheck` as `OWNER`/`MEMBER`/`COLLABORATOR`, call `POST /admin/github/rerun`, or push a new commit |
 | **MCP client receives `401 Unauthorized`** | `--auth-token` (`SUMEX_AUTH_TOKEN`) is enabled on `sumex-server`, but client omits `Authorization: Bearer ...` | Add the Bearer header to your MCP client configuration and verify connectivity with `GET /healthz` |
