@@ -1902,7 +1902,12 @@ impl GitHubPoller {
 
                 // Build rich Markdown evidence (review synthesis + table + collapsible raw logs pulled from CAS)
                 let evidence_md = self
-                    .build_evidence_markdown_with_review(&res, pr.number, semantic_diff.as_ref())
+                    .build_evidence_markdown_with_review_and_logs(
+                        &res,
+                        pr.number,
+                        semantic_diff.as_ref(),
+                        &step_checks_outcome.step_logs,
+                    )
                     .await;
 
                 // Post/update a single PR evidence comment on GitHub (zero public URL required on the runner host!)
@@ -2196,7 +2201,12 @@ impl GitHubPoller {
         };
 
         let evidence_md = self
-            .build_ref_evidence_markdown(&res, &format!("Branch `{branch}`"))
+            .build_ref_evidence_markdown_with_review_and_logs(
+                &res,
+                &format!("Branch `{branch}`"),
+                None,
+                &step_checks_outcome.step_logs,
+            )
             .await;
         let check_res = self
             .complete_res_check_run(
@@ -2277,7 +2287,8 @@ impl GitHubPoller {
             )
             .await?;
 
-        if !repo_commit_has_release_stage(&mirror_path, sha).await {
+        if !repo_commit_has_release_stage(&mirror_path, sha, &self.engine.dsl_eval_semaphore).await
+        {
             info!(repo = %repo, tag = %tag, "skipping tag without release-stage steps in .sumex/pipeline.ts");
             return Ok(());
         }
@@ -2375,7 +2386,12 @@ impl GitHubPoller {
         };
 
         let evidence_md = self
-            .build_ref_evidence_markdown(&res, &format!("Tag `{tag}`"))
+            .build_ref_evidence_markdown_with_review_and_logs(
+                &res,
+                &format!("Tag `{tag}`"),
+                None,
+                &step_checks_outcome.step_logs,
+            )
             .await;
         let check_res = self
             .complete_res_check_run(

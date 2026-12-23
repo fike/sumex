@@ -1846,4 +1846,50 @@ public record Pair(int a, int b) {
         assert_eq!(java_sym.start_line, 3);
         assert_eq!(java_sym.end_line, 7);
     }
+
+    #[test]
+    fn wave_c2_ts_describe_excluded_from_test_fn_but_skip_remains_suppression() {
+        let split_describes = r#"
+describe("a", () => {
+  it("one", () => {
+    expect(1).toBe(2);
+  });
+});
+describe("b", () => {
+  it("two", () => {
+    expect(3).toBe(4);
+  });
+});
+"#;
+        let merged_describe = r#"
+describe("all", () => {
+  it("one", () => {
+    expect(1).toBe(2);
+  });
+  it("two", () => {
+    expect(3).toBe(4);
+  });
+});
+"#;
+        let c1 = count_test_integrity(AstLanguage::TypeScript, split_describes).unwrap();
+        let c2 = count_test_integrity(AstLanguage::TypeScript, merged_describe).unwrap();
+        assert_eq!(c1.test_fns, 2);
+        assert_eq!(c2.test_fns, 2);
+        assert_eq!(c1.assertions, 2);
+        assert_eq!(c2.assertions, 2);
+
+        let modifiers = r#"
+describe.only("suite", () => {
+  test.only("t1", () => { expect(a).toBe(1); });
+});
+describe.each([1])("param", () => {
+  it.each([1])("t2", () => { expect(b).toBe(2); });
+});
+describe.skip("skipped", () => {});
+describe.todo("later");
+"#;
+        let cm = count_test_integrity(AstLanguage::TypeScript, modifiers).unwrap();
+        assert_eq!(cm.test_fns, 2, "{cm:?}");
+        assert_eq!(cm.suppressions, 2, "{cm:?}");
+    }
 }

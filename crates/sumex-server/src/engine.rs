@@ -37,7 +37,7 @@ pub use types::{
 };
 
 use crate::metrics::MetricsRegistry;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use opentelemetry::metrics::Histogram;
 use pipeline_io::{redact_bytes_dual, redact_str_dual};
 use session_cache::{SESSION_ATTEMPTS_TTL_MS, SessionAttemptsCache};
@@ -80,12 +80,18 @@ pub struct SumexEngine {
     pub(in crate::engine) session_attempts: Mutex<SessionAttemptsCache>,
     pub(in crate::engine) events:
         std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
-    pub(in crate::engine) dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
     pub(in crate::engine) active_run_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(in crate::engine) metrics_finops_cache:
+        tokio::sync::Mutex<Option<(std::time::Instant, sumex_core::FinOpsSummary)>>,
     pub(in crate::engine) http_security: HttpSecurityConfig,
     pub(in crate::engine) patch_to_feedback_hist: Histogram<f64>,
     pub(in crate::engine) compression_ratio_hist: Histogram<f64>,
     pub(in crate::engine) convergence_loops_hist: Histogram<f64>,
+}
+
+pub(in crate::engine) fn cache_entry_is_fresh(elapsed: Duration, ttl: Duration) -> bool {
+    elapsed < ttl
 }
 
 impl SumexEngine {
@@ -146,6 +152,7 @@ impl SumexEngine {
             active_run_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_MAX_CONCURRENT_RUNS,
             )),
+            metrics_finops_cache: tokio::sync::Mutex::new(None),
             http_security: HttpSecurityConfig::default(),
             patch_to_feedback_hist,
             compression_ratio_hist,
@@ -424,10 +431,48 @@ impl SumexEngine {
         }))
     }
 
+    pub(in crate::engine) const METRICS_FINOPS_CACHE_TTL: std::time::Duration =
+        std::time::Duration::from_secs(15);
+
     pub async fn seed_metrics_from_cas(&self) -> Result<()> {
         let finops = self.cas.finops_summary(None, None).await?;
         self.metrics.seed_from_finops(&finops);
+        *self.metrics_finops_cache.lock().await = Some((std::time::Instant::now(), finops));
         Ok(())
+    }
+
+    pub async fn invalidate_metrics_finops_cache(&self) {
+        *self.metrics_finops_cache.lock().await = None;
+    }
+
+    pub(in crate::engine) async fn cached_metrics_finops_summary(
+        &self,
+        ttl: std::time::Duration,
+    ) -> Result<sumex_core::FinOpsSummary> {
+        let mut cache = self.metrics_finops_cache.lock().await;
+        if let Some((fetched_at, ref summary)) = *cache
+            && cache_entry_is_fresh(fetched_at.elapsed(), ttl)
+        {
+            return Ok(summary.clone());
+        }
+        let fresh = self.cas.finops_summary(None, None).await?;
+        *cache = Some((std::time::Instant::now(), fresh.clone()));
+        Ok(fresh)
+    }
+
+    pub async fn evaluate_pipeline_ts_offloaded(
+        &self,
+        ts_source: String,
+    ) -> Result<sumex_core::DagSpec> {
+        let _dsl_permit = self
+            .dsl_eval_semaphore
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("DSL evaluation semaphore closed"))?;
+        tokio::task::spawn_blocking(move || sumex_dsl::evaluate_pipeline_ts(&ts_source))
+            .await
+            .context("DSL evaluation task panicked")?
+            .context("failed to evaluate .sumex/pipeline.ts")
     }
 
     pub async fn finops_summary(
@@ -439,7 +484,9 @@ impl SumexEngine {
     }
 
     pub async fn render_prometheus_metrics(&self) -> Result<String> {
-        let finops = self.cas.finops_summary(None, None).await?;
+        let finops = self
+            .cached_metrics_finops_summary(Self::METRICS_FINOPS_CACHE_TTL)
+            .await?;
         let runtime = crate::metrics::RuntimeMetricsSnapshot {
             cluster: self.worker_registry.as_ref().map(|r| r.snapshot()),
             step_queue: Some(self.step_queue.snapshot()),
@@ -4843,6 +4890,232 @@ export default definePipeline({
                 .as_ref()
                 .unwrap()
                 .contains(&dyn_secret)
+        );
+    }
+
+    #[tokio::test]
+    async fn wave_c2_metrics_finops_cache_and_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.log")).unwrap();
+        let engine = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let initial = engine
+            .cached_metrics_finops_summary(std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(initial.total_runs, 0);
+
+        cas.upsert_run(&StoredRun {
+            run_id: "r1".into(),
+            repo_id: "org/app".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:t".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 10,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Within TTL, cached snapshot is returned without re-querying SQLite.
+        let cached = engine
+            .cached_metrics_finops_summary(std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(cached.total_runs, 0);
+
+        // Explicit invalidation forces an immediate refresh.
+        engine.invalidate_metrics_finops_cache().await;
+        let refreshed = engine
+            .cached_metrics_finops_summary(std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(refreshed.total_runs, 1);
+
+        // Expired TTL also triggers a refresh.
+        cas.upsert_run(&StoredRun {
+            run_id: "r2".into(),
+            repo_id: "org/app".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:t".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 12,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let expired = engine
+            .cached_metrics_finops_summary(std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(expired.total_runs, 2);
+
+        // seed_metrics_from_cas primes cache as well.
+        engine.seed_metrics_from_cas().await.unwrap();
+        assert!(engine.metrics_finops_cache.lock().await.is_some());
+
+        // Exact TTL boundary is stale (strict `<`).
+        assert!(cache_entry_is_fresh(
+            Duration::from_secs(14),
+            Duration::from_secs(15)
+        ));
+        assert!(!cache_entry_is_fresh(
+            Duration::from_secs(15),
+            Duration::from_secs(15)
+        ));
+    }
+
+    #[tokio::test]
+    async fn wave_c2_incremental_wave_refresh_and_offloaded_dsl() {
+        assert!(!LocalIsolatedRunner.isolates_workspace());
+        assert!(
+            !LocalIsolatedRunner::with_extra_env(std::collections::BTreeMap::new())
+                .isolates_workspace()
+        );
+        assert!(sumex_runner::OverlayIsolatedRunner.isolates_workspace());
+        assert!(runner::step_mutated_in_place(false, false));
+        assert!(!runner::step_mutated_in_place(true, false));
+        assert!(!runner::step_mutated_in_place(false, true));
+        assert!(!runner::step_mutated_in_place(true, true));
+        assert_eq!(
+            runner::classify_wave_index_action(true, &[]),
+            runner::WaveIndexAction::FullScan
+        );
+        assert_eq!(
+            runner::classify_wave_index_action(true, &["a.txt".into()]),
+            runner::WaveIndexAction::FullScan
+        );
+        assert_eq!(
+            runner::classify_wave_index_action(false, &["a.txt".into()]),
+            runner::WaveIndexAction::IncrementalRefresh
+        );
+        assert_eq!(
+            runner::classify_wave_index_action(false, &[]),
+            runner::WaveIndexAction::Reuse
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "two-wave",
+  steps: [
+    step("gen", {
+      command: ["sh", "-c", "printf v2 > out.txt"],
+      outputs: ["out.txt"],
+      cache_policy: "disabled"
+    }),
+    step("noop", {
+      depends_on: ["gen"],
+      command: ["true"],
+      cache_policy: "disabled"
+    }),
+    step("check", {
+      depends_on: ["noop"],
+      command: ["grep", "-q", "v2", "out.txt"],
+      inputs: ["out.txt"],
+      cache_policy: "disabled"
+    })
+  ]
+});"#;
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), pipeline).unwrap();
+        std::fs::write(repo_dir.join("out.txt"), "v1\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.log")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::OverlayIsolatedRunner),
+            Some(dir.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+
+        let dag = engine
+            .evaluate_pipeline_ts_offloaded(pipeline.to_string())
+            .await
+            .unwrap();
+        assert_eq!(dag.steps.len(), 3);
+
+        // Prime cache with 0 runs before executing so we verify post-upsert invalidation.
+        let prom_before = engine.render_prometheus_metrics().await.unwrap();
+        assert!(
+            prom_before.contains("sumex_finops_runs_total 0"),
+            "{prom_before}"
+        );
+
+        let res = engine
+            .execute_patch_with_options(
+                PatchSubmission {
+                    repo_id: "repo".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![],
+                    actor: AuditActor {
+                        kind: "HUMAN".into(),
+                        identity: "dev".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    speculative_queue: false,
+                    target_steps: vec![],
+                    stages: vec![],
+                    preapplied_diff: false,
+                },
+                TrustedExecutionOptions {
+                    trusted_pipeline_ts: Some(pipeline.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.state, "PASSED");
+        assert_eq!(res.steps.len(), 3);
+        let prom = engine.render_prometheus_metrics().await.unwrap();
+        assert!(prom.contains("sumex_finops_runs_total 1"), "{prom}");
+        assert!(
+            prom.contains("sumex_runs_total{state=\"PASSED\"} 1"),
+            "{prom}"
         );
     }
 }

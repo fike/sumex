@@ -356,7 +356,7 @@ pub(super) fn parse_cargo_json(
         let file = primary_span
             .and_then(|s| s.get("file_name"))
             .and_then(|v| v.as_str())
-            .map(String::from);
+            .and_then(|f| normalize_workspace_rel_path(f, workspace_root));
         let line_num = primary_span
             .and_then(|s| s.get("line_start"))
             .and_then(|v| v.as_u64())
@@ -437,7 +437,7 @@ pub(super) fn parse_rustc_text(
         let (file, line, col) =
             if let Some(lcap) = LOC_RE.captures(tail.get(..search_end).unwrap_or(tail)) {
                 (
-                    Some(lcap[1].to_string()),
+                    normalize_workspace_rel_path(&lcap[1], workspace_root),
                     lcap[2].parse().ok(),
                     lcap[3].parse().ok(),
                 )

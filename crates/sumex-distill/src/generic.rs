@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::extract_snippet;
+use super::snippet::{extract_snippet, normalize_workspace_rel_path};
 use regex::Regex;
 use std::path::Path;
 
@@ -14,7 +14,7 @@ pub(super) fn parse_generic(text: &str, workspace_root: Option<&Path>) -> Vec<Di
     });
     let mut diags = Vec::new();
     for cap in GENERIC_RE.captures_iter(text) {
-        let file = Some(cap[1].to_string());
+        let file = normalize_workspace_rel_path(&cap[1], workspace_root);
         let line: Option<usize> = cap[2].parse().ok();
         let col: Option<usize> = cap.get(3).and_then(|m| m.as_str().parse().ok());
         let ast_context = extract_snippet(workspace_root, file.as_deref(), line);

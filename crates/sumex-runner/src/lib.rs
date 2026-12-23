@@ -183,6 +183,12 @@ pub trait SandboxRunner: Send + Sync {
         self.execute_step(workspace_root, step).await
     }
 
+    /// Returns `true` when step execution runs inside an isolated copy/overlay/remote workspace
+    /// and only writes declared `step.outputs` back into `workspace_root`.
+    fn isolates_workspace(&self) -> bool {
+        true
+    }
+
     /// Releases runner-owned persistent state (such as active Cargo target seed overlays)
     /// anchored under `slot_dir` before GC removes `slot_dir`. Returns `false` if active mount
     /// teardown failed and the caller must skip removing `slot_dir`.

@@ -102,13 +102,23 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/dir":
             body = data_dir.encode()
-        else:
+        elif self.path == "/redis-state":
             body = open(state_file, "rb").read()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
     def do_POST(self):
+        if self.path != "/redis-state":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         n = int(self.headers.get("Content-Length", "0"))
         data = self.rfile.read(n)
         with open(state_file, "wb") as f:
@@ -160,15 +170,17 @@ except urllib.error.HTTPError as e:
     assert e.code == 503, f"expected 503, got {e.code}"
 
 # 5. CoW redis snapshot starts at migrated-v1 and mutates isolated clone only.
-with urllib.request.urlopen(f"{redis_url}/state", timeout=2) as r:
-    assert r.read().decode() == "migrated-v1"
+with urllib.request.urlopen(f"{redis_url}/redis-state", timeout=2) as r:
+    body = r.read().decode()
+    assert body == "migrated-v1", f"unexpected initial state: {body!r}"
 with urllib.request.urlopen(f"{redis_url}/dir", timeout=2) as r:
     clone_dir = r.read().decode()
-mut_req = urllib.request.Request(f"{redis_url}/state", data=b"mutated-v2", method="POST")
+mut_req = urllib.request.Request(f"{redis_url}/redis-state", data=b"mutated-v2", method="POST")
 with urllib.request.urlopen(mut_req, timeout=2) as r:
     assert r.status == 200
-with urllib.request.urlopen(f"{redis_url}/state", timeout=2) as r:
-    assert r.read().decode() == "mutated-v2"
+with urllib.request.urlopen(f"{redis_url}/redis-state", timeout=2) as r:
+    body = r.read().decode()
+    assert body == "mutated-v2", f"unexpected mutated state: {body!r}"
 
 print(json.dumps({
     "mock_port": int(os.environ["SUMEX_SVC_PAYMENTS_PORT"]),
@@ -199,7 +211,7 @@ export default definePipeline({{
           name: "cache",
           kind: "redis",
           snapshot_dir: "fixtures/redis",
-          readiness_path: "/state",
+          readiness_path: "/redis-state",
           command: ["{py}", "fake_redis.py", "{{port}}", "{{data_dir}}"],
         }},
       ],
@@ -324,6 +336,11 @@ s.sendall(str(port).encode())
 s.close()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path != "/slow-db-ready":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.end_headers()
@@ -351,7 +368,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             ],
             config_path: None,
             snapshot_dir: None,
-            readiness_path: Some("/".into()),
+            readiness_path: Some("/slow-db-ready".into()),
             startup_timeout_ms: 5_000,
             env: BTreeMap::new(),
             session_isolation: false,
@@ -521,6 +538,11 @@ data_dir = sys.argv[2]
 ver = open(os.path.join(data_dir, "PG_VERSION"), "rb").read()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path != "/pg-ver":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Length", str(len(ver)))
         self.end_headers()
@@ -533,7 +555,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         vec![
             python_bin(),
             "-c".into(),
-            "import json, os, urllib.request; port = os.environ['PGPORT']; ver = urllib.request.urlopen(f'http://127.0.0.1:{port}/').read().decode(); m = json.loads(os.environ['SUMEX_SVC_DB_PVC_MANIFEST']); print(json.dumps({'ver': ver, 'kind': m['kind'], 'snap': m['spec']['dataSource']['name']}))".into(),
+            "import json, os, urllib.request; port = os.environ['PGPORT']; ver = urllib.request.urlopen(f'http://127.0.0.1:{port}/pg-ver').read().decode(); m = json.loads(os.environ['SUMEX_SVC_DB_PVC_MANIFEST']); print(json.dumps({'ver': ver, 'kind': m['kind'], 'snap': m['spec']['dataSource']['name']}))".into(),
         ],
         5_000,
         vec![ServiceSpec {
@@ -548,7 +570,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             ],
             config_path: None,
             snapshot_dir: Some("fixtures/pg".into()),
-            readiness_path: Some("/".into()),
+            readiness_path: Some("/pg-ver".into()),
             startup_timeout_ms: 5_000,
             env: BTreeMap::new(),
             session_isolation: false,
@@ -601,6 +623,11 @@ except PermissionError:
     pass
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path != "/confined":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Length", "8")
         self.end_headers()
@@ -613,7 +640,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         vec![
             python_bin(),
             "-c".into(),
-            "import os, urllib.request; port = os.environ['SUMEX_SVC_DB_PORT']; print(urllib.request.urlopen(f'http://127.0.0.1:{port}/').read().decode())".into(),
+            "import os, urllib.request; port = os.environ['SUMEX_SVC_DB_PORT']; print(urllib.request.urlopen(f'http://127.0.0.1:{port}/confined').read().decode())".into(),
         ],
         5_000,
         vec![ServiceSpec {
@@ -628,7 +655,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             ],
             config_path: None,
             snapshot_dir: None,
-            readiness_path: Some("/".into()),
+            readiness_path: Some("/confined".into()),
             startup_timeout_ms: 5_000,
             env: BTreeMap::new(),
             session_isolation: false,

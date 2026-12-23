@@ -10,7 +10,7 @@ use rquickjs::{Coerced, Context, Exception, Runtime};
 use std::path::Path;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use sumex_core::DagSpec;
@@ -400,6 +400,7 @@ const __SUMEX_SDK__ = Object.freeze({
 pub const MAX_PIPELINE_TS_BYTES: usize = 256 * 1024;
 const SANDBOX_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const SANDBOX_STACK_SIZE_BYTES: usize = 512 * 1024;
+const SANDBOX_MAX_INTERRUPT_TICKS: u64 = 4_000;
 
 /// Transpiles `.sumex/pipeline.ts` in memory via `oxc` (zero external Node/Bun/Deno)
 /// and evaluates it inside an isolated, deterministic `rquickjs` sandbox.
@@ -760,29 +761,76 @@ fn is_timed_out(elapsed: Duration, timeout: Duration) -> bool {
     elapsed >= timeout
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptReason {
+    None,
+    WallTimeout,
+    FuelExhausted,
+}
+
+fn check_sandbox_interrupt(
+    elapsed: Duration,
+    timeout: Duration,
+    ticks: u64,
+    max_ticks: u64,
+) -> InterruptReason {
+    if ticks >= max_ticks {
+        InterruptReason::FuelExhausted
+    } else if is_timed_out(elapsed, timeout) {
+        InterruptReason::WallTimeout
+    } else {
+        InterruptReason::None
+    }
+}
+
 fn eval_in_sandbox(script: &str, timeout: Duration) -> Result<String, DslError> {
+    eval_in_sandbox_with_limits(script, timeout, SANDBOX_MAX_INTERRUPT_TICKS)
+}
+
+fn eval_in_sandbox_with_limits(
+    script: &str,
+    timeout: Duration,
+    max_ticks: u64,
+) -> Result<String, DslError> {
     let runtime = Runtime::new().map_err(|e| DslError::SandboxError(e.to_string()))?;
     runtime.set_memory_limit(SANDBOX_MEMORY_LIMIT_BYTES);
     runtime.set_max_stack_size(SANDBOX_STACK_SIZE_BYTES);
 
+    let ctx = Context::full(&runtime).map_err(|e| DslError::SandboxError(e.to_string()))?;
+
     let start = Instant::now();
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let timed_out_clone = timed_out.clone();
+    let ticks = Arc::new(AtomicU64::new(0));
+    let reason = Arc::new(AtomicU8::new(0));
+    let ticks_clone = Arc::clone(&ticks);
+    let reason_clone = Arc::clone(&reason);
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        if is_timed_out(start.elapsed(), timeout) {
-            timed_out_clone.store(true, Ordering::Relaxed);
+        let tick = ticks_clone
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let code = match check_sandbox_interrupt(start.elapsed(), timeout, tick, max_ticks) {
+            InterruptReason::None => 0u8,
+            InterruptReason::WallTimeout => 1u8,
+            InterruptReason::FuelExhausted => 2u8,
+        };
+        if code != 0 {
+            let _ = reason_clone.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
             true
         } else {
             false
         }
     })));
 
-    let ctx = Context::full(&runtime).map_err(|e| DslError::SandboxError(e.to_string()))?;
     let result: Result<String, DslError> = ctx.with(|ctx| {
         ctx.eval::<String, _>(script).map_err(|e| {
-            if timed_out.load(Ordering::Relaxed) {
+            let stop_reason = reason.load(Ordering::Relaxed);
+            if stop_reason == 1 {
                 let _ = ctx.catch();
                 DslError::SandboxError(format!("execution timed out after {:?}", timeout))
+            } else if stop_reason == 2 {
+                let _ = ctx.catch();
+                DslError::SandboxError(format!(
+                    "execution interrupted: fuel cap exceeded ({max_ticks} ticks)"
+                ))
             } else if matches!(e, rquickjs::Error::Exception) {
                 DslError::SandboxError(format_quickjs_exception(&ctx))
             } else {
@@ -1677,5 +1725,75 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
                 "expected SandboxError for services={invalid_services_expr}"
             );
         }
+    }
+
+    #[test]
+    fn wave_c2_sandbox_fuel_cap_and_post_context_timer() {
+        assert_eq!(
+            check_sandbox_interrupt(Duration::from_millis(10), Duration::from_millis(200), 9, 10),
+            InterruptReason::None
+        );
+        assert_eq!(
+            check_sandbox_interrupt(
+                Duration::from_millis(10),
+                Duration::from_millis(200),
+                10,
+                10
+            ),
+            InterruptReason::FuelExhausted
+        );
+        assert_eq!(
+            check_sandbox_interrupt(
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                1,
+                10
+            ),
+            InterruptReason::WallTimeout
+        );
+        assert_eq!(
+            check_sandbox_interrupt(
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                10,
+                10
+            ),
+            InterruptReason::FuelExhausted
+        );
+
+        let fuel_err = eval_in_sandbox_with_limits(
+            "let s = 0; for (let i = 0; i < 5000000; i++) { s += i; } String(s)",
+            Duration::from_secs(5),
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            fuel_err.to_string().contains("fuel cap exceeded (2 ticks)"),
+            "{fuel_err}"
+        );
+
+        let time_err = eval_in_sandbox_with_limits(
+            "let s = 0; for (let i = 0; i < 20000000; i++) { s += i; } String(s)",
+            Duration::from_millis(1),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(time_err.to_string().contains("timed out"), "{time_err}");
+
+        let ok_ts = r#"
+            import { definePipeline, step, parallel } from "@sumex/sdk";
+            export default definePipeline({
+                name: "multi-step",
+                steps: [
+                    step("fmt", { command: ["cargo", "fmt", "--check"] }),
+                    ...parallel([
+                        step("clippy", { depends_on: ["fmt"], command: ["cargo", "clippy"] }),
+                        step("test", { depends_on: ["fmt"], command: ["cargo", "test"] }),
+                    ]),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(ok_ts).expect("realistic pipeline should pass");
+        assert_eq!(dag.steps.len(), 3);
     }
 }

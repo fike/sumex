@@ -167,6 +167,10 @@ impl SandboxRunner for LocalIsolatedRunner {
         "local_isolated"
     }
 
+    fn isolates_workspace(&self) -> bool {
+        false
+    }
+
     async fn execute_step(
         &self,
         workspace_root: &Path,
@@ -203,6 +207,10 @@ impl SandboxRunner for LocalIsolatedRunner {
 impl SandboxRunner for EnvLocalRunner {
     fn backend_name(&self) -> &'static str {
         "local_isolated"
+    }
+
+    fn isolates_workspace(&self) -> bool {
+        false
     }
 
     async fn execute_step(
@@ -532,5 +540,13 @@ mod tests {
             .insert(slot_key, m_overlay);
         assert!(overlay.release_cargo_target_slot(slot_dir.path()));
         assert!(overlay.seed_overlays.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wave_c2_isolates_workspace_distinguishes_local_vs_overlay() {
+        assert!(!LocalIsolatedRunner.isolates_workspace());
+        assert!(!LocalIsolatedRunner::with_extra_env(BTreeMap::new()).isolates_workspace());
+        assert!(OverlayIsolatedRunner.isolates_workspace());
+        assert!(OverlayIsolatedRunner::with_extra_env(BTreeMap::new()).isolates_workspace());
     }
 }

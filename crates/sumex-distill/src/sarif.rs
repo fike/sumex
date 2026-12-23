@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::ansi::strip_ansi;
-use super::snippet::{cap_diagnostic_fields, cap_utf8_bytes, extract_snippet};
+use super::snippet::{SnippetCache, cap_diagnostic_fields, cap_utf8_bytes};
 use super::{AstContext, DistilledDiagnostic, MAX_DIAG_MESSAGE_BYTES};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub(super) const MAX_SARIF_RENDERED_MESSAGE_BYTES: usize = MAX_DIAG_MESSAGE_BYTES;
@@ -83,6 +83,14 @@ pub(super) fn parse_sarif_json_in_workspace(
     raw: &str,
     workspace_root: Option<&Path>,
 ) -> Option<Vec<DistilledDiagnostic>> {
+    parse_sarif_json_in_workspace_limited(raw, workspace_root, None)
+}
+
+pub(super) fn parse_sarif_json_in_workspace_limited(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    max_enrich: Option<usize>,
+) -> Option<Vec<DistilledDiagnostic>> {
     let root = extract_sarif_value(raw)?;
     let runs = root.get("runs")?.as_array()?;
     let mut diags = Vec::new();
@@ -98,6 +106,7 @@ pub(super) fn parse_sarif_json_in_workspace(
             .and_then(|v| v.as_array())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let rule_index = SarifRuleIndex::new(driver_rules, extensions);
         let global_msgs = run.pointer("/tool/driver/globalMessageStrings");
         let taxonomies = run
             .get("taxonomies")
@@ -119,7 +128,7 @@ pub(super) fn parse_sarif_json_in_workspace(
                 continue;
             }
 
-            let rule = resolve_sarif_rule(result, driver_rules, extensions);
+            let rule = rule_index.resolve(result);
             let code = result
                 .get("ruleId")
                 .and_then(|v| v.as_str())
@@ -132,24 +141,11 @@ pub(super) fn parse_sarif_json_in_workspace(
             let severity = map_sarif_severity(result, rule, kind);
             let message = extract_sarif_message(result, rule, global_msgs, code.as_deref());
             let loc = extract_sarif_location(result, &uri_bases, workspace_root);
-            let ws_ctx = extract_snippet(workspace_root, loc.file.as_deref(), loc.line);
-            let enclosing = loc
-                .symbol_signature
-                .clone()
-                .or_else(|| ws_ctx.as_ref().and_then(|c| c.enclosing_symbol.clone()));
-            let ast_context = if let Some(snip) = loc.snippet {
-                Some(AstContext {
-                    enclosing_symbol: enclosing.clone(),
-                    snippet: snip,
-                })
-            } else {
-                ws_ctx.map(|mut ctx| {
-                    if ctx.enclosing_symbol.is_none() {
-                        ctx.enclosing_symbol = enclosing.clone();
-                    }
-                    ctx
-                })
-            };
+            let enclosing = loc.symbol_signature.clone();
+            let ast_context = loc.snippet.map(|snip| AstContext {
+                enclosing_symbol: enclosing.clone(),
+                snippet: snip,
+            });
 
             let (hint, is_security) = extract_sarif_hint_and_security(result, rule, taxonomies);
             let clean_stack_trace = extract_sarif_code_flow(result, &uri_bases, workspace_root);
@@ -181,7 +177,23 @@ pub(super) fn parse_sarif_json_in_workspace(
         "warning" => 1u8,
         _ => 2u8,
     });
+    let mut snippet_cache = SnippetCache::new(workspace_root);
+    let enrich_limit = max_enrich.unwrap_or(diags.len()).min(diags.len());
     for (idx, d) in diags.iter_mut().enumerate() {
+        if idx < enrich_limit
+            && (d.ast_context.is_none() || d.symbol_signature.is_none())
+            && let Some(mut ctx) = snippet_cache.extract_snippet(d.file.as_deref(), d.line)
+        {
+            if d.symbol_signature.is_none() {
+                d.symbol_signature = ctx.enclosing_symbol.clone();
+            }
+            if d.ast_context.is_none() {
+                if ctx.enclosing_symbol.is_none() {
+                    ctx.enclosing_symbol = d.symbol_signature.clone();
+                }
+                d.ast_context = Some(ctx);
+            }
+        }
         d.id = format!("diag_{}", idx + 1);
         cap_diagnostic_fields(d);
     }
@@ -189,13 +201,25 @@ pub(super) fn parse_sarif_json_in_workspace(
     Some(diags)
 }
 
-pub(super) fn collect_sarif_uri_bases(run: &serde_json::Value) -> HashMap<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SarifUriBase {
+    pub(super) uri: Option<String>,
+    pub(super) uri_base_id: Option<String>,
+}
+
+pub(super) fn collect_sarif_uri_bases(run: &serde_json::Value) -> HashMap<String, SarifUriBase> {
     let mut bases = HashMap::new();
     if let Some(obj) = run.get("originalUriBaseIds").and_then(|v| v.as_object()) {
         for (key, val) in obj {
-            if let Some(uri) = val.get("uri").and_then(|v| v.as_str()) {
-                bases.insert(key.clone(), uri.to_string());
-            }
+            let uri = val
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let uri_base_id = val
+                .get("uriBaseId")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            bases.insert(key.clone(), SarifUriBase { uri, uri_base_id });
         }
     }
     bases
@@ -211,53 +235,77 @@ pub(super) fn is_sarif_result_suppressed(result: &serde_json::Value) -> bool {
         })
 }
 
-pub(super) fn resolve_sarif_rule<'a>(
-    result: &serde_json::Value,
+struct SarifRuleIndex<'a> {
     driver_rules: &'a [serde_json::Value],
     extensions: &'a [serde_json::Value],
-) -> Option<&'a serde_json::Value> {
-    let tc_idx = result
-        .pointer("/rule/toolComponent/index")
-        .and_then(|v| v.as_i64());
-    let rule_idx = result
-        .pointer("/rule/index")
-        .and_then(|v| v.as_u64())
-        .or_else(|| result.get("ruleIndex").and_then(|v| v.as_u64()));
+    driver_by_id: HashMap<&'a str, &'a serde_json::Value>,
+    extension_by_id: HashMap<&'a str, &'a serde_json::Value>,
+}
 
-    if let Some(idx) = rule_idx {
-        let idx = idx as usize;
-        if let Some(tc) = tc_idx
-            && tc >= 0
-        {
-            if let Some(found) = extensions
-                .get(tc as usize)
-                .and_then(|e| e.get("rules"))
-                .and_then(|r| r.as_array())
-                .and_then(|arr| arr.get(idx))
-            {
-                return Some(found);
+impl<'a> SarifRuleIndex<'a> {
+    fn new(driver_rules: &'a [serde_json::Value], extensions: &'a [serde_json::Value]) -> Self {
+        let mut driver_by_id = HashMap::with_capacity(driver_rules.len());
+        for rule in driver_rules {
+            if let Some(id) = rule.get("id").and_then(|v| v.as_str()) {
+                driver_by_id.entry(id).or_insert(rule);
             }
-        } else if let Some(found) = driver_rules.get(idx) {
-            return Some(found);
+        }
+        let mut extension_by_id = HashMap::new();
+        for ext in extensions {
+            if let Some(rules) = ext.get("rules").and_then(|v| v.as_array()) {
+                for rule in rules {
+                    if let Some(id) = rule.get("id").and_then(|v| v.as_str()) {
+                        extension_by_id.entry(id).or_insert(rule);
+                    }
+                }
+            }
+        }
+        Self {
+            driver_rules,
+            extensions,
+            driver_by_id,
+            extension_by_id,
         }
     }
 
-    let rule_id = result
-        .get("ruleId")
-        .and_then(|v| v.as_str())
-        .or_else(|| result.pointer("/rule/id").and_then(|v| v.as_str()))?;
+    fn resolve(&self, result: &serde_json::Value) -> Option<&'a serde_json::Value> {
+        let tc_idx = result
+            .pointer("/rule/toolComponent/index")
+            .and_then(|v| v.as_i64());
+        let rule_idx = result
+            .pointer("/rule/index")
+            .and_then(|v| v.as_u64())
+            .or_else(|| result.get("ruleIndex").and_then(|v| v.as_u64()));
 
-    driver_rules
-        .iter()
-        .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(rule_id))
-        .or_else(|| {
-            extensions.iter().find_map(|ext| {
-                ext.get("rules").and_then(|r| r.as_array()).and_then(|arr| {
-                    arr.iter()
-                        .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(rule_id))
-                })
-            })
-        })
+        if let Some(idx) = rule_idx {
+            let idx = idx as usize;
+            if let Some(tc) = tc_idx
+                && tc >= 0
+            {
+                if let Some(found) = self
+                    .extensions
+                    .get(tc as usize)
+                    .and_then(|e| e.get("rules"))
+                    .and_then(|r| r.as_array())
+                    .and_then(|arr| arr.get(idx))
+                {
+                    return Some(found);
+                }
+            } else if let Some(found) = self.driver_rules.get(idx) {
+                return Some(found);
+            }
+        }
+
+        let rule_id = result
+            .get("ruleId")
+            .and_then(|v| v.as_str())
+            .or_else(|| result.pointer("/rule/id").and_then(|v| v.as_str()))?;
+
+        self.driver_by_id
+            .get(rule_id)
+            .copied()
+            .or_else(|| self.extension_by_id.get(rule_id).copied())
+    }
 }
 
 pub(super) fn map_sarif_severity(
@@ -407,7 +455,7 @@ pub(super) struct SarifLocation {
 
 pub(super) fn extract_sarif_location(
     result: &serde_json::Value,
-    uri_bases: &HashMap<String, String>,
+    uri_bases: &HashMap<String, SarifUriBase>,
     workspace_root: Option<&Path>,
 ) -> SarifLocation {
     let locations = result.get("locations").and_then(|v| v.as_array());
@@ -546,10 +594,98 @@ pub(super) fn strip_file_scheme(raw: &str) -> (&str, bool) {
 
 use sumex_diff::has_windows_drive_prefix;
 
+pub(super) struct ResolvedUriBase<'a> {
+    root_id: &'a str,
+    abs_base: Option<String>,
+    rel_prefix: Vec<String>,
+}
+
+fn strip_workspace_prefix(path_str: &str, workspace_root: Option<&Path>) -> Option<String> {
+    let root = workspace_root?;
+    let p = Path::new(path_str);
+    if let Ok(rel) = p.strip_prefix(root) {
+        return Some(rel.to_string_lossy().into_owned());
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(root)
+        && let Ok(rel) = p.strip_prefix(&canon_root)
+    {
+        return Some(rel.to_string_lossy().into_owned());
+    }
+    None
+}
+
+pub(super) fn resolve_sarif_base_chain<'a>(
+    start_id: &'a str,
+    uri_bases: &'a HashMap<String, SarifUriBase>,
+) -> Option<ResolvedUriBase<'a>> {
+    let mut visited = HashSet::new();
+    let mut rev_prefixes: Vec<String> = Vec::new();
+    let mut cur_id = start_id;
+    for _ in 0..16 {
+        if !visited.insert(cur_id) {
+            return None;
+        }
+        let Some(entry) = uri_bases.get(cur_id) else {
+            return Some(ResolvedUriBase {
+                root_id: cur_id,
+                abs_base: None,
+                rel_prefix: rev_prefixes.into_iter().rev().collect(),
+            });
+        };
+        if let Some(raw_uri) = entry
+            .uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if raw_uri.contains('\0') {
+                return None;
+            }
+            let (after_scheme, had_file_scheme) = strip_file_scheme(raw_uri);
+            if raw_uri.contains("://") && !had_file_scheme {
+                return None;
+            }
+            let decoded = percent_decode_path(after_scheme)?;
+            if decoded.starts_with('\\')
+                || has_windows_drive_prefix(&decoded)
+                || decoded.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return None;
+            }
+            if decoded.starts_with('/') || had_file_scheme {
+                if !decoded.starts_with('/') {
+                    return None;
+                }
+                return Some(ResolvedUriBase {
+                    root_id: cur_id,
+                    abs_base: Some(decoded),
+                    rel_prefix: rev_prefixes.into_iter().rev().collect(),
+                });
+            }
+            rev_prefixes.push(decoded);
+        }
+        if let Some(parent_id) = entry
+            .uri_base_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cur_id = parent_id;
+        } else {
+            return Some(ResolvedUriBase {
+                root_id: cur_id,
+                abs_base: None,
+                rel_prefix: rev_prefixes.into_iter().rev().collect(),
+            });
+        }
+    }
+    None
+}
+
 pub(super) fn normalize_sarif_uri(
     raw: &str,
     uri_base_id: Option<&str>,
-    uri_bases: &HashMap<String, String>,
+    uri_bases: &HashMap<String, SarifUriBase>,
     workspace_root: Option<&Path>,
 ) -> Option<String> {
     let trimmed = raw.trim();
@@ -560,36 +696,66 @@ pub(super) fn normalize_sarif_uri(
         return None;
     }
 
-    let (after_scheme, _had_file_scheme) = strip_file_scheme(trimmed);
+    let (after_scheme, had_file_scheme) = strip_file_scheme(trimmed);
     let mut decoded = percent_decode_path(after_scheme)?;
     if decoded.is_empty() || decoded.contains('\0') {
         return None;
     }
 
-    if let Some(root) = workspace_root {
-        let p = Path::new(&decoded);
-        if let Ok(rel) = p.strip_prefix(root) {
-            decoded = rel.to_string_lossy().into_owned();
-        } else if let Ok(canon_root) = std::fs::canonicalize(root)
-            && let Ok(rel) = p.strip_prefix(&canon_root)
-        {
-            decoded = rel.to_string_lossy().into_owned();
-        }
+    if let Some(rel) = strip_workspace_prefix(&decoded, workspace_root) {
+        decoded = rel;
     }
 
-    if decoded.starts_with('/')
-        && let Some(base_uri) = uri_base_id.and_then(|id| uri_bases.get(id))
-    {
-        let (base_after, _) = strip_file_scheme(base_uri.trim());
-        if let Some(base_decoded) = percent_decode_path(base_after) {
-            let base_clean = base_decoded.trim_end_matches('/');
+    if decoded.starts_with('/') {
+        if let Some(bid) = uri_base_id
+            && uri_bases.contains_key(bid)
+            && let Some(resolved) = resolve_sarif_base_chain(bid, uri_bases)
+            && let Some(abs) = resolved.abs_base
+        {
+            let mut base_clean = abs.trim_end_matches('/').to_string();
+            for p in &resolved.rel_prefix {
+                let seg = p.trim_matches(['/', '\\']);
+                if !seg.is_empty() {
+                    base_clean.push('/');
+                    base_clean.push_str(seg);
+                }
+            }
             if !base_clean.is_empty()
-                && let Some(rest) = decoded.strip_prefix(base_clean)
+                && let Some(rest) = decoded.strip_prefix(&base_clean)
                 && (rest.is_empty() || rest.starts_with('/'))
             {
                 decoded = rest.trim_start_matches('/').to_string();
             }
         }
+    } else if !had_file_scheme
+        && let Some(bid) = uri_base_id
+        && uri_bases.contains_key(bid)
+    {
+        let resolved = resolve_sarif_base_chain(bid, uri_bases)?;
+        let mut combined = String::new();
+        if let Some(abs) = resolved.abs_base {
+            if let Some(ws_rel) = strip_workspace_prefix(&abs, workspace_root) {
+                let trimmed_rel = ws_rel.trim_matches('/');
+                if !trimmed_rel.is_empty() {
+                    combined.push_str(trimmed_rel);
+                    combined.push('/');
+                }
+            } else if workspace_root.is_some()
+                && resolved.root_id != "%SRCROOT%"
+                && resolved.root_id != "SRCROOT"
+            {
+                return None;
+            }
+        }
+        for p in resolved.rel_prefix {
+            let trimmed_p = p.trim_matches(['/', '\\']);
+            if !trimmed_p.is_empty() {
+                combined.push_str(trimmed_p);
+                combined.push('/');
+            }
+        }
+        combined.push_str(&decoded);
+        decoded = combined;
     }
 
     let candidate = if decoded.starts_with('/') {
@@ -965,7 +1131,7 @@ pub(super) fn extract_sarif_hint_and_security(
 
 pub(super) fn extract_sarif_code_flow(
     result: &serde_json::Value,
-    uri_bases: &HashMap<String, String>,
+    uri_bases: &HashMap<String, SarifUriBase>,
     workspace_root: Option<&Path>,
 ) -> Vec<String> {
     let mut trace = Vec::new();

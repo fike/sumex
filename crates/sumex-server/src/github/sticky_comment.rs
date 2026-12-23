@@ -642,34 +642,51 @@ impl GitHubPoller {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn build_evidence_markdown_with_review(
         &self,
         res: &crate::engine::RunResult,
         pr_number: u64,
         semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
     ) -> String {
-        self.build_ref_evidence_markdown_with_review(
+        let empty = HashMap::new();
+        self.build_evidence_markdown_with_review_and_logs(res, pr_number, semantic_diff, &empty)
+            .await
+    }
+
+    pub(super) async fn build_evidence_markdown_with_review_and_logs(
+        &self,
+        res: &crate::engine::RunResult,
+        pr_number: u64,
+        semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
+        cached_logs: &HashMap<String, String>,
+    ) -> String {
+        self.build_ref_evidence_markdown_with_review_and_logs(
             res,
             &format!("PR #{pr_number}"),
             semantic_diff,
+            cached_logs,
         )
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn build_ref_evidence_markdown(
         &self,
         res: &crate::engine::RunResult,
         ref_label: &str,
     ) -> String {
-        self.build_ref_evidence_markdown_with_review(res, ref_label, None)
+        let empty = HashMap::new();
+        self.build_ref_evidence_markdown_with_review_and_logs(res, ref_label, None, &empty)
             .await
     }
 
-    pub(super) async fn build_ref_evidence_markdown_with_review(
+    pub(super) async fn build_ref_evidence_markdown_with_review_and_logs(
         &self,
         res: &crate::engine::RunResult,
         ref_label: &str,
         semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
+        cached_logs: &HashMap<String, String>,
     ) -> String {
         let icon = if res.state == "PASSED"
             && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
@@ -735,7 +752,11 @@ impl GitHubPoller {
 
         let mut step_logs: HashMap<String, String> = HashMap::new();
         for s in &res.steps {
-            let log_text = self.read_clean_cas_log(&s.raw_log_cas_hash).await;
+            let log_text = if let Some(cached) = cached_logs.get(&s.raw_log_cas_hash) {
+                cached.clone()
+            } else {
+                self.read_clean_cas_log(&s.raw_log_cas_hash).await
+            };
             step_logs.insert(s.step_id.clone(), log_text);
         }
 

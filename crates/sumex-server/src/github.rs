@@ -10226,6 +10226,267 @@ export default definePipeline({
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave_c2_parallel_check_runs_bounded_concurrency_per_step_order_and_log_cache() {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::routing::{get, patch};
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::sync::Mutex;
+
+        const {
+            assert!(checks::MAX_CONCURRENT_CHECK_RUN_UPDATES == 6);
+        }
+
+        #[derive(Clone, Default)]
+        struct MockState {
+            next_id: Arc<AtomicU64>,
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            id_to_name: Arc<Mutex<HashMap<u64, String>>>,
+            transitions: Arc<Mutex<HashMap<String, Vec<String>>>>,
+        }
+
+        impl MockState {
+            fn enter(&self) -> usize {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                cur
+            }
+            fn exit(&self) {
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let state = MockState::default();
+        let app = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+                get(|| async { Json(serde_json::json!({ "check_runs": [] })) }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/check-runs",
+                axum::routing::post(
+                    |State(st): State<MockState>, Json(body): Json<serde_json::Value>| async move {
+                        st.enter();
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        let id = st.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                        let name = body
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let status = body
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        st.id_to_name.lock().await.insert(id, name.clone());
+                        st.transitions
+                            .lock()
+                            .await
+                            .entry(name)
+                            .or_default()
+                            .push(status);
+                        st.exit();
+                        (
+                            axum::http::StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": id, "html_url": format!("https://gh.test/{id}") })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/repos/{owner}/{repo}/check-runs/{id}",
+                patch(
+                    |State(st): State<MockState>,
+                     AxumPath((_o, _r, id)): AxumPath<(String, String, u64)>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        st.enter();
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        let status = body
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let name = st
+                            .id_to_name
+                            .lock()
+                            .await
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default();
+                        st.transitions
+                            .lock()
+                            .await
+                            .entry(name)
+                            .or_default()
+                            .push(status);
+                        st.exit();
+                        Json(serde_json::json!({ "id": id, "html_url": format!("https://gh.test/{id}") }))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        let steps_js: Vec<String> = (1..=8)
+            .map(|i| {
+                format!(
+                    "step(\"s{i}\", {{ cache_policy: \"disabled\", command: [\"echo\", \"log-{i}\"] }})"
+                )
+            })
+            .collect();
+        let pipeline_ts = format!(
+            "import {{ definePipeline, step }} from \"@sumex/sdk\";\nexport default definePipeline({{ name: \"par8\", steps: [{}] }});\n",
+            steps_js.join(", ")
+        );
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), &pipeline_ts).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "{:?}", args);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let cas = sumex_core::CasStore::open(dir.path().join("data"))
+            .await
+            .unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.log")).unwrap();
+        let engine = Arc::new(crate::engine::SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            Some(dir.path().to_path_buf()),
+            None,
+            audit,
+            None,
+            sumex_policy::SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/app".into()],
+                token: Some(format!("ghp_{}", "t".repeat(36))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: format!("http://{addr}"),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(true)
+        .with_check_run_retry_base_ms(1);
+
+        let sha = "a".repeat(40);
+        let sub = crate::engine::PatchSubmission {
+            repo_id: "repo".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: sumex_policy::AuditActor {
+                kind: "HUMAN".into(),
+                identity: "dev".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            speculative_queue: false,
+            target_steps: vec![],
+            stages: vec![],
+            preapplied_diff: false,
+        };
+        let (run_res, outcome) = poller
+            .execute_with_live_step_checks(
+                "acme/app",
+                &sha,
+                "Sumex CI",
+                &repo_dir,
+                sub,
+                crate::engine::TrustedExecutionOptions {
+                    trusted_pipeline_ts: Some(pipeline_ts),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let res = run_res.unwrap();
+        assert_eq!(res.state, "PASSED");
+        assert_eq!(res.steps.len(), 8);
+        assert!(outcome.unresolved_checks.is_empty());
+        assert_eq!(outcome.step_urls.len(), 8);
+
+        let peak = state.max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=checks::MAX_CONCURRENT_CHECK_RUN_UPDATES).contains(&peak),
+            "expected bounded parallelism 2..=6, got {peak}"
+        );
+
+        let transitions = state.transitions.lock().await;
+        for i in 1..=8 {
+            let name = format!("Sumex CI / s{i}");
+            let seq = transitions
+                .get(&name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(
+                seq.first().map(String::as_str),
+                Some("queued"),
+                "{name}: {seq:?}"
+            );
+            assert_eq!(
+                seq.last().map(String::as_str),
+                Some("completed"),
+                "{name}: {seq:?}"
+            );
+            assert!(
+                seq.iter().any(|s| s == "in_progress"),
+                "missing in_progress for {name}: {seq:?}"
+            );
+            let last_in_prog = seq.iter().rposition(|s| s == "in_progress").unwrap();
+            let first_done = seq.iter().position(|s| s == "completed").unwrap();
+            assert!(last_in_prog < first_done, "{name}: {seq:?}");
+        }
+
+        // Verify CAS log cache helper, per-step ready helper, release-stage probe, and log reuse.
+        assert!(checks::should_mark_step_ready(true, false));
+        assert!(!checks::should_mark_step_ready(true, true));
+        assert!(!checks::should_mark_step_ready(false, false));
+        assert!(!checks::should_mark_step_ready(false, true));
+        let dsl_sem = tokio::sync::Semaphore::new(2);
+        assert!(!git_mirror::repo_commit_has_release_stage(&repo_dir, "HEAD", &dsl_sem).await);
+        assert_eq!(checks::cache_entry_for_cas_log("", "log"), None);
+        assert_eq!(
+            checks::cache_entry_for_cas_log("sha256:abc", "log"),
+            Some(("sha256:abc".to_string(), "log".to_string()))
+        );
+        assert_eq!(outcome.step_logs.len(), 8, "{:?}", outcome.step_logs.keys());
+        let first_hash = res.steps[0].raw_log_cas_hash.clone();
+        let mut override_cache = outcome.step_logs.clone();
+        override_cache.insert(first_hash, "CACHED_SENTINEL_LOG".to_string());
+        let md = poller
+            .build_evidence_markdown_with_review_and_logs(&res, 7, None, &override_cache)
+            .await;
+        assert!(md.contains("CACHED_SENTINEL_LOG"), "{md}");
+        srv.abort();
+    }
+
     #[tokio::test]
     async fn issue_254_step_timeout_surfaces_redacted_partial_output_and_timed_out_check() {
         // 1. Untrusted partial output lines must never spoof header-only classification or pool label.

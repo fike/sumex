@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sumex_core::Stage;
 use sumex_core::cas::unix_now_ms;
-use sumex_dsl::evaluate_pipeline_ts;
 use sumex_policy::AuditActor;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::time::MissedTickBehavior;
@@ -390,7 +389,11 @@ impl PipelineScheduler {
         let mut launched = 0usize;
 
         for target in targets {
-            let dag = match evaluate_pipeline_ts(&target.pipeline_ts) {
+            let dag = match self
+                .engine
+                .evaluate_pipeline_ts_offloaded(target.pipeline_ts.clone())
+                .await
+            {
                 Ok(d) => d,
                 Err(e) => {
                     let redacted_err = self.engine.redact_str(&format!("{e:#}"));

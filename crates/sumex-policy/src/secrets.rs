@@ -1,5 +1,6 @@
 use aho_corasick::AhoCorasick;
-use regex::Regex;
+use regex::{Regex, RegexSet};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -7,6 +8,13 @@ use std::sync::{LazyLock, OnceLock};
 use zeroize::Zeroizing;
 
 const REDACTED_MARKER: &str = "[REDACTED_BY_SUMEX]";
+
+const PEM_PATTERN: &str = r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:(?:\\[rn]|[ \t\r\n])*(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n\\]*|[A-Za-z0-9+/=,:.-]+))*)";
+const GH_PAT_PATTERN: &str = r"github_pat_[A-Za-z0-9_]{20,}";
+const GH_TOK_PATTERN: &str = r"gh[pousr]_[A-Za-z0-9_]{20,}";
+const AWS_PATTERN: &str = r"(?:AKIA|ASIA)[0-9A-Z]{16}";
+const OTHER_TOK_PATTERN: &str = r"(?:xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36})";
+const SK_PATTERN: &str = r"(?:^|[^A-Za-z0-9])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})";
 
 /// Memory-zeroizing, redact-on-display wrapper for sensitive credential values.
 #[derive(Clone, PartialEq, Eq)]
@@ -143,37 +151,36 @@ impl SecretVault {
         self.matcher = OnceLock::new();
     }
 
-    /// Scrubs all known secret values + common token formats from UTF-8 text.
-    pub fn redact_str(&self, input: &str) -> String {
-        static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
-            sumex_diff::compile_static_regex!(
-                r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:(?:\\[rn]|[ \t\r\n])*(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n\\]*|[A-Za-z0-9+/=,:.-]+))*)",
-            )
+    /// Scrubs all known secret values + common token formats from UTF-8 text without allocating
+    /// when no registered secret or token pattern matches.
+    pub fn redact_cow<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        static TOKEN_REGEX_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+            RegexSet::new([
+                PEM_PATTERN,
+                GH_PAT_PATTERN,
+                GH_TOK_PATTERN,
+                AWS_PATTERN,
+                OTHER_TOK_PATTERN,
+                SK_PATTERN,
+            ])
+            .unwrap_or_else(|e| panic!("invalid static secret RegexSet: {e}"))
         });
-        static GH_PAT_RE: LazyLock<Regex> =
-            LazyLock::new(|| sumex_diff::compile_static_regex!(r"github_pat_[A-Za-z0-9_]{20,}"));
-        static GH_TOK_RE: LazyLock<Regex> =
-            LazyLock::new(|| sumex_diff::compile_static_regex!(r"gh[pousr]_[A-Za-z0-9_]{20,}"));
-        static AWS_RE: LazyLock<Regex> =
-            LazyLock::new(|| sumex_diff::compile_static_regex!(r"(?:AKIA|ASIA)[0-9A-Z]{16}"));
-        static OTHER_TOK_RE: LazyLock<Regex> = LazyLock::new(|| {
-            sumex_diff::compile_static_regex!(
-                r"(?:xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36})",
-            )
+        static TOKEN_REGEXES: LazyLock<[Regex; 6]> = LazyLock::new(|| {
+            [
+                sumex_diff::compile_static_regex!(
+                    r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:(?:\\[rn]|[ \t\r\n])*(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\r\n\\]*|[A-Za-z0-9+/=,:.-]+))*)"
+                ),
+                sumex_diff::compile_static_regex!(r"github_pat_[A-Za-z0-9_]{20,}"),
+                sumex_diff::compile_static_regex!(r"gh[pousr]_[A-Za-z0-9_]{20,}"),
+                sumex_diff::compile_static_regex!(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+                sumex_diff::compile_static_regex!(
+                    r"(?:xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36})"
+                ),
+                sumex_diff::compile_static_regex!(
+                    r"(?:^|[^A-Za-z0-9])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})"
+                ),
+            ]
         });
-        static SK_RE: LazyLock<Regex> = LazyLock::new(|| {
-            sumex_diff::compile_static_regex!(
-                r"(?:^|[^A-Za-z0-9])(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})"
-            )
-        });
-
-        let marker_spans: Vec<(usize, usize)> = input
-            .match_indices(REDACTED_MARKER)
-            .map(|(idx, _)| (idx, idx + REDACTED_MARKER.len()))
-            .collect();
-        let inside_marker = |s: usize, e: usize| -> bool {
-            marker_spans.iter().any(|&(ms, me)| s >= ms && e <= me)
-        };
 
         let mut ranges: Vec<(usize, usize)> = Vec::new();
 
@@ -181,22 +188,46 @@ impl SecretVault {
             .matcher
             .get_or_init(|| build_secret_matcher(&self.secrets))
         {
+            let mut marker_spans: Option<Vec<(usize, usize)>> = None;
             for m in matcher.find_overlapping_iter(input) {
-                if !inside_marker(m.start(), m.end()) {
+                let spans = marker_spans.get_or_insert_with(|| {
+                    input
+                        .match_indices(REDACTED_MARKER)
+                        .map(|(idx, _)| (idx, idx + REDACTED_MARKER.len()))
+                        .collect()
+                });
+                let inside = spans
+                    .iter()
+                    .any(|&(ms, me)| m.start() >= ms && m.end() <= me);
+                if !inside {
                     ranges.push((m.start(), m.end()));
                 }
             }
         }
 
-        for re in [&*PEM_RE, &*GH_PAT_RE, &*GH_TOK_RE, &*AWS_RE, &*OTHER_TOK_RE] {
-            for m in re.find_iter(input) {
-                ranges.push((m.start(), m.end()));
+        let set_matches = TOKEN_REGEX_SET.matches(input);
+        if set_matches.matched_any() {
+            let regexes = &*TOKEN_REGEXES;
+            for idx in set_matches.iter() {
+                let Some(re) = regexes.get(idx) else {
+                    continue;
+                };
+                if idx == 5 {
+                    for caps in re.captures_iter(input) {
+                        if let Some(m) = caps.get(1) {
+                            ranges.push((m.start(), m.end()));
+                        }
+                    }
+                } else {
+                    for m in re.find_iter(input) {
+                        ranges.push((m.start(), m.end()));
+                    }
+                }
             }
         }
-        for caps in SK_RE.captures_iter(input) {
-            if let Some(m) = caps.get(1) {
-                ranges.push((m.start(), m.end()));
-            }
+
+        if ranges.is_empty() {
+            return Cow::Borrowed(input);
         }
 
         ranges.sort_unstable();
@@ -219,12 +250,23 @@ impl SecretVault {
             cursor = end;
         }
         out.push_str(input.get(cursor..).unwrap_or_default());
-        out
+        Cow::Owned(out)
+    }
+
+    /// Scrubs all known secret values + common token formats from UTF-8 text.
+    pub fn redact_str(&self, input: &str) -> String {
+        self.redact_cow(input).into_owned()
     }
 
     pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
         if input.is_empty() {
             return Vec::new();
+        }
+        if let Ok(s) = std::str::from_utf8(input) {
+            return match self.redact_cow(s) {
+                Cow::Borrowed(_) => input.to_vec(),
+                Cow::Owned(r) => r.into_bytes(),
+            };
         }
         self.redact_str(&String::from_utf8_lossy(input))
             .into_bytes()
@@ -525,5 +567,48 @@ mod tests {
             dynamic_vault.redact_str("a=first_secret_1234 b=second_secret_5678"),
             "a=[REDACTED_BY_SUMEX] b=[REDACTED_BY_SUMEX]"
         );
+    }
+
+    #[test]
+    fn wave_c2_redact_cow_fast_path_and_all_regex_set_patterns() {
+        let mut vault = SecretVault::new();
+        vault.insert("MARKER_SUB", "REDACTED");
+        assert!(matches!(
+            vault.redact_cow("plain log line"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            vault.redact_cow("already [REDACTED_BY_SUMEX] here"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            vault.redact_cow("literal REDACTED outside marker"),
+            Cow::Owned(ref s) if s == "literal [REDACTED_BY_SUMEX] outside marker"
+        ));
+
+        let pem = format!(
+            "-----{} PRIVATE KEY-----\n{}\n-----{} PRIVATE KEY-----",
+            "BEGIN RSA",
+            "A".repeat(32),
+            "END RSA"
+        );
+        let gh_pat = format!("github_pat_{}", "a".repeat(24));
+        let gh_tok = format!("ghp_{}", "b".repeat(36));
+        let aws = format!("AKIA{}", "1".repeat(16));
+        let slack = format!("xoxb-{}", "c".repeat(24));
+        let sk = format!("sk-proj-{}", "d".repeat(24));
+        for sample in [pem, gh_pat, gh_tok, aws, slack, sk] {
+            let line = format!("tok={sample} end");
+            let cow = vault.redact_cow(&line);
+            assert!(matches!(cow, Cow::Owned(_)), "expected Owned for {line}");
+            assert_eq!(cow.as_ref(), "tok=[REDACTED_BY_SUMEX] end");
+        }
+
+        assert!(vault.redact_bytes(&[]).is_empty());
+        assert_eq!(vault.redact_bytes(b"clean utf8"), b"clean utf8");
+        let mut invalid = vec![0xffu8, b' '];
+        invalid.extend_from_slice(format!("ghp_{}", "z".repeat(30)).as_bytes());
+        let cleaned_invalid = vault.redact_bytes(&invalid);
+        assert!(String::from_utf8_lossy(&cleaned_invalid).contains(REDACTED_MARKER));
     }
 }

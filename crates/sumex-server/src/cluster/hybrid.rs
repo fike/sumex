@@ -89,6 +89,14 @@ impl SandboxRunner for TieredClusterRunner {
         }
     }
 
+    fn isolates_workspace(&self) -> bool {
+        self.warm_pool.isolates_workspace()
+            && self
+                .ephemeral_pool
+                .as_ref()
+                .is_none_or(|p| p.isolates_workspace())
+    }
+
     async fn execute_step(
         &self,
         workspace_root: &Path,
@@ -354,6 +362,15 @@ impl SandboxRunner for HybridSpilloverRunner {
         "hybrid_local_spillover"
     }
 
+    fn isolates_workspace(&self) -> bool {
+        self.local_runner.isolates_workspace()
+            && self.remote_pool_a.isolates_workspace()
+            && self
+                .ephemeral_pool_b
+                .as_ref()
+                .is_none_or(|p| p.isolates_workspace())
+    }
+
     async fn execute_step(
         &self,
         workspace_root: &Path,
@@ -414,5 +431,95 @@ impl SandboxRunner for HybridSpilloverRunner {
         let permit = self.local_scheduler.acquire_queued(req_vcpus).await;
         self.run_local_with_permit(workspace_root, step, ctx, permit)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn wave_c2_hybrid_runners_isolates_workspace_composition() {
+        let local: Arc<dyn SandboxRunner> = Arc::new(sumex_runner::LocalIsolatedRunner);
+        let overlay: Arc<dyn SandboxRunner> = Arc::new(sumex_runner::OverlayIsolatedRunner);
+        let env_local: Arc<dyn SandboxRunner> = Arc::new(
+            sumex_runner::LocalIsolatedRunner::with_extra_env(BTreeMap::new()),
+        );
+
+        assert!(TieredClusterRunner::new(Arc::clone(&overlay), None).isolates_workspace());
+        assert!(
+            TieredClusterRunner::new(Arc::clone(&overlay), Some(Arc::clone(&overlay)))
+                .isolates_workspace()
+        );
+        assert!(!TieredClusterRunner::new(Arc::clone(&local), None).isolates_workspace());
+        assert!(
+            !TieredClusterRunner::new(Arc::clone(&overlay), Some(Arc::clone(&local)))
+                .isolates_workspace()
+        );
+        assert!(
+            !TieredClusterRunner::new(Arc::clone(&env_local), Some(Arc::clone(&overlay)))
+                .isolates_workspace()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let cfg = HybridSpilloverConfig {
+            pool: "pool_a".into(),
+            local_slots: 1,
+            local_vcpus: 1,
+            queue_for_autoscaler: false,
+        };
+        assert!(
+            HybridSpilloverRunner::new(
+                Arc::clone(&overlay),
+                Arc::clone(&overlay),
+                None,
+                Arc::clone(&registry),
+                cfg.clone(),
+            )
+            .isolates_workspace()
+        );
+        assert!(
+            HybridSpilloverRunner::new(
+                Arc::clone(&overlay),
+                Arc::clone(&overlay),
+                Some(Arc::clone(&overlay)),
+                Arc::clone(&registry),
+                cfg.clone(),
+            )
+            .isolates_workspace()
+        );
+        assert!(
+            !HybridSpilloverRunner::new(
+                Arc::clone(&local),
+                Arc::clone(&overlay),
+                Some(Arc::clone(&overlay)),
+                Arc::clone(&registry),
+                cfg.clone(),
+            )
+            .isolates_workspace()
+        );
+        assert!(
+            !HybridSpilloverRunner::new(
+                Arc::clone(&overlay),
+                Arc::clone(&local),
+                Some(Arc::clone(&overlay)),
+                Arc::clone(&registry),
+                cfg.clone(),
+            )
+            .isolates_workspace()
+        );
+        assert!(
+            !HybridSpilloverRunner::new(
+                Arc::clone(&overlay),
+                Arc::clone(&overlay),
+                Some(Arc::clone(&local)),
+                Arc::clone(&registry),
+                cfg,
+            )
+            .isolates_workspace()
+        );
     }
 }
