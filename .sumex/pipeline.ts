@@ -491,7 +491,7 @@ export default definePipeline({
         "deploy/scripts/hydrate-cargo-target-seed.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 720000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1200000 },
     }),
     step("sast-uirapia", {
       command: [
