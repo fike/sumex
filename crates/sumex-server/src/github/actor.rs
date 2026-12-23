@@ -12,10 +12,14 @@ use super::git_mirror::{
 use super::{EvaluatedEventRecord, EvaluatedPrRecord, GitHubPoller};
 use crate::engine::{PatchSubmission, TrustedExecutionOptions};
 use anyhow::{Context, Result};
+use futures::stream::StreamExt as _;
 use reqwest::StatusCode;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sumex_core::Stage;
 use sumex_core::cas::unix_now_ms;
@@ -28,6 +32,202 @@ pub(super) const PR_FAILURE_INITIAL_BACKOFF_MS: u64 = 60_000;
 pub(super) const DEFAULT_BRANCH_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
 pub(super) const MAX_TELEMETRY_RECORDS: usize = 500;
 pub(super) const MAX_CURSOR_ENTRIES: usize = 10_000;
+pub(super) const MAX_CONCURRENT_REPO_POLLS: usize = 4;
+pub(super) const DEFAULT_MAX_CONCURRENT_PR_POLLS: usize = 4;
+
+/// FIFO-bounded set preserving insertion order for deterministic eviction and JSON array compatibility.
+#[derive(Debug, Clone)]
+pub(in crate::github) struct BoundedCursorSet<T> {
+    order: VecDeque<T>,
+    set: HashSet<T>,
+}
+
+impl<T> Default for BoundedCursorSet<T> {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+}
+
+impl<T: Eq + Hash + Clone> BoundedCursorSet<T> {
+    pub(in crate::github) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(in crate::github) fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::github) fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    pub(in crate::github) fn contains(&self, value: &T) -> bool {
+        self.set.contains(value)
+    }
+
+    #[cfg(test)]
+    pub(in crate::github) fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+
+    pub(in crate::github) fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
+        self.order.iter()
+    }
+
+    pub(in crate::github) fn insert_bounded(&mut self, key: T, max_entries: usize) -> bool {
+        if self.set.contains(&key) || max_entries == 0 {
+            return false;
+        }
+        while self.set.len() >= max_entries
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(in crate::github) fn insert(&mut self, key: T) -> bool {
+        self.insert_bounded(key, MAX_CURSOR_ENTRIES)
+    }
+
+    pub(in crate::github) fn remove(&mut self, key: &T) -> bool {
+        if !self.set.remove(key) {
+            return false;
+        }
+        self.order.retain(|item| item != key);
+        true
+    }
+
+    pub(in crate::github) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&T) -> bool,
+    {
+        let set = &mut self.set;
+        self.order.retain(|item| {
+            let keep = f(item);
+            if !keep {
+                set.remove(item);
+            }
+            keep
+        });
+    }
+}
+
+impl<T: Serialize> Serialize for BoundedCursorSet<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.order.serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de> + Eq + Hash + Clone> Deserialize<'de> for BoundedCursorSet<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let items = Vec::<T>::deserialize(deserializer)?;
+        let mut out = Self::new();
+        for item in items {
+            out.insert_bounded(item, MAX_CURSOR_ENTRIES);
+        }
+        Ok(out)
+    }
+}
+
+/// FIFO-bounded map preserving insertion order for deterministic eviction and JSON object compatibility.
+#[derive(Debug, Clone)]
+pub(in crate::github) struct BoundedCursorMap<K, V> {
+    order: VecDeque<K>,
+    map: HashMap<K, V>,
+}
+
+impl<K, V> Default for BoundedCursorMap<K, V> {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedCursorMap<K, V> {
+    #[cfg(test)]
+    pub(in crate::github) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(in crate::github) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::github) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub(in crate::github) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + Hash,
+    {
+        self.map.get(key)
+    }
+
+    #[cfg(test)]
+    pub(in crate::github) fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub(in crate::github) fn insert_bounded(&mut self, key: K, value: V, max_entries: usize) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key.clone()) {
+            e.insert(value);
+            return;
+        }
+        if max_entries == 0 {
+            return;
+        }
+        while self.map.len() >= max_entries
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
+
+impl<K: Serialize + Eq + Hash, V: Serialize> Serialize for BoundedCursorMap<K, V> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.map.serialize(serializer)
+    }
+}
+
+impl<'de, K: Deserialize<'de> + Eq + Hash + Clone, V: Deserialize<'de>> Deserialize<'de>
+    for BoundedCursorMap<K, V>
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let entries = HashMap::<K, V>::deserialize(deserializer)?;
+        let mut out = Self::default();
+        for (k, v) in entries {
+            out.insert_bounded(k, v, MAX_CURSOR_ENTRIES);
+        }
+        Ok(out)
+    }
+}
+
+pub(super) struct FetchedOpenPrs {
+    prs: Vec<GhPullRequest>,
+    etag_key: String,
+    response_etag: Option<String>,
+    truncated: bool,
+    from_pulls_cache: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PrFailureBackoff {
@@ -43,59 +243,35 @@ pub(super) fn push_capped<T>(buf: &mut Vec<T>, item: T, max_len: usize) {
     }
 }
 
-pub(super) fn insert_cursor_sha(set: &mut HashSet<(String, String)>, key: (String, String)) {
-    if set.len() >= MAX_CURSOR_ENTRIES && !set.contains(&key) {
-        let remove_n = (set.len() + 1).saturating_sub(MAX_CURSOR_ENTRIES);
-        let to_drop: Vec<_> = set.iter().take(remove_n).cloned().collect();
-        for k in to_drop {
-            set.remove(&k);
-        }
-    }
-    set.insert(key);
+pub(super) fn insert_cursor_sha(
+    set: &mut BoundedCursorSet<(String, String)>,
+    key: (String, String),
+) {
+    let _ = set.insert_bounded(key, MAX_CURSOR_ENTRIES);
 }
 
 pub(super) fn insert_cursor_pr_key(
-    set: &mut HashSet<(String, u64, String, String)>,
+    set: &mut BoundedCursorSet<(String, u64, String, String)>,
     key: (String, u64, String, String),
 ) {
-    if set.len() >= MAX_CURSOR_ENTRIES && !set.contains(&key) {
-        let remove_n = (set.len() + 1).saturating_sub(MAX_CURSOR_ENTRIES);
-        let to_drop: Vec<_> = set.iter().take(remove_n).cloned().collect();
-        for k in to_drop {
-            set.remove(&k);
-        }
-    }
-    set.insert(key);
+    let _ = set.insert_bounded(key, MAX_CURSOR_ENTRIES);
 }
 
 pub(super) fn insert_cursor_tag(
-    map: &mut HashMap<String, HashSet<String>>,
+    map: &mut HashMap<String, BoundedCursorSet<String>>,
     repo: &str,
     tag: String,
 ) {
     let set = map.entry(repo.to_string()).or_default();
-    if set.len() >= MAX_CURSOR_ENTRIES && !set.contains(&tag) {
-        let remove_n = (set.len() + 1).saturating_sub(MAX_CURSOR_ENTRIES);
-        let to_drop: Vec<_> = set.iter().take(remove_n).cloned().collect();
-        for k in to_drop {
-            set.remove(&k);
-        }
-    }
-    set.insert(tag);
+    let _ = set.insert_bounded(tag, MAX_CURSOR_ENTRIES);
 }
 
 pub(super) fn insert_cursor_branch_head(
-    map: &mut HashMap<String, String>,
+    map: &mut BoundedCursorMap<String, String>,
     repo: String,
     sha: String,
 ) {
-    if map.len() >= MAX_CURSOR_ENTRIES
-        && !map.contains_key(&repo)
-        && let Some(k) = map.keys().next().cloned()
-    {
-        map.remove(&k);
-    }
-    map.insert(repo, sha);
+    map.insert_bounded(repo, sha, MAX_CURSOR_ENTRIES);
 }
 
 pub(super) fn is_untrusted_pr(repo: &str, pr: &GhPullRequest) -> bool {
@@ -352,8 +528,8 @@ pub(super) fn evaluate_check_suite_rerun(
 }
 
 pub(super) fn clear_pr_seen_state(
-    seen_shas: &mut HashSet<(String, String)>,
-    seen_pr_keys: &mut HashSet<(String, u64, String, String)>,
+    seen_shas: &mut BoundedCursorSet<(String, String)>,
+    seen_pr_keys: &mut BoundedCursorSet<(String, u64, String, String)>,
     repo: &str,
     pr_number: u64,
     head_sha: Option<&str>,
@@ -362,7 +538,7 @@ pub(super) fn clear_pr_seen_state(
     if let Some(sha) = head_sha {
         affected_shas.insert(sha.to_string());
     }
-    let before_keys = seen_pr_keys.len();
+    let before_keys = seen_pr_keys.order.len();
     seen_pr_keys.retain(|(r, n, h, _)| {
         let matches_pr = r == repo && *n == pr_number;
         let matches_sha = head_sha.is_none_or(|s| s == h);
@@ -373,7 +549,7 @@ pub(super) fn clear_pr_seen_state(
             true
         }
     });
-    let removed_keys = before_keys.saturating_sub(seen_pr_keys.len());
+    let removed_keys = before_keys.saturating_sub(seen_pr_keys.order.len());
     let mut removed_shas = 0usize;
     for sha in affected_shas {
         let still_referenced = seen_pr_keys
@@ -503,14 +679,26 @@ impl GitHubPoller {
                         () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
                     }
                 }
-                for repo in &self.config.repos {
-                    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-                        return;
-                    }
-                    if let Err(e) = self.poll_repo(repo).await {
-                        let redacted_err = self.sanitize_error(&format!("{e:#}"), None);
-                        warn!(repo = %repo, error = %redacted_err, "GitHub poll cycle failed");
-                    }
+                let me = Arc::clone(&self);
+                let sd_loop = shutdown_rx.clone();
+                let poll_cycle = futures::stream::iter(self.config.repos.iter())
+                    .for_each_concurrent(MAX_CONCURRENT_REPO_POLLS, |repo| {
+                        let me = Arc::clone(&me);
+                        let sd = sd_loop.clone();
+                        async move {
+                            if sd.as_ref().is_some_and(|rx| *rx.borrow()) {
+                                return;
+                            }
+                            if let Err(e) = me.poll_repo(repo).await {
+                                let redacted_err = me.sanitize_error(&format!("{e:#}"), None);
+                                warn!(repo = %repo, error = %redacted_err, "GitHub poll cycle failed");
+                            }
+                        }
+                    });
+                tokio::select! {
+                    biased;
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                    () = poll_cycle => {}
                 }
             }
         }))
@@ -550,19 +738,27 @@ impl GitHubPoller {
             return Ok(());
         }
         let token = self.resolve_auth_token(repo).await?;
-        self.poll_open_prs(repo, token.as_deref()).await?;
+        let fetched_prs = self.fetch_open_prs_page(repo, token.as_deref()).await?;
         if self.rate_limit_remaining_ms().await > 0 {
             return Ok(());
         }
-        if let Err(e) = self.poll_default_branch(repo, token.as_deref()).await {
-            warn!(repo = %repo, error = %e, "GitHub default-branch poll failed");
-        }
-        if self.rate_limit_remaining_ms().await > 0 {
-            return Ok(());
-        }
-        if let Err(e) = self.poll_release_tags(repo, token.as_deref()).await {
-            warn!(repo = %repo, error = %e, "GitHub release tag poll failed");
-        }
+        let prs_fut = async {
+            if let Some(fetched) = fetched_prs {
+                self.process_fetched_open_prs(repo, token.as_deref(), fetched)
+                    .await;
+            }
+        };
+        let refs_fut = async {
+            if let Err(e) = self.poll_default_branch(repo, token.as_deref()).await {
+                warn!(repo = %repo, error = %e, "GitHub default-branch poll failed");
+            }
+            if self.rate_limit_remaining_ms().await == 0
+                && let Err(e) = self.poll_release_tags(repo, token.as_deref()).await
+            {
+                warn!(repo = %repo, error = %e, "GitHub release tag poll failed");
+            }
+        };
+        tokio::join!(prs_fut, refs_fut);
         Ok(())
     }
 
@@ -840,10 +1036,14 @@ impl GitHubPoller {
         })
     }
 
-    pub(super) async fn poll_open_prs(&self, repo: &str, token: Option<&str>) -> Result<()> {
+    pub(super) async fn fetch_open_prs_page(
+        &self,
+        repo: &str,
+        token: Option<&str>,
+    ) -> Result<Option<FetchedOpenPrs>> {
         validate_repo_slug(repo)?;
         let url = format!(
-            "{}/repos/{}/pulls?state=open&per_page=100",
+            "{}/repos/{}/pulls?state=open&sort=updated&direction=desc&per_page=100",
             self.config.api_base_url.trim_end_matches('/'),
             repo
         );
@@ -870,7 +1070,7 @@ impl GitHubPoller {
         let (prs, response_etag, truncated, from_pulls_cache) = match fetched {
             PaginatedFetch::NotFound => {
                 self.open_prs_cache.write().await.remove(repo);
-                return Ok(());
+                return Ok(None);
             }
             PaginatedFetch::NotModified => {
                 let cached = self
@@ -881,7 +1081,7 @@ impl GitHubPoller {
                     .cloned()
                     .unwrap_or_default();
                 if cached.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 (cached, None, false, true)
             }
@@ -907,197 +1107,225 @@ impl GitHubPoller {
             }
         };
 
-        let mut all_succeeded = true;
-        let now_ms = unix_now_ms();
-        for pr in prs {
-            let base_sha = pr.base.as_ref().map(|b| b.sha.clone()).unwrap_or_default();
-            let key = (repo.to_string(), pr.head.sha.clone());
-            let detailed_key = (
-                repo.to_string(),
-                pr.number,
-                pr.head.sha.clone(),
-                base_sha.clone(),
-            );
-            let fail_key = (repo.to_string(), pr.number, pr.head.sha.clone());
-            let mut manual_rerun_reason: Option<&'static str> = None;
-            if let Some(expected_sha) = self
-                .pending_admin_reruns
-                .write()
-                .await
-                .remove(&(repo.to_string(), pr.number))
-                && expected_sha
-                    .as_deref()
-                    .is_none_or(|s| s.eq_ignore_ascii_case(&pr.head.sha))
-            {
-                manual_rerun_reason = Some("admin_api");
-            }
-            let already_seen = {
-                let seen_shas = self.seen_shas.read().await;
-                if !seen_shas.contains(&key) {
-                    false
-                } else {
-                    let cur = self.cursors.read().await;
-                    if cur.seen_pr_keys.contains(&detailed_key) {
-                        true
-                    } else {
-                        !cur.seen_pr_keys
-                            .iter()
-                            .any(|(r, _, h, _)| r == repo && h == &pr.head.sha)
-                    }
-                }
-            };
-            let circuit_breaker_open = self
-                .pr_failures
-                .read()
-                .await
-                .get(&fail_key)
-                .is_some_and(|backoff| backoff.attempts >= self.max_pr_failure_attempts);
-            if manual_rerun_reason.is_none() && (already_seen || circuit_breaker_open) {
-                if self
-                    .check_suite_rerun_requested(repo, pr.number, &pr.head.sha, token)
-                    .await
-                    .is_some()
-                {
-                    manual_rerun_reason = Some("check_suite_rerequested");
-                } else if self
-                    .check_pr_recheck_comment(repo, pr.number, token)
-                    .await
-                    .is_some()
-                {
-                    manual_rerun_reason = Some("comment_recheck");
-                } else {
-                    continue;
-                }
-            }
+        Ok(Some(FetchedOpenPrs {
+            prs,
+            etag_key,
+            response_etag,
+            truncated,
+            from_pulls_cache,
+        }))
+    }
 
-            if let Some(reason) = manual_rerun_reason {
-                self.pr_failures.write().await.remove(&fail_key);
-                let cleared_seen = {
-                    let mut seen_shas = self.seen_shas.write().await;
-                    let mut cur = self.cursors.write().await;
-                    clear_pr_seen_state(
-                        &mut seen_shas,
-                        &mut cur.seen_pr_keys,
-                        repo,
+    pub(super) async fn process_fetched_open_prs(
+        &self,
+        repo: &str,
+        token: Option<&str>,
+        fetched: FetchedOpenPrs,
+    ) {
+        let all_succeeded = AtomicBool::new(true);
+        let max_concurrency = self.max_concurrent_pr_polls.max(1);
+        futures::stream::iter(fetched.prs)
+            .for_each_concurrent(max_concurrency, |pr| {
+                let all_succeeded = &all_succeeded;
+                async move {
+                    let base_sha = pr.base.as_ref().map(|b| b.sha.clone()).unwrap_or_default();
+                    let key = (repo.to_string(), pr.head.sha.clone());
+                    let detailed_key = (
+                        repo.to_string(),
                         pr.number,
-                        Some(&pr.head.sha),
-                    )
-                };
-                self.persist_cursors().await;
-                self.telemetry.write().await.manual_reruns_triggered += 1;
-                info!(
-                    repo = %repo,
-                    pr = pr.number,
-                    sha = %pr.head.sha,
-                    reason,
-                    cleared_seen,
-                    "triggering manual Sumex CI re-run for PR"
-                );
-            }
-
-            // Immediately cancel any obsolete in-flight run for an older SHA on this PR and reset
-            // stale failure backoff entries so a fresh commit starts cleanly at attempt 1.
-            self.cancel_superseded_pr_run(repo, pr.number, &pr.head.sha);
-            self.pr_failures
-                .write()
-                .await
-                .retain(|(r, n, s), _| !(r == repo && *n == pr.number && s != &pr.head.sha));
-            let prior_attempts =
-                if let Some(backoff) = self.pr_failures.read().await.get(&fail_key).copied() {
-                    if backoff.attempts >= self.max_pr_failure_attempts {
-                        continue;
-                    }
-                    if is_pr_backoff_active(now_ms, backoff.next_retry_ms) {
-                        // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
-                        all_succeeded = false;
-                        continue;
-                    }
-                    backoff.attempts
-                } else {
-                    0
-                };
-
-            let next_attempt = prior_attempts.saturating_add(1);
-            match self.process_pr(repo, &pr, next_attempt).await {
-                Ok(()) => {
-                    self.pr_failures.write().await.remove(&fail_key);
-                    insert_cursor_sha(&mut *self.seen_shas.write().await, key);
-                    insert_cursor_pr_key(
-                        &mut self.cursors.write().await.seen_pr_keys,
-                        detailed_key,
+                        pr.head.sha.clone(),
+                        base_sha.clone(),
                     );
-                    self.persist_cursors().await;
-                }
-                Err(e) if crate::engine::is_run_cancelled_error(&e) => {
-                    // Superseded by a newer commit SHA: do not penalize retry backoff or cache ETag.
-                    all_succeeded = false;
-                    info!(
-                        repo = %repo,
-                        pr = pr.number,
-                        sha = %pr.head.sha,
-                        "PR run cancelled because a newer commit superseded it"
-                    );
-                }
-                Err(e) => {
-                    let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
-                    let non_retryable_timeout =
-                        super::checks::is_non_retryable_step_timeout(&redacted_err);
-                    let attempts = {
-                        let mut failures = self.pr_failures.write().await;
-                        if failures.len() >= MAX_PR_FAILURE_ENTRIES
-                            && !failures.contains_key(&fail_key)
-                            && let Some(oldest) = failures
-                                .iter()
-                                .min_by_key(|(_, v)| v.next_retry_ms)
-                                .map(|(k, _)| k.clone())
-                        {
-                            failures.remove(&oldest);
-                        }
-                        let entry = failures.entry(fail_key).or_insert(PrFailureBackoff {
-                            attempts: 0,
-                            next_retry_ms: 0,
-                        });
-                        entry.attempts = if non_retryable_timeout {
-                            self.max_pr_failure_attempts
+                    let fail_key = (repo.to_string(), pr.number, pr.head.sha.clone());
+                    let mut manual_rerun_reason: Option<&'static str> = None;
+                    if let Some(expected_sha) = self
+                        .pending_admin_reruns
+                        .write()
+                        .await
+                        .remove(&(repo.to_string(), pr.number))
+                        && expected_sha
+                            .as_deref()
+                            .is_none_or(|s| s.eq_ignore_ascii_case(&pr.head.sha))
+                    {
+                        manual_rerun_reason = Some("admin_api");
+                    }
+                    let already_seen = {
+                        let seen_shas = self.seen_shas.read().await;
+                        if !seen_shas.contains(&key) {
+                            false
                         } else {
-                            entry.attempts.saturating_add(1)
-                        };
-                        let exp_shift = entry.attempts.saturating_sub(1).min(6);
-                        let delay_ms = self
-                            .pr_failure_initial_backoff_ms
-                            .saturating_mul(1u64 << exp_shift)
-                            .min(MAX_RATE_LIMIT_BACKOFF_MS);
-                        entry.next_retry_ms = unix_now_ms().saturating_add(delay_ms);
-                        entry.attempts
+                            let cur = self.cursors.read().await;
+                            if cur.seen_pr_keys.contains(&detailed_key) {
+                                true
+                            } else {
+                                !cur.seen_pr_keys
+                                    .iter()
+                                    .any(|(r, _, h, _)| r == repo && h == &pr.head.sha)
+                            }
+                        }
                     };
-                    if attempts < self.max_pr_failure_attempts {
-                        all_succeeded = false;
+                    let circuit_breaker_open = self
+                        .pr_failures
+                        .read()
+                        .await
+                        .get(&fail_key)
+                        .is_some_and(|backoff| backoff.attempts >= self.max_pr_failure_attempts);
+                    if manual_rerun_reason.is_none() && (already_seen || circuit_breaker_open) {
+                        if self
+                            .check_suite_rerun_requested(repo, pr.number, &pr.head.sha, token)
+                            .await
+                            .is_some()
+                        {
+                            manual_rerun_reason = Some("check_suite_rerequested");
+                        } else if self
+                            .check_pr_recheck_comment(repo, pr.number, token)
+                            .await
+                            .is_some()
+                        {
+                            manual_rerun_reason = Some("comment_recheck");
+                        } else {
+                            return;
+                        }
                     }
-                    warn!(
-                        repo = %repo,
-                        pr = pr.number,
-                        sha = %pr.head.sha,
-                        attempts,
-                        max_attempts = self.max_pr_failure_attempts,
-                        error = %redacted_err,
-                        "failed processing PR"
-                    );
-                }
-            }
-        }
 
-        if !from_pulls_cache {
-            if all_succeeded && !truncated {
-                if let Some(etag) = response_etag {
-                    self.etags.write().await.insert(etag_key, etag);
+                    if let Some(reason) = manual_rerun_reason {
+                        self.pr_failures.write().await.remove(&fail_key);
+                        let cleared_seen = {
+                            let mut seen_shas = self.seen_shas.write().await;
+                            let mut cur = self.cursors.write().await;
+                            clear_pr_seen_state(
+                                &mut seen_shas,
+                                &mut cur.seen_pr_keys,
+                                repo,
+                                pr.number,
+                                Some(&pr.head.sha),
+                            )
+                        };
+                        self.persist_cursors().await;
+                        self.telemetry.write().await.manual_reruns_triggered += 1;
+                        info!(
+                            repo = %repo,
+                            pr = pr.number,
+                            sha = %pr.head.sha,
+                            reason,
+                            cleared_seen,
+                            "triggering manual Sumex CI re-run for PR"
+                        );
+                    }
+
+                    // Immediately cancel any obsolete in-flight run for an older SHA on this PR and reset
+                    // stale failure backoff entries so a fresh commit starts cleanly at attempt 1.
+                    self.cancel_superseded_pr_run(repo, pr.number, &pr.head.sha);
+                    self.pr_failures.write().await.retain(|(r, n, s), _| {
+                        !(r == repo && *n == pr.number && s != &pr.head.sha)
+                    });
+                    let prior_attempts = if let Some(backoff) =
+                        self.pr_failures.read().await.get(&fail_key).copied()
+                    {
+                        if backoff.attempts >= self.max_pr_failure_attempts {
+                            return;
+                        }
+                        let now_ms = unix_now_ms();
+                        if is_pr_backoff_active(now_ms, backoff.next_retry_ms) {
+                            // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
+                            all_succeeded.store(false, Ordering::Release);
+                            return;
+                        }
+                        backoff.attempts
+                    } else {
+                        0
+                    };
+
+                    let next_attempt = prior_attempts.saturating_add(1);
+                    match self.process_pr(repo, &pr, next_attempt).await {
+                        Ok(()) => {
+                            self.pr_failures.write().await.remove(&fail_key);
+                            insert_cursor_sha(&mut *self.seen_shas.write().await, key);
+                            insert_cursor_pr_key(
+                                &mut self.cursors.write().await.seen_pr_keys,
+                                detailed_key,
+                            );
+                            self.persist_cursors().await;
+                        }
+                        Err(e) if crate::engine::is_run_cancelled_error(&e) => {
+                            // Superseded by a newer commit SHA: do not penalize retry backoff or cache ETag.
+                            all_succeeded.store(false, Ordering::Release);
+                            info!(
+                                repo = %repo,
+                                pr = pr.number,
+                                sha = %pr.head.sha,
+                                "PR run cancelled because a newer commit superseded it"
+                            );
+                        }
+                        Err(e) => {
+                            let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
+                            let non_retryable_timeout =
+                                super::checks::is_non_retryable_step_timeout(&redacted_err);
+                            let attempts = {
+                                let mut failures = self.pr_failures.write().await;
+                                if failures.len() >= MAX_PR_FAILURE_ENTRIES
+                                    && !failures.contains_key(&fail_key)
+                                    && let Some(oldest) = failures
+                                        .iter()
+                                        .min_by_key(|(_, v)| v.next_retry_ms)
+                                        .map(|(k, _)| k.clone())
+                                {
+                                    failures.remove(&oldest);
+                                }
+                                let entry = failures.entry(fail_key).or_insert(PrFailureBackoff {
+                                    attempts: 0,
+                                    next_retry_ms: 0,
+                                });
+                                entry.attempts = if non_retryable_timeout {
+                                    self.max_pr_failure_attempts
+                                } else {
+                                    entry.attempts.saturating_add(1)
+                                };
+                                let exp_shift = entry.attempts.saturating_sub(1).min(6);
+                                let delay_ms = self
+                                    .pr_failure_initial_backoff_ms
+                                    .saturating_mul(1u64 << exp_shift)
+                                    .min(MAX_RATE_LIMIT_BACKOFF_MS);
+                                entry.next_retry_ms = unix_now_ms().saturating_add(delay_ms);
+                                entry.attempts
+                            };
+                            if attempts < self.max_pr_failure_attempts {
+                                all_succeeded.store(false, Ordering::Release);
+                            }
+                            warn!(
+                                repo = %repo,
+                                pr = pr.number,
+                                sha = %pr.head.sha,
+                                attempts,
+                                max_attempts = self.max_pr_failure_attempts,
+                                error = %redacted_err,
+                                "failed processing PR"
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+
+        let succeeded = all_succeeded.load(Ordering::Acquire);
+        if !fetched.from_pulls_cache {
+            if succeeded && !fetched.truncated {
+                if let Some(etag) = fetched.response_etag {
+                    self.etags.write().await.insert(fetched.etag_key, etag);
                 }
             } else {
-                self.etags.write().await.remove(&etag_key);
+                self.etags.write().await.remove(&fetched.etag_key);
             }
-        } else if !all_succeeded {
-            self.etags.write().await.remove(&etag_key);
+        } else if !succeeded {
+            self.etags.write().await.remove(&fetched.etag_key);
         }
+    }
 
+    #[cfg(test)]
+    pub(super) async fn poll_open_prs(&self, repo: &str, token: Option<&str>) -> Result<()> {
+        if let Some(fetched) = self.fetch_open_prs_page(repo, token).await? {
+            self.process_fetched_open_prs(repo, token, fetched).await;
+        }
         Ok(())
     }
 
@@ -1277,11 +1505,10 @@ impl GitHubPoller {
         let seeded_now = {
             let mut cur = self.cursors.write().await;
             if !cur.seen_tags.contains_key(repo) && self.config.seed_initial_refs {
-                let initial: HashSet<String> = v_tags
-                    .iter()
-                    .take(MAX_CURSOR_ENTRIES)
-                    .map(|t| t.name.clone())
-                    .collect();
+                let mut initial = BoundedCursorSet::new();
+                for t in v_tags.iter().take(MAX_CURSOR_ENTRIES) {
+                    let _ = initial.insert_bounded(t.name.clone(), MAX_CURSOR_ENTRIES);
+                }
                 cur.seen_tags.insert(repo.to_string(), initial);
                 true
             } else {
@@ -1339,6 +1566,114 @@ impl GitHubPoller {
         Ok(())
     }
 
+    pub(super) async fn watch_pr_supersede(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        expected_sha: &str,
+        initial_token: Option<String>,
+        cancel_tx: tokio::sync::watch::Sender<bool>,
+        interval: Duration,
+    ) {
+        let Ok(client) = self.http_client() else {
+            return;
+        };
+        let url = format!(
+            "{}/repos/{}/pulls/{}",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            pr_number
+        );
+        let mut active_token = initial_token;
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Delay the initial tick by `interval` so fast runs emit zero extra API calls.
+        ticker.tick().await;
+        let mut etag: Option<String> = None;
+        loop {
+            ticker.tick().await;
+            if *cancel_tx.borrow() {
+                break;
+            }
+            if self.rate_limit_remaining_ms().await > 0 {
+                continue;
+            }
+            let mut retried_401 = false;
+            let resp = loop {
+                let mut req = client
+                    .get(&url)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28");
+                if let Some(ref t) = active_token {
+                    req = req.bearer_auth(t);
+                }
+                if let Some(ref e) = etag {
+                    req = req.header("If-None-Match", e);
+                }
+                let Ok(r) = req.send().await else {
+                    break None;
+                };
+                if r.status() == StatusCode::UNAUTHORIZED
+                    && self.config.app_auth.is_some()
+                    && !retried_401
+                {
+                    retried_401 = true;
+                    self.invalidate_auth_token(repo).await;
+                    active_token = self.resolve_auth_token(repo).await.ok().flatten();
+                    continue;
+                }
+                break Some(r);
+            };
+            let Some(resp) = resp else {
+                continue;
+            };
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            if status == StatusCode::NOT_MODIFIED {
+                self.record_rate_limit(status, &headers).await;
+                continue;
+            }
+            if !status.is_success() {
+                let body = crate::http_util::read_capped_text(
+                    resp,
+                    crate::http_util::MAX_ERROR_BODY_BYTES,
+                )
+                .await
+                .unwrap_or_default();
+                self.record_rate_limit_with_body(status, &headers, Some(&body))
+                    .await;
+                continue;
+            }
+            self.record_rate_limit(status, &headers).await;
+            if let Some(new_etag) = headers
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+            {
+                etag = Some(new_etag.to_string());
+            }
+            let Ok(doc) = crate::http_util::read_capped_json::<serde_json::Value>(
+                resp,
+                crate::http_util::MAX_API_RESPONSE_BYTES,
+            )
+            .await
+            else {
+                continue;
+            };
+            let head_changed = doc
+                .pointer("/head/sha")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s != expected_sha);
+            let closed = doc
+                .get("state")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.eq_ignore_ascii_case("open"));
+            if head_changed || closed {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        }
+    }
+
     pub(super) async fn process_pr(
         &self,
         repo: &str,
@@ -1358,14 +1693,6 @@ impl GitHubPoller {
                     .is_some_and(|active| active.head_sha == self.head_sha)
                 {
                     guard.remove(&self.key);
-                }
-            }
-        }
-        struct WatcherAbortGuard(Option<tokio::task::JoinHandle<()>>);
-        impl Drop for WatcherAbortGuard {
-            fn drop(&mut self) {
-                if let Some(handle) = self.0.take() {
-                    handle.abort();
                 }
             }
         }
@@ -1498,81 +1825,8 @@ impl GitHubPoller {
             origin_ref: Some(format!("https://github.com/{repo}/pull/{}", pr.number)),
         };
 
-        let _watcher_guard =
-            WatcherAbortGuard(self.supersede_watch_interval.and_then(|interval| {
-                let client = self.http.as_ref().ok()?.clone();
-                let url = format!(
-                    "{}/repos/{}/pulls/{}",
-                    self.config.api_base_url.trim_end_matches('/'),
-                    repo,
-                    pr.number
-                );
-                let expected_sha = pr.head.sha.clone();
-                let tok = token.clone();
-                let tx = cancel_tx.clone();
-                Some(tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(interval);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    // Delay the initial tick by `interval` so fast runs emit zero extra API calls.
-                    ticker.tick().await;
-                    let mut etag: Option<String> = None;
-                    loop {
-                        ticker.tick().await;
-                        if *tx.borrow() {
-                            break;
-                        }
-                        let mut req = client
-                            .get(&url)
-                            .header("Accept", "application/vnd.github+json")
-                            .header("X-GitHub-Api-Version", "2022-11-28");
-                        if let Some(ref t) = tok {
-                            req = req.bearer_auth(t);
-                        }
-                        if let Some(ref e) = etag {
-                            req = req.header("If-None-Match", e);
-                        }
-                        let Ok(resp) = req.send().await else {
-                            continue;
-                        };
-                        if resp.status() == StatusCode::NOT_MODIFIED {
-                            continue;
-                        }
-                        if !resp.status().is_success() {
-                            continue;
-                        }
-                        if let Some(new_etag) = resp
-                            .headers()
-                            .get(reqwest::header::ETAG)
-                            .and_then(|v| v.to_str().ok())
-                        {
-                            etag = Some(new_etag.to_string());
-                        }
-                        let Ok(doc) = crate::http_util::read_capped_json::<serde_json::Value>(
-                            resp,
-                            crate::http_util::MAX_API_RESPONSE_BYTES,
-                        )
-                        .await
-                        else {
-                            continue;
-                        };
-                        let head_changed = doc
-                            .pointer("/head/sha")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| s != expected_sha);
-                        let closed = doc
-                            .get("state")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.eq_ignore_ascii_case("open"));
-                        if head_changed || closed {
-                            let _ = tx.send(true);
-                            break;
-                        }
-                    }
-                }))
-            }));
-
-        let (run_res, step_checks_outcome) = self
-            .execute_with_live_step_checks(
+        let (run_res, step_checks_outcome) = {
+            let mut exec_fut = std::pin::pin!(self.execute_with_live_step_checks(
                 repo,
                 &pr.head.sha,
                 "Sumex CI",
@@ -1597,9 +1851,28 @@ impl GitHubPoller {
                     pr_number: Some(pr.number),
                     head_sha: Some(pr.head.sha.clone()),
                 },
-            )
-            .await;
-        drop(_watcher_guard);
+            ));
+            let mut watch_fut = std::pin::pin!(async {
+                if let Some(interval) = self.supersede_watch_interval {
+                    self.watch_pr_supersede(
+                        repo,
+                        pr.number,
+                        &pr.head.sha,
+                        token.clone(),
+                        cancel_tx.clone(),
+                        interval,
+                    )
+                    .await;
+                }
+                std::future::pending::<()>().await
+            });
+            loop {
+                tokio::select! {
+                    res = &mut exec_fut => break res,
+                    () = &mut watch_fut => {}
+                }
+            }
+        };
 
         match run_res {
             Ok(res) => {
@@ -1713,6 +1986,16 @@ impl GitHubPoller {
                             "title": truncate(&format!("Sumex CI — Superseded (PR #{})", pr.number), 255),
                             "summary": "Run was cancelled because a newer commit was pushed to this pull request.",
                         }),
+                    )
+                    .await;
+                let _ = self
+                    .post_commit_status(
+                        repo,
+                        &pr.head.sha,
+                        "Sumex CI",
+                        "error",
+                        &format!("Superseded by newer commit on PR #{}", pr.number),
+                        None,
                     )
                     .await;
                 return Err(e);

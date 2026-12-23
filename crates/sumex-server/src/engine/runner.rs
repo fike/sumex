@@ -2,7 +2,7 @@
 
 use super::merge_queue_exec::{
     AutoMergeMode, MergeCommitRequest, MergeEntryMeta, MergeExecutionStatus, PolicyStackLayer,
-    evaluate_combined_stack_policy, promoted_layer_from_meta,
+    PromotedLayer, evaluate_combined_stack_policy, promoted_layer_from_meta,
 };
 use super::pipeline_io::{
     collect_and_store_outputs, eval_should_run, is_single_normal_component,
@@ -57,6 +57,62 @@ struct WaveFailure {
     step_results: Vec<RunStepResult>,
     diagnostics: Vec<DistilledDiagnostics>,
     dag: Option<Box<sumex_core::DagSpec>>,
+}
+
+struct PatchCoreInput<'a> {
+    run_id: &'a str,
+    tx: &'a broadcast::Sender<pb::RunEvent>,
+    queued_in_mq: &'a mut bool,
+    run_permit: &'a mut Option<tokio::sync::OwnedSemaphorePermit>,
+    sub: PatchSubmission,
+    options: TrustedExecutionOptions,
+    observer: Option<mpsc::Sender<pb::RunEvent>>,
+}
+
+struct AbortQueuedWaitInput<'a> {
+    outcome: QueueWaitOutcome,
+    cancel_reason: &'a str,
+    wait_timeout: std::time::Duration,
+    run_id: &'a str,
+    lane_key: &'a (String, String),
+    queued_in_mq: &'a mut bool,
+    sub: &'a PatchSubmission,
+    tx: &'a broadcast::Sender<pb::RunEvent>,
+    observer: Option<&'a mpsc::Sender<pb::RunEvent>>,
+    t0: Instant,
+    policy_eval: PolicyEvaluation,
+}
+
+enum QueueWaitOutcome {
+    Notified,
+    Cancelled,
+    TimedOut,
+}
+
+async fn await_merge_queue_signal(
+    ext_cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    deadline: tokio::time::Instant,
+) -> QueueWaitOutcome {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(ext_cancel_rx) => QueueWaitOutcome::Cancelled,
+        () = tokio::time::sleep_until(deadline) => QueueWaitOutcome::TimedOut,
+        () = notified => QueueWaitOutcome::Notified,
+    }
+}
+
+async fn reacquire_run_permit(
+    sem: Arc<tokio::sync::Semaphore>,
+    ext_cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, QueueWaitOutcome> {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(ext_cancel_rx) => Err(QueueWaitOutcome::Cancelled),
+        () = tokio::time::sleep_until(deadline) => Err(QueueWaitOutcome::TimedOut),
+        permit = sem.acquire_owned() => permit.map_err(|_| QueueWaitOutcome::Cancelled),
+    }
 }
 
 struct SingleRunInput {
@@ -367,11 +423,12 @@ impl SumexEngine {
             }
         }
 
-        let _run_permit = self
-            .active_run_semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow::Error::new(ServerOverloadedError))?;
+        let mut run_permit = Some(
+            self.active_run_semaphore
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| anyhow::Error::new(ServerOverloadedError))?,
+        );
         let _active_run = self.cas.enter_active_run();
         let run_id = explicit_run_id.unwrap_or_else(|| format!("run_{}", Ulid::generate()));
         let tx = self.register_events(&run_id);
@@ -381,26 +438,28 @@ impl SumexEngine {
             queued_in_mq: false,
         };
 
-        self.execute_patch_core(
-            &run_id,
-            &tx,
-            &mut guard.queued_in_mq,
+        self.execute_patch_core(PatchCoreInput {
+            run_id: &run_id,
+            tx: &tx,
+            queued_in_mq: &mut guard.queued_in_mq,
+            run_permit: &mut run_permit,
             sub,
             options,
             observer,
-        )
+        })
         .await
     }
 
-    async fn execute_patch_core(
-        &self,
-        run_id: &str,
-        tx: &broadcast::Sender<pb::RunEvent>,
-        queued_in_mq: &mut bool,
-        sub: PatchSubmission,
-        options: TrustedExecutionOptions,
-        observer: Option<mpsc::Sender<pb::RunEvent>>,
-    ) -> Result<RunResult> {
+    async fn execute_patch_core(&self, input: PatchCoreInput<'_>) -> Result<RunResult> {
+        let PatchCoreInput {
+            run_id,
+            tx,
+            queued_in_mq,
+            run_permit,
+            sub,
+            options,
+            observer,
+        } = input;
         let base_repo = options.trusted_base_repo.clone();
         let t0 = Instant::now();
         let run_id = run_id.to_string();
@@ -555,6 +614,8 @@ impl SumexEngine {
         let mut initial_ws_opt = Some(initial_ws);
         let mut ext_cancel_rx = options.cancel_rx.clone();
         let mut respec_retries: usize = 0;
+        let wait_timeout = self.merge_queue_config.effective_wait_timeout();
+        let wait_deadline = tokio::time::Instant::now() + wait_timeout;
 
         loop {
             let notified = self.merge_coordinator.notify.notified();
@@ -612,68 +673,79 @@ impl SumexEngine {
                         "speculative merge queue entry '{run_id}' disappeared before completion"
                     ));
                 }
-                tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(&mut ext_cancel_rx) => {
-                        let err = anyhow::Error::new(RunCancelledError {
-                            reason: "run cancelled while waiting for speculative merge slot".to_string(),
-                        });
-                        self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
-                        let _ = self
-                            .finalize_terminal_run(TerminalRunInput {
+                drop(run_permit.take());
+                match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
+                    QueueWaitOutcome::Notified => continue,
+                    outcome => {
+                        return Err(self
+                            .abort_queued_wait(AbortQueuedWaitInput {
+                                outcome,
+                                cancel_reason: "run cancelled while waiting for speculative merge slot",
+                                wait_timeout,
                                 run_id: &run_id,
+                                lane_key: &lane_key,
+                                queued_in_mq,
                                 sub: &sub,
                                 tx,
                                 observer: observer.as_ref(),
-                                virtual_tree_hash: "",
-                                final_state: "CANCELLED",
-                                patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                                t0,
                                 policy_eval: individual_policy,
-                                steps: vec![],
-                                diagnostics: vec![],
-                                eval_verdicts: vec![],
-                                dag: None,
-                                pipeline_sha256: None,
-                                head_sha: None,
-                                best_effort: true,
                             })
-                            .await;
-                        return Err(err);
+                            .await);
                     }
-                    () = &mut notified => continue,
                 }
             };
 
             if stack.has_path_conflict {
-                tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(&mut ext_cancel_rx) => {
-                        let err = anyhow::Error::new(RunCancelledError {
-                            reason: "run cancelled while waiting for conflicting patch ahead".to_string(),
-                        });
-                        self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
-                        let _ = self
-                            .finalize_terminal_run(TerminalRunInput {
+                drop(run_permit.take());
+                match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
+                    QueueWaitOutcome::Notified => continue,
+                    outcome => {
+                        return Err(self
+                            .abort_queued_wait(AbortQueuedWaitInput {
+                                outcome,
+                                cancel_reason: "run cancelled while waiting for conflicting patch ahead",
+                                wait_timeout,
                                 run_id: &run_id,
+                                lane_key: &lane_key,
+                                queued_in_mq,
                                 sub: &sub,
                                 tx,
                                 observer: observer.as_ref(),
-                                virtual_tree_hash: "",
-                                final_state: "CANCELLED",
-                                patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                                t0,
                                 policy_eval: individual_policy,
-                                steps: vec![],
-                                diagnostics: vec![],
-                                eval_verdicts: vec![],
-                                dag: None,
-                                pipeline_sha256: None,
-                                head_sha: None,
-                                best_effort: true,
                             })
-                            .await;
-                        return Err(err);
+                            .await);
                     }
-                    () = &mut notified => continue,
+                }
+            }
+
+            if run_permit.is_none() {
+                match reacquire_run_permit(
+                    Arc::clone(&self.active_run_semaphore),
+                    &mut ext_cancel_rx,
+                    wait_deadline,
+                )
+                .await
+                {
+                    Ok(permit) => *run_permit = Some(permit),
+                    Err(outcome) => {
+                        return Err(self
+                            .abort_queued_wait(AbortQueuedWaitInput {
+                                outcome,
+                                cancel_reason: "run cancelled while waiting for execution permit",
+                                wait_timeout,
+                                run_id: &run_id,
+                                lane_key: &lane_key,
+                                queued_in_mq,
+                                sub: &sub,
+                                tx,
+                                observer: observer.as_ref(),
+                                t0,
+                                policy_eval: individual_policy,
+                            })
+                            .await);
+                    }
                 }
             }
 
@@ -727,16 +799,32 @@ impl SumexEngine {
                     Ok(ws) => ws,
                     Err(PatchError::StackConflict { patch_id, reason }) => {
                         if should_wait_after_stack_conflict(stack.patches.len()) {
-                            tokio::select! {
-                                biased;
-                                () = wait_for_shutdown(&mut ext_cancel_rx) => {
-                                    let err = anyhow::Error::new(RunCancelledError {
-                                        reason: "run cancelled after stack conflict wait".to_string(),
-                                    });
-                                    self.reject_and_cleanup_queue_entry(&run_id, &lane_key, None, queued_in_mq);
-                                    return Err(err);
+                            drop(run_permit.take());
+                            match await_merge_queue_signal(
+                                &mut ext_cancel_rx,
+                                notified,
+                                wait_deadline,
+                            )
+                            .await
+                            {
+                                QueueWaitOutcome::Notified => continue,
+                                outcome => {
+                                    return Err(self
+                                        .abort_queued_wait(AbortQueuedWaitInput {
+                                            outcome,
+                                            cancel_reason: "run cancelled after stack conflict wait",
+                                            wait_timeout,
+                                            run_id: &run_id,
+                                            lane_key: &lane_key,
+                                            queued_in_mq,
+                                            sub: &sub,
+                                            tx,
+                                            observer: observer.as_ref(),
+                                            t0,
+                                            policy_eval: individual_policy,
+                                        })
+                                        .await);
                                 }
-                                () = &mut notified => continue,
                             }
                         }
                         self.reject_and_cleanup_queue_entry(
@@ -987,29 +1075,52 @@ impl SumexEngine {
                     .cancel_invalidated(&report.invalidated_patch_ids);
             } else if report.status_after == Some(QueueItemStatus::Merged) {
                 let mut promoted_pairs = Vec::with_capacity(report.promoted_patches.len());
-                let mut promoted_layers = Vec::with_capacity(report.promoted_patches.len());
                 for p in &report.promoted_patches {
                     if let Some(meta) = self.merge_coordinator.take_entry(&p.patch_id) {
-                        promoted_layers.push(promoted_layer_from_meta(p, &meta));
                         promoted_pairs.push((p.clone(), meta));
                     }
                 }
-                self.merge_coordinator.record_promoted_layers(
-                    &lane_key,
-                    promoted_layers,
-                    lane_has_more,
-                );
                 if self.merge_queue_config.auto_merge_mode != AutoMergeMode::Disabled
                     && !promoted_pairs.is_empty()
                 {
-                    self.execute_promoted_merges(
+                    let (merged_layers, unmerged_ids) = self
+                        .execute_promoted_merges(
+                            &lane_key,
+                            &promoted_pairs,
+                            &active_ws.virtual_tree_hash,
+                            &sub.actor,
+                            lane_has_more,
+                        )
+                        .await;
+                    self.merge_coordinator.record_promoted_layers(
                         &lane_key,
-                        &promoted_pairs,
-                        &active_ws.virtual_tree_hash,
-                        &sub.actor,
+                        merged_layers,
                         lane_has_more,
-                    )
-                    .await;
+                    );
+                    if !unmerged_ids.is_empty() {
+                        let invalidated = {
+                            let mut mq = self
+                                .merge_queue
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            mq.demote_unmerged_and_invalidate_lane(
+                                &lane_key.0,
+                                &lane_key.1,
+                                &unmerged_ids,
+                            )
+                        };
+                        self.merge_coordinator.cancel_invalidated(&invalidated);
+                    }
+                } else {
+                    let promoted_layers = promoted_pairs
+                        .iter()
+                        .map(|(p, meta)| promoted_layer_from_meta(p, meta))
+                        .collect();
+                    self.merge_coordinator.record_promoted_layers(
+                        &lane_key,
+                        promoted_layers,
+                        lane_has_more,
+                    );
                 }
                 self.merge_coordinator.notify_waiters();
             } else {
@@ -1127,6 +1238,58 @@ impl SumexEngine {
         *queued_in_mq = false;
     }
 
+    async fn abort_queued_wait(&self, input: AbortQueuedWaitInput<'_>) -> anyhow::Error {
+        let AbortQueuedWaitInput {
+            outcome,
+            cancel_reason,
+            wait_timeout,
+            run_id,
+            lane_key,
+            queued_in_mq,
+            sub,
+            tx,
+            observer,
+            t0,
+            policy_eval,
+        } = input;
+        let (final_state, err) = match outcome {
+            QueueWaitOutcome::TimedOut => (
+                "FAILED",
+                anyhow::anyhow!(
+                    "speculative merge queue wait timed out after {}ms",
+                    wait_timeout.as_millis()
+                ),
+            ),
+            QueueWaitOutcome::Cancelled | QueueWaitOutcome::Notified => (
+                "CANCELLED",
+                anyhow::Error::new(RunCancelledError {
+                    reason: cancel_reason.to_string(),
+                }),
+            ),
+        };
+        self.reject_and_cleanup_queue_entry(run_id, lane_key, None, queued_in_mq);
+        let _ = self
+            .finalize_terminal_run(TerminalRunInput {
+                run_id,
+                sub,
+                tx,
+                observer,
+                virtual_tree_hash: "",
+                final_state,
+                patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                policy_eval,
+                steps: vec![],
+                diagnostics: vec![],
+                eval_verdicts: vec![],
+                dag: None,
+                pipeline_sha256: None,
+                head_sha: None,
+                best_effort: true,
+            })
+            .await;
+        err
+    }
+
     async fn execute_promoted_merges(
         &self,
         lane_key: &(String, String),
@@ -1134,7 +1297,7 @@ impl SumexEngine {
         virtual_tree_hash: &str,
         actor: &AuditActor,
         lane_has_more: bool,
-    ) {
+    ) -> (Vec<PromotedLayer>, Vec<String>) {
         let layers: Vec<PolicyStackLayer<'_>> = promoted
             .iter()
             .map(|(p, m)| PolicyStackLayer {
@@ -1151,8 +1314,10 @@ impl SumexEngine {
             .or_else(|| promoted.first().map(|(p, _)| p.base_commit.clone()))
             .unwrap_or_default();
         let mut advanced_oid: Option<String> = None;
+        let mut merged_layers = Vec::with_capacity(promoted.len());
+        let mut unmerged_ids = Vec::new();
 
-        for (patch, meta) in promoted {
+        for (idx, (patch, meta)) in promoted.iter().enumerate() {
             let receipt = if let Some(gated) =
                 merge_gate_receipt(&meta.individual_policy.decision, &combined_policy.decision)
             {
@@ -1174,11 +1339,14 @@ impl SumexEngine {
                 self.merge_executor.execute_merge(&req).await
             };
 
-            if receipt.status == MergeExecutionStatus::Merged
-                && let Some(ref oid) = receipt.commit_oid
-            {
-                current_base = oid.clone();
-                advanced_oid = Some(oid.clone());
+            if receipt.status == MergeExecutionStatus::Merged {
+                if let Some(ref oid) = receipt.commit_oid {
+                    current_base = oid.clone();
+                    advanced_oid = Some(oid.clone());
+                }
+                merged_layers.push(promoted_layer_from_meta(patch, meta));
+            } else {
+                unmerged_ids.push(patch.patch_id.clone());
             }
 
             let audit_state = match receipt.status {
@@ -1209,11 +1377,15 @@ impl SumexEngine {
                     message = %receipt.message,
                     "auto-merge execution failed; stopping cascade"
                 );
+                for (skipped, _) in promoted.get(idx.saturating_add(1)..).unwrap_or_default() {
+                    unmerged_ids.push(skipped.patch_id.clone());
+                }
                 break;
             }
         }
         self.merge_coordinator
             .set_lane_head_oid(lane_key, advanced_oid, lane_has_more);
+        (merged_layers, unmerged_ids)
     }
 
     async fn execute_single_non_queued(

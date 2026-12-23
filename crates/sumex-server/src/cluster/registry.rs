@@ -59,6 +59,7 @@ pub const MEM_AVAIL_RATIO_SEVERE: f64 = 0.10;
 pub const MEM_AVAIL_RATIO_MODERATE: f64 = 0.20;
 pub const DISK_USED_RATIO_SEVERE: f64 = 0.90;
 pub const DISK_USED_RATIO_MODERATE: f64 = 0.85;
+pub const WORKER_TRANSPORT_FAILURE_THRESHOLD: u32 = 3;
 
 fn sanitize_non_negative(v: f64) -> f64 {
     if v.is_finite() && v >= 0.0 { v } else { 0.0 }
@@ -161,6 +162,7 @@ pub struct WorkerInfo {
     pub max_slots: u32,
     pub effective_slots: u32,
     pub in_flight: u32,
+    pub reported_active_slots: u32,
     pub capacity_vcpus: u32,
     pub used_vcpus: u32,
     pub capacity_memory_mb: u32,
@@ -219,6 +221,9 @@ pub(super) struct WorkerGenerationState {
     pub(super) endpoint: String,
     pub(super) boot_nonce: String,
     pub(super) l1_cached_blobs: u64,
+    pub(super) pressure: Option<WorkerPressureSnapshot>,
+    pub(super) reported_active_slots: u32,
+    pub(super) consecutive_transport_failures: u32,
 }
 
 pub(super) struct WorkerPoolState {
@@ -276,6 +281,14 @@ impl WorkerPoolState {
     }
 }
 
+pub(super) enum AcquireWaitMode {
+    Bounded(Duration),
+    Queued {
+        no_worker_timeout: Duration,
+        max_queue_wait: Option<Duration>,
+    },
+}
+
 pub(super) struct QueuedWaiter {
     pub(super) ticket_id: u64,
     pub(super) pool: String,
@@ -329,21 +342,49 @@ impl WorkerRegistry {
             req.capacity_memory_mb
         };
         let mut topology_changed = false;
-        {
+        let should_notify = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (generation, preserved_l1) = match state.worker_generations.get(&req.worker_id) {
+            let prev_available = state
+                .workers
+                .get(&req.worker_id)
+                .filter(|w| w.pool == pool)
+                .map(|w| {
+                    w.effective_slots
+                        .saturating_sub(w.in_flight.max(w.reported_active_slots))
+                })
+                .unwrap_or(0);
+            let (
+                generation,
+                preserved_l1,
+                preserved_pressure,
+                preserved_reported_active,
+                preserved_failures,
+            ) = match state.worker_generations.get(&req.worker_id) {
                 Some(prev)
                     if prev.endpoint == req.endpoint && prev.boot_nonce == req.boot_nonce =>
                 {
-                    let l1 = state
-                        .workers
-                        .get(&req.worker_id)
-                        .map(|w| w.l1_cached_blobs)
-                        .unwrap_or(prev.l1_cached_blobs);
-                    (prev.generation, l1)
+                    let (l1, pressure, reported_active) = match state.workers.get(&req.worker_id) {
+                        Some(w) => (
+                            w.l1_cached_blobs,
+                            w.pressure.clone().or_else(|| prev.pressure.clone()),
+                            w.reported_active_slots,
+                        ),
+                        None => (
+                            prev.l1_cached_blobs,
+                            prev.pressure.clone(),
+                            prev.reported_active_slots,
+                        ),
+                    };
+                    (
+                        prev.generation,
+                        l1,
+                        pressure,
+                        reported_active,
+                        prev.consecutive_transport_failures,
+                    )
                 }
                 Some(prev) => {
                     let prev_gen = prev.generation;
@@ -353,7 +394,7 @@ impl WorkerRegistry {
                         .retain(|_, l| !(l.worker_id == req.worker_id && l.generation == prev_gen));
                     let next_gen = state.next_generation;
                     state.next_generation = state.next_generation.saturating_add(1);
-                    (next_gen, 0)
+                    (next_gen, 0, None, 0, 0)
                 }
                 None => {
                     if state.workers.contains_key(&req.worker_id) {
@@ -361,25 +402,30 @@ impl WorkerRegistry {
                     }
                     let next_gen = state.next_generation;
                     state.next_generation = state.next_generation.saturating_add(1);
-                    (next_gen, 0)
+                    (next_gen, 0, None, 0, 0)
                 }
             };
             let (in_flight, used_vcpus, used_memory_mb) =
                 state.reserved_for(&req.worker_id, generation);
+            let effective_slots =
+                compute_effective_slots(max_slots, capacity_vcpus, preserved_pressure.as_ref());
+            let new_available =
+                effective_slots.saturating_sub(in_flight.max(preserved_reported_active));
             let info = WorkerInfo {
                 worker_id: req.worker_id.clone(),
                 endpoint: req.endpoint.clone(),
                 pool,
                 backend: req.backend.clone(),
                 max_slots,
-                effective_slots: max_slots,
+                effective_slots,
                 in_flight,
+                reported_active_slots: preserved_reported_active,
                 capacity_vcpus,
                 used_vcpus,
                 capacity_memory_mb,
                 used_memory_mb,
                 l1_cached_blobs: preserved_l1,
-                pressure: None,
+                pressure: preserved_pressure.clone(),
                 last_seen_unix_ms: now,
             };
             state.workers.insert(req.worker_id.clone(), info);
@@ -390,19 +436,25 @@ impl WorkerRegistry {
                     endpoint: req.endpoint.clone(),
                     boot_nonce: req.boot_nonce.clone(),
                     l1_cached_blobs: preserved_l1,
+                    pressure: preserved_pressure,
+                    reported_active_slots: preserved_reported_active,
+                    consecutive_transport_failures: preserved_failures,
                 },
             );
-        }
+            new_available > prev_available
+        };
         if topology_changed {
             self.topology_version.fetch_add(1, Ordering::Release);
         }
-        self.slot_notify.notify_waiters();
+        if should_notify {
+            self.slot_notify.notify_waiters();
+        }
     }
 
     pub fn heartbeat(&self, req: &pb::HeartbeatRequest) -> bool {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
-        let found = {
+        let (found, capacity_increased) = {
             let mut state = self
                 .state
                 .lock()
@@ -411,25 +463,97 @@ impl WorkerRegistry {
                 self.topology_version.fetch_add(1, Ordering::Release);
             }
             if let Some(w) = state.workers.get_mut(&req.worker_id) {
+                let prev_available = w
+                    .effective_slots
+                    .saturating_sub(w.in_flight.max(w.reported_active_slots));
                 w.l1_cached_blobs = req.l1_cached_blobs;
                 w.last_seen_unix_ms = now;
+                w.reported_active_slots = req.active_slots;
                 if let Some(ref raw_pressure) = req.pressure {
                     w.pressure = Some(WorkerPressureSnapshot::from_proto(raw_pressure));
                 }
                 w.effective_slots =
                     compute_effective_slots(w.max_slots, w.capacity_vcpus, w.pressure.as_ref());
+                let new_available = w
+                    .effective_slots
+                    .saturating_sub(w.in_flight.max(w.reported_active_slots));
+                let pressure_copy = w.pressure.clone();
                 if let Some(gen_state) = state.worker_generations.get_mut(&req.worker_id) {
                     gen_state.l1_cached_blobs = req.l1_cached_blobs;
+                    gen_state.pressure = pressure_copy;
+                    gen_state.reported_active_slots = req.active_slots;
                 }
-                true
+                (true, new_available > prev_available)
             } else {
-                false
+                (false, false)
             }
         };
-        if found {
+        if found && capacity_increased {
             self.slot_notify.notify_waiters();
         }
         found
+    }
+
+    /// Records a transient transport failure for `(worker_id, generation)` and evicts the worker
+    /// once consecutive failures reach [`WORKER_TRANSPORT_FAILURE_THRESHOLD`].
+    pub fn record_worker_transport_failure(&self, worker_id: &str, generation: u64) -> bool {
+        let evicted = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(gen_state) = state.worker_generations.get_mut(worker_id) else {
+                return false;
+            };
+            if gen_state.generation != generation {
+                return false;
+            }
+            gen_state.consecutive_transport_failures =
+                gen_state.consecutive_transport_failures.saturating_add(1);
+            if gen_state.consecutive_transport_failures < WORKER_TRANSPORT_FAILURE_THRESHOLD {
+                return false;
+            }
+            let removed = state.workers.remove(worker_id).is_some();
+            if removed {
+                state.prune_idle_generations();
+            }
+            removed
+        };
+        if evicted {
+            self.topology_version.fetch_add(1, Ordering::Release);
+            self.slot_notify.notify_waiters();
+        }
+        evicted
+    }
+
+    /// Clears the consecutive transport failure counter for `(worker_id, generation)`.
+    pub fn reset_worker_transport_failures(&self, worker_id: &str, generation: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(gen_state) = state.worker_generations.get_mut(worker_id)
+            && gen_state.generation == generation
+        {
+            gen_state.consecutive_transport_failures = 0;
+        }
+    }
+
+    /// Returns `true` when at least one active worker in `pool` is not in `excluded`.
+    pub(super) fn has_other_active_worker(&self, pool: &str, excluded: &HashSet<String>) -> bool {
+        let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.prune_expired(now, ttl) {
+            self.topology_version.fetch_add(1, Ordering::Release);
+        }
+        state
+            .workers
+            .values()
+            .any(|w| (pool == "*" || w.pool == pool) && !excluded.contains(&w.worker_id))
     }
 
     pub fn deregister_worker(&self, worker_id: &str) -> bool {
@@ -624,18 +748,31 @@ impl WorkerRegistry {
     }
 
     pub(super) fn worker_load_milli(w: &WorkerInfo) -> u64 {
-        let slot_load = (u64::from(w.in_flight) * 1024) / u64::from(w.effective_slots.max(1));
+        let occupied_slots = w.in_flight.max(w.reported_active_slots);
+        let slot_load = (u64::from(occupied_slots) * 1024) / u64::from(w.effective_slots.max(1));
         let cpu_load = (u64::from(w.used_vcpus) * 1024) / u64::from(w.capacity_vcpus.max(1));
         let mem_load =
             (u64::from(w.used_memory_mb) * 1024) / u64::from(w.capacity_memory_mb.max(1));
         slot_load.max(cpu_load).max(mem_load)
     }
 
+    #[cfg(test)]
     pub(super) fn try_reserve_resources(
         self: &Arc<Self>,
         pool: &str,
         repo_id: &str,
         demand: StepResourceDemand,
+    ) -> Option<WorkerSlotLease> {
+        let empty = HashSet::new();
+        self.try_reserve_resources_excluding(pool, repo_id, demand, &empty)
+    }
+
+    pub(super) fn try_reserve_resources_excluding(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        excluded_workers: &HashSet<String>,
     ) -> Option<WorkerSlotLease> {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
@@ -646,7 +783,7 @@ impl WorkerRegistry {
         if state.prune_expired(now, ttl) {
             self.topology_version.fetch_add(1, Ordering::Release);
         }
-        self.try_reserve_resources_inner(&mut state, pool, repo_id, demand, None)
+        self.try_reserve_resources_inner(&mut state, pool, repo_id, demand, None, excluded_workers)
     }
 
     pub(super) fn try_reserve_resources_inner(
@@ -656,12 +793,14 @@ impl WorkerRegistry {
         repo_id: &str,
         demand: StepResourceDemand,
         exclude_worker: Option<&str>,
+        excluded_workers: &HashSet<String>,
     ) -> Option<WorkerSlotLease> {
         let pool_ids: Vec<String> = state
             .workers
             .values()
             .filter(|w| pool == "*" || w.pool == pool)
             .filter(|w| exclude_worker != Some(w.worker_id.as_str()))
+            .filter(|w| !excluded_workers.contains(&w.worker_id))
             .map(|w| w.worker_id.clone())
             .collect();
         if pool_ids.is_empty() {
@@ -678,14 +817,15 @@ impl WorkerRegistry {
             .enumerate()
             .filter_map(|(rank, wid)| {
                 let w = state.workers.get(&wid)?;
-                if w.in_flight >= w.effective_slots.max(1) {
+                let occupied_slots = w.in_flight.max(w.reported_active_slots);
+                if occupied_slots >= w.effective_slots.max(1) {
                     return None;
                 }
                 let fits_vcpu = w.used_vcpus.saturating_add(req_vcpus) <= w.capacity_vcpus;
                 let fits_mem = w.used_memory_mb.saturating_add(req_mem) <= w.capacity_memory_mb;
                 let (oversized_penalty, res_vcpus, res_mem) = if fits_vcpu && fits_mem {
                     (0u8, req_vcpus, req_mem)
-                } else if w.in_flight == 0
+                } else if occupied_slots == 0
                     && w.used_vcpus == 0
                     && w.used_memory_mb == 0
                     && (req_vcpus > w.capacity_vcpus || req_mem > w.capacity_memory_mb)
@@ -753,6 +893,7 @@ impl WorkerRegistry {
         pool: &str,
         repo_id: &str,
         demand: StepResourceDemand,
+        excluded_workers: &HashSet<String>,
     ) -> Option<WorkerSlotLease> {
         let q = self
             .wait_queue
@@ -774,7 +915,14 @@ impl WorkerRegistry {
         }
 
         if head_ticket == ticket_id {
-            return self.try_reserve_resources_inner(&mut state, pool, repo_id, demand, None);
+            return self.try_reserve_resources_inner(
+                &mut state,
+                pool,
+                repo_id,
+                demand,
+                None,
+                excluded_workers,
+            );
         }
 
         let head_vcpus = head_demand.vcpus.max(1);
@@ -809,7 +957,7 @@ impl WorkerRegistry {
             .iter()
             .min_by_key(|w| {
                 (
-                    w.in_flight,
+                    w.in_flight.max(w.reported_active_slots),
                     Self::worker_load_milli(w),
                     w.worker_id.as_str(),
                 )
@@ -821,6 +969,7 @@ impl WorkerRegistry {
             repo_id,
             demand,
             Some(&reserved_worker_id),
+            excluded_workers,
         )
     }
 
@@ -831,6 +980,7 @@ impl WorkerRegistry {
         pool: &str,
         repo_id: &str,
         demand: StepResourceDemand,
+        excluded_workers: &HashSet<String>,
     ) -> Option<WorkerSlotLease> {
         let q = self
             .wait_queue
@@ -839,7 +989,7 @@ impl WorkerRegistry {
         if q.iter().any(|w| Self::pools_match(&w.pool, pool)) {
             return None;
         }
-        self.try_reserve_resources(pool, repo_id, demand)
+        self.try_reserve_resources_excluding(pool, repo_id, demand, excluded_workers)
     }
 
     pub(super) async fn acquire_worker_resources_with_bounds(
@@ -847,20 +997,27 @@ impl WorkerRegistry {
         pool: &str,
         repo_id: &str,
         demand: StepResourceDemand,
-        timeout: Duration,
-        wait_while_workers_active: bool,
-        max_queue_wait: Option<Duration>,
+        mode: AcquireWaitMode,
+        excluded_workers: &HashSet<String>,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        if let Some(lease) = self.try_reserve_fast_path(pool, repo_id, demand) {
+        if let Some(lease) = self.try_reserve_fast_path(pool, repo_id, demand, excluded_workers) {
             return Ok(lease);
         }
 
         let queue_guard = QueueWaiterGuard::enter(self, pool, demand);
-        let bounded_deadline = (!wait_while_workers_active).then(|| Instant::now() + timeout);
-        let queue_deadline = if wait_while_workers_active {
-            max_queue_wait.map(|d| Instant::now() + d)
-        } else {
-            None
+        let (bounded_deadline, no_worker_timeout, queue_deadline, max_queue_wait) = match mode {
+            AcquireWaitMode::Bounded(timeout) => {
+                (Some(Instant::now() + timeout), timeout, None, None)
+            }
+            AcquireWaitMode::Queued {
+                no_worker_timeout,
+                max_queue_wait,
+            } => (
+                None,
+                no_worker_timeout,
+                max_queue_wait.map(|d| Instant::now() + d),
+                max_queue_wait,
+            ),
         };
         let mut no_worker_since: Option<Instant> = None;
 
@@ -870,9 +1027,13 @@ impl WorkerRegistry {
             // Register with Notify before checking queue head / capacity so wakeups are never lost.
             notified.as_mut().enable();
 
-            if let Some(lease) =
-                self.try_reserve_for_waiter(queue_guard.ticket_id, pool, repo_id, demand)
-            {
+            if let Some(lease) = self.try_reserve_for_waiter(
+                queue_guard.ticket_id,
+                pool,
+                repo_id,
+                demand,
+                excluded_workers,
+            ) {
                 drop(queue_guard);
                 return Ok(lease);
             }
@@ -882,7 +1043,7 @@ impl WorkerRegistry {
                 if now >= deadline {
                     return Err(RunnerError::Remote(format!(
                         "no ready worker available in pool '{pool}' within {}ms",
-                        timeout.as_millis()
+                        no_worker_timeout.as_millis()
                     )));
                 }
                 (deadline - now).min(Duration::from_millis(200))
@@ -895,13 +1056,13 @@ impl WorkerRegistry {
                 } else {
                     let since = *no_worker_since.get_or_insert(now);
                     let elapsed = now.saturating_duration_since(since);
-                    if elapsed >= timeout {
+                    if elapsed >= no_worker_timeout {
                         return Err(RunnerError::Remote(format!(
                             "no ready worker available in pool '{pool}' within {}ms (0 healthy workers registered)",
-                            timeout.as_millis()
+                            no_worker_timeout.as_millis()
                         )));
                     }
-                    Some(timeout - elapsed)
+                    Some(no_worker_timeout - elapsed)
                 };
 
                 let queue_remaining = if let Some(q_deadline) = queue_deadline {
@@ -954,8 +1115,15 @@ impl WorkerRegistry {
         demand: StepResourceDemand,
         timeout: Duration,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        self.acquire_worker_resources_with_bounds(pool, repo_id, demand, timeout, false, None)
-            .await
+        let empty = HashSet::new();
+        self.acquire_worker_resources_with_bounds(
+            pool,
+            repo_id,
+            demand,
+            AcquireWaitMode::Bounded(timeout),
+            &empty,
+        )
+        .await
     }
 
     /// Queues in strict FIFO order while healthy workers exist in `pool`, failing only when zero
@@ -982,13 +1150,36 @@ impl WorkerRegistry {
         no_worker_timeout: Duration,
         max_queue_wait: Option<Duration>,
     ) -> Result<WorkerSlotLease, RunnerError> {
-        self.acquire_worker_resources_with_bounds(
+        let empty = HashSet::new();
+        self.acquire_worker_resources_queued_bounded_excluding(
             pool,
             repo_id,
             demand,
             no_worker_timeout,
-            true,
             max_queue_wait,
+            &empty,
+        )
+        .await
+    }
+
+    pub(super) async fn acquire_worker_resources_queued_bounded_excluding(
+        self: &Arc<Self>,
+        pool: &str,
+        repo_id: &str,
+        demand: StepResourceDemand,
+        no_worker_timeout: Duration,
+        max_queue_wait: Option<Duration>,
+        excluded_workers: &HashSet<String>,
+    ) -> Result<WorkerSlotLease, RunnerError> {
+        self.acquire_worker_resources_with_bounds(
+            pool,
+            repo_id,
+            demand,
+            AcquireWaitMode::Queued {
+                no_worker_timeout,
+                max_queue_wait,
+            },
+            excluded_workers,
         )
         .await
     }

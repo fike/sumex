@@ -11,7 +11,7 @@ use super::registry::{StepResourceDemand, WorkerRegistry};
 use crate::engine::pb;
 use anyhow::Result;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,6 +59,7 @@ pub(super) fn step_allows_automatic_retry(step: &StepSpec) -> bool {
 }
 
 pub(super) enum DispatchFailure {
+    DrainingPeer(RunnerError),
     RetryablePeer(RunnerError),
     UnretryablePeer(RunnerError),
     Fatal(RunnerError),
@@ -179,16 +180,14 @@ impl RemoteWorkerPoolRunner {
             Err(status) if status.code() == tonic::Code::Unavailable => {
                 self.evict_channel(endpoint).await;
                 if status.message().contains("is draining") {
-                    return Err(DispatchFailure::RetryablePeer(
-                        format_remote_step_rpc_error(
-                            "pool_a",
-                            endpoint,
-                            step_meta.step_id,
-                            step_meta.step_timeout_ms,
-                            execute_timeout,
-                            &status,
-                        ),
-                    ));
+                    return Err(DispatchFailure::DrainingPeer(format_remote_step_rpc_error(
+                        "pool_a",
+                        endpoint,
+                        step_meta.step_id,
+                        step_meta.step_timeout_ms,
+                        execute_timeout,
+                        &status,
+                    )));
                 }
                 if !allow_post_dispatch_retry {
                     return Err(DispatchFailure::UnretryablePeer(
@@ -351,21 +350,33 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         let max_attempts = self.max_dispatch_attempts.max(1);
         let mut resp = None;
         let mut queue_elapsed = Duration::ZERO;
+        let mut excluded_workers: HashSet<String> = HashSet::new();
+        let empty_excluded: HashSet<String> = HashSet::new();
         for attempt in 1..=max_attempts {
             let is_last = attempt >= max_attempts;
             let remaining_queue_wait = self.queue_timeout.saturating_sub(queue_elapsed);
             if remaining_queue_wait.is_zero() {
                 return Err(self.total_queue_timeout_error());
             }
+            let effective_excluded = if !excluded_workers.is_empty()
+                && self
+                    .registry
+                    .has_other_active_worker(&self.pool, &excluded_workers)
+            {
+                &excluded_workers
+            } else {
+                &empty_excluded
+            };
             let q_start = Instant::now();
             let lease = match self
                 .registry
-                .acquire_worker_resources_queued_bounded(
+                .acquire_worker_resources_queued_bounded_excluding(
                     &self.pool,
                     &ctx.repo_id,
                     demand,
                     self.wait_timeout,
                     Some(remaining_queue_wait),
+                    effective_excluded,
                 )
                 .await
             {
@@ -398,21 +409,13 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                 .await
             {
                 Ok(ok) => {
+                    self.registry
+                        .reset_worker_transport_failures(&lease.worker_id, lease.generation);
                     resp = Some(ok);
                     break;
                 }
                 Err(DispatchFailure::Fatal(err)) => return Err(err),
-                Err(DispatchFailure::UnretryablePeer(err)) => {
-                    let failed_wid = lease.worker_id.clone();
-                    let failed_gen = lease.generation;
-                    let failed_ep = lease.endpoint.clone();
-                    self.evict_channel(&failed_ep).await;
-                    self.registry
-                        .deregister_worker_if_generation(&failed_wid, failed_gen);
-                    drop(lease);
-                    return Err(err);
-                }
-                Err(DispatchFailure::RetryablePeer(err)) => {
+                Err(DispatchFailure::DrainingPeer(err)) => {
                     let failed_wid = lease.worker_id.clone();
                     let failed_gen = lease.generation;
                     let failed_ep = lease.endpoint.clone();
@@ -427,7 +430,36 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                         attempt,
                         worker_id = %failed_wid,
                         pool = %self.pool,
-                        "worker unavailable or draining; retrying step on peer worker"
+                        "worker draining; retrying step on peer worker"
+                    );
+                }
+                Err(DispatchFailure::UnretryablePeer(err)) => {
+                    let failed_wid = lease.worker_id.clone();
+                    let failed_gen = lease.generation;
+                    let failed_ep = lease.endpoint.clone();
+                    self.evict_channel(&failed_ep).await;
+                    self.registry
+                        .record_worker_transport_failure(&failed_wid, failed_gen);
+                    drop(lease);
+                    return Err(err);
+                }
+                Err(DispatchFailure::RetryablePeer(err)) => {
+                    let failed_wid = lease.worker_id.clone();
+                    let failed_gen = lease.generation;
+                    let failed_ep = lease.endpoint.clone();
+                    self.evict_channel(&failed_ep).await;
+                    self.registry
+                        .record_worker_transport_failure(&failed_wid, failed_gen);
+                    excluded_workers.insert(failed_wid.clone());
+                    drop(lease);
+                    if is_last {
+                        return Err(err);
+                    }
+                    warn!(
+                        attempt,
+                        worker_id = %failed_wid,
+                        pool = %self.pool,
+                        "worker unavailable; retrying step on peer worker"
                     );
                 }
             }
