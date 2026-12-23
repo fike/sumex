@@ -90,6 +90,10 @@ pub struct SumexEngine {
     pub(in crate::engine) convergence_loops_hist: Histogram<f64>,
 }
 
+pub(in crate::engine) fn cache_entry_is_fresh(elapsed: Duration, ttl: Duration) -> bool {
+    elapsed < ttl
+}
+
 impl SumexEngine {
     pub fn new(
         cas: CasStore,
@@ -447,7 +451,7 @@ impl SumexEngine {
     ) -> Result<sumex_core::FinOpsSummary> {
         let mut cache = self.metrics_finops_cache.lock().await;
         if let Some((fetched_at, ref summary)) = *cache
-            && fetched_at.elapsed() < ttl
+            && cache_entry_is_fresh(fetched_at.elapsed(), ttl)
         {
             return Ok(summary.clone());
         }
@@ -4964,6 +4968,16 @@ export default definePipeline({
         // seed_metrics_from_cas primes cache as well.
         engine.seed_metrics_from_cas().await.unwrap();
         assert!(engine.metrics_finops_cache.lock().await.is_some());
+
+        // Exact TTL boundary is stale (strict `<`).
+        assert!(cache_entry_is_fresh(
+            Duration::from_secs(14),
+            Duration::from_secs(15)
+        ));
+        assert!(!cache_entry_is_fresh(
+            Duration::from_secs(15),
+            Duration::from_secs(15)
+        ));
     }
 
     #[tokio::test]
@@ -4974,6 +4988,26 @@ export default definePipeline({
                 .isolates_workspace()
         );
         assert!(sumex_runner::OverlayIsolatedRunner.isolates_workspace());
+        assert!(runner::step_mutated_in_place(false, false));
+        assert!(!runner::step_mutated_in_place(true, false));
+        assert!(!runner::step_mutated_in_place(false, true));
+        assert!(!runner::step_mutated_in_place(true, true));
+        assert_eq!(
+            runner::classify_wave_index_action(true, &[]),
+            runner::WaveIndexAction::FullScan
+        );
+        assert_eq!(
+            runner::classify_wave_index_action(true, &["a.txt".into()]),
+            runner::WaveIndexAction::FullScan
+        );
+        assert_eq!(
+            runner::classify_wave_index_action(false, &["a.txt".into()]),
+            runner::WaveIndexAction::IncrementalRefresh
+        );
+        assert_eq!(
+            runner::classify_wave_index_action(false, &[]),
+            runner::WaveIndexAction::Reuse
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = dir.path().join("repo");

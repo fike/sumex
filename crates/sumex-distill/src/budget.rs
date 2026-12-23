@@ -104,7 +104,7 @@ pub fn apply_token_budget(report: &mut DistilledDiagnostics, max_tokens: usize) 
     apply_byte_budget(report, max_tokens.saturating_mul(4));
 }
 
-fn strip_one_bulky_field(reports: &mut [DistilledDiagnostics]) -> bool {
+pub(super) fn strip_one_bulky_field(reports: &mut [DistilledDiagnostics]) -> bool {
     // Strip clean_stack_trace -> ast_context -> hint from the largest report that has one.
     let mut ranked: Vec<(usize, usize)> = reports
         .iter()
@@ -151,7 +151,7 @@ pub fn apply_token_budget_to_reports(reports: &mut Vec<DistilledDiagnostics>, ma
     let max_bytes = max_tokens.saturating_mul(4);
 
     // Phase 1: trim reports with >1 diagnostic fairly (always shrinking the longest first).
-    while reports.len() > 1 && serialized_len(reports) > max_bytes {
+    while serialized_len(reports) > max_bytes {
         let next_idx = reports
             .iter()
             .enumerate()
@@ -168,8 +168,8 @@ pub fn apply_token_budget_to_reports(reports: &mut Vec<DistilledDiagnostics>, ma
     }
 
     // Phase 2: strip bulky optional fields from the largest remaining report before dropping any step.
-    while reports.len() > 1 && serialized_len(reports) > max_bytes {
-        if !strip_one_bulky_field(reports) {
+    for _ in 0..reports.len().saturating_mul(3) {
+        if serialized_len(reports) <= max_bytes || !strip_one_bulky_field(reports) {
             break;
         }
     }

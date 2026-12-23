@@ -2889,6 +2889,110 @@ pkg/other.go:7:3: syntax error\n";
         assert_eq!(report.truncated_count, 5);
         assert!(report.diagnostics[0].ast_context.is_some());
         assert!(report.diagnostics[1].ast_context.is_some());
+
+        // Limit = 1 enriches diag_1 ONLY; unlimited enriches both (kills registry.rs:211 & sarif.rs:183).
+        let input = ParserInput {
+            stdout: &sarif,
+            stderr: "",
+            combined: &sarif,
+            workspace_root: Some(ws.path()),
+        };
+        let lim1 = DiagnosticParserRegistry::builtin().parse_for_kind_with_limit(
+            &DistillerKind::Sarif,
+            &input,
+            1,
+        );
+        assert!(lim1.diagnostics[0].ast_context.is_some());
+        assert!(lim1.diagnostics[1].ast_context.is_none());
+        let unlim =
+            DiagnosticParserRegistry::builtin().parse_for_kind(&DistillerKind::Sarif, &input);
+        assert!(unlim.diagnostics[0].ast_context.is_some());
+        assert!(unlim.diagnostics[1].ast_context.is_some());
+
+        // Additional resolve_sarif_base_chain & normalize_sarif_uri edge cases.
+        let mut bases = HashMap::new();
+        bases.insert(
+            "BS".into(),
+            SarifUriBase {
+                uri: Some("\\win\\share".into()),
+                uri_base_id: None,
+            },
+        );
+        bases.insert(
+            "DRV".into(),
+            SarifUriBase {
+                uri: Some("C:/foo/".into()),
+                uri_base_id: None,
+            },
+        );
+        bases.insert(
+            "FREL".into(),
+            SarifUriBase {
+                uri: Some("file://relative/".into()),
+                uri_base_id: None,
+            },
+        );
+        bases.insert(
+            "BARE_ABS".into(),
+            SarifUriBase {
+                uri: Some(format!(
+                    "{}/sub/",
+                    ws.path().to_string_lossy().trim_end_matches('/')
+                )),
+                uri_base_id: None,
+            },
+        );
+        bases.insert(
+            "%SRCROOT%".into(),
+            SarifUriBase {
+                uri: Some("file:///custom/workspace/".into()),
+                uri_base_id: None,
+            },
+        );
+        bases.insert(
+            "API".into(),
+            SarifUriBase {
+                uri: Some("packages/api/".into()),
+                uri_base_id: Some("%SRCROOT%".into()),
+            },
+        );
+        bases.insert(
+            "SRCROOT".into(),
+            SarifUriBase {
+                uri: Some("file:///other/host/".into()),
+                uri_base_id: None,
+            },
+        );
+        assert_eq!(
+            normalize_sarif_uri("x.rs", Some("BS"), &bases, Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_sarif_uri("x.rs", Some("DRV"), &bases, Some(ws.path())),
+            None
+        );
+        assert!(resolve_sarif_base_chain("DRV", &bases).is_none());
+        assert_eq!(
+            normalize_sarif_uri("x.rs", Some("FREL"), &bases, Some(ws.path())),
+            None
+        );
+        assert_eq!(
+            normalize_sarif_uri("f.rs", Some("BARE_ABS"), &bases, Some(ws.path())),
+            Some("sub/f.rs".into())
+        );
+        assert_eq!(
+            normalize_sarif_uri(
+                "file:///custom/workspace/packages/api/handler.ts",
+                Some("API"),
+                &bases,
+                Some(ws.path())
+            ),
+            Some("handler.ts".into())
+        );
+        assert_eq!(
+            normalize_sarif_uri("handler.ts", Some("SRCROOT"), &bases, Some(ws.path())),
+            Some("handler.ts".into())
+        );
     }
 
     #[test]
@@ -2926,7 +3030,9 @@ pkg/other.go:7:3: syntax error\n";
         assert_eq!(py_rep.diagnostics[2].file.as_deref(), Some("src/app.py"));
         assert_eq!(py_rep.diagnostics[3].file, None);
 
-        let go_out = format!("{go_abs}:2:1: undefined: missing\n/outside/a.go:1:1: bad\n");
+        let go_out = format!(
+            "{go_abs}:2:1: undefined: missing\n/outside/a.go:1:1: bad\n\tpkg/foo.go:4: indented compile\n=== RUN   TestFoo\npkg/foo_test.go:4: test msg\n\tpkg/foo.go:5: inside test\n--- FAIL: TestFoo\n"
+        );
         let go_rep = distill_output(&DistillRequest {
             run_id: "r",
             step_id: "go",
@@ -2941,6 +3047,33 @@ pkg/other.go:7:3: syntax error\n";
         assert_eq!(go_rep.diagnostics[0].file.as_deref(), Some("src/main.go"));
         assert!(go_rep.diagnostics[0].ast_context.is_some());
         assert_eq!(go_rep.diagnostics[1].file, None);
+        assert_eq!(go_rep.diagnostics[2].category, "compile_error");
+        assert_eq!(go_rep.diagnostics[3].category, "test_failure");
+        assert_eq!(go_rep.diagnostics[4].category, "test_failure");
+        assert_eq!(
+            go_rep.diagnostics[4].symbol_signature.as_deref(),
+            Some("TestFoo")
+        );
+
+        // Direct registry::parse_for_kind and parse_by_name coverage.
+        let reg_input = ParserInput {
+            stdout: "error[E0308]: bad\n  --> src/lib.rs:1:1\n",
+            stderr: "",
+            combined: "error[E0308]: bad\n  --> src/lib.rs:1:1\n",
+            workspace_root: Some(root),
+        };
+        assert!(
+            !DiagnosticParserRegistry::builtin()
+                .parse_for_kind(&DistillerKind::Cargo, &reg_input)
+                .diagnostics
+                .is_empty()
+        );
+        assert!(
+            !DiagnosticParserRegistry::builtin()
+                .parse_by_name("cargo", &reg_input)
+                .diagnostics
+                .is_empty()
+        );
 
         let tsc_out = format!("{ts_abs}(1,14): error TS2322: bad\n");
         let tsc_rep = distill_output(&DistillRequest {
@@ -3119,5 +3252,70 @@ pkg/other.go:7:3: syntax error\n";
         assert_eq!(rich_pair[1].diagnostics.len(), 1);
         assert!(rich_pair[0].diagnostics[0].clean_stack_trace.is_empty());
         assert!(rich_pair[0].diagnostics[0].ast_context.is_none());
+
+        // Case 3: hint-only bulky field stripped before dropping s2, and no-op returns false.
+        let mut hint_diag = mk_diag("d1", "err1", false);
+        hint_diag.hint = Some("h".repeat(200));
+        let mut hint_pair = vec![
+            mk_rep("s1", vec![hint_diag]),
+            mk_rep("s2", vec![mk_diag("d1", "err2", false)]),
+        ];
+        let hint_full = serde_json::to_string(&hint_pair).unwrap().len();
+        apply_token_budget_to_reports(&mut hint_pair, (hint_full - 120) / 4);
+        assert_eq!(hint_pair.len(), 2);
+        assert!(hint_pair[0].diagnostics[0].hint.is_none());
+        let mut empty_bulky = vec![mk_rep("s1", vec![mk_diag("d1", "err", false)])];
+        assert!(!crate::budget::strip_one_bulky_field(&mut empty_bulky));
+
+        // Exact-fit multi-diag & single-diag-rich boundaries (must NOT trim or strip at == max_bytes).
+        let mut exact_multi = vec![
+            mk_rep(
+                "s1",
+                vec![mk_diag("d1", "aaaa", false), mk_diag("d2", "bbbb", false)],
+            ),
+            mk_rep("s2", vec![mk_diag("d1", "cccc", false)]),
+        ];
+        for _ in 0..8 {
+            for r in &mut exact_multi {
+                crate::budget::refresh_compression_stats(r);
+            }
+            let len = serde_json::to_string(&exact_multi).unwrap().len();
+            let rem = (4 - (len % 4)) % 4;
+            if rem == 0 {
+                break;
+            }
+            exact_multi[0].diagnostics[0]
+                .message
+                .push_str(&"p".repeat(rem));
+        }
+        let exact_multi_len = serde_json::to_string(&exact_multi).unwrap().len();
+        assert_eq!(exact_multi_len % 4, 0);
+        apply_token_budget_to_reports(&mut exact_multi, exact_multi_len / 4);
+        assert_eq!(exact_multi[0].diagnostics.len(), 2);
+        assert_eq!(exact_multi[0].truncated_count, 0);
+
+        let mut exact_rich = vec![
+            mk_rep("s1", vec![mk_diag("d1", "aaaa", true)]),
+            mk_rep("s2", vec![mk_diag("d1", "bbbb", false)]),
+        ];
+        for _ in 0..8 {
+            for r in &mut exact_rich {
+                crate::budget::refresh_compression_stats(r);
+            }
+            let len = serde_json::to_string(&exact_rich).unwrap().len();
+            let rem = (4 - (len % 4)) % 4;
+            if rem == 0 {
+                break;
+            }
+            exact_rich[0].diagnostics[0]
+                .message
+                .push_str(&"q".repeat(rem));
+        }
+        let exact_rich_len = serde_json::to_string(&exact_rich).unwrap().len();
+        assert_eq!(exact_rich_len % 4, 0);
+        apply_token_budget_to_reports(&mut exact_rich, exact_rich_len / 4);
+        assert!(!exact_rich[0].diagnostics[0].clean_stack_trace.is_empty());
+        assert!(exact_rich[0].diagnostics[0].ast_context.is_some());
+        assert!(exact_rich[0].diagnostics[0].hint.is_some());
     }
 }

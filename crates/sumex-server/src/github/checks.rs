@@ -29,6 +29,14 @@ pub(super) enum CheckRunWriteError {
     ClientError(String),
 }
 
+pub(super) fn should_mark_step_ready(was_empty: bool, in_flight: bool) -> bool {
+    was_empty && !in_flight
+}
+
+pub(super) fn cache_entry_for_cas_log(cas_hash: &str, loaded: &str) -> Option<(String, String)> {
+    (!cas_hash.is_empty()).then(|| (cas_hash.to_string(), loaded.to_string()))
+}
+
 #[derive(Debug, Default)]
 pub(super) struct StepChecksOutcome {
     pub(super) step_urls: HashMap<String, String>,
@@ -1823,7 +1831,7 @@ impl GitHubPoller {
                 let q = pending_by_step.entry(sid.clone()).or_default();
                 let was_empty = q.is_empty();
                 q.push_back(event);
-                if was_empty && !in_flight_steps.contains(&sid) {
+                if should_mark_step_ready(was_empty, in_flight_steps.contains(&sid)) {
                     ready_steps.push_back(sid);
                 }
             };
@@ -1938,8 +1946,8 @@ impl GitHubPoller {
                                 let check_name = format!("{check_prefix} / {step_id}");
                                 let clean_log =
                                     self.read_clean_cas_log(&summary.raw_log_cas_hash).await;
-                                let cached_log = (!summary.raw_log_cas_hash.is_empty())
-                                    .then(|| (summary.raw_log_cas_hash.clone(), clean_log.clone()));
+                                let cached_log =
+                                    cache_entry_for_cas_log(&summary.raw_log_cas_hash, &clean_log);
                                 let (conclusion, output) = build_completed_step_payload(
                                     &summary,
                                     spec_opt.as_ref(),
@@ -2222,10 +2230,8 @@ impl GitHubPoller {
                                 None => {
                                     let loaded =
                                         self.read_clean_cas_log(&step.raw_log_cas_hash).await;
-                                    if !step.raw_log_cas_hash.is_empty() {
-                                        fetched_cache =
-                                            Some((step.raw_log_cas_hash.clone(), loaded.clone()));
-                                    }
+                                    fetched_cache =
+                                        cache_entry_for_cas_log(&step.raw_log_cas_hash, &loaded);
                                     loaded
                                 }
                             };
@@ -2379,12 +2385,10 @@ impl GitHubPoller {
                                 None => {
                                     let loaded =
                                         self.read_clean_cas_log(&item.step.raw_log_cas_hash).await;
-                                    if !item.step.raw_log_cas_hash.is_empty() {
-                                        fetched_cache = Some((
-                                            item.step.raw_log_cas_hash.clone(),
-                                            loaded.clone(),
-                                        ));
-                                    }
+                                    fetched_cache = cache_entry_for_cas_log(
+                                        &item.step.raw_log_cas_hash,
+                                        &loaded,
+                                    );
                                     loaded
                                 }
                             };

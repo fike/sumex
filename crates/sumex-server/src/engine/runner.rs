@@ -42,6 +42,30 @@ use ulid::Ulid;
 
 pub(crate) const DEFAULT_STEP_STORED_MAX_DIAGNOSTICS: usize = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaveIndexAction {
+    FullScan,
+    IncrementalRefresh,
+    Reuse,
+}
+
+pub(super) fn classify_wave_index_action(
+    requires_full_scan: bool,
+    dirty_paths: &[String],
+) -> WaveIndexAction {
+    if requires_full_scan {
+        WaveIndexAction::FullScan
+    } else if !dirty_paths.is_empty() {
+        WaveIndexAction::IncrementalRefresh
+    } else {
+        WaveIndexAction::Reuse
+    }
+}
+
+pub(super) fn step_mutated_in_place(retry_enabled: bool, isolates_workspace: bool) -> bool {
+    !retry_enabled && !isolates_workspace
+}
+
 struct DagExecutionOutcome {
     dag: sumex_core::DagSpec,
     pipeline_sha256: Option<String>,
@@ -1704,51 +1728,55 @@ impl SumexEngine {
                     dag: Some(Box::new(dag)),
                 });
             }
-            if wave_requires_full_scan {
-                let ws_root = ws.root.clone();
-                file_index = tokio::task::spawn_blocking(move || {
-                    sumex_core::WorkspaceFileIndex::scan(&ws_root)
-                })
-                .await
-                .context("workspace index scan task panicked")
-                .map_err(|err| WaveFailure {
-                    err,
-                    step_results: step_results.clone(),
-                    diagnostics: all_diagnostics.clone(),
-                    dag: Some(Box::new(dag.clone())),
-                })?
-                .map_err(|e| WaveFailure {
-                    err: anyhow::Error::from(e),
-                    step_results: step_results.clone(),
-                    diagnostics: all_diagnostics.clone(),
-                    dag: Some(Box::new(dag.clone())),
-                })?;
-                wave_requires_full_scan = false;
-                wave_dirty_paths.clear();
-            } else if !wave_dirty_paths.is_empty() {
-                let mut dirty = std::mem::take(&mut wave_dirty_paths);
-                dirty.sort();
-                dirty.dedup();
-                let mut idx = file_index;
-                let ws_root = ws.root.clone();
-                file_index = tokio::task::spawn_blocking(move || {
-                    idx.refresh_paths(&ws_root, &dirty)?;
-                    Ok::<_, std::io::Error>(idx)
-                })
-                .await
-                .context("workspace index refresh task panicked")
-                .map_err(|err| WaveFailure {
-                    err,
-                    step_results: step_results.clone(),
-                    diagnostics: all_diagnostics.clone(),
-                    dag: Some(Box::new(dag.clone())),
-                })?
-                .map_err(|e| WaveFailure {
-                    err: anyhow::Error::from(e),
-                    step_results: step_results.clone(),
-                    diagnostics: all_diagnostics.clone(),
-                    dag: Some(Box::new(dag.clone())),
-                })?;
+            match classify_wave_index_action(wave_requires_full_scan, &wave_dirty_paths) {
+                WaveIndexAction::FullScan => {
+                    let ws_root = ws.root.clone();
+                    file_index = tokio::task::spawn_blocking(move || {
+                        sumex_core::WorkspaceFileIndex::scan(&ws_root)
+                    })
+                    .await
+                    .context("workspace index scan task panicked")
+                    .map_err(|err| WaveFailure {
+                        err,
+                        step_results: step_results.clone(),
+                        diagnostics: all_diagnostics.clone(),
+                        dag: Some(Box::new(dag.clone())),
+                    })?
+                    .map_err(|e| WaveFailure {
+                        err: anyhow::Error::from(e),
+                        step_results: step_results.clone(),
+                        diagnostics: all_diagnostics.clone(),
+                        dag: Some(Box::new(dag.clone())),
+                    })?;
+                    wave_requires_full_scan = false;
+                    wave_dirty_paths.clear();
+                }
+                WaveIndexAction::IncrementalRefresh => {
+                    let mut dirty = std::mem::take(&mut wave_dirty_paths);
+                    dirty.sort();
+                    dirty.dedup();
+                    let mut idx = file_index;
+                    let ws_root = ws.root.clone();
+                    file_index = tokio::task::spawn_blocking(move || {
+                        idx.refresh_paths(&ws_root, &dirty)?;
+                        Ok::<_, std::io::Error>(idx)
+                    })
+                    .await
+                    .context("workspace index refresh task panicked")
+                    .map_err(|err| WaveFailure {
+                        err,
+                        step_results: step_results.clone(),
+                        diagnostics: all_diagnostics.clone(),
+                        dag: Some(Box::new(dag.clone())),
+                    })?
+                    .map_err(|e| WaveFailure {
+                        err: anyhow::Error::from(e),
+                        step_results: step_results.clone(),
+                        diagnostics: all_diagnostics.clone(),
+                        dag: Some(Box::new(dag.clone())),
+                    })?;
+                }
+                WaveIndexAction::Reuse => {}
             }
             let observer = &observer_owned;
             let options = cancel_rx_run.clone();
@@ -1865,9 +1893,7 @@ impl SumexEngine {
                                 dag: Some(Box::new(dag.clone())),
                             })?
                     {
-                        if !cached.outputs.is_empty() {
-                            wave_dirty_paths.extend(cached.outputs.iter().map(|o| o.path.clone()));
-                        }
+                        wave_dirty_paths.extend(cached.outputs.iter().map(|o| o.path.clone()));
                         passed_steps.insert(step.id.clone());
                         let output_digests = cached
                             .outputs
@@ -2308,7 +2334,8 @@ impl SumexEngine {
                     } else {
                         (Vec::new(), Vec::new())
                     };
-                    let mutated_in_place = !retry_enabled && !runner.isolates_workspace();
+                    let mutated_in_place =
+                        step_mutated_in_place(retry_enabled, runner.isolates_workspace());
 
                     let summary = RunStepResult {
                         step_id: step.id.clone(),
@@ -2370,7 +2397,7 @@ impl SumexEngine {
                     Ok(Ok((summary, diag_opt, written_outputs, mutated_in_place))) => {
                         if mutated_in_place {
                             wave_requires_full_scan = true;
-                        } else if !written_outputs.is_empty() {
+                        } else {
                             wave_dirty_paths.extend(written_outputs);
                         }
                         if summary.state == "PASSED" {

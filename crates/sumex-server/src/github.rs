@@ -10464,7 +10464,18 @@ export default definePipeline({
             assert!(last_in_prog < first_done, "{name}: {seq:?}");
         }
 
-        // Verify CAS log cache populated and reused by build_evidence_markdown_with_review_and_logs.
+        // Verify CAS log cache helper, per-step ready helper, release-stage probe, and log reuse.
+        assert!(checks::should_mark_step_ready(true, false));
+        assert!(!checks::should_mark_step_ready(true, true));
+        assert!(!checks::should_mark_step_ready(false, false));
+        assert!(!checks::should_mark_step_ready(false, true));
+        let dsl_sem = tokio::sync::Semaphore::new(2);
+        assert!(!git_mirror::repo_commit_has_release_stage(&repo_dir, "HEAD", &dsl_sem).await);
+        assert_eq!(checks::cache_entry_for_cas_log("", "log"), None);
+        assert_eq!(
+            checks::cache_entry_for_cas_log("sha256:abc", "log"),
+            Some(("sha256:abc".to_string(), "log".to_string()))
+        );
         assert_eq!(outcome.step_logs.len(), 8, "{:?}", outcome.step_logs.keys());
         let first_hash = res.steps[0].raw_log_cas_hash.clone();
         let mut override_cache = outcome.step_logs.clone();

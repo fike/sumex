@@ -541,4 +541,12 @@ mod tests {
         assert!(overlay.release_cargo_target_slot(slot_dir.path()));
         assert!(overlay.seed_overlays.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn wave_c2_isolates_workspace_distinguishes_local_vs_overlay() {
+        assert!(!LocalIsolatedRunner.isolates_workspace());
+        assert!(!LocalIsolatedRunner::with_extra_env(BTreeMap::new()).isolates_workspace());
+        assert!(OverlayIsolatedRunner.isolates_workspace());
+        assert!(OverlayIsolatedRunner::with_extra_env(BTreeMap::new()).isolates_workspace());
+    }
 }

@@ -594,7 +594,7 @@ pub(super) fn strip_file_scheme(raw: &str) -> (&str, bool) {
 
 use sumex_diff::has_windows_drive_prefix;
 
-struct ResolvedUriBase<'a> {
+pub(super) struct ResolvedUriBase<'a> {
     root_id: &'a str,
     abs_base: Option<String>,
     rel_prefix: Vec<String>,
@@ -614,7 +614,7 @@ fn strip_workspace_prefix(path_str: &str, workspace_root: Option<&Path>) -> Opti
     None
 }
 
-fn resolve_sarif_base_chain<'a>(
+pub(super) fn resolve_sarif_base_chain<'a>(
     start_id: &'a str,
     uri_bases: &'a HashMap<String, SarifUriBase>,
 ) -> Option<ResolvedUriBase<'a>> {
@@ -646,9 +646,7 @@ fn resolve_sarif_base_chain<'a>(
                 return None;
             }
             let decoded = percent_decode_path(after_scheme)?;
-            if decoded.is_empty()
-                || decoded.contains('\0')
-                || decoded.starts_with('\\')
+            if decoded.starts_with('\\')
                 || has_windows_drive_prefix(&decoded)
                 || decoded.split(['/', '\\']).any(|seg| seg == "..")
             {
