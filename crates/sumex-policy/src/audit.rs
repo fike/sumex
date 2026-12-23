@@ -37,9 +37,63 @@ pub struct AuditEntry {
     pub provenance_cas_hash: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuditFileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl AuditFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.dev != other.dev || self.ino != other.ino {
+            return false;
+        }
+        self.len == other.len && self.modified.is_some() && self.modified == other.modified
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AuditCursor {
+    stamp: AuditFileStamp,
+    count: usize,
+    head_hash: String,
+    ends_with_newline: bool,
+}
+
+fn file_ends_with_newline(file: &mut File, len: u64) -> std::io::Result<bool> {
+    if len == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
+}
+
 /// Append-only hash-chained audit trail persisted as JSONL.
 pub struct AuditLog {
     path: PathBuf,
+    cursor: Option<AuditCursor>,
+    #[cfg(test)]
+    rescan_count: u64,
 }
 
 fn parent_dir_to_create(path: &Path) -> Option<&Path> {
@@ -134,12 +188,21 @@ impl AuditLog {
             std::fs::create_dir_all(parent)?;
         }
 
-        if path.exists() {
-            let file = File::open(&path)?;
+        let cursor = if path.exists() {
+            let mut file = File::open(&path)?;
             file.lock_shared()?;
-            let res = verify_chain_reader(BufReader::new(&file));
+            let res = (|| -> std::io::Result<(bool, usize, String, AuditFileStamp, bool)> {
+                let (valid, count, head_hash) = verify_chain_reader(BufReader::new(&file))?;
+                let stamp = AuditFileStamp::from_metadata(&file.metadata()?);
+                let ends_with_newline = if valid {
+                    file_ends_with_newline(&mut file, stamp.len)?
+                } else {
+                    true
+                };
+                Ok((valid, count, head_hash, stamp, ends_with_newline))
+            })();
             let unlock_res = file.unlock();
-            let (valid, _, _) = res?;
+            let (valid, count, head_hash, stamp, ends_with_newline) = res?;
             unlock_res?;
             if !valid {
                 return Err(std::io::Error::new(
@@ -147,9 +210,22 @@ impl AuditLog {
                     "audit log failed hash-chain verification",
                 ));
             }
-        }
+            Some(AuditCursor {
+                stamp,
+                count,
+                head_hash,
+                ends_with_newline,
+            })
+        } else {
+            None
+        };
 
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            cursor,
+            #[cfg(test)]
+            rescan_count: 0,
+        })
     }
 
     pub fn append(&mut self, record: AuditRecord) -> std::io::Result<AuditEntry> {
@@ -169,24 +245,31 @@ impl AuditLog {
         file.lock()?;
 
         let append_res = (|| -> std::io::Result<AuditEntry> {
-            file.seek(SeekFrom::Start(0))?;
-            let (valid, count, head_hash) = verify_chain_reader(BufReader::new(&file))?;
-            if !valid {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "refusing to append to tampered audit log",
-                ));
-            }
-
-            let orig_len = file.metadata()?.len();
-            let prefix = if orig_len > 0 {
-                file.seek(SeekFrom::Start(orig_len - 1))?;
-                let mut last = [0u8; 1];
-                file.read_exact(&mut last)?;
-                if last[0] == b'\n' { "" } else { "\n" }
+            let cur_stamp = AuditFileStamp::from_metadata(&file.metadata()?);
+            let (count, head_hash, ends_with_newline) = if let Some(ref c) = self.cursor
+                && c.stamp.matches(&cur_stamp)
+            {
+                (c.count, c.head_hash.clone(), c.ends_with_newline)
             } else {
-                ""
+                self.cursor = None;
+                #[cfg(test)]
+                {
+                    self.rescan_count = self.rescan_count.saturating_add(1);
+                }
+                file.seek(SeekFrom::Start(0))?;
+                let (valid, count, head_hash) = verify_chain_reader(BufReader::new(&file))?;
+                if !valid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "refusing to append to tampered audit log",
+                    ));
+                }
+                let ends_nl = file_ends_with_newline(&mut file, cur_stamp.len)?;
+                (count, head_hash, ends_nl)
             };
+
+            let orig_len = cur_stamp.len;
+            let prefix = if ends_with_newline { "" } else { "\n" };
 
             let seq = (count as u64) + 1;
             let mut entry = AuditEntry {
@@ -214,6 +297,13 @@ impl AuditLog {
                 |f| f.write_all(buf.as_bytes()),
                 |f| f.sync_data(),
             )?;
+            let new_stamp = AuditFileStamp::from_metadata(&file.metadata()?);
+            self.cursor = Some(AuditCursor {
+                stamp: new_stamp,
+                count: count + 1,
+                head_hash: entry.entry_hash.clone(),
+                ends_with_newline: true,
+            });
             Ok(entry)
         })();
 
@@ -565,6 +655,88 @@ mod tests {
     }
 
     #[test]
+    fn ops_c5_cursor_appends_o1_and_invalidates_on_external_change() {
+        let (_dir_guard, dir) = unique_test_dir();
+        let path = dir.join("cursor_audit.jsonl");
+
+        // 1. AuditFileStamp::matches checks every field individually.
+        let t1 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let t2 = t1 + std::time::Duration::from_secs(1);
+        let base = AuditFileStamp {
+            #[cfg(unix)]
+            dev: 1,
+            #[cfg(unix)]
+            ino: 2,
+            len: 100,
+            modified: Some(t1),
+        };
+        assert!(base.matches(&base));
+        assert!(!base.matches(&AuditFileStamp { len: 101, ..base }));
+        assert!(!base.matches(&AuditFileStamp {
+            modified: Some(t2),
+            ..base
+        }));
+        assert!(!base.matches(&AuditFileStamp {
+            modified: None,
+            ..base
+        }));
+        #[cfg(unix)]
+        {
+            assert!(!base.matches(&AuditFileStamp { dev: 9, ..base }));
+            assert!(!base.matches(&AuditFileStamp { ino: 9, ..base }));
+        }
+
+        let mk_rec = |id: &str| AuditRecord {
+            timestamp_unix_ms: 1000,
+            actor: sample_actor(),
+            run_id: id.into(),
+            repo_id: "repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:tree".into(),
+            run_state: "PASSED".into(),
+            policy_decision: "AUTO_MERGE".into(),
+            risk_level: "LOW".into(),
+            provenance_cas_hash: "sha256:p".into(),
+        };
+
+        // 2. Seed file, reopen, and confirm steady-state appends trigger ZERO rescans.
+        {
+            let mut init = AuditLog::open(&path).unwrap();
+            init.append(mk_rec("r1")).unwrap();
+        }
+        let mut log = AuditLog::open(&path).unwrap();
+        assert_eq!(log.rescan_count, 0);
+        let e2 = log.append(mk_rec("r2")).unwrap();
+        let e3 = log.append(mk_rec("r3")).unwrap();
+        assert_eq!(e2.seq, 2);
+        assert_eq!(e3.seq, 3);
+        assert_eq!(log.rescan_count, 0);
+        assert_eq!(log.verify_chain().unwrap(), (true, 3));
+
+        // 3. External valid append via second handle invalidates cursor and forces rescan.
+        let mut other = AuditLog::open(&path).unwrap();
+        let e4 = other.append(mk_rec("r4")).unwrap();
+        assert_eq!(e4.seq, 4);
+        let e5 = log.append(mk_rec("r5")).unwrap();
+        assert_eq!(e5.seq, 5);
+        assert_eq!(e5.prev_hash, e4.entry_hash);
+        assert_eq!(log.rescan_count, 1);
+        assert_eq!(log.verify_chain().unwrap(), (true, 5));
+
+        // 4. Same-length in-place tamper with bumped mtime forces rescan and fails closed.
+        let orig = std::fs::read_to_string(&path).unwrap();
+        let tampered = orig.replacen("r2", "rX", 1);
+        assert_eq!(orig.len(), tampered.len());
+        std::fs::write(&path, tampered).unwrap();
+        let bumped = std::fs::metadata(&path).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(2);
+        File::open(&path).unwrap().set_modified(bumped).unwrap();
+        let err = log.append(mk_rec("r6")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(log.rescan_count, 2);
+    }
+
+    #[test]
     fn issue_164_open_fails_closed_and_append_handles_missing_newline_and_rollback() {
         let (_dir_guard, dir) = unique_test_dir();
         let path = dir.join("audit.jsonl");
@@ -808,7 +980,11 @@ mod tests {
             format!("{}\n", "x".repeat(MAX_AUDIT_LINE_BYTES + 1)),
         )
         .unwrap();
-        let huge_log = AuditLog { path: huge_path };
+        let huge_log = AuditLog {
+            path: huge_path,
+            cursor: None,
+            rescan_count: 0,
+        };
         assert_eq!(
             huge_log.head_hash().unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
@@ -817,7 +993,11 @@ mod tests {
         // Corrupted file reports InvalidData from head_hash() and fails verify_chain_with_anchor.
         let bad_path = dir.join("bad.jsonl");
         std::fs::write(&bad_path, "{not-json}\n").unwrap();
-        let bad_log = AuditLog { path: bad_path };
+        let bad_log = AuditLog {
+            path: bad_path,
+            cursor: None,
+            rescan_count: 0,
+        };
         assert_eq!(
             bad_log.head_hash().unwrap_err().kind(),
             std::io::ErrorKind::InvalidData

@@ -1188,19 +1188,20 @@ impl SumexEngine {
                 MergeExecutionStatus::Failed => "MERGE_FAILED",
                 MergeExecutionStatus::Disabled => "MERGE_DISABLED",
             };
-            let mut audit = self.audit_log.lock().await;
-            let _ = audit.append(AuditRecord {
-                timestamp_unix_ms: unix_now_ms(),
-                actor: actor.clone(),
-                run_id: patch.patch_id.clone(),
-                repo_id: patch.repo_id.clone(),
-                base_commit: patch.base_commit.clone(),
-                virtual_tree_hash: virtual_tree_hash.to_string(),
-                run_state: audit_state.to_string(),
-                policy_decision: format!("{:?}", combined_policy.decision).to_uppercase(),
-                risk_level: format!("{:?}", combined_policy.risk_level).to_uppercase(),
-                provenance_cas_hash: receipt.commit_oid.clone().unwrap_or_default(),
-            });
+            let _ = self
+                .append_audit_record(AuditRecord {
+                    timestamp_unix_ms: unix_now_ms(),
+                    actor: actor.clone(),
+                    run_id: patch.patch_id.clone(),
+                    repo_id: patch.repo_id.clone(),
+                    base_commit: patch.base_commit.clone(),
+                    virtual_tree_hash: virtual_tree_hash.to_string(),
+                    run_state: audit_state.to_string(),
+                    policy_decision: format!("{:?}", combined_policy.decision).to_uppercase(),
+                    risk_level: format!("{:?}", combined_policy.risk_level).to_uppercase(),
+                    provenance_cas_hash: receipt.commit_oid.clone().unwrap_or_default(),
+                })
+                .await;
             if receipt.status == MergeExecutionStatus::Failed {
                 warn!(
                     patch_id = %patch.patch_id,
@@ -2357,19 +2358,20 @@ impl SumexEngine {
                 }
                 Err(err) if self.provenance_signing.fail_closed => {
                     let redacted = self.redact_str(&format!("{err:#}"));
-                    let mut audit = self.audit_log.lock().await;
-                    let _ = audit.append(AuditRecord {
-                        timestamp_unix_ms: now,
-                        actor: sub.actor.clone(),
-                        run_id: run_id.to_string(),
-                        repo_id: sub.repo_id.clone(),
-                        base_commit: sub.base_commit.clone(),
-                        virtual_tree_hash: virtual_tree_hash.to_string(),
-                        run_state: "PROVENANCE_SIGNING_FAILED".to_string(),
-                        policy_decision: format!("{:?}", policy_eval.decision).to_uppercase(),
-                        risk_level: format!("{:?}", policy_eval.risk_level).to_uppercase(),
-                        provenance_cas_hash: provenance_cas_hash.clone(),
-                    });
+                    let _ = self
+                        .append_audit_record(AuditRecord {
+                            timestamp_unix_ms: now,
+                            actor: sub.actor.clone(),
+                            run_id: run_id.to_string(),
+                            repo_id: sub.repo_id.clone(),
+                            base_commit: sub.base_commit.clone(),
+                            virtual_tree_hash: virtual_tree_hash.to_string(),
+                            run_state: "PROVENANCE_SIGNING_FAILED".to_string(),
+                            policy_decision: format!("{:?}", policy_eval.decision).to_uppercase(),
+                            risk_level: format!("{:?}", policy_eval.risk_level).to_uppercase(),
+                            provenance_cas_hash: provenance_cas_hash.clone(),
+                        })
+                        .await;
                     return Err(anyhow::anyhow!(
                         "provenance signing failed in fail-closed mode: {redacted}"
                     ));
@@ -2388,8 +2390,7 @@ impl SumexEngine {
             None
         };
 
-        let mut audit = self.audit_log.lock().await;
-        audit.append(AuditRecord {
+        self.append_audit_record(AuditRecord {
             timestamp_unix_ms: now,
             actor: sub.actor.clone(),
             run_id: run_id.to_string(),
@@ -2400,7 +2401,8 @@ impl SumexEngine {
             policy_decision: format!("{:?}", policy_eval.decision).to_uppercase(),
             risk_level: format!("{:?}", policy_eval.risk_level).to_uppercase(),
             provenance_cas_hash: provenance_cas_hash.clone(),
-        })?;
+        })
+        .await?;
 
         Ok((provenance_cas_hash, provenance_bundle_cas_hash))
     }

@@ -23,7 +23,8 @@ pub use hash_ring::ConsistentHashRing;
 pub use hybrid::{HybridSpilloverConfig, HybridSpilloverRunner, TieredClusterRunner};
 pub use k8s_sandbox::{
     DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS, DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS,
-    DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD, DEFAULT_K8S_UNRECONCILED_GRACE_SECS, K8sSandboxConfig,
+    DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD, DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS,
+    DEFAULT_K8S_REAPER_INTERVAL_SECS, DEFAULT_K8S_UNRECONCILED_GRACE_SECS, K8sSandboxConfig,
     K8sSandboxPoolRunner, PoolBHealthSnapshot,
 };
 pub use l1_cas::{
@@ -9385,5 +9386,433 @@ mod issue_112_k8s_token_tests {
             .unwrap_err();
         assert_eq!(err_strict.code(), tonic::Code::PermissionDenied);
         assert!(err_strict.message().contains("--allowed-control-plane-url"));
+    }
+
+    #[tokio::test]
+    async fn wave_b3_pool_b_concurrent_lease_mixed_eviction_queue_timeout_reaper_and_breaker() {
+        use axum::extract::{Path as AxumPath, Query, State};
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Half-open probe guard prevents stampede and clears on drop/success/failure.
+        let cb = Arc::new(super::k8s_sandbox::PoolBCircuitBreaker::new(
+            1,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        ));
+        let t0 = std::time::Instant::now();
+        assert!(cb.try_acquire_circuit_slot(t0).unwrap().is_none());
+        assert!(cb.record_failure(t0));
+        assert!(cb.try_acquire_circuit_slot(t0).is_err());
+        let probe = cb
+            .try_acquire_circuit_slot(t0 + Duration::from_millis(50))
+            .unwrap()
+            .expect("first caller at exact backoff boundary gets half-open probe");
+        assert!(
+            cb.check_open(t0 + Duration::from_millis(60)).is_err(),
+            "check_open must block while probe is in flight"
+        );
+        assert!(
+            cb.try_acquire_circuit_slot(t0 + Duration::from_millis(60))
+                .is_err(),
+            "concurrent caller must be rejected while probe is in flight"
+        );
+        drop(probe);
+        assert!(cb.check_open(t0 + Duration::from_millis(60)).is_ok());
+        let _probe2 = cb
+            .try_acquire_circuit_slot(t0 + Duration::from_millis(60))
+            .unwrap()
+            .expect("dropping probe frees half-open slot");
+        cb.record_success();
+        assert!(
+            cb.try_acquire_circuit_slot(t0 + Duration::from_millis(60))
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Concurrent Auto steps share 1 claim without serializing, and mixed strict step
+        //    does not poison the run lease.
+        struct BarrierWorker {
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for BarrierWorker {
+            async fn ping(
+                &self,
+                _req: Request<pb::WorkerPingRequest>,
+            ) -> Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status> {
+                Ok(tonic::Response::new(pb::WorkerPingResponse {
+                    worker_id: "b-worker".into(),
+                    backend: "local_isolated".into(),
+                    kernel_release: "6.12".into(),
+                    ready: true,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                req: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<tonic::Response<pb::ExecuteRemoteStepResponse>, tonic::Status> {
+                let spec: StepSpec =
+                    serde_json::from_str(&req.into_inner().step_spec_json).unwrap();
+                if spec.id.starts_with("par-") {
+                    self.barrier.wait().await;
+                }
+                Ok(tonic::Response::new(pb::ExecuteRemoteStepResponse {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "remote:local_isolated".into(),
+                    worker_id: "b-worker".into(),
+                    ..Default::default()
+                }))
+            }
+        }
+        let w_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_port = w_listener.local_addr().unwrap().port();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let w_srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(BarrierWorker {
+                        barrier,
+                    }),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_listener))
+                .await
+                .unwrap();
+        });
+
+        #[derive(Clone, Default)]
+        struct B3MockK8s {
+            worker_port_ready: Arc<AtomicUsize>,
+            creates: Arc<AtomicUsize>,
+            delete_attempts: Arc<AtomicUsize>,
+            reaped_names: Arc<tokio::sync::Mutex<Vec<String>>>,
+        }
+        let st = B3MockK8s::default();
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(|State(s): State<B3MockK8s>| async move {
+                    s.creates.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::CREATED, Json(json!({})))
+                })
+                .get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("continue").map(String::as_str) == Some("tok-p2") {
+                        Json(json!({
+                            "items": [{
+                                "metadata": {
+                                    "name": "sumex-claim-p2",
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "10000",
+                                        "sumex.dev/ttl-secs": "5"
+                                    }
+                                }
+                            }]
+                        }))
+                    } else {
+                        let future_created = (sumex_core::cas::unix_now_ms() / 1000) + 3600;
+                        Json(json!({
+                            "metadata": { "continue": "tok-p2" },
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": "sumex-claim-p1",
+                                        "annotations": {
+                                            "sumex.dev/created-at-unix-secs": "10000",
+                                            "sumex.dev/ttl-secs": "5"
+                                        }
+                                    }
+                                },
+                                {
+                                    "metadata": {
+                                        "name": "sumex-claim-future",
+                                        "annotations": {
+                                            "sumex.dev/created-at-unix-secs": future_created.to_string(),
+                                            "sumex.dev/ttl-secs": "60"
+                                        }
+                                    }
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(
+                    |State(s): State<B3MockK8s>, AxumPath(name): AxumPath<String>| async move {
+                        let _ = s.worker_port_ready.load(Ordering::SeqCst);
+                        Json(json!({
+                            "metadata": { "name": name },
+                            "status": {
+                                "conditions": [{ "type": "Ready", "status": "True" }],
+                                "sandbox": { "name": "sb-b3", "podIPs": ["127.0.0.1"] }
+                            }
+                        }))
+                    },
+                )
+                .delete(
+                    |State(s): State<B3MockK8s>, AxumPath(name): AxumPath<String>| async move {
+                        if name == "sumex-claim-badreq" {
+                            s.delete_attempts.fetch_add(1, Ordering::SeqCst);
+                            return (StatusCode::BAD_REQUEST, HeaderMap::new(), Json(json!({})));
+                        }
+                        if name == "sumex-claim-503" {
+                            s.delete_attempts.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                HeaderMap::new(),
+                                Json(json!({})),
+                            );
+                        }
+                        if name == "sumex-claim-retry" {
+                            let attempt = s.delete_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                            if attempt == 1 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    HeaderMap::new(),
+                                    Json(json!({})),
+                                );
+                            }
+                            if attempt == 2 {
+                                let mut h = HeaderMap::new();
+                                h.insert(header::RETRY_AFTER, "0".parse().unwrap());
+                                return (StatusCode::TOO_MANY_REQUESTS, h, Json(json!({})));
+                            }
+                            return (StatusCode::OK, HeaderMap::new(), Json(json!({})));
+                        }
+                        s.reaped_names.lock().await.push(name);
+                        (StatusCode::OK, HeaderMap::new(), Json(json!({})))
+                    },
+                ),
+            )
+            .with_state(st.clone());
+        let k8s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_url = format!("http://{}", k8s_listener.local_addr().unwrap());
+        let k8s_srv = tokio::spawn(async move { axum::serve(k8s_listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: k8s_url.clone(),
+                    namespace: "ns".into(),
+                    warm_pool: "wp".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: w_port,
+                    control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                    claim_timeout: Duration::from_secs(3),
+                    worker_auth_token: None,
+                },
+                registry.clone(),
+            )
+            .unwrap()
+            .with_max_concurrent_claims(1)
+            .with_claim_queue_timeout(Duration::from_millis(80)),
+        );
+        let mk = |id: &str, iso: sumex_core::IsolationTier| {
+            let mut s = mk_step(id, vec!["true"]);
+            s.isolation = iso;
+            s
+        };
+        let ctx = StepDispatchContext {
+            run_id: Some("run_b3".into()),
+            repo_id: "fike/sumex".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+        let r_a = runner.clone();
+        let r_b = runner.clone();
+        let d_a = dir.path().to_path_buf();
+        let d_b = dir.path().to_path_buf();
+        let c_a = ctx.clone();
+        let c_b = ctx.clone();
+        let s_par1 = mk("par-1", sumex_core::IsolationTier::Auto);
+        let s_par2 = mk("par-2", sumex_core::IsolationTier::Auto);
+        // Two parallel steps hit a 2-party barrier inside execute_remote_step — impossible if serialized!
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (ra, rb) = tokio::join!(
+                r_a.execute_step_with_context(&d_a, &s_par1, &c_a),
+                r_b.execute_step_with_context(&d_b, &s_par2, &c_b),
+            );
+            ra.unwrap();
+            rb.unwrap();
+        })
+        .await
+        .expect("parallel run-scoped steps must not serialize behind lease.state");
+        assert_eq!(st.creates.load(Ordering::SeqCst), 1);
+
+        // Mixed strict EphemeralVm evicts idle claim without marking released = true.
+        runner
+            .execute_step_with_context(
+                dir.path(),
+                &mk("strict-mid", sumex_core::IsolationTier::EphemeralVm),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        runner
+            .execute_step_with_context(
+                dir.path(),
+                &mk("auto-after", sumex_core::IsolationTier::Auto),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        // Queue timeout triggers cleanly when permit is held.
+        runner.release_run_lease("run_b3").await;
+        let held = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.claim_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .expect("release_run_lease must free permit")
+        .unwrap();
+        let q_err = runner.acquire_claim_permit().await.unwrap_err().to_string();
+        assert!(q_err.contains("concurrency slot"), "got: {q_err}");
+        drop(held);
+
+        // 3. Delete retry recovers from 503 + 429 Retry-After: 0 -> 200.
+        assert!(super::k8s_sandbox::is_retryable_k8s_delete_status(
+            StatusCode::REQUEST_TIMEOUT
+        ));
+        assert!(super::k8s_sandbox::is_retryable_k8s_delete_status(
+            StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(super::k8s_sandbox::is_retryable_k8s_delete_status(
+            StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(!super::k8s_sandbox::is_retryable_k8s_delete_status(
+            StatusCode::BAD_REQUEST
+        ));
+        runner
+            .delete_claim_checked("sumex-claim-retry")
+            .await
+            .unwrap();
+        assert_eq!(st.delete_attempts.load(Ordering::SeqCst), 3);
+
+        st.delete_attempts.store(0, Ordering::SeqCst);
+        let bad_err = runner
+            .delete_claim_checked("sumex-claim-badreq")
+            .await
+            .unwrap_err();
+        assert!(bad_err.to_string().contains("400"));
+        assert_eq!(st.delete_attempts.load(Ordering::SeqCst), 1);
+
+        st.delete_attempts.store(0, Ordering::SeqCst);
+        let retry_err = runner
+            .delete_claim_checked("sumex-claim-503")
+            .await
+            .unwrap_err();
+        assert!(retry_err.to_string().contains("503"));
+        assert_eq!(st.delete_attempts.load(Ordering::SeqCst), 3);
+
+        // Transport error retry in delete_claim_request makes exactly 3 attempts before failing.
+        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_accepts = Arc::new(AtomicUsize::new(0));
+        let drop_accepts_c = drop_accepts.clone();
+        let drop_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = drop_listener.accept().await {
+                drop_accepts_c.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+        let drop_err = super::k8s_sandbox::delete_claim_request(
+            &runner.client,
+            &format!("http://{drop_addr}/sandboxclaims/sumex-claim-drop-conn"),
+            &runner.tokens,
+            "sumex-claim-drop-conn",
+        )
+        .await
+        .unwrap_err();
+        drop_srv.abort();
+        assert!(drop_err.to_string().contains("sumex-claim-drop-conn"));
+        assert_eq!(drop_accepts.load(Ordering::SeqCst), 3);
+
+        // 4. Paginated reaper deletes expired claims across continuation pages, skipping active.
+        let reaped = runner.reap_orphaned_claims(20_000).await.unwrap();
+        assert_eq!(reaped, 2);
+        let names = st.reaped_names.lock().await.clone();
+        assert!(names.contains(&"sumex-claim-p1".to_string()));
+        assert!(names.contains(&"sumex-claim-p2".to_string()));
+        assert!(!names.contains(&"sumex-claim-future".to_string()));
+
+        // Periodic reaper returns None for zero interval and sweeps once before shutdown.
+        assert!(runner.spawn_periodic_reaper(Duration::ZERO, None).is_none());
+        let (sh_tx, sh_rx) = tokio::sync::watch::channel(false);
+        st.reaped_names.lock().await.clear();
+        let reaper_h = runner
+            .spawn_periodic_reaper(Duration::from_millis(25), Some(sh_rx))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let _ = sh_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), reaper_h)
+            .await
+            .unwrap()
+            .unwrap();
+        let periodic_names = st.reaped_names.lock().await.clone();
+        assert!(
+            periodic_names.len() >= 2,
+            "periodic reaper must execute at least one sweep"
+        );
+        assert!(
+            !periodic_names.contains(&"sumex-claim-future".to_string()),
+            "periodic reaper must compute unix_now_ms() / 1000 and skip future claims"
+        );
+
+        // 5. Circuit breaker does NOT reset when pod gets IP but gRPC connect fails.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let breaker_runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: k8s_url,
+                namespace: "ns".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: dead_port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_millis(120),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_circuit_breaker(2, Duration::from_secs(5), Duration::from_secs(10));
+        let e1 = breaker_runner
+            .execute_step(
+                dir.path(),
+                &mk("b1", sumex_core::IsolationTier::EphemeralVm),
+            )
+            .await
+            .unwrap_err();
+        assert!(e1.to_string().contains("connect ephemeral"));
+        assert_eq!(breaker_runner.pool_b_snapshot().consecutive_failures, 1);
+        assert!(!breaker_runner.pool_b_snapshot().circuit_breaker_open);
+        let _e2 = breaker_runner
+            .execute_step(
+                dir.path(),
+                &mk("b2", sumex_core::IsolationTier::EphemeralVm),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(breaker_runner.pool_b_snapshot().consecutive_failures, 2);
+        assert!(breaker_runner.pool_b_snapshot().circuit_breaker_open);
+
+        w_srv.abort();
+        k8s_srv.abort();
     }
 }

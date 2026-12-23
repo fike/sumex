@@ -288,52 +288,93 @@ pub(super) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<
         .map(Duration::from_secs)
 }
 
+const DELETE_CLAIM_MAX_ATTEMPTS: usize = 3;
+const DELETE_CLAIM_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const DELETE_CLAIM_MAX_RETRY_AFTER: Duration = Duration::from_secs(2);
+const MAX_REAP_PAGES: usize = 64;
+
+pub(super) fn is_retryable_k8s_delete_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 pub(super) async fn delete_claim_request(
     client: &reqwest::Client,
     url: &str,
     tokens: &K8sTokenProvider,
     claim_name: &str,
 ) -> Result<(), RunnerError> {
-    let resp = send_k8s_auth_request(tokens, claim_name, |tok| {
-        client.delete(url).bearer_auth(tok)
-    })
-    .await
-    .map_err(|e| {
-        let redacted_err = tokens.redact(&e.to_string());
-        warn!(claim = %claim_name, error = %redacted_err, "failed deleting SandboxClaim");
-        RunnerError::Remote(format!("delete SandboxClaim {claim_name}: {redacted_err}"))
-    })?;
-    let status = resp.status();
-    if status.is_success() {
-        debug!(claim = %claim_name, %status, "deleted ephemeral SandboxClaim");
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        debug!(claim = %claim_name, "ephemeral SandboxClaim already deleted (404 NotFound)");
-        return Ok(());
-    }
-    let body = tokens.redact(
-        &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default(),
-    );
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        tracing::error!(
-            claim = %claim_name,
-            %status,
-            body = %body,
-            "failed deleting SandboxClaim due to auth/RBAC error"
+    let mut backoff = DELETE_CLAIM_INITIAL_BACKOFF;
+    for attempt in 0..DELETE_CLAIM_MAX_ATTEMPTS {
+        let is_last = attempt + 1 >= DELETE_CLAIM_MAX_ATTEMPTS;
+        let resp = match send_k8s_auth_request(tokens, claim_name, |tok| {
+            client.delete(url).bearer_auth(tok)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let redacted_err = tokens.redact(&e.to_string());
+                if !is_last {
+                    warn!(
+                        claim = %claim_name,
+                        attempt = attempt + 1,
+                        error = %redacted_err,
+                        "transient error deleting SandboxClaim; retrying"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = backoff.saturating_mul(2).min(DELETE_CLAIM_MAX_RETRY_AFTER);
+                    continue;
+                }
+                warn!(claim = %claim_name, error = %redacted_err, "failed deleting SandboxClaim");
+                return Err(RunnerError::Remote(format!(
+                    "delete SandboxClaim {claim_name}: {redacted_err}"
+                )));
+            }
+        };
+        let status = resp.status();
+        if status.is_success() {
+            debug!(claim = %claim_name, %status, "deleted ephemeral SandboxClaim");
+            return Ok(());
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            debug!(claim = %claim_name, "ephemeral SandboxClaim already deleted (404 NotFound)");
+            return Ok(());
+        }
+        let retry_after = parse_retry_after(resp.headers());
+        if !is_last && is_retryable_k8s_delete_status(status) {
+            let sleep_for = retry_after
+                .unwrap_or(backoff)
+                .min(DELETE_CLAIM_MAX_RETRY_AFTER);
+            warn!(
+                claim = %claim_name,
+                attempt = attempt + 1,
+                %status,
+                sleep_ms = sleep_for.as_millis() as u64,
+                "transient HTTP status deleting SandboxClaim; retrying"
+            );
+            tokio::time::sleep(sleep_for).await;
+            backoff = backoff.saturating_mul(2).min(DELETE_CLAIM_MAX_RETRY_AFTER);
+            continue;
+        }
+        let body = tokens.redact(
+            &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default(),
         );
-    } else {
         warn!(
             claim = %claim_name,
             %status,
             body = %body,
             "failed deleting SandboxClaim"
         );
+        return Err(RunnerError::Remote(format!(
+            "delete SandboxClaim {claim_name} failed ({status}): {body}"
+        )));
     }
     Err(RunnerError::Remote(format!(
-        "delete SandboxClaim {claim_name} failed ({status}): {body}"
+        "delete SandboxClaim {claim_name} exhausted retry attempts"
     )))
 }
 
@@ -445,6 +486,8 @@ pub const DEFAULT_K8S_UNRECONCILED_GRACE_SECS: u64 = 30;
 pub const DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 pub const DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS: u64 = 30;
 pub const DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS: u64 = 300;
+pub const DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_K8S_REAPER_INTERVAL_SECS: u64 = 60;
 
 /// Point-in-time Pool B (`K8sSandboxPoolRunner`) health and circuit-breaker snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -472,6 +515,7 @@ pub(super) fn is_claim_status_reconciled(doc: &Value) -> bool {
 struct PoolBCircuitBreakerState {
     consecutive_failures: u32,
     open_until: Option<Instant>,
+    half_open_probe_in_flight: bool,
     threshold: u32,
     base_backoff: Duration,
     max_backoff: Duration,
@@ -482,12 +526,22 @@ pub(super) struct PoolBCircuitBreaker {
     state: std::sync::Mutex<PoolBCircuitBreakerState>,
 }
 
+pub(super) struct PoolBCircuitProbeGuard(Arc<PoolBCircuitBreaker>);
+
+impl Drop for PoolBCircuitProbeGuard {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.half_open_probe_in_flight = false;
+    }
+}
+
 impl PoolBCircuitBreaker {
     pub(super) fn new(threshold: u32, base_backoff: Duration, max_backoff: Duration) -> Self {
         Self {
             state: std::sync::Mutex::new(PoolBCircuitBreakerState {
                 consecutive_failures: 0,
                 open_until: None,
+                half_open_probe_in_flight: false,
                 threshold,
                 base_backoff,
                 max_backoff: max_backoff.max(base_backoff),
@@ -505,17 +559,43 @@ impl PoolBCircuitBreaker {
                 until.saturating_duration_since(now),
             ));
         }
+        if st.half_open_probe_in_flight {
+            return Err((st.consecutive_failures, Duration::from_secs(1)));
+        }
         Ok(())
+    }
+
+    pub(super) fn try_acquire_circuit_slot(
+        self: &Arc<Self>,
+        now: Instant,
+    ) -> Result<Option<PoolBCircuitProbeGuard>, (u32, Duration)> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(until) = st.open_until {
+            if now < until {
+                return Err((
+                    st.consecutive_failures,
+                    until.saturating_duration_since(now),
+                ));
+            }
+            if st.half_open_probe_in_flight {
+                return Err((st.consecutive_failures, Duration::from_secs(1)));
+            }
+            st.half_open_probe_in_flight = true;
+            return Ok(Some(PoolBCircuitProbeGuard(Arc::clone(self))));
+        }
+        Ok(None)
     }
 
     pub(super) fn record_success(&self) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.consecutive_failures = 0;
         st.open_until = None;
+        st.half_open_probe_in_flight = false;
     }
 
     pub(super) fn record_failure(&self, now: Instant) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.half_open_probe_in_flight = false;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         if st.threshold > 0 && st.consecutive_failures >= st.threshold {
             let shift = st.consecutive_failures.saturating_sub(st.threshold).min(4);
@@ -556,15 +636,22 @@ const LEASE_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct ActiveRunClaim {
     pub(super) sandbox_name: String,
-    pub(super) pod_ip: String,
+    pub(super) client: pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
     pub(super) _in_flight_guard: ClaimsInFlightGuard,
     pub(super) guard: SandboxClaimGuard,
+}
+
+async fn cleanup_active_claim_arc(active: Arc<ActiveRunClaim>) {
+    if let Ok(owned) = Arc::try_unwrap(active) {
+        owned.guard.cleanup().await;
+        drop(owned._in_flight_guard);
+    }
 }
 
 #[derive(Default)]
 pub(super) struct RunLeaseInner {
     pub(super) released: bool,
-    pub(super) active: Option<ActiveRunClaim>,
+    pub(super) active: Option<Arc<ActiveRunClaim>>,
 }
 
 #[derive(Default)]
@@ -610,6 +697,7 @@ pub struct K8sSandboxPoolRunner {
     pub(super) cleanup_tasks: ClaimCleanupTaskList,
     pub(super) max_concurrent_claims: usize,
     pub(super) claim_semaphore: Arc<Semaphore>,
+    pub(super) claim_queue_timeout: Duration,
     pub(super) unreconciled_grace_timeout: Duration,
     pub(super) claims_in_flight: Arc<AtomicU64>,
     pub(super) circuit_breaker: Arc<PoolBCircuitBreaker>,
@@ -652,6 +740,7 @@ impl K8sSandboxPoolRunner {
             cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             max_concurrent_claims: DEFAULT_K8S_MAX_CONCURRENT_CLAIMS,
             claim_semaphore: Arc::new(Semaphore::new(DEFAULT_K8S_MAX_CONCURRENT_CLAIMS)),
+            claim_queue_timeout: Duration::from_secs(DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS),
             unreconciled_grace_timeout: Duration::from_secs(DEFAULT_K8S_UNRECONCILED_GRACE_SECS),
             claims_in_flight: Arc::new(AtomicU64::new(0)),
             circuit_breaker: Arc::new(PoolBCircuitBreaker::new(
@@ -686,6 +775,25 @@ impl K8sSandboxPoolRunner {
         self.run_leases.lock().await.contains_key(run_id)
     }
 
+    /// Temporarily evicts the active cached `SandboxClaim` for `run_id` without marking the
+    /// run lease permanently released, avoiding mixed-wave poisoning when a strict step needs
+    /// the sole concurrency permit.
+    pub(super) async fn evict_run_lease_claim(&self, run_id: &str) {
+        let lease = {
+            let map = self.run_leases.lock().await;
+            map.get(run_id).cloned()
+        };
+        if let Some(lease) = lease {
+            let active = {
+                let mut inner = lease.state.lock().await;
+                inner.active.take()
+            };
+            if let Some(active) = active {
+                cleanup_active_claim_arc(active).await;
+            }
+        }
+    }
+
     /// Releases and deletes any active run-scoped Pool B `SandboxClaim` held for `run_id`.
     pub async fn release_run_lease(&self, run_id: &str) {
         let lease = {
@@ -699,8 +807,7 @@ impl K8sSandboxPoolRunner {
                 inner.active.take()
             };
             if let Some(active) = active {
-                active.guard.cleanup().await;
-                drop(active._in_flight_guard);
+                cleanup_active_claim_arc(active).await;
             }
         }
     }
@@ -823,6 +930,11 @@ impl K8sSandboxPoolRunner {
         self.max_concurrent_claims
     }
 
+    pub fn with_claim_queue_timeout(mut self, timeout: Duration) -> Self {
+        self.claim_queue_timeout = timeout;
+        self
+    }
+
     pub fn with_shutdown(mut self, shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Self {
         self.shutdown_rx = Some(shutdown_rx);
         self
@@ -835,18 +947,30 @@ impl K8sSandboxPoolRunner {
                 "server shutting down before acquiring Kubernetes SandboxClaim slot".into(),
             ));
         }
-        tokio::select! {
-            biased;
-            () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
-                Err(RunnerError::Remote(
-                    "server shutting down while waiting for Kubernetes SandboxClaim slot".into(),
-                ))
+        let wait_fut = async {
+            tokio::select! {
+                biased;
+                () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
+                    Err(RunnerError::Remote(
+                        "server shutting down while waiting for Kubernetes SandboxClaim slot".into(),
+                    ))
+                }
+                permit = Arc::clone(&self.claim_semaphore).acquire_owned() => {
+                    permit.map_err(|_| {
+                        RunnerError::Remote("Kubernetes SandboxClaim concurrency limiter closed".into())
+                    })
+                }
             }
-            permit = Arc::clone(&self.claim_semaphore).acquire_owned() => {
-                permit.map_err(|_| {
-                    RunnerError::Remote("Kubernetes SandboxClaim concurrency limiter closed".into())
-                })
-            }
+        };
+        if self.claim_queue_timeout.is_zero() {
+            return wait_fut.await;
+        }
+        match tokio::time::timeout(self.claim_queue_timeout, wait_fut).await {
+            Ok(res) => res,
+            Err(_) => Err(RunnerError::Remote(format!(
+                "timed out waiting {}ms for Kubernetes SandboxClaim concurrency slot",
+                self.claim_queue_timeout.as_millis()
+            ))),
         }
     }
 
@@ -875,8 +999,7 @@ impl K8sSandboxPoolRunner {
                 inner.active.take()
             };
             if let Some(active) = active {
-                active.guard.cleanup().await;
-                drop(active._in_flight_guard);
+                cleanup_active_claim_arc(active).await;
             }
         }
         let handles: Vec<tokio::task::JoinHandle<()>> = {
@@ -896,89 +1019,151 @@ impl K8sSandboxPoolRunner {
         count
     }
 
-    /// Lists managed `SandboxClaim`s for this warm pool and deletes any whose TTL has expired.
+    /// Lists managed `SandboxClaim`s for this warm pool across all K8s continuation pages and
+    /// deletes any whose TTL has expired.
     pub async fn reap_orphaned_claims(&self, now_unix_secs: u64) -> Result<usize, RunnerError> {
-        let url = format!(
-            "{}?labelSelector={}%3D{}%2C{}%3D{}",
-            self.claim_collection_url(),
-            K8S_MANAGED_BY_LABEL_KEY,
-            K8S_MANAGED_BY_LABEL_VAL,
-            K8S_POOL_LABEL_KEY,
+        let collection_url = self.claim_collection_url();
+        let selector = format!(
+            "{K8S_MANAGED_BY_LABEL_KEY}={K8S_MANAGED_BY_LABEL_VAL},{K8S_POOL_LABEL_KEY}={}",
             self.cfg.warm_pool
         );
-        let resp = send_k8s_auth_request(&self.tokens, "reap-list", |tok| {
-            self.client.get(&url).bearer_auth(tok)
-        })
-        .await
-        .map_err(|e| {
-            RunnerError::Remote(format!(
-                "list SandboxClaims for reap: {}",
-                self.tokens.redact(&e.to_string())
-            ))
-        })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = self.tokens.redact(
-                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+        let mut continue_token: Option<String> = None;
+        let mut reaped = 0usize;
+
+        for _page in 0..MAX_REAP_PAGES {
+            let mut query: Vec<(&str, &str)> =
+                vec![("labelSelector", selector.as_str()), ("limit", "100")];
+            if let Some(ref tok) = continue_token {
+                query.push(("continue", tok.as_str()));
+            }
+            let resp = send_k8s_auth_request(&self.tokens, "reap-list", |tok| {
+                self.client
+                    .get(&collection_url)
+                    .query(&query)
+                    .bearer_auth(tok)
+            })
+            .await
+            .map_err(|e| {
+                RunnerError::Remote(format!(
+                    "list SandboxClaims for reap: {}",
+                    self.tokens.redact(&e.to_string())
+                ))
+            })?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = self.tokens.redact(
+                    &crate::http_util::read_capped_text(
+                        resp,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
                     .await
                     .unwrap_or_default(),
-            );
-            return Err(RunnerError::Remote(format!(
-                "list SandboxClaims failed ({status}): {body}"
-            )));
-        }
-        let doc: Value =
-            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
-                .await
-                .map_err(|e| {
-                    RunnerError::Remote(format!(
-                        "decode SandboxClaim list JSON: {}",
-                        self.tokens.redact(&e.to_string())
-                    ))
-                })?;
-        let Some(items) = doc.get("items").and_then(Value::as_array) else {
-            return Ok(0);
-        };
-        let mut reaped = 0usize;
-        for item in items {
-            let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) else {
-                continue;
-            };
-            if validate_k8s_dns_label(name, "metadata.name").is_err() {
-                continue;
+                );
+                return Err(RunnerError::Remote(format!(
+                    "list SandboxClaims failed ({status}): {body}"
+                )));
             }
-            let created_secs = item
-                .pointer(&format!(
-                    "/metadata/annotations/{}",
-                    K8S_CREATED_AT_ANNOTATION_KEY.replace('/', "~1")
-                ))
+            let doc: Value =
+                crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| {
+                        RunnerError::Remote(format!(
+                            "decode SandboxClaim list JSON: {}",
+                            self.tokens.redact(&e.to_string())
+                        ))
+                    })?;
+            if let Some(items) = doc.get("items").and_then(Value::as_array) {
+                for item in items {
+                    let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if validate_k8s_dns_label(name, "metadata.name").is_err() {
+                        continue;
+                    }
+                    let created_secs = item
+                        .pointer(&format!(
+                            "/metadata/annotations/{}",
+                            K8S_CREATED_AT_ANNOTATION_KEY.replace('/', "~1")
+                        ))
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    let ttl_secs = item
+                        .pointer(&format!(
+                            "/metadata/annotations/{}",
+                            K8S_TTL_SECS_ANNOTATION_KEY.replace('/', "~1")
+                        ))
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(self.claim_ttl_secs);
+                    let Some(created) = created_secs else {
+                        continue;
+                    };
+                    if created.saturating_add(ttl_secs) <= now_unix_secs
+                        && delete_claim_request(
+                            &self.client,
+                            &self.claim_item_url(name),
+                            &self.tokens,
+                            name,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        reaped = reaped.saturating_add(1);
+                    }
+                }
+            }
+            let next_continue = doc
+                .pointer("/metadata/continue")
                 .and_then(Value::as_str)
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            let ttl_secs = item
-                .pointer(&format!(
-                    "/metadata/annotations/{}",
-                    K8S_TTL_SECS_ANNOTATION_KEY.replace('/', "~1")
-                ))
-                .and_then(Value::as_str)
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(self.claim_ttl_secs);
-            let Some(created) = created_secs else {
-                continue;
-            };
-            if created.saturating_add(ttl_secs) <= now_unix_secs
-                && delete_claim_request(
-                    &self.client,
-                    &self.claim_item_url(name),
-                    &self.tokens,
-                    name,
-                )
-                .await
-                .is_ok()
-            {
-                reaped = reaped.saturating_add(1);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            match next_continue {
+                Some(tok) => continue_token = Some(tok),
+                None => break,
             }
         }
         Ok(reaped)
+    }
+
+    /// Spawns a shutdown-aware background task that periodically reaps expired orphaned
+    /// `SandboxClaim`s. Returns `None` when `interval` is zero.
+    pub fn spawn_periodic_reaper(
+        self: &Arc<Self>,
+        interval: Duration,
+        mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if interval.is_zero() {
+            return None;
+        }
+        let runner = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => return,
+            }
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
+                }
+                let now_secs = unix_now_ms() / 1000;
+                match runner.reap_orphaned_claims(now_secs).await {
+                    Ok(0) => {}
+                    Ok(reaped) => {
+                        tracing::info!(reaped, "reaped expired orphaned Kubernetes SandboxClaims");
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            "periodic Kubernetes SandboxClaim reaper sweep failed"
+                        );
+                    }
+                }
+            }
+        }))
     }
 
     pub fn with_grpc_tls(mut self, client_tls: Option<ClientTlsConfig>) -> Self {
@@ -1361,50 +1546,41 @@ impl K8sSandboxPoolRunner {
         )))
     }
 
-    pub(super) async fn probe_leased_worker(
+    pub(super) async fn ping_cached_worker(
         &self,
-        pod_ip: &str,
-        execute_timeout: Duration,
-    ) -> Option<pb::worker_node_service_client::WorkerNodeServiceClient<Channel>> {
-        let parsed_ip = validate_pod_ip(pod_ip).ok()?;
-        let endpoint = format_grpc_endpoint(
-            &parsed_ip.to_string(),
-            self.cfg.worker_port,
-            self.grpc_client_tls.is_some(),
-        );
-        let ch = configure_grpc_endpoint_with_tls(
-            &endpoint,
-            execute_timeout,
-            self.grpc_client_tls.as_ref(),
-        )
-        .ok()?
-        .connect_timeout(LEASE_PROBE_CONNECT_TIMEOUT)
-        .connect()
-        .await
-        .ok()?;
-        let mut client = pb::worker_node_service_client::WorkerNodeServiceClient::new(ch)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        let mut ping_req = with_bearer_auth(
+        client: &pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
+    ) -> bool {
+        let mut client = client.clone();
+        let Ok(mut ping_req) = with_bearer_auth(
             pb::WorkerPingRequest {},
             self.cfg.worker_auth_token.as_deref(),
-        )
-        .ok()?;
+        ) else {
+            return false;
+        };
         ping_req.set_timeout(PING_RPC_TIMEOUT.min(LEASE_PROBE_CONNECT_TIMEOUT));
-        let ping_resp = client.ping(ping_req).await.ok()?;
-        ping_resp.get_ref().ready.then_some(client)
+        client
+            .ping(ping_req)
+            .await
+            .is_ok_and(|resp| resp.get_ref().ready)
     }
 
     pub(super) async fn acquire_new_active_claim(
         &self,
+        rpc_timeout: Duration,
     ) -> Result<(ActiveRunClaim, u64), RunnerError> {
-        if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now()) {
-            self.record_claim_error("circuit_open");
-            return Err(RunnerError::Remote(format!(
-                "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
-                remaining.as_millis()
-            )));
-        }
+        let _probe_guard = match self
+            .circuit_breaker
+            .try_acquire_circuit_slot(Instant::now())
+        {
+            Ok(g) => g,
+            Err((failures, remaining)) => {
+                self.record_claim_error("circuit_open");
+                return Err(RunnerError::Remote(format!(
+                    "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
+                    remaining.as_millis()
+                )));
+            }
+        };
         let claim_permit = self.acquire_claim_permit().await?;
         let claim_name = format!(
             "sumex-claim-{}",
@@ -1432,10 +1608,7 @@ impl K8sSandboxPoolRunner {
             return Err(err);
         }
         let (sandbox_name, pod_ip) = match self.wait_for_claim_pod_ip(&claim_name).await {
-            Ok(pair) => {
-                self.circuit_breaker.record_success();
-                pair
-            }
+            Ok(pair) => pair,
             Err(err) => {
                 self.circuit_breaker.record_failure(Instant::now());
                 let msg = err.to_string();
@@ -1451,12 +1624,25 @@ impl K8sSandboxPoolRunner {
                 return Err(err);
             }
         };
+        let client = match self.connect_ephemeral_worker(&pod_ip, rpc_timeout).await {
+            Ok(c) => {
+                // Only reset the circuit breaker once gRPC transport to the Kata pod succeeds.
+                self.circuit_breaker.record_success();
+                c
+            }
+            Err(err) => {
+                self.circuit_breaker.record_failure(Instant::now());
+                self.record_claim_error("api_error");
+                claim_guard.cleanup().await;
+                return Err(err);
+            }
+        };
         let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
         self.record_claim_ready_ms(vm_boot_ms);
         Ok((
             ActiveRunClaim {
                 sandbox_name,
-                pod_ip,
+                client,
                 _in_flight_guard: in_flight_guard,
                 guard: claim_guard,
             },
@@ -1572,59 +1758,41 @@ impl K8sSandboxPoolRunner {
         let execute_timeout =
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
 
-        let mut inner = lease.state.lock().await;
-        if inner.released {
-            return Err(RunnerError::Remote(format!(
-                "Pool B run-scoped lease for run '{run_id}' was already released"
-            )));
-        }
-        let (active, client, vm_boot_ms) = if let Some(existing) = inner.active.take() {
-            if let Some(reused_client) = self
-                .probe_leased_worker(&existing.pod_ip, execute_timeout)
-                .await
-            {
-                self.record_lease_reuse();
-                (existing, reused_client, 0)
-            } else {
-                existing.guard.cleanup().await;
-                drop(existing._in_flight_guard);
-                let (fresh, boot_ms) = self.acquire_new_active_claim().await?;
-                let c = match self
-                    .connect_ephemeral_worker(&fresh.pod_ip, execute_timeout)
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(err) => {
-                        self.circuit_breaker.record_failure(Instant::now());
-                        self.record_claim_error("api_error");
-                        fresh.guard.cleanup().await;
-                        drop(fresh._in_flight_guard);
-                        return Err(err);
-                    }
-                };
-                (fresh, c, boot_ms)
+        let (active, vm_boot_ms) = {
+            let mut inner = lease.state.lock().await;
+            if inner.released {
+                return Err(RunnerError::Remote(format!(
+                    "Pool B run-scoped lease for run '{run_id}' was already released"
+                )));
             }
-        } else {
-            let (fresh, boot_ms) = self.acquire_new_active_claim().await?;
-            let c = match self
-                .connect_ephemeral_worker(&fresh.pod_ip, execute_timeout)
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    self.circuit_breaker.record_failure(Instant::now());
-                    self.record_claim_error("api_error");
-                    fresh.guard.cleanup().await;
-                    drop(fresh._in_flight_guard);
-                    return Err(err);
+            if let Some(existing) = inner.active.clone() {
+                if self.ping_cached_worker(&existing.client).await {
+                    self.record_lease_reuse();
+                    (existing, 0u64)
+                } else {
+                    let stale = inner.active.take();
+                    drop(existing);
+                    if let Some(stale) = stale {
+                        cleanup_active_claim_arc(stale).await;
+                    }
+                    let (fresh, boot_ms) = self.acquire_new_active_claim(execute_timeout).await?;
+                    let arc = Arc::new(fresh);
+                    inner.active = Some(Arc::clone(&arc));
+                    (arc, boot_ms)
                 }
-            };
-            (fresh, c, boot_ms)
+            } else {
+                let (fresh, boot_ms) = self.acquire_new_active_claim(execute_timeout).await?;
+                let arc = Arc::new(fresh);
+                inner.active = Some(Arc::clone(&arc));
+                (arc, boot_ms)
+            }
         };
 
+        // Release `lease.state` before dispatching the RPC so parallel steps in the same wave
+        // execute concurrently over the multiplexed tonic HTTP/2 Channel.
         let exec_res = self
             .execute_rpc_on_client(
-                client,
+                active.client.clone(),
                 RemoteStepRpcArgs {
                     sandbox_name: &active.sandbox_name,
                     workspace_root,
@@ -1637,17 +1805,25 @@ impl K8sSandboxPoolRunner {
                 },
             )
             .await;
-        match exec_res {
-            Ok(out) => {
-                inner.active = Some(active);
-                Ok(out)
-            }
-            Err(err) => {
-                active.guard.cleanup().await;
-                drop(active._in_flight_guard);
-                Err(err)
+        if exec_res.is_err() {
+            let evicted = {
+                let mut inner = lease.state.lock().await;
+                if inner
+                    .active
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &active))
+                {
+                    inner.active.take()
+                } else {
+                    None
+                }
+            };
+            drop(active);
+            if let Some(evicted) = evicted {
+                cleanup_active_claim_arc(evicted).await;
             }
         }
+        exec_res
     }
 }
 
@@ -1702,7 +1878,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
 
         // Prevent self-deadlock when max_concurrent_claims == 1 and a strict per-step
         // isolation step (Stage::Release / IsolationTier::EphemeralVm) executes in the
-        // same run after a run-scoped leased step.
+        // same run after a run-scoped leased step, without poisoning the run lease.
         if self.claim_semaphore.available_permits() == 0
             && let Some(rid) = ctx
                 .run_id
@@ -1711,7 +1887,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 .filter(|s| !s.is_empty())
             && self.has_run_lease(rid).await
         {
-            self.release_run_lease(rid).await;
+            self.evict_run_lease_claim(rid).await;
         }
 
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
@@ -1722,23 +1898,10 @@ impl SandboxRunner for K8sSandboxPoolRunner {
 
         let execute_timeout =
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
-        let (active, vm_boot_ms) = self.acquire_new_active_claim().await?;
-        let client = match self
-            .connect_ephemeral_worker(&active.pod_ip, execute_timeout)
-            .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                self.circuit_breaker.record_failure(Instant::now());
-                self.record_claim_error("api_error");
-                active.guard.cleanup().await;
-                drop(active._in_flight_guard);
-                return Err(err);
-            }
-        };
+        let (active, vm_boot_ms) = self.acquire_new_active_claim(execute_timeout).await?;
         let exec_res = self
             .execute_rpc_on_client(
-                client,
+                active.client.clone(),
                 RemoteStepRpcArgs {
                     sandbox_name: &active.sandbox_name,
                     workspace_root,

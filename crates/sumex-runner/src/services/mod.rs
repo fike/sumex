@@ -382,6 +382,22 @@ impl Drop for RunningService {
             #[cfg(not(unix))]
             let _ = id;
         }
+        if let Some(handle) = self.branch_handle.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(async move {
+                        let _ = branch_hook::teardown_neon_branch(&handle).await;
+                    });
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        service = %self.name,
+                        branch_id = %handle.branch_id,
+                        "RunningService dropped outside Tokio runtime; skipping Neon branch teardown"
+                    );
+                }
+            }
+        }
         drop(self.snapshot_tmpdir.take());
     }
 }
@@ -1397,5 +1413,47 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         .await
         .unwrap();
         ok_guard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave_b3_running_service_drop_tears_down_neon_branch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+            req
+        });
+
+        let svc = RunningService {
+            name: "neon-db".into(),
+            verify_requests: false,
+            backend: RunningBackend::ExternalOnly,
+            branch_handle: Some(ExternalBranchHandle::for_test_endpoint(
+                &format!("http://{addr}"),
+                "proj-drop",
+                "br-drop-1",
+                None,
+            )),
+            snapshot_tmpdir: None,
+            _sandbox: None,
+        };
+        drop(svc);
+
+        let req = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("Drop must spawn Neon branch DELETE request")
+            .unwrap();
+        assert!(
+            req.starts_with("DELETE /projects/proj-drop/branches/br-drop-1 HTTP/1.1"),
+            "unexpected request: {req}"
+        );
     }
 }

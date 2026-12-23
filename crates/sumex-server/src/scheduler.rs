@@ -293,6 +293,8 @@ impl PipelineScheduler {
     pub async fn wait_for_idle(&self) {
         loop {
             let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.in_flight.lock().await.is_empty() {
                 return;
             }
@@ -1141,6 +1143,37 @@ export default definePipeline({
         tokio::time::timeout(Duration::from_secs(1), handle)
             .await
             .expect("scheduler must exit promptly on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wave_b3_wait_for_idle_wakes_without_lost_wakeup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let sched = Arc::new(PipelineScheduler::new(engine, None, None));
+        sched.in_flight.lock().await.insert("job-1".into());
+        let waiter = {
+            let sched_c = Arc::clone(&sched);
+            tokio::spawn(async move {
+                sched_c.wait_for_idle().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sched.in_flight.lock().await.remove("job-1");
+        sched.idle_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("wait_for_idle must wake cleanly")
             .unwrap();
     }
 }

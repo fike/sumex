@@ -64,7 +64,7 @@ pub struct SumexEngine {
     pub repo_root: Option<PathBuf>,
     pub auth_token: Option<String>,
     pub eval_client: Option<EvalClient>,
-    pub audit_log: Mutex<AuditLog>,
+    pub audit_log: Arc<Mutex<AuditLog>>,
     pub merge_queue: std::sync::Mutex<SpeculativeMergeQueue>,
     pub merge_queue_config: MergeQueueConfig,
     pub merge_executor: Arc<dyn MergeExecutor>,
@@ -127,7 +127,7 @@ impl SumexEngine {
             repo_root,
             auth_token,
             eval_client,
-            audit_log: Mutex::new(audit_log),
+            audit_log: Arc::new(Mutex::new(audit_log)),
             merge_queue: std::sync::Mutex::new(SpeculativeMergeQueue::new()),
             merge_queue_config: MergeQueueConfig::default(),
             merge_executor: Arc::new(NoopMergeExecutor),
@@ -151,6 +151,16 @@ impl SumexEngine {
             compression_ratio_hist,
             convergence_loops_hist,
         }
+    }
+
+    pub(in crate::engine) async fn append_audit_record(
+        &self,
+        record: sumex_policy::AuditRecord,
+    ) -> std::io::Result<sumex_policy::AuditEntry> {
+        let mut guard = Arc::clone(&self.audit_log).lock_owned().await;
+        tokio::task::spawn_blocking(move || guard.append(record))
+            .await
+            .map_err(|e| std::io::Error::other(format!("audit log append task failed: {e}")))?
     }
 
     pub fn with_worker_registry(mut self, registry: Arc<crate::cluster::WorkerRegistry>) -> Self {
