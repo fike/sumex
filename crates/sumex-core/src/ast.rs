@@ -305,6 +305,67 @@ mod tests {
     }
 
     #[test]
+    fn wave_c3_checked_signatures_and_cfg_test_exclusion_in_semantic_diff() {
+        let valid_src = r#"
+            pub fn api(x: u32) -> u32 {
+                x + 1
+            }
+
+            #[cfg(not(test))]
+            pub fn prod_only() -> bool {
+                true
+            }
+
+            #[cfg(feature = "test")]
+            pub fn feat_test() -> bool {
+                true
+            }
+
+            #[cfg(test)]
+            mod tests {
+                pub struct Dummy;
+                pub trait Driver {
+                    fn run(&self);
+                }
+                impl Driver for Dummy {
+                    fn run(&self) {}
+                }
+            }
+
+            #[cfg(/* comment */ test )]
+            pub fn spaced_test_helper() {}
+        "#;
+
+        let checked = extract_public_signatures_checked(AstLanguage::Rust, valid_src)
+            .expect("valid Rust must return Some");
+        assert!(checked.iter().any(|s| s == "pub fn api(x: u32) -> u32"));
+        assert!(checked.iter().any(|s| s.contains("impl Driver for Dummy")));
+        assert!(checked.iter().any(|s| s.contains("spaced_test_helper")));
+
+        let invalid_src = "pub fn broken( {";
+        assert_eq!(
+            extract_public_signatures_checked(AstLanguage::Rust, invalid_src),
+            None
+        );
+
+        let diff_sigs = extract_public_signatures_for_diff(AstLanguage::Rust, valid_src)
+            .expect("valid Rust diff must return Some");
+        assert!(diff_sigs.iter().any(|s| s == "pub fn api(x: u32) -> u32"));
+        assert!(diff_sigs.iter().any(|s| s.contains("pub fn prod_only()")));
+        assert!(diff_sigs.iter().any(|s| s.contains("pub fn feat_test()")));
+        assert!(
+            !diff_sigs
+                .iter()
+                .any(|s| s.contains("impl Driver for Dummy") || s.contains("mod tests")),
+            "unexpected #[cfg(test)] leak in diff sigs: {diff_sigs:?}"
+        );
+        assert!(
+            !diff_sigs.iter().any(|s| s.contains("spaced_test_helper")),
+            "unexpected #[cfg(/* comment */ test )] leak in diff sigs: {diff_sigs:?}"
+        );
+    }
+
+    #[test]
     fn typescript_internal_body_change_preserves_public_api_hash() {
         let v1 = r#"
             export function greet(name: string): string {
