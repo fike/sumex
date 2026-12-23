@@ -121,13 +121,13 @@ pub const TYPESCRIPT_PUBLIC_API_SCM: &str = r#"
 pub const TYPESCRIPT_TEST_INTEGRITY_SCM: &str = r#"
 (call_expression
   function: (identifier) @_fn
-  (#match? @_fn "^(it|test|describe)$")) @test_fn
+  (#match? @_fn "^(it|test)$")) @test_fn
 
 (call_expression
   function: (member_expression
     object: (identifier) @_obj
     property: (property_identifier) @_prop)
-  (#match? @_obj "^(it|test|describe)$")
+  (#match? @_obj "^(it|test)$")
   (#match? @_prop "^(only|concurrent|each)$")) @test_fn
 
 (call_expression

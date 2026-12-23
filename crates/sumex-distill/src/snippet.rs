@@ -4,7 +4,8 @@ use super::{
     AstContext, DistilledDiagnostic, MAX_DIAG_HINT_BYTES, MAX_DIAG_MESSAGE_BYTES,
     MAX_DIAG_SNIPPET_BYTES, MAX_DIAG_STACK_FRAME_BYTES, MAX_DIAG_SYMBOL_BYTES,
 };
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use sumex_core::{AstLanguage, find_enclosing_symbol};
 
 pub(super) fn cap_utf8_bytes(input: &str, max_bytes: usize) -> String {
@@ -149,47 +150,80 @@ pub(super) fn extract_enclosing_symbol_with_ast_limit(
     })
 }
 
+pub(super) struct SnippetCache {
+    root: Option<PathBuf>,
+    canon_root: Option<PathBuf>,
+    files: HashMap<String, Option<String>>,
+}
+
+impl SnippetCache {
+    pub(super) fn new(workspace_root: Option<&Path>) -> Self {
+        let canon_root = workspace_root.and_then(|r| std::fs::canonicalize(r).ok());
+        Self {
+            root: workspace_root.map(Path::to_path_buf),
+            canon_root,
+            files: HashMap::new(),
+        }
+    }
+
+    pub(super) fn extract_snippet(
+        &mut self,
+        file: Option<&str>,
+        line: Option<usize>,
+    ) -> Option<AstContext> {
+        let (root, canon_root, rel, line_no) = (
+            self.root.as_deref()?,
+            self.canon_root.as_deref()?,
+            file?,
+            line?,
+        );
+        if line_no == 0 || !is_valid_snippet_rel_path(rel) {
+            return None;
+        }
+        let content_opt = self
+            .files
+            .entry(rel.to_string())
+            .or_insert_with(|| {
+                let canon_file = std::fs::canonicalize(root.join(Path::new(rel))).ok()?;
+                if !canon_file.starts_with(canon_root) || !canon_file.is_file() {
+                    return None;
+                }
+                let meta = std::fs::metadata(&canon_file).ok()?;
+                if meta.len() > MAX_SNIPPET_FILE_BYTES {
+                    return None;
+                }
+                std::fs::read_to_string(&canon_file).ok()
+            })
+            .as_deref()?;
+        let lines: Vec<&str> = content_opt.lines().collect();
+        if line_no > lines.len() {
+            return None;
+        }
+        let start = line_no.saturating_sub(2).max(1);
+        let end = (line_no + 1).min(lines.len());
+        let snippet = (start..=end)
+            .filter_map(|i| lines.get(i - 1).map(|line| format!("{i:>4} | {line}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let enclosing = extract_enclosing_symbol_with_ast_limit(
+            Path::new(rel),
+            content_opt,
+            &lines,
+            line_no,
+            MAX_SNIPPET_AST_BYTES,
+        );
+        Some(AstContext {
+            enclosing_symbol: enclosing,
+            snippet,
+        })
+    }
+}
+
 pub(super) fn extract_snippet(
     workspace_root: Option<&Path>,
     file: Option<&str>,
     line: Option<usize>,
 ) -> Option<AstContext> {
-    let (root, rel, line_no) = (workspace_root?, file?, line?);
-    if !is_valid_snippet_rel_path(rel) {
-        return None;
-    }
-    let rel_path = Path::new(rel);
-    let canon_root = std::fs::canonicalize(root).ok()?;
-    let canon_file = std::fs::canonicalize(root.join(rel_path)).ok()?;
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
-        return None;
-    }
-    let meta = std::fs::metadata(&canon_file).ok()?;
-    if meta.len() > MAX_SNIPPET_FILE_BYTES {
-        return None;
-    }
-    let content = std::fs::read_to_string(&canon_file).ok()?;
-    let lines: Vec<&str> = content.lines().collect();
-    if line_no == 0 || line_no > lines.len() {
-        return None;
-    }
-    let start = line_no.saturating_sub(2).max(1);
-    let end = (line_no + 1).min(lines.len());
-    let snippet = (start..=end)
-        .filter_map(|i| lines.get(i - 1).map(|line| format!("{i:>4} | {line}")))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let enclosing = extract_enclosing_symbol_with_ast_limit(
-        rel_path,
-        &content,
-        &lines,
-        line_no,
-        MAX_SNIPPET_AST_BYTES,
-    );
-
-    Some(AstContext {
-        enclosing_symbol: enclosing,
-        snippet,
-    })
+    let mut cache = SnippetCache::new(workspace_root);
+    cache.extract_snippet(file, line)
 }

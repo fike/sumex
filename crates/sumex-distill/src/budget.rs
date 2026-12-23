@@ -104,13 +104,77 @@ pub fn apply_token_budget(report: &mut DistilledDiagnostics, max_tokens: usize) 
     apply_byte_budget(report, max_tokens.saturating_mul(4));
 }
 
-/// Applies an aggregate `max_tokens` budget (4 bytes/token) across multiple step diagnostic reports.
+fn strip_one_bulky_field(reports: &mut [DistilledDiagnostics]) -> bool {
+    // Strip clean_stack_trace -> ast_context -> hint from the largest report that has one.
+    let mut ranked: Vec<(usize, usize)> = reports
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| (idx, serialized_len(r)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    for pass in 0..3u8 {
+        for &(idx, _) in &ranked {
+            let Some(rep) = reports.get_mut(idx) else {
+                continue;
+            };
+            let Some(diag) = rep.diagnostics.last_mut() else {
+                continue;
+            };
+            match pass {
+                0 if !diag.clean_stack_trace.is_empty() => {
+                    diag.clean_stack_trace.clear();
+                    return true;
+                }
+                1 if diag.ast_context.is_some() => {
+                    diag.ast_context = None;
+                    return true;
+                }
+                2 if diag.hint.is_some() => {
+                    diag.hint = None;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Applies an aggregate `max_tokens` budget (4 bytes/token) across multiple step diagnostic reports,
+/// balancing multi-diagnostic trimming and optional-field compaction before dropping any step report.
 pub fn apply_token_budget_to_reports(reports: &mut Vec<DistilledDiagnostics>, max_tokens: usize) {
     if max_tokens == 0 {
         reports.clear();
         return;
     }
     let max_bytes = max_tokens.saturating_mul(4);
+
+    // Phase 1: trim reports with >1 diagnostic fairly (always shrinking the longest first).
+    while reports.len() > 1 && serialized_len(reports) > max_bytes {
+        let next_idx = reports
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.diagnostics.len() > 1)
+            .max_by_key(|(_, r)| r.diagnostics.len())
+            .map(|(idx, _)| idx);
+        let Some(idx) = next_idx else {
+            break;
+        };
+        if let Some(rep) = reports.get_mut(idx) {
+            rep.diagnostics.pop();
+            rep.truncated_count = rep.truncated_count.saturating_add(1);
+        }
+    }
+
+    // Phase 2: strip bulky optional fields from the largest remaining report before dropping any step.
+    while reports.len() > 1 && serialized_len(reports) > max_bytes {
+        if !strip_one_bulky_field(reports) {
+            break;
+        }
+    }
+
+    // Phase 3: fallback drop from the tail if still over budget.
     while reports.len() > 1 && serialized_len(reports) > max_bytes {
         let popped_diag = reports.last_mut().and_then(|last| {
             let item = last.diagnostics.pop()?;

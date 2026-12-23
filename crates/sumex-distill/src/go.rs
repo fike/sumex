@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::extract_snippet;
+use super::snippet::{extract_snippet, normalize_workspace_rel_path};
 use regex::Regex;
 use std::path::Path;
 
@@ -82,13 +82,15 @@ pub(super) fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<Di
             continue;
         }
         if let Some(cap) = go_loc_re.captures(line) {
-            let file = cap[1].to_string();
+            let raw_file = &cap[1];
+            let file = normalize_workspace_rel_path(raw_file, workspace_root);
+            let is_test_file = raw_file.ends_with("_test.go");
             let line_no: Option<usize> = cap[2].parse().ok();
             let col: Option<usize> = cap.get(3).and_then(|m| m.as_str().parse().ok());
             let message = cap[4].trim().to_string();
             let is_compile_error =
-                col.is_some() || (!line.starts_with([' ', '\t']) && !file.ends_with("_test.go"));
-            let ast_context = extract_snippet(workspace_root, Some(&file), line_no);
+                col.is_some() || (!line.starts_with([' ', '\t']) && !is_test_file);
+            let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
 
             if is_compile_error {
                 current_test = None;
@@ -101,7 +103,7 @@ pub(super) fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<Di
                     severity: "error".to_string(),
                     category: "compile_error".to_string(),
                     code: None,
-                    file: Some(file),
+                    file,
                     line: line_no,
                     column: col,
                     end_line: line_no,
@@ -120,7 +122,7 @@ pub(super) fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<Di
                     severity: "error".to_string(),
                     category: "test_failure".to_string(),
                     code: None,
-                    file: Some(file),
+                    file,
                     line: line_no,
                     column: col,
                     end_line: line_no,
@@ -138,7 +140,7 @@ pub(super) fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<Di
                     pending_by_test.entry(test_name).or_default().push(diag);
                 }
             } else {
-                let is_test = file.ends_with("_test.go") && line.starts_with([' ', '\t']);
+                let is_test = is_test_file && line.starts_with([' ', '\t']);
                 let sym = ast_context
                     .as_ref()
                     .and_then(|c| c.enclosing_symbol.clone());
@@ -151,7 +153,7 @@ pub(super) fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<Di
                         "compile_error".to_string()
                     },
                     code: None,
-                    file: Some(file),
+                    file,
                     line: line_no,
                     column: col,
                     end_line: line_no,

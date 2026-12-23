@@ -143,7 +143,7 @@ pub fn distill_output_with_registry(
         combined: &combined,
         workspace_root,
     };
-    let outcome = registry.parse_for_kind(kind, &input);
+    let outcome = registry.parse_for_kind_with_limit(kind, &input, max_diagnostics);
     let mut all_diags = outcome.diagnostics;
 
     if !outcome.suppress_tail_fallback && all_diags.is_empty() && !combined.trim().is_empty() {
@@ -2740,5 +2740,384 @@ pkg/other.go:7:3: syntax error\n";
         assert!(diags[2].hint.as_deref().unwrap().contains("SSVC: ATTEND"));
         assert_eq!(diags[3].category, "sarif");
         assert!(diags[3].hint.is_none());
+    }
+
+    #[test]
+    fn wave_c2_sarif_uri_base_id_relative_chains_and_cached_truncation() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("packages/api")).unwrap();
+        std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+        std::fs::write(
+            ws.path().join("packages/api/handler.ts"),
+            "export function handle() {\n  return 1;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(ws.path().join("sub/f.rs"), "pub fn run() {\n    ()\n}\n").unwrap();
+        let ws_uri = format!(
+            "file://{}/",
+            ws.path().to_string_lossy().trim_end_matches('/')
+        );
+
+        let sarif = serde_json::json!({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "sec",
+                        "rules": [
+                            { "id": "DRV-1", "defaultConfiguration": { "level": "error" }, "shortDescription": { "text": "driver rule" } }
+                        ]
+                    },
+                    "extensions": [{
+                        "name": "ext",
+                        "rules": [
+                            { "id": "EXT-9", "defaultConfiguration": { "level": "warning" }, "shortDescription": { "text": "ext rule" } }
+                        ]
+                    }]
+                },
+                "originalUriBaseIds": {
+                    "%SRCROOT%": { "uri": ws_uri },
+                    "PKG": { "uri": "packages/api/" },
+                    "API": { "uri": "packages/api/", "uriBaseId": "%SRCROOT%" },
+                    "SUB": { "uri": format!("{ws_uri}sub/") },
+                    "OUTSIDE": { "uri": "file:///etc/" },
+                    "CYC_A": { "uri": "a/", "uriBaseId": "CYC_B" },
+                    "CYC_B": { "uri": "b/", "uriBaseId": "CYC_A" },
+                    "HTTP_BASE": { "uri": "https://evil.example/src/" },
+                    "TRAV_BASE": { "uri": "../escape/" }
+                },
+                "results": [
+                    {
+                        "ruleId": "DRV-1",
+                        "message": { "text": "relative base" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "handler.ts", "uriBaseId": "PKG" }, "region": { "startLine": 2 } } }]
+                    },
+                    {
+                        "ruleId": "EXT-9",
+                        "message": { "text": "chained base" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "handler.ts", "uriBaseId": "API" }, "region": { "startLine": 2 } } }]
+                    },
+                    {
+                        "ruleId": "DRV-1",
+                        "level": "note",
+                        "message": { "text": "abs inside ws" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "f.rs", "uriBaseId": "SUB" }, "region": { "startLine": 2 } } }]
+                    },
+                    {
+                        "ruleId": "DRV-1",
+                        "level": "note",
+                        "message": { "text": "foreign abs base" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "passwd", "uriBaseId": "OUTSIDE" }, "region": { "startLine": 1 } } }]
+                    },
+                    {
+                        "ruleId": "DRV-1",
+                        "level": "note",
+                        "message": { "text": "cycle base" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "x.rs", "uriBaseId": "CYC_A" }, "region": { "startLine": 1 } } }]
+                    },
+                    {
+                        "ruleId": "DRV-1",
+                        "level": "note",
+                        "message": { "text": "http base" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "x.rs", "uriBaseId": "HTTP_BASE" }, "region": { "startLine": 1 } } }]
+                    },
+                    {
+                        "ruleId": "DRV-1",
+                        "level": "note",
+                        "message": { "text": "traversal base" },
+                        "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "x.rs", "uriBaseId": "TRAV_BASE" }, "region": { "startLine": 1 } } }]
+                    }
+                ]
+            }]
+        })
+        .to_string();
+
+        let all = parse_sarif_json_in_workspace(&sarif, Some(ws.path())).unwrap();
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[0].file.as_deref(), Some("packages/api/handler.ts"));
+        assert!(all[0].ast_context.is_some());
+        assert_eq!(all[0].severity, "error");
+        let chained = all.iter().find(|d| d.message == "chained base").unwrap();
+        assert_eq!(chained.file.as_deref(), Some("packages/api/handler.ts"));
+        assert_eq!(chained.severity, "warning");
+        assert_eq!(
+            all.iter()
+                .find(|d| d.message == "abs inside ws")
+                .unwrap()
+                .file
+                .as_deref(),
+            Some("sub/f.rs")
+        );
+        for rejected in [
+            "foreign abs base",
+            "cycle base",
+            "http base",
+            "traversal base",
+        ] {
+            assert_eq!(
+                all.iter().find(|d| d.message == rejected).unwrap().file,
+                None,
+                "expected None for {rejected}"
+            );
+        }
+
+        // Chained %SRCROOT% base still resolves when workspace_root is None.
+        let no_ws = parse_sarif_json(&sarif);
+        assert_eq!(
+            no_ws
+                .iter()
+                .find(|d| d.message == "chained base")
+                .unwrap()
+                .file
+                .as_deref(),
+            Some("packages/api/handler.ts")
+        );
+
+        // max_diagnostics = 2 keeps exact truncated_count and enriches kept findings.
+        let report = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "sarif",
+            kind: &DistillerKind::Sarif,
+            raw_stdout: sarif.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: Some(ws.path()),
+            max_diagnostics: 2,
+            max_tokens: None,
+        });
+        assert_eq!(report.diagnostics.len(), 2);
+        assert_eq!(report.truncated_count, 5);
+        assert!(report.diagnostics[0].ast_context.is_some());
+        assert!(report.diagnostics[1].ast_context.is_some());
+    }
+
+    #[test]
+    fn wave_c2_absolute_paths_normalized_across_distillers() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.py"), "def boom():\n    assert False\n").unwrap();
+        std::fs::write(root.join("src/main.go"), "package main\nfunc main() {}\n").unwrap();
+        std::fs::write(root.join("src/app.ts"), "export const x: number = 1;\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+
+        let py_abs = root.join("src/app.py").display().to_string();
+        let go_abs = root.join("src/main.go").display().to_string();
+        let ts_abs = root.join("src/app.ts").display().to_string();
+        let rs_abs = root.join("src/lib.rs").display().to_string();
+
+        let py_out = format!(
+            "{py_abs}:2: AssertionError: bad\n{py_abs}:1:1: F401 unused\n  File \"{py_abs}\", line 2, in boom\nZeroDivisionError: div\n/outside/x.py:1: ValueError: nope\n"
+        );
+        let py_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "py",
+            kind: &DistillerKind::Pytest,
+            raw_stdout: py_out.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: Some(root),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(py_rep.diagnostics[0].file.as_deref(), Some("src/app.py"));
+        assert!(py_rep.diagnostics[0].ast_context.is_some());
+        assert_eq!(py_rep.diagnostics[1].file.as_deref(), Some("src/app.py"));
+        assert_eq!(py_rep.diagnostics[2].file.as_deref(), Some("src/app.py"));
+        assert_eq!(py_rep.diagnostics[3].file, None);
+
+        let go_out = format!("{go_abs}:2:1: undefined: missing\n/outside/a.go:1:1: bad\n");
+        let go_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "go",
+            kind: &DistillerKind::Go,
+            raw_stdout: go_out.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: Some(root),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(go_rep.diagnostics[0].file.as_deref(), Some("src/main.go"));
+        assert!(go_rep.diagnostics[0].ast_context.is_some());
+        assert_eq!(go_rep.diagnostics[1].file, None);
+
+        let tsc_out = format!("{ts_abs}(1,14): error TS2322: bad\n");
+        let tsc_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "tsc",
+            kind: &DistillerKind::Tsc,
+            raw_stdout: tsc_out.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: Some(root),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(tsc_rep.diagnostics[0].file.as_deref(), Some("src/app.ts"));
+        assert!(tsc_rep.diagnostics[0].ast_context.is_some());
+
+        let gen_out = format!("{rs_abs}:1:1: error: boom\n");
+        let gen_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "gen",
+            kind: &DistillerKind::Generic,
+            raw_stdout: gen_out.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: Some(root),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(gen_rep.diagnostics[0].file.as_deref(), Some("src/lib.rs"));
+        assert!(gen_rep.diagnostics[0].ast_context.is_some());
+
+        let cargo_json = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "message": "mismatched types",
+                "code": { "code": "E0308" },
+                "spans": [{ "file_name": rs_abs, "line_start": 1, "column_start": 1, "line_end": 1, "is_primary": true }],
+                "children": []
+            }
+        })
+        .to_string();
+        let cj_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "cargo-json",
+            kind: &DistillerKind::Cargo,
+            raw_stdout: cargo_json.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: Some(root),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(cj_rep.diagnostics[0].file.as_deref(), Some("src/lib.rs"));
+        assert!(cj_rep.diagnostics[0].ast_context.is_some());
+
+        let rustc_out = format!("error[E0308]: bad\n --> {rs_abs}:1:1\n");
+        let rc_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "rustc",
+            kind: &DistillerKind::Cargo,
+            raw_stdout: b"",
+            raw_stderr: rustc_out.as_bytes(),
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: Some(root),
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(rc_rep.diagnostics[0].file.as_deref(), Some("src/lib.rs"));
+        assert!(rc_rep.diagnostics[0].ast_context.is_some());
+    }
+
+    #[test]
+    fn wave_c2_junit_quoted_gt_in_attributes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="suite" tests="3" failures="2" errors="1">
+  <testcase classname="com.acme.MathTest" name="check(a > b)">
+    <failure type="AssertionError" message="count > 0">expected > 0</failure>
+  </testcase>
+  <testcase classname="com.acme.MathTest" name='single(x > y)'>
+    <error type='RuntimeException' message='val > max'/>
+  </testcase>
+</testsuite>"#;
+        let diags = junit::parse_junit_xml(xml, None).unwrap();
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert!(diags[0].message.contains("count > 0"), "{:?}", diags[0]);
+        assert!(
+            diags[0].symbol_signature.as_deref() == Some("MathTest#check(a > b)"),
+            "{:?}",
+            diags[0]
+        );
+        assert!(diags[1].message.contains("val > max"), "{:?}", diags[1]);
+        assert!(
+            diags[1].symbol_signature.as_deref() == Some("MathTest#single(x > y)"),
+            "{:?}",
+            diags[1]
+        );
+
+        let unclosed = r#"<testsuite><testcase name="a > b></testsuite>"#;
+        assert_eq!(junit::parse_junit_xml(unclosed, None).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn wave_c2_balanced_token_budget_preserves_all_steps() {
+        let mk_diag = |id: &str, msg: &str, rich: bool| DistilledDiagnostic {
+            id: id.into(),
+            severity: "error".into(),
+            category: "compile_error".into(),
+            code: Some("E0001".into()),
+            file: Some("src/lib.rs".into()),
+            line: Some(1),
+            column: Some(1),
+            end_line: Some(1),
+            symbol_signature: None,
+            ast_context: rich.then(|| AstContext {
+                enclosing_symbol: Some("fn work()".into()),
+                snippet: "x".repeat(200),
+            }),
+            message: msg.into(),
+            clean_stack_trace: if rich {
+                vec!["frame1".into(), "frame2".into()]
+            } else {
+                vec![]
+            },
+            hint: rich.then(|| "h".repeat(120)),
+        };
+        let mk_rep = |sid: &str, diags: Vec<DistilledDiagnostic>| DistilledDiagnostics {
+            schema_version: "1.0".into(),
+            run_id: "r".into(),
+            step_id: sid.into(),
+            flakiness: FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: CompressionStats {
+                raw_bytes: 4000,
+                distilled_bytes: 0,
+                compression_ratio: 0.0,
+                estimated_tokens_saved: 0,
+            },
+            raw_log_cas_hash: "sha256:b".into(),
+            diagnostics: diags,
+            truncated_count: 0,
+            workdir: None,
+        };
+
+        // Case 1: s1 has 5 diags, s2 has 1 diag -> s1 is trimmed while BOTH steps keep >=1 diag.
+        let mut multi = vec![
+            mk_rep(
+                "s1",
+                (1..=5)
+                    .map(|i| mk_diag(&format!("d{i}"), &"a".repeat(120), false))
+                    .collect(),
+            ),
+            mk_rep("s2", vec![mk_diag("d1", "keep me", false)]),
+        ];
+        let full_len = serde_json::to_string(&multi).unwrap().len();
+        let target_tokens = (full_len - 500) / 4;
+        apply_token_budget_to_reports(&mut multi, target_tokens);
+        assert_eq!(multi.len(), 2);
+        assert!(multi[0].truncated_count >= 1);
+        assert!(multi[0].diagnostics.len() >= 1);
+        assert_eq!(multi[1].diagnostics.len(), 1);
+        assert_eq!(multi[1].diagnostics[0].message, "keep me");
+
+        // Case 2: s1 has 1 rich diag, s2 has 1 compact diag -> bulky fields stripped from s1 before dropping s2.
+        let mut rich_pair = vec![
+            mk_rep("s1", vec![mk_diag("d1", "err1", true)]),
+            mk_rep("s2", vec![mk_diag("d1", "err2", false)]),
+        ];
+        let rich_full = serde_json::to_string(&rich_pair).unwrap().len();
+        apply_token_budget_to_reports(&mut rich_pair, (rich_full - 250) / 4);
+        assert_eq!(rich_pair.len(), 2);
+        assert_eq!(rich_pair[0].diagnostics.len(), 1);
+        assert_eq!(rich_pair[1].diagnostics.len(), 1);
+        assert!(rich_pair[0].diagnostics[0].clean_stack_trace.is_empty());
+        assert!(rich_pair[0].diagnostics[0].ast_context.is_none());
     }
 }

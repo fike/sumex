@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::extract_snippet;
+use super::snippet::{extract_snippet, normalize_workspace_rel_path};
 use regex::Regex;
 use std::path::Path;
 
@@ -92,7 +92,9 @@ pub(super) fn parse_pytest_text(
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if let Some(cap) = pytest_frame_re.captures(trimmed) {
-            let file = cap[1].to_string();
+            let raw_file = &cap[1];
+            let file = normalize_workspace_rel_path(raw_file, workspace_root);
+            let seen_key = file.clone().unwrap_or_else(|| raw_file.to_string());
             let line_no: Option<usize> = cap[2].parse().ok();
             let exc = cap[3].to_string();
             let inline_msg = cap.get(4).map(|m| m.as_str().trim().to_string());
@@ -118,14 +120,14 @@ pub(super) fn parse_pytest_text(
                 inline_msg.unwrap_or_else(|| exc.clone())
             };
 
-            if seen.insert((file.clone(), line_no, message.clone())) {
-                let ast_context = extract_snippet(workspace_root, Some(&file), line_no);
+            if seen.insert((seen_key, line_no, message.clone())) {
+                let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
                 diags.push(DistilledDiagnostic {
                     id: format!("diag_{}", diags.len() + 1),
                     severity: "error".to_string(),
                     category: "test_failure".to_string(),
                     code: Some(exc),
-                    file: Some(file),
+                    file,
                     line: line_no,
                     column: None,
                     end_line: line_no,
@@ -142,19 +144,21 @@ pub(super) fn parse_pytest_text(
         }
 
         if let Some(cap) = py_lint_re.captures(trimmed) {
-            let file = cap[1].to_string();
+            let raw_file = &cap[1];
+            let file = normalize_workspace_rel_path(raw_file, workspace_root);
+            let seen_key = file.clone().unwrap_or_else(|| raw_file.to_string());
             let line_no: Option<usize> = cap[2].parse().ok();
             let col: Option<usize> = cap.get(3).and_then(|m| m.as_str().parse().ok());
             let code = cap[4].to_string();
             let message = cap[5].trim().to_string();
-            if seen.insert((file.clone(), line_no, message.clone())) {
-                let ast_context = extract_snippet(workspace_root, Some(&file), line_no);
+            if seen.insert((seen_key, line_no, message.clone())) {
+                let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
                 diags.push(DistilledDiagnostic {
                     id: format!("diag_{}", diags.len() + 1),
                     severity: "error".to_string(),
                     category: "lint_error".to_string(),
                     code: Some(code),
-                    file: Some(file),
+                    file,
                     line: line_no,
                     column: col,
                     end_line: line_no,
@@ -171,7 +175,9 @@ pub(super) fn parse_pytest_text(
         }
 
         if let Some(cap) = traceback_re.captures(trimmed) {
-            let file = cap[1].to_string();
+            let raw_file = &cap[1];
+            let file = normalize_workspace_rel_path(raw_file, workspace_root);
+            let seen_key = file.clone().unwrap_or_else(|| raw_file.to_string());
             let line_no: Option<usize> = cap[2].parse().ok();
             let func_name = cap.get(3).map(|m| m.as_str().to_string());
             let exc_line = extract_traceback_exception(
@@ -181,8 +187,8 @@ pub(super) fn parse_pytest_text(
                 pytest_frame_re,
                 exc_line_re,
             );
-            if seen.insert((file.clone(), line_no, exc_line.clone())) {
-                let ast_context = extract_snippet(workspace_root, Some(&file), line_no);
+            if seen.insert((seen_key, line_no, exc_line.clone())) {
+                let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
                 let sym = func_name.or_else(|| {
                     ast_context
                         .as_ref()
@@ -193,7 +199,7 @@ pub(super) fn parse_pytest_text(
                     severity: "error".to_string(),
                     category: "runtime_error".to_string(),
                     code: None,
-                    file: Some(file),
+                    file,
                     line: line_no,
                     column: None,
                     end_line: line_no,

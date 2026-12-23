@@ -7,7 +7,7 @@ use super::go::parse_go_text;
 use super::jest::parse_jest_vitest_text;
 use super::junit::{parse_junit_xml, parse_maven_gradle_javac_text};
 use super::pytest::parse_pytest_text;
-use super::sarif::parse_sarif_json_in_workspace;
+use super::sarif::{parse_sarif_json_in_workspace, parse_sarif_json_in_workspace_limited};
 use super::tsc::parse_tsc_text;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -48,6 +48,12 @@ pub trait DiagnosticParser: Send + Sync {
 
     /// Parses raw stdout/stderr into structured diagnostics.
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome;
+
+    /// Parses raw stdout/stderr when the caller will keep at most `max_diagnostics` entries,
+    /// allowing expensive snippet/AST enrichment to stop after the top ranked findings.
+    fn parse_with_limit(&self, input: &ParserInput<'_>, _max_diagnostics: usize) -> ParseOutcome {
+        self.parse(input)
+    }
 
     /// Returns `true` when `outcome` is confident enough to stop `"auto"` probing immediately.
     fn is_confident_auto_match(&self, outcome: &ParseOutcome) -> bool {
@@ -115,9 +121,18 @@ impl DiagnosticParserRegistry {
     /// Probes registered parsers in priority order, returning the first confident match
     /// (or the first non-empty lower-confidence fallback when no confident parser matches).
     pub fn parse_auto(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_auto_with_limit(input, usize::MAX)
+    }
+
+    /// Limit-aware variant of [`Self::parse_auto`].
+    pub fn parse_auto_with_limit(
+        &self,
+        input: &ParserInput<'_>,
+        max_diagnostics: usize,
+    ) -> ParseOutcome {
         let mut low_confidence: Option<ParseOutcome> = None;
         for parser in &self.parsers {
-            let outcome = parser.parse(input);
+            let outcome = parser.parse_with_limit(input, max_diagnostics);
             if parser.is_confident_auto_match(&outcome) {
                 return outcome;
             }
@@ -130,18 +145,40 @@ impl DiagnosticParserRegistry {
 
     /// Dispatches parsing for a typed [`DistillerKind`].
     pub fn parse_for_kind(&self, kind: &DistillerKind, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_for_kind_with_limit(kind, input, usize::MAX)
+    }
+
+    /// Limit-aware variant of [`Self::parse_for_kind`].
+    pub fn parse_for_kind_with_limit(
+        &self,
+        kind: &DistillerKind,
+        input: &ParserInput<'_>,
+        max_diagnostics: usize,
+    ) -> ParseOutcome {
         if *kind == DistillerKind::Auto {
-            return self.parse_auto(input);
+            return self.parse_auto_with_limit(input, max_diagnostics);
         }
-        self.parse_by_name(kind.as_str(), input)
+        self.parse_by_name_with_limit(kind.as_str(), input, max_diagnostics)
     }
 
     /// Dispatches parsing by parser name, alias, or `"auto"`.
     pub fn parse_by_name(&self, name: &str, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_by_name_with_limit(name, input, usize::MAX)
+    }
+
+    /// Limit-aware variant of [`Self::parse_by_name`].
+    pub fn parse_by_name_with_limit(
+        &self,
+        name: &str,
+        input: &ParserInput<'_>,
+        max_diagnostics: usize,
+    ) -> ParseOutcome {
         if name.eq_ignore_ascii_case("auto") {
-            return self.parse_auto(input);
+            return self.parse_auto_with_limit(input, max_diagnostics);
         }
-        self.get(name).map(|p| p.parse(input)).unwrap_or_default()
+        self.get(name)
+            .map(|p| p.parse_with_limit(input, max_diagnostics))
+            .unwrap_or_default()
     }
 }
 
@@ -160,6 +197,30 @@ impl DiagnosticParser for SarifParser {
         if let Some(diagnostics) = parse_sarif_json_in_workspace(input.stdout, input.workspace_root)
             .or_else(|| parse_sarif_json_in_workspace(input.stderr, input.workspace_root))
             .or_else(|| parse_sarif_json_in_workspace(input.combined, input.workspace_root))
+        {
+            ParseOutcome {
+                diagnostics,
+                suppress_tail_fallback: true,
+            }
+        } else {
+            ParseOutcome::default()
+        }
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
+        let limit = (max_diagnostics != usize::MAX).then_some(max_diagnostics);
+        if let Some(diagnostics) =
+            parse_sarif_json_in_workspace_limited(input.stdout, input.workspace_root, limit)
+                .or_else(|| {
+                    parse_sarif_json_in_workspace_limited(input.stderr, input.workspace_root, limit)
+                })
+                .or_else(|| {
+                    parse_sarif_json_in_workspace_limited(
+                        input.combined,
+                        input.workspace_root,
+                        limit,
+                    )
+                })
         {
             ParseOutcome {
                 diagnostics,

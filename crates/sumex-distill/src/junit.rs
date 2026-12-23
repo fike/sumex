@@ -242,6 +242,22 @@ fn is_xml_tag_boundary(after_tag: &str) -> bool {
         .is_some_and(|c| c.is_ascii_whitespace() || c == '/' || c == '>')
 }
 
+fn split_xml_open_tag(s: &str) -> Option<(&str, &str)> {
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        match in_quote {
+            Some(q) if ch == q => in_quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => in_quote = Some(ch),
+            None if ch == '>' => {
+                return Some((s.get(..idx)?, s.get(idx + 1..)?));
+            }
+            None => {}
+        }
+    }
+    None
+}
+
 fn parse_junit_xml_tags(
     xml: &str,
     workspace_root: Option<&Path>,
@@ -288,7 +304,7 @@ fn parse_junit_xml_tags(
             rest = after_tc;
             continue;
         }
-        let Some((attrs, after_open)) = after_tc.split_once('>') else {
+        let Some((attrs, after_open)) = split_xml_open_tag(after_tc) else {
             break;
         };
         if attrs.trim_end().ends_with('/') {
@@ -309,7 +325,7 @@ fn parse_junit_xml_tags(
                     inner = after_tag;
                     continue;
                 }
-                let Some((f_attrs, f_after)) = after_tag.split_once('>') else {
+                let Some((f_attrs, f_after)) = split_xml_open_tag(after_tag) else {
                     break;
                 };
                 let f_type = extract_xml_attr(f_attrs, "type");
