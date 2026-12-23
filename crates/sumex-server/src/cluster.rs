@@ -741,7 +741,7 @@ mod tests {
                 ws_dir.path(),
                 &mk_test_step("ping-ok", vec!["sh", "-c", "printf peer-ok"]),
                 &StepDispatchContext {
-                    repo_id: repo_for_dead,
+                    repo_id: repo_for_dead.clone(),
                     risk_level: "LOW".into(),
                     ..StepDispatchContext::default()
                 },
@@ -751,6 +751,30 @@ mod tests {
         assert_eq!(ok_after_dead.exit_code, 0);
         assert_eq!(ok_after_dead.worker_id.as_deref(), Some("worker-2"));
         assert_eq!(ok_after_dead.stdout, b"peer-ok");
+        // Single transient connect failure fails over to worker-2 without evicting worker-dead.
+        assert!(
+            registry
+                .snapshot()
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "worker-dead")
+        );
+        for _ in 1..WORKER_TRANSPORT_FAILURE_THRESHOLD {
+            let retry_ok = dead_runner
+                .execute_step_with_context(
+                    ws_dir.path(),
+                    &mk_test_step("ping-ok", vec!["sh", "-c", "printf peer-ok"]),
+                    &StepDispatchContext {
+                        repo_id: repo_for_dead.clone(),
+                        risk_level: "LOW".into(),
+                        ..StepDispatchContext::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(retry_ok.exit_code, 0);
+            assert_eq!(retry_ok.worker_id.as_deref(), Some("worker-2"));
+        }
         assert!(
             registry
                 .snapshot()
@@ -3384,7 +3408,7 @@ mod tests {
         );
         assert_eq!(
             compute_execute_rpc_timeout(60_000, DEFAULT_EXECUTE_RPC_OVERHEAD),
-            Duration::from_secs(90)
+            Duration::from_secs(150)
         );
         assert_eq!(
             compute_execute_rpc_timeout(u64::MAX, DEFAULT_EXECUTE_RPC_OVERHEAD),
@@ -7592,6 +7616,7 @@ mod issue_112_k8s_token_tests {
                 max_slots: 4,
                 effective_slots: 2,
                 in_flight: 1,
+                reported_active_slots: 0,
                 capacity_vcpus: 4,
                 used_vcpus: 0,
                 capacity_memory_mb: 4096,
@@ -9814,5 +9839,371 @@ mod issue_112_k8s_token_tests {
 
         w_srv.abort();
         k8s_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_b4_worker_l1_cache_hit_bypasses_fetch_lock_and_double_checks_under_lock() {
+        use pb::worker_node_service_server::WorkerNodeService as _;
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        let payload = b"cached-content\n";
+        let hex = hex::encode(Sha256::digest(payload));
+        l1.put_verified(&hex, payload).unwrap();
+
+        let worker_svc = Arc::new(WorkerNodeServiceImpl::new(
+            "w-l1-fast".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1.clone(),
+            2,
+        ));
+        let step_json =
+            serde_json::to_string(&super::tests::mk_test_step("cat-x", vec!["cat", "x.txt"]))
+                .unwrap();
+
+        // 1. Hold fetch_lock: 100% L1 cache hit must still complete immediately.
+        let hold = worker_svc.fetch_lock.lock().await;
+        let hit_resp = tokio::time::timeout(
+            Duration::from_millis(500),
+            worker_svc.execute_remote_step(Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r1".into(),
+                workspace_token: "t1".into(),
+                control_plane_endpoint: String::new(),
+                files: vec![pb::WorkspaceFileEntry {
+                    path: "x.txt".into(),
+                    sha256: hex.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                }],
+                step_spec_json: step_json.clone(),
+                unified_diff: Vec::new(),
+                has_unified_diff: false,
+                repo_id: String::new(),
+            })),
+        )
+        .await
+        .expect("L1 cache hit must bypass fetch_lock")
+        .unwrap()
+        .into_inner();
+        assert_eq!(hit_resp.exit_code, 0);
+        assert_eq!(hit_resp.l1_cache_hits, 1);
+        assert_eq!(hit_resp.blobs_fetched, 0);
+
+        // 2. Missing blob populated while waiting on fetch_lock must NOT call control plane.
+        let payload2 = b"populated-under-lock\n";
+        let hex2 = hex::encode(Sha256::digest(payload2));
+        let ws_clone = worker_svc.clone();
+        let req2 = pb::ExecuteRemoteStepRequest {
+            run_id: "r2".into(),
+            workspace_token: "t2".into(),
+            control_plane_endpoint: String::new(),
+            files: vec![pb::WorkspaceFileEntry {
+                path: "x.txt".into(),
+                sha256: hex2.clone(),
+                mode: 0o644,
+                symlink_target: String::new(),
+            }],
+            step_spec_json: step_json,
+            unified_diff: Vec::new(),
+            has_unified_diff: false,
+            repo_id: String::new(),
+        };
+        let task =
+            tokio::spawn(async move { ws_clone.execute_remote_step(Request::new(req2)).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        l1.put_verified(&hex2, payload2).unwrap();
+        drop(hold);
+
+        let resp2 = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("double-check under fetch_lock must complete promptly")
+            .unwrap()
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp2.exit_code, 0);
+        assert_eq!(resp2.l1_cache_hits, 1);
+        assert_eq!(resp2.blobs_fetched, 0);
+    }
+
+    #[tokio::test]
+    async fn wave_b4_registry_preserves_pressure_respects_active_slots_suppresses_herd_and_debounces_eviction()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // 1. Pressure & effective_slots preserved across same boot_nonce re-registration,
+        //    reset across boot_nonce rotation.
+        let reg_n1 = pb::RegisterWorkerRequest {
+            worker_id: "w-reg".into(),
+            endpoint: "http://127.0.0.1:55331".into(),
+            pool: "warm".into(),
+            backend: "local".into(),
+            max_slots: 4,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 8192,
+            boot_nonce: "n1".into(),
+        };
+        registry.register_worker(&reg_n1);
+        let severe_pressure = pb::WorkerPressureTelemetry {
+            psi_cpu_some_avg10: 55.0,
+            psi_io_some_avg10: 0.0,
+            psi_memory_some_avg10: 0.0,
+            load_avg_1m: 1.0,
+            mem_available_bytes: 4096,
+            mem_total_bytes: 8192,
+            disk_available_bytes: 500,
+            disk_total_bytes: 1000,
+            cargo_target_bytes: 100,
+        };
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-reg".into(),
+            active_slots: 0,
+            l1_cached_blobs: 5,
+            pressure: Some(severe_pressure),
+        }));
+        assert_eq!(registry.snapshot().workers[0].effective_slots, 1);
+
+        // Same boot_nonce preserves pressure and effective_slots == 1.
+        registry.register_worker(&reg_n1);
+        assert_eq!(registry.snapshot().workers[0].effective_slots, 1);
+        assert!(registry.snapshot().workers[0].pressure.is_some());
+
+        // Different boot_nonce resets pressure and effective_slots == 4.
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            boot_nonce: "n2".into(),
+            ..reg_n1.clone()
+        });
+        assert_eq!(registry.snapshot().workers[0].effective_slots, 4);
+        assert!(registry.snapshot().workers[0].pressure.is_none());
+
+        // 2. Heartbeat active_slots saturation & no thundering-herd notify on steady state.
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-reg".into(),
+            active_slots: 4,
+            l1_cached_blobs: 5,
+            pressure: None,
+        }));
+        assert!(
+            registry
+                .try_reserve_resources("warm", "org/a", StepResourceDemand::default())
+                .is_none(),
+            "worker reporting active_slots == effective_slots must not accept new reservations"
+        );
+        // Oversized step must also NOT treat reported_active_slots > 0 as idle.
+        assert!(
+            registry
+                .try_reserve_resources(
+                    "warm",
+                    "org/a",
+                    StepResourceDemand {
+                        vcpus: 16,
+                        memory_mb: 16384,
+                    },
+                )
+                .is_none()
+        );
+
+        let notified_steady = registry.slot_notify.notified();
+        tokio::pin!(notified_steady);
+        notified_steady.as_mut().enable();
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-reg".into(),
+            active_slots: 4,
+            l1_cached_blobs: 6,
+            pressure: None,
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut notified_steady)
+                .await
+                .is_err(),
+            "steady-state heartbeat must not trigger slot_notify thundering herd"
+        );
+
+        // Same-capacity re-registration must also suppress slot_notify.
+        let notified_rereg = registry.slot_notify.notified();
+        tokio::pin!(notified_rereg);
+        notified_rereg.as_mut().enable();
+        registry.register_worker(&pb::RegisterWorkerRequest {
+            boot_nonce: "n2".into(),
+            ..reg_n1.clone()
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut notified_rereg)
+                .await
+                .is_err(),
+            "same-capacity re-registration must not trigger slot_notify thundering herd"
+        );
+
+        // Dropping active_slots 4 -> 3 wakes waiter immediately and allows reservation.
+        let notified_drop = registry.slot_notify.notified();
+        tokio::pin!(notified_drop);
+        notified_drop.as_mut().enable();
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-reg".into(),
+            active_slots: 3,
+            l1_cached_blobs: 6,
+            pressure: None,
+        }));
+        tokio::time::timeout(Duration::from_millis(200), &mut notified_drop)
+            .await
+            .expect("reducing active_slots must wake slot_notify immediately");
+        let lease_ok = registry
+            .try_reserve_resources("warm", "org/a", StepResourceDemand::default())
+            .expect("reservation must succeed once active_slots drops below effective_slots");
+        let gen_cur = lease_ok.generation;
+        drop(lease_ok);
+
+        // 3. Consecutive transport failure debounce & reset.
+        assert!(!registry.record_worker_transport_failure("unknown", 1));
+        assert!(!registry.record_worker_transport_failure("w-reg", gen_cur + 99));
+        assert!(!registry.record_worker_transport_failure("w-reg", gen_cur));
+        assert!(!registry.record_worker_transport_failure("w-reg", gen_cur));
+        assert_eq!(registry.active_worker_count("warm"), 1);
+        registry.reset_worker_transport_failures("w-reg", gen_cur);
+        assert!(!registry.record_worker_transport_failure("w-reg", gen_cur));
+        assert!(!registry.record_worker_transport_failure("w-reg", gen_cur));
+        assert_eq!(registry.active_worker_count("warm"), 1);
+        let topo_before = registry.topology_version();
+        assert!(registry.record_worker_transport_failure("w-reg", gen_cur));
+        assert_eq!(registry.active_worker_count("warm"), 0);
+        assert!(registry.topology_version() > topo_before);
+
+        // 4. End-to-end RemoteWorkerPoolRunner debounce: 1 transient Unavailable fails over
+        //    without evicting w-glitch; 3 consecutive Unavailable failures evict w-glitch.
+        struct TransientSvc {
+            always_unavailable: bool,
+            hits: Arc<AtomicUsize>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for TransientSvc {
+            async fn ping(
+                &self,
+                _req: Request<pb::WorkerPingRequest>,
+            ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+                Ok(Response::new(pb::WorkerPingResponse {
+                    worker_id: "t".into(),
+                    backend: "mock".into(),
+                    ready: !self.always_unavailable,
+                    kernel_release: String::new(),
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                _req: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                if self.always_unavailable {
+                    Err(Status::unavailable("transient connection reset"))
+                } else {
+                    Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                        exit_code: 0,
+                        stdout: b"ok".to_vec(),
+                        stderr: Vec::new(),
+                        duration_ms: 1,
+                        vm_boot_ms: 0,
+                        runner_backend: "mock".into(),
+                        worker_id: "w-peer".into(),
+                        output_files: Vec::new(),
+                        output_blobs: Vec::new(),
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: String::new(),
+                        compile_cache_seed_ms: 0,
+                    }))
+                }
+            }
+        }
+        let spawn_svc = |always_unavailable: bool| {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let h = hits.clone();
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let ep = format!("http://{}", listener.local_addr().unwrap());
+                let svc =
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(TransientSvc {
+                        always_unavailable,
+                        hits: h,
+                    });
+                tokio::spawn(async move {
+                    let _ = tonic::transport::Server::builder()
+                        .add_service(svc)
+                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                            listener,
+                        ))
+                        .await;
+                });
+                (ep, hits)
+            }
+        };
+
+        let (ep_glitch, _) = spawn_svc(true).await;
+        let (ep_peer, hits_peer) = spawn_svc(false).await;
+        let reg2 = Arc::new(WorkerRegistry::new(
+            CasStore::open(dir.path().join("cas2")).await.unwrap(),
+            30_000,
+        ));
+        reg2.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-glitch".into(),
+            endpoint: ep_glitch,
+            pool: "debounce".into(),
+            backend: "mock".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "g1".into(),
+        });
+        reg2.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-peer".into(),
+            endpoint: ep_peer,
+            pool: "debounce".into(),
+            backend: "mock".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "p1".into(),
+        });
+        let runner = RemoteWorkerPoolRunner::new(reg2.clone(), "debounce", "http://127.0.0.1:1")
+            .with_no_worker_timeout(Duration::from_millis(500));
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let step = super::tests::mk_test_step("check", vec!["echo", "ok"]);
+        let ring = ConsistentHashRing::rebuild(&["w-glitch".to_string(), "w-peer".to_string()]);
+        let routed_repo = (0..10_000)
+            .map(|i| format!("org/route-{i}"))
+            .find(|c| ring.preference_order(c).first().map(String::as_str) == Some("w-glitch"))
+            .unwrap();
+        let ctx = StepDispatchContext {
+            repo_id: routed_repo,
+            ..StepDispatchContext::default()
+        };
+
+        // Call 1: fails over to w-peer, w-glitch stays registered (1/3 failures).
+        let out = runner
+            .execute_step_with_context(&ws, &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(hits_peer.load(Ordering::SeqCst), 1);
+        assert_eq!(reg2.active_worker_count("debounce"), 2);
+
+        // Call 2: 2/3 failures, w-glitch still registered.
+        let out2 = runner
+            .execute_step_with_context(&ws, &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out2.exit_code, 0);
+        assert_eq!(reg2.active_worker_count("debounce"), 2);
+
+        // Call 3: 3/3 consecutive failures, w-glitch evicted.
+        let out3 = runner
+            .execute_step_with_context(&ws, &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out3.exit_code, 0);
+        assert_eq!(reg2.active_worker_count("debounce"), 1);
     }
 }

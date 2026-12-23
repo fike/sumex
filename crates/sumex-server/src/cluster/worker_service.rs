@@ -46,6 +46,30 @@ pub struct WorkerNodeServiceImpl {
     pub(super) require_allowed_control_plane: bool,
 }
 
+async fn scan_l1_cas_missing(
+    l1_cas: Arc<L1CasStore>,
+    file_hexes: Vec<String>,
+) -> Result<(u64, Vec<String>), Status> {
+    tokio::task::spawn_blocking(move || {
+        let mut missing = Vec::new();
+        let mut seen_missing = HashSet::new();
+        let mut hits = 0u64;
+        for hex in file_hexes {
+            let exists = l1_cas
+                .has(&hex)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if exists {
+                hits += 1;
+            } else if seen_missing.insert(hex.clone()) {
+                missing.push(hex);
+            }
+        }
+        Ok::<_, Status>((hits, missing))
+    })
+    .await
+    .map_err(|e| Status::internal(format!("L1 CAS lookup task failed: {e}")))?
+}
+
 impl WorkerNodeServiceImpl {
     pub fn new(
         worker_id: String,
@@ -310,34 +334,23 @@ impl WorkerNodeServiceImpl {
         validate_workspace_symlink_graph(&symlink_graph)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        let (l1_cache_hits, blobs_fetched) = {
-            let _fetch_guard = self.fetch_lock.lock().await;
-            let file_hexes: Vec<String> = sanitized_entries
-                .iter()
-                .filter_map(|item| match item {
-                    MaterializedEntry::File { hex, .. } => Some(hex.clone()),
-                    MaterializedEntry::Symlink { .. } => None,
-                })
-                .collect();
-            let l1_scan = self.l1_cas.clone();
-            let (hits, missing_digests) = tokio::task::spawn_blocking(move || {
-                let mut missing = Vec::new();
-                let mut seen_missing = HashSet::new();
-                let mut hits = 0u64;
-                for hex in file_hexes {
-                    let exists = l1_scan
-                        .has(&hex)
-                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                    if exists {
-                        hits += 1;
-                    } else if seen_missing.insert(hex.clone()) {
-                        missing.push(hex);
-                    }
-                }
-                Ok::<_, Status>((hits, missing))
+        let file_hexes: Vec<String> = sanitized_entries
+            .iter()
+            .filter_map(|item| match item {
+                MaterializedEntry::File { hex, .. } => Some(hex.clone()),
+                MaterializedEntry::Symlink { .. } => None,
             })
-            .await
-            .map_err(|e| Status::internal(format!("L1 CAS lookup task failed: {e}")))??;
+            .collect();
+        let (mut hits, initial_missing) =
+            scan_l1_cas_missing(self.l1_cas.clone(), file_hexes).await?;
+
+        let (l1_cache_hits, blobs_fetched) = if initial_missing.is_empty() {
+            (hits, 0u64)
+        } else {
+            let _fetch_guard = self.fetch_lock.lock().await;
+            let (extra_hits, missing_digests) =
+                scan_l1_cas_missing(self.l1_cas.clone(), initial_missing).await?;
+            hits = hits.saturating_add(extra_hits);
 
             let mut fetched = 0u64;
             if !missing_digests.is_empty() {
