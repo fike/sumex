@@ -155,6 +155,10 @@ struct Args {
     )]
     cargo_target_seed_max_copy_mb: u64,
 
+    /// Maximum worker L1 CAS disk cache size in GiB before LRU eviction (0 = unlimited)
+    #[arg(long, env = "SUMEX_L1_CAS_MAX_GB", default_value_t = 10)]
+    l1_cas_max_gb: u64,
+
     /// Maximum shared CARGO_TARGET_DIR size in GiB before idle slots are pruned (0 = unlimited)
     #[arg(long, env = "SUMEX_WORKER_MAX_CARGO_TARGET_GB", default_value_t = 0)]
     max_cargo_target_gb: u64,
@@ -1133,6 +1137,10 @@ fn resolve_cargo_target_seed_config(args: &Args) -> Result<Option<CargoTargetSee
     resolve_cargo_target_seed_config_with_fp(args, detect_local_rustc_toolchain_fingerprint)
 }
 
+fn resolve_l1_cas_max_bytes(l1_cas_max_gb: u64) -> u64 {
+    l1_cas_max_gb.saturating_mul(BYTES_PER_GIB)
+}
+
 fn resolve_cargo_target_gc_config(args: &Args) -> Option<(PathBuf, u64, Duration, Duration)> {
     if !args.share_cargo_target || args.no_toolchain_cache {
         return None;
@@ -1227,7 +1235,8 @@ async fn run_worker_with_shutdown(
     }
     let l1_cas = Arc::new(
         L1CasStore::open(&args.data_dir)
-            .with_context(|| format!("open L1 CAS at {}", args.data_dir.display()))?,
+            .with_context(|| format!("open L1 CAS at {}", args.data_dir.display()))?
+            .with_max_bytes(resolve_l1_cas_max_bytes(args.l1_cas_max_gb)),
     );
     let (swept_ws, swept_tmp) = l1_cas.sweep_stale_artifacts(Duration::from_secs(0));
     if swept_ws > 0 || swept_tmp > 0 {
@@ -1390,42 +1399,59 @@ async fn run_worker_with_shutdown(
     let cargo_target_bytes = Arc::new(AtomicU64::new(0));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    let gc_handle = if let Some((
-        cargo_target_root,
-        max_cargo_target_bytes,
-        cargo_idle_max_age,
-        cargo_gc_interval,
-    )) = gc_config
-    {
-        let root_init = cargo_target_root.clone();
-        let bytes_init = cargo_target_bytes.clone();
-        let gc_runner_init = gc_runner.clone();
-        if let Ok(report) = tokio::task::spawn_blocking(move || {
-            sweep_cargo_target_dir(
-                &root_init,
-                max_cargo_target_bytes,
-                cargo_idle_max_age,
-                SystemTime::now(),
-                &|slot_dir| gc_runner_init.release_cargo_target_slot(slot_dir),
-            )
-        })
-        .await
+    let l1_cas_gc_interval = Duration::from_secs(args.cargo_target_gc_interval_secs.max(10));
+    let gc_handle = if gc_config.is_some() || l1_cas.max_bytes() > 0 {
+        if let Some((ref cargo_target_root, max_cargo_target_bytes, cargo_idle_max_age, _)) =
+            gc_config
         {
-            bytes_init.store(report.bytes_after, Ordering::Relaxed);
-            tracing::debug!(
-                bytes_before = report.bytes_before,
-                bytes_after = report.bytes_after,
-                bytes_reclaimed = report.bytes_reclaimed,
-                entries_removed = report.entries_removed,
-                active_skipped = report.active_skipped,
-                "completed initial shared CARGO_TARGET_DIR GC sweep"
-            );
+            let root_init = cargo_target_root.clone();
+            let bytes_init = cargo_target_bytes.clone();
+            let gc_runner_init = gc_runner.clone();
+            if let Ok(report) = tokio::task::spawn_blocking(move || {
+                sweep_cargo_target_dir(
+                    &root_init,
+                    max_cargo_target_bytes,
+                    cargo_idle_max_age,
+                    SystemTime::now(),
+                    &|slot_dir| gc_runner_init.release_cargo_target_slot(slot_dir),
+                )
+            })
+            .await
+            {
+                bytes_init.store(report.bytes_after, Ordering::Relaxed);
+                tracing::debug!(
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    bytes_reclaimed = report.bytes_reclaimed,
+                    entries_removed = report.entries_removed,
+                    active_skipped = report.active_skipped,
+                    "completed initial shared CARGO_TARGET_DIR GC sweep"
+                );
+            }
         }
-        let root_bg = cargo_target_root.clone();
+        if l1_cas.max_bytes() > 0 {
+            let l1_init = l1_cas.clone();
+            if let Ok(report) =
+                tokio::task::spawn_blocking(move || l1_init.evict_lru_to_quota()).await
+            {
+                tracing::debug!(
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    bytes_reclaimed = report.bytes_reclaimed,
+                    entries_removed = report.entries_removed,
+                    "completed initial L1 CAS LRU eviction sweep"
+                );
+            }
+        }
+        let tick_interval = gc_config
+            .as_ref()
+            .map_or(l1_cas_gc_interval, |(_, _, _, iv)| *iv);
+        let cargo_gc_bg = gc_config.clone();
         let bytes_bg = cargo_target_bytes.clone();
+        let l1_bg = l1_cas.clone();
         let mut gc_shutdown = Some(shutdown_rx.clone());
         Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(cargo_gc_interval);
+            let mut interval = tokio::time::interval(tick_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
@@ -1433,28 +1459,50 @@ async fn run_worker_with_shutdown(
                     _ = interval.tick() => {}
                     () = sumex_server::engine::wait_for_shutdown(&mut gc_shutdown) => break,
                 }
-                let root_iter = root_bg.clone();
-                let gc_runner_iter = gc_runner.clone();
-                if let Ok(report) = tokio::task::spawn_blocking(move || {
-                    sweep_cargo_target_dir(
-                        &root_iter,
-                        max_cargo_target_bytes,
-                        cargo_idle_max_age,
-                        SystemTime::now(),
-                        &|slot_dir| gc_runner_iter.release_cargo_target_slot(slot_dir),
-                    )
-                })
-                .await
+                if let Some((
+                    ref cargo_target_root,
+                    max_cargo_target_bytes,
+                    cargo_idle_max_age,
+                    _,
+                )) = cargo_gc_bg
                 {
-                    bytes_bg.store(report.bytes_after, Ordering::Relaxed);
-                    tracing::debug!(
-                        bytes_before = report.bytes_before,
-                        bytes_after = report.bytes_after,
-                        bytes_reclaimed = report.bytes_reclaimed,
-                        entries_removed = report.entries_removed,
-                        active_skipped = report.active_skipped,
-                        "completed periodic shared CARGO_TARGET_DIR GC sweep"
-                    );
+                    let root_iter = cargo_target_root.clone();
+                    let gc_runner_iter = gc_runner.clone();
+                    if let Ok(report) = tokio::task::spawn_blocking(move || {
+                        sweep_cargo_target_dir(
+                            &root_iter,
+                            max_cargo_target_bytes,
+                            cargo_idle_max_age,
+                            SystemTime::now(),
+                            &|slot_dir| gc_runner_iter.release_cargo_target_slot(slot_dir),
+                        )
+                    })
+                    .await
+                    {
+                        bytes_bg.store(report.bytes_after, Ordering::Relaxed);
+                        tracing::debug!(
+                            bytes_before = report.bytes_before,
+                            bytes_after = report.bytes_after,
+                            bytes_reclaimed = report.bytes_reclaimed,
+                            entries_removed = report.entries_removed,
+                            active_skipped = report.active_skipped,
+                            "completed periodic shared CARGO_TARGET_DIR GC sweep"
+                        );
+                    }
+                }
+                if l1_bg.max_bytes() > 0 {
+                    let l1_iter = l1_bg.clone();
+                    if let Ok(report) =
+                        tokio::task::spawn_blocking(move || l1_iter.evict_lru_to_quota()).await
+                    {
+                        tracing::debug!(
+                            bytes_before = report.bytes_before,
+                            bytes_after = report.bytes_after,
+                            bytes_reclaimed = report.bytes_reclaimed,
+                            entries_removed = report.entries_removed,
+                            "completed periodic L1 CAS LRU eviction sweep"
+                        );
+                    }
                 }
             }
         }))
@@ -2488,6 +2536,27 @@ mod tests {
             acquire_idle_slot_lock(&stale_path),
             SlotLockStatus::Unlocked(None)
         ));
+    }
+
+    #[test]
+    fn perf_c1_worker_parses_l1_cas_max_gb_flag() {
+        let def = Args::try_parse_from(["sumex-worker"]).unwrap();
+        assert_eq!(def.l1_cas_max_gb, 10);
+        assert_eq!(
+            resolve_l1_cas_max_bytes(def.l1_cas_max_gb),
+            10 * BYTES_PER_GIB
+        );
+
+        let zero = Args::try_parse_from(["sumex-worker", "--l1-cas-max-gb", "0"]).unwrap();
+        assert_eq!(zero.l1_cas_max_gb, 0);
+        assert_eq!(resolve_l1_cas_max_bytes(zero.l1_cas_max_gb), 0);
+
+        let custom = Args::try_parse_from(["sumex-worker", "--l1-cas-max-gb", "25"]).unwrap();
+        assert_eq!(custom.l1_cas_max_gb, 25);
+        assert_eq!(
+            resolve_l1_cas_max_bytes(custom.l1_cas_max_gb),
+            25 * BYTES_PER_GIB
+        );
     }
 
     #[test]

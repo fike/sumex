@@ -2,17 +2,75 @@
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use sumex_core::{Sha256Digest, WorkspaceRelPath};
 use sumex_runner::RunnerError;
 use tonic::Status;
 use tracing::warn;
 use ulid::Ulid;
 use walkdir::WalkDir;
+
+const L1_LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Summary returned by [`L1CasStore::evict_lru_to_quota`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct L1CasGcReport {
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub bytes_reclaimed: u64,
+    pub entries_removed: u64,
+}
+
+fn is_canonical_object_name(name: &str) -> bool {
+    !name.contains('.')
+}
+
+pub(super) fn cacheable_variant_mode(sanitized_mode: u32, read_only_lowerdir: bool) -> Option<u32> {
+    match sanitized_mode {
+        0o555 => Some(0o555),
+        0o644 | 0o755 if read_only_lowerdir => Some(sanitized_mode),
+        _ => None,
+    }
+}
+
+pub(super) fn copy_or_reflink_file_with(
+    src: &Path,
+    dst: &Path,
+    try_reflink: impl FnOnce(&std::fs::File, &std::fs::File) -> bool,
+) -> std::io::Result<bool> {
+    let mut src_file = std::fs::File::open(src)?;
+    let mut dst_file = std::fs::File::create(dst)?;
+    if try_reflink(&src_file, &dst_file) {
+        return Ok(true);
+    }
+    std::io::copy(&mut src_file, &mut dst_file)?;
+    Ok(false)
+}
+
+pub(super) fn copy_or_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    copy_or_reflink_file_with(src, dst, sumex_runner::try_reflink_files)
+}
+
+pub(super) fn touch_path_mtime(path: &Path, now: SystemTime, min_age: Duration) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let is_stale = now.duration_since(modified).is_ok_and(|age| age >= min_age);
+    if !is_stale {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    file.set_modified(now).is_ok()
+}
 
 pub(super) const SYMLINK_UNIX_MODE: u32 = 0o120000;
 
@@ -162,6 +220,7 @@ pub struct L1CasStore {
     pub(super) objects_dir: PathBuf,
     pub(super) objects_cap_dir: cap_std::fs::Dir,
     pub(super) blob_count: AtomicU64,
+    max_bytes: u64,
     publish_lock: std::sync::Mutex<()>,
 }
 
@@ -177,7 +236,8 @@ impl L1CasStore {
             .into_iter()
             .flatten()
             .filter(|e| {
-                e.file_type().is_file() && !e.file_name().to_string_lossy().contains(".tmp.")
+                e.file_type().is_file()
+                    && e.file_name().to_str().is_some_and(is_canonical_object_name)
             })
             .count() as u64;
         Ok(Self {
@@ -185,8 +245,20 @@ impl L1CasStore {
             objects_dir,
             objects_cap_dir,
             blob_count: AtomicU64::new(count),
+            max_bytes: 0,
             publish_lock: std::sync::Mutex::new(()),
         })
+    }
+
+    /// Sets the maximum L1 CAS disk quota in bytes (`0` disables LRU eviction).
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the configured L1 CAS disk quota in bytes (`0` = unlimited).
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
     }
 
     pub fn workspaces_dir(&self) -> PathBuf {
@@ -273,6 +345,215 @@ impl L1CasStore {
         Ok(self.objects_dir.join(parsed.relative_object_path()))
     }
 
+    /// Resolves the best source blob path for materializing `digest` with Unix `requested_mode`.
+    /// When `requested_mode` is cacheable (e.g. `0o555`, or `0o644`/`0o755` for a read-only
+    /// OverlayFS lowerdir) and differs from the canonical `0o444` blob, lazily materializes a
+    /// mode-specific sibling `<hex>.m<octal>` using reflink/copy so subsequent steps hardlink.
+    pub fn object_path_for_materialize(
+        &self,
+        digest: &str,
+        requested_mode: u32,
+        read_only_lowerdir: bool,
+    ) -> Result<PathBuf, RunnerError> {
+        let parsed = Self::normalize_digest(digest)?;
+        let canonical_rel = parsed.relative_object_path();
+        let canonical_path = self.objects_dir.join(&canonical_rel);
+        let now = SystemTime::now();
+        touch_path_mtime(&canonical_path, now, L1_LRU_TOUCH_INTERVAL);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sanitized = requested_mode & 0o777;
+            let canonical_mode = std::fs::symlink_metadata(&canonical_path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            if canonical_mode == sanitized {
+                return Ok(canonical_path);
+            }
+            let Some(variant_mode) = cacheable_variant_mode(sanitized, read_only_lowerdir) else {
+                return Ok(canonical_path);
+            };
+            let variant_rel = PathBuf::from(parsed.shard_prefix())
+                .join(format!("{}.m{variant_mode:o}", parsed.hex()));
+            let variant_path = self.objects_dir.join(&variant_rel);
+            if self.objects_cap_dir.exists(&variant_rel) {
+                touch_path_mtime(&variant_path, now, L1_LRU_TOUCH_INTERVAL);
+                return Ok(variant_path);
+            }
+            let tmp_rel = PathBuf::from(parsed.shard_prefix()).join(format!(
+                "{}.m{variant_mode:o}.tmp.{}",
+                parsed.hex(),
+                Ulid::generate()
+            ));
+            let tmp_path = self.objects_dir.join(&tmp_rel);
+            let prep_res = (|| -> std::io::Result<()> {
+                copy_or_reflink_file(&canonical_path, &tmp_path)?;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(variant_mode))?;
+                Ok(())
+            })();
+            if let Err(err) = prep_res {
+                let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                return Err(err.into());
+            }
+            match self
+                .objects_cap_dir
+                .hard_link(&tmp_rel, &self.objects_cap_dir, &variant_rel)
+            {
+                Ok(()) => {
+                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    let _publish_guard = self
+                        .publish_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if self
+                        .objects_cap_dir
+                        .rename(&tmp_rel, &self.objects_cap_dir, &variant_rel)
+                        .is_err()
+                        && !self.objects_cap_dir.exists(&variant_rel)
+                    {
+                        let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                        return Ok(canonical_path);
+                    }
+                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                }
+                Err(_) => {
+                    let _ = self.objects_cap_dir.remove_file(&tmp_rel);
+                    return Ok(canonical_path);
+                }
+            }
+            Ok(variant_path)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (requested_mode, read_only_lowerdir);
+            Ok(canonical_path)
+        }
+    }
+
+    /// Evicts oldest digest groups (canonical blob plus any `.m*` mode variants together) until
+    /// total on-disk bytes fit within `self.max_bytes`. No-op when `self.max_bytes == 0`.
+    pub fn evict_lru_to_quota(&self) -> L1CasGcReport {
+        self.evict_lru_to_limit(self.max_bytes)
+    }
+
+    pub(super) fn evict_lru_to_limit(&self, limit: u64) -> L1CasGcReport {
+        if limit == 0 {
+            return L1CasGcReport::default();
+        }
+        struct DigestGroup {
+            shard_name: String,
+            stem: String,
+            last_used: SystemTime,
+            paths: Vec<(PathBuf, u64, bool)>,
+        }
+        let mut groups: BTreeMap<(String, String), DigestGroup> = BTreeMap::new();
+        let mut bytes_before = 0u64;
+
+        let Ok(shards) = std::fs::read_dir(&self.objects_dir) else {
+            return L1CasGcReport::default();
+        };
+        for shard in shards.flatten() {
+            let shard_path = shard.path();
+            let Ok(smeta) = std::fs::symlink_metadata(&shard_path) else {
+                continue;
+            };
+            if !smeta.file_type().is_dir() {
+                continue;
+            }
+            let shard_name = shard.file_name().to_string_lossy().into_owned();
+            let Ok(files) = std::fs::read_dir(&shard_path) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                if name.contains(".tmp.") {
+                    continue;
+                }
+                let fpath = file.path();
+                let Ok(fmeta) = std::fs::symlink_metadata(&fpath) else {
+                    continue;
+                };
+                if !fmeta.file_type().is_file() {
+                    continue;
+                }
+                let size = fmeta.len();
+                let modified = fmeta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let stem = name
+                    .split_once('.')
+                    .map_or(name.as_str(), |(s, _)| s)
+                    .to_string();
+                let is_canonical = name == stem;
+                bytes_before = bytes_before.saturating_add(size);
+                let key = (shard_name.clone(), stem.clone());
+                let entry = groups.entry(key).or_insert_with(|| DigestGroup {
+                    shard_name: shard_name.clone(),
+                    stem,
+                    last_used: modified,
+                    paths: Vec::new(),
+                });
+                entry.last_used = entry.last_used.max(modified);
+                entry.paths.push((fpath, size, is_canonical));
+            }
+        }
+
+        if bytes_before <= limit {
+            return L1CasGcReport {
+                bytes_before,
+                bytes_after: bytes_before,
+                bytes_reclaimed: 0,
+                entries_removed: 0,
+            };
+        }
+
+        let mut ordered: Vec<DigestGroup> = groups.into_values().collect();
+        ordered.sort_by(|a, b| {
+            a.last_used
+                .cmp(&b.last_used)
+                .then_with(|| a.shard_name.cmp(&b.shard_name))
+                .then_with(|| a.stem.cmp(&b.stem))
+        });
+
+        let mut current_bytes = bytes_before;
+        let mut bytes_reclaimed = 0u64;
+        let mut entries_removed = 0u64;
+        for group in ordered {
+            if current_bytes <= limit {
+                break;
+            }
+            let mut removed_canonical = false;
+            for (path, size, is_canonical) in group.paths {
+                if std::fs::remove_file(&path).is_ok() {
+                    current_bytes = current_bytes.saturating_sub(size);
+                    bytes_reclaimed = bytes_reclaimed.saturating_add(size);
+                    if is_canonical {
+                        removed_canonical = true;
+                    }
+                }
+            }
+            if removed_canonical {
+                let _ = self
+                    .blob_count
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                        Some(c.saturating_sub(1))
+                    });
+                entries_removed = entries_removed.saturating_add(1);
+            }
+        }
+
+        L1CasGcReport {
+            bytes_before,
+            bytes_after: current_bytes,
+            bytes_reclaimed,
+            entries_removed,
+        }
+    }
+
     pub fn has(&self, digest: &str) -> Result<bool, RunnerError> {
         let parsed = Self::normalize_digest(digest)?;
         Ok(self.objects_cap_dir.exists(parsed.relative_object_path()))
@@ -321,11 +602,10 @@ impl L1CasStore {
                 use std::os::unix::fs::PermissionsExt;
                 let std_file = tmp_file.into_std();
                 std_file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
-                std_file.sync_all()?;
             }
             #[cfg(not(unix))]
             {
-                tmp_file.sync_all()?;
+                tmp_file.flush()?;
             }
             Ok(())
         })();
@@ -333,16 +613,12 @@ impl L1CasStore {
             let _ = self.objects_cap_dir.remove_file(&tmp_rel);
             return Err(err.into());
         }
-        let shard_dir = self.objects_dir.join(expected.shard_prefix());
         match self
             .objects_cap_dir
             .hard_link(&tmp_rel, &self.objects_cap_dir, &rel_path)
         {
             Ok(()) => {
                 let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                if let Ok(dir) = std::fs::File::open(&shard_dir) {
-                    let _ = dir.sync_all();
-                }
                 self.blob_count.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -367,9 +643,6 @@ impl L1CasStore {
                     )));
                 }
                 let _ = self.objects_cap_dir.remove_file(&tmp_rel);
-                if let Ok(dir) = std::fs::File::open(&shard_dir) {
-                    let _ = dir.sync_all();
-                }
                 if !existed {
                     self.blob_count.fetch_add(1, Ordering::Relaxed);
                 }

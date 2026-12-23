@@ -38,7 +38,7 @@ pub use sandbox::{
 };
 pub use services::{
     CowCloneMode, CowCloneResult, ExternalBranchHandle, StepServicesGuard,
-    build_k8s_volume_snapshot_pvc_manifest, clone_snapshot_dir,
+    build_k8s_volume_snapshot_pvc_manifest, clone_snapshot_dir, try_reflink_files,
 };
 
 use async_trait::async_trait;

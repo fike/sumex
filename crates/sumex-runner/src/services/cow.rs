@@ -44,6 +44,21 @@ unsafe fn try_reflink_file_ioctl(src: &File, dst: &File) -> std::io::Result<()> 
     }
 }
 
+/// Attempts a Linux `FICLONE` copy-on-write reflink between two open regular files.
+/// Returns `true` when the kernel cloned extents without copying data, `false` otherwise.
+pub fn try_reflink_files(src: &File, dst: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: Both `src` and `dst` are valid open File handles borrowed for this ioctl.
+        unsafe { try_reflink_file_ioctl(src, dst) }.is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
 fn compute_clone_mode(files_copied: usize, files_reflinked: usize) -> CowCloneMode {
     if files_reflinked > 0 && files_reflinked == files_copied {
         CowCloneMode::Reflink
@@ -348,5 +363,16 @@ mod tests {
         assert_eq!(stats.files_copied, 2);
         assert_eq!(stats.files_reflinked, 1);
         assert_eq!(stats.bytes_copied, 20);
+
+        // `try_reflink_files` must never fail fatally even on non-reflink filesystems (tmpfs/ext4).
+        let src_file = File::open(&src).unwrap();
+        let dst_file = File::create(dir.path().join("try_reflink.bin")).unwrap();
+        let reflinked_os = try_reflink_files(&src_file, &dst_file);
+        if reflinked_os {
+            assert_eq!(
+                fs::read(dir.path().join("try_reflink.bin")).unwrap(),
+                payload
+            );
+        }
     }
 }
