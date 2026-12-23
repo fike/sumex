@@ -92,6 +92,7 @@ message WorkerPingResponse {
   string backend = 2;
   string kernel_release = 3;
   bool ready = 4;
+  uint32 max_slots = 5;
 }
 
 message WorkspaceFileEntry {

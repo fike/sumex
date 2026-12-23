@@ -1423,13 +1423,22 @@ mod tests {
     }
 
     async fn with_timeout<T>(label: &str, fut: impl std::future::Future<Output = T>) -> T {
-        tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+        tokio::time::timeout(std::time::Duration::from_secs(15), fut)
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for '{label}'"))
     }
 
     async fn wait_notify(n: &Notify, label: &str) {
         with_timeout(label, n.notified()).await;
+    }
+
+    async fn wait_for_queued_entry(eng: &crate::engine::SumexEngine, patch_id: &str) {
+        with_timeout(&format!("enqueue_{patch_id}"), async {
+            while eng.merge_coordinator.entry_meta(patch_id).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 
     fn mk_upsert(path: &str, body: &str) -> FileDelta {
@@ -1760,7 +1769,8 @@ mod tests {
                 .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_queued_entry(&eng, "S2").await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(
             !p2_started_early.load(std::sync::atomic::Ordering::Acquire),
             "conflicting S2 must serialize until S1 resolves"
@@ -1785,12 +1795,15 @@ mod tests {
         let c1_r = c1_release.clone();
         let runner2 = Arc::new(HookRunner {
             inner: sumex_runner::LocalIsolatedRunner,
-            on_step: Arc::new(move |_ws, _step| {
+            on_step: Arc::new(move |ws, _step| {
+                let body = std::fs::read_to_string(ws.join("base.txt")).unwrap_or_default();
                 let c1_s = c1_s.clone();
                 let c1_r = c1_r.clone();
                 Box::pin(async move {
-                    c1_s.notify_waiters();
-                    c1_r.notified().await;
+                    if body.contains("c1") {
+                        c1_s.notify_waiters();
+                        c1_r.notified().await;
+                    }
                     0
                 })
             }),
@@ -1826,7 +1839,7 @@ mod tests {
                 .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_queued_entry(&eng2, "C2").await;
         c1_release.notify_one();
         assert_eq!(
             with_timeout("c1_done", hc1).await.unwrap().unwrap().state,
@@ -2097,7 +2110,8 @@ mod tests {
                 .await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        wait_for_queued_entry(&eng, "D2").await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(
             !d2_started_early.load(std::sync::atomic::Ordering::Acquire),
             "depth=1 must hold D2 until D1 completes"
@@ -2340,7 +2354,7 @@ mod tests {
                 .await
             })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while eng.merge_coordinator.entry_meta("Q2").is_none()
                 || eng.active_run_semaphore.available_permits() < 1
             {

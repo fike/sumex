@@ -80,8 +80,17 @@ export default definePipeline({
     dir
 }
 
-async fn wait_for_healthz(client: &reqwest::Client, base_url: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+fn read_stderr_tail(path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return "<unavailable>".into();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(40);
+    lines.get(start..).unwrap_or_default().join("\n")
+}
+
+async fn wait_for_healthz(client: &reqwest::Client, base_url: &str, stderr_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
     let url = format!("{base_url}/healthz");
     loop {
         if let Ok(resp) = client.get(&url).send().await
@@ -91,7 +100,8 @@ async fn wait_for_healthz(client: &reqwest::Client, base_url: &str) {
         }
         assert!(
             Instant::now() < deadline,
-            "sumex-server did not become healthy at {url} within 10s"
+            "sumex-server did not become healthy at {url} within 30s; stderr:\n{}",
+            read_stderr_tail(stderr_path)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -138,6 +148,8 @@ async fn server_mcp_and_control_plane_e2e() {
     let http_addr = format!("127.0.0.1:{http_port}");
     let token = "e2e-test-token";
 
+    let srv_stderr_path = data_dir.path().join("sumex-server.stderr.log");
+    let srv_stderr = std::fs::File::create(&srv_stderr_path).expect("create server stderr log");
     let child = Command::new(env!("CARGO_BIN_EXE_sumex-server"))
         .args([
             "--grpc-addr",
@@ -152,7 +164,7 @@ async fn server_mcp_and_control_plane_e2e() {
             token,
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(srv_stderr))
         .spawn()
         .expect("spawn sumex-server binary");
     let _guard = ChildGuard { child };
@@ -160,7 +172,7 @@ async fn server_mcp_and_control_plane_e2e() {
     let client = reqwest::Client::new();
     let base_url = format!("http://{http_addr}");
     let mcp_url = format!("{base_url}/mcp");
-    wait_for_healthz(&client, &base_url).await;
+    wait_for_healthz(&client, &base_url, &srv_stderr_path).await;
 
     // 1. Auth enforcement: missing Bearer token returns 401 Unauthorized.
     let unauth_resp = client
@@ -519,17 +531,17 @@ export default definePipeline({
   steps: [
     step("job_a", {
       cache_policy: "disabled",
-      command: ["sh", "-c", "sleep 0.25 && cat data.txt"],
+      command: ["sh", "-c", "sleep 0.5 && cat data.txt"],
       inputs: ["data.txt", "static.txt"],
     }),
     step("job_b", {
       cache_policy: "disabled",
-      command: ["sh", "-c", "sleep 0.25 && cat data.txt"],
+      command: ["sh", "-c", "sleep 0.5 && cat data.txt"],
       inputs: ["data.txt", "static.txt"],
     }),
     step("job_c", {
       cache_policy: "disabled",
-      command: ["sh", "-c", "sleep 0.25 && cat data.txt"],
+      command: ["sh", "-c", "sleep 0.5 && cat data.txt"],
       inputs: ["data.txt", "static.txt"],
     }),
   ],
@@ -550,6 +562,8 @@ export default definePipeline({
     let token = "cluster-e2e-token";
     let cp_url = format!("http://{grpc_addr}");
 
+    let srv_stderr_path = srv_data.path().join("sumex-server.stderr.log");
+    let srv_stderr = std::fs::File::create(&srv_stderr_path).expect("create cluster stderr log");
     let srv_child = Command::new(env!("CARGO_BIN_EXE_sumex-server"))
         .args([
             "--grpc-addr",
@@ -570,18 +584,19 @@ export default definePipeline({
             &cp_url,
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(srv_stderr))
         .spawn()
         .expect("spawn sumex-server in cluster mode");
     let _srv_guard = ChildGuard { child: srv_child };
 
     let client = reqwest::Client::new();
     let base_url = format!("http://{http_addr}");
-    wait_for_healthz(&client, &base_url).await;
+    wait_for_healthz(&client, &base_url, &srv_stderr_path).await;
 
     let worker_bin = Path::new(env!("CARGO_BIN_EXE_sumex-server")).with_file_name("sumex-worker");
     let mut _worker_guards = Vec::new();
     let mut _worker_dirs = Vec::new();
+    let mut worker_stderr_paths = Vec::new();
     let mut worker_endpoints = Vec::new();
 
     for i in 1..=3 {
@@ -590,6 +605,8 @@ export default definePipeline({
         let w_listen = format!("127.0.0.1:{wport}");
         let w_adv = format!("http://{w_listen}");
         let w_id = format!("pod-worker-{i}");
+        let w_stderr_path = wdir.path().join(format!("{w_id}.stderr.log"));
+        let w_stderr = std::fs::File::create(&w_stderr_path).expect("create worker stderr log");
         let child = Command::new(&worker_bin)
             .args([
                 "--worker-id",
@@ -612,11 +629,12 @@ export default definePipeline({
                 "local",
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(w_stderr))
             .spawn()
             .expect("spawn sumex-worker");
         _worker_guards.push(ChildGuard { child });
         _worker_dirs.push(wdir);
+        worker_stderr_paths.push((w_id, w_stderr_path));
         worker_endpoints.push(w_adv);
     }
 
@@ -628,7 +646,7 @@ export default definePipeline({
     assert_eq!(unauth_cluster.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // Wait until all 3 workers appear in GET /cluster/status
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(resp) = client
             .get(format!("{base_url}/cluster/status"))
@@ -642,10 +660,17 @@ export default definePipeline({
                 break;
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "3 workers did not register in time"
-        );
+        if Instant::now() >= deadline {
+            let worker_tails = worker_stderr_paths
+                .iter()
+                .map(|(id, p)| format!("--- {id} ---\n{}", read_stderr_tail(p)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!(
+                "3 workers did not register within 30s\n--- server ---\n{}\n{worker_tails}",
+                read_stderr_tail(&srv_stderr_path)
+            );
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 

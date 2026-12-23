@@ -4198,6 +4198,7 @@ export default definePipeline({
                     backend: "local_isolated".into(),
                     kernel_release: "6.12".into(),
                     ready: true,
+                    max_slots: 0,
                 }))
             }
             async fn execute_remote_step(

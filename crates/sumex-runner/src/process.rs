@@ -256,7 +256,7 @@ pub(super) fn append_capped_output(
 
 pub(super) const ETXTBSY_MAX_SPAWN_ATTEMPTS: usize = 8;
 
-pub(super) async fn retry_spawn_on_etxtbsy<T, F>(mut spawn_fn: F) -> std::io::Result<T>
+pub async fn retry_spawn_on_etxtbsy<T, F>(mut spawn_fn: F) -> std::io::Result<T>
 where
     F: FnMut() -> std::io::Result<T>,
 {

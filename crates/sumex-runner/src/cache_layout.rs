@@ -98,6 +98,59 @@ impl ToolchainCacheLayout {
 }
 
 const MAX_INHERITED_GIT_CONFIG_ENTRIES: usize = 64;
+pub(crate) const CARGO_DENY_DEFAULT_ADVISORY_DB_DIR: &str = "advisory-db-3157b0e258782691";
+
+fn copy_dir_writable(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let dest_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_writable(&entry.path(), &dest_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &dest_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&dest_path)?.permissions();
+                perms.set_mode(perms.mode() | 0o200);
+                std::fs::set_permissions(&dest_path, perms)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_offline_cargo_deny_advisory_db(cargo_home: &Path, advisory_db: &Path) -> Option<PathBuf> {
+    let advisory_dbs = cargo_home.join("advisory-dbs");
+    std::fs::create_dir_all(&advisory_dbs).ok()?;
+    let deny_dir = advisory_dbs.join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+    if deny_dir
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        std::fs::remove_file(&deny_dir).ok()?;
+    }
+    if !deny_dir.is_dir() {
+        let tmp_dir = advisory_dbs.join(format!(
+            ".{CARGO_DENY_DEFAULT_ADVISORY_DB_DIR}.tmp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if copy_dir_writable(advisory_db, &tmp_dir).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return None;
+        }
+        if std::fs::rename(&tmp_dir, &deny_dir).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+    deny_dir.is_dir().then_some(deny_dir)
+}
 
 /// Returns `true` when Cargo `config.toml` content enables offline mode via
 /// `[net] offline = true` or top-level `net.offline = true`.
@@ -232,6 +285,18 @@ fn detect_offline_cargo_env(
             &mut idx,
             "safe.directory".to_string(),
             canon_str.to_string(),
+        );
+    }
+    if let Some(deny_link) = ensure_offline_cargo_deny_advisory_db(&ch, &advisory_db)
+        && let Some(deny_str) = deny_link
+            .to_str()
+            .filter(|s| !has_unsafe_git_config_chars(s))
+    {
+        push_git_config_entry(
+            &mut env,
+            &mut idx,
+            "safe.directory".to_string(),
+            deny_str.to_string(),
         );
     }
     env.insert("GIT_CONFIG_COUNT".to_string(), idx.to_string());
@@ -453,8 +518,21 @@ mod tests {
         // Offline via config.toml under toolchains/cargo with symlinked advisory-db.
         let cargo_home = tc.join("cargo");
         let real_db = dir.path().join("real-advisory-db");
+        let nested_adv_dir = real_db.join("crates").join("demo");
         std::fs::create_dir_all(&cargo_home).unwrap();
-        std::fs::create_dir_all(&real_db).unwrap();
+        std::fs::create_dir_all(&nested_adv_dir).unwrap();
+        let src_adv = nested_adv_dir.join("ADV.md");
+        std::fs::write(&src_adv, "orig").unwrap();
+        let src_writable = real_db.join("EXISTING_RW.md");
+        std::fs::write(&src_writable, "rw").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src_adv, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&src_writable, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            std::os::unix::fs::symlink(&src_adv, real_db.join("skip-me-link")).unwrap();
+        }
         std::fs::write(cargo_home.join("config.toml"), "[net]\noffline = true\n").unwrap();
         let db_link = cargo_home.join("advisory-db");
         #[cfg(unix)]
@@ -513,7 +591,34 @@ mod tests {
         );
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let canon = std::fs::canonicalize(&db_link).unwrap();
+            let deny_dir = cargo_home
+                .join("advisory-dbs")
+                .join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+            assert!(deny_dir.is_dir());
+            assert!(
+                !deny_dir
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!deny_dir.join("skip-me-link").exists());
+            let copied_adv = deny_dir.join("crates").join("demo").join("ADV.md");
+            let copied_rw = deny_dir.join("EXISTING_RW.md");
+            assert_eq!(std::fs::read_to_string(&copied_adv).unwrap(), "orig");
+            assert_ne!(
+                std::fs::metadata(&copied_adv).unwrap().permissions().mode() & 0o200,
+                0
+            );
+            assert_ne!(
+                std::fs::metadata(&copied_rw).unwrap().permissions().mode() & 0o200,
+                0
+            );
+            // Writing to the staged copy must succeed without mutating real_db.
+            std::fs::write(&copied_adv, "updated").unwrap();
+            assert_eq!(std::fs::read_to_string(&src_adv).unwrap(), "orig");
             assert_eq!(
                 offline_env.get("GIT_CONFIG_KEY_6").map(String::as_str),
                 Some("safe.directory")
@@ -523,8 +628,68 @@ mod tests {
                 Some(canon.to_str().unwrap())
             );
             assert_eq!(
+                offline_env.get("GIT_CONFIG_KEY_7").map(String::as_str),
+                Some("safe.directory")
+            );
+            assert_eq!(
+                offline_env.get("GIT_CONFIG_VALUE_7").map(String::as_str),
+                Some(deny_dir.to_str().unwrap())
+            );
+            assert_eq!(
                 offline_env.get("GIT_CONFIG_COUNT").map(String::as_str),
-                Some("7")
+                Some("8")
+            );
+            // Idempotent when writable directory already exists (preserves local writes).
+            assert_eq!(
+                ensure_offline_cargo_deny_advisory_db(&cargo_home, &db_link),
+                Some(deny_dir.clone())
+            );
+            assert_eq!(std::fs::read_to_string(&copied_adv).unwrap(), "updated");
+            // Upgrades a pre-existing symlink to a real writable copy.
+            let upgrade_cargo = dir.path().join("upgrade-cargo");
+            let upgrade_dbs = upgrade_cargo.join("advisory-dbs");
+            std::fs::create_dir_all(&upgrade_dbs).unwrap();
+            let upgrade_deny = upgrade_dbs.join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+            std::os::unix::fs::symlink(&real_db, &upgrade_deny).unwrap();
+            assert_eq!(
+                ensure_offline_cargo_deny_advisory_db(&upgrade_cargo, &db_link),
+                Some(upgrade_deny.clone())
+            );
+            assert!(
+                !upgrade_deny
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_ne!(
+                std::fs::metadata(upgrade_deny.join("crates").join("demo").join("ADV.md"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o200,
+                0
+            );
+            // Returns None and leaves no temp dir when source advisory-db cannot be read.
+            let missing_cargo = dir.path().join("missing-src-cargo");
+            assert_eq!(
+                ensure_offline_cargo_deny_advisory_db(
+                    &missing_cargo,
+                    &dir.path().join("does-not-exist")
+                ),
+                None
+            );
+            let tmp_leftovers: Vec<_> = std::fs::read_dir(missing_cargo.join("advisory-dbs"))
+                .unwrap()
+                .collect();
+            assert!(tmp_leftovers.is_empty());
+            // Returns None when advisory-dbs cannot be created (blocked by regular file).
+            let blocked_cargo = dir.path().join("blocked-cargo");
+            std::fs::create_dir_all(&blocked_cargo).unwrap();
+            std::fs::write(blocked_cargo.join("advisory-dbs"), b"not-a-dir").unwrap();
+            assert_eq!(
+                ensure_offline_cargo_deny_advisory_db(&blocked_cargo, &db_link),
+                None
             );
         }
 

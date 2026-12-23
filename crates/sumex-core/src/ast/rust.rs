@@ -266,6 +266,9 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
                 continue;
             }
             let attrs = std::mem::take(&mut pending_attrs);
+            if self.mode == ExtractMode::DisplayHeaderOnly && has_cfg_test_attr(&attrs, self.src) {
+                continue;
+            }
 
             match child.kind() {
                 "macro_definition" => {
@@ -850,4 +853,36 @@ pub(super) fn has_export_symbol_attr(attrs: &[Node<'_>], src: &[u8]) -> bool {
     attrs
         .iter()
         .any(|a| attr_item_matches(*a, src, AttrTarget::ExportSymbol))
+}
+
+pub(super) fn has_cfg_test_attr(attrs: &[Node<'_>], src: &[u8]) -> bool {
+    attrs.iter().any(|attr_item| {
+        let mut cursor = attr_item.walk();
+        let Some(attr) = attr_item
+            .children(&mut cursor)
+            .find(|c| c.kind() == "attribute")
+        else {
+            return false;
+        };
+        let Some(path) = attr.named_child(0).map(|n| node_code(n, src)) else {
+            return false;
+        };
+        if path != "cfg" {
+            return false;
+        }
+        let Some(tt) = attr.child_by_field_name("arguments") else {
+            return false;
+        };
+        let mut inner = Vec::new();
+        let mut tcursor = tt.walk();
+        for n in tt.children(&mut tcursor) {
+            if !is_comment_kind(n.kind()) && !matches!(n.kind(), "(" | ")") {
+                inner.push(n);
+            }
+        }
+        matches!(
+            inner.as_slice(),
+            [tok] if tok.kind() == "identifier" && node_code(*tok, src) == "test"
+        )
+    })
 }

@@ -68,6 +68,18 @@ tests:
           path: spec.podTemplate.spec.initContainers[0].command[2]
           pattern: "advisory-db"
       - documentIndex: 0
+        matchRegex:
+          path: spec.podTemplate.spec.initContainers[0].command[2]
+          pattern: "advisory-db-3157b0e258782691"
+      - documentIndex: 0
+        matchRegex:
+          path: spec.podTemplate.spec.initContainers[0].command[2]
+          pattern: "cp -R \"\\$\\{CACHE_CARGO\\}/advisory-db\" \"\\$\\{CARGO_HOME\\}/advisory-dbs/advisory-db-3157b0e258782691\""
+      - documentIndex: 0
+        matchRegex:
+          path: spec.podTemplate.spec.initContainers[0].command[2]
+          pattern: "chmod -R u\\+w \"\\$\\{CARGO_HOME\\}/advisory-dbs/advisory-db-3157b0e258782691\""
+      - documentIndex: 0
         equal:
           path: spec.podTemplate.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true

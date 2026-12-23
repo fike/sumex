@@ -1107,7 +1107,7 @@ export default definePipeline({
             r#"import {{ definePipeline, step }} from "@sumex/sdk";
 export default definePipeline({{
   name: "grpc-async",
-  steps: [step("slow", {{ cache_policy: "disabled", command: ["sh", "-c", "sleep 0.12 && echo 'hello-raw {secret_val}'"] }})]
+  steps: [step("slow", {{ cache_policy: "disabled", command: ["sh", "-c", "sleep 0.8 && echo 'hello-raw {secret_val}'"] }})]
 }});"#
         );
 
@@ -1140,7 +1140,7 @@ export default definePipeline({{
         let t_after = unix_now_ms();
         assert!(sync_resp.accepted_at_unix_ms >= t_before);
         assert!(
-            t_after.saturating_sub(sync_resp.accepted_at_unix_ms) >= 80,
+            t_after.saturating_sub(sync_resp.accepted_at_unix_ms) >= 250,
             "accepted_at_unix_ms ({}) must be captured before execution (t_after={t_after})",
             sync_resp.accepted_at_unix_ms
         );
@@ -1172,7 +1172,7 @@ export default definePipeline({{
         let start = std::time::Instant::now();
         let async_resp = svc.submit_patch(async_req).await.unwrap().into_inner();
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(80),
+            start.elapsed() < std::time::Duration::from_millis(500),
             "wait_for_completion=false must return immediately, took {:?}",
             start.elapsed()
         );

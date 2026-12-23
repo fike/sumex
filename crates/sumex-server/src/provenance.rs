@@ -293,12 +293,14 @@ async fn run_cosign_once(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().with_context(|| {
-        format!(
-            "failed to spawn cosign binary '{}'",
-            cfg.cosign_bin.display()
-        )
-    })?;
+    let mut child = sumex_runner::retry_spawn_on_etxtbsy(|| cmd.spawn())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to spawn cosign binary '{}'",
+                cfg.cosign_bin.display()
+            )
+        })?;
     let stderr_pipe = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -409,14 +411,24 @@ mod tests {
     }
 
     fn write_mock_cosign(dir: &Path, script_body: &str) -> PathBuf {
-        let p = dir.join("mock-cosign");
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let p = dir.join(format!("mock-cosign-{id}"));
+        let tmp = dir.join(format!("mock-cosign-{id}.tmp"));
         let full = format!("#!{}\n{script_body}", python_bin());
-        std::fs::write(&p, full).unwrap();
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            f.write_all(full.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::fs::rename(&tmp, &p).unwrap();
         p
     }
 

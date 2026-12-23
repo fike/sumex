@@ -33,6 +33,7 @@ pub struct WorkerNodeServiceImpl {
     pub(super) inner_runner: Arc<dyn SandboxRunner>,
     pub(super) l1_cas: Arc<L1CasStore>,
     pub(super) slot_sem: Arc<Semaphore>,
+    pub(super) max_slots: u32,
     pub(super) active_slots: Arc<AtomicU32>,
     pub(super) draining: AtomicBool,
     pub(super) drain_notify: Arc<Notify>,
@@ -77,11 +78,13 @@ impl WorkerNodeServiceImpl {
         l1_cas: Arc<L1CasStore>,
         max_slots: usize,
     ) -> Self {
+        let slots = max_slots.max(1);
         Self {
             worker_id,
             inner_runner,
             l1_cas,
-            slot_sem: Arc::new(Semaphore::new(max_slots.max(1))),
+            slot_sem: Arc::new(Semaphore::new(slots)),
+            max_slots: u32::try_from(slots).unwrap_or(u32::MAX),
             active_slots: Arc::new(AtomicU32::new(0)),
             draining: AtomicBool::new(false),
             drain_notify: Arc::new(Notify::new()),
@@ -574,6 +577,7 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             backend: self.inner_runner.backend_name().to_string(),
             kernel_release,
             ready: !self.is_draining(),
+            max_slots: self.max_slots,
         }))
     }
 

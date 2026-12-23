@@ -263,6 +263,40 @@ grep -q "cargo-nextest is not installed" <<< "$nextest_err" || {
   exit 1
 }
 
+# Verify automatic CARGO_BUILD_JOBS budgeting hermetically via a cargo shim.
+FAKE_BUDGET_BIN="${TMP_DIR}/fake-budget-bin"
+mkdir -p "$FAKE_BUDGET_BIN"
+cat > "${FAKE_BUDGET_BIN}/cargo" <<'EOF'
+#!/bin/bash
+if [[ "${1:-}" == "mutants" && "${2:-}" == "--version" ]]; then
+  echo "cargo-mutants 0.0.0"
+  exit 0
+fi
+if [[ "${1:-}" == "mutants" ]]; then
+  echo "CHILD_CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-unset}"
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${FAKE_BUDGET_BIN}/cargo"
+
+b_auto="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS -u CARGO_TARGET_DIR PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=32 /bin/bash "$WRAPPER" --test-tool cargo -j 4 --list)"
+grep -q "build_jobs=8" <<< "$b_auto"
+grep -q "CHILD_CARGO_BUILD_JOBS=8" <<< "$b_auto"
+
+b_explicit="$(cd "$NO_GIT_WS" && env -u CARGO_TARGET_DIR CARGO_BUILD_JOBS=3 PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=32 /bin/bash "$WRAPPER" --test-tool cargo -j 4 --list)"
+grep -q "build_jobs=3" <<< "$b_explicit"
+grep -q "CHILD_CARGO_BUILD_JOBS=3" <<< "$b_explicit"
+
+b_clamped="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS CARGO_TARGET_DIR="${TMP_DIR}/shared-target" PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=32 /bin/bash "$WRAPPER" --test-tool cargo -j 4 --list)"
+grep -q "clamping jobs (4 -> 1)" <<< "$b_clamped"
+grep -q "build_jobs=auto" <<< "$b_clamped"
+grep -q "CHILD_CARGO_BUILD_JOBS=unset" <<< "$b_clamped"
+
+b_floor="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS -u CARGO_TARGET_DIR PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=2 /bin/bash "$WRAPPER" --test-tool cargo -j 4 --list)"
+grep -q "build_jobs=1" <<< "$b_floor"
+grep -q "CHILD_CARGO_BUILD_JOBS=1" <<< "$b_floor"
+
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."
