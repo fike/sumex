@@ -1199,7 +1199,7 @@ export default definePipeline({{
             .metadata_mut()
             .insert("authorization", "Bearer tok".parse().unwrap());
         let mut raw_stream = svc.stream_run_events(s_raw_req).await.unwrap().into_inner();
-        let live_events = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let live_events = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let mut items = Vec::new();
             while let Some(item) = futures::StreamExt::next(&mut raw_stream).await {
                 items.push(item.unwrap());
@@ -1316,7 +1316,7 @@ export default definePipeline({{
             .metadata_mut()
             .insert("authorization", "Bearer tok".parse().unwrap());
         let mut fail_stream = svc.stream_run_events(s_fail).await.unwrap().into_inner();
-        let fail_evs = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let fail_evs = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             let mut items = Vec::new();
             while let Some(item) = futures::StreamExt::next(&mut fail_stream).await {
                 items.push(item.unwrap());

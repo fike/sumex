@@ -44,6 +44,21 @@ unsafe fn try_reflink_file_ioctl(src: &File, dst: &File) -> std::io::Result<()> 
     }
 }
 
+/// Attempts a Linux `FICLONE` copy-on-write reflink between two open regular files.
+/// Returns `Ok(())` when the kernel cloned extents without copying data, or an `io::Error`.
+pub fn try_reflink_files(src: &File, dst: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: Both `src` and `dst` are valid open File handles borrowed for this ioctl.
+        unsafe { try_reflink_file_ioctl(src, dst) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src, dst);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
 fn compute_clone_mode(files_copied: usize, files_reflinked: usize) -> CowCloneMode {
     if files_reflinked > 0 && files_reflinked == files_copied {
         CowCloneMode::Reflink
@@ -348,5 +363,33 @@ mod tests {
         assert_eq!(stats.files_copied, 2);
         assert_eq!(stats.files_reflinked, 1);
         assert_eq!(stats.bytes_copied, 20);
+
+        // `try_reflink_files` must match `try_reflink_file_ioctl` on both CoW (btrfs/xfs) and
+        // non-CoW (tmpfs/ext4) filesystems without failing fatally.
+        let target_parent =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let reflink_dir = if target_parent.is_dir() {
+            tempfile::tempdir_in(&target_parent).unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        let rf_src = reflink_dir.path().join("src.bin");
+        fs::write(&rf_src, payload).unwrap();
+        let src_file = File::open(&rf_src).unwrap();
+        let dst_file = File::create(reflink_dir.path().join("try_reflink.bin")).unwrap();
+        let reflinked_os = try_reflink_files(&src_file, &dst_file).is_ok();
+        #[cfg(target_os = "linux")]
+        {
+            let dst_ioctl = File::create(reflink_dir.path().join("ioctl_reflink.bin")).unwrap();
+            // SAFETY: Both handles are open regular files owned by this test.
+            let ioctl_ok = unsafe { try_reflink_file_ioctl(&src_file, &dst_ioctl) }.is_ok();
+            assert_eq!(reflinked_os, ioctl_ok);
+        }
+        if reflinked_os {
+            assert_eq!(
+                fs::read(reflink_dir.path().join("try_reflink.bin")).unwrap(),
+                payload
+            );
+        }
     }
 }

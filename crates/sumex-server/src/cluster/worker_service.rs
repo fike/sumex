@@ -7,8 +7,8 @@ use super::endpoint::{
     normalize_endpoint_origin, with_bearer_auth,
 };
 use super::l1_cas::{
-    L1CasStore, SYMLINK_UNIX_MODE, ensure_no_symlink_ancestors, sanitize_rel_path,
-    sanitize_symlink_target, validate_workspace_symlink_graph,
+    L1CasStore, SYMLINK_UNIX_MODE, copy_or_reflink_file, ensure_no_symlink_ancestors,
+    sanitize_rel_path, sanitize_symlink_target, validate_workspace_symlink_graph,
 };
 use crate::engine::pb;
 use anyhow::Result;
@@ -312,23 +312,32 @@ impl WorkerNodeServiceImpl {
 
         let (l1_cache_hits, blobs_fetched) = {
             let _fetch_guard = self.fetch_lock.lock().await;
-            let mut missing_digests = Vec::new();
-            let mut seen_missing = HashSet::new();
-            let mut hits = 0u64;
-
-            for item in &sanitized_entries {
-                if let MaterializedEntry::File { hex, .. } = item {
-                    let exists = self
-                        .l1_cas
-                        .has(hex)
+            let file_hexes: Vec<String> = sanitized_entries
+                .iter()
+                .filter_map(|item| match item {
+                    MaterializedEntry::File { hex, .. } => Some(hex.clone()),
+                    MaterializedEntry::Symlink { .. } => None,
+                })
+                .collect();
+            let l1_scan = self.l1_cas.clone();
+            let (hits, missing_digests) = tokio::task::spawn_blocking(move || {
+                let mut missing = Vec::new();
+                let mut seen_missing = HashSet::new();
+                let mut hits = 0u64;
+                for hex in file_hexes {
+                    let exists = l1_scan
+                        .has(&hex)
                         .map_err(|e| Status::invalid_argument(e.to_string()))?;
                     if exists {
                         hits += 1;
                     } else if seen_missing.insert(hex.clone()) {
-                        missing_digests.push(hex.clone());
+                        missing.push(hex);
                     }
                 }
-            }
+                Ok::<_, Status>((hits, missing))
+            })
+            .await
+            .map_err(|e| Status::internal(format!("L1 CAS lookup task failed: {e}")))??;
 
             let mut fetched = 0u64;
             if !missing_digests.is_empty() {
@@ -395,16 +404,26 @@ impl WorkerNodeServiceImpl {
                             "control plane returned empty FetchBlobsResponse for pending digests",
                         ));
                     }
+                    let l1_put = self.l1_cas.clone();
+                    let chunks = resp.blobs;
+                    let (stored_hexes, batch_wire_bytes) = tokio::task::spawn_blocking(move || {
+                        let mut stored = Vec::with_capacity(chunks.len());
+                        let mut wire_bytes = 0usize;
+                        for chunk in chunks {
+                            let chunk_hex = sumex_core::cas::validate_sha256_hex(&chunk.sha256)
+                                .map_err(|e| Status::internal(e.to_string()))?;
+                            wire_bytes = wire_bytes.saturating_add(blob_chunk_wire_len(&chunk));
+                            l1_put
+                                .put_verified(&chunk_hex, &chunk.data)
+                                .map_err(|e| Status::internal(e.to_string()))?;
+                            stored.push(chunk_hex);
+                        }
+                        Ok::<_, Status>((stored, wire_bytes))
+                    })
+                    .await
+                    .map_err(|e| Status::internal(format!("L1 CAS store task failed: {e}")))??;
                     let mut batch_matched = 0usize;
-                    let mut batch_wire_bytes = 0usize;
-                    for chunk in resp.blobs {
-                        let chunk_hex = sumex_core::cas::validate_sha256_hex(&chunk.sha256)
-                            .map_err(|e| Status::internal(e.to_string()))?;
-                        batch_wire_bytes =
-                            batch_wire_bytes.saturating_add(blob_chunk_wire_len(&chunk));
-                        self.l1_cas
-                            .put_verified(&chunk_hex, &chunk.data)
-                            .map_err(|e| Status::internal(e.to_string()))?;
+                    for chunk_hex in stored_hexes {
                         if pending_set.remove(&chunk_hex) {
                             batch_matched += 1;
                             fetched += 1;
@@ -427,70 +446,78 @@ impl WorkerNodeServiceImpl {
             (hits, fetched)
         };
 
-        // Materialize isolated step workspace under worker data_dir from L1 CAS:
-        // regular files first, then relative symlinks.
-        let workspaces_root = self.l1_cas.workspaces_dir();
-        std::fs::create_dir_all(&workspaces_root)
-            .map_err(|e| Status::internal(format!("create workspaces dir: {e}")))?;
-        let ws_dir = tempfile::Builder::new()
-            .prefix("step-")
-            .tempdir_in(&workspaces_root)
-            .map_err(|e| Status::internal(format!("create ephemeral step workspace: {e}")))?;
+        // Materialize isolated step workspace under worker data_dir from L1 CAS off the Tokio
+        // runtime threads: regular files first, then relative symlinks.
+        let l1_mat = self.l1_cas.clone();
         let read_only_lowerdir = self.inner_runner.backend_name() == "overlay_isolated";
-        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
-        for item in &sanitized_entries {
-            if let MaterializedEntry::File { rel, hex, mode } = item {
-                ensure_no_symlink_ancestors(ws_dir.path(), rel)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                let src = self
-                    .l1_cas
-                    .object_path(hex)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                let dst = ws_dir.path().join(rel);
-                if let Some(parent) = dst.parent()
-                    && created_dirs.insert(parent.to_path_buf())
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
+        let ws_dir = tokio::task::spawn_blocking(move || {
+            let workspaces_root = l1_mat.workspaces_dir();
+            std::fs::create_dir_all(&workspaces_root)
+                .map_err(|e| Status::internal(format!("create workspaces dir: {e}")))?;
+            let ws_dir = tempfile::Builder::new()
+                .prefix("step-")
+                .tempdir_in(&workspaces_root)
+                .map_err(|e| Status::internal(format!("create ephemeral step workspace: {e}")))?;
+            let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+            for item in &sanitized_entries {
+                if let MaterializedEntry::File { rel, hex, mode } = item {
+                    ensure_no_symlink_ancestors(ws_dir.path(), rel)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    let src = l1_mat
+                        .object_path_for_materialize(hex, *mode, read_only_lowerdir)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    let dst = ws_dir.path().join(rel);
+                    if let Some(parent) = dst.parent()
+                        && created_dirs.insert(parent.to_path_buf())
+                    {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                    }
+                    materialize_blob_file(&src, &dst, *mode, read_only_lowerdir).map_err(|e| {
+                        Status::internal(format!("materialize {}: {e}", rel.display()))
+                    })?;
                 }
-                materialize_blob_file(&src, &dst, *mode, read_only_lowerdir)
-                    .map_err(|e| Status::internal(format!("materialize {}: {e}", rel.display())))?;
             }
-        }
-        for item in &sanitized_entries {
-            if let MaterializedEntry::Symlink { rel, target } = item {
-                ensure_no_symlink_ancestors(ws_dir.path(), rel)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                let dst = ws_dir.path().join(rel);
-                if std::fs::symlink_metadata(&dst).is_ok() {
-                    return Err(Status::invalid_argument(format!(
-                        "symlink destination '{}' already exists",
-                        rel.display()
-                    )));
+            for item in &sanitized_entries {
+                if let MaterializedEntry::Symlink { rel, target } = item {
+                    ensure_no_symlink_ancestors(ws_dir.path(), rel)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    let dst = ws_dir.path().join(rel);
+                    if std::fs::symlink_metadata(&dst).is_ok() {
+                        return Err(Status::invalid_argument(format!(
+                            "symlink destination '{}' already exists",
+                            rel.display()
+                        )));
+                    }
+                    if let Some(parent) = dst.parent()
+                        && created_dirs.insert(parent.to_path_buf())
+                    {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| Status::internal(e.to_string()))?;
+                    }
+                    create_relative_symlink(target, &dst)?;
                 }
-                if let Some(parent) = dst.parent()
-                    && created_dirs.insert(parent.to_path_buf())
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| Status::internal(e.to_string()))?;
-                }
-                create_relative_symlink(target, &dst)?;
             }
-        }
 
-        let canon_ws_root =
-            std::fs::canonicalize(ws_dir.path()).map_err(|e| Status::internal(e.to_string()))?;
-        for item in &sanitized_entries {
-            if let MaterializedEntry::Symlink { rel, .. } = item {
-                let link_path = ws_dir.path().join(rel);
-                if let Ok(canon_target) = std::fs::canonicalize(&link_path)
-                    && !canon_target.starts_with(&canon_ws_root)
-                {
-                    return Err(Status::invalid_argument(format!(
-                        "symlink '{}' resolves outside workspace root",
-                        rel.display()
-                    )));
+            let canon_ws_root = std::fs::canonicalize(ws_dir.path())
+                .map_err(|e| Status::internal(e.to_string()))?;
+            for item in &sanitized_entries {
+                if let MaterializedEntry::Symlink { rel, .. } = item {
+                    let link_path = ws_dir.path().join(rel);
+                    if let Ok(canon_target) = std::fs::canonicalize(&link_path)
+                        && !canon_target.starts_with(&canon_ws_root)
+                    {
+                        return Err(Status::invalid_argument(format!(
+                            "symlink '{}' resolves outside workspace root",
+                            rel.display()
+                        )));
+                    }
                 }
             }
-        }
+            Ok::<_, Status>(ws_dir)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("workspace materialize task failed: {e}")))??;
 
         Ok((ws_dir, l1_cache_hits, blobs_fetched))
     }
@@ -758,7 +785,7 @@ pub fn materialize_blob_file(
         }
     }
     let _ = read_only_lowerdir;
-    std::fs::copy(src, dst)?;
+    copy_or_reflink_file(src, dst)?;
     set_unix_mode_io(dst, sanitized_mode)?;
     Ok(MaterializeStrategy::Copy)
 }

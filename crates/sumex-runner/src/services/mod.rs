@@ -10,7 +10,7 @@ pub mod molock;
 pub use branch_hook::{
     ExternalBranchHandle, build_k8s_volume_snapshot_pvc_manifest, parse_allowed_branch_hook_origins,
 };
-pub use cow::{CowCloneMode, CowCloneResult, clone_snapshot_dir};
+pub use cow::{CowCloneMode, CowCloneResult, clone_snapshot_dir, try_reflink_files};
 pub use molock::{EmbeddedMolockServer, MolockConfig, MolockRoute};
 
 use crate::RunnerError;

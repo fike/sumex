@@ -27,7 +27,8 @@ pub use k8s_sandbox::{
     K8sSandboxPoolRunner, PoolBHealthSnapshot,
 };
 pub use l1_cas::{
-    L1CasStore, sanitize_rel_path, sanitize_symlink_target, validate_workspace_symlink_graph,
+    L1CasGcReport, L1CasStore, sanitize_rel_path, sanitize_symlink_target,
+    validate_workspace_symlink_graph,
 };
 pub use registry::{
     ClusterStatusSnapshot, StepResourceDemand, WorkerInfo, WorkerPressureSnapshot, WorkerRegistry,
@@ -4841,6 +4842,403 @@ mod tests {
                 & 0o777,
             0o755
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn perf_c1_l1_cas_mode_variants_reflink_touch_and_lru_quota() {
+        use super::l1_cas::{cacheable_variant_mode, copy_or_reflink_file_with, touch_path_mtime};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // 1. Variant mode classification matrix.
+        assert_eq!(cacheable_variant_mode(0o444, false), None);
+        assert_eq!(cacheable_variant_mode(0o555, false), Some(0o555));
+        assert_eq!(cacheable_variant_mode(0o555, true), Some(0o555));
+        assert_eq!(cacheable_variant_mode(0o644, false), None);
+        assert_eq!(cacheable_variant_mode(0o644, true), Some(0o644));
+        assert_eq!(cacheable_variant_mode(0o755, false), None);
+        assert_eq!(cacheable_variant_mode(0o755, true), Some(0o755));
+        assert_eq!(cacheable_variant_mode(0o600, true), None);
+
+        // 2. copy_or_reflink_file_with honors reflink hit and falls back to byte copy.
+        let tmp = tempfile::tempdir().unwrap();
+        let src_f = tmp.path().join("src.bin");
+        let dst_hit = tmp.path().join("hit.bin");
+        let dst_copy = tmp.path().join("copy.bin");
+        std::fs::write(&src_f, b"reflink-bytes").unwrap();
+        assert!(copy_or_reflink_file_with(&src_f, &dst_hit, |_, _| true).unwrap());
+        assert!(!copy_or_reflink_file_with(&src_f, &dst_copy, |_, _| false).unwrap());
+        assert_eq!(std::fs::read(&dst_copy).unwrap(), b"reflink-bytes");
+
+        // 3. touch_path_mtime advances stale 0o444 file mtime and skips fresh files.
+        let ro_f = tmp.path().join("ro.bin");
+        std::fs::write(&ro_f, b"ro").unwrap();
+        std::fs::set_permissions(&ro_f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let t0 = std::fs::metadata(&ro_f).unwrap().modified().unwrap();
+        assert!(!touch_path_mtime(
+            &ro_f,
+            t0 + std::time::Duration::from_secs(59),
+            std::time::Duration::from_secs(60),
+        ));
+        assert!(touch_path_mtime(
+            &ro_f,
+            t0 + std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60),
+        ));
+        let t1 = std::fs::metadata(&ro_f).unwrap().modified().unwrap();
+        assert!(t1 >= t0 + std::time::Duration::from_secs(60));
+
+        // 4. End-to-end materialize_workspace with fresh 0o444 blobs achieves real hardlinks.
+        let cas_dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(cas_dir.path()).unwrap());
+        let data_a = b"0123456789"; // 10 bytes
+        let hex_a = sumex_core::cas::sha256_hex(data_a);
+        l1.put_verified(&hex_a, data_a).unwrap();
+
+        let ovl_svc = WorkerNodeServiceImpl::new(
+            "w-ovl-var".into(),
+            Arc::new(sumex_runner::OverlayIsolatedRunner),
+            l1.clone(),
+            2,
+        );
+        let req_ovl = pb::ExecuteRemoteStepRequest {
+            run_id: "r1".into(),
+            workspace_token: "t1".into(),
+            control_plane_endpoint: String::new(),
+            files: vec![
+                pb::WorkspaceFileEntry {
+                    path: "ro.txt".into(),
+                    sha256: hex_a.clone(),
+                    mode: 0o444,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "rx.sh".into(),
+                    sha256: hex_a.clone(),
+                    mode: 0o555,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "rw.rs".into(),
+                    sha256: hex_a.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "exec.sh".into(),
+                    sha256: hex_a.clone(),
+                    mode: 0o755,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "priv.key".into(),
+                    sha256: hex_a.clone(),
+                    mode: 0o600,
+                    symlink_target: String::new(),
+                },
+            ],
+            step_spec_json: "{}".into(),
+            ..Default::default()
+        };
+        let (ovl_ws, hits, fetched) = ovl_svc.materialize_workspace(&req_ovl).await.unwrap();
+        assert_eq!(hits, 5);
+        assert_eq!(fetched, 0);
+        let canon_a = l1.object_path(&hex_a).unwrap();
+        let shard_a = canon_a.parent().unwrap();
+        let var_555 = shard_a.join(format!("{hex_a}.m555"));
+        let var_644 = shard_a.join(format!("{hex_a}.m644"));
+        let var_755 = shard_a.join(format!("{hex_a}.m755"));
+        let var_600 = shard_a.join(format!("{hex_a}.m600"));
+        assert!(var_555.exists());
+        assert!(var_644.exists());
+        assert!(var_755.exists());
+        assert!(!var_600.exists());
+        assert_eq!(
+            std::fs::metadata(ovl_ws.path().join("ro.txt"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&canon_a).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(ovl_ws.path().join("rx.sh"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&var_555).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(ovl_ws.path().join("rw.rs"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&var_644).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(ovl_ws.path().join("exec.sh"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&var_755).unwrap().ino()
+        );
+        assert_ne!(
+            std::fs::metadata(ovl_ws.path().join("priv.key"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&canon_a).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(ovl_ws.path().join("priv.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(std::fs::metadata(&var_644).unwrap().nlink() >= 2);
+        // Reopening L1CasStore must count canonical digests only (not .m* variants).
+        assert_eq!(l1.blob_count(), 1);
+        assert_eq!(L1CasStore::open(cas_dir.path()).unwrap().blob_count(), 1);
+
+        // Second overlay materialization hits existing variants cleanly.
+        let (ovl_ws2, _, _) = ovl_svc.materialize_workspace(&req_ovl).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(ovl_ws2.path().join("rw.rs"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&var_644).unwrap().ino()
+        );
+
+        // LocalIsolatedRunner hardlinks 0o444 & 0o555, copies 0o644 & 0o755 without creating variants.
+        let data_b = b"abcdefghij"; // 10 bytes
+        let hex_b = sumex_core::cas::sha256_hex(data_b);
+        l1.put_verified(&hex_b, data_b).unwrap();
+        let local_svc = WorkerNodeServiceImpl::new(
+            "w-loc-var".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1.clone(),
+            2,
+        );
+        let req_loc = pb::ExecuteRemoteStepRequest {
+            run_id: "r2".into(),
+            workspace_token: "t2".into(),
+            control_plane_endpoint: String::new(),
+            files: vec![
+                pb::WorkspaceFileEntry {
+                    path: "ro.txt".into(),
+                    sha256: hex_b.clone(),
+                    mode: 0o444,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "rx.sh".into(),
+                    sha256: hex_b.clone(),
+                    mode: 0o555,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "rw.rs".into(),
+                    sha256: hex_b.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "exec.sh".into(),
+                    sha256: hex_b.clone(),
+                    mode: 0o755,
+                    symlink_target: String::new(),
+                },
+            ],
+            step_spec_json: "{}".into(),
+            ..Default::default()
+        };
+        let (loc_ws, _, _) = local_svc.materialize_workspace(&req_loc).await.unwrap();
+        let canon_b = l1.object_path(&hex_b).unwrap();
+        let shard_b = canon_b.parent().unwrap();
+        assert_eq!(
+            std::fs::metadata(loc_ws.path().join("ro.txt"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&canon_b).unwrap().ino()
+        );
+        assert_eq!(
+            std::fs::metadata(loc_ws.path().join("rx.sh"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(shard_b.join(format!("{hex_b}.m555")))
+                .unwrap()
+                .ino()
+        );
+        assert_ne!(
+            std::fs::metadata(loc_ws.path().join("rw.rs"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&canon_b).unwrap().ino()
+        );
+        assert_ne!(
+            std::fs::metadata(loc_ws.path().join("exec.sh"))
+                .unwrap()
+                .ino(),
+            std::fs::metadata(&canon_b).unwrap().ino()
+        );
+        assert!(!shard_b.join(format!("{hex_b}.m644")).exists());
+        assert!(!shard_b.join(format!("{hex_b}.m755")).exists());
+
+        // 5. LRU disk quota eviction removes oldest digest group (canonical + variants together).
+        let lru_dir = tempfile::tempdir().unwrap();
+        let lru_cas = L1CasStore::open(lru_dir.path()).unwrap().with_max_bytes(0);
+        assert_eq!(lru_cas.max_bytes(), 0);
+        let b1 = b"1111111111"; // 10 bytes
+        let b2 = b"2222222222"; // 10 bytes
+        let b3 = b"3333333333"; // 10 bytes
+        let h1 = sumex_core::cas::sha256_hex(b1);
+        let h2 = sumex_core::cas::sha256_hex(b2);
+        let h3 = sumex_core::cas::sha256_hex(b3);
+        lru_cas.put_verified(&h1, b1).unwrap();
+        lru_cas.put_verified(&h2, b2).unwrap();
+        lru_cas.put_verified(&h3, b3).unwrap();
+        let v1 = lru_cas
+            .object_path_for_materialize(&h1, 0o644, true)
+            .unwrap();
+        assert!(v1.exists());
+        assert_eq!(lru_cas.blob_count(), 3);
+        // max_bytes == 0 is a no-op.
+        assert_eq!(lru_cas.evict_lru_to_quota(), L1CasGcReport::default());
+
+        // Set deterministic mtimes: h1 oldest, h2 middle, h3 newest (total 40 bytes across 4 files).
+        let base_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (p, secs) in [
+            (lru_cas.object_path(&h1).unwrap(), 100),
+            (v1.clone(), 100),
+            (lru_cas.object_path(&h2).unwrap(), 200),
+            (lru_cas.object_path(&h3).unwrap(), 300),
+        ] {
+            std::fs::File::open(&p)
+                .unwrap()
+                .set_modified(base_time + std::time::Duration::from_secs(secs))
+                .unwrap();
+        }
+        // Under/exact quota (40 bytes) removes nothing.
+        let lru_exact = L1CasStore::open(lru_dir.path()).unwrap().with_max_bytes(40);
+        assert_eq!(lru_exact.max_bytes(), 40);
+        let rep_exact = lru_exact.evict_lru_to_quota();
+        assert_eq!(rep_exact.bytes_before, 40);
+        assert_eq!(rep_exact.bytes_after, 40);
+        assert_eq!(rep_exact.entries_removed, 0);
+
+        // Touch h1 variant newer than h2 so h2 becomes oldest!
+        std::fs::File::open(&v1)
+            .unwrap()
+            .set_modified(base_time + std::time::Duration::from_secs(400))
+            .unwrap();
+        let lru_cap = L1CasStore::open(lru_dir.path()).unwrap().with_max_bytes(30);
+        let rep_h2 = lru_cap.evict_lru_to_quota();
+        assert_eq!(rep_h2.bytes_before, 40);
+        assert_eq!(rep_h2.bytes_after, 30);
+        assert_eq!(rep_h2.bytes_reclaimed, 10);
+        assert_eq!(rep_h2.entries_removed, 1);
+        assert!(!lru_cap.has(&h2).unwrap());
+        assert!(lru_cap.has(&h1).unwrap());
+        assert!(v1.exists());
+        assert!(lru_cap.has(&h3).unwrap());
+        assert_eq!(lru_cap.blob_count(), 2);
+
+        // Tighter quota (15 bytes) evicts h3 (300 < 400 max(h1, v1)) leaving h1 + v1 (20) -> evicts h1 + v1 too.
+        let lru_tight = L1CasStore::open(lru_dir.path()).unwrap().with_max_bytes(10);
+        let rep_tight = lru_tight.evict_lru_to_quota();
+        assert_eq!(rep_tight.bytes_after, 0);
+        assert_eq!(rep_tight.entries_removed, 2);
+        assert_eq!(lru_tight.blob_count(), 0);
+
+        // 6. Exercise every branch of shared publish_temp_object_with helper.
+        let lock = std::sync::Mutex::new(());
+        let mut removed = 0usize;
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Ok(()),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Ok(()),
+                || true,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || false,
+                || removed += 1,
+            )
+            .is_err()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || true,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert!(
+            super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || Ok(()),
+                || false,
+                || removed += 1,
+            )
+            .is_err()
+        );
+        assert!(
+            !super::l1_cas::publish_temp_object_with(
+                &lock,
+                "abc",
+                || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                || Ok(()),
+                || true,
+                || removed += 1,
+            )
+            .unwrap()
+        );
+        assert_eq!(removed, 8);
     }
 
     #[tokio::test]

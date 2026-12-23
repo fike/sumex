@@ -87,6 +87,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import uuid
 
 FNV1A_128_OFFSET = 0x6C62272E07BB014262B821756295C58D
@@ -94,6 +95,8 @@ FNV1A_128_PRIME = 0x0000000001000000000000000000013B
 FNV1A_128_MASK = (1 << 128) - 1
 SKIP_NAMES = {"incremental", ".cargo-lock", ".sumex-seeded"}
 MAX_DEPTH = 64
+GENERATIONS_DIR = ".generations"
+RETAINED_GENERATIONS = 3
 
 
 def fnv1a_128_parts(parts):
@@ -127,10 +130,13 @@ def copy_confined(canon_src, src_dir, dst_dir, depth=0):
         dst_path = os.path.join(dst_dir, entry.name)
         st = os.lstat(entry.path)
         if stat.S_ISLNK(st.st_mode):
+            raw_target = os.readlink(entry.path)
+            if os.path.isabs(raw_target):
+                raise RuntimeError(f"refusing absolute symlink: {entry.path}")
             target_canon = os.path.realpath(entry.path, strict=True)
             if os.path.commonpath([canon_src, target_canon]) != canon_src:
                 raise RuntimeError(f"refusing escaping symlink: {entry.path}")
-            os.symlink(os.readlink(entry.path), dst_path)
+            os.symlink(raw_target, dst_path)
         elif stat.S_ISDIR(st.st_mode):
             copy_confined(canon_src, entry.path, dst_path, depth + 1)
         elif stat.S_ISREG(st.st_mode):
@@ -177,29 +183,55 @@ def main():
         raise RuntimeError(f"--src is not a directory: {src_dir}")
 
     repo_dir = os.path.join(seed_root, scope)
-    os.makedirs(repo_dir, exist_ok=True)
-    staging_dir = tempfile.mkdtemp(prefix=".staging-", dir=repo_dir)
-    backup_dir = os.path.join(repo_dir, f".old-{fp}-{uuid.uuid4().hex}")
-    had_existing = os.path.lexists(target_path)
+    gens_dir = os.path.join(repo_dir, GENERATIONS_DIR)
+    os.makedirs(gens_dir, exist_ok=True)
+    staging_dir = tempfile.mkdtemp(prefix=".staging-", dir=gens_dir)
+    gen_name = f"{fp}-{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
+    gen_dir = os.path.join(gens_dir, gen_name)
+    tmp_link = os.path.join(repo_dir, f".link-{fp}-{uuid.uuid4().hex}")
+    rel_target = os.path.join(GENERATIONS_DIR, gen_name)
+    legacy_backup = None
     swapped = False
     try:
         copy_confined(canon_src, canon_src, staging_dir, 0)
         harden_dirs_ro(staging_dir)
-        if had_existing:
-            os.rename(target_path, backup_dir)
-        os.rename(staging_dir, target_path)
+        os.rename(staging_dir, gen_dir)
+        os.symlink(rel_target, tmp_link)
+        if os.path.lexists(target_path) and not os.path.islink(target_path) and os.path.isdir(target_path):
+            legacy_backup = os.path.join(gens_dir, f"{fp}-00000000000000000000-legacy-{uuid.uuid4().hex[:8]}")
+            os.rename(target_path, legacy_backup)
+        os.rename(tmp_link, target_path)
         swapped = True
     except Exception:
-        if had_existing and not swapped and os.path.lexists(backup_dir) and not os.path.lexists(target_path):
-            os.rename(backup_dir, target_path)
+        if legacy_backup and not swapped and os.path.lexists(legacy_backup) and not os.path.lexists(target_path):
+            os.rename(legacy_backup, target_path)
+        if os.path.lexists(tmp_link):
+            os.unlink(tmp_link)
         if os.path.lexists(staging_dir):
             make_tree_writable(staging_dir)
             shutil.rmtree(staging_dir)
+        if not swapped and os.path.lexists(gen_dir):
+            make_tree_writable(gen_dir)
+            shutil.rmtree(gen_dir)
         raise
 
-    if had_existing and os.path.lexists(backup_dir):
-        make_tree_writable(backup_dir)
-        shutil.rmtree(backup_dir)
+    prefix = f"{fp}-"
+    gen_names = sorted(
+        entry.name
+        for entry in os.scandir(gens_dir)
+        if entry.name.startswith(prefix) and entry.is_dir(follow_symlinks=False)
+    )
+    to_remove = max(0, len(gen_names) - RETAINED_GENERATIONS)
+    removed = 0
+    for old_name in gen_names:
+        if removed >= to_remove:
+            break
+        if old_name == gen_name:
+            continue
+        old_path = os.path.join(gens_dir, old_name)
+        make_tree_writable(old_path)
+        shutil.rmtree(old_path)
+        removed += 1
     print(target_path)
 
 

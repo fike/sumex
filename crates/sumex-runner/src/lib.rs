@@ -17,8 +17,10 @@ pub use cache_layout::{ToolchainCacheLayout, merge_maven_opts};
 pub use cargo_seed::{
     CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedOutcome, CargoTargetSeedReport,
     SEEDED_MARKER_FILENAME, compute_rustc_toolchain_fingerprint,
-    detect_local_rustc_toolchain_fingerprint, publish_cargo_target_seed, resolve_confined_seed_dir,
+    detect_local_rustc_toolchain_fingerprint, is_cargo_seed_overlay_merged_dir,
+    publish_cargo_target_seed, resolve_confined_seed_dir,
 };
+pub use cargo_slots::{file_matches_path_inode, parse_cargo_slot_lock_id};
 pub use env::{
     ResolvedActionEnv, is_denied_allowlist_env_var, resolve_action_env, resolve_allowlisted_env,
 };
@@ -37,7 +39,7 @@ pub use sandbox::{
 };
 pub use services::{
     CowCloneMode, CowCloneResult, ExternalBranchHandle, StepServicesGuard,
-    build_k8s_volume_snapshot_pvc_manifest, clone_snapshot_dir,
+    build_k8s_volume_snapshot_pvc_manifest, clone_snapshot_dir, try_reflink_files,
 };
 
 use async_trait::async_trait;
@@ -179,6 +181,13 @@ pub trait SandboxRunner: Send + Sync {
         _ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         self.execute_step(workspace_root, step).await
+    }
+
+    /// Releases runner-owned persistent state (such as active Cargo target seed overlays)
+    /// anchored under `slot_dir` before GC removes `slot_dir`. Returns `false` if active mount
+    /// teardown failed and the caller must skip removing `slot_dir`.
+    fn release_cargo_target_slot(&self, _slot_dir: &Path) -> bool {
+        true
     }
 }
 

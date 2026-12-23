@@ -297,6 +297,12 @@ fn unmount_overlay_with(
 }
 
 impl OverlayMount {
+    /// Explicitly unmounts this overlay and cleans up its temporary work root.
+    /// Returns `true` when unmounted cleanly (or already copy-fallback), `false` if unmount failed.
+    pub fn unmount(&mut self) -> bool {
+        self.cleanup_with(true, run_unmount_command)
+    }
+
     fn cleanup_with(
         &mut self,
         sleep_on_retry: bool,
@@ -632,5 +638,11 @@ mod tests {
             !root_ok_path.exists(),
             "work_root should be removed when unmount succeeds"
         );
+
+        let base = TempDir::new().unwrap();
+        let mut fallback = OverlayMount::copy_fallback(base.path()).unwrap();
+        let fallback_root = fallback._work_root.as_ref().unwrap().path().to_path_buf();
+        assert!(fallback.unmount());
+        assert!(!fallback_root.exists());
     }
 }
