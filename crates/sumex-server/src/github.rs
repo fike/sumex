@@ -13,12 +13,12 @@ pub use auth::{GitHubAppAuth, build_app_jwt};
 pub use checks::{build_check_run_annotations, strip_ansi_codes};
 
 use crate::engine::SumexEngine;
-use actor::{PrFailureBackoff, insert_cursor_sha};
+use actor::{BoundedCursorMap, BoundedCursorSet, PrFailureBackoff, insert_cursor_sha};
 use api::SUMEX_GITHUB_USER_AGENT;
 use auth::{CachedInstallationToken, SumexBotIdentity};
 use git_mirror::DEFAULT_GIT_NETWORK_TIMEOUT;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,13 +80,13 @@ pub struct EvaluatedEventRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(in crate::github) struct PollerCursorState {
     #[serde(default)]
-    pub(in crate::github) seen_pr_shas: HashSet<(String, String)>,
+    pub(in crate::github) seen_pr_shas: BoundedCursorSet<(String, String)>,
     #[serde(default)]
-    pub(in crate::github) seen_pr_keys: HashSet<(String, u64, String, String)>,
+    pub(in crate::github) seen_pr_keys: BoundedCursorSet<(String, u64, String, String)>,
     #[serde(default)]
-    pub(in crate::github) branch_heads: HashMap<String, String>,
+    pub(in crate::github) branch_heads: BoundedCursorMap<String, String>,
     #[serde(default)]
-    pub(in crate::github) seen_tags: HashMap<String, HashSet<String>>,
+    pub(in crate::github) seen_tags: HashMap<String, BoundedCursorSet<String>>,
     #[serde(default)]
     pub(in crate::github) handled_check_suite_ms: HashMap<String, u64>,
     #[serde(default)]
@@ -107,7 +107,7 @@ pub struct GitHubPoller {
     pub(in crate::github) pending_admin_reruns: RwLock<HashMap<(String, u64), Option<String>>>,
     pub(in crate::github) wake_notify: Arc<tokio::sync::Notify>,
     pub(in crate::github) recheck_comments: bool,
-    pub(in crate::github) seen_shas: RwLock<HashSet<(String, String)>>,
+    pub(in crate::github) seen_shas: RwLock<BoundedCursorSet<(String, String)>>,
     pub(in crate::github) cursors: RwLock<PollerCursorState>,
     pub(in crate::github) cursor_persist_lock: Arc<tokio::sync::Mutex<()>>,
     pub(in crate::github) pr_failures: RwLock<HashMap<(String, u64, String), PrFailureBackoff>>,
@@ -115,6 +115,7 @@ pub struct GitHubPoller {
         Arc<std::sync::Mutex<HashMap<(String, u64), ActivePrRun>>>,
     pub(in crate::github) max_pr_failure_attempts: u32,
     pub(in crate::github) pr_failure_initial_backoff_ms: u64,
+    pub(in crate::github) max_concurrent_pr_polls: usize,
     pub(in crate::github) supersede_watch_interval: Option<Duration>,
     pub(in crate::github) default_branches: RwLock<HashMap<String, (String, u64)>>,
     pub(in crate::github) installation_tokens: RwLock<HashMap<String, CachedInstallationToken>>,
@@ -187,7 +188,7 @@ impl GitHubPoller {
             _ => PollerCursorState::default(),
         };
         let mut seen_pr_shas = loaded_cursors.seen_pr_shas.clone();
-        for (repo, _, head_sha, _) in &loaded_cursors.seen_pr_keys {
+        for (repo, _, head_sha, _) in loaded_cursors.seen_pr_keys.iter() {
             insert_cursor_sha(&mut seen_pr_shas, (repo.clone(), head_sha.clone()));
         }
         let default_supersede_interval = (config.poll_interval_secs > 0)
@@ -208,6 +209,7 @@ impl GitHubPoller {
             active_pr_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             max_pr_failure_attempts: actor::MAX_PR_FAILURE_ATTEMPTS,
             pr_failure_initial_backoff_ms: actor::PR_FAILURE_INITIAL_BACKOFF_MS,
+            max_concurrent_pr_polls: actor::DEFAULT_MAX_CONCURRENT_PR_POLLS,
             supersede_watch_interval: default_supersede_interval,
             default_branches: RwLock::new(HashMap::new()),
             installation_tokens: RwLock::new(HashMap::new()),
@@ -289,6 +291,12 @@ impl GitHubPoller {
     /// Configures the interval for live PR head-SHA superseding checks (`None` disables).
     pub fn with_supersede_watch_interval(mut self, interval: Option<Duration>) -> Self {
         self.supersede_watch_interval = interval.filter(|d| !d.is_zero());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_concurrent_pr_polls(mut self, max: usize) -> Self {
+        self.max_concurrent_pr_polls = max.max(1);
         self
     }
 
@@ -7364,11 +7372,57 @@ export default definePipeline({
         assert_eq!(tel.len(), MAX_TELEMETRY_RECORDS);
         assert_eq!(tel.first().copied(), Some(5));
 
-        let mut shas = HashSet::new();
+        let mut shas = BoundedCursorSet::new();
         for i in 0..(MAX_CURSOR_ENTRIES + 3) {
             insert_cursor_sha(&mut shas, ("a/b".into(), format!("sha_{i}")));
         }
         assert_eq!(shas.len(), MAX_CURSOR_ENTRIES);
+        assert!(!shas.contains(&("a/b".into(), "sha_0".into())));
+        assert!(!shas.contains(&("a/b".into(), "sha_1".into())));
+        assert!(!shas.contains(&("a/b".into(), "sha_2".into())));
+        assert!(shas.contains(&("a/b".into(), "sha_3".into())));
+        assert!(shas.contains(&("a/b".into(), format!("sha_{}", MAX_CURSOR_ENTRIES + 2))));
+
+        // FIFO & zero-cap semantics for BoundedCursorSet and BoundedCursorMap.
+        let mut small_set = BoundedCursorSet::new();
+        assert!(!small_set.insert_bounded("x".to_string(), 0));
+        assert!(small_set.is_empty());
+        assert!(small_set.insert_bounded("a".to_string(), 3));
+        assert!(small_set.insert_bounded("b".to_string(), 3));
+        assert!(small_set.insert_bounded("c".to_string(), 3));
+        assert!(!small_set.insert_bounded("a".to_string(), 3));
+        assert!(small_set.insert_bounded("d".to_string(), 3));
+        assert!(!small_set.contains(&"a".to_string()));
+        assert!(small_set.contains(&"b".to_string()));
+        assert!(small_set.contains(&"d".to_string()));
+        let set_json = serde_json::to_string(&small_set).unwrap();
+        let set_roundtrip: BoundedCursorSet<String> = serde_json::from_str(&set_json).unwrap();
+        assert_eq!(set_roundtrip.len(), 3);
+        assert!(set_roundtrip.contains(&"b".to_string()));
+        assert!(set_roundtrip.contains(&"d".to_string()));
+
+        let mut small_map = BoundedCursorMap::new();
+        small_map.insert_bounded("k0".to_string(), "v0".to_string(), 0);
+        assert!(small_map.is_empty());
+        small_map.insert_bounded("k1".to_string(), "v1".to_string(), 2);
+        small_map.insert_bounded("k2".to_string(), "v2".to_string(), 2);
+        small_map.insert_bounded("k1".to_string(), "v1b".to_string(), 2);
+        assert_eq!(
+            small_map.get(&"k1".to_string()).map(String::as_str),
+            Some("v1b")
+        );
+        small_map.insert_bounded("k3".to_string(), "v3".to_string(), 2);
+        assert!(!small_map.contains_key(&"k1".to_string()));
+        assert!(small_map.contains_key(&"k2".to_string()));
+        assert!(small_map.contains_key(&"k3".to_string()));
+        let map_json = serde_json::to_string(&small_map).unwrap();
+        let map_roundtrip: BoundedCursorMap<String, String> =
+            serde_json::from_str(&map_json).unwrap();
+        assert_eq!(map_roundtrip.len(), 2);
+        assert_eq!(
+            map_roundtrip.get(&"k3".to_string()).map(String::as_str),
+            Some("v3")
+        );
     }
 
     #[tokio::test]
@@ -11569,8 +11623,8 @@ export default definePipeline({
         );
 
         // 5. clear_pr_seen_state (single PR, legacy seen_shas-only, shared SHA across 2 PRs, distinct repo/sha)
-        let mut seen_shas = HashSet::new();
-        let mut seen_pr_keys = HashSet::new();
+        let mut seen_shas = BoundedCursorSet::new();
+        let mut seen_pr_keys = BoundedCursorSet::new();
         seen_shas.insert(("acme/r".to_string(), "sha1".to_string()));
         seen_pr_keys.insert((
             "acme/r".to_string(),
@@ -12776,6 +12830,654 @@ export default definePipeline({
                 .contains_key("pr-comments:acme/pr:42"),
             "non-cyclic truncated comment pagination must not cache ETag"
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_b4_poller_sort_fresh_now_ms_parallel_and_superseded_status() {
+        use axum::extract::Query;
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_bare_repo = |name: &str| -> (PathBuf, String) {
+            let repo_dir = dir.path().join(name);
+            let bare_dir = dir.path().join("acme").join(format!("{name}.git"));
+            std::fs::create_dir_all(dir.path().join("acme")).unwrap();
+            std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+            std::fs::write(
+                repo_dir.join(".sumex/pipeline.ts"),
+                if name == "sup" {
+                    r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ci",
+  steps: [step("slow", { cache_policy: "disabled", resources: { timeout_ms: 5000 }, command: ["sleep", "2"] })],
+});"#
+                } else {
+                    r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ci",
+  steps: [step("ok", { cache_policy: "disabled", resources: { timeout_ms: 5000 }, command: ["echo", "ok"] })],
+});"#
+                },
+            )
+            .unwrap();
+            let run = |dir_p: &Path, args: &[&str]| {
+                assert!(
+                    hermetic_git()
+                        .args(args)
+                        .current_dir(dir_p)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            run(&repo_dir, &["init", "-b", "main"]);
+            run(&repo_dir, &["config", "user.name", "Sumex Test"]);
+            run(&repo_dir, &["config", "user.email", "test@example.com"]);
+            run(&repo_dir, &["add", "."]);
+            run(&repo_dir, &["commit", "-m", "init"]);
+            let sha = String::from_utf8_lossy(
+                &hermetic_git()
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            run(
+                dir.path(),
+                &[
+                    "clone",
+                    "--bare",
+                    repo_dir.to_str().unwrap(),
+                    bare_dir.to_str().unwrap(),
+                ],
+            );
+            (bare_dir, sha)
+        };
+        let (_par_bare, par_sha) = make_bare_repo("par");
+        let (_fresh_bare, fresh_sha) = make_bare_repo("fresh");
+        let (_sup_bare, sup_sha) = make_bare_repo("sup");
+
+        // 1. Concurrent PRs + concurrent default-branch poll + sort query params.
+        let seen_query = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let sq = seen_query.clone();
+        let par_barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let par_all_hit = Arc::new(AtomicBool::new(false));
+        let pb_pr = par_barrier.clone();
+        let pb_br = par_barrier.clone();
+        let pah_pr = par_all_hit.clone();
+        let pah_br = par_all_hit.clone();
+        let par_sha_c = par_sha.clone();
+        let par_sha_br = par_sha.clone();
+
+        // 2. Concurrent repos in spawn_with_shutdown.
+        let repo_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let rb1 = repo_barrier.clone();
+        let rb2 = repo_barrier.clone();
+        let repo_both_hit = Arc::new(AtomicBool::new(false));
+        let rbh1 = repo_both_hit.clone();
+        let rbh2 = repo_both_hit.clone();
+
+        // 3. Fresh now_ms per PR (PR #1 delays 70ms; PR #2 backoff expires in 35ms).
+        let fresh_sha_c = fresh_sha.clone();
+        let fresh_pr_hits = Arc::new(AtomicUsize::new(0));
+        let fph = fresh_pr_hits.clone();
+        let fresh_started = Arc::new(AtomicUsize::new(0));
+        let fstarted = fresh_started.clone();
+
+        // 4. Superseded PR status delivery.
+        let sup_statuses = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let ss = sup_statuses.clone();
+        let sup_patches = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let sp = sup_patches.clone();
+        let sup_cancel_trigger = Arc::new(tokio::sync::Notify::new());
+        let sct = sup_cancel_trigger.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/par/pulls",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let sq = sq.clone();
+                    let sha = par_sha_c.clone();
+                    async move {
+                        *sq.lock().await = q;
+                        Json(serde_json::json!([
+                            {
+                                "number": 1,
+                                "title": "p1",
+                                "head": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/par" } },
+                                "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/par" } },
+                                "user": { "login": "fike" },
+                                "author_association": "OWNER"
+                            },
+                            {
+                                "number": 2,
+                                "title": "p2",
+                                "head": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/par" } },
+                                "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/par" } },
+                                "user": { "login": "fike" },
+                                "author_association": "OWNER"
+                            }
+                        ]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/par/check-runs",
+                post(move || {
+                    let pb = pb_pr.clone();
+                    let hit = pah_pr.clone();
+                    async move {
+                        if tokio::time::timeout(Duration::from_millis(800), pb.wait())
+                            .await
+                            .is_ok()
+                        {
+                            hit.store(true, Ordering::SeqCst);
+                        }
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": 10 })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/par/branches/main",
+                get(move || {
+                    let pb = pb_br.clone();
+                    let hit = pah_br.clone();
+                    let sha = par_sha_br.clone();
+                    async move {
+                        if tokio::time::timeout(Duration::from_millis(800), pb.wait())
+                            .await
+                            .is_ok()
+                        {
+                            hit.store(true, Ordering::SeqCst);
+                        }
+                        Json(serde_json::json!({ "commit": { "sha": sha } }))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/par/tags",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/par/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/par/check-runs/{id}",
+                axum::routing::patch(|| async { Json(serde_json::json!({})) }),
+            )
+            .route(
+                "/repos/acme/r1/pulls",
+                get(move || {
+                    let rb = rb1.clone();
+                    let hit = rbh1.clone();
+                    async move {
+                        if tokio::time::timeout(Duration::from_millis(800), rb.wait())
+                            .await
+                            .is_ok()
+                        {
+                            hit.store(true, Ordering::SeqCst);
+                        }
+                        Json(serde_json::json!([]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/r2/pulls",
+                get(move || {
+                    let rb = rb2.clone();
+                    let hit = rbh2.clone();
+                    async move {
+                        if tokio::time::timeout(Duration::from_millis(800), rb.wait())
+                            .await
+                            .is_ok()
+                        {
+                            hit.store(true, Ordering::SeqCst);
+                        }
+                        Json(serde_json::json!([]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/r1/branches/main",
+                get(|| async { (StatusCode::NOT_FOUND, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/r2/branches/main",
+                get(|| async { (StatusCode::NOT_FOUND, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/r1/tags",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/r2/tags",
+                get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/fresh/pulls",
+                get(move || {
+                    let sha = fresh_sha_c.clone();
+                    async move {
+                        Json(serde_json::json!([
+                            {
+                                "number": 1,
+                                "title": "f1",
+                                "head": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/fresh" } },
+                                "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/fresh" } },
+                                "user": { "login": "fike" },
+                                "author_association": "OWNER"
+                            },
+                            {
+                                "number": 2,
+                                "title": "f2",
+                                "head": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/fresh" } },
+                                "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/fresh" } },
+                                "user": { "login": "fike" },
+                                "author_association": "OWNER"
+                            }
+                        ]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/fresh/check-runs",
+                post(move || {
+                    let fph = fph.clone();
+                    let fstarted = fstarted.clone();
+                    async move {
+                        let idx = fstarted.fetch_add(1, Ordering::SeqCst);
+                        fph.fetch_add(1, Ordering::SeqCst);
+                        if idx == 0 {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({ "id": 20 + idx })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/fresh/check-runs/{id}",
+                axum::routing::patch(|| async { Json(serde_json::json!({})) }),
+            )
+            .route(
+                "/repos/acme/fresh/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/sup/check-runs",
+                post(move || {
+                    let sct = sct.clone();
+                    async move {
+                        sct.notify_one();
+                        (StatusCode::CREATED, Json(serde_json::json!({ "id": 99 })))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/sup/check-runs/{id}",
+                axum::routing::patch(move |Json(body): Json<serde_json::Value>| {
+                    let sp = sp.clone();
+                    async move {
+                        sp.lock().await.push(body);
+                        Json(serde_json::json!({}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/sup/statuses/{sha}",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let ss = ss.clone();
+                    async move {
+                        ss.lock().await.push(body);
+                        (StatusCode::CREATED, Json(serde_json::json!({})))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let mk_poller_raw = |repos: Vec<String>| {
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos,
+                    token: None,
+                    app_auth: None,
+                    poll_interval_secs: 60,
+                    api_base_url: base_url.clone(),
+                    git_clone_base_url: format!("file://{}", dir.path().display()),
+                    mirrors_dir: dir.path().join("mirrors"),
+                    state_path: None,
+                    seed_initial_refs: true,
+                    dry_run_status: false,
+                },
+                engine.clone(),
+            )
+            .with_supersede_watch_interval(None)
+        };
+        let mk_poller = |repos: Vec<String>| Arc::new(mk_poller_raw(repos));
+
+        // Verify query params + parallel PRs + parallel default-branch poll.
+        let par_poller = mk_poller(vec!["acme/par".into()]);
+        par_poller.poll_repo("acme/par").await.unwrap();
+        let q = seen_query.lock().await.clone();
+        assert_eq!(q.get("state").map(String::as_str), Some("open"));
+        assert_eq!(q.get("sort").map(String::as_str), Some("updated"));
+        assert_eq!(q.get("direction").map(String::as_str), Some("desc"));
+        assert_eq!(q.get("per_page").map(String::as_str), Some("100"));
+        assert!(
+            par_all_hit.load(Ordering::SeqCst),
+            "both PRs and default-branch poll must reach barrier concurrently"
+        );
+        assert_eq!(
+            par_poller.telemetry.read().await.evaluated_prs.len(),
+            2,
+            "both PRs and default-branch poll must proceed concurrently"
+        );
+
+        // Verify spawn_with_shutdown polls multiple repos concurrently.
+        let multi_poller = mk_poller(vec!["acme/r1".into(), "acme/r2".into()]);
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let loop_h = multi_poller.spawn_with_shutdown(Some(sd_rx)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !repo_both_hit.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("spawn_with_shutdown must poll repos concurrently");
+        let _ = sd_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_h).await;
+
+        // Verify fresh now_ms per PR with max_concurrent_pr_polls = 1.
+        let fresh_poller =
+            Arc::new(mk_poller_raw(vec!["acme/fresh".into()]).with_max_concurrent_pr_polls(1));
+        fresh_poller.pr_failures.write().await.insert(
+            ("acme/fresh".into(), 2, fresh_sha.clone()),
+            PrFailureBackoff {
+                attempts: 1,
+                next_retry_ms: unix_now_ms().saturating_add(40),
+            },
+        );
+        fresh_poller
+            .poll_open_prs("acme/fresh", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh_poller.telemetry.read().await.evaluated_prs.len(),
+            2,
+            "PR #2 backoff must be checked against fresh now_ms after PR #1 completes"
+        );
+        let _ = fresh_pr_hits.load(Ordering::SeqCst);
+
+        // Verify superseded PR cancellation posts terminal "Sumex CI" Commit Status.
+        let sup_poller = mk_poller(vec!["acme/sup".into()]);
+        let sup_pr = GhPullRequest {
+            number: 7,
+            title: "sup".into(),
+            head: GhPrHead {
+                sha: sup_sha.clone(),
+                git_ref: "main".into(),
+                repo: Some(GhRepoRef {
+                    full_name: "acme/sup".into(),
+                }),
+            },
+            base: Some(GhPrBase {
+                sha: sup_sha.clone(),
+                git_ref: "main".into(),
+                repo: Some(GhRepoRef {
+                    full_name: "acme/sup".into(),
+                }),
+            }),
+            user: None,
+            author_association: Some("OWNER".into()),
+        };
+        let sp_task = {
+            let p = sup_poller.clone();
+            tokio::spawn(async move { p.process_pr("acme/sup", &sup_pr, 1).await })
+        };
+        sup_cancel_trigger.notified().await;
+        assert!(sup_poller.cancel_superseded_pr_run("acme/sup", 7, "new-sha"));
+        let sup_err = sp_task.await.unwrap().unwrap_err();
+        assert!(crate::engine::is_run_cancelled_error(&sup_err));
+        assert!(
+            sup_patches
+                .lock()
+                .await
+                .iter()
+                .any(|b| b["conclusion"] == "cancelled")
+        );
+        assert!(sup_statuses.lock().await.iter().any(|b| {
+            b["context"] == "Sumex CI"
+                && b["state"] == "error"
+                && b["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("Superseded"))
+        }));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_b4_supersede_watcher_refreshes_401_and_honors_rate_limit() {
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success());
+        let pem_bytes = key_out.stdout;
+
+        let tok_a = format!("ghs_{}", "a".repeat(32));
+        let tok_b = format!("ghs_{}", "b".repeat(32));
+        let tok_a_srv = tok_a.clone();
+        let tok_b_srv = tok_b.clone();
+        let tok_calls = Arc::new(AtomicUsize::new(0));
+        let tc = tok_calls.clone();
+        let pr7_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let p7a = pr7_auths.clone();
+        let pr8_calls = Arc::new(AtomicUsize::new(0));
+        let p8c = pr8_calls.clone();
+        let pr9_calls = Arc::new(AtomicUsize::new(0));
+        let p9c = pr9_calls.clone();
+
+        let app = Router::new()
+            .route(
+                "/app/installations",
+                get(|| async {
+                    Json(serde_json::json!([{
+                        "id": 101,
+                        "account": { "login": "acme" }
+                    }]))
+                }),
+            )
+            .route(
+                "/app/installations/101/access_tokens",
+                post(move || {
+                    let tc = tc.clone();
+                    let a = tok_a_srv.clone();
+                    let b = tok_b_srv.clone();
+                    async move {
+                        let n = tc.fetch_add(1, Ordering::SeqCst);
+                        let tok = if n == 0 { a } else { b };
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "token": tok,
+                                "expires_at": "2099-01-01T00:00:00Z"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/w/pulls/7",
+                get(move |headers: HeaderMap| {
+                    let p7a = p7a.clone();
+                    let tok_b_chk = tok_b.clone();
+                    async move {
+                        let auth = headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        p7a.lock().await.push(auth.clone());
+                        if auth == format!("Bearer {tok_b_chk}") {
+                            Json(serde_json::json!({
+                                "state": "open",
+                                "head": { "sha": "new_sha_2" }
+                            }))
+                            .into_response()
+                        } else {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/w/pulls/8",
+                get(move || {
+                    let p8c = p8c.clone();
+                    async move {
+                        p8c.fetch_add(1, Ordering::SeqCst);
+                        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+                        resp.headers_mut()
+                            .insert("retry-after", "10".parse().unwrap());
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/w/pulls/9",
+                get(move || {
+                    let p9c = p9c.clone();
+                    async move {
+                        p9c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "message": "You have exceeded a secondary rate limit."
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/w".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "777".into(),
+                    private_key_pem: pem_bytes,
+                    installation_id: Some(101),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // 1. Seed stale token A; watcher hits 401, refreshes to token B, detects new SHA, and cancels.
+        let initial_tok = poller.resolve_auth_token("acme/w").await.unwrap();
+        assert_eq!(initial_tok.as_deref(), Some(tok_a.as_str()));
+        let (tx7, rx7) = tokio::sync::watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            poller.watch_pr_supersede(
+                "acme/w",
+                7,
+                "old_sha_1",
+                initial_tok.clone(),
+                tx7,
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("watcher must refresh token on 401 and detect head change");
+        assert!(*rx7.borrow());
+        assert_eq!(tok_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(pr7_auths.lock().await.len(), 2);
+
+        // 2. 429 Retry-After activates backoff and suppresses subsequent watcher ticks.
+        let (tx8, _rx8) = tokio::sync::watch::channel(false);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(130),
+            poller.watch_pr_supersede("acme/w", 8, "sha_8", None, tx8, Duration::from_millis(20)),
+        )
+        .await;
+        assert!(poller.rate_limit_remaining_ms().await > 0);
+        assert_eq!(pr8_calls.load(Ordering::SeqCst), 1);
+
+        // 3. 403 secondary rate limit body activates backoff and suppresses subsequent watcher ticks.
+        *poller.rate_limit_until_ms.write().await = 0;
+        let (tx9, _rx9) = tokio::sync::watch::channel(false);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(130),
+            poller.watch_pr_supersede("acme/w", 9, "sha_9", None, tx9, Duration::from_millis(20)),
+        )
+        .await;
+        assert!(poller.rate_limit_remaining_ms().await > 0);
+        assert_eq!(pr9_calls.load(Ordering::SeqCst), 1);
+
         srv.abort();
     }
 }
