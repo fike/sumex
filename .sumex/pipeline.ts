@@ -578,7 +578,7 @@ export default definePipeline({
         "deploy/scripts/test-install.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("verify-cross-build", {
       command: ["./deploy/scripts/test-cross-build.sh"],

@@ -127,7 +127,8 @@ spec:
                 ln -s "${CACHE_CARGO}/advisory-db" "${CARGO_HOME}/advisory-db"
                 mkdir -p "${CARGO_HOME}/advisory-dbs"
                 rm -rf "${CARGO_HOME}/advisory-dbs/advisory-db-3157b0e258782691"
-                ln -s "${CACHE_CARGO}/advisory-db" "${CARGO_HOME}/advisory-dbs/advisory-db-3157b0e258782691"
+                cp -R "${CACHE_CARGO}/advisory-db" "${CARGO_HOME}/advisory-dbs/advisory-db-3157b0e258782691"
+                chmod -R u+w "${CARGO_HOME}/advisory-dbs/advisory-db-3157b0e258782691"
               fi
               if [ "${SUMEX_CARGO_OFFLINE}" = "true" ]; then
                 if [ -f "${CACHE_CARGO}/config.toml" ]; then
