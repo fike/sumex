@@ -11,6 +11,10 @@ export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 FORWARD_ARGS=()
 HAS_EXPLICIT_TEST_TOOL=0
+EFFECTIVE_JOBS="1"
+if [[ "${CARGO_MUTANTS_JOBS:-}" =~ ^[0-9]+$ && "${CARGO_MUTANTS_JOBS}" -gt 0 ]]; then
+  EFFECTIVE_JOBS="${CARGO_MUTANTS_JOBS}"
+fi
 
 require_arg() {
   if [[ "$2" -lt 2 ]]; then
@@ -24,9 +28,13 @@ clamp_jobs_arg() {
   if [[ -n "${CARGO_TARGET_DIR:-}" && "$ALLOW_SHARED_TARGET_JOBS" != "1" && "$raw" =~ ^[0-9]+$ && "$raw" -gt 1 ]]; then
     echo "[mutants] clamping jobs (${raw} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
     CLAMPED_JOBS="1"
+    EFFECTIVE_JOBS="1"
     return
   fi
   CLAMPED_JOBS="$raw"
+  if [[ "$CLAMPED_JOBS" =~ ^[0-9]+$ && "$CLAMPED_JOBS" -gt 0 ]]; then
+    EFFECTIVE_JOBS="$CLAMPED_JOBS"
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -76,7 +84,20 @@ done
 if [[ -n "${CARGO_TARGET_DIR:-}" && "$ALLOW_SHARED_TARGET_JOBS" != "1" && "${CARGO_MUTANTS_JOBS:-}" =~ ^[0-9]+$ && "${CARGO_MUTANTS_JOBS}" -gt 1 ]]; then
   echo "[mutants] clamping jobs (${CARGO_MUTANTS_JOBS} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
   export CARGO_MUTANTS_JOBS=1
+  EFFECTIVE_JOBS="1"
 fi
+
+detect_cpus() {
+  if [[ -n "${SUMEX_MUTANTS_CPUS:-}" && "${SUMEX_MUTANTS_CPUS}" =~ ^[0-9]+$ && "${SUMEX_MUTANTS_CPUS}" -gt 0 ]]; then
+    echo "${SUMEX_MUTANTS_CPUS}"
+  elif command -v nproc >/dev/null 2>&1; then
+    nproc
+  elif command -v sysctl >/dev/null 2>&1; then
+    sysctl -n hw.ncpu 2>/dev/null || echo 4
+  else
+    echo 4
+  fi
+}
 
 case "$TEST_TOOL" in
   auto|cargo|nextest)
@@ -150,11 +171,20 @@ if [[ "$USE_LLD" != "0" && "$(uname -s)" == "Linux" ]]; then
   fi
 fi
 
+if [[ -z "${CARGO_BUILD_JOBS:-}" && "$EFFECTIVE_JOBS" =~ ^[0-9]+$ && "$EFFECTIVE_JOBS" -gt 1 ]]; then
+  HOST_CPUS="$(detect_cpus)"
+  BUILD_JOBS_BUDGET=$(( HOST_CPUS / EFFECTIVE_JOBS ))
+  if (( BUILD_JOBS_BUDGET < 1 )); then
+    BUILD_JOBS_BUDGET=1
+  fi
+  export CARGO_BUILD_JOBS="$BUILD_JOBS_BUDGET"
+fi
+
 CMD_ARGS=()
 if [[ "$HAS_EXPLICIT_TEST_TOOL" -eq 0 ]]; then
   CMD_ARGS+=(--test-tool "$EFFECTIVE_TOOL")
 fi
 CMD_ARGS+=("${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}")
 
-echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG}"
+echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}"
 exec cargo mutants "${CMD_ARGS[@]}"
