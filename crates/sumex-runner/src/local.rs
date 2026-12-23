@@ -257,6 +257,10 @@ impl SandboxRunner for EnvLocalRunner {
         }
         Ok(out)
     }
+
+    fn release_cargo_target_slot(&self, slot_dir: &Path) -> bool {
+        super::cargo_seed::evict_seed_overlay_for_slot(&self.seed_overlays, slot_dir)
+    }
 }
 
 /// Rootless Copy-on-Write OverlayFS runner (`fuse-overlayfs` with filtered-copy fallback)
@@ -442,6 +446,10 @@ impl SandboxRunner for EnvOverlayRunner {
         }
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
         Ok(out)
+    }
+
+    fn release_cargo_target_slot(&self, slot_dir: &Path) -> bool {
+        super::cargo_seed::evict_seed_overlay_for_slot(&self.seed_overlays, slot_dir)
     }
 }
 

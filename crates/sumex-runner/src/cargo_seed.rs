@@ -13,6 +13,8 @@ use tracing::warn;
 pub const SEEDED_MARKER_FILENAME: &str = ".sumex-seeded";
 const OVERLAY_SUBDIR: &str = ".overlay";
 const MAX_SEED_SYMLINK_DEPTH: usize = 64;
+const SEED_GENERATIONS_DIR: &str = ".generations";
+const RETAINED_SEED_GENERATIONS: usize = 3;
 
 /// Strategy for staging a read-only base `CARGO_TARGET_DIR` seed into an ephemeral worker slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,6 +158,35 @@ fn should_skip_seed_entry(name: &std::ffi::OsStr) -> bool {
     name == "incremental" || name == ".cargo-lock" || name == SEEDED_MARKER_FILENAME
 }
 
+fn validate_seed_symlink_confined(root: &Path, link_path: &Path) -> std::io::Result<PathBuf> {
+    let raw_target = std::fs::read_link(link_path)?;
+    if raw_target.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "absolute seed symlink not permitted: {}",
+                link_path.display()
+            ),
+        ));
+    }
+    let canon_target = std::fs::canonicalize(link_path).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("seed symlink target unresolvable: {}", link_path.display()),
+        )
+    })?;
+    if !canon_target.starts_with(root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "seed symlink escapes seed directory: {}",
+                link_path.display()
+            ),
+        ));
+    }
+    Ok(raw_target)
+}
+
 fn scan_seed_tree_confined(
     root: &Path,
     dir: &Path,
@@ -178,18 +209,7 @@ fn scan_seed_tree_confined(
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
-            let canon_target = std::fs::canonicalize(&path).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("seed symlink target unresolvable: {}", path.display()),
-                )
-            })?;
-            if !canon_target.starts_with(root) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("seed symlink escapes seed directory: {}", path.display()),
-                ));
-            }
+            validate_seed_symlink_confined(root, &path)?;
             continue;
         }
         if meta.is_dir() {
@@ -269,17 +289,7 @@ fn copy_seed_tree(
         let dst_path = dst_dir.join(&name);
         let meta = std::fs::symlink_metadata(&src_path)?;
         if meta.file_type().is_symlink() {
-            let canon_target = std::fs::canonicalize(&src_path)?;
-            if !canon_target.starts_with(canon_root) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "seed symlink escapes seed directory: {}",
-                        src_path.display()
-                    ),
-                ));
-            }
-            let raw_target = std::fs::read_link(&src_path)?;
+            let raw_target = validate_seed_symlink_confined(canon_root, &src_path)?;
             if std::fs::symlink_metadata(&dst_path).is_ok() {
                 let _ = std::fs::remove_file(&dst_path);
             }
@@ -305,6 +315,35 @@ fn copy_seed_tree(
     Ok(())
 }
 
+fn normalize_slot_key(slot_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(slot_dir).unwrap_or_else(|_| slot_dir.to_path_buf())
+}
+
+fn evict_seed_overlay_with(
+    active_overlays: &Mutex<HashMap<PathBuf, OverlayMount>>,
+    slot_dir: &Path,
+    mut unmount_fn: impl FnMut(&mut OverlayMount) -> bool,
+) -> bool {
+    let slot_key = normalize_slot_key(slot_dir);
+    let removed = {
+        let mut guard = active_overlays
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&slot_key).or_else(|| guard.remove(slot_dir))
+    };
+    match removed {
+        Some(mut mount) => unmount_fn(&mut mount),
+        None => true,
+    }
+}
+
+pub(super) fn evict_seed_overlay_for_slot(
+    active_overlays: &Mutex<HashMap<PathBuf, OverlayMount>>,
+    slot_dir: &Path,
+) -> bool {
+    evict_seed_overlay_with(active_overlays, slot_dir, OverlayMount::unmount)
+}
+
 /// Stages a read-only base `CARGO_TARGET_DIR` seed into `slot_dir`, returning the effective target directory.
 pub(super) fn stage_seed_into_slot(
     slot_dir: &Path,
@@ -313,11 +352,12 @@ pub(super) fn stage_seed_into_slot(
     active_overlays: &Mutex<HashMap<PathBuf, OverlayMount>>,
 ) -> (PathBuf, CargoTargetSeedReport) {
     let t0 = Instant::now();
+    let slot_key = normalize_slot_key(slot_dir);
     {
         let guard = active_overlays
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.get(slot_dir) {
+        if let Some(existing) = guard.get(&slot_key) {
             return (
                 existing.merged_dir.clone(),
                 CargoTargetSeedReport {
@@ -394,7 +434,7 @@ pub(super) fn stage_seed_into_slot(
                 let mut guard = active_overlays
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.insert(slot_dir.to_path_buf(), mount);
+                guard.insert(slot_key.clone(), mount);
                 return (
                     merged,
                     CargoTargetSeedReport {
@@ -475,7 +515,57 @@ pub(super) fn stage_seed_into_slot(
     )
 }
 
-/// Trusted helper that atomically snapshots `src_target_dir` into `<seed_root>/<repo_scope>/<toolchain_fingerprint>`.
+#[cfg(unix)]
+fn ensure_tree_owner_writable(dir: &Path) {
+    let _ = ensure_owner_writable(dir, true);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            ensure_tree_owner_writable(&path);
+        } else if meta.is_file() {
+            let _ = ensure_owner_writable(&path, false);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn prune_old_seed_generations(gens_dir: &Path, toolchain_fingerprint: &str, keep_name: &str) {
+    let prefix = format!("{toolchain_fingerprint}-");
+    let Ok(entries) = std::fs::read_dir(gens_dir) else {
+        return;
+    };
+    let mut gens: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if !ft.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_str()?.to_string();
+            name.starts_with(&prefix).then_some(name)
+        })
+        .collect();
+    gens.sort();
+    let to_remove = gens.len().saturating_sub(RETAINED_SEED_GENERATIONS);
+    for name in gens.into_iter().filter(|n| n != keep_name).take(to_remove) {
+        let old_dir = gens_dir.join(name);
+        ensure_tree_owner_writable(&old_dir);
+        let _ = std::fs::remove_dir_all(&old_dir);
+    }
+}
+
+/// Trusted helper that atomically snapshots `src_target_dir` into an immutable generation under
+/// `<seed_root>/<repo_scope>/.generations/` and swaps `<seed_root>/<repo_scope>/<toolchain_fingerprint>`
+/// via an atomic relative symlink while retaining recent generations for live OverlayFS mounts.
 pub fn publish_cargo_target_seed(
     src_target_dir: &Path,
     seed_root: &Path,
@@ -506,33 +596,93 @@ pub fn publish_cargo_target_seed(
     let repo_scope = derive_repo_scope_for_id(repo_id.trim());
     let repo_dir = seed_root.join(&repo_scope);
     std::fs::create_dir_all(&repo_dir)?;
-    let staging_dir = tempfile::Builder::new()
-        .prefix(".staging-")
-        .tempdir_in(&repo_dir)?;
-    copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0)?;
 
-    let final_dir = repo_dir.join(toolchain_fingerprint);
-    let backup_dir = repo_dir.join(format!(
-        ".old-{}-{}",
-        toolchain_fingerprint,
-        ulid::Ulid::generate()
-    ));
-    let staged_path = staging_dir.keep();
-    let had_existing = std::fs::symlink_metadata(&final_dir).is_ok();
-    if had_existing {
-        std::fs::rename(&final_dir, &backup_dir)?;
-    }
-    if let Err(err) = std::fs::rename(&staged_path, &final_dir) {
-        if had_existing {
-            let _ = std::fs::rename(&backup_dir, &final_dir);
+    #[cfg(unix)]
+    {
+        let gens_dir = repo_dir.join(SEED_GENERATIONS_DIR);
+        std::fs::create_dir_all(&gens_dir)?;
+        let staging_dir = tempfile::Builder::new()
+            .prefix(".staging-")
+            .tempdir_in(&gens_dir)?;
+        copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0)?;
+
+        let gen_name = format!("{toolchain_fingerprint}-{}", ulid::Ulid::generate());
+        let gen_dir = gens_dir.join(&gen_name);
+        let staged_path = staging_dir.keep();
+        if let Err(err) = std::fs::rename(&staged_path, &gen_dir) {
+            let _ = std::fs::remove_dir_all(&staged_path);
+            return Err(err);
         }
-        let _ = std::fs::remove_dir_all(&staged_path);
-        return Err(err);
+
+        let tmp_link = repo_dir.join(format!(
+            ".link-{toolchain_fingerprint}-{}",
+            ulid::Ulid::generate()
+        ));
+        let rel_target = Path::new(SEED_GENERATIONS_DIR).join(&gen_name);
+        if let Err(err) = std::os::unix::fs::symlink(&rel_target, &tmp_link) {
+            ensure_tree_owner_writable(&gen_dir);
+            let _ = std::fs::remove_dir_all(&gen_dir);
+            return Err(err);
+        }
+
+        let final_link = repo_dir.join(toolchain_fingerprint);
+        let legacy_backup =
+            if std::fs::symlink_metadata(&final_link).is_ok_and(|m| m.file_type().is_dir()) {
+                let backup_name = format!(
+                    "{toolchain_fingerprint}-00000000000000000000000000-legacy-{}",
+                    ulid::Ulid::generate()
+                );
+                let backup_path = gens_dir.join(backup_name);
+                std::fs::rename(&final_link, &backup_path)?;
+                Some(backup_path)
+            } else {
+                None
+            };
+
+        if let Err(err) = std::fs::rename(&tmp_link, &final_link) {
+            if let Some(backup_path) = legacy_backup {
+                let _ = std::fs::rename(&backup_path, &final_link);
+            }
+            let _ = std::fs::remove_file(&tmp_link);
+            ensure_tree_owner_writable(&gen_dir);
+            let _ = std::fs::remove_dir_all(&gen_dir);
+            return Err(err);
+        }
+
+        prune_old_seed_generations(&gens_dir, toolchain_fingerprint, &gen_name);
+        Ok(final_link)
     }
-    if had_existing {
-        let _ = std::fs::remove_dir_all(&backup_dir);
+
+    #[cfg(not(unix))]
+    {
+        let staging_dir = tempfile::Builder::new()
+            .prefix(".staging-")
+            .tempdir_in(&repo_dir)?;
+        copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0)?;
+
+        let final_dir = repo_dir.join(toolchain_fingerprint);
+        let backup_dir = repo_dir.join(format!(
+            ".old-{}-{}",
+            toolchain_fingerprint,
+            ulid::Ulid::generate()
+        ));
+        let staged_path = staging_dir.keep();
+        let had_existing = std::fs::symlink_metadata(&final_dir).is_ok();
+        if had_existing {
+            std::fs::rename(&final_dir, &backup_dir)?;
+        }
+        if let Err(err) = std::fs::rename(&staged_path, &final_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, &final_dir);
+            }
+            let _ = std::fs::remove_dir_all(&staged_path);
+            return Err(err);
+        }
+        if had_existing {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+        Ok(final_dir)
     }
-    Ok(final_dir)
 }
 
 #[cfg(test)]
@@ -1311,5 +1461,235 @@ mod tests {
             .unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.compile_cache_seed_outcome.as_deref(), Some("hit_copy"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ops_c2_rejects_absolute_symlinks_versions_generations_and_evicts_overlays() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("abs-src");
+        let seed_root = tmp.path().join("seeds");
+        std::fs::create_dir_all(src.join("debug/deps")).unwrap();
+        let target_file = src.join("debug/deps/real.rlib");
+        std::fs::write(&target_file, b"v1").unwrap();
+
+        let fp = compute_rustc_toolchain_fingerprint("rustc 1.98.0-ops-c2");
+        let repo_id = "fike/ops-c2";
+        let repo_scope = derive_repo_scope_for_id(repo_id);
+
+        // 1. Absolute symlink inside source (even targeting inside src) must be rejected by publish & scan.
+        let abs_link = src.join("debug/deps/abs.rlib");
+        std::os::unix::fs::symlink(&target_file, &abs_link).unwrap();
+        let pub_err = publish_cargo_target_seed(&src, &seed_root, repo_id, &fp).unwrap_err();
+        assert_eq!(pub_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(pub_err.to_string().contains("absolute seed symlink"));
+        std::fs::remove_file(&abs_link).unwrap();
+
+        // 2. Legacy real directory migrates into .generations/ and stays intact until retention cap.
+        let repo_dir = seed_root.join(&repo_scope);
+        let legacy_dir = repo_dir.join(&fp);
+        std::fs::create_dir_all(legacy_dir.join("debug/deps")).unwrap();
+        std::fs::write(legacy_dir.join("debug/deps/real.rlib"), b"legacy-v0").unwrap();
+        std::fs::write(legacy_dir.join("debug/deps/legacy_only.rlib"), b"keep-me").unwrap();
+
+        let pub1 = publish_cargo_target_seed(&src, &seed_root, repo_id, &fp).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&pub1)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let link1 = std::fs::read_link(&pub1).unwrap();
+        assert!(!link1.is_absolute(), "seed symlink must be relative");
+        assert!(link1.starts_with(SEED_GENERATIONS_DIR));
+        assert_eq!(
+            std::fs::read(pub1.join("debug/deps/real.rlib")).unwrap(),
+            b"v1"
+        );
+        let gens_dir = repo_dir.join(SEED_GENERATIONS_DIR);
+        let list_gens = || {
+            let mut v: Vec<String> = std::fs::read_dir(&gens_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let gens_after_v1 = list_gens();
+        assert_eq!(gens_after_v1.len(), 2, "legacy + gen1 retained");
+        let legacy_gen = gens_dir.join(gens_after_v1.first().unwrap());
+        assert!(legacy_gen.join("debug/deps/legacy_only.rlib").exists());
+        // Mark legacy generation read-only so pruning must restore owner write bits.
+        std::fs::set_permissions(
+            legacy_gen.join("debug/deps/legacy_only.rlib"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            legacy_gen.join("debug/deps"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        std::fs::set_permissions(&legacy_gen, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Publish v2 (total 3: legacy, gen1, gen2) -> legacy still kept.
+        std::fs::write(&target_file, b"v2").unwrap();
+        publish_cargo_target_seed(&src, &seed_root, repo_id, &fp).unwrap();
+        let gens_after_v2 = list_gens();
+        assert_eq!(gens_after_v2.len(), 3);
+        let gen1_dir = gens_dir.join(gens_after_v2.get(1).unwrap());
+        assert!(legacy_gen.exists());
+        assert_eq!(
+            std::fs::read(gen1_dir.join("debug/deps/real.rlib")).unwrap(),
+            b"v1"
+        );
+
+        // Publish v3 (total 4 -> prunes oldest read-only legacy generation, retains gen1..gen3).
+        std::fs::write(&target_file, b"v3").unwrap();
+        let pub3 = publish_cargo_target_seed(&src, &seed_root, repo_id, &fp).unwrap();
+        let gens_after_v3 = list_gens();
+        assert_eq!(gens_after_v3.len(), RETAINED_SEED_GENERATIONS);
+        assert!(!legacy_gen.exists(), "oldest legacy gen must be pruned");
+        assert!(
+            gen1_dir.exists(),
+            "gen1 must remain retained for live mounts"
+        );
+        assert_eq!(
+            std::fs::read(pub3.join("debug/deps/real.rlib")).unwrap(),
+            b"v3"
+        );
+
+        // 3. Absolute symlink injected directly into an existing seed dir is rejected in CopyOnly & OverlayOnly.
+        let injected_abs = pub3.join("debug/deps/injected_abs.rlib");
+        std::os::unix::fs::symlink(pub3.join("debug/deps/real.rlib"), &injected_abs).unwrap();
+        let overlays = Mutex::new(HashMap::new());
+        for mode in [
+            CargoTargetSeedMode::CopyOnly,
+            CargoTargetSeedMode::OverlayOnly,
+        ] {
+            let cfg = CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: fp.clone(),
+            };
+            let (_, rep) = stage_seed_into_slot(
+                &tmp.path().join(format!("slot-{mode:?}")),
+                &cfg,
+                &repo_scope,
+                &overlays,
+            );
+            assert_eq!(rep.outcome, CargoTargetSeedOutcome::Error);
+        }
+        std::fs::remove_file(&injected_abs).unwrap();
+
+        // 4. hydrate-cargo-target-seed.sh mirrors generations + absolute symlink rejection when present.
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/scripts/hydrate-cargo-target-seed.sh");
+        if script.exists() {
+            let sh_repo = "fike/ops-c2-script";
+            let sh_scope = derive_repo_scope_for_id(sh_repo);
+            let rustc_text = "rustc 1.98.0-ops-c2-script\nhost: x86_64-unknown-linux-gnu\n";
+            let sh_fp = compute_rustc_toolchain_fingerprint(rustc_text);
+            let sh_target = seed_root.join(&sh_scope).join(&sh_fp);
+            let sh_gens = seed_root.join(&sh_scope).join(SEED_GENERATIONS_DIR);
+
+            // Seed 4 consecutive versions via script and verify relative symlink + retention == 3.
+            for ver in ["sv1", "sv2", "sv3", "sv4"] {
+                std::fs::write(&target_file, ver.as_bytes()).unwrap();
+                let out = Command::new(&script)
+                    .args([
+                        "--repo",
+                        sh_repo,
+                        "--src",
+                        src.to_str().unwrap(),
+                        "--seed-root",
+                        seed_root.to_str().unwrap(),
+                        "--rustc-version-text",
+                        rustc_text,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert!(
+                std::fs::symlink_metadata(&sh_target)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!std::fs::read_link(&sh_target).unwrap().is_absolute());
+            assert_eq!(
+                std::fs::read(sh_target.join("debug/deps/real.rlib")).unwrap(),
+                b"sv4"
+            );
+            let sh_gen_count = std::fs::read_dir(&sh_gens)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .count();
+            assert_eq!(sh_gen_count, RETAINED_SEED_GENERATIONS);
+
+            // Absolute symlink inside --src must be rejected by hydrate script.
+            std::os::unix::fs::symlink(&target_file, src.join("debug/deps/abs_sh.rlib")).unwrap();
+            let bad = Command::new(&script)
+                .args([
+                    "--repo",
+                    "fike/ops-c2-script-bad",
+                    "--src",
+                    src.to_str().unwrap(),
+                    "--seed-root",
+                    seed_root.to_str().unwrap(),
+                    "--rustc-version-text",
+                    rustc_text,
+                ])
+                .output()
+                .unwrap();
+            assert!(!bad.status.success());
+            assert!(String::from_utf8_lossy(&bad.stderr).contains("absolute symlink"));
+            std::fs::remove_file(src.join("debug/deps/abs_sh.rlib")).unwrap();
+            set_tree_writable(&seed_root, true);
+        }
+
+        // 5. Overlay eviction helpers handle absent, direct, canonicalized-symlink, and failed-unmount cases.
+        let slot_a = tmp.path().join("slot-a");
+        std::fs::create_dir_all(&slot_a).unwrap();
+        let slot_a_alias = tmp.path().join("slot-a-alias");
+        std::os::unix::fs::symlink(&slot_a, &slot_a_alias).unwrap();
+
+        let map: Mutex<HashMap<PathBuf, OverlayMount>> = Mutex::new(HashMap::new());
+        assert!(evict_seed_overlay_for_slot(&map, &slot_a));
+
+        let m_ok = OverlayMount::copy_fallback(&src).unwrap();
+        map.lock()
+            .unwrap()
+            .insert(normalize_slot_key(&slot_a), m_ok);
+        let mut called = 0usize;
+        assert!(evict_seed_overlay_with(&map, &slot_a_alias, |m| {
+            called += 1;
+            m.unmount()
+        }));
+        assert_eq!(called, 1);
+        assert!(map.lock().unwrap().is_empty());
+
+        let m_fail = OverlayMount::copy_fallback(&src).unwrap();
+        map.lock().unwrap().insert(slot_a.clone(), m_fail);
+        assert!(!evict_seed_overlay_with(&map, &slot_a, |_| false));
+        assert!(map.lock().unwrap().is_empty());
+
+        // Runner trait default & Env*Runner overrides return true when no overlay is mounted.
+        assert!(LocalIsolatedRunner.release_cargo_target_slot(&slot_a));
+        let env_local = LocalIsolatedRunner::with_extra_env(BTreeMap::new());
+        let env_ovl = crate::OverlayIsolatedRunner::with_extra_env(BTreeMap::new());
+        assert!(env_local.release_cargo_target_slot(&slot_a));
+        assert!(env_ovl.release_cargo_target_slot(&slot_a));
     }
 }

@@ -122,6 +122,28 @@ impl Drop for CargoTargetSlotGuard {
     }
 }
 
+const MAX_LOCK_INODE_RETRIES: usize = 8;
+
+/// Returns `true` when `file` still refers to the same filesystem entry (`dev`, `ino`) as `path`.
+pub fn file_matches_path_inode(file: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(file_meta) = file.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        file_meta.dev() == path_meta.dev() && file_meta.ino() == path_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.exists()
+    }
+}
+
 impl CargoTargetSlotAllocator {
     pub(super) fn acquire(
         &self,
@@ -146,28 +168,58 @@ impl CargoTargetSlotAllocator {
             }
 
             let lock_path = scope_dir.join(format!(".slot-{slot_id}.lock"));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)?;
+            let mut lock_file = None;
+            let mut slot_busy = false;
+            for attempt in 0..MAX_LOCK_INODE_RETRIES {
+                let file = match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lock_path)
+                {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir_all(&scope_dir)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
 
-            let lock_file = match file.try_lock() {
-                Ok(()) => Some(file),
-                Err(TryLockError::WouldBlock) => {
-                    slot_id += 1;
-                    continue;
+                match file.try_lock() {
+                    Ok(()) => {
+                        if file_matches_path_inode(&file, &lock_path) {
+                            lock_file = Some(file);
+                            break;
+                        }
+                        let _ = file.unlock();
+                        if attempt + 1 == MAX_LOCK_INODE_RETRIES {
+                            slot_busy = true;
+                        }
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        slot_busy = true;
+                        break;
+                    }
+                    Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        break;
+                    }
+                    Err(TryLockError::Error(e)) => return Err(e),
                 }
-                Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => None,
-                Err(TryLockError::Error(e)) => return Err(e),
-            };
+            }
+            if slot_busy {
+                slot_id += 1;
+                continue;
+            }
 
             let mut active = self
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !active.insert((canon_scope.clone(), slot_id)) {
+                if let Some(ref f) = lock_file {
+                    let _ = f.unlock();
+                }
                 slot_id += 1;
                 continue;
             }
@@ -276,4 +328,57 @@ pub(super) fn scope_extra_env_for_repo(
     }
 
     Ok((scoped, cargo_guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_matches_path_inode_detects_unlink_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".slot-0.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        assert!(file_matches_path_inode(&file, &lock_path));
+
+        std::fs::remove_file(&lock_path).unwrap();
+        assert!(!file_matches_path_inode(&file, &lock_path));
+
+        // Recreate path with a new inode; the old fd must no longer match.
+        std::fs::write(&lock_path, b"replaced").unwrap();
+        assert!(!file_matches_path_inode(&file, &lock_path));
+    }
+
+    #[test]
+    fn acquire_skips_externally_locked_slot_and_recreates_missing_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let alloc = CargoTargetSlotAllocator::default();
+        let scope = "repo-inode-test";
+        let scope_dir = dir.path().join(scope);
+        std::fs::create_dir_all(&scope_dir).unwrap();
+        let lock0 = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(scope_dir.join(".slot-0.lock"))
+            .unwrap();
+        lock0.try_lock().unwrap();
+
+        let guard = alloc.acquire(dir.path(), scope).unwrap();
+        assert_eq!(guard.slot_id, 1);
+        drop(guard);
+        let _ = lock0.unlock();
+
+        std::fs::remove_dir_all(&scope_dir).unwrap();
+        let recreated = alloc.acquire(dir.path(), scope).unwrap();
+        assert_eq!(recreated.slot_id, 0);
+        assert!(recreated.slot_dir.is_dir());
+    }
 }

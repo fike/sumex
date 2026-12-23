@@ -708,9 +708,27 @@ fn acquire_idle_slot_lock(lock_path: &Path) -> SlotLockStatus {
         Err(_) => return SlotLockStatus::Active,
     };
     match file.try_lock() {
-        Ok(()) => SlotLockStatus::Unlocked(Some(file)),
+        Ok(()) => {
+            if sumex_runner::file_matches_path_inode(&file, lock_path) {
+                SlotLockStatus::Unlocked(Some(file))
+            } else {
+                let _ = file.unlock();
+                SlotLockStatus::Active
+            }
+        }
         Err(err) => classify_try_lock_error(err),
     }
+}
+
+fn is_overlay_merged_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.file_type().is_dir()
+        && entry.file_name() == "merged"
+        && entry
+            .path()
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(".overlay"))
 }
 
 fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
@@ -721,6 +739,7 @@ fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|e| !is_overlay_merged_dir(e))
         .filter_map(Result::ok)
     {
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -742,11 +761,15 @@ fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
 struct GcCandidate {
     path: PathBuf,
     lock_path: Option<PathBuf>,
+    release_slot_dir: Option<PathBuf>,
     mtime: SystemTime,
     priority: u8,
 }
 
-fn remove_gc_candidate(candidate: &GcCandidate) -> Option<u64> {
+fn remove_gc_candidate(
+    candidate: &GcCandidate,
+    release_slot: &dyn Fn(&Path) -> bool,
+) -> Option<u64> {
     let lock_guard = if let Some(ref lp) = candidate.lock_path {
         match acquire_idle_slot_lock(lp) {
             SlotLockStatus::Unlocked(g) => g,
@@ -761,6 +784,18 @@ fn remove_gc_candidate(candidate: &GcCandidate) -> Option<u64> {
         }
         return None;
     }
+    if let Some(ref slot_dir) = candidate.release_slot_dir
+        && !release_slot(slot_dir)
+    {
+        warn!(
+            slot_dir = %slot_dir.display(),
+            "skipping cargo target slot GC because active seed overlay failed to unmount"
+        );
+        if let Some(ref f) = lock_guard {
+            let _ = f.unlock();
+        }
+        return None;
+    }
     let reclaimed = dir_size_and_mtime(&candidate.path).0;
     let removed = std::fs::remove_dir_all(&candidate.path).is_ok();
     if let Some(ref f) = lock_guard {
@@ -769,11 +804,17 @@ fn remove_gc_candidate(candidate: &GcCandidate) -> Option<u64> {
     removed.then_some(reclaimed)
 }
 
+fn parse_slot_lock_id(name: &str) -> Option<&str> {
+    let id = name.strip_prefix(".slot-")?.strip_suffix(".lock")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
 fn sweep_cargo_target_dir(
     cargo_root: &Path,
     max_bytes: u64,
     idle_max_age: Duration,
     now: SystemTime,
+    release_slot: &dyn Fn(&Path) -> bool,
 ) -> CargoTargetGcReport {
     if !is_real_dir(cargo_root) {
         return CargoTargetGcReport::default();
@@ -831,14 +872,16 @@ fn sweep_cargo_target_dir(
                     candidates.push(GcCandidate {
                         path: cov_path,
                         lock_path: Some(lock_path.clone()),
+                        release_slot_dir: None,
                         mtime,
                         priority: 0,
                     });
                 }
                 let (_, slot_mtime) = dir_size_and_mtime(&child_path);
                 candidates.push(GcCandidate {
-                    path: child_path,
+                    path: child_path.clone(),
                     lock_path: Some(lock_path),
+                    release_slot_dir: Some(child_path),
                     mtime: slot_mtime,
                     priority: 1,
                 });
@@ -849,6 +892,7 @@ fn sweep_cargo_target_dir(
             candidates.push(GcCandidate {
                 path,
                 lock_path: None,
+                release_slot_dir: None,
                 mtime,
                 priority,
             });
@@ -869,7 +913,7 @@ fn sweep_cargo_target_dir(
         });
         for c in &candidates {
             if c.mtime < cutoff
-                && let Some(reclaimed) = remove_gc_candidate(c)
+                && let Some(reclaimed) = remove_gc_candidate(c, release_slot)
             {
                 current_bytes = current_bytes.saturating_sub(reclaimed);
                 report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(reclaimed);
@@ -894,7 +938,7 @@ fn sweep_cargo_target_dir(
             if removed_paths.contains(&c.path) {
                 continue;
             }
-            if let Some(reclaimed) = remove_gc_candidate(c) {
+            if let Some(reclaimed) = remove_gc_candidate(c, release_slot) {
                 current_bytes = current_bytes.saturating_sub(reclaimed);
                 report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(reclaimed);
                 report.entries_removed = report.entries_removed.saturating_add(1);
@@ -915,16 +959,36 @@ fn sweep_cargo_target_dir(
                 s.starts_with("slot-")
             });
         if !has_remaining_slot {
-            // Best-effort cleanup of lock files and now-empty scope directory.
+            // Only unlink idle `.slot-N.lock` files while holding their flock so concurrent
+            // slot acquisition never races against inode replacement.
+            let mut all_locks_idle = true;
             if let Ok(read) = std::fs::read_dir(&scope) {
                 for entry in read.filter_map(Result::ok) {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with(".slot-") && name.ends_with(".lock") {
-                        let _ = std::fs::remove_file(entry.path());
+                    let Some(slot_id) = parse_slot_lock_id(&name) else {
+                        continue;
+                    };
+                    let lock_path = entry.path();
+                    match acquire_idle_slot_lock(&lock_path) {
+                        SlotLockStatus::Active => {
+                            all_locks_idle = false;
+                        }
+                        SlotLockStatus::Unlocked(guard) => {
+                            if !scope.join(format!("slot-{slot_id}")).exists() {
+                                let _ = std::fs::remove_file(&lock_path);
+                            } else {
+                                all_locks_idle = false;
+                            }
+                            if let Some(ref f) = guard {
+                                let _ = f.unlock();
+                            }
+                        }
                     }
                 }
             }
-            let _ = std::fs::remove_dir(&scope);
+            if all_locks_idle {
+                let _ = std::fs::remove_dir(&scope);
+            }
         }
     }
 
@@ -1272,6 +1336,7 @@ async fn run_worker_with_shutdown(
         allowed_cp_urls.push(cp_url.clone());
     }
     let backend_name = inner_runner.backend_name().to_string();
+    let gc_runner = inner_runner.clone();
     let node_svc = Arc::new(
         WorkerNodeServiceImpl::new(
             worker_id.clone(),
@@ -1334,12 +1399,14 @@ async fn run_worker_with_shutdown(
     {
         let root_init = cargo_target_root.clone();
         let bytes_init = cargo_target_bytes.clone();
+        let gc_runner_init = gc_runner.clone();
         if let Ok(report) = tokio::task::spawn_blocking(move || {
             sweep_cargo_target_dir(
                 &root_init,
                 max_cargo_target_bytes,
                 cargo_idle_max_age,
                 SystemTime::now(),
+                &|slot_dir| gc_runner_init.release_cargo_target_slot(slot_dir),
             )
         })
         .await
@@ -1367,12 +1434,14 @@ async fn run_worker_with_shutdown(
                     () = sumex_server::engine::wait_for_shutdown(&mut gc_shutdown) => break,
                 }
                 let root_iter = root_bg.clone();
+                let gc_runner_iter = gc_runner.clone();
                 if let Ok(report) = tokio::task::spawn_blocking(move || {
                     sweep_cargo_target_dir(
                         &root_iter,
                         max_cargo_target_bytes,
                         cargo_idle_max_age,
                         SystemTime::now(),
+                        &|slot_dir| gc_runner_iter.release_cargo_target_slot(slot_dir),
                     )
                 })
                 .await
@@ -2243,15 +2312,17 @@ mod tests {
 
         let now = SystemTime::now();
         // Zero quota + zero age, and exact-fit quota + zero age must prune nothing.
-        let noop_zero = sweep_cargo_target_dir(&cargo_root, 0, Duration::from_secs(0), now);
+        let noop_zero =
+            sweep_cargo_target_dir(&cargo_root, 0, Duration::from_secs(0), now, &|_| true);
         assert_eq!(noop_zero.entries_removed, 0);
         assert_eq!(noop_zero.bytes_before, 2618);
-        let noop_exact = sweep_cargo_target_dir(&cargo_root, 2618, Duration::from_secs(0), now);
+        let noop_exact =
+            sweep_cargo_target_dir(&cargo_root, 2618, Duration::from_secs(0), now, &|_| true);
         assert_eq!(noop_exact.entries_removed, 0);
         assert_eq!(noop_exact.bytes_after, 2618);
 
         // Quota forces pruning llvm-cov-target first, leaving active (1000) + build (500) + slot-abc (10) + clean (100) + notes/keep (8) + legacy (400) = 2018.
-        let rep = sweep_cargo_target_dir(&cargo_root, 2060, Duration::from_secs(0), now);
+        let rep = sweep_cargo_target_dir(&cargo_root, 2060, Duration::from_secs(0), now, &|_| true);
         assert_eq!(rep.active_skipped, 1);
         assert_eq!(rep.bytes_before, 2618);
         assert!(!cov_dir.exists(), "llvm-cov-target must be pruned first");
@@ -2280,6 +2351,7 @@ mod tests {
             0,
             Duration::from_secs(3600),
             min_idle_mtime + Duration::from_secs(3600),
+            &|_| true,
         );
         assert_eq!(at_cutoff.entries_removed, 0);
         assert!(legacy_dir.exists());
@@ -2291,6 +2363,7 @@ mod tests {
             0,
             Duration::from_secs(3600),
             max_idle_mtime + Duration::from_secs(3601),
+            &|_| true,
         );
         assert_eq!(age_rep.active_skipped, 1);
         assert!(!idle_slot.exists());
@@ -2308,6 +2381,113 @@ mod tests {
         assert_eq!(age_rep.bytes_after, 1018);
 
         let _ = lock_file.unlock();
+    }
+
+    #[test]
+    fn ops_c2_gc_coordinates_overlay_eviction_skips_merged_and_preserves_locked_slot_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let cargo_root = root.path().join("cargo-target");
+        let scope = cargo_root.join("repo-overlay");
+        let slot0 = scope.join("slot-0");
+        let cov_dir = slot0.join("llvm-cov-target");
+        let overlay_upper = slot0.join(".overlay/tmp1/upper");
+        let overlay_merged = slot0.join(".overlay/tmp1/merged");
+        std::fs::create_dir_all(&cov_dir).unwrap();
+        std::fs::create_dir_all(&overlay_upper).unwrap();
+        std::fs::create_dir_all(&overlay_merged).unwrap();
+        std::fs::write(cov_dir.join("cov.bin"), vec![b'c'; 10]).unwrap();
+        std::fs::write(overlay_upper.join("u.bin"), vec![b'u'; 20]).unwrap();
+        std::fs::write(overlay_merged.join("lower.bin"), vec![b'm'; 500]).unwrap();
+        // Sizing counts upper (20) + cov (10) = 30, skipping .overlay/tmp1/merged (500).
+        assert_eq!(dir_size_and_mtime(&slot0).0, 30);
+
+        let released = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let future = SystemTime::now() + Duration::from_secs(7200);
+        // When release_slot returns false, slot-0 must stay intact while llvm-cov-target is pruned.
+        let blocked = sweep_cargo_target_dir(
+            &cargo_root,
+            0,
+            Duration::from_secs(3600),
+            future,
+            &|slot_dir| {
+                released.borrow_mut().push(slot_dir.to_path_buf());
+                false
+            },
+        );
+        assert_eq!(released.borrow().as_slice(), std::slice::from_ref(&slot0));
+        assert!(
+            !cov_dir.exists(),
+            "llvm-cov-target does not require overlay eviction"
+        );
+        assert!(
+            slot0.exists(),
+            "slot-0 must not be deleted when unmount fails"
+        );
+        assert_eq!(blocked.entries_removed, 1);
+
+        // When release_slot returns true, slot-0 is removed cleanly.
+        released.borrow_mut().clear();
+        let ok = sweep_cargo_target_dir(
+            &cargo_root,
+            0,
+            Duration::from_secs(3600),
+            future,
+            &|slot_dir| {
+                released.borrow_mut().push(slot_dir.to_path_buf());
+                true
+            },
+        );
+        assert_eq!(released.borrow().as_slice(), std::slice::from_ref(&slot0));
+        assert!(!slot0.exists());
+        assert_eq!(ok.entries_removed, 1);
+
+        // An orphan locked .slot-0.lock (no slot-0 dir) must not be unlinked and scope stays alive.
+        let locked_scope = cargo_root.join("repo-locked-orphan");
+        std::fs::create_dir_all(&locked_scope).unwrap();
+        let orphan_lock_path = locked_scope.join(".slot-0.lock");
+        let orphan_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&orphan_lock_path)
+            .unwrap();
+        orphan_lock.try_lock().unwrap();
+        sweep_cargo_target_dir(&cargo_root, 0, Duration::from_secs(3600), future, &|_| true);
+        assert!(orphan_lock_path.exists());
+        assert!(locked_scope.exists());
+        let _ = orphan_lock.unlock();
+
+        // Once unlocked and slot-0 absent, lock and scope are removed.
+        sweep_cargo_target_dir(&cargo_root, 0, Duration::from_secs(3600), future, &|_| true);
+        assert!(!orphan_lock_path.exists());
+        assert!(!locked_scope.exists());
+
+        // Helper rejects non-numeric and malformed lock names.
+        assert_eq!(parse_slot_lock_id(".slot-0.lock"), Some("0"));
+        assert_eq!(parse_slot_lock_id(".slot-42.lock"), Some("42"));
+        assert_eq!(parse_slot_lock_id(".slot-.lock"), None);
+        assert_eq!(parse_slot_lock_id(".slot-abc.lock"), None);
+        assert_eq!(parse_slot_lock_id("keep.lock"), None);
+
+        // Unlinked/replaced fd fails acquire_idle_slot_lock inode check.
+        let stale_path = root.path().join(".slot-stale.lock");
+        let stale_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&stale_path)
+            .unwrap();
+        std::fs::remove_file(&stale_path).unwrap();
+        assert!(!sumex_runner::file_matches_path_inode(
+            &stale_file,
+            &stale_path
+        ));
+        assert!(matches!(
+            acquire_idle_slot_lock(&stale_path),
+            SlotLockStatus::Unlocked(None)
+        ));
     }
 
     #[test]
