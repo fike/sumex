@@ -1046,18 +1046,14 @@ pub(super) fn policy_commit_status_for_run(
 
 pub(super) fn clamp_check_run_output(mut output: serde_json::Value) -> serde_json::Value {
     if let Some(obj) = output.as_object_mut() {
-        if let Some(val) = obj.get("title").and_then(|v| v.as_str()).map(String::from)
-            && val.len() > 255
-        {
+        if let Some(val) = obj.get("title").and_then(|v| v.as_str()).map(String::from) {
             obj.insert(
                 "title".to_string(),
                 serde_json::Value::String(truncate(&val, 255)),
             );
         }
         for key in ["summary", "text"] {
-            if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(String::from)
-                && val.len() > 65535
-            {
+            if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(String::from) {
                 obj.insert(
                     key.to_string(),
                     serde_json::Value::String(super::sticky_comment::compact_markdown_for_limit(
@@ -1068,6 +1064,23 @@ pub(super) fn clamp_check_run_output(mut output: serde_json::Value) -> serde_jso
         }
     }
     output
+}
+
+fn build_completed_step_payload(
+    summary: &crate::engine::pb::StepSummary,
+    spec_opt: Option<&sumex_core::StepSpec>,
+    diag_opt: Option<&sumex_distill::DistilledDiagnostics>,
+    clean_log: &str,
+    redact: &dyn Fn(&str) -> String,
+) -> (&'static str, serde_json::Value) {
+    let output =
+        build_step_check_output_with_redactor(summary, spec_opt, diag_opt, clean_log, redact);
+    let conclusion = if summary.state == crate::engine::pb::RunState::Passed as i32 {
+        "success"
+    } else {
+        "failure"
+    };
+    (conclusion, output)
 }
 
 pub(super) fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -1218,11 +1231,6 @@ impl GitHubPoller {
             return Ok(());
         }
         validate_repo_slug(repo)?;
-        let rem_ms = self.rate_limit_remaining_ms().await;
-        if rem_ms > 0 {
-            anyhow::bail!("GitHub commit status skipped due to rate-limit backoff ({rem_ms} ms)");
-        }
-
         let url = format!(
             "{}/repos/{}/statuses/{}",
             self.config.api_base_url.trim_end_matches('/'),
@@ -1242,65 +1250,12 @@ impl GitHubPoller {
                 serde_json::Value::String(turl.to_string()),
             );
         }
-
-        let mut attempt: u32 = 0;
-        let mut refreshed_401 = false;
-        loop {
-            let mut req = self
-                .http_client()?
-                .post(&url)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .json(&body);
-            let token = self.resolve_auth_token(repo).await.ok().flatten();
-            if let Some(tok) = &token {
-                req = req.bearer_auth(tok);
-            }
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    attempt = attempt.saturating_add(1);
-                    let sanitized = self.sanitize_error(&e.to_string(), token.as_deref());
-                    warn!(repo = %repo, sha = %sha, context = %context, attempt, error = %sanitized, "GitHub commit status transport error");
-                    if attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
-                        let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        continue;
-                    }
-                    anyhow::bail!("failed to post GitHub commit status ({context}): {sanitized}");
-                }
-            };
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            if status.is_success() {
-                self.record_rate_limit(status, &headers).await;
-                return Ok(());
-            }
-            let raw_body =
-                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
-                    .await
-                    .unwrap_or_default();
-            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
-                .await;
-            let sanitized = self.sanitize_error(&raw_body, token.as_deref());
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                && self.config.app_auth.is_some()
-                && !refreshed_401
-            {
-                refreshed_401 = true;
-                self.invalidate_auth_token(repo).await;
-                warn!(repo = %repo, sha = %sha, context = %context, "GitHub commit status got 401; refreshed token and retrying");
-                continue;
-            }
-            attempt = attempt.saturating_add(1);
-            let err = classify_check_run_http_error(status, &headers, &raw_body, &sanitized);
-            warn!(repo = %repo, sha = %sha, context = %context, %status, attempt, body = %sanitized, "failed to post GitHub commit status");
-            if should_retry_check_run_write(&err) && attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
-                let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                continue;
-            }
-            anyhow::bail!("failed to post GitHub commit status ({context}): {err:?}");
+        match self
+            .send_check_run_write(repo, reqwest::Method::POST, &url, &body, context)
+            .await
+        {
+            Ok(_) | Err(CheckRunWriteError::DryRun) => Ok(()),
+            Err(err) => anyhow::bail!("failed to post GitHub commit status ({context}): {err:?}"),
         }
     }
 
@@ -1391,7 +1346,7 @@ impl GitHubPoller {
         }
         let mut attempt: u32 = 0;
         let mut refreshed_401 = false;
-        loop {
+        for _ in 0..=MAX_CHECK_RUN_WRITE_ATTEMPTS {
             let client = self
                 .http_client()
                 .map_err(|e| CheckRunWriteError::ClientError(e.to_string()))?;
@@ -1410,12 +1365,12 @@ impl GitHubPoller {
                     attempt = attempt.saturating_add(1);
                     let sanitized = self.sanitize_error(&e.to_string(), token.as_deref());
                     warn!(repo = %repo, %method, attempt, error = %sanitized, context = context_label, "GitHub Check Run write transport error");
-                    if attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
-                        let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        continue;
+                    if attempt == MAX_CHECK_RUN_WRITE_ATTEMPTS {
+                        return Err(CheckRunWriteError::Transient(sanitized));
                     }
-                    return Err(CheckRunWriteError::Transient(sanitized));
+                    let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
                 }
             };
             let status = resp.status();
@@ -1452,13 +1407,15 @@ impl GitHubPoller {
             attempt = attempt.saturating_add(1);
             let err = classify_check_run_http_error(status, &headers, &raw_body, &sanitized);
             warn!(repo = %repo, %method, %status, attempt, error = %sanitized, context = context_label, "GitHub Check Run write failed");
-            if should_retry_check_run_write(&err) && attempt < MAX_CHECK_RUN_WRITE_ATTEMPTS {
-                let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                continue;
+            if !should_retry_check_run_write(&err) || attempt == MAX_CHECK_RUN_WRITE_ATTEMPTS {
+                return Err(err);
             }
-            return Err(err);
+            let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
+        Err(CheckRunWriteError::Transient(
+            "exhausted GitHub write retries".into(),
+        ))
     }
 
     pub(super) async fn create_check_run_ext(
@@ -1851,19 +1808,13 @@ impl GitHubPoller {
                         let clean_log = self.read_clean_cas_log(&summary.raw_log_cas_hash).await;
                         let diag_opt = step_diags.get(&sid);
                         let spec_opt = spec_by_id.get(&sid);
-                        let output = build_step_check_output_with_redactor(
+                        let (conclusion, output) = build_completed_step_payload(
                             &summary,
                             spec_opt,
                             diag_opt,
                             &clean_log,
                             &|s| self.engine.redact_str(s),
                         );
-                        let conclusion =
-                            if summary.state == crate::engine::pb::RunState::Passed as i32 {
-                                "success"
-                            } else {
-                                "failure"
-                            };
                         let durl = self.details_url_for(run_id.as_deref(), Some(&sid));
 
                         if let Some((check_id, prev_url)) = step_checks.get(&sid) {
@@ -2004,19 +1955,13 @@ impl GitHubPoller {
                         .get(sid.as_str())
                         .copied()
                         .or_else(|| step_diags.get(sid));
-                    let out = build_step_check_output_with_redactor(
+                    build_completed_step_payload(
                         &summary,
                         spec_by_id.get(sid),
                         diag_opt,
                         &clean_log,
                         &|s| self.engine.redact_str(s),
-                    );
-                    let conc = if step.state == "PASSED" {
-                        "success"
-                    } else {
-                        "failure"
-                    };
-                    (conc, out)
+                    )
                 } else {
                     let out = if timed_out_step == Some(sid.as_str())
                         && let Some(ref full_err) = redacted_runner_err
@@ -2102,18 +2047,13 @@ impl GitHubPoller {
                     .get(sid.as_str())
                     .copied()
                     .or_else(|| step_diags.get(sid));
-                let output = build_step_check_output_with_redactor(
+                let (conclusion, output) = build_completed_step_payload(
                     &summary,
                     spec_by_id.get(sid),
                     diag_opt,
                     &clean_log,
                     &|s| self.engine.redact_str(s),
                 );
-                let conclusion = if step.state == "PASSED" {
-                    "success"
-                } else {
-                    "failure"
-                };
                 if let Ok((_, maybe_url)) = self
                     .create_check_run_ext(CreateCheckRunParams {
                         repo,

@@ -414,15 +414,16 @@ pub(super) fn count_unclosed_markdown(s: &str) -> (Option<usize>, usize) {
     let mut open_fence = None;
     let mut open_details = 0usize;
     for line in s.lines() {
-        let was_open = open_fence.is_some();
+        if open_fence.is_some() {
+            update_fence_state(&mut open_fence, line);
+            continue;
+        }
         update_fence_state(&mut open_fence, line);
-        if !was_open && open_fence.is_none() {
-            let trimmed = line.trim();
-            if trimmed == "<details>" || trimmed.starts_with("<details ") {
-                open_details = open_details.saturating_add(1);
-            } else if trimmed == "</details>" {
-                open_details = open_details.saturating_sub(1);
-            }
+        let trimmed = line.trim();
+        if trimmed == "<details>" || trimmed.starts_with("<details ") {
+            open_details = open_details.saturating_add(1);
+        } else if trimmed == "</details>" {
+            open_details = open_details.saturating_sub(1);
         }
     }
     (open_fence, open_details)
@@ -493,7 +494,7 @@ pub(super) fn safe_truncate_markdown(md: &str, max_bytes: usize) -> String {
         return truncate(md, max_bytes);
     }
     const NOTICE: &str = "\n\n_…truncated to fit GitHub's character limit._\n";
-    let mut keep = max_bytes.saturating_sub(NOTICE.len() + 32);
+    let mut keep = max_bytes.saturating_sub(NOTICE.len());
     for _ in 0..8 {
         let mut end = md.floor_char_boundary(keep);
         if let Some(slice) = md.get(..end)
@@ -532,16 +533,9 @@ pub(super) fn compact_markdown_for_limit(md: &str, max_bytes: usize) -> String {
         return c1;
     }
     if let Some(c2) = omit_all_log_evidence(md) {
-        if c2.len() <= max_bytes {
-            return c2;
-        }
         return safe_truncate_markdown(&c2, max_bytes);
     }
     safe_truncate_markdown(md, max_bytes)
-}
-
-pub(super) fn compact_head_log_evidence(head_md: &str) -> String {
-    compact_markdown_for_limit(head_md, MAX_PR_COMMENT_CHARS)
 }
 
 fn try_fit_with_history(head: &str, history: &[StickyRunEntry]) -> Option<String> {
@@ -634,7 +628,7 @@ pub(super) fn compose_sticky_pr_comment(
     if fits_pr_comment_limit(&with_trailing_newline) {
         return with_trailing_newline;
     }
-    compact_head_log_evidence(new_head_clean)
+    compact_markdown_for_limit(new_head_clean, MAX_PR_COMMENT_CHARS)
 }
 
 impl GitHubPoller {

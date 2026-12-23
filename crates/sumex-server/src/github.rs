@@ -10712,6 +10712,315 @@ export default definePipeline({
             "seen_shas must be persisted once terminal Check Run delivery succeeds"
         );
         srv.abort();
+
+        // 3. Transport EOF retries exact MAX_CHECK_RUN_WRITE_ATTEMPTS (3) times.
+        let eof_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_listener.local_addr().unwrap();
+        let eof_accepts = Arc::new(AtomicU32::new(0));
+        let ea = eof_accepts.clone();
+        let eof_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = eof_listener.accept().await {
+                ea.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+        let eof_poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/eof".into()],
+                token: Some("pat_eof".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{eof_addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors_eof"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            poller.engine.clone(),
+        )
+        .with_check_run_retry_base_ms(1);
+        assert!(matches!(
+            eof_poller
+                .create_check_run_ext(CreateCheckRunParams {
+                    repo: "acme/eof",
+                    check_name: "Sumex CI",
+                    sha: &"b".repeat(40),
+                    status: "queued",
+                    conclusion: None,
+                    details_url: None,
+                    output: serde_json::json!({ "title": "t", "summary": "s" }),
+                })
+                .await,
+            Err(checks::CheckRunWriteError::Transient(_))
+        ));
+        assert_eq!(eof_accepts.load(Ordering::SeqCst), 3);
+        eof_srv.abort();
+
+        // 4. Retry / 401 refresh exact call-count matrix + idx==0 fallback + dynamic post-run reconciliation.
+        let m_calls = Arc::new(AtomicU32::new(0));
+        let m_tokens = Arc::new(AtomicU32::new(0));
+        let m_status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let m_dyn_posts = Arc::new(AtomicU32::new(0));
+        #[derive(Clone)]
+        struct MatrixMock {
+            calls: Arc<AtomicU32>,
+            tokens: Arc<AtomicU32>,
+            status: Arc<std::sync::atomic::AtomicU16>,
+            dyn_posts: Arc<AtomicU32>,
+        }
+        let mst = MatrixMock {
+            calls: m_calls.clone(),
+            tokens: m_tokens.clone(),
+            status: m_status.clone(),
+            dyn_posts: m_dyn_posts.clone(),
+        };
+        let matrix_app = Router::new()
+            .route(
+                "/app/installations/{id}/access_tokens",
+                post(|State(s): State<MatrixMock>| async move {
+                    let n = s.tokens.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        axum::http::StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "token": format!("ghs_m_{n}"),
+                            "expires_at": "2099-01-01T00:00:00Z"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/m/commits/{sha}/check-runs",
+                get(|| async { Json(serde_json::json!({ "check_runs": [] })) }),
+            )
+            .route(
+                "/repos/acme/m/check-runs",
+                post(
+                    |State(s): State<MatrixMock>, Json(v): Json<serde_json::Value>| async move {
+                        let name = v["name"].as_str().unwrap_or("");
+                        if name == "Sumex CI / step1" {
+                            return (
+                                axum::http::StatusCode::CREATED,
+                                Json(serde_json::json!({ "id": 1001, "html_url": "https://gh.test/1001" })),
+                            );
+                        }
+                        if name == "Sumex CI / step2" {
+                            if v["status"] == "queued" {
+                                return (
+                                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                                    Json(serde_json::json!({ "message": "skip queued" })),
+                                );
+                            }
+                            let n = s.dyn_posts.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n <= 3 {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({ "message": "transient" })),
+                                );
+                            }
+                            return (
+                                axum::http::StatusCode::CREATED,
+                                Json(serde_json::json!({ "id": 1002, "html_url": "https://gh.test/1002" })),
+                            );
+                        }
+                        s.calls.fetch_add(1, Ordering::SeqCst);
+                        let code = axum::http::StatusCode::from_u16(s.status.load(Ordering::SeqCst))
+                            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                        (code, Json(serde_json::json!({ "message": "err" })))
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/m/check-runs/{id}",
+                patch(|axum::extract::Path(id): axum::extract::Path<u64>| async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({ "id": id, "html_url": format!("https://gh.test/{id}") })),
+                    )
+                }),
+            )
+            .with_state(mst);
+        let m_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let m_addr = m_listener.local_addr().unwrap();
+        let m_srv = tokio::spawn(async move {
+            let _ = axum::serve(m_listener, matrix_app).await;
+        });
+
+        let key_out2 = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out2.status.success());
+        let app_poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/m".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "42".into(),
+                    private_key_pem: key_out2.stdout,
+                    installation_id: Some(9),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{m_addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors_m_app"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            poller.engine.clone(),
+        )
+        .with_per_step_checks(true)
+        .with_check_run_retry_base_ms(1);
+        let pat_poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/m".into()],
+                token: Some("pat_m".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{m_addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors_m_pat"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            poller.engine.clone(),
+        )
+        .with_per_step_checks(true)
+        .with_check_run_retry_base_ms(1);
+        let c_sha = "c".repeat(40);
+        let mk_req = || CreateCheckRunParams {
+            repo: "acme/m",
+            check_name: "Matrix Check",
+            sha: &c_sha,
+            status: "queued",
+            conclusion: None,
+            details_url: None,
+            output: serde_json::json!({ "title": "t", "summary": "s" }),
+        };
+
+        // 4a. Persistent 500 -> exactly 3 calls.
+        m_status.store(500, Ordering::SeqCst);
+        m_calls.store(0, Ordering::SeqCst);
+        assert!(matches!(
+            pat_poller.create_check_run_ext(mk_req()).await,
+            Err(checks::CheckRunWriteError::Transient(_))
+        ));
+        assert_eq!(m_calls.load(Ordering::SeqCst), 3);
+
+        // 4b. 422 on GitHub App -> 1 call, 1 token fetch (no retry, no 401 refresh).
+        m_status.store(422, Ordering::SeqCst);
+        m_calls.store(0, Ordering::SeqCst);
+        m_tokens.store(0, Ordering::SeqCst);
+        assert!(matches!(
+            app_poller.create_check_run_ext(mk_req()).await,
+            Err(checks::CheckRunWriteError::ClientError(_))
+        ));
+        assert_eq!(m_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(m_tokens.load(Ordering::SeqCst), 1);
+
+        // 4c. Persistent 401 on GitHub App -> 2 calls, 2 token fetches (exactly 1 refresh).
+        app_poller.invalidate_auth_token("acme/m").await;
+        m_status.store(401, Ordering::SeqCst);
+        m_calls.store(0, Ordering::SeqCst);
+        m_tokens.store(0, Ordering::SeqCst);
+        assert_eq!(
+            app_poller.create_check_run_ext(mk_req()).await,
+            Err(checks::CheckRunWriteError::Unauthorized)
+        );
+        assert_eq!(m_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(m_tokens.load(Ordering::SeqCst), 2);
+
+        // 4d. 401 on PAT poller -> 1 call (no refresh retry without app_auth).
+        m_status.store(401, Ordering::SeqCst);
+        m_calls.store(0, Ordering::SeqCst);
+        assert_eq!(
+            pat_poller.create_check_run_ext(mk_req()).await,
+            Err(checks::CheckRunWriteError::Unauthorized)
+        );
+        assert_eq!(m_calls.load(Ordering::SeqCst), 1);
+
+        // 4e. idx==0 abort on 403 -> exactly 1 POST attempted (neither step2 queued nor post-run dynamic POST).
+        let two_step_pipe = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "two",
+  steps: [
+    step("s1", { cache_policy: "disabled", command: ["true"] }),
+    step("s2", { cache_policy: "disabled", command: ["true"] })
+  ]
+});"#;
+        let mk_sub = || crate::engine::PatchSubmission {
+            repo_id: "mem".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: sumex_policy::AuditActor {
+                kind: "HUMAN".into(),
+                identity: "dev".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![],
+            speculative_queue: false,
+            preapplied_diff: false,
+        };
+        m_status.store(403, Ordering::SeqCst);
+        m_calls.store(0, Ordering::SeqCst);
+        let (_, abort_out) = pat_poller
+            .execute_with_live_step_checks(
+                "acme/m",
+                &"c".repeat(40),
+                "Sumex CI",
+                dir.path(),
+                mk_sub(),
+                crate::engine::TrustedExecutionOptions {
+                    trusted_pipeline_ts: Some(two_step_pipe.into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(m_calls.load(Ordering::SeqCst), 1);
+        assert!(abort_out.step_urls.is_empty());
+
+        // 4f. Dynamic step reconciliation when step2 queued POST fails (422) and live completed POST fails 3x (500).
+        let dyn_pipe = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "dyn",
+  steps: [
+    step("step1", { cache_policy: "disabled", command: ["true"] }),
+    step("step2", { cache_policy: "disabled", command: ["true"] })
+  ]
+});"#;
+        m_dyn_posts.store(0, Ordering::SeqCst);
+        let (_, dyn_out) = pat_poller
+            .execute_with_live_step_checks(
+                "acme/m",
+                &"c".repeat(40),
+                "Sumex CI",
+                dir.path(),
+                mk_sub(),
+                crate::engine::TrustedExecutionOptions {
+                    trusted_pipeline_ts: Some(dyn_pipe.into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(
+            dyn_out.step_urls.get("step2").map(String::as_str),
+            Some("https://gh.test/1002")
+        );
+        assert_eq!(m_dyn_posts.load(Ordering::SeqCst), 4);
+        m_srv.abort();
     }
 
     #[tokio::test]
@@ -10818,6 +11127,62 @@ export default definePipeline({
             "short"
         );
         assert!(sticky_comment::safe_truncate_markdown(&"a".repeat(120), 40).len() <= 40);
+        assert_eq!(
+            sticky_comment::count_unclosed_markdown("````text\n<details>\n```\n````\n"),
+            (None, 0)
+        );
+        assert_eq!(
+            sticky_comment::count_unclosed_markdown("```text\n```not-a-close\n"),
+            (Some(3), 0)
+        );
+        assert_eq!(
+            sticky_comment::count_unclosed_markdown("<details>\n```text\n</details>\n```\n"),
+            (None, 1)
+        );
+        let trunc_95 = sticky_comment::safe_truncate_markdown(&"a".repeat(200), 95);
+        assert!(trunc_95.ends_with("..."));
+        assert!(!trunc_95.contains("_…truncated"));
+        let trunc_96 = sticky_comment::safe_truncate_markdown(&"a".repeat(200), 96);
+        assert!(trunc_96.len() <= 96);
+        assert!(trunc_96.contains("_…truncated"));
+        let snap_near = format!("{}\n{}", "a".repeat(120), "b".repeat(120));
+        let snapped_near = sticky_comment::safe_truncate_markdown(&snap_near, 190);
+        assert!(!snapped_near.contains("bb"), "{snapped_near}");
+        let snap_far = format!("{}\n{}", "a".repeat(100), "b".repeat(600));
+        let snapped_far = sticky_comment::safe_truncate_markdown(&snap_far, 560);
+        assert!(snapped_far.contains("bb"), "{snapped_far}");
+        let deep_details = format!("{}{}", "<details>\n".repeat(15), "x".repeat(500));
+        let shrunk = sticky_comment::safe_truncate_markdown(&deep_details, 300);
+        assert!(shrunk.len() <= 300);
+        assert_eq!(sticky_comment::count_unclosed_markdown(&shrunk), (None, 0));
+        assert!(shrunk.contains("</details>"));
+        assert!(shrunk.contains("_…truncated"));
+        let mixed_doc = "### Header\n\n#### Log Evidence (extracted from SHA-256 CAS)\n\n<details>\n<summary><strong>p1</strong> — PASSED (1 ms, cache: NONE)</summary>\n\n```text\nPPPPPPPPPP\n```\n\n</details>\n\n<details>\n<summary><strong>f1</strong> — FAILED (1 ms, cache: NONE)</summary>\n\n```text\nFFFFFFFF\n```\n\n</details>\n";
+        let c1_len = sticky_comment::compact_passed_log_evidence(mixed_doc)
+            .unwrap()
+            .len();
+        let exact_c1 = sticky_comment::compact_markdown_for_limit(mixed_doc, c1_len);
+        assert!(exact_c1.contains("FFFFFFFF"));
+        assert!(exact_c1.contains("Omitted logs for 1 passed step(s)"));
+        let under_c1 = sticky_comment::compact_markdown_for_limit(mixed_doc, c1_len - 1);
+        assert!(under_c1.contains("Omitted to fit GitHub's character limit"));
+        let huge_no_log_head = format!(
+            "{}\n{}\n### ❌ Sumex CI — PR #42 (`FAILED`)\n\n<details open>\n\n````text\n{}\n````\n\n</details>\n",
+            sticky_comment::STICKY_EVIDENCE_MARKER,
+            sticky_comment::encode_sticky_head_tag(&sticky_comment::StickyRunEntry {
+                commit_sha: "abc123def456".into(),
+                state: "FAILED".into(),
+                policy: "Allow".into(),
+                summary: "huge".into(),
+                duration: "1 ms".into(),
+                run_id: "run_huge_nolog".into(),
+            }),
+            "Z".repeat(70_000),
+        );
+        let stage3 = sticky_comment::compose_sticky_pr_comment(None, &huge_no_log_head);
+        assert!(stage3.len() <= 65_536);
+        assert!(stage3.contains("_…truncated"));
+        assert_eq!(sticky_comment::count_unclosed_markdown(&stage3), (None, 0));
         assert!(sticky_comment::compact_passed_log_evidence("no log section").is_none());
         assert!(sticky_comment::omit_all_log_evidence("no log section").is_none());
         assert_eq!(
