@@ -363,21 +363,12 @@ pub(super) async fn delete_claim_request(
                 .await
                 .unwrap_or_default(),
         );
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            tracing::error!(
-                claim = %claim_name,
-                %status,
-                body = %body,
-                "failed deleting SandboxClaim due to auth/RBAC error"
-            );
-        } else {
-            warn!(
-                claim = %claim_name,
-                %status,
-                body = %body,
-                "failed deleting SandboxClaim"
-            );
-        }
+        warn!(
+            claim = %claim_name,
+            %status,
+            body = %body,
+            "failed deleting SandboxClaim"
+        );
         return Err(RunnerError::Remote(format!(
             "delete SandboxClaim {claim_name} failed ({status}): {body}"
         )));
@@ -535,23 +526,12 @@ pub(super) struct PoolBCircuitBreaker {
     state: std::sync::Mutex<PoolBCircuitBreakerState>,
 }
 
-pub(super) struct PoolBCircuitProbeGuard {
-    breaker: Arc<PoolBCircuitBreaker>,
-    armed: bool,
-}
-
-impl PoolBCircuitProbeGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
+pub(super) struct PoolBCircuitProbeGuard(Arc<PoolBCircuitBreaker>);
 
 impl Drop for PoolBCircuitProbeGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let mut st = self.breaker.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.half_open_probe_in_flight = false;
-        }
+        let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.half_open_probe_in_flight = false;
     }
 }
 
@@ -579,7 +559,7 @@ impl PoolBCircuitBreaker {
                 until.saturating_duration_since(now),
             ));
         }
-        if st.open_until.is_some() && st.half_open_probe_in_flight {
+        if st.half_open_probe_in_flight {
             return Err((st.consecutive_failures, Duration::from_secs(1)));
         }
         Ok(())
@@ -601,10 +581,7 @@ impl PoolBCircuitBreaker {
                 return Err((st.consecutive_failures, Duration::from_secs(1)));
             }
             st.half_open_probe_in_flight = true;
-            return Ok(Some(PoolBCircuitProbeGuard {
-                breaker: Arc::clone(self),
-                armed: true,
-            }));
+            return Ok(Some(PoolBCircuitProbeGuard(Arc::clone(self))));
         }
         Ok(None)
     }
@@ -1591,7 +1568,7 @@ impl K8sSandboxPoolRunner {
         &self,
         rpc_timeout: Duration,
     ) -> Result<(ActiveRunClaim, u64), RunnerError> {
-        let mut probe_guard = match self
+        let _probe_guard = match self
             .circuit_breaker
             .try_acquire_circuit_slot(Instant::now())
         {
@@ -1624,9 +1601,6 @@ impl K8sSandboxPoolRunner {
             .await
         {
             self.circuit_breaker.record_failure(Instant::now());
-            if let Some(ref mut g) = probe_guard {
-                g.disarm();
-            }
             self.record_claim_error("api_error");
             if claim_guard.armed {
                 claim_guard.cleanup().await;
@@ -1637,9 +1611,6 @@ impl K8sSandboxPoolRunner {
             Ok(pair) => pair,
             Err(err) => {
                 self.circuit_breaker.record_failure(Instant::now());
-                if let Some(ref mut g) = probe_guard {
-                    g.disarm();
-                }
                 let msg = err.to_string();
                 let reason = if msg.contains("unreconciled") {
                     "unreconciled"
@@ -1657,16 +1628,10 @@ impl K8sSandboxPoolRunner {
             Ok(c) => {
                 // Only reset the circuit breaker once gRPC transport to the Kata pod succeeds.
                 self.circuit_breaker.record_success();
-                if let Some(ref mut g) = probe_guard {
-                    g.disarm();
-                }
                 c
             }
             Err(err) => {
                 self.circuit_breaker.record_failure(Instant::now());
-                if let Some(ref mut g) = probe_guard {
-                    g.disarm();
-                }
                 self.record_claim_error("api_error");
                 claim_guard.cleanup().await;
                 return Err(err);

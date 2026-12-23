@@ -419,14 +419,10 @@ impl Drop for CgroupV2Guard {
         if !self.remove_on_drop {
             return;
         }
-        let kill_path = self.step_dir.join("cgroup.kill");
-        kill_cgroup_processes(&self.step_dir);
-        for attempt in 0..20 {
+        for _ in 0..20 {
+            kill_cgroup_processes(&self.step_dir);
             if std::fs::remove_dir(&self.step_dir).is_ok() {
                 return;
-            }
-            if attempt == 0 && !kill_path.exists() {
-                kill_cgroup_processes(&self.step_dir);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

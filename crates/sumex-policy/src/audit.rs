@@ -269,11 +269,7 @@ impl AuditLog {
             };
 
             let orig_len = cur_stamp.len;
-            let prefix = if orig_len > 0 && !ends_with_newline {
-                "\n"
-            } else {
-                ""
-            };
+            let prefix = if ends_with_newline { "" } else { "\n" };
 
             let seq = (count as u64) + 1;
             let mut entry = AuditEntry {

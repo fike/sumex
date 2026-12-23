@@ -9407,9 +9407,9 @@ mod issue_112_k8s_token_tests {
         assert!(cb.record_failure(t0));
         assert!(cb.try_acquire_circuit_slot(t0).is_err());
         let probe = cb
-            .try_acquire_circuit_slot(t0 + Duration::from_millis(60))
+            .try_acquire_circuit_slot(t0 + Duration::from_millis(50))
             .unwrap()
-            .expect("first caller after backoff gets half-open probe");
+            .expect("first caller at exact backoff boundary gets half-open probe");
         assert!(
             cb.check_open(t0 + Duration::from_millis(60)).is_err(),
             "check_open must block while probe is in flight"
@@ -9508,24 +9508,36 @@ mod issue_112_k8s_token_tests {
                                 "metadata": {
                                     "name": "sumex-claim-p2",
                                     "annotations": {
-                                        "sumex.dev/created-at-unix-secs": "10",
+                                        "sumex.dev/created-at-unix-secs": "10000",
                                         "sumex.dev/ttl-secs": "5"
                                     }
                                 }
                             }]
                         }))
                     } else {
+                        let future_created = (sumex_core::cas::unix_now_ms() / 1000) + 3600;
                         Json(json!({
                             "metadata": { "continue": "tok-p2" },
-                            "items": [{
-                                "metadata": {
-                                    "name": "sumex-claim-p1",
-                                    "annotations": {
-                                        "sumex.dev/created-at-unix-secs": "10",
-                                        "sumex.dev/ttl-secs": "5"
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": "sumex-claim-p1",
+                                        "annotations": {
+                                            "sumex.dev/created-at-unix-secs": "10000",
+                                            "sumex.dev/ttl-secs": "5"
+                                        }
+                                    }
+                                },
+                                {
+                                    "metadata": {
+                                        "name": "sumex-claim-future",
+                                        "annotations": {
+                                            "sumex.dev/created-at-unix-secs": future_created.to_string(),
+                                            "sumex.dev/ttl-secs": "60"
+                                        }
                                     }
                                 }
-                            }]
+                            ]
                         }))
                     }
                 }),
@@ -9546,6 +9558,18 @@ mod issue_112_k8s_token_tests {
                 )
                 .delete(
                     |State(s): State<B3MockK8s>, AxumPath(name): AxumPath<String>| async move {
+                        if name == "sumex-claim-badreq" {
+                            s.delete_attempts.fetch_add(1, Ordering::SeqCst);
+                            return (StatusCode::BAD_REQUEST, HeaderMap::new(), Json(json!({})));
+                        }
+                        if name == "sumex-claim-503" {
+                            s.delete_attempts.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                HeaderMap::new(),
+                                Json(json!({})),
+                            );
+                        }
                         if name == "sumex-claim-retry" {
                             let attempt = s.delete_attempts.fetch_add(1, Ordering::SeqCst) + 1;
                             if attempt == 1 {
@@ -9647,12 +9671,13 @@ mod issue_112_k8s_token_tests {
 
         // Queue timeout triggers cleanly when permit is held.
         runner.release_run_lease("run_b3").await;
-        let held = runner
-            .claim_semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .unwrap();
+        let held = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.claim_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .expect("release_run_lease must free permit")
+        .unwrap();
         let q_err = runner.acquire_claim_permit().await.unwrap_err().to_string();
         assert!(q_err.contains("concurrency slot"), "got: {q_err}");
         drop(held);
@@ -9676,12 +9701,52 @@ mod issue_112_k8s_token_tests {
             .unwrap();
         assert_eq!(st.delete_attempts.load(Ordering::SeqCst), 3);
 
-        // 4. Paginated reaper deletes expired claims across continuation pages.
-        let reaped = runner.reap_orphaned_claims(1000).await.unwrap();
+        st.delete_attempts.store(0, Ordering::SeqCst);
+        let bad_err = runner
+            .delete_claim_checked("sumex-claim-badreq")
+            .await
+            .unwrap_err();
+        assert!(bad_err.to_string().contains("400"));
+        assert_eq!(st.delete_attempts.load(Ordering::SeqCst), 1);
+
+        st.delete_attempts.store(0, Ordering::SeqCst);
+        let retry_err = runner
+            .delete_claim_checked("sumex-claim-503")
+            .await
+            .unwrap_err();
+        assert!(retry_err.to_string().contains("503"));
+        assert_eq!(st.delete_attempts.load(Ordering::SeqCst), 3);
+
+        // Transport error retry in delete_claim_request makes exactly 3 attempts before failing.
+        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_accepts = Arc::new(AtomicUsize::new(0));
+        let drop_accepts_c = drop_accepts.clone();
+        let drop_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = drop_listener.accept().await {
+                drop_accepts_c.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+        let drop_err = super::k8s_sandbox::delete_claim_request(
+            &runner.client,
+            &format!("http://{drop_addr}/sandboxclaims/sumex-claim-drop-conn"),
+            &runner.tokens,
+            "sumex-claim-drop-conn",
+        )
+        .await
+        .unwrap_err();
+        drop_srv.abort();
+        assert!(drop_err.to_string().contains("sumex-claim-drop-conn"));
+        assert_eq!(drop_accepts.load(Ordering::SeqCst), 3);
+
+        // 4. Paginated reaper deletes expired claims across continuation pages, skipping active.
+        let reaped = runner.reap_orphaned_claims(20_000).await.unwrap();
         assert_eq!(reaped, 2);
         let names = st.reaped_names.lock().await.clone();
         assert!(names.contains(&"sumex-claim-p1".to_string()));
         assert!(names.contains(&"sumex-claim-p2".to_string()));
+        assert!(!names.contains(&"sumex-claim-future".to_string()));
 
         // Periodic reaper returns None for zero interval and sweeps once before shutdown.
         assert!(runner.spawn_periodic_reaper(Duration::ZERO, None).is_none());
@@ -9696,9 +9761,14 @@ mod issue_112_k8s_token_tests {
             .await
             .unwrap()
             .unwrap();
+        let periodic_names = st.reaped_names.lock().await.clone();
         assert!(
-            st.reaped_names.lock().await.len() >= 2,
+            periodic_names.len() >= 2,
             "periodic reaper must execute at least one sweep"
+        );
+        assert!(
+            !periodic_names.contains(&"sumex-claim-future".to_string()),
+            "periodic reaper must compute unix_now_ms() / 1000 and skip future claims"
         );
 
         // 5. Circuit breaker does NOT reset when pod gets IP but gRPC connect fails.
