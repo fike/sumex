@@ -1887,6 +1887,8 @@ impl GitHubPoller {
                                 token.as_deref(),
                             )
                             .await;
+                        let mirror_lock = self.mirror_lock(repo);
+                        let _mirror_guard = mirror_lock.lock().await;
                         super::git_mirror::compute_pr_semantic_ast_diff(
                             &mirror_path,
                             &base.sha,
