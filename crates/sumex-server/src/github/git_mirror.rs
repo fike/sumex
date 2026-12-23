@@ -236,6 +236,7 @@ pub(super) fn sanitize_git_command_env(cmd: &mut tokio::process::Command) {
         cmd.env_remove(var);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C")
         .kill_on_drop(true);
 }
@@ -271,14 +272,37 @@ pub(super) fn build_git_network_command(
 }
 
 pub(super) async fn wait_child_with_timeout(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output> {
+    wait_child_with_stdin_timeout(child, None, timeout, label).await
+}
+
+pub(super) async fn wait_child_with_stdin_timeout(
+    mut child: tokio::process::Child,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output> {
+    let mut stdin_pipe = if stdin_bytes.is_some() {
+        child.stdin.take()
+    } else {
+        None
+    };
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
     let wait_and_drain = async {
+        let write_stdin = async {
+            if let (Some(bytes), Some(mut pipe)) = (stdin_bytes, stdin_pipe.take()) {
+                use tokio::io::AsyncWriteExt;
+                pipe.write_all(bytes).await?;
+                pipe.shutdown().await?;
+                drop(pipe);
+            }
+            std::io::Result::Ok(())
+        };
         let read_stdout = async {
             if let Some(ref mut pipe) = stdout_pipe {
                 let (buf, truncated) =
@@ -302,7 +326,9 @@ pub(super) async fn wait_child_with_timeout(
                 std::io::Result::Ok(Vec::new())
             }
         };
-        tokio::try_join!(child.wait(), read_stdout, read_stderr)
+        let (status, (), stdout, stderr) =
+            tokio::try_join!(child.wait(), write_stdin, read_stdout, read_stderr)?;
+        std::io::Result::Ok((status, stdout, stderr))
     };
 
     match tokio::time::timeout(timeout, wait_and_drain).await {
@@ -312,18 +338,38 @@ pub(super) async fn wait_child_with_timeout(
             stderr,
         }),
         Ok(Err(err)) => {
+            drop(stdin_pipe);
             drop(stdout_pipe);
             drop(stderr_pipe);
             let _ = child.kill().await;
             Err(err).with_context(|| format!("git {label} failed"))
         }
         Err(_elapsed) => {
+            drop(stdin_pipe);
             drop(stdout_pipe);
             drop(stderr_pipe);
             let _ = child.kill().await;
             anyhow::bail!("git {label} timed out after {:?}", timeout);
         }
     }
+}
+
+pub(super) async fn run_git_local_with_stdin(
+    current_dir: &Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    label: &str,
+) -> Result<std::process::Output> {
+    let mut cmd = build_git_local_command(current_dir);
+    cmd.args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn git ({label})"))?;
+    wait_child_with_stdin_timeout(child, Some(stdin_bytes), DEFAULT_GIT_LOCAL_TIMEOUT, label).await
 }
 
 pub(super) async fn run_git_command_with_timeout(
@@ -984,6 +1030,7 @@ impl GitHubPoller {
 
 pub(super) const MAX_SEMANTIC_DIFF_FILES: usize = 64;
 pub(super) const MAX_SEMANTIC_DIFF_BLOB_BYTES: usize = 512 * 1024;
+pub(super) const MAX_CAT_FILE_BATCH_BYTES: usize = MAX_GIT_STDOUT_BYTES / 2;
 
 pub(super) fn is_safe_git_rel_path(path: &str) -> bool {
     if path.is_empty()
@@ -1035,51 +1082,215 @@ pub(super) fn parse_name_status_z(stdout: &[u8]) -> Vec<(Option<String>, Option<
     out
 }
 
+pub(super) fn parse_ls_tree_z_l(
+    stdout: &[u8],
+    max_bytes: usize,
+) -> std::collections::HashMap<String, (String, usize)> {
+    let mut out = std::collections::HashMap::new();
+    for record in stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let Some(meta_bytes) = record.get(..tab_pos) else {
+            continue;
+        };
+        let Some(path_bytes) = record.get(tab_pos.saturating_add(1)..) else {
+            continue;
+        };
+        let Ok(meta) = std::str::from_utf8(meta_bytes) else {
+            continue;
+        };
+        let Ok(path) = std::str::from_utf8(path_bytes) else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or_default();
+        let obj_type = parts.next().unwrap_or_default();
+        let oid = parts.next().unwrap_or_default();
+        let size_tok = parts.next().unwrap_or_default();
+        if parts.next().is_some()
+            || obj_type != "blob"
+            || (mode != "100644" && mode != "100755")
+            || oid.is_empty()
+            || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let Ok(size_bytes) = size_tok.parse::<usize>() else {
+            continue;
+        };
+        if size_bytes > max_bytes {
+            continue;
+        }
+        out.insert(path.to_string(), (oid.to_string(), size_bytes));
+    }
+    out
+}
+
+pub(super) fn parse_cat_file_batch(
+    stdout: &[u8],
+    max_blob_bytes: usize,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let mut pos = 0usize;
+    while let Some(rest) = stdout.get(pos..) {
+        if rest.is_empty() {
+            break;
+        }
+        let Some(nl_rel) = rest.iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let Some(header_bytes) = rest.get(..nl_rel) else {
+            break;
+        };
+        let body_start = pos.saturating_add(nl_rel).saturating_add(1);
+        let Ok(header) = std::str::from_utf8(header_bytes) else {
+            break;
+        };
+        let mut parts = header.split_whitespace();
+        let oid = parts.next().unwrap_or_default();
+        let obj_type = parts.next().unwrap_or_default();
+        if obj_type == "missing" || obj_type == "ambiguous" {
+            pos = body_start;
+            continue;
+        }
+        let size_tok = parts.next().unwrap_or_default();
+        let Ok(size) = size_tok.parse::<usize>() else {
+            break;
+        };
+        let Some(body_end) = body_start.checked_add(size) else {
+            break;
+        };
+        let Some(next_pos) = body_end.checked_add(1) else {
+            break;
+        };
+        let Some(body) = stdout.get(body_start..body_end) else {
+            break;
+        };
+        if stdout.get(body_end) != Some(&b'\n') {
+            break;
+        }
+        if obj_type == "blob"
+            && size <= max_blob_bytes
+            && let Ok(text) = std::str::from_utf8(body)
+        {
+            out.insert(oid.to_string(), text.to_string());
+        }
+        pos = next_pos;
+    }
+    out
+}
+
+pub(super) fn partition_cat_file_chunks(
+    oid_sizes: &[(String, usize)],
+    max_blob_bytes: usize,
+    max_chunk_bytes: usize,
+) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current = String::new();
+    let mut current_bytes = 0usize;
+    for (oid, size) in oid_sizes {
+        if *size > max_blob_bytes || !seen.insert(oid.as_str()) {
+            continue;
+        }
+        let est = size.saturating_add(oid.len()).saturating_add(32);
+        if !current.is_empty() && current_bytes.saturating_add(est) > max_chunk_bytes {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push_str(oid);
+        current.push('\n');
+        current_bytes = current_bytes.saturating_add(est);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+pub(super) async fn batch_fetch_blobs_by_oids(
+    mirror_dir: &Path,
+    oid_sizes: &[(String, usize)],
+    max_blob_bytes: usize,
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in partition_cat_file_chunks(oid_sizes, max_blob_bytes, MAX_CAT_FILE_BATCH_BYTES) {
+        let res = run_git_local_with_stdin(
+            mirror_dir,
+            &["cat-file", "--batch"],
+            chunk.as_bytes(),
+            "cat-file --batch",
+        )
+        .await
+        .context("failed to batch read blobs for semantic AST diff")?;
+        if res.status.success() {
+            out.extend(parse_cat_file_batch(&res.stdout, max_blob_bytes));
+        }
+    }
+    Ok(out)
+}
+
+pub(super) async fn read_blobs_at_commits_batch(
+    mirror_dir: &Path,
+    requests: &[(&str, &str)],
+    max_bytes: usize,
+) -> Result<std::collections::HashMap<(String, String), String>> {
+    let mut by_commit: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for &(sha, rel_path) in requests {
+        if is_safe_git_rev(sha) && is_safe_git_rel_path(rel_path) {
+            by_commit.entry(sha).or_default().insert(rel_path);
+        }
+    }
+    if by_commit.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+
+    let mut path_to_oid: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    let mut oid_sizes: Vec<(String, usize)> = Vec::new();
+    for (sha, paths) in by_commit {
+        let mut args = Vec::with_capacity(paths.len().saturating_add(5));
+        args.extend(["ls-tree", "-z", "-l", sha, "--"]);
+        args.extend(paths.iter().copied());
+        let tree_out = run_git_local(mirror_dir, &args, "ls-tree")
+            .await
+            .context("failed to inspect blob metadata for semantic AST diff")?;
+        if !tree_out.status.success() {
+            continue;
+        }
+        for (path, (oid, size_bytes)) in parse_ls_tree_z_l(&tree_out.stdout, max_bytes) {
+            oid_sizes.push((oid.clone(), size_bytes));
+            path_to_oid.insert((sha.to_string(), path), oid);
+        }
+    }
+    if oid_sizes.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+
+    let blobs = batch_fetch_blobs_by_oids(mirror_dir, &oid_sizes, max_bytes).await?;
+    let mut out = std::collections::HashMap::new();
+    for (key, oid) in path_to_oid {
+        if let Some(text) = blobs.get(&oid) {
+            out.insert(key, text.clone());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 pub(super) async fn read_blob_text_at_commit(
     mirror_dir: &Path,
     sha: &str,
     rel_path: &str,
     max_bytes: usize,
 ) -> Result<Option<String>> {
-    if !is_safe_git_rev(sha) || !is_safe_git_rel_path(rel_path) {
-        return Ok(None);
-    }
-    let tree_out = run_git_local(
-        mirror_dir,
-        &["ls-tree", "-l", sha, "--", rel_path],
-        "ls-tree",
-    )
-    .await
-    .context("failed to inspect blob metadata for semantic AST diff")?;
-    if !tree_out.status.success() {
-        return Ok(None);
-    }
-    let listing = String::from_utf8_lossy(&tree_out.stdout);
-    let Some(entry) = listing.lines().next() else {
-        return Ok(None);
-    };
-    let mut parts = entry.split_whitespace();
-    let mode = parts.next().unwrap_or_default();
-    let obj_type = parts.next().unwrap_or_default();
-    let _oid = parts.next().unwrap_or_default();
-    let size_tok = parts.next().unwrap_or_default();
-    if obj_type != "blob" || (mode != "100644" && mode != "100755") {
-        return Ok(None);
-    }
-    let Ok(size_bytes) = size_tok.parse::<usize>() else {
-        return Ok(None);
-    };
-    if size_bytes > max_bytes {
-        return Ok(None);
-    }
-    let spec = format!("{sha}:{rel_path}");
-    let show_out = run_git_local(mirror_dir, &["show", &spec, "--"], "show")
-        .await
-        .context("failed to read blob for semantic AST diff")?;
-    if !show_out.status.success() {
-        return Ok(None);
-    }
-    Ok(String::from_utf8(show_out.stdout).ok())
+    let mut map = read_blobs_at_commits_batch(mirror_dir, &[(sha, rel_path)], max_bytes).await?;
+    Ok(map.remove(&(sha.to_string(), rel_path.to_string())))
 }
 
 pub(super) async fn compute_pr_semantic_ast_diff(
@@ -1134,30 +1345,34 @@ pub(super) async fn compute_pr_semantic_ast_diff(
         return None;
     }
     let overflow = ast_pairs.len().saturating_sub(MAX_SEMANTIC_DIFF_FILES);
+    let selected: Vec<(Option<String>, Option<String>)> = ast_pairs
+        .into_iter()
+        .take(MAX_SEMANTIC_DIFF_FILES)
+        .collect();
+    let mut requests: Vec<(&str, &str)> = Vec::new();
+    for (old_p, new_p) in &selected {
+        if let Some(p) = old_p.as_deref() {
+            requests.push((base_sha, p));
+        }
+        if let Some(p) = new_p.as_deref() {
+            requests.push((head_sha, p));
+        }
+    }
+    let blobs = read_blobs_at_commits_batch(mirror_dir, &requests, MAX_SEMANTIC_DIFF_BLOB_BYTES)
+        .await
+        .unwrap_or_default();
     let mut loaded: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    for (old_p, new_p) in ast_pairs.into_iter().take(MAX_SEMANTIC_DIFF_FILES) {
+    for (old_p, new_p) in selected {
         let display_path = match new_p.clone().or_else(|| old_p.clone()) {
             Some(p) => p,
             None => continue,
         };
-        let base_src = match old_p {
-            Some(ref p) => {
-                read_blob_text_at_commit(mirror_dir, base_sha, p, MAX_SEMANTIC_DIFF_BLOB_BYTES)
-                    .await
-                    .ok()
-                    .flatten()
-            }
-            None => None,
-        };
-        let head_src = match new_p {
-            Some(ref p) => {
-                read_blob_text_at_commit(mirror_dir, head_sha, p, MAX_SEMANTIC_DIFF_BLOB_BYTES)
-                    .await
-                    .ok()
-                    .flatten()
-            }
-            None => None,
-        };
+        let base_src = old_p
+            .as_deref()
+            .and_then(|p| blobs.get(&(base_sha.to_string(), p.to_string())).cloned());
+        let head_src = new_p
+            .as_deref()
+            .and_then(|p| blobs.get(&(head_sha.to_string(), p.to_string())).cloned());
         if base_src.is_some() || head_src.is_some() {
             loaded.push((display_path, base_src, head_src));
         }

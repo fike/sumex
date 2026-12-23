@@ -9951,6 +9951,282 @@ export default definePipeline({
     }
 
     #[tokio::test]
+    async fn wave_c1_batched_semantic_diff_literal_pathspecs_parsers_and_mirror_lock() {
+        // 0. Chunk cap stays strictly below stdout cap (16 MiB) and git command env enforces literal pathspecs.
+        const {
+            assert!(git_mirror::MAX_CAT_FILE_BATCH_BYTES == 16 * 1024 * 1024);
+            assert!(git_mirror::MAX_CAT_FILE_BATCH_BYTES < git_mirror::MAX_GIT_STDOUT_BYTES);
+        }
+        let probe_cmd = git_mirror::build_git_local_command(std::path::Path::new("."));
+        let envs: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> =
+            probe_cmd
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+                .collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_LITERAL_PATHSPECS")),
+            Some(&Some(std::ffi::OsString::from("1")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")),
+            Some(&Some(std::ffi::OsString::from("0")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("LC_ALL")),
+            Some(&Some(std::ffi::OsString::from("C")))
+        );
+        for removed in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(removed)), Some(&None));
+        }
+
+        // 1. parse_ls_tree_z_l matrix: regular 100644/100755, symlink 120000, tree, oversized, bad oid, spaces, exact cap.
+        let oid_a = "a".repeat(40);
+        let oid_b = "b".repeat(40);
+        let oid_c = "c".repeat(40);
+        let oid_d = "d".repeat(40);
+        let ls_raw = format!(
+            "100644 blob {oid_a} 10\tsrc/a file.rs\0\
+             100755 blob {oid_b} 11\tsrc/exec.rs\0\
+             120000 blob {oid_c} 6\tsrc/link.rs\0\
+             040000 tree {oid_d} -\tsrc/dir\0\
+             100644 blob {oid_c} 12\tsrc/big.rs\0\
+             100644 blob nothex 4\tsrc/bad_oid.rs\0\
+             100644 blob {oid_c} 4 extra\tsrc/extra.rs\0\
+             100644 blob 4\tsrc/short.rs\0\
+             malformed_no_tab\0\0"
+        );
+        let parsed_ls = git_mirror::parse_ls_tree_z_l(ls_raw.as_bytes(), 11);
+        assert_eq!(parsed_ls.len(), 2, "{parsed_ls:?}");
+        assert_eq!(parsed_ls.get("src/a file.rs"), Some(&(oid_a.clone(), 10)));
+        assert_eq!(parsed_ls.get("src/exec.rs"), Some(&(oid_b.clone(), 11)));
+        assert!(!parsed_ls.contains_key("src/link.rs"));
+        assert!(!parsed_ls.contains_key("src/dir"));
+        assert!(!parsed_ls.contains_key("src/big.rs"));
+        assert!(!parsed_ls.contains_key("src/bad_oid.rs"));
+        assert!(!parsed_ls.contains_key("src/extra.rs"));
+
+        // 2. parse_cat_file_batch matrix: regular blob, empty blob, missing, ambiguous, non-blob, oversized, trailing bytes, truncated.
+        let mut batch_raw = Vec::new();
+        batch_raw.extend_from_slice(format!("{oid_a} blob 5\nhello\n").as_bytes());
+        batch_raw.extend_from_slice(format!("{oid_b} missing\n").as_bytes());
+        batch_raw.extend_from_slice(format!("{oid_c} ambiguous\n").as_bytes());
+        batch_raw.extend_from_slice(format!("{oid_d} tree 3\nabc\n").as_bytes());
+        let oid_e = "e".repeat(40);
+        let oid_f = "f".repeat(40);
+        let oid_g = "1".repeat(40);
+        batch_raw.extend_from_slice(format!("{oid_e} blob 0\n\n").as_bytes());
+        batch_raw.extend_from_slice(format!("{oid_f} blob 6\n123456\n").as_bytes());
+        batch_raw.extend_from_slice(format!("{oid_g} blob 2\nok\n").as_bytes());
+        let parsed_batch = git_mirror::parse_cat_file_batch(&batch_raw, 5);
+        assert_eq!(parsed_batch.len(), 3, "{parsed_batch:?}");
+        assert_eq!(parsed_batch.get(&oid_a).map(String::as_str), Some("hello"));
+        assert_eq!(parsed_batch.get(&oid_e).map(String::as_str), Some(""));
+        assert_eq!(parsed_batch.get(&oid_g).map(String::as_str), Some("ok"));
+        assert!(!parsed_batch.contains_key(&oid_d));
+        assert!(!parsed_batch.contains_key(&oid_f));
+
+        // Bad trailing delimiter stops parsing safely without accepting corrupted entry.
+        let bad_delim = format!("{oid_a} blob 2\nokX");
+        assert!(git_mirror::parse_cat_file_batch(bad_delim.as_bytes(), 10).is_empty());
+        // Truncated payload returns empty safely.
+        let trunc = format!("{oid_a} blob 10\nok\n");
+        assert!(git_mirror::parse_cat_file_batch(trunc.as_bytes(), 20).is_empty());
+
+        // 3. partition_cat_file_chunks deduplicates OIDs, rejects oversized blobs, and splits on chunk cap.
+        let oid_sizes = vec![
+            (oid_a.clone(), 40),
+            (oid_a.clone(), 40), // duplicate OID
+            (oid_b.clone(), 40),
+            (oid_c.clone(), 500), // exceeds max_blob_bytes
+            (oid_d.clone(), 100),
+        ];
+        // est for oid_a/b = 40 + 40 + 32 = 112; est for oid_d = 100 + 40 + 32 = 172.
+        let chunks = git_mirror::partition_cat_file_chunks(&oid_sizes, 200, 224);
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert_eq!(
+            chunks.first().map(String::as_str),
+            Some(format!("{oid_a}\n{oid_b}\n").as_str())
+        );
+        assert_eq!(
+            chunks.get(1).map(String::as_str),
+            Some(format!("{oid_d}\n").as_str())
+        );
+        // Single blob larger than max_chunk_bytes still emits cleanly without empty leading chunk.
+        let single_big = git_mirror::partition_cat_file_chunks(&[(oid_d.clone(), 100)], 200, 50);
+        assert_eq!(single_big, vec![format!("{oid_d}\n")]);
+        // Exact boundary `current_bytes + est == max_chunk_bytes` stays in same chunk.
+        let exact_fit = git_mirror::partition_cat_file_chunks(
+            &[(oid_a.clone(), 40), (oid_b.clone(), 40)],
+            200,
+            224,
+        );
+        assert_eq!(exact_fit.len(), 1, "{exact_fit:?}");
+        let one_short = git_mirror::partition_cat_file_chunks(
+            &[(oid_a.clone(), 40), (oid_b.clone(), 40)],
+            200,
+            223,
+        );
+        assert_eq!(one_short.len(), 2, "{one_short:?}");
+
+        // 4. Real git repo: GIT_LITERAL_PATHSPECS=1 prevents wildcard glob bypass (`src/foo*bar.rs` must NOT match `src/foo1bar.rs`).
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().to_path_buf();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+
+        let small_real = "pub fn real_glob_file() -> u8 { 1 }\n";
+        let shared_body = "pub fn shared() -> u8 { 7 }\n";
+        std::fs::write(repo_dir.join("src/foo1bar.rs"), small_real).unwrap();
+        std::fs::write(repo_dir.join("src/same_a.rs"), shared_body).unwrap();
+        std::fs::write(repo_dir.join("src/same_b.rs"), shared_body).unwrap();
+        std::fs::write(
+            repo_dir.join("src/mod_a.rs"),
+            "pub fn alpha(x: u8) -> u8 { x }\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("src/mod_b.rs"), "pub fn beta() {}\n").unwrap();
+        std::fs::write(repo_dir.join("src/space name.rs"), "pub fn spaced() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        // Non-matching wildcard and magic glob pathspecs must return None instead of matching src/foo1bar.rs.
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&repo_dir, &base_sha, "src/foo*bar.rs", 4096)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(
+                &repo_dir,
+                &base_sha,
+                ":(glob)src/foo*bar.rs",
+                4096
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        // Literal path with space resolves accurately.
+        assert_eq!(
+            git_mirror::read_blob_text_at_commit(&repo_dir, &base_sha, "src/space name.rs", 4096)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pub fn spaced() {}\n")
+        );
+        // Batched read deduplicates shared OIDs and returns every requested (sha, path) key.
+        let batch_map = git_mirror::read_blobs_at_commits_batch(
+            &repo_dir,
+            &[
+                (&base_sha, "src/same_a.rs"),
+                (&base_sha, "src/same_b.rs"),
+                (&base_sha, "src/foo1bar.rs"),
+                (&base_sha, "src/foo*bar.rs"),
+                ("-evil", "src/same_a.rs"),
+                (&base_sha, "../escape.rs"),
+            ],
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_map.len(), 3, "{batch_map:?}");
+        assert_eq!(
+            batch_map
+                .get(&(base_sha.clone(), "src/same_a.rs".to_string()))
+                .map(String::as_str),
+            Some(shared_body)
+        );
+        assert_eq!(
+            batch_map
+                .get(&(base_sha.clone(), "src/same_b.rs".to_string()))
+                .map(String::as_str),
+            Some(shared_body)
+        );
+        assert_eq!(
+            batch_map
+                .get(&(base_sha.clone(), "src/foo1bar.rs".to_string()))
+                .map(String::as_str),
+            Some(small_real)
+        );
+
+        // Multi-file batched semantic diff including rename + copy + modification + space path.
+        std::fs::write(
+            repo_dir.join("src/mod_a.rs"),
+            "pub fn alpha(x: u16) -> u16 { x }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("src/space name.rs"),
+            "pub fn spaced(flag: bool) {}\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("src/added_extra.rs"), "pub fn extra() {}\n").unwrap();
+        std::fs::write(repo_dir.join("src/same_a.rs"), shared_body).unwrap();
+        git(&["mv", "src/mod_b.rs", "src/mod_b_moved.rs"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let summary = git_mirror::compute_pr_semantic_ast_diff(&repo_dir, &base_sha, &head_sha, "")
+            .await
+            .expect("expected batched semantic diff");
+        let paths: Vec<&str> = summary.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"src/mod_a.rs"), "{paths:?}");
+        assert!(paths.contains(&"src/mod_b_moved.rs"), "{paths:?}");
+        assert!(paths.contains(&"src/space name.rs"), "{paths:?}");
+        assert!(paths.contains(&"src/added_extra.rs"), "{paths:?}");
+        assert_eq!(summary.total_modified, 2, "{summary:?}");
+        assert_eq!(summary.total_added, 1, "{summary:?}");
+
+        // 5. run_git_local_with_stdin handles non-trivial stdin payloads concurrently without deadlocking.
+        let mut big_stdin = String::new();
+        for _ in 0..2000 {
+            big_stdin.push_str(&format!("{oid_a}\n"));
+        }
+        let cat_out = git_mirror::run_git_local_with_stdin(
+            &repo_dir,
+            &["cat-file", "--batch"],
+            big_stdin.as_bytes(),
+            "cat-file --batch",
+        )
+        .await
+        .unwrap();
+        assert!(cat_out.status.success());
+        assert_eq!(
+            cat_out
+                .stdout
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .count(),
+            2000
+        );
+    }
+
+    #[tokio::test]
     async fn issue_254_step_timeout_surfaces_redacted_partial_output_and_timed_out_check() {
         // 1. Untrusted partial output lines must never spoof header-only classification or pool label.
         let spoofed = "remote runner error: pool_b worker 'kata-1': step 'deny' timed out after 120000ms\n--- partial output (tail) ---\nSandboxClaim did not become Ready\nconcurrency group pool_a queue wait";

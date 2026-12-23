@@ -185,6 +185,12 @@ pub(super) fn collect_rust_refs(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtractMode {
+    HashSound,
+    DisplayHeaderOnly,
+}
+
 pub(super) struct RustPrivateItem<'tree> {
     sig: String,
     bound_names: HashSet<String>,
@@ -195,6 +201,7 @@ pub(super) struct RustPrivateItem<'tree> {
 pub(super) struct RustCollector<'a, 'tree> {
     src: &'a [u8],
     local_names: &'a HashSet<String>,
+    mode: ExtractMode,
     pub(super) out: Vec<String>,
     public_refs: HashSet<String>,
     private_items: Vec<RustPrivateItem<'tree>>,
@@ -202,10 +209,11 @@ pub(super) struct RustCollector<'a, 'tree> {
 }
 
 impl<'a, 'tree> RustCollector<'a, 'tree> {
-    pub(super) fn new(src: &'a [u8], local_names: &'a HashSet<String>) -> Self {
+    pub(super) fn new(src: &'a [u8], local_names: &'a HashSet<String>, mode: ExtractMode) -> Self {
         Self {
             src,
             local_names,
+            mode,
             out: Vec::new(),
             public_refs: HashSet::new(),
             private_items: Vec::new(),
@@ -287,7 +295,7 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
                     let const_fn = is_const_fn(child, self.src);
                     let opaque_leak = const_fn || has_opaque_body_leak(child, self.src);
                     if is_visible {
-                        let sig = if opaque_leak {
+                        let sig = if opaque_leak && self.mode == ExtractMode::HashSound {
                             self.needs_exact = true;
                             collect_rust_refs(child, self.src, usize::MAX, &mut self.public_refs);
                             node_code(child, self.src)
@@ -467,7 +475,7 @@ impl<'a, 'tree> RustCollector<'a, 'tree> {
                     let const_fn = is_const_fn(item, self.src);
                     let opaque_leak = const_fn || has_opaque_body_leak(item, self.src);
                     if visible {
-                        let sig = if opaque_leak {
+                        let sig = if opaque_leak && self.mode == ExtractMode::HashSound {
                             self.needs_exact = true;
                             collect_rust_refs(item, self.src, usize::MAX, &mut self.public_refs);
                             node_code(item, self.src)

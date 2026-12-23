@@ -14,7 +14,7 @@ pub use semantic_diff::{
 };
 
 use crate::cas::sha256_hex;
-use rust::{RustCollector, collect_rust_local_names};
+use rust::{ExtractMode, RustCollector, collect_rust_local_names};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -159,6 +159,15 @@ struct ExtractedApi {
 }
 
 fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> ExtractedApi {
+    extract_from_tree_with_mode(lang, root, bytes, ExtractMode::HashSound)
+}
+
+fn extract_from_tree_with_mode(
+    lang: AstLanguage,
+    root: Node<'_>,
+    bytes: &[u8],
+    mode: ExtractMode,
+) -> ExtractedApi {
     let mut signatures = Vec::new();
     let mut needs_exact = false;
     match lang {
@@ -166,9 +175,11 @@ fn extract_from_tree(lang: AstLanguage, root: Node<'_>, bytes: &[u8]) -> Extract
             let mut local_names = HashSet::new();
             collect_rust_local_names(root, bytes, &mut local_names);
             let mut mod_path = Vec::new();
-            let mut collector = RustCollector::new(bytes, &local_names);
+            let mut collector = RustCollector::new(bytes, &local_names, mode);
             collector.collect_module(root, true, &mut mod_path, 0);
-            collector.resolve_referenced_private_items();
+            if mode == ExtractMode::HashSound {
+                collector.resolve_referenced_private_items();
+            }
             signatures = collector.out;
             needs_exact = collector.needs_exact;
         }
@@ -232,6 +243,27 @@ pub fn extract_public_signatures_checked(lang: AstLanguage, source: &str) -> Opt
         return None;
     }
     Some(extract_from_tree(lang, root, source.as_bytes()).signatures)
+}
+
+/// Extracts header-only public API signatures for semantic PR diffs, returning `None` if parsing fails or has syntax errors.
+pub(super) fn extract_public_signatures_for_diff(
+    lang: AstLanguage,
+    source: &str,
+) -> Option<Vec<String>> {
+    let tree = parse_ast(lang, source)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    Some(
+        extract_from_tree_with_mode(
+            lang,
+            root,
+            source.as_bytes(),
+            ExtractMode::DisplayHeaderOnly,
+        )
+        .signatures,
+    )
 }
 
 #[cfg(test)]
