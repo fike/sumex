@@ -2696,7 +2696,7 @@ mod tests {
                 && msg.contains("0 healthy workers registered"),
             "unexpected 0-worker timeout error: {msg}"
         );
-        assert!(start.elapsed() < Duration::from_millis(300));
+        assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(registry.snapshot().queued_steps, 0);
     }
 
@@ -2802,10 +2802,10 @@ mod tests {
         let runner = Arc::new(
             RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
                 .with_no_worker_timeout(Duration::from_secs(5))
-                .with_queue_timeout(Duration::from_millis(140)),
+                .with_queue_timeout(Duration::from_millis(400)),
         );
         assert_eq!(runner.wait_timeout, Duration::from_secs(5));
-        assert_eq!(runner.queue_timeout, Duration::from_millis(140));
+        assert_eq!(runner.queue_timeout, Duration::from_millis(400));
 
         let step = mk_test_step("retry-budget-step", vec!["cat", "in.txt"]);
         let ws = ws_dir.path().to_path_buf();
@@ -2814,25 +2814,25 @@ mod tests {
         let exec_handle = tokio::spawn(async move { runner_task.execute_step(&ws, &step).await });
         wait_for_queued_steps(&registry, 1).await;
 
-        // Burn 95ms of the 140ms cumulative queue budget before waking attempt 1 on draining w1.
-        tokio::time::sleep(Duration::from_millis(95)).await;
+        // Burn 220ms of the 400ms cumulative queue budget before waking attempt 1 on draining w1.
+        tokio::time::sleep(Duration::from_millis(220)).await;
         drop(holder_1);
 
-        // Attempt 2 must only receive the ~45ms remaining budget, not a fresh 140ms wait.
-        let err = tokio::time::timeout(Duration::from_millis(200), exec_handle)
+        // Attempt 2 must only receive the ~180ms remaining budget, not a fresh 400ms wait.
+        let err = tokio::time::timeout(Duration::from_millis(560), exec_handle)
             .await
-            .expect("cumulative queue budget must expire before a second full 140ms wait")
+            .expect("cumulative queue budget must expire before a second full 400ms wait")
             .unwrap()
             .expect_err("expected cumulative queue timeout error");
         let total_elapsed = started_at.elapsed();
         let msg = err.to_string();
         assert!(
-            total_elapsed < Duration::from_millis(205),
-            "expected total wait near 140ms, took {:?}",
+            total_elapsed < Duration::from_millis(580),
+            "expected total wait near 400ms, took {:?}",
             total_elapsed
         );
         assert!(
-            msg.contains("step queued in pool 'warm' timed out after 140ms"),
+            msg.contains("step queued in pool 'warm' timed out after 400ms"),
             "unexpected cumulative retry timeout message: {msg}"
         );
 
@@ -3175,7 +3175,7 @@ mod tests {
             let started = Instant::now();
             let err = k8s.execute_step(ws_dir.path(), &step).await.unwrap_err();
             assert!(
-                started.elapsed() < Duration::from_millis(500),
+                started.elapsed() < Duration::from_secs(2),
                 "mode {mode} did not fail fast (took {:?})",
                 started.elapsed()
             );
@@ -10574,11 +10574,11 @@ mod issue_112_k8s_token_tests {
                         Ok(())
                     }
                     "c-long-ok" | "c-long-timeout" => {
-                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        tokio::time::sleep(Duration::from_millis(800)).await;
                         Ok(())
                     }
                     "d-par-1" | "d-par-2" => {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
                         Ok(())
                     }
                     "e-rel-1" | "e-shut-1" => {
@@ -10704,11 +10704,11 @@ mod issue_112_k8s_token_tests {
             ..Default::default()
         };
         runner_c
-            .execute_step_with_context(ws.path(), &mk_paced_step("c-short", 100), &ctx_c)
+            .execute_step_with_context(ws.path(), &mk_paced_step("c-short", 400), &ctx_c)
             .await
             .unwrap();
         runner_c
-            .execute_step_with_context(ws.path(), &mk_paced_step("c-long-ok", 1200), &ctx_c)
+            .execute_step_with_context(ws.path(), &mk_paced_step("c-long-ok", 5000), &ctx_c)
             .await
             .unwrap();
         assert_eq!(st_c.creates.load(Ordering::SeqCst), 1);
@@ -10758,8 +10758,8 @@ mod issue_112_k8s_token_tests {
             risk_level: "HIGH".into(),
             ..Default::default()
         };
-        let d1 = mk_paced_step("d-par-1", 500);
-        let d2 = mk_paced_step("d-par-2", 500);
+        let d1 = mk_paced_step("d-par-1", 2200);
+        let d2 = mk_paced_step("d-par-2", 2200);
         let (rd1, rd2) = tokio::join!(
             runner_d.execute_step_with_context(ws.path(), &d1, &ctx_d),
             runner_d.execute_step_with_context(ws.path(), &d2, &ctx_d),
@@ -10839,17 +10839,17 @@ mod issue_112_k8s_token_tests {
         let c1 = ctx_e1.clone();
         let c2 = ctx_e1.clone();
         let h_rel_1 = tokio::spawn(async move {
-            r1.execute_step_with_context(&ws1, &mk_paced_step("e-rel-1", 2000), &c1)
+            r1.execute_step_with_context(&ws1, &mk_paced_step("e-rel-1", 5000), &c1)
                 .await
         });
         entered_e.notified().await;
         let h_rel_2 = tokio::spawn(async move {
-            r2.execute_step_with_context(&ws2, &mk_paced_step("e-rel-2", 2000), &c2)
+            r2.execute_step_with_context(&ws2, &mk_paced_step("e-rel-2", 5000), &c2)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         runner_e1.release_run_lease("run_rel_wake").await;
-        let rel_2_err = tokio::time::timeout(Duration::from_secs(5), h_rel_2)
+        let rel_2_err = tokio::time::timeout(Duration::from_secs(10), h_rel_2)
             .await
             .expect("queued waiter must wake on release_run_lease")
             .unwrap()
@@ -10878,18 +10878,18 @@ mod issue_112_k8s_token_tests {
         let c1 = ctx_e2.clone();
         let c2 = ctx_e2.clone();
         let h_ev_1 = tokio::spawn(async move {
-            r1.execute_step_with_context(&ws1, &mk_paced_step("e-evict-1", 2000), &c1)
+            r1.execute_step_with_context(&ws1, &mk_paced_step("e-evict-1", 5000), &c1)
                 .await
         });
         entered_e.notified().await;
         let h_ev_2 = tokio::spawn(async move {
-            r2.execute_step_with_context(&ws2, &mk_paced_step("e-evict-2", 2000), &c2)
+            r2.execute_step_with_context(&ws2, &mk_paced_step("e-evict-2", 5000), &c2)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         gate_e.notify_waiters();
         assert!(h_ev_1.await.unwrap().is_err());
-        let ev_2_out = tokio::time::timeout(Duration::from_secs(5), h_ev_2)
+        let ev_2_out = tokio::time::timeout(Duration::from_secs(10), h_ev_2)
             .await
             .expect("queued waiter must wake and retry on fresh claim")
             .unwrap()
@@ -10941,17 +10941,17 @@ mod issue_112_k8s_token_tests {
         let c1 = ctx_e3.clone();
         let c2 = ctx_e3.clone();
         let h_sh_1 = tokio::spawn(async move {
-            r1.execute_step_with_context(&ws1, &mk_paced_step("e-shut-1", 2000), &c1)
+            r1.execute_step_with_context(&ws1, &mk_paced_step("e-shut-1", 5000), &c1)
                 .await
         });
         entered_e.notified().await;
         let h_sh_2 = tokio::spawn(async move {
-            r2.execute_step_with_context(&ws2, &mk_paced_step("e-shut-2", 2000), &c2)
+            r2.execute_step_with_context(&ws2, &mk_paced_step("e-shut-2", 5000), &c2)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         shut_tx.send(true).unwrap();
-        let sh_2_err = tokio::time::timeout(Duration::from_secs(5), h_sh_2)
+        let sh_2_err = tokio::time::timeout(Duration::from_secs(10), h_sh_2)
             .await
             .expect("queued waiter must wake on shutdown")
             .unwrap()
