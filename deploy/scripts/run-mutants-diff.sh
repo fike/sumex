@@ -10,6 +10,9 @@ ALLOW_NO_GIT=0
 JOBS="${SUMEX_MUTANTS_JOBS:-4}"
 TIMEOUT="${SUMEX_MUTANTS_TIMEOUT:-30}"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
+BASELINE=""
+BUILD_TIMEOUT=""
+MIN_MUTANTS_PER_SHARD=""
 SHARD=""
 PACKAGES=()
 CARGO_TEST_ARGS=()
@@ -30,6 +33,10 @@ Options:
   --jobs, -j <N>          Parallel cargo-mutants worker jobs (default: 4)
   --timeout <SECS>        Per-mutant timeout in seconds (default: 30)
   --test-tool <MODE>      Test runner mode: auto, cargo, or nextest (default: auto)
+  --baseline <MODE>       Baseline strategy passed to cargo mutants (run or skip)
+  --build-timeout <SECS>  Per-mutant build timeout in seconds passed to cargo mutants
+  --min-mutants-per-shard <N>
+                          Collapse --shard K/N when total diff mutants is small (skips empty/excess shards)
   --shard <K/N>           Run only shard K of N (passed through to cargo mutants)
   --package, -p <CRATE>   Limit mutation testing to specific package (repeatable)
   --cargo-test-arg <ARG>  Pass an extra argument to cargo test/nextest (repeatable)
@@ -97,6 +104,33 @@ while [[ $# -gt 0 ]]; do
       TEST_TOOL="${1#--test-tool=}"
       shift
       ;;
+    --baseline)
+      require_arg "$1" "$#"
+      BASELINE="$2"
+      shift 2
+      ;;
+    --baseline=*)
+      BASELINE="${1#--baseline=}"
+      shift
+      ;;
+    --build-timeout)
+      require_arg "$1" "$#"
+      BUILD_TIMEOUT="$2"
+      shift 2
+      ;;
+    --build-timeout=*)
+      BUILD_TIMEOUT="${1#--build-timeout=}"
+      shift
+      ;;
+    --min-mutants-per-shard)
+      require_arg "$1" "$#"
+      MIN_MUTANTS_PER_SHARD="$2"
+      shift 2
+      ;;
+    --min-mutants-per-shard=*)
+      MIN_MUTANTS_PER_SHARD="${1#--min-mutants-per-shard=}"
+      shift
+      ;;
     --shard)
       require_arg "$1" "$#"
       SHARD="$2"
@@ -147,6 +181,34 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$BASELINE" && "$BASELINE" != "run" && "$BASELINE" != "skip" ]]; then
+  echo "error: invalid --baseline value '${BASELINE}' (expected run or skip)" >&2
+  exit 1
+fi
+
+if [[ -n "$BUILD_TIMEOUT" && ! "$BUILD_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: invalid --build-timeout value '${BUILD_TIMEOUT}' (expected positive integer)" >&2
+  exit 1
+fi
+
+if [[ -n "$MIN_MUTANTS_PER_SHARD" && ! "$MIN_MUTANTS_PER_SHARD" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: invalid --min-mutants-per-shard value '${MIN_MUTANTS_PER_SHARD}' (expected positive integer)" >&2
+  exit 1
+fi
+
+if [[ -n "$SHARD" && -n "$MIN_MUTANTS_PER_SHARD" ]]; then
+  if [[ ! "$SHARD" =~ ^[0-9]+/[1-9][0-9]*$ ]]; then
+    echo "error: invalid --shard value '${SHARD}' (expected K/N)" >&2
+    exit 1
+  fi
+  SHARD_K=$((10#${SHARD%/*}))
+  SHARD_N=$((10#${SHARD#*/}))
+  if (( SHARD_K >= SHARD_N )); then
+    echo "error: invalid --shard value '${SHARD}' (expected K < N)" >&2
+    exit 1
+  fi
+fi
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
@@ -209,6 +271,46 @@ command -v cargo-mutants >/dev/null 2>&1 || cargo mutants --version >/dev/null 2
   exit 1
 }
 
+EFFECTIVE_SHARD="$SHARD"
+if [[ "$LIST_ONLY" -eq 0 && -n "$MIN_MUTANTS_PER_SHARD" ]]; then
+  LIST_CMD=(mutants --no-shuffle --in-diff "$EFFECTIVE_DIFF" --list)
+  if [[ -n "$MANIFEST_PATH" ]]; then
+    LIST_CMD+=(--manifest-path "$MANIFEST_PATH")
+  fi
+  if [[ "$NO_WORKSPACE" -eq 0 ]]; then
+    LIST_CMD+=(--workspace)
+  else
+    for pkg in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+      LIST_CMD+=(-p "$pkg")
+    done
+  fi
+  LIST_OUTPUT="$(cargo "${LIST_CMD[@]}")"
+  TOTAL_MUTANTS="$(printf '%s\n' "$LIST_OUTPUT" | awk 'NF { c++ } END { print c + 0 }')"
+  if (( TOTAL_MUTANTS == 0 )); then
+    echo "[mutants-diff] Diff matches 0 mutants; skipping cargo mutants."
+    exit 0
+  fi
+  if [[ -n "$SHARD" ]]; then
+    SHARD_K=$((10#${SHARD%/*}))
+    SHARD_N=$((10#${SHARD#*/}))
+    ACTIVE_SHARDS=$(( (TOTAL_MUTANTS + MIN_MUTANTS_PER_SHARD - 1) / MIN_MUTANTS_PER_SHARD ))
+    if (( ACTIVE_SHARDS < 1 )); then
+      ACTIVE_SHARDS=1
+    fi
+    if (( ACTIVE_SHARDS > SHARD_N )); then
+      ACTIVE_SHARDS="$SHARD_N"
+    fi
+    if (( SHARD_K >= ACTIVE_SHARDS )); then
+      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${MIN_MUTANTS_PER_SHARD}); shard ${SHARD} skipped."
+      exit 0
+    fi
+    EFFECTIVE_SHARD="${SHARD_K}/${ACTIVE_SHARDS}"
+    if [[ "$EFFECTIVE_SHARD" != "$SHARD" ]]; then
+      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${MIN_MUTANTS_PER_SHARD}); remapping shard ${SHARD} -> ${EFFECTIVE_SHARD}."
+    fi
+  fi
+fi
+
 CMD=(
   "${SCRIPT_DIR}/run-mutants.sh"
   --test-tool "$TEST_TOOL"
@@ -217,6 +319,14 @@ CMD=(
   --timeout "$TIMEOUT"
   --in-diff "$EFFECTIVE_DIFF"
 )
+
+if [[ -n "$BASELINE" ]]; then
+  CMD+=(--baseline "$BASELINE")
+fi
+
+if [[ -n "$BUILD_TIMEOUT" ]]; then
+  CMD+=(--build-timeout "$BUILD_TIMEOUT")
+fi
 
 if [[ -n "$MANIFEST_PATH" ]]; then
   CMD+=(--manifest-path "$MANIFEST_PATH")
@@ -234,8 +344,8 @@ if [[ "$LIST_ONLY" -eq 1 ]]; then
   CMD+=(--list)
 fi
 
-if [[ -n "$SHARD" ]]; then
-  CMD+=(--shard "$SHARD")
+if [[ -n "$EFFECTIVE_SHARD" ]]; then
+  CMD+=(--shard "$EFFECTIVE_SHARD")
 fi
 
 for arg in "${CARGO_TEST_ARGS[@]+"${CARGO_TEST_ARGS[@]}"}"; do
