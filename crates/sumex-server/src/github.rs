@@ -15200,4 +15200,118 @@ export default definePipeline({
         assert!(status_calls.load(Ordering::SeqCst) > 0);
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn s1_process_branch_push_sets_authoritative_trunk_push_for_seed_hydration() {
+        #[derive(Default)]
+        struct HydrationSpyRunner {
+            seen: std::sync::Mutex<Vec<bool>>,
+        }
+        #[async_trait::async_trait]
+        impl sumex_runner::SandboxRunner for HydrationSpyRunner {
+            fn backend_name(&self) -> &'static str {
+                "hydration_spy"
+            }
+            async fn execute_step(
+                &self,
+                _workspace_root: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
+            {
+                unreachable!("execute_step_with_context must be called")
+            }
+            async fn execute_step_with_context(
+                &self,
+                _workspace_root: &Path,
+                _step: &sumex_core::StepSpec,
+                ctx: &sumex_runner::StepDispatchContext,
+            ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
+            {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(ctx.hydrate_cargo_target_seed);
+                Ok(sumex_runner::StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "hydration_spy".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let mirrors_dir = dir.path().join("mirrors");
+        let repo_dir = repos_root.join("acme/trunk");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "trunk-hydrate",
+  steps: [step("build", { stage: "post_merge", cache_policy: "disabled", command: ["echo", "ok"] })]
+});"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+
+        let spy = Arc::new(HydrationSpyRunner::default());
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            spy.clone(),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/trunk".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:9".into(),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir,
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+        poller
+            .process_branch_push("acme/trunk", "main", &sha, None)
+            .await
+            .unwrap();
+        assert_eq!(*spy.seen.lock().unwrap(), vec![true]);
+    }
 }

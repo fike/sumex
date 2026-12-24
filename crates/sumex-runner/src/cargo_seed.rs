@@ -330,6 +330,14 @@ fn ensure_owner_writable(_path: &Path, _is_dir: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+fn handle_create_dir_result(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn copy_seed_tree_confined(
     canon_root: &Path,
     src_dir: &Path,
@@ -387,13 +395,9 @@ fn copy_seed_tree_confined(
                     "refusing to traverse non-directory destination in seed staging",
                 ));
             }
-            match dst_cap_dir.create_dir(&name) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
+            handle_create_dir_result(dst_cap_dir.create_dir(&name))?;
             let check_meta = dst_cap_dir.symlink_metadata(&name)?;
-            if check_meta.file_type().is_symlink() || !check_meta.is_dir() {
+            if !check_meta.is_dir() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "refusing symlinked destination directory during seed staging",
@@ -429,7 +433,7 @@ fn copy_seed_tree(
     depth: usize,
 ) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dst_dir) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+        Ok(meta) if !meta.is_dir() => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing symlinked or non-directory slot_dir during seed staging",
@@ -494,7 +498,7 @@ pub(super) fn stage_seed_into_slot(
 ) -> (PathBuf, CargoTargetSeedReport) {
     let t0 = Instant::now();
     if let Ok(meta) = std::fs::symlink_metadata(slot_dir)
-        && (meta.file_type().is_symlink() || !meta.is_dir())
+        && !meta.is_dir()
     {
         warn!(
             slot_dir = %slot_dir.display(),
@@ -587,7 +591,7 @@ pub(super) fn stage_seed_into_slot(
         }
         let overlay_parent = slot_dir.join(OVERLAY_SUBDIR);
         if let Ok(meta) = std::fs::symlink_metadata(&overlay_parent)
-            && (meta.file_type().is_symlink() || !meta.is_dir())
+            && !meta.is_dir()
         {
             warn!(
                 overlay_parent = %overlay_parent.display(),
@@ -1512,6 +1516,78 @@ mod tests {
                     .mode()
                     & 0o777,
                 0o444
+            );
+
+            // cap-std owner-writable helpers promote 0o555 dir -> 0o755 and 0o444 file -> 0o644.
+            let ro_dir = tmp.path().join("ro-cap-dir");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let ro_file = ro_dir.join("ro.bin");
+            std::fs::write(&ro_file, b"ro").unwrap();
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let cap_ro_dir =
+                cap_std::fs::Dir::open_ambient_dir(&ro_dir, cap_std::ambient_authority()).unwrap();
+            ensure_cap_dir_owner_writable(&cap_ro_dir).unwrap();
+            assert_eq!(
+                std::fs::metadata(&ro_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            let cap_ro_file = cap_ro_dir.open("ro.bin").unwrap();
+            ensure_cap_file_owner_writable(&cap_ro_file).unwrap();
+            assert_eq!(
+                std::fs::metadata(&ro_file).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+
+            // handle_create_dir_result swallows AlreadyExists and propagates other errors.
+            assert!(handle_create_dir_result(Ok(())).is_ok());
+            assert!(
+                handle_create_dir_result(Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "exists"
+                )))
+                .is_ok()
+            );
+            assert!(
+                handle_create_dir_result(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied"
+                )))
+                .is_err()
+            );
+
+            // copy_seed_tree rejects symlink, regular file, and ENOTDIR parent destinations.
+            assert!(copy_seed_tree(&published, &published, &slot_link, 0).is_err());
+            assert!(copy_seed_tree(&published, &published, &outside_file, 0).is_err());
+            assert!(
+                copy_seed_tree(&published, &published, &outside_file.join("child"), 0).is_err()
+            );
+
+            // Real directory at .overlay passes validation in Auto mode (unlike regular file or symlink).
+            let ovl_file_slot = tmp.path().join("slot-ovl-file");
+            std::fs::create_dir_all(&ovl_file_slot).unwrap();
+            std::fs::write(ovl_file_slot.join(OVERLAY_SUBDIR), b"not-a-dir").unwrap();
+            let (_, rep_ovl_file) =
+                stage_seed_into_slot(&ovl_file_slot, &cfg_ovl, &repo_scope, &overlays);
+            assert_eq!(rep_ovl_file.outcome, CargoTargetSeedOutcome::Error);
+
+            let ovl_real_dir_slot = tmp.path().join("slot-ovl-real-dir");
+            std::fs::create_dir_all(ovl_real_dir_slot.join(OVERLAY_SUBDIR)).unwrap();
+            let cfg_auto = CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::Auto,
+                max_copy_bytes: 6,
+                toolchain_fingerprint: fp.clone(),
+            };
+            let (_, rep_ovl_real) =
+                stage_seed_into_slot(&ovl_real_dir_slot, &cfg_auto, &repo_scope, &overlays);
+            assert!(
+                matches!(
+                    rep_ovl_real.outcome,
+                    CargoTargetSeedOutcome::HitOverlay | CargoTargetSeedOutcome::HitCopy
+                ),
+                "unexpected outcome for valid .overlay dir: {:?}",
+                rep_ovl_real.outcome
             );
         }
 

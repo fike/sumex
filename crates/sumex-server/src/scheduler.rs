@@ -706,8 +706,20 @@ fn parse_regular_pipeline_blob_oid(ls_tree_stdout: &str) -> Option<&str> {
     Some(oid)
 }
 
-fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
+fn read_bounded_utf8(reader: impl std::io::Read, max_bytes: usize) -> Option<String> {
     use std::io::Read as _;
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
     use std::process::Stdio;
     if sumex_core::SafeGitRev::parse(rev).is_err() {
         return None;
@@ -747,9 +759,8 @@ fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let mut buf = Vec::new();
-    let read_res = stdout.take(max_bytes as u64 + 1).read_to_end(&mut buf);
-    if read_res.is_err() || buf.len() > max_bytes {
+    let content = read_bounded_utf8(stdout, max_bytes);
+    if content.is_none() {
         let _ = child.kill();
         let _ = child.wait();
         return None;
@@ -758,7 +769,7 @@ fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
     if !status.success() {
         return None;
     }
-    String::from_utf8(buf).ok()
+    content
 }
 
 #[cfg(test)]
@@ -1277,6 +1288,26 @@ export default definePipeline({
             None
         );
         assert_eq!(
+            parse_regular_pipeline_blob_oid(&format!("100644 tree {ok_oid}\t.sumex/pipeline.ts\n")),
+            None
+        );
+        assert_eq!(
+            parse_regular_pipeline_blob_oid(&format!(
+                "100644 blob {ok_oid} extra\t.sumex/pipeline.ts\n"
+            )),
+            None
+        );
+        assert_eq!(
+            parse_regular_pipeline_blob_oid("100644 blob nothex\t.sumex/pipeline.ts\n"),
+            None
+        );
+        assert_eq!(
+            read_bounded_utf8(&b"12345"[..], 5).as_deref(),
+            Some("12345")
+        );
+        assert_eq!(read_bounded_utf8(&b"123456"[..], 5), None);
+        assert_eq!(read_bounded_utf8(&b"\xff\xfe"[..], 5), None);
+        assert_eq!(
             parse_regular_pipeline_blob_oid(&format!("100644 blob {ok_oid}\tother.ts\n")),
             None
         );
@@ -1320,6 +1351,17 @@ export default definePipeline({
             let sym_sha = git_rev_parse_head(&git_repo);
             assert_eq!(git_show_pipeline_at(&git_repo, &sym_sha), None);
         }
+
+        let _ = std::fs::remove_file(git_repo.join(".sumex/pipeline.ts"));
+        let exact_ok = "c".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES);
+        std::fs::write(git_repo.join(".sumex/pipeline.ts"), &exact_ok).unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "exact-limit"]);
+        let exact_sha = git_rev_parse_head(&git_repo);
+        assert_eq!(
+            git_show_pipeline_at(&git_repo, &exact_sha).as_deref(),
+            Some(exact_ok.as_str())
+        );
 
         let _ = std::fs::remove_file(git_repo.join(".sumex/pipeline.ts"));
         std::fs::write(
