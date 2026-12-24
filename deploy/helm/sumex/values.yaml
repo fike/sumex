@@ -10,6 +10,7 @@ serviceAccount:
 
 controlPlane:
   replicas: 1
+  terminationGracePeriodSeconds: 60
   image:
     repository: ghcr.io/fike/sumex-server
     tag: ""
@@ -180,6 +181,8 @@ workerPool:
   drainTimeoutSecs: 30
   terminationGracePeriodSeconds: 45
   shareCargoTarget: false
+  l1CasMaxGb: 6
+  maxCargoTargetGb: 8
   cacheSizeLimit: 10Gi
   tmpSizeLimit: 2Gi
   # Opt-in sccache compiler cache for Pool A workers (use readOnly: true for untrusted pools).
@@ -289,6 +292,8 @@ kataPool:
     secretKey: kata-worker-auth-token
   workerPort: 50052
   claimTimeoutSecs: 120
+  l1CasMaxGb: 1
+  maxCargoTargetGb: 2
   cacheSizeLimit: 2Gi
   tmpSizeLimit: 1Gi
   networkPolicyManagement: Managed

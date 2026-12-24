@@ -1366,7 +1366,13 @@ impl GitHubPoller {
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .json(body);
-            let token = self.resolve_auth_token(repo).await.ok().flatten();
+            let token = match self.resolve_auth_token(repo).await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(repo = %repo, context = context_label, error = %e, "failed resolving GitHub auth token for check-run write");
+                    return Err(CheckRunWriteError::Transient(e.to_string()));
+                }
+            };
             if let Some(ref tok) = token {
                 req = req.bearer_auth(tok);
             }
@@ -1516,7 +1522,13 @@ impl GitHubPoller {
             "{}/repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=all",
             self.config.api_base_url.trim_end_matches('/')
         ));
-        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        let mut token = match self.resolve_auth_token(repo).await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(repo = %repo, error = %e, "failed resolving GitHub auth token when listing check runs");
+                return out;
+            }
+        };
         let Ok(client) = self.http_client() else {
             return out;
         };
@@ -1527,14 +1539,36 @@ impl GitHubPoller {
             if !visited.insert(url.clone()) {
                 break;
             }
-            let mut req = client
-                .get(&url)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-            if let Some(ref tok) = token {
-                req = req.bearer_auth(tok);
+            let mut resp = None;
+            for attempt in 0..2 {
+                let mut req = client
+                    .get(&url)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28");
+                if let Some(ref tok) = token {
+                    req = req.bearer_auth(tok);
+                }
+                let Ok(r) = req.send().await else {
+                    break;
+                };
+                if attempt == 0
+                    && r.status() == reqwest::StatusCode::UNAUTHORIZED
+                    && self.config.app_auth.is_some()
+                {
+                    self.invalidate_auth_token(repo).await;
+                    token = match self.resolve_auth_token(repo).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            warn!(repo = %repo, error = %e, "failed refreshing GitHub auth token after 401 listing check runs");
+                            break;
+                        }
+                    };
+                    continue;
+                }
+                resp = Some(r);
+                break;
             }
-            let Ok(resp) = req.send().await else {
+            let Some(resp) = resp else {
                 break;
             };
             let status = resp.status();
@@ -2596,6 +2630,43 @@ impl GitHubPoller {
             "summary": truncate(&summary, 60000),
             "text": truncate(&text, 60000),
         });
+        let existing_policy_id = self
+            .list_in_flight_check_runs(repo, sha)
+            .await
+            .get("Sumex Policy")
+            .and_then(|list| list.iter().max_by_key(|c| c.id).map(|c| c.id));
+        if let Some(check_id) = existing_policy_id {
+            let patch_url = format!(
+                "{}/repos/{repo}/check-runs/{check_id}",
+                self.config.api_base_url.trim_end_matches('/')
+            );
+            let mut patch_body = serde_json::json!({
+                "status": "completed",
+                "conclusion": conclusion,
+                "output": output,
+            });
+            if let Some(url) = durl.as_deref()
+                && let Some(obj) = patch_body.as_object_mut()
+            {
+                obj.insert(
+                    "details_url".to_string(),
+                    serde_json::Value::String(url.to_string()),
+                );
+            }
+            if self
+                .send_check_run_write(
+                    repo,
+                    reqwest::Method::PATCH,
+                    &patch_url,
+                    &patch_body,
+                    "Sumex Policy",
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
         if self
             .create_check_run_ext(CreateCheckRunParams {
                 repo,

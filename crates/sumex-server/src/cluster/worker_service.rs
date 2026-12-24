@@ -35,6 +35,7 @@ pub struct WorkerNodeServiceImpl {
     pub(super) slot_sem: Arc<Semaphore>,
     pub(super) max_slots: u32,
     pub(super) active_slots: Arc<AtomicU32>,
+    pub slot_released_notify: Arc<Notify>,
     pub(super) draining: AtomicBool,
     pub(super) drain_notify: Arc<Notify>,
     pub(super) fetch_lock: tokio::sync::Mutex<()>,
@@ -86,6 +87,7 @@ impl WorkerNodeServiceImpl {
             slot_sem: Arc::new(Semaphore::new(slots)),
             max_slots: u32::try_from(slots).unwrap_or(u32::MAX),
             active_slots: Arc::new(AtomicU32::new(0)),
+            slot_released_notify: Arc::new(Notify::new()),
             draining: AtomicBool::new(false),
             drain_notify: Arc::new(Notify::new()),
             fetch_lock: tokio::sync::Mutex::new(()),
@@ -344,6 +346,7 @@ impl WorkerNodeServiceImpl {
                 MaterializedEntry::Symlink { .. } => None,
             })
             .collect();
+        let _pin_guard = self.l1_cas.pin_digests(&file_hexes);
         let (mut hits, initial_missing) =
             scan_l1_cas_missing(self.l1_cas.clone(), file_hexes).await?;
 
@@ -542,14 +545,20 @@ impl WorkerNodeServiceImpl {
 pub(super) struct ActiveSlotCounterGuard<'a> {
     pub(super) counter: &'a AtomicU32,
     pub(super) drain_notify: &'a Notify,
+    pub(super) slot_released_notify: Option<&'a Notify>,
 }
 
 impl<'a> ActiveSlotCounterGuard<'a> {
-    pub(super) fn enter(counter: &'a AtomicU32, drain_notify: &'a Notify) -> Self {
+    pub(super) fn enter_with_release_notify(
+        counter: &'a AtomicU32,
+        drain_notify: &'a Notify,
+        slot_released_notify: Option<&'a Notify>,
+    ) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         Self {
             counter,
             drain_notify,
+            slot_released_notify,
         }
     }
 }
@@ -558,6 +567,9 @@ impl Drop for ActiveSlotCounterGuard<'_> {
     fn drop(&mut self) {
         if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.drain_notify.notify_waiters();
+        }
+        if let Some(rel) = self.slot_released_notify {
+            rel.notify_waiters();
         }
     }
 }
@@ -586,7 +598,11 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         request: Request<pb::ExecuteRemoteStepRequest>,
     ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
         self.check_auth(&request)?;
-        let _active_guard = ActiveSlotCounterGuard::enter(&self.active_slots, &self.drain_notify);
+        let _active_guard = ActiveSlotCounterGuard::enter_with_release_notify(
+            &self.active_slots,
+            &self.drain_notify,
+            Some(&self.slot_released_notify),
+        );
         if self.is_draining() {
             return Err(Status::unavailable(format!(
                 "worker '{}' is draining",
@@ -612,11 +628,29 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             None
         };
 
-        let _permit = self
-            .slot_sem
-            .acquire()
-            .await
-            .map_err(|e| Status::internal(format!("slot semaphore closed: {e}")))?;
+        let _permit = {
+            let drain_notified = self.drain_notify.notified();
+            tokio::pin!(drain_notified);
+            drain_notified.as_mut().enable();
+            if self.is_draining() {
+                return Err(Status::unavailable(format!(
+                    "worker '{}' is draining",
+                    self.worker_id
+                )));
+            }
+            tokio::select! {
+                biased;
+                () = &mut drain_notified => {
+                    return Err(Status::unavailable(format!(
+                        "worker '{}' is draining",
+                        self.worker_id
+                    )));
+                }
+                res = self.slot_sem.acquire() => {
+                    res.map_err(|e| Status::internal(format!("slot semaphore closed: {e}")))?
+                }
+            }
+        };
         if self.is_draining() {
             return Err(Status::unavailable(format!(
                 "worker '{}' is draining",
@@ -647,7 +681,11 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             })?;
 
         let (output_files, output_blobs) = if out.exit_code == 0 && !step.outputs.is_empty() {
-            collect_declared_outputs(ws_dir.path(), &step.outputs)?
+            let ws_path = ws_dir.path().to_path_buf();
+            let declared = step.outputs.clone();
+            tokio::task::spawn_blocking(move || collect_declared_outputs(&ws_path, &declared))
+                .await
+                .map_err(|e| Status::internal(format!("collect declared outputs failed: {e}")))??
         } else {
             (Vec::new(), Vec::new())
         };

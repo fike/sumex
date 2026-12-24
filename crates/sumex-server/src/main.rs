@@ -1634,25 +1634,45 @@ async fn run_server_with_shutdown(
     .await?;
 
     let _ = tokio::time::timeout(Duration::from_secs(15), async {
-        for handle in [
-            gc_handle,
-            scheduler_handle,
-            poller_handle,
-            k8s_reaper_handle,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let _ = handle.await;
-        }
-        if !cp_drain.drain_async_runs(Duration::from_secs(10)).await {
-            tracing::warn!("timed out waiting for async submit_patch runs to drain");
-        }
-        if let Some(ref k8s) = k8s_runner_handle {
-            let _ = k8s.drain_claim_cleanups(Duration::from_secs(10)).await;
-        }
+        let drain_gc = async {
+            if let Some(h) = gc_handle {
+                let _ = h.await;
+            }
+        };
+        let drain_sched = async {
+            if let Some(h) = scheduler_handle {
+                let _ = h.await;
+            }
+        };
+        let drain_poller = async {
+            if let Some(h) = poller_handle {
+                let _ = h.await;
+            }
+        };
+        let drain_reaper = async {
+            if let Some(h) = k8s_reaper_handle {
+                let _ = h.await;
+            }
+        };
+        let drain_async = async {
+            let drained = cp_drain.drain_async_runs(Duration::from_secs(15)).await;
+            tracing::info!(drained, "finished draining async submit_patch runs");
+        };
+        tokio::join!(
+            drain_gc,
+            drain_sched,
+            drain_poller,
+            drain_reaper,
+            drain_async
+        );
     })
     .await;
+    if let Some(ref k8s) = k8s_runner_handle {
+        let _ = k8s.drain_claim_cleanups(Duration::from_secs(15)).await;
+    }
+    if let Err(e) = engine.cas.checkpoint_wal_truncate().await {
+        tracing::warn!(error = %e, "failed to truncate SQLite WAL during shutdown");
+    }
 
     if let Err(e) = telemetry_guard.shutdown() {
         tracing::warn!(error = %e, "failed to flush OpenTelemetry metrics on shutdown");

@@ -812,6 +812,7 @@ impl GitHubPoller {
         }
         let token = self.resolve_auth_token(repo).await?;
         let fetched_prs = self.fetch_open_prs_page(repo, token.as_deref()).await?;
+        drop(_repo_guard);
         if self.rate_limit_remaining_ms().await > 0 {
             return Ok(());
         }
@@ -1909,7 +1910,23 @@ impl GitHubPoller {
             .await;
 
         let untrusted_pr = is_untrusted_pr(repo, pr);
-        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        let token = match self.resolve_auth_token(repo).await {
+            Ok(tok) => tok,
+            Err(e) => {
+                self.report_runner_error(super::checks::RunnerErrorReport {
+                    repo,
+                    pr_number: pr.number,
+                    sha: &pr.head.sha,
+                    check_run_id,
+                    err: &e,
+                    active_token: None,
+                    attempt,
+                    max_attempts: self.max_pr_failure_attempts,
+                })
+                .await;
+                return Err(e);
+            }
+        };
         let prep_res: Result<(PathBuf, String, Option<String>)> = async {
             let mirror_path = self
                 .sync_repo_mirror(repo, pr.number, &pr.head.sha, token.as_deref())
@@ -1984,7 +2001,7 @@ impl GitHubPoller {
                 "Sumex CI",
                 &mirror_path,
                 PatchSubmission {
-                    repo_id: mirror_path.to_string_lossy().to_string(),
+                    repo_id: repo.to_string(),
                     base_commit: pr.head.sha.clone(),
                     unified_diff: unified_diff.clone(),
                     extra_files: vec![],
@@ -2230,7 +2247,36 @@ impl GitHubPoller {
             )
             .await;
 
-        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        let token = match self.resolve_auth_token(repo).await {
+            Ok(tok) => tok,
+            Err(e) => {
+                let full_err = self.sanitize_error(&format!("{e:#}"), None);
+                let _ = self
+                    .complete_check_run(
+                        repo,
+                        "Sumex CI/CD (Checks API)",
+                        sha,
+                        check_run_id,
+                        "failure",
+                        serde_json::json!({
+                            "title": truncate(&format!("Sumex CI/CD — Runner Error ({branch})"), 255),
+                            "summary": truncate(&full_err, 500),
+                        }),
+                    )
+                    .await;
+                let _ = self
+                    .post_commit_status(
+                        repo,
+                        sha,
+                        "Sumex CI",
+                        "error",
+                        &truncate(&format!("Sumex runner error: {full_err}"), 138),
+                        None,
+                    )
+                    .await;
+                return Err(e);
+            }
+        };
         let refspec = format!("+refs/heads/{branch}:refs/sumex/branch-{branch}");
         let mirror_path = match self
             .sync_repo_mirror_ref(
@@ -2305,7 +2351,7 @@ impl GitHubPoller {
                 "Sumex CI",
                 &mirror_path,
                 PatchSubmission {
-                    repo_id: mirror_path.to_string_lossy().to_string(),
+                    repo_id: repo.to_string(),
                     base_commit: sha.to_string(),
                     unified_diff,
                     extra_files: vec![],
@@ -2428,7 +2474,9 @@ impl GitHubPoller {
         if !is_safe_git_rev(sha) {
             anyhow::bail!("unsafe git revision '{sha}' for {repo} tag {tag}");
         }
-        let token = self.resolve_auth_token(repo).await.ok().flatten();
+        let token = self.resolve_auth_token(repo).await.inspect_err(|e| {
+            warn!(repo = %repo, tag = %tag, error = %e, "failed resolving GitHub auth token for release tag");
+        })?;
         let refspec = format!("+refs/tags/{tag}:refs/sumex/tag-{tag}");
         let mirror_path = self
             .sync_repo_mirror_ref(
@@ -2491,7 +2539,7 @@ impl GitHubPoller {
                 "Sumex Release",
                 &mirror_path,
                 PatchSubmission {
-                    repo_id: mirror_path.to_string_lossy().to_string(),
+                    repo_id: repo.to_string(),
                     base_commit: sha.to_string(),
                     unified_diff: String::new(),
                     extra_files: vec![],

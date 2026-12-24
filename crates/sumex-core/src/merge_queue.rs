@@ -162,6 +162,14 @@ impl SpeculativeMergeQueue {
         self.epochs.get(patch_id).copied()
     }
 
+    /// Returns the current queue status for `patch_id`, if still present in the queue.
+    pub fn item_status(&self, patch_id: &str) -> Option<QueueItemStatus> {
+        self.queue
+            .iter()
+            .find(|p| p.patch_id == patch_id)
+            .map(|p| p.status.clone())
+    }
+
     /// Returns the ordered prefix stack `[P1..Pk]` ending at `patch_id` within its
     /// `(repo_id, base_commit)` lane, or `None` if absent or beyond `max_depth`.
     pub fn patch_stack_for(&self, patch_id: &str, max_depth: usize) -> Option<PatchStackPlan> {
@@ -805,5 +813,30 @@ mod tests {
             assert_eq!(entry.status, QueueItemStatus::Speculating);
             assert_eq!(q.speculation_epoch(id), Some(expected_epoch));
         }
+    }
+
+    #[test]
+    fn pr_r1_item_status_tracks_lifecycle_and_returns_none_after_exit() {
+        let mut q = SpeculativeMergeQueue::new();
+        assert_eq!(q.item_status("missing"), None);
+        assert!(q.enqueue(mk_patch("P1", &["a.rs"])));
+        assert!(q.enqueue(mk_patch("P2", &["b.rs"])));
+        assert_eq!(q.item_status("P1"), Some(QueueItemStatus::Pending));
+        assert_eq!(q.item_status("P2"), Some(QueueItemStatus::Pending));
+
+        let _ = q.plan_speculative_batches(2);
+        let e1 = q.speculation_epoch("P1").unwrap();
+        let e2 = q.speculation_epoch("P2").unwrap();
+        assert_eq!(q.item_status("P1"), Some(QueueItemStatus::Speculating));
+        assert_eq!(q.item_status("P2"), Some(QueueItemStatus::Speculating));
+
+        let _ = q.report_outcome_for_epoch("P2", Some(e2), true);
+        assert_eq!(
+            q.item_status("P2"),
+            Some(QueueItemStatus::PassedWaitingHead)
+        );
+        let _ = q.report_outcome_for_epoch("P1", Some(e1), true);
+        assert_eq!(q.item_status("P1"), None);
+        assert_eq!(q.item_status("P2"), None);
     }
 }

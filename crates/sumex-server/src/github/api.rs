@@ -602,15 +602,32 @@ impl GitHubPoller {
         let Ok(http) = self.http_client() else {
             return "main".to_string();
         };
-        let mut req = http
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        let Ok(resp) = req.send().await else {
-            return "main".to_string();
+        let mut active_token = token.map(String::from);
+        let mut retried_401 = false;
+        let resp = loop {
+            let mut req = http
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(ref tok) = active_token {
+                req = req.bearer_auth(tok);
+            }
+            let Ok(r) = req.send().await else {
+                return "main".to_string();
+            };
+            if r.status() == StatusCode::UNAUTHORIZED
+                && self.config.app_auth.is_some()
+                && !retried_401
+            {
+                retried_401 = true;
+                self.invalidate_auth_token(repo).await;
+                active_token = match self.resolve_auth_token(repo).await {
+                    Ok(t) => t,
+                    Err(_) => return "main".to_string(),
+                };
+                continue;
+            }
+            break r;
         };
         let status = resp.status();
         self.record_rate_limit(status, resp.headers()).await;

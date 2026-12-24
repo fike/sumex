@@ -262,7 +262,7 @@ impl SandboxRunner for EnvLocalRunner {
             &workdir,
             ctx,
         )?;
-        let seed_report = maybe_stage_cargo_seed(
+        let seed_report = maybe_stage_cargo_seed_async(
             self.cargo_seed.as_ref(),
             slot_guard.as_ref(),
             workspace_root,
@@ -270,7 +270,8 @@ impl SandboxRunner for EnvLocalRunner {
             ctx,
             &self.seed_overlays,
             &mut scoped_env,
-        );
+        )
+        .await;
         let _sccache_sock_dir =
             prepare_sccache_env(self.sccache.as_ref(), step, ctx, &mut scoped_env);
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
@@ -482,7 +483,11 @@ impl SandboxRunner for EnvOverlayRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let overlay = OverlayMount::mount_or_copy(workspace_root)?;
+        let ws_root_for_ovl = workspace_root.to_path_buf();
+        let overlay =
+            tokio::task::spawn_blocking(move || OverlayMount::mount_or_copy(&ws_root_for_ovl))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))??;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
         let (mut scoped_env, slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
@@ -491,7 +496,7 @@ impl SandboxRunner for EnvOverlayRunner {
             &workdir,
             ctx,
         )?;
-        let seed_report = maybe_stage_cargo_seed(
+        let seed_report = maybe_stage_cargo_seed_async(
             self.cargo_seed.as_ref(),
             slot_guard.as_ref(),
             workspace_root,
@@ -499,7 +504,8 @@ impl SandboxRunner for EnvOverlayRunner {
             ctx,
             &self.seed_overlays,
             &mut scoped_env,
-        );
+        )
+        .await;
         let _sccache_sock_dir =
             prepare_sccache_env(self.sccache.as_ref(), step, ctx, &mut scoped_env);
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
@@ -543,20 +549,24 @@ impl SandboxRunner for EnvOverlayRunner {
     }
 }
 
-fn maybe_stage_cargo_seed(
+async fn maybe_stage_cargo_seed_async(
     seed_cfg: Option<&CargoTargetSeedConfig>,
     slot_guard: Option<&super::cargo_slots::CargoTargetSlotGuard>,
     workspace_root: &Path,
     workdir: &Path,
     ctx: &StepDispatchContext,
-    seed_overlays: &Mutex<HashMap<PathBuf, OverlayMount>>,
+    seed_overlays: &Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     scoped_env: &mut BTreeMap<String, String>,
 ) -> Option<CargoTargetSeedReport> {
-    let cfg = seed_cfg?;
-    let guard = slot_guard?;
+    let cfg = seed_cfg?.clone();
+    let slot_dir = slot_guard?.slot_dir.clone();
     let repo_scope = derive_cargo_repo_scope(workspace_root, workdir, ctx);
-    let (target_dir, report) =
-        stage_seed_into_slot(&guard.slot_dir, cfg, &repo_scope, seed_overlays);
+    let overlays = Arc::clone(seed_overlays);
+    let (target_dir, report) = tokio::task::spawn_blocking(move || {
+        stage_seed_into_slot(&slot_dir, &cfg, &repo_scope, &overlays)
+    })
+    .await
+    .ok()?;
     scoped_env.insert(
         "CARGO_TARGET_DIR".to_string(),
         target_dir.to_string_lossy().into_owned(),

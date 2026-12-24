@@ -640,7 +640,7 @@ impl SumexEngine {
         let wait_timeout = self.merge_queue_config.effective_wait_timeout();
         let wait_deadline = tokio::time::Instant::now() + wait_timeout;
 
-        loop {
+        'spec: loop {
             let notified = self.merge_coordinator.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1097,6 +1097,7 @@ impl SumexEngine {
                 self.merge_coordinator
                     .cancel_invalidated(&report.invalidated_patch_ids);
             } else if report.status_after == Some(QueueItemStatus::Merged) {
+                let _lane_merge_guard = self.merge_coordinator.lock_lane_merge(&lane_key).await;
                 let mut promoted_pairs = Vec::with_capacity(report.promoted_patches.len());
                 for p in &report.promoted_patches {
                     if let Some(meta) = self.merge_coordinator.take_entry(&p.patch_id) {
@@ -1147,8 +1148,94 @@ impl SumexEngine {
                 }
                 self.merge_coordinator.notify_waiters();
             } else {
-                // PassedWaitingHead: keep MergeEntryMeta registered until lane head promotes it.
+                // PassedWaitingHead: keep MergeEntryMeta registered and wait until lane head
+                // either promotes this patch to Merged or fails and invalidates it back to Pending.
+                *queued_in_mq = true;
+                let virtual_tree_hash_saved = active_ws.virtual_tree_hash.clone();
+                drop(active_ws);
+                drop(run_permit.take());
                 self.merge_coordinator.notify_waiters();
+
+                loop {
+                    let wait_notified = self.merge_coordinator.notify.notified();
+                    tokio::pin!(wait_notified);
+                    wait_notified.as_mut().enable();
+
+                    let status_now = {
+                        let mq = self
+                            .merge_queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        mq.item_status(&run_id)
+                    };
+                    match status_now {
+                        None | Some(QueueItemStatus::Merged | QueueItemStatus::Rejected) => {
+                            *queued_in_mq = false;
+                            return self
+                                .finalize_terminal_run(TerminalRunInput {
+                                    run_id: &run_id,
+                                    sub: &sub,
+                                    tx,
+                                    observer: observer.as_ref(),
+                                    virtual_tree_hash: &virtual_tree_hash_saved,
+                                    final_state: "PASSED",
+                                    patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                                    policy_eval,
+                                    steps: outcome.step_results,
+                                    diagnostics: outcome.diagnostics,
+                                    eval_verdicts: outcome.eval_verdicts,
+                                    dag: Some(&outcome.dag),
+                                    pipeline_sha256: outcome.pipeline_sha256.as_deref(),
+                                    head_sha: options.head_sha.as_deref(),
+                                    best_effort: false,
+                                })
+                                .await;
+                        }
+                        Some(QueueItemStatus::Pending) => {
+                            respec_retries = respec_retries.saturating_add(1);
+                            if exceeded_respec_retries(respec_retries) {
+                                self.reject_and_cleanup_queue_entry(
+                                    &run_id,
+                                    &lane_key,
+                                    None,
+                                    queued_in_mq,
+                                );
+                                return Err(anyhow::anyhow!(
+                                    "speculative merge queue exceeded max re-speculation retries ({MAX_SPECULATION_RETRIES})"
+                                ));
+                            }
+                            continue 'spec;
+                        }
+                        Some(QueueItemStatus::PassedWaitingHead | QueueItemStatus::Speculating) => {
+                            match await_merge_queue_signal(
+                                &mut ext_cancel_rx,
+                                wait_notified,
+                                wait_deadline,
+                            )
+                            .await
+                            {
+                                QueueWaitOutcome::Notified => continue,
+                                outcome => {
+                                    return Err(self
+                                        .abort_queued_wait(AbortQueuedWaitInput {
+                                            outcome,
+                                            cancel_reason: "run cancelled while waiting for lane head merge",
+                                            wait_timeout,
+                                            run_id: &run_id,
+                                            lane_key: &lane_key,
+                                            queued_in_mq,
+                                            sub: &sub,
+                                            tx,
+                                            observer: observer.as_ref(),
+                                            t0,
+                                            policy_eval: individual_policy,
+                                        })
+                                        .await);
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             let final_state = if outcome.any_failed {
@@ -2089,7 +2176,22 @@ impl SumexEngine {
                             sumex_runner::StepExecutionOutput,
                             Vec<sumex_core::patch::CollectedOutput>,
                         )> {
-                            let overlay = sumex_runner::OverlayMount::mount_or_copy(ws_root)?;
+                            let overlay = if runner.isolates_workspace() {
+                                None
+                            } else {
+                                let ws_buf = ws_root.to_path_buf();
+                                Some(
+                                    tokio::task::spawn_blocking(move || {
+                                        sumex_runner::OverlayMount::mount_or_copy(&ws_buf)
+                                    })
+                                    .await
+                                    .context("overlay mount task panicked")??,
+                                )
+                            };
+                            let exec_root = overlay
+                                .as_ref()
+                                .map(|o| o.merged_dir.as_path())
+                                .unwrap_or(ws_root);
                             let out = tokio::select! {
                                 biased;
                                 () = wait_for_shutdown(&mut cancel_rx) => {
@@ -2097,13 +2199,13 @@ impl SumexEngine {
                                         reason: format!("run cancelled during step '{}'", step.id),
                                     }));
                                 }
-                                res = runner.execute_step_with_context(&overlay.merged_dir, step, dispatch_ctx) => {
+                                res = runner.execute_step_with_context(exec_root, step, dispatch_ctx) => {
                                     res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(secrets, runtime_secrets, &e.to_string())))?
                                 }
                             };
                             let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
                                 sumex_core::patch::collect_declared_output_files(
-                                    &overlay.merged_dir,
+                                    exec_root,
                                     &step.outputs,
                                 )?
                             } else {

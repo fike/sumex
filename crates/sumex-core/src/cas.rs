@@ -370,6 +370,9 @@ impl CasStore {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(std::time::Duration::from_secs(30));
         let pool = SqlitePool::connect_with(opts).await?;
+        let _ = sqlx::query("PRAGMA journal_size_limit = 67108864;")
+            .execute(&pool)
+            .await;
 
         apply_schema_migrations(&pool).await?;
         let _ = init_lock.unlock();
@@ -1128,6 +1131,14 @@ impl CasStore {
         .await
     }
 
+    /// Flushes and truncates the SQLite WAL file cleanly (e.g. during graceful shutdown).
+    pub async fn checkpoint_wal_truncate(&self) -> Result<()> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Prunes stale `action_cache` entries, optional old terminal `runs` rows, stale `.tmp.` files,
     /// and unreferenced CAS blobs older than `opts.min_blob_age_secs`.
     pub async fn gc_with_options(&self, opts: GcOptions) -> Result<GcStats> {
@@ -1167,8 +1178,11 @@ impl CasStore {
             0
         };
 
-        let live_hashes = gc_collect_live_hashes_paged(&mut tx, GC_PAGE_SIZE).await?;
-        tx.commit().await?;
+        let live_hashes = {
+            tx.commit().await?;
+            let mut read_conn = self.pool.acquire().await?;
+            gc_collect_live_hashes_paged(&mut read_conn, GC_PAGE_SIZE).await?
+        };
 
         on_snapshot.await;
 
@@ -1399,7 +1413,7 @@ where
 }
 
 async fn gc_collect_live_hashes_paged(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     page_size: i64,
 ) -> Result<HashSet<String>> {
     let mut live_hashes: HashSet<String> = HashSet::new();
@@ -1410,7 +1424,7 @@ async fn gc_collect_live_hashes_paged(
         )
         .bind(last_cache_rowid)
         .bind(page_size)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *conn)
         .await?;
         if rows.is_empty() {
             break;
@@ -1435,7 +1449,7 @@ async fn gc_collect_live_hashes_paged(
         )
         .bind(last_run_rowid)
         .bind(page_size)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *conn)
         .await?;
         if rows.is_empty() {
             break;
@@ -3796,6 +3810,38 @@ mod tests {
         assert_eq!(
             cas.get_blob(&bundle_hash).await.unwrap(),
             b"{\"bundle\":true}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pr_r1_checkpoint_wal_truncate_succeeds_after_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let _ = cas.put_blob(b"wal-checkpoint-payload").await.unwrap();
+        cas.upsert_run(&StoredRun {
+            run_id: "r-wal".into(),
+            repo_id: "fike/sumex".into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 1,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let wal_path = dir.path().join("sumex.db-wal");
+        assert!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "expected non-empty sumex.db-wal before checkpoint"
+        );
+        cas.checkpoint_wal_truncate().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+            0,
+            "checkpoint_wal_truncate must truncate sumex.db-wal to 0 bytes"
         );
     }
 }

@@ -41,6 +41,10 @@ pub(super) fn format_queue_timeout_error(
 }
 
 /// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
+pub(super) fn retry_jitter_ms(attempt: usize) -> u64 {
+    50 + ((attempt as u64) * 25).min(100)
+}
+
 pub struct RemoteWorkerPoolRunner {
     pub registry: Arc<WorkerRegistry>,
     pub pool: String,
@@ -464,6 +468,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                         pool = %self.pool,
                         "worker unavailable; retrying step on peer worker"
                     );
+                    tokio::time::sleep(Duration::from_millis(retry_jitter_ms(attempt))).await;
                 }
             }
         }

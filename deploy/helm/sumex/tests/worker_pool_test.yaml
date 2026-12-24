@@ -32,6 +32,12 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--drain-timeout-secs=30"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--l1-cas-max-gb=6"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--max-cargo-target-gb=8"
       - equal:
           path: spec.template.spec.containers[0].securityContext.runAsNonRoot
           value: true

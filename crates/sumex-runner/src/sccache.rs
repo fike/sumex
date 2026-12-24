@@ -15,7 +15,7 @@ use sumex_core::{IsolationTier, Stage, StepSpec};
 use tokio::process::{Child, Command};
 use tracing::{debug, warn};
 
-const SCCACHE_IDLE_TIMEOUT_SECS: &str = "600";
+const SCCACHE_IDLE_TIMEOUT_SECS: &str = "0";
 const SCCACHE_START_TIMEOUT: Duration = Duration::from_secs(2);
 const SCCACHE_START_POLL: Duration = Duration::from_millis(10);
 const SCCACHE_STATS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -199,6 +199,7 @@ pub(crate) fn prepare_sccache_env(
         "SCCACHE_IDLE_TIMEOUT".to_string(),
         SCCACHE_IDLE_TIMEOUT_SECS.to_string(),
     );
+    scoped_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
     if !read_only && is_valid_sccache_max_size(&cfg.max_size) {
         scoped_env.insert(
             "SCCACHE_CACHE_SIZE".to_string(),
@@ -219,9 +220,9 @@ pub(crate) struct SccacheServerGuard {
     bin: PathBuf,
     sock_path: PathBuf,
     path_env: Option<String>,
-    child: Child,
     #[cfg(unix)]
     pg_guard: super::process::ProcessGroupGuard,
+    child: Child,
 }
 
 impl SccacheServerGuard {
@@ -268,14 +269,18 @@ impl SccacheServerGuard {
 
         let deadline = Instant::now() + SCCACHE_START_TIMEOUT;
         loop {
-            if sock_path.exists() {
+            #[cfg(unix)]
+            let ready = std::os::unix::net::UnixStream::connect(&sock_path).is_ok();
+            #[cfg(not(unix))]
+            let ready = sock_path.exists();
+            if ready {
                 return Some(Self {
                     bin,
                     sock_path,
                     path_env,
-                    child,
                     #[cfg(unix)]
                     pg_guard,
+                    child,
                 });
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -296,26 +301,32 @@ impl SccacheServerGuard {
         }
     }
 
-    pub(crate) async fn collect_stats_and_stop(mut self) -> SccacheStats {
+    pub(crate) async fn collect_stats_and_stop(mut self, collect_stats: bool) -> SccacheStats {
         let sock_str = self.sock_path.to_string_lossy().into_owned();
-        let mut stats_cmd = Command::new(&self.bin);
-        stats_cmd
-            .args(["--show-stats", "--stats-format=json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .env_clear()
-            .env("SCCACHE_SERVER_UDS", &sock_str)
-            .env("SCCACHE_NO_DAEMON", "1");
-        if let Some(ref path) = self.path_env {
-            stats_cmd.env("PATH", path);
-        }
-        let stats = match tokio::time::timeout(SCCACHE_STATS_TIMEOUT, stats_cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => {
-                parse_sccache_stats_json(&out.stdout).unwrap_or_default()
+        let stats = if collect_stats {
+            let mut stats_cmd = Command::new(&self.bin);
+            stats_cmd
+                .args(["--show-stats", "--stats-format=json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .env_clear()
+                .env("SCCACHE_SERVER_UDS", &sock_str)
+                .env("SCCACHE_NO_DAEMON", "1");
+            #[cfg(unix)]
+            stats_cmd.process_group(0);
+            if let Some(ref path) = self.path_env {
+                stats_cmd.env("PATH", path);
             }
-            _ => SccacheStats::default(),
+            match tokio::time::timeout(SCCACHE_STATS_TIMEOUT, stats_cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => {
+                    parse_sccache_stats_json(&out.stdout).unwrap_or_default()
+                }
+                _ => SccacheStats::default(),
+            }
+        } else {
+            SccacheStats::default()
         };
 
         let mut stop_cmd = Command::new(&self.bin);
@@ -328,6 +339,8 @@ impl SccacheServerGuard {
             .env_clear()
             .env("SCCACHE_SERVER_UDS", &sock_str)
             .env("SCCACHE_NO_DAEMON", "1");
+        #[cfg(unix)]
+        stop_cmd.process_group(0);
         if let Some(ref path) = self.path_env {
             stop_cmd.env("PATH", path);
         }
@@ -529,12 +542,29 @@ if [ "${SCCACHE_START_SERVER:-0}" = "1" ]; then
       printf 'readonly\n' > "${TMPDIR:-/tmp}/sumex-sccache-probe" 2>/dev/null || true
     fi
   fi
-  : > "${SCCACHE_SERVER_UDS}"
-  trap 'rm -f "${SCCACHE_SERVER_UDS}"; exit 0' TERM INT
-  while [ -e "${SCCACHE_SERVER_UDS}" ]; do
-    sleep 0.02
-  done
-  exit 0
+  PY=/usr/bin/python3
+  [ -x "$PY" ] || PY=python3
+  exec "$PY" -c 'import os, signal, socket, sys
+p = os.environ["SCCACHE_SERVER_UDS"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p); s.listen(8); s.settimeout(0.1)
+run = True
+def stop(*_):
+    global run
+    run = False
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while run and os.path.exists(p):
+    try:
+        c, _ = s.accept(); c.close()
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+s.close()
+if os.path.exists(p):
+    os.unlink(p)
+'
 fi
 if [ "${1:-}" = "--show-stats" ]; then
   printf '{"stats":{"cache_hits":{"counts":{"Rust":9}},"cache_misses":{"counts":{"Rust":3}}}}\n'
@@ -684,12 +714,29 @@ exit 0
         let fake_bin = tmp.path().join("sccache-bad-stats");
         let script = r#"#!/bin/sh
 if [ "${SCCACHE_START_SERVER:-0}" = "1" ]; then
-  : > "${SCCACHE_SERVER_UDS}"
-  trap 'rm -f "${SCCACHE_SERVER_UDS}"; exit 0' TERM INT
-  while [ -e "${SCCACHE_SERVER_UDS}" ]; do
-    sleep 0.02
-  done
-  exit 0
+  PY=/usr/bin/python3
+  [ -x "$PY" ] || PY=python3
+  exec "$PY" -c 'import os, signal, socket
+p = os.environ["SCCACHE_SERVER_UDS"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p); s.listen(8); s.settimeout(0.1)
+run = True
+def stop(*_):
+    global run
+    run = False
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while run and os.path.exists(p):
+    try:
+        c, _ = s.accept(); c.close()
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+s.close()
+if os.path.exists(p):
+    os.unlink(p)
+'
 fi
 if [ "${1:-}" = "--show-stats" ]; then
   printf '{"stats":{"cache_hits":5,"cache_misses":2}}\n'
@@ -725,5 +772,97 @@ exit 0
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.compiler_cache_hits, 0);
         assert_eq!(out.compiler_cache_misses, 0);
+    }
+
+    #[tokio::test]
+    async fn pr_r1_sccache_disables_idle_daemon_and_skips_stats_on_timeout() {
+        use crate::RunnerError;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let stats_marker = tmp.path().join("stats-called");
+        let fake_bin = tmp.path().join("sccache-timeout");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "${{SCCACHE_START_SERVER:-0}}" = "1" ]; then
+  PY=/usr/bin/python3
+  [ -x "$PY" ] || PY=python3
+  exec "$PY" -c 'import os, signal, socket
+p = os.environ["SCCACHE_SERVER_UDS"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p); s.listen(8); s.settimeout(0.1)
+run = True
+def stop(*_):
+    global run
+    run = False
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while run and os.path.exists(p):
+    try:
+        c, _ = s.accept(); c.close()
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+s.close()
+if os.path.exists(p):
+    os.unlink(p)
+'
+fi
+if [ "${{1:-}}" = "--show-stats" ]; then
+  : > "{}"
+  printf '{{"stats":{{"cache_hits":1,"cache_misses":0}}}}\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "--stop-server" ]; then
+  rm -f "${{SCCACHE_SERVER_UDS}}"
+  exit 0
+fi
+exit 0
+"#,
+            stats_marker.display()
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = SccacheConfig {
+            binary: fake_bin,
+            cache_dir,
+            max_size: "1G".into(),
+            force_read_only: false,
+        };
+        let mut scoped_env = BTreeMap::new();
+        let step = mk_step("env-check", vec!["true"]);
+        let ctx = StepDispatchContext {
+            repo_id: "fike/sumex".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let _sock = prepare_sccache_env(Some(&cfg), &step, &ctx, &mut scoped_env).unwrap();
+        assert_eq!(
+            scoped_env.get("SCCACHE_IDLE_TIMEOUT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            scoped_env.get("SCCACHE_NO_DAEMON").map(String::as_str),
+            Some("1")
+        );
+
+        let mut slow_step = mk_step("slow", vec!["sleep", "5"]);
+        slow_step.resources.timeout_ms = 100;
+        let runner = LocalIsolatedRunner::with_extra_env(BTreeMap::new()).with_sccache(cfg);
+        let err = runner
+            .execute_step_with_context(ws.path(), &slow_step, &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RunnerError::TimedOut { .. }), "got: {err:?}");
+        assert!(
+            !stats_marker.exists(),
+            "--show-stats must be skipped when step times out"
+        );
     }
 }

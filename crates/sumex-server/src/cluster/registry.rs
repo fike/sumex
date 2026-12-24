@@ -293,6 +293,7 @@ pub(super) struct QueuedWaiter {
     pub(super) ticket_id: u64,
     pub(super) pool: String,
     pub(super) demand: StepResourceDemand,
+    pub(super) excluded_workers: HashSet<String>,
 }
 
 /// Control-plane registry tracking remote workers, active run workspaces, and queued demand.
@@ -356,55 +357,48 @@ impl WorkerRegistry {
                         .saturating_sub(w.in_flight.max(w.reported_active_slots))
                 })
                 .unwrap_or(0);
-            let (
-                generation,
-                preserved_l1,
-                preserved_pressure,
-                preserved_reported_active,
-                preserved_failures,
-            ) = match state.worker_generations.get(&req.worker_id) {
-                Some(prev)
-                    if prev.endpoint == req.endpoint && prev.boot_nonce == req.boot_nonce =>
-                {
-                    let (l1, pressure, reported_active) = match state.workers.get(&req.worker_id) {
-                        Some(w) => (
-                            w.l1_cached_blobs,
-                            w.pressure.clone().or_else(|| prev.pressure.clone()),
-                            w.reported_active_slots,
-                        ),
-                        None => (
-                            prev.l1_cached_blobs,
-                            prev.pressure.clone(),
-                            prev.reported_active_slots,
-                        ),
-                    };
-                    (
-                        prev.generation,
-                        l1,
-                        pressure,
-                        reported_active,
-                        prev.consecutive_transport_failures,
-                    )
-                }
-                Some(prev) => {
-                    let prev_gen = prev.generation;
-                    topology_changed = true;
-                    state
-                        .active_leases
-                        .retain(|_, l| !(l.worker_id == req.worker_id && l.generation == prev_gen));
-                    let next_gen = state.next_generation;
-                    state.next_generation = state.next_generation.saturating_add(1);
-                    (next_gen, 0, None, 0, 0)
-                }
-                None => {
-                    if state.workers.contains_key(&req.worker_id) {
-                        topology_changed = true;
+            let (generation, preserved_l1, preserved_pressure, preserved_reported_active) =
+                match state.worker_generations.get(&req.worker_id) {
+                    Some(prev)
+                        if !req.boot_nonce.is_empty()
+                            && prev.endpoint == req.endpoint
+                            && prev.boot_nonce == req.boot_nonce =>
+                    {
+                        let (l1, pressure, reported_active) =
+                            match state.workers.get(&req.worker_id) {
+                                Some(w) => (
+                                    w.l1_cached_blobs,
+                                    w.pressure.clone().or_else(|| prev.pressure.clone()),
+                                    w.reported_active_slots,
+                                ),
+                                None => (
+                                    prev.l1_cached_blobs,
+                                    prev.pressure.clone(),
+                                    prev.reported_active_slots,
+                                ),
+                            };
+                        (prev.generation, l1, pressure, reported_active)
                     }
-                    let next_gen = state.next_generation;
-                    state.next_generation = state.next_generation.saturating_add(1);
-                    (next_gen, 0, None, 0, 0)
-                }
-            };
+                    Some(prev) => {
+                        let prev_gen = prev.generation;
+                        topology_changed = true;
+                        state.active_leases.retain(|_, l| {
+                            !(l.worker_id == req.worker_id && l.generation == prev_gen)
+                        });
+                        let next_gen = state.next_generation;
+                        state.next_generation = state.next_generation.saturating_add(1);
+                        (next_gen, 0, None, 0)
+                    }
+                    None => {
+                        if state.workers.contains_key(&req.worker_id) {
+                            topology_changed = true;
+                        }
+                        let next_gen = state.next_generation;
+                        state.next_generation = state.next_generation.saturating_add(1);
+                        (next_gen, 0, None, 0)
+                    }
+                };
+            let preserved_failures = 0;
             let (in_flight, used_vcpus, used_memory_mb) =
                 state.reserved_for(&req.worker_id, generation);
             let effective_slots =
@@ -482,6 +476,7 @@ impl WorkerRegistry {
                     gen_state.l1_cached_blobs = req.l1_cached_blobs;
                     gen_state.pressure = pressure_copy;
                     gen_state.reported_active_slots = req.active_slots;
+                    gen_state.consecutive_transport_failures = 0;
                 }
                 (true, new_available > prev_available)
             } else {
@@ -903,6 +898,7 @@ impl WorkerRegistry {
         let head_ticket = head.ticket_id;
         let head_pool = head.pool.clone();
         let head_demand = head.demand;
+        let head_excluded = head.excluded_workers.clone();
 
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
@@ -923,6 +919,27 @@ impl WorkerRegistry {
                 None,
                 excluded_workers,
             );
+        }
+
+        // If the head waiter excluded specific workers (e.g., transport retry), allow waiters
+        // behind it to backfill onto those head-excluded workers without starving the head.
+        if !head_excluded.is_empty() {
+            let mut backfill_excluded = excluded_workers.clone();
+            for wid in state.workers.keys() {
+                if !head_excluded.contains(wid) {
+                    backfill_excluded.insert(wid.clone());
+                }
+            }
+            if let Some(lease) = self.try_reserve_resources_inner(
+                &mut state,
+                pool,
+                repo_id,
+                demand,
+                None,
+                &backfill_excluded,
+            ) {
+                return Some(lease);
+            }
         }
 
         let head_vcpus = head_demand.vcpus.max(1);
@@ -1004,7 +1021,7 @@ impl WorkerRegistry {
             return Ok(lease);
         }
 
-        let queue_guard = QueueWaiterGuard::enter(self, pool, demand);
+        let queue_guard = QueueWaiterGuard::enter(self, pool, demand, excluded_workers);
         let (bounded_deadline, no_worker_timeout, queue_deadline, max_queue_wait) = match mode {
             AcquireWaitMode::Bounded(timeout) => {
                 (Some(Instant::now() + timeout), timeout, None, None)
@@ -1343,6 +1360,7 @@ impl<'a> QueueWaiterGuard<'a> {
         registry: &'a WorkerRegistry,
         pool: &str,
         demand: StepResourceDemand,
+        excluded_workers: &HashSet<String>,
     ) -> Self {
         let mut q = registry
             .wait_queue
@@ -1353,6 +1371,7 @@ impl<'a> QueueWaiterGuard<'a> {
             ticket_id,
             pool: pool.to_string(),
             demand,
+            excluded_workers: excluded_workers.clone(),
         });
         registry.queued_steps.fetch_add(1, Ordering::AcqRel);
         Self {
