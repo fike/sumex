@@ -347,6 +347,21 @@ fn handle_create_dir_result(res: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
+fn copy_or_reflink_file<F>(
+    src_file: &mut std::fs::File,
+    dst_file: &mut cap_std::fs::File,
+    try_reflink: F,
+) -> std::io::Result<bool>
+where
+    F: FnOnce(&std::fs::File, &cap_std::fs::File) -> bool,
+{
+    if try_reflink(src_file, dst_file) {
+        return Ok(true);
+    }
+    std::io::copy(src_file, dst_file)?;
+    Ok(false)
+}
+
 fn copy_seed_tree_confined(
     canon_root: &Path,
     src_dir: &Path,
@@ -428,21 +443,19 @@ fn copy_seed_tree_confined(
             let mut opts = cap_std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             let mut dst_file = dst_cap_dir.open_with(&name, &opts)?;
-            let reflinked = {
+            copy_or_reflink_file(&mut src_file, &mut dst_file, |src, dst| {
                 #[cfg(unix)]
                 {
-                    let dst_clone = dst_file.try_clone().ok();
-                    dst_clone
-                        .is_some_and(|d| super::try_reflink_files(&src_file, &d.into_std()).is_ok())
+                    dst.try_clone()
+                        .ok()
+                        .is_some_and(|d| super::try_reflink_files(src, &d.into_std()).is_ok())
                 }
                 #[cfg(not(unix))]
                 {
+                    let _ = (src, dst);
                     false
                 }
-            };
-            if !reflinked {
-                std::io::copy(&mut src_file, &mut dst_file)?;
-            }
+            })?;
             ensure_cap_file_owner_writable(&dst_file)?;
         }
     }
@@ -2788,5 +2801,37 @@ mod tests {
                 .unwrap();
         assert_eq!(err_rep.outcome, SeedHydrationOutcome::Error);
         assert!(last_publish.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pr_r1_copy_or_reflink_file_skips_copy_when_reflinked_and_falls_back_otherwise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("src.bin");
+        std::fs::write(&src_path, b"seed-payload-bytes").unwrap();
+        let cap_dir =
+            cap_std::fs::Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap();
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+
+        let mut src_fallback = std::fs::File::open(&src_path).unwrap();
+        let mut dst_fallback = cap_dir.open_with("copied.bin", &opts).unwrap();
+        let did_reflink_fallback =
+            copy_or_reflink_file(&mut src_fallback, &mut dst_fallback, |_, _| false).unwrap();
+        assert!(!did_reflink_fallback);
+        assert_eq!(
+            std::fs::read(tmp.path().join("copied.bin")).unwrap(),
+            b"seed-payload-bytes"
+        );
+
+        let mut src_reflink = std::fs::File::open(&src_path).unwrap();
+        let mut dst_reflink = cap_dir.open_with("reflinked.bin", &opts).unwrap();
+        let did_reflink_ok =
+            copy_or_reflink_file(&mut src_reflink, &mut dst_reflink, |_, _| true).unwrap();
+        assert!(did_reflink_ok);
+        assert!(
+            std::fs::read(tmp.path().join("reflinked.bin"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }
