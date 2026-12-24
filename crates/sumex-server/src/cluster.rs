@@ -1731,6 +1731,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_fetch_auth_enforces_single_token_and_open_modes() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(srv_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // 1. Primary auth_token only (fetch_only_auth_token is None)
+        let primary_only = WorkerRegistryGrpcService::new(registry.clone())
+            .with_auth_token(Some("primary-worker-token".into()));
+        assert_eq!(
+            primary_only
+                .check_fetch_auth(&tonic::Request::new(()))
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            primary_only
+                .check_fetch_auth(&with_bearer_auth((), Some("wrong-token")).unwrap())
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert!(
+            primary_only
+                .check_fetch_auth(&with_bearer_auth((), Some("primary-worker-token")).unwrap())
+                .is_ok()
+        );
+
+        // 2. Fetch-only auth_token only (auth_token is None)
+        let fetch_only = WorkerRegistryGrpcService::new(registry.clone())
+            .with_fetch_only_auth_token(Some("pool-b-fetch-token".into()));
+        assert_eq!(
+            fetch_only
+                .check_fetch_auth(&tonic::Request::new(()))
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            fetch_only
+                .check_fetch_auth(&with_bearer_auth((), Some("wrong-token")).unwrap())
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert!(
+            fetch_only
+                .check_fetch_auth(&with_bearer_auth((), Some("pool-b-fetch-token")).unwrap())
+                .is_ok()
+        );
+
+        // 3. Neither token configured: unauthenticated requests allowed
+        let open = WorkerRegistryGrpcService::new(registry);
+        assert!(open.check_fetch_auth(&tonic::Request::new(())).is_ok());
+    }
+
+    #[tokio::test]
     async fn grpc_worker_services_enforce_bearer_auth_and_dispatch_end_to_end() {
         let srv_dir = tempfile::tempdir().unwrap();
         let w_dir = tempfile::tempdir().unwrap();
