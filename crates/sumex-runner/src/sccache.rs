@@ -183,6 +183,7 @@ pub(crate) fn prepare_sccache_env(
         "RUSTC_WRAPPER".to_string(),
         bin_path.to_string_lossy().into_owned(),
     );
+    scoped_env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
     scoped_env.insert(
         "SCCACHE_DIR".to_string(),
         canon_dir.to_string_lossy().into_owned(),
@@ -592,7 +593,7 @@ exit 0
             vec![
                 "sh",
                 "-c",
-                "printf '%s|%s|%s\n' \"$RUSTC_WRAPPER\" \"$SCCACHE_LOCAL_RW_MODE\" \"$SCCACHE_CACHE_SIZE\"",
+                "printf '%s|%s|%s|%s\n' \"$RUSTC_WRAPPER\" \"$SCCACHE_LOCAL_RW_MODE\" \"$SCCACHE_CACHE_SIZE\" \"$CARGO_INCREMENTAL\"",
             ],
         );
         step.env
@@ -614,7 +615,7 @@ exit 0
         let stdout_rw = String::from_utf8_lossy(&out_rw.stdout);
         assert_eq!(
             stdout_rw.trim(),
-            format!("{}|READ_WRITE|4G", fake_bin.display())
+            format!("{}|READ_WRITE|4G|0", fake_bin.display())
         );
         assert_eq!(out_rw.compiler_cache_hits, 9);
         assert_eq!(out_rw.compiler_cache_misses, 3);
@@ -626,7 +627,7 @@ exit 0
             vec![
                 "sh",
                 "-c",
-                "printf '%s|%s\n' \"$SCCACHE_LOCAL_RW_MODE\" \"${SCCACHE_CACHE_SIZE:-unset}\"",
+                "printf '%s|%s|%s\n' \"$SCCACHE_LOCAL_RW_MODE\" \"${SCCACHE_CACHE_SIZE:-unset}\" \"$CARGO_INCREMENTAL\"",
             ],
         );
         let ro_ctx = StepDispatchContext {
@@ -643,7 +644,7 @@ exit 0
         assert_eq!(out_ro.exit_code, 0);
         assert_eq!(
             String::from_utf8_lossy(&out_ro.stdout).trim(),
-            "READ_ONLY|unset"
+            "READ_ONLY|unset|0"
         );
         assert_eq!(out_ro.compiler_cache_hits, 9);
         assert_eq!(out_ro.compiler_cache_misses, 3);
