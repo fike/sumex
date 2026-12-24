@@ -15,6 +15,12 @@ pub(super) const DEFAULT_GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_GIT_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
 
+/// Maximum first-parent commit span allowed when diffing `prev_sha..head_sha`
+/// on a default-branch push. Beyond this cap (e.g., stale cursor after downtime
+/// or prior failures), fall back to `head_sha^1..head_sha` so a trunk run never
+/// inherits an unbounded multi-PR accumulated diff.
+pub(super) const MAX_BRANCH_PUSH_DIFF_COMMITS: usize = 5;
+
 pub(super) async fn read_pipeline_ts_from_commit(
     mirror_dir: &Path,
     sha: &str,
@@ -872,28 +878,53 @@ impl GitHubPoller {
             .await;
         let lock = self.mirror_lock(repo);
         let _mirror_guard = lock.lock().await;
-        let commit_obj = format!("{prev_sha}^{{commit}}");
-        let has_prev = run_git_local(
+        let is_ancestor = run_git_local(
             mirror_dir,
-            &["cat-file", "-e", "--", &commit_obj],
-            "cat-file",
+            &["merge-base", "--is-ancestor", prev_sha, head_sha],
+            "merge-base",
         )
         .await
         .is_ok_and(|o| o.status.success());
-        if !has_prev {
-            return String::new();
-        }
-        let range = format!("{prev_sha}..{head_sha}");
-        if let Ok(out) = run_git_local(mirror_dir, &["diff", &range, "--"], "diff").await
+        let first_parent_commits = if is_ancestor {
+            let max_count_arg = format!("--max-count={}", MAX_BRANCH_PUSH_DIFF_COMMITS + 1);
+            let range = format!("{prev_sha}..{head_sha}");
+            run_git_local(
+                mirror_dir,
+                &["rev-list", "--first-parent", &max_count_arg, &range],
+                "rev-list",
+            )
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+        } else {
+            None
+        };
+        let base_rev = if first_parent_commits.is_some_and(|n| n <= MAX_BRANCH_PUSH_DIFF_COMMITS) {
+            prev_sha.to_string()
+        } else {
+            warn!(
+                repo = %repo,
+                branch = %branch,
+                prev_sha = %prev_sha,
+                head_sha = %head_sha,
+                is_ancestor,
+                first_parent_commits = ?first_parent_commits,
+                max_commits = MAX_BRANCH_PUSH_DIFF_COMMITS,
+                "branch push cursor stale or non-ancestor; bounding diff to head^1..head"
+            );
+            format!("{head_sha}^1")
+        };
+        if let Ok(out) =
+            run_git_local(mirror_dir, &["diff", &base_rev, head_sha, "--"], "diff").await
             && out.status.success()
         {
             return String::from_utf8_lossy(&out.stdout).into_owned();
-        }
-        if let Ok(fallback) =
-            run_git_local(mirror_dir, &["diff", prev_sha, head_sha, "--"], "diff").await
-            && fallback.status.success()
-        {
-            return String::from_utf8_lossy(&fallback.stdout).into_owned();
         }
         String::new()
     }
