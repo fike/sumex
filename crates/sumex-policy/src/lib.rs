@@ -37,6 +37,16 @@ pub enum RiskLevel {
     High,
 }
 
+impl RiskLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PolicyDecision {
@@ -46,12 +56,25 @@ pub enum PolicyDecision {
     Block,
 }
 
+impl PolicyDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allow => "ALLOW",
+            Self::AutoMerge => "AUTO_MERGE",
+            Self::HumanReviewRequired => "HUMAN_REVIEW_REQUIRED",
+            Self::Block => "BLOCK",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyEvaluation {
     pub risk_level: RiskLevel,
     pub decision: PolicyDecision,
     pub violations: Vec<String>,
     pub blast_radius_score: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blast_radius_contributors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -297,17 +320,27 @@ impl PolicyEngine {
         }
 
         // 4. Blast Radius scoring (Stage 2)
-        let sensitive_hits = signals
-            .all_touched_paths
-            .iter()
-            .filter(|p| {
-                self.sensitive_path_prefixes
-                    .iter()
-                    .any(|pref| matches_sensitive_prefix(p, pref))
-            })
-            .count();
+        let mut blast_radius_contributors = Vec::new();
+        let mut sensitive_hits = 0usize;
+        for p in &signals.all_touched_paths {
+            if let Some(pref) = self
+                .sensitive_path_prefixes
+                .iter()
+                .find(|pref| matches_sensitive_prefix(p, pref))
+            {
+                sensitive_hits = sensitive_hits.saturating_add(1);
+                blast_radius_contributors.push(format!("{p} (sensitive prefix '{pref}')"));
+            }
+        }
 
         let base_score = (signals.all_touched_paths.len() as f64 / 20.0).min(0.6);
+        if signals.all_touched_paths.len() >= 10 {
+            blast_radius_contributors.push(format!(
+                "{} files touched (base score {:.2})",
+                signals.all_touched_paths.len(),
+                base_score
+            ));
+        }
         let sensitive_score = if sensitive_hits > 0 {
             (0.5 + (sensitive_hits.saturating_sub(1) as f64 * 0.15)).min(0.8)
         } else {
@@ -326,6 +359,7 @@ impl PolicyEngine {
             decision,
             violations,
             blast_radius_score,
+            blast_radius_contributors,
         }
     }
 }
@@ -3391,5 +3425,45 @@ mod tests {
         assert!(is_hash_comment(&py_mid_eof, 1, false, false));
         let py_mid_ident: Vec<char> = "x#a".chars().collect();
         assert!(!is_hash_comment(&py_mid_ident, 1, false, false));
+    }
+
+    #[test]
+    fn wave_d1_as_str_and_blast_radius_contributors() {
+        assert_eq!(RiskLevel::Low.as_str(), "LOW");
+        assert_eq!(RiskLevel::Medium.as_str(), "MEDIUM");
+        assert_eq!(RiskLevel::High.as_str(), "HIGH");
+        assert_eq!(PolicyDecision::Allow.as_str(), "ALLOW");
+        assert_eq!(PolicyDecision::AutoMerge.as_str(), "AUTO_MERGE");
+        assert_eq!(
+            PolicyDecision::HumanReviewRequired.as_str(),
+            "HUMAN_REVIEW_REQUIRED"
+        );
+        assert_eq!(PolicyDecision::Block.as_str(), "BLOCK");
+
+        let engine = PolicyEngine::default();
+        let nine_files: Vec<String> = (0..9).map(|i| format!("src/f{i}.rs")).collect();
+        let ev9 = engine.evaluate_patch(false, &nine_files, "", &[]);
+        assert!(ev9.blast_radius_contributors.is_empty());
+
+        let ten_files: Vec<String> = (0..10).map(|i| format!("src/f{i}.rs")).collect();
+        let ev10 = engine.evaluate_patch(false, &ten_files, "", &[]);
+        assert_eq!(
+            ev10.blast_radius_contributors,
+            vec!["10 files touched (base score 0.50)"]
+        );
+        assert_eq!(ev10.decision, PolicyDecision::HumanReviewRequired);
+
+        let sens = vec!["deploy/helm/sumex/values.yaml".to_string()];
+        let ev_sens = engine.evaluate_patch(false, &sens, "", &[]);
+        assert_eq!(
+            ev_sens.blast_radius_contributors,
+            vec!["deploy/helm/sumex/values.yaml (sensitive prefix 'deploy/')"]
+        );
+
+        let legacy_json = r#"{"risk_level":"LOW","decision":"AUTO_MERGE","violations":[],"blast_radius_score":0.1}"#;
+        let parsed: PolicyEvaluation = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.blast_radius_contributors.is_empty());
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("blast_radius_contributors"));
     }
 }

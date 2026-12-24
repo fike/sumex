@@ -352,6 +352,8 @@ mod tests {
                     steps: vec![],
                     policy: None,
                     provenance_cas_hash: "sha256:prov".into(),
+                    provenance_bundle_cas_hash: String::new(),
+                    eval_verdicts: vec![],
                 },
             )),
         };
@@ -381,6 +383,7 @@ mod tests {
                 decision: sumex_policy::PolicyDecision::AutoMerge,
                 violations: vec![],
                 blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
             },
             steps: vec![],
             diagnostics: vec![],

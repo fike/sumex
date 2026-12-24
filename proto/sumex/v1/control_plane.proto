@@ -60,6 +60,9 @@ message SubmitPatchResponse {
   uint64 patch_to_feedback_ms = 6;
   repeated StepSummary steps = 7;
   repeated string distilled_diagnostics_json = 8;
+  string provenance_cas_hash = 9;
+  string provenance_bundle_cas_hash = 10;
+  repeated EvalVerdictSummary eval_verdicts = 11;
 }
 
 message StreamRunEventsRequest {
@@ -88,6 +91,15 @@ message PolicySummary {
   string decision = 2;
   repeated string violations = 3;
   double blast_radius_score = 4;
+  repeated string blast_radius_contributors = 5;
+}
+
+message EvalVerdictSummary {
+  string eval_id = 1;
+  string model = 2;
+  bool passed = 3;
+  double score = 4;
+  string reasoning = 5;
 }
 
 message StepSummary {
@@ -158,6 +170,8 @@ message RunCompletedEvent {
   repeated StepSummary steps = 3;
   PolicySummary policy = 4;
   string provenance_cas_hash = 5;
+  string provenance_bundle_cas_hash = 6;
+  repeated EvalVerdictSummary eval_verdicts = 7;
 }
 
 message GetRunStatusRequest {
@@ -171,4 +185,7 @@ message GetRunStatusResponse {
   repeated StepSummary steps = 4;
   PolicySummary policy = 5;
   repeated string distilled_diagnostics_json = 6;
+  string provenance_cas_hash = 7;
+  string provenance_bundle_cas_hash = 8;
+  repeated EvalVerdictSummary eval_verdicts = 9;
 }

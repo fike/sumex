@@ -577,6 +577,7 @@ mod tests {
             decision: crate::PolicyDecision::HumanReviewRequired,
             violations: vec!["V1".into()],
             blast_radius_score: 0.55,
+            blast_radius_contributors: vec![],
         };
         let policy_summary = SlsaPolicySummary::from_evaluation(&policy_eval);
         assert_eq!(policy_summary.decision, "HUMAN_REVIEW_REQUIRED");
@@ -587,6 +588,7 @@ mod tests {
                 decision: crate::PolicyDecision::Allow,
                 violations: vec![],
                 blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
             })
             .decision,
             "ALLOW"
@@ -597,6 +599,7 @@ mod tests {
                 decision: crate::PolicyDecision::Block,
                 violations: vec![],
                 blast_radius_score: 1.0,
+                blast_radius_contributors: vec![],
             })
             .risk_level,
             "HIGH"
@@ -607,6 +610,7 @@ mod tests {
                 decision: crate::PolicyDecision::AutoMerge,
                 violations: vec![],
                 blast_radius_score: 0.1,
+                blast_radius_contributors: vec![],
             })
             .decision,
             "AUTO_MERGE"

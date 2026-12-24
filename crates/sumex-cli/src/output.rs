@@ -12,6 +12,17 @@ pub(crate) struct JsonPolicySummary {
     pub(crate) decision: String,
     pub(crate) violations: Vec<String>,
     pub(crate) blast_radius_score: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) blast_radius_contributors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct JsonEvalVerdict {
+    pub(crate) eval_id: String,
+    pub(crate) model: String,
+    pub(crate) passed: bool,
+    pub(crate) score: f64,
+    pub(crate) reasoning: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -38,6 +49,11 @@ pub(crate) struct JsonRunOutput {
     pub(crate) patch_to_feedback_ms: u64,
     pub(crate) policy: Option<JsonPolicySummary>,
     pub(crate) steps: Vec<JsonStepSummary>,
+    pub(crate) provenance_cas_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provenance_bundle_cas_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) eval_verdicts: Vec<JsonEvalVerdict>,
     pub(crate) diagnostics_available: bool,
     pub(crate) inline_diagnostics: Vec<Value>,
 }
@@ -49,6 +65,11 @@ pub(crate) struct JsonStatusOutput {
     pub(crate) patch_to_feedback_ms: u64,
     pub(crate) policy: Option<JsonPolicySummary>,
     pub(crate) steps: Vec<JsonStepSummary>,
+    pub(crate) provenance_cas_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provenance_bundle_cas_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) eval_verdicts: Vec<JsonEvalVerdict>,
     pub(crate) diagnostics_available: bool,
     pub(crate) inline_diagnostics: Vec<Value>,
 }
@@ -87,6 +108,17 @@ fn convert_policy(policy: &pb::PolicySummary) -> JsonPolicySummary {
         decision: normalize_policy_decision(&policy.decision).to_string(),
         violations: policy.violations.clone(),
         blast_radius_score: policy.blast_radius_score,
+        blast_radius_contributors: policy.blast_radius_contributors.clone(),
+    }
+}
+
+fn convert_eval_verdict(v: &pb::EvalVerdictSummary) -> JsonEvalVerdict {
+    JsonEvalVerdict {
+        eval_id: v.eval_id.clone(),
+        model: v.model.clone(),
+        passed: v.passed,
+        score: v.score,
+        reasoning: v.reasoning.clone(),
     }
 }
 
@@ -124,6 +156,14 @@ pub(crate) fn format_run_json(resp: &pb::SubmitPatchResponse) -> Result<String> 
         patch_to_feedback_ms: resp.patch_to_feedback_ms,
         policy: resp.policy.as_ref().map(convert_policy),
         steps: resp.steps.iter().map(convert_step).collect(),
+        provenance_cas_hash: resp.provenance_cas_hash.clone(),
+        provenance_bundle_cas_hash: (!resp.provenance_bundle_cas_hash.is_empty())
+            .then(|| resp.provenance_bundle_cas_hash.clone()),
+        eval_verdicts: resp
+            .eval_verdicts
+            .iter()
+            .map(convert_eval_verdict)
+            .collect(),
         diagnostics_available: !inline_diagnostics.is_empty(),
         inline_diagnostics,
     };
@@ -138,6 +178,14 @@ pub(crate) fn format_status_json(resp: &pb::GetRunStatusResponse) -> Result<Stri
         patch_to_feedback_ms: resp.patch_to_feedback_ms,
         policy: resp.policy.as_ref().map(convert_policy),
         steps: resp.steps.iter().map(convert_step).collect(),
+        provenance_cas_hash: resp.provenance_cas_hash.clone(),
+        provenance_bundle_cas_hash: (!resp.provenance_bundle_cas_hash.is_empty())
+            .then(|| resp.provenance_bundle_cas_hash.clone()),
+        eval_verdicts: resp
+            .eval_verdicts
+            .iter()
+            .map(convert_eval_verdict)
+            .collect(),
         diagnostics_available: !inline_diagnostics.is_empty(),
         inline_diagnostics,
     };
@@ -157,6 +205,27 @@ pub(crate) fn write_policy_summary(out: &mut String, policy: Option<&pb::PolicyS
             "Policy: risk={} decision={} blast_radius={:.2} violations={violations}",
             pol.risk_level, decision, pol.blast_radius_score
         );
+        if !pol.blast_radius_contributors.is_empty() {
+            let _ = writeln!(
+                out,
+                "  contributors: {}",
+                pol.blast_radius_contributors.join(", ")
+            );
+        }
+    }
+}
+
+fn write_provenance_and_evals(
+    out: &mut String,
+    bundle_hash: &str,
+    eval_verdicts: &[pb::EvalVerdictSummary],
+) {
+    if !bundle_hash.is_empty() {
+        let _ = writeln!(out, "Cosign Bundle: {bundle_hash}");
+    }
+    if !eval_verdicts.is_empty() {
+        let passed = eval_verdicts.iter().filter(|v| v.passed).count();
+        let _ = writeln!(out, "Evals: {passed}/{} passed", eval_verdicts.len());
     }
 }
 
@@ -177,6 +246,11 @@ pub(crate) fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
         resp.virtual_tree_hash
     );
     write_policy_summary(&mut out, resp.policy.as_ref());
+    write_provenance_and_evals(
+        &mut out,
+        &resp.provenance_bundle_cas_hash,
+        &resp.eval_verdicts,
+    );
     for s in &resp.steps {
         let _ = writeln!(
             out,
@@ -202,6 +276,11 @@ pub(crate) fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
         resp.patch_to_feedback_ms
     );
     write_policy_summary(&mut out, resp.policy.as_ref());
+    write_provenance_and_evals(
+        &mut out,
+        &resp.provenance_bundle_cas_hash,
+        &resp.eval_verdicts,
+    );
     for s in &resp.steps {
         let _ = writeln!(
             out,
@@ -348,6 +427,7 @@ mod tests {
                 decision: "HUMANREVIEWREQUIRED".into(),
                 violations: vec!["touches .sumex/".into()],
                 blast_radius_score: 0.65,
+                blast_radius_contributors: vec![],
             }),
             accepted_at_unix_ms: 100,
             patch_to_feedback_ms: 42,
@@ -356,6 +436,9 @@ mod tests {
                 r#"{"step_id":"check","error":"E0308"}"#.into(),
                 "plain diagnostic line".into(),
             ],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
 
         let raw_json = format_run_json(&resp).unwrap();
@@ -383,6 +466,9 @@ mod tests {
             steps: vec![sample_step("worker-1")],
             policy: None,
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         let st_json: Value = serde_json::from_str(&format_status_json(&st_resp).unwrap()).unwrap();
         assert_eq!(st_json["run_id"], "run_01J");
@@ -404,6 +490,7 @@ mod tests {
                 decision: "BLOCK".into(),
                 violations: vec!["v1".into(), "v2".into()],
                 blast_radius_score: 0.9,
+                blast_radius_contributors: vec![],
             }),
             accepted_at_unix_ms: 0,
             patch_to_feedback_ms: 5,
@@ -412,6 +499,9 @@ mod tests {
                 ..sample_step("")
             }],
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         let text = format_run_summary(&resp);
         assert!(text.contains("Sumex Run run_txt => BLOCKED_BY_POLICY (5 ms) | tree=sha256:abc"));
@@ -430,8 +520,12 @@ mod tests {
                 decision: "AUTOMERGE".into(),
                 violations: vec![],
                 blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
             }),
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         });
         assert!(st.contains("Run: run_st | State: PASSED | patch_to_feedback: 9 ms"));
         assert!(
@@ -520,5 +614,107 @@ mod tests {
             .to_string()
             .contains("sumex doctor")
         );
+    }
+
+    #[test]
+    fn wave_d1_formats_contributors_bundle_and_eval_verdicts() {
+        let verdicts = vec![
+            pb::EvalVerdictSummary {
+                eval_id: "eval-a".into(),
+                model: "m1".into(),
+                passed: true,
+                score: 0.9,
+                reasoning: "ok".into(),
+            },
+            pb::EvalVerdictSummary {
+                eval_id: "eval-b".into(),
+                model: "m2".into(),
+                passed: false,
+                score: 0.2,
+                reasoning: "nope".into(),
+            },
+        ];
+        let pol = pb::PolicySummary {
+            risk_level: "MEDIUM".into(),
+            decision: "HUMAN_REVIEW_REQUIRED".into(),
+            violations: vec![],
+            blast_radius_score: 0.55,
+            blast_radius_contributors: vec![
+                "deploy/chart.yaml (sensitive prefix 'deploy/')".into(),
+            ],
+        };
+        let run_resp = pb::SubmitPatchResponse {
+            run_id: "r-d1".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: pb::RunState::Passed as i32,
+            policy: Some(pol.clone()),
+            accepted_at_unix_ms: 0,
+            patch_to_feedback_ms: 10,
+            steps: vec![],
+            distilled_diagnostics_json: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: "sha256:bundle".into(),
+            eval_verdicts: verdicts.clone(),
+        };
+        let run_json: Value = serde_json::from_str(&format_run_json(&run_resp).unwrap()).unwrap();
+        assert_eq!(run_json["provenance_cas_hash"], "sha256:prov");
+        assert_eq!(run_json["provenance_bundle_cas_hash"], "sha256:bundle");
+        assert_eq!(
+            run_json["policy"]["blast_radius_contributors"][0],
+            "deploy/chart.yaml (sensitive prefix 'deploy/')"
+        );
+        assert_eq!(run_json["eval_verdicts"].as_array().unwrap().len(), 2);
+        assert_eq!(run_json["eval_verdicts"][0]["eval_id"], "eval-a");
+        assert_eq!(run_json["eval_verdicts"][1]["passed"], false);
+
+        let run_txt = format_run_summary(&run_resp);
+        assert!(
+            run_txt.contains("contributors: deploy/chart.yaml (sensitive prefix 'deploy/')"),
+            "{run_txt}"
+        );
+        assert!(
+            run_txt.contains("Cosign Bundle: sha256:bundle"),
+            "{run_txt}"
+        );
+        assert!(run_txt.contains("Evals: 1/2 passed"), "{run_txt}");
+
+        let st_resp = pb::GetRunStatusResponse {
+            run_id: "r-d1".into(),
+            state: pb::RunState::Passed as i32,
+            patch_to_feedback_ms: 10,
+            steps: vec![],
+            policy: Some(pol),
+            distilled_diagnostics_json: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: "sha256:bundle".into(),
+            eval_verdicts: verdicts,
+        };
+        let st_json: Value = serde_json::from_str(&format_status_json(&st_resp).unwrap()).unwrap();
+        assert_eq!(st_json["provenance_bundle_cas_hash"], "sha256:bundle");
+        assert_eq!(st_json["eval_verdicts"].as_array().unwrap().len(), 2);
+        let st_txt = format_status_summary(&st_resp);
+        assert!(st_txt.contains("Cosign Bundle: sha256:bundle"), "{st_txt}");
+        assert!(st_txt.contains("Evals: 1/2 passed"), "{st_txt}");
+
+        let empty_resp = pb::SubmitPatchResponse {
+            run_id: "r-empty".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: pb::RunState::Passed as i32,
+            policy: None,
+            accepted_at_unix_ms: 0,
+            patch_to_feedback_ms: 1,
+            steps: vec![],
+            distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
+        };
+        let empty_json: Value =
+            serde_json::from_str(&format_run_json(&empty_resp).unwrap()).unwrap();
+        assert!(empty_json.get("provenance_bundle_cas_hash").is_none());
+        assert!(empty_json.get("eval_verdicts").is_none());
+        let empty_txt = format_run_summary(&empty_resp);
+        assert!(!empty_txt.contains("Cosign Bundle:"), "{empty_txt}");
+        assert!(!empty_txt.contains("Evals:"), "{empty_txt}");
     }
 }

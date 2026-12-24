@@ -16,8 +16,27 @@ pub fn run_result_to_completed_event(result: &RunResult) -> pb::RunEvent {
                 steps: result.steps.iter().map(step_to_pb).collect(),
                 policy: Some(policy_to_pb(&result.policy)),
                 provenance_cas_hash: result.provenance_cas_hash.clone(),
+                provenance_bundle_cas_hash: result
+                    .provenance_bundle_cas_hash
+                    .clone()
+                    .unwrap_or_default(),
+                eval_verdicts: result
+                    .eval_verdicts
+                    .iter()
+                    .map(eval_verdict_to_pb)
+                    .collect(),
             },
         )),
+    }
+}
+
+pub fn eval_verdict_to_pb(v: &sumex_distill::EvalVerdict) -> pb::EvalVerdictSummary {
+    pb::EvalVerdictSummary {
+        eval_id: v.eval_id.clone(),
+        model: v.model.clone(),
+        passed: v.passed,
+        score: v.score,
+        reasoning: v.reasoning.clone(),
     }
 }
 
@@ -35,10 +54,11 @@ pub fn state_str_to_pb(state: &str) -> i32 {
 
 pub fn policy_to_pb(p: &PolicyEvaluation) -> pb::PolicySummary {
     pb::PolicySummary {
-        risk_level: format!("{:?}", p.risk_level).to_uppercase(),
-        decision: format!("{:?}", p.decision).to_uppercase(),
+        risk_level: p.risk_level.as_str().to_string(),
+        decision: p.decision.as_str().to_string(),
         violations: p.violations.clone(),
         blast_radius_score: p.blast_radius_score,
+        blast_radius_contributors: p.blast_radius_contributors.clone(),
     }
 }
 

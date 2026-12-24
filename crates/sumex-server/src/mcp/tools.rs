@@ -223,6 +223,7 @@ pub(super) async fn dispatch_tool(
                 "steps": run.steps,
                 "provenance_cas_hash": run.provenance_cas_hash,
                 "provenance_bundle_cas_hash": run.provenance_bundle_cas_hash,
+                "eval_verdicts": run.eval_verdicts,
                 "diagnostics_available": !run.diagnostics.is_empty(),
             }))
         }

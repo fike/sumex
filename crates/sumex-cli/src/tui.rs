@@ -8,7 +8,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
 use std::panic::PanicHookInfo;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 
 use crate::pb;
 
@@ -84,11 +85,24 @@ impl TuiTheme {
     }
 }
 
+/// Active scrollable pane in the interactive TUI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FocusPane {
+    #[default]
+    Diagnostics,
+    Steps,
+}
+
 /// Mutable UI state tracked across redraws (scroll offset, color mode, and streaming badge).
 #[derive(Debug, Clone, Default)]
 pub struct TuiState {
     pub diag_scroll: u16,
     pub diag_max_scroll: u16,
+    pub diag_page_step: u16,
+    pub step_scroll: usize,
+    pub step_max_scroll: usize,
+    pub step_page_step: usize,
+    pub focus: FocusPane,
     pub theme: TuiTheme,
     pub live_streaming: bool,
     pub status_note: Option<String>,
@@ -395,7 +409,7 @@ fn count_wrapped_lines(text: &str, width: u16) -> u16 {
     let cols = usize::from(width.max(1));
     let mut total = 0usize;
     for line in text.split('\n') {
-        let len = line.chars().count();
+        let len = UnicodeWidthStr::width(line);
         let wrapped = if len == 0 { 1 } else { len.div_ceil(cols) };
         total = total.saturating_add(wrapped);
     }
@@ -406,25 +420,83 @@ fn handle_scroll_key(state: &mut TuiState, key: &KeyEvent, page_step: u16) -> bo
     if key.kind == KeyEventKind::Release {
         return false;
     }
-    let page = page_step.max(1);
-    let max_s = state.diag_max_scroll;
-    let next = match key.code {
-        KeyCode::Up | KeyCode::Char('k') => state.diag_scroll.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') => state.diag_scroll.saturating_add(1).min(max_s),
-        KeyCode::PageUp => state.diag_scroll.saturating_sub(page),
-        KeyCode::PageDown => state.diag_scroll.saturating_add(page).min(max_s),
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            state.diag_scroll.saturating_sub(page)
+    match key.code {
+        KeyCode::Tab => {
+            state.focus = match state.focus {
+                FocusPane::Diagnostics => FocusPane::Steps,
+                FocusPane::Steps => FocusPane::Diagnostics,
+            };
+            return true;
         }
-        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            state.diag_scroll.saturating_add(page).min(max_s)
+        KeyCode::Char('[') => {
+            state.step_scroll = state.step_scroll.saturating_sub(1);
+            return true;
         }
-        KeyCode::Home | KeyCode::Char('g') => 0,
-        KeyCode::End | KeyCode::Char('G') => max_s,
-        _ => return false,
-    };
-    state.diag_scroll = next;
-    true
+        KeyCode::Char(']') => {
+            state.step_scroll = state
+                .step_scroll
+                .saturating_add(1)
+                .min(state.step_max_scroll);
+            return true;
+        }
+        _ => {}
+    }
+    match state.focus {
+        FocusPane::Diagnostics => {
+            let page = if state.diag_page_step > 0 {
+                state.diag_page_step
+            } else {
+                page_step.max(1)
+            };
+            let max_s = state.diag_max_scroll;
+            let next = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => state.diag_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.diag_scroll.saturating_add(1).min(max_s)
+                }
+                KeyCode::PageUp => state.diag_scroll.saturating_sub(page),
+                KeyCode::PageDown => state.diag_scroll.saturating_add(page).min(max_s),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.diag_scroll.saturating_sub(page)
+                }
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.diag_scroll.saturating_add(page).min(max_s)
+                }
+                KeyCode::Home | KeyCode::Char('g') => 0,
+                KeyCode::End | KeyCode::Char('G') => max_s,
+                _ => return false,
+            };
+            state.diag_scroll = next;
+            true
+        }
+        FocusPane::Steps => {
+            let page = if state.step_page_step > 0 {
+                state.step_page_step
+            } else {
+                usize::from(page_step.max(1))
+            };
+            let max_s = state.step_max_scroll;
+            let next = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => state.step_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.step_scroll.saturating_add(1).min(max_s)
+                }
+                KeyCode::PageUp => state.step_scroll.saturating_sub(page),
+                KeyCode::PageDown => state.step_scroll.saturating_add(page).min(max_s),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.step_scroll.saturating_sub(page)
+                }
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.step_scroll.saturating_add(page).min(max_s)
+                }
+                KeyCode::Home | KeyCode::Char('g') => 0,
+                KeyCode::End | KeyCode::Char('G') => max_s,
+                _ => return false,
+            };
+            state.step_scroll = next;
+            true
+        }
+    }
 }
 
 /// Applies one streamed `RunEvent` to the live response snapshot.
@@ -524,6 +596,15 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
             if done.policy.is_some() {
                 resp.policy = done.policy;
             }
+            if !done.provenance_cas_hash.is_empty() {
+                resp.provenance_cas_hash = done.provenance_cas_hash;
+            }
+            if !done.provenance_bundle_cas_hash.is_empty() {
+                resp.provenance_bundle_cas_hash = done.provenance_bundle_cas_hash;
+            }
+            if !done.eval_verdicts.is_empty() {
+                resp.eval_verdicts = done.eval_verdicts;
+            }
             true
         }
         pb::run_event::Payload::LogChunk(_) => false,
@@ -543,11 +624,12 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
         } else {
             pol.violations.join("; ")
         };
+        let decision_label = crate::output::normalize_policy_decision(&pol.decision).to_string();
         let decision_style = state.theme.tone_style(classify_policy_decision(pol));
         let line1 = if compact {
             Line::from(vec![
                 Span::raw("Dec: "),
-                Span::styled(pol.decision.clone(), decision_style),
+                Span::styled(decision_label, decision_style),
                 Span::raw(format!(
                     " | Risk: {} | BR: {:.2}",
                     pol.risk_level, pol.blast_radius_score
@@ -556,14 +638,21 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
         } else {
             Line::from(vec![
                 Span::raw("Decision: "),
-                Span::styled(pol.decision.clone(), decision_style),
+                Span::styled(decision_label, decision_style),
                 Span::raw(format!(
                     "  |  Risk: {}  |  Blast Radius: {:.2}",
                     pol.risk_level, pol.blast_radius_score
                 )),
             ])
         };
-        vec![line1, Line::from(format!("Violations: {violations}"))]
+        let mut lines = vec![line1, Line::from(format!("Violations: {violations}"))];
+        if !pol.blast_radius_contributors.is_empty() {
+            lines.push(Line::from(format!(
+                "Contributors: {}",
+                pol.blast_radius_contributors.join(", ")
+            )));
+        }
+        lines
     } else {
         vec![Line::from("Policy: (none)")]
     };
@@ -683,26 +772,51 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
             ],
         )
     };
+    let table_visible_rows = usize::from(table_area.height.saturating_sub(3)).max(1);
+    state.step_page_step = table_visible_rows;
+    state.step_max_scroll = resp.steps.len().saturating_sub(table_visible_rows);
+    state.step_scroll = state.step_scroll.min(state.step_max_scroll);
+    let steps_focus_mark = if state.focus == FocusPane::Steps {
+        " *"
+    } else {
+        ""
+    };
+    let steps_title = if state.step_max_scroll > 0 {
+        format!(
+            "DAG Steps{steps_focus_mark} [{}/{} ↑/↓]",
+            state.step_scroll.saturating_add(1),
+            state.step_max_scroll.saturating_add(1)
+        )
+    } else {
+        format!("DAG Steps{steps_focus_mark}")
+    };
     let table = Table::new(rows, widths)
         .header(Row::new(headers).style(Style::default().add_modifier(Modifier::BOLD)))
-        .block(Block::default().borders(Borders::ALL).title("DAG Steps"));
-    f.render_widget(table, table_area);
+        .block(Block::default().borders(Borders::ALL).title(steps_title));
+    let mut table_state = TableState::default().with_offset(state.step_scroll);
+    f.render_stateful_widget(table, table_area, &mut table_state);
 
     let diag_text = format_diagnostics_fallback(resp, status_tone);
     let diag_inner_w = diag_area.width.saturating_sub(2).max(1);
     let diag_inner_h = diag_area.height.saturating_sub(2).max(1);
+    state.diag_page_step = diag_inner_h;
     let diag_lines = count_wrapped_lines(&diag_text, diag_inner_w);
     state.diag_max_scroll = diag_lines.saturating_sub(diag_inner_h);
     state.diag_scroll = state.diag_scroll.min(state.diag_max_scroll);
 
+    let diag_focus_mark = if state.focus == FocusPane::Diagnostics {
+        " *"
+    } else {
+        ""
+    };
     let diag_title = if state.diag_max_scroll > 0 {
         format!(
-            "Distilled Diagnostics [{}/{} ↑/↓]",
+            "Distilled Diagnostics{diag_focus_mark} [{}/{} ↑/↓]",
             state.diag_scroll.saturating_add(1),
             state.diag_max_scroll.saturating_add(1)
         )
     } else {
-        "Distilled Diagnostics".to_string()
+        format!("Distilled Diagnostics{diag_focus_mark}")
     };
     let diag = Paragraph::new(diag_text)
         .wrap(Wrap { trim: false })
@@ -711,9 +825,9 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
     f.render_widget(diag, diag_area);
 
     let footer_text = if compact {
-        "j/k/↑/↓ scroll | q/Esc exit"
+        "Tab pane | [/] steps | j/k scroll | q exit"
     } else {
-        "↑/↓/j/k/PgUp/PgDn scroll diagnostics | q, Esc, or Ctrl+C to exit"
+        "Tab switch pane | [/] scroll steps | ↑/↓/j/k/PgUp/PgDn scroll | q, Esc, or Ctrl+C to exit"
     };
     let footer = Paragraph::new(footer_text).style(state.theme.footer_style());
     f.render_widget(footer, footer_area);
@@ -860,6 +974,9 @@ mod tests {
                 blobs_fetched: 0,
             }],
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| draw_run_ui(f, &passed)).unwrap();
@@ -893,11 +1010,15 @@ mod tests {
                 decision: "BLOCK".into(),
                 violations: vec!["SECRET_LEAK_GITHUB_TOKEN".into()],
                 blast_radius_score: 0.95,
+                blast_radius_contributors: vec![],
             }),
             accepted_at_unix_ms: 0,
             patch_to_feedback_ms: 8,
             steps: vec![],
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| draw_run_ui(f, &blocked)).unwrap();
@@ -928,11 +1049,15 @@ mod tests {
                 decision: "HUMAN_REVIEW_REQUIRED".into(),
                 violations: vec!["TEST_INTEGRITY_DELTA".into()],
                 blast_radius_score: 0.55,
+                blast_radius_contributors: vec![],
             }),
             accepted_at_unix_ms: 0,
             patch_to_feedback_ms: 14,
             steps: vec![],
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         term.draw(|f| draw_run_ui(f, &review)).unwrap();
         let rev_txt = buffer_text(&term);
@@ -953,6 +1078,9 @@ mod tests {
             patch_to_feedback_ms: 20,
             steps: vec![],
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         term.draw(|f| draw_run_ui(f, &failed_no_diag)).unwrap();
         let fail_txt = buffer_text(&term);
@@ -995,6 +1123,9 @@ mod tests {
             patch_to_feedback_ms: 1,
             steps: vec![],
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut events = vec![
@@ -1143,6 +1274,7 @@ mod tests {
                 decision: "AUTO_MERGE".into(),
                 violations: vec![],
                 blast_radius_score: 0.12,
+                blast_radius_contributors: vec![],
             }),
             accepted_at_unix_ms: 0,
             patch_to_feedback_ms: 55,
@@ -1163,6 +1295,9 @@ mod tests {
             distilled_diagnostics_json: (1..=18)
                 .map(|i| format!("diag-line-{i}: compiler error sample"))
                 .collect(),
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
 
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -1275,6 +1410,9 @@ mod tests {
             patch_to_feedback_ms: 0,
             steps: vec![],
             distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         let (tx, mut rx) = mpsc::channel(16);
         tx.try_send(LiveUpdate::Event(pb::RunEvent {
@@ -1287,6 +1425,7 @@ mod tests {
                         decision: "AUTO_MERGE".into(),
                         violations: vec![],
                         blast_radius_score: 0.05,
+                        blast_radius_contributors: vec![],
                     }),
                 },
             )),
@@ -1347,6 +1486,8 @@ mod tests {
                     steps: vec![],
                     policy: None,
                     provenance_cas_hash: String::new(),
+                    provenance_bundle_cas_hash: String::new(),
+                    eval_verdicts: vec![],
                 },
             )),
         }))
@@ -1456,5 +1597,249 @@ mod tests {
         );
         assert_eq!(resp.steps[2].state, pb::RunState::Running as i32);
         assert_eq!(resp.steps[0].state, pb::RunState::Running as i32);
+    }
+
+    #[test]
+    fn wave_d1_unicode_wrap_step_scroll_focus_toggle_contributors_and_run_completed_fields() {
+        // 1. Wide Unicode characters wrap by display width (6 chars * 2 cols = 12 cols => 3 lines at width 4).
+        assert_eq!(count_wrapped_lines("日本語テスト", 4), 3);
+
+        // 2. Tab switches pane; [/] scrolls steps clamped; Steps/Diagnostics navigation & page_step override.
+        let mut st = TuiState {
+            diag_max_scroll: 10,
+            diag_page_step: 4,
+            step_max_scroll: 5,
+            step_page_step: 3,
+            ..TuiState::default()
+        };
+        assert_eq!(st.focus, FocusPane::Diagnostics);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 4);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 8);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 4);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 0);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 1);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 0);
+
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.focus, FocusPane::Steps);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 1);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 2);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 1);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 0);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 3);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 0);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            2
+        ));
+        assert_eq!(st.step_scroll, 3);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            2
+        ));
+        assert_eq!(st.step_scroll, 0);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 5);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 0);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 5);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 0);
+        assert!(!handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            2
+        ));
+        st.step_page_step = 0;
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 2);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.focus, FocusPane::Diagnostics);
+
+        // 3. Rendering Contributors, normalized HUMAN_REVIEW_REQUIRED, focus mark, and step scroll offset.
+        let steps: Vec<pb::StepSummary> = (0..12)
+            .map(|i| pb::StepSummary {
+                step_id: format!("step-{i:02}"),
+                state: pb::RunState::Passed as i32,
+                cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                ..Default::default()
+            })
+            .collect();
+        let mut resp = pb::SubmitPatchResponse {
+            run_id: "run-d1".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: pb::RunState::Passed as i32,
+            policy: Some(pb::PolicySummary {
+                risk_level: "MEDIUM".into(),
+                decision: "HUMANREVIEWREQUIRED".into(),
+                violations: vec![],
+                blast_radius_score: 0.55,
+                blast_radius_contributors: vec!["deploy/x.yaml".into()],
+            }),
+            steps,
+            ..Default::default()
+        };
+        let mut term = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        let mut ui_state = TuiState {
+            focus: FocusPane::Steps,
+            ..TuiState::default()
+        };
+        term.draw(|f| draw_run_ui_with_state(f, &resp, &mut ui_state))
+            .unwrap();
+        let txt_top = buffer_text(&term);
+        assert!(txt_top.contains("HUMAN_REVIEW_REQUIRED"), "{txt_top}");
+        assert!(txt_top.contains("Contributors: deploy/x.yaml"), "{txt_top}");
+        assert!(txt_top.contains("DAG Steps *"), "{txt_top}");
+        assert!(ui_state.step_max_scroll > 0);
+        assert!(ui_state.step_page_step > 0);
+        assert!(ui_state.diag_page_step > 0);
+
+        ui_state.step_scroll = ui_state.step_max_scroll;
+        term.draw(|f| draw_run_ui_with_state(f, &resp, &mut ui_state))
+            .unwrap();
+        let txt_bot = buffer_text(&term);
+        assert!(txt_bot.contains("step-11"), "{txt_bot}");
+        assert!(!txt_bot.contains("step-00"), "{txt_bot}");
+
+        // 4. apply_run_event merges non-empty provenance & eval_verdicts and never wipes with empty.
+        apply_run_event(
+            &mut resp,
+            pb::RunEvent {
+                run_id: "run-d1".into(),
+                timestamp_unix_ms: 1,
+                payload: Some(pb::run_event::Payload::RunCompleted(
+                    pb::RunCompletedEvent {
+                        final_state: pb::RunState::Passed as i32,
+                        patch_to_feedback_ms: 5,
+                        steps: vec![],
+                        policy: None,
+                        provenance_cas_hash: "sha256:p1".into(),
+                        provenance_bundle_cas_hash: "sha256:b1".into(),
+                        eval_verdicts: vec![pb::EvalVerdictSummary {
+                            eval_id: "e1".into(),
+                            model: "m1".into(),
+                            passed: true,
+                            score: 1.0,
+                            reasoning: "ok".into(),
+                        }],
+                    },
+                )),
+            },
+        );
+        assert_eq!(resp.provenance_cas_hash, "sha256:p1");
+        assert_eq!(resp.provenance_bundle_cas_hash, "sha256:b1");
+        assert_eq!(resp.eval_verdicts.len(), 1);
+        apply_run_event(
+            &mut resp,
+            pb::RunEvent {
+                run_id: "run-d1".into(),
+                timestamp_unix_ms: 2,
+                payload: Some(pb::run_event::Payload::RunCompleted(
+                    pb::RunCompletedEvent {
+                        final_state: pb::RunState::Passed as i32,
+                        patch_to_feedback_ms: 6,
+                        steps: vec![],
+                        policy: None,
+                        provenance_cas_hash: String::new(),
+                        provenance_bundle_cas_hash: String::new(),
+                        eval_verdicts: vec![],
+                    },
+                )),
+            },
+        );
+        assert_eq!(resp.provenance_cas_hash, "sha256:p1");
+        assert_eq!(resp.provenance_bundle_cas_hash, "sha256:b1");
+        assert_eq!(resp.eval_verdicts.len(), 1);
     }
 }

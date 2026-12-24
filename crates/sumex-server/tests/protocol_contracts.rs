@@ -710,6 +710,7 @@ async fn issue_165_red_mcp_max_diagnostics_error_redaction_and_queued_sse_guard(
         decision: sumex_policy::PolicyDecision::Allow,
         violations: vec![],
         blast_radius_score: 0.0,
+        blast_radius_contributors: vec![],
     })
     .expect("serialize policy");
     engine

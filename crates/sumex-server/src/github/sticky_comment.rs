@@ -100,7 +100,10 @@ pub(super) fn sticky_entry_for_run_result(res: &crate::engine::RunResult) -> Sti
     let summary = if res.state == "PASSED" {
         if res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired {
             if res.policy.violations.is_empty() {
-                format!("Human review required ({:?} risk)", res.policy.risk_level)
+                format!(
+                    "Human review required ({} risk)",
+                    res.policy.risk_level.as_str()
+                )
             } else {
                 format!(
                     "Human review required: {}",
@@ -122,7 +125,7 @@ pub(super) fn sticky_entry_for_run_result(res: &crate::engine::RunResult) -> Sti
     StickyRunEntry {
         commit_sha: short_commit.to_string(),
         state: res.state.clone(),
-        policy: format!("{:?}", res.policy.decision),
+        policy: res.policy.decision.as_str().to_string(),
         summary: truncate(&summary, 140),
         duration: format!("{} ms", res.patch_to_feedback_ms),
         run_id: res.run_id.clone(),
@@ -374,7 +377,14 @@ pub(super) fn render_sticky_history_block(entries: &[StickyRunEntry]) -> String 
         let duration = sanitize_code_cell(&e.duration);
         let run_id = sanitize_code_cell(&e.run_id);
         let state_badge = match state.as_str() {
-            "PASSED" if policy == "HumanReviewRequired" => format!("⚠️ `{state}`"),
+            "PASSED"
+                if matches!(
+                    policy.as_str(),
+                    "HUMAN_REVIEW_REQUIRED" | "HumanReviewRequired"
+                ) =>
+            {
+                format!("⚠️ `{state}`")
+            }
             "PASSED" => format!("✅ `{state}`"),
             "BLOCKED_BY_POLICY" => format!("🛑 `{state}`"),
             _ => format!("❌ `{state}`"),
@@ -631,6 +641,26 @@ pub(super) fn compose_sticky_pr_comment(
     compact_markdown_for_limit(new_head_clean, MAX_PR_COMMENT_CHARS)
 }
 
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_safe_http_url(raw: &str) -> bool {
+    (raw.starts_with("https://") || raw.starts_with("http://"))
+        && !raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\''))
+}
+
 impl GitHubPoller {
     #[cfg(test)]
     pub(super) async fn build_evidence_markdown(
@@ -650,22 +680,30 @@ impl GitHubPoller {
         semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
     ) -> String {
         let empty = HashMap::new();
-        self.build_evidence_markdown_with_review_and_logs(res, pr_number, semantic_diff, &empty)
-            .await
+        self.build_evidence_markdown_with_review_logs_and_urls(
+            res,
+            pr_number,
+            semantic_diff,
+            &empty,
+            &empty,
+        )
+        .await
     }
 
-    pub(super) async fn build_evidence_markdown_with_review_and_logs(
+    pub(super) async fn build_evidence_markdown_with_review_logs_and_urls(
         &self,
         res: &crate::engine::RunResult,
         pr_number: u64,
         semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
         cached_logs: &HashMap<String, String>,
+        step_urls: &HashMap<String, String>,
     ) -> String {
-        self.build_ref_evidence_markdown_with_review_and_logs(
+        self.build_ref_evidence_markdown_with_review_logs_and_urls(
             res,
             &format!("PR #{pr_number}"),
             semantic_diff,
             cached_logs,
+            step_urls,
         )
         .await
     }
@@ -677,16 +715,19 @@ impl GitHubPoller {
         ref_label: &str,
     ) -> String {
         let empty = HashMap::new();
-        self.build_ref_evidence_markdown_with_review_and_logs(res, ref_label, None, &empty)
-            .await
+        self.build_ref_evidence_markdown_with_review_logs_and_urls(
+            res, ref_label, None, &empty, &empty,
+        )
+        .await
     }
 
-    pub(super) async fn build_ref_evidence_markdown_with_review_and_logs(
+    pub(super) async fn build_ref_evidence_markdown_with_review_logs_and_urls(
         &self,
         res: &crate::engine::RunResult,
         ref_label: &str,
         semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
         cached_logs: &HashMap<String, String>,
+        step_urls: &HashMap<String, String>,
     ) -> String {
         let icon = if res.state == "PASSED"
             && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
@@ -716,13 +757,30 @@ impl GitHubPoller {
             utf8_prefix(&res.base_commit, 12),
             utf8_prefix(&res.virtual_tree_hash, 24)
         ));
+        let bundle_suffix = res
+            .provenance_bundle_cas_hash
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" | **Cosign Bundle:** `{}`", sanitize_code_cell(h)))
+            .unwrap_or_default();
         md.push_str(&format!(
-            "- **Policy:** `{:?}` (Risk: `{:?}`, Blast Radius: `{:.2}`) | **SLSA Provenance v1:** `{}`\n\n",
-            res.policy.decision,
-            res.policy.risk_level,
+            "- **Policy:** `{}` (Risk: `{}`, Blast Radius: `{:.2}`) | **SLSA Provenance v1:** `{}`{bundle_suffix}\n\n",
+            res.policy.decision.as_str(),
+            res.policy.risk_level.as_str(),
             res.policy.blast_radius_score,
             res.provenance_cas_hash
         ));
+
+        if !res.policy.blast_radius_contributors.is_empty() {
+            md.push_str("#### 📐 Blast Radius Contributors\n\n");
+            for c in &res.policy.blast_radius_contributors {
+                md.push_str(&format!(
+                    "- `{}`\n",
+                    sanitize_code_cell(&self.engine.redact_str(c))
+                ));
+            }
+            md.push('\n');
+        }
 
         if !res.policy.violations.is_empty() {
             md.push_str("#### 🛡️ Policy Violations\n\n");
@@ -797,10 +855,12 @@ impl GitHubPoller {
             .iter()
             .filter(|s| {
                 s.state == "PASSED"
-                    && res
-                        .diagnostics
-                        .iter()
-                        .any(|r| r.step_id == s.step_id && !r.diagnostics.is_empty())
+                    && res.diagnostics.iter().any(|r| {
+                        r.step_id == s.step_id
+                            && r.diagnostics
+                                .iter()
+                                .any(|d| !matches!(d.category.as_str(), "security" | "sarif"))
+                    })
             })
             .collect();
         if !advisory_steps.is_empty() {
@@ -808,46 +868,78 @@ impl GitHubPoller {
             for ps in &advisory_steps {
                 md.push_str(&format!(
                     "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
-                    ps.step_id, ps.state, ps.exit_code, ps.duration_ms
+                    sanitize_code_cell(&ps.step_id),
+                    sanitize_code_cell(&ps.state),
+                    ps.exit_code,
+                    ps.duration_ms
                 ));
                 for report in res.diagnostics.iter().filter(|r| r.step_id == ps.step_id) {
-                    append_diagnostics_markdown(&mut md, report, "  ");
+                    let mut filtered = report.clone();
+                    filtered
+                        .diagnostics
+                        .retain(|d| !matches!(d.category.as_str(), "security" | "sarif"));
+                    if !filtered.diagnostics.is_empty() {
+                        append_diagnostics_markdown(&mut md, &filtered, "  ");
+                    }
                 }
             }
             md.push('\n');
         }
 
-        md.push_str("| Step | State | Cache | Duration | Exit | Log CAS Hash |\n");
-        md.push_str("| :--- | :---: | :--- | ---: | :---: | :--- |\n");
-        for s in &res.steps {
-            let sicon = if s.state == "PASSED" { "✅" } else { "❌" };
-            let short_hash = utf8_prefix(&s.raw_log_cas_hash, 19);
-            md.push_str(&format!(
-                "| `{}` | {} `{}` | `{}` | `{} ms` | `{}` | `{}` |\n",
-                s.step_id, sicon, s.state, s.cache_hit, s.duration_ms, s.exit_code, short_hash
-            ));
-        }
+        if res.steps.is_empty() {
+            md.push_str("_No pipeline steps executed (run ended before step dispatch)._\n");
+        } else {
+            md.push_str("| Step | State | Cache | Duration | Exit | Log CAS Hash |\n");
+            md.push_str("| :--- | :---: | :--- | ---: | :---: | :--- |\n");
+            for s in &res.steps {
+                let sicon = if s.state == "PASSED" { "✅" } else { "❌" };
+                let safe_id = sanitize_code_cell(&s.step_id);
+                let step_cell = match step_urls.get(&s.step_id) {
+                    Some(url) if is_safe_http_url(url) => format!("[`{safe_id}`]({url})"),
+                    _ => format!("`{safe_id}`"),
+                };
+                let short_hash = sanitize_code_cell(utf8_prefix(&s.raw_log_cas_hash, 19));
+                md.push_str(&format!(
+                    "| {step_cell} | {} `{}` | `{}` | `{} ms` | `{}` | `{}` |\n",
+                    sicon,
+                    sanitize_code_cell(&s.state),
+                    sanitize_code_cell(&s.cache_hit),
+                    s.duration_ms,
+                    s.exit_code,
+                    short_hash
+                ));
+            }
 
-        md.push_str("\n#### Log Evidence (extracted from SHA-256 CAS)\n");
-        for s in &res.steps {
-            let log_text = step_logs
-                .get(&s.step_id)
-                .map(|raw| {
-                    if raw.len() > 3500 {
-                        format!(
-                            "... (truncated, showing last 3500 bytes) ...\n{}",
-                            truncate_tail_utf8(raw, 3500)
-                        )
-                    } else {
-                        raw.clone()
-                    }
-                })
-                .unwrap_or_else(|| "(log not found in CAS)".to_string());
-            let block = fenced_code_block("text", &log_text);
-            md.push_str(&format!(
-                "\n<details>\n<summary><strong>{}</strong> — {} ({} ms, cache: {})</summary>\n\n{}\n\n</details>\n",
-                s.step_id, s.state, s.duration_ms, s.cache_hit, block
-            ));
+            md.push_str("\n#### Log Evidence (extracted from SHA-256 CAS)\n");
+            for s in &res.steps {
+                let log_text = step_logs
+                    .get(&s.step_id)
+                    .map(|raw| {
+                        if raw.len() > 3500 {
+                            format!(
+                                "... (truncated, showing last 3500 bytes) ...\n{}",
+                                truncate_tail_utf8(raw, 3500)
+                            )
+                        } else {
+                            raw.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "(log not found in CAS)".to_string());
+                let block = fenced_code_block("text", &log_text);
+                md.push_str(&format!(
+                    "\n<details>\n<summary><strong>{}</strong> — {} ({} ms, cache: {})</summary>\n\n{}\n\n</details>\n",
+                    escape_html_text(&s.step_id),
+                    escape_html_text(&s.state),
+                    s.duration_ms,
+                    escape_html_text(&s.cache_hit),
+                    block
+                ));
+            }
+        }
+        if ref_label.starts_with("PR #") {
+            md.push_str(
+                "\n---\n_Comment `/recheck` on this PR to re-run Sumex CI on the current commit._\n",
+            );
         }
         format!("{head_prefix}{}", neutralize_sticky_markers(&md))
     }

@@ -892,7 +892,7 @@ pub(super) fn truncate_tail_utf8(s: &str, max_bytes: usize) -> &str {
 
 pub(super) fn human_review_reason(res: &crate::engine::RunResult) -> String {
     if res.policy.violations.is_empty() {
-        format!("{:?} risk", res.policy.risk_level)
+        format!("{} risk", res.policy.risk_level.as_str())
     } else {
         res.policy.violations.join(", ")
     }
@@ -958,8 +958,9 @@ pub(super) fn commit_status_for_run(
             sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
                 "success",
                 format!(
-                    "{passed_prefix} in {}ms ({:?}) | SLSA {short_slsa}",
-                    res.patch_to_feedback_ms, res.policy.decision
+                    "{passed_prefix} in {}ms ({}) | SLSA {short_slsa}",
+                    res.patch_to_feedback_ms,
+                    res.policy.decision.as_str()
                 ),
             ),
         }
@@ -978,7 +979,10 @@ pub(super) fn blocked_policy_verdict(
     };
     (
         "failure",
-        format!("Sumex Policy — BLOCKED ({:?} risk)", res.policy.risk_level),
+        format!(
+            "Sumex Policy — BLOCKED ({} risk)",
+            res.policy.risk_level.as_str()
+        ),
         format!(
             "{reason} | Run `{}` | SLSA `{}`",
             res.run_id, res.provenance_cas_hash
@@ -999,8 +1003,8 @@ pub(super) fn policy_check_run_verdict(
             (
                 "action_required",
                 format!(
-                    "Sumex Policy — Human Review Required ({:?} risk)",
-                    res.policy.risk_level
+                    "Sumex Policy — Human Review Required ({} risk)",
+                    res.policy.risk_level.as_str()
                 ),
                 format!(
                     "Human review required ({reason}) | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
@@ -1011,13 +1015,14 @@ pub(super) fn policy_check_run_verdict(
         sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
             "success",
             format!(
-                "Sumex Policy — {:?} ({:?} risk)",
-                res.policy.decision, res.policy.risk_level
+                "Sumex Policy — {} ({} risk)",
+                res.policy.decision.as_str(),
+                res.policy.risk_level.as_str()
             ),
             format!(
-                "Policy {:?} ({:?} risk) | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
-                res.policy.decision,
-                res.policy.risk_level,
+                "Policy {} ({} risk) | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
+                res.policy.decision.as_str(),
+                res.policy.risk_level.as_str(),
                 res.policy.blast_radius_score,
                 res.run_id,
                 res.provenance_cas_hash
@@ -1048,8 +1053,10 @@ pub(super) fn policy_commit_status_for_run(
         sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
             "success",
             format!(
-                "{:?} ({:?} risk, {}ms) | SLSA {short_slsa}",
-                res.policy.decision, res.policy.risk_level, res.patch_to_feedback_ms
+                "{} ({} risk, {}ms) | SLSA {short_slsa}",
+                res.policy.decision.as_str(),
+                res.policy.risk_level.as_str(),
+                res.patch_to_feedback_ms
             ),
         ),
     }
@@ -2544,7 +2551,8 @@ impl GitHubPoller {
         })
     }
 
-    pub(super) async fn complete_res_check_run(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn complete_res_check_run_with_posted_steps(
         &self,
         repo: &str,
         check_name: &str,
@@ -2552,9 +2560,16 @@ impl GitHubPoller {
         check_run_id: Option<u64>,
         res: &crate::engine::RunResult,
         evidence_md: &str,
+        posted_step_ids: &std::collections::HashSet<String>,
     ) -> Result<Option<String>> {
         let (conclusion, title, summary) = check_run_verdict_for_run(res);
-        let annotations = build_check_run_annotations_with_redactor(&res.diagnostics, &|s| {
+        let remaining_diags: Vec<_> = res
+            .diagnostics
+            .iter()
+            .filter(|r| !posted_step_ids.contains(&r.step_id))
+            .cloned()
+            .collect();
+        let annotations = build_check_run_annotations_with_redactor(&remaining_diags, &|s| {
             self.engine.redact_str(s)
         });
         let mut output = serde_json::json!({
@@ -2619,11 +2634,30 @@ impl GitHubPoller {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let contributors_md = if res.policy.blast_radius_contributors.is_empty() {
+            String::new()
+        } else {
+            let items = res
+                .policy
+                .blast_radius_contributors
+                .iter()
+                .map(|c| {
+                    format!(
+                        "  - `{}`",
+                        super::sticky_comment::sanitize_code_cell(&self.engine.redact_str(c))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("- **Blast Radius Contributors:**\n{items}\n")
+        };
         let review_addendum =
             super::review_synthesis::render_policy_review_addendum(res, semantic_diff);
         let text = format!(
-            "### Sumex Policy Verdict\n\n- **Decision:** `{:?}`\n- **Risk Level:** `{:?}`\n- **Blast Radius:** `{:.2}`\n{review_addendum}- **Violations:**\n{violations_md}\n",
-            res.policy.decision, res.policy.risk_level, res.policy.blast_radius_score
+            "### Sumex Policy Verdict\n\n- **Decision:** `{}`\n- **Risk Level:** `{}`\n- **Blast Radius:** `{:.2}`\n{contributors_md}{review_addendum}- **Violations:**\n{violations_md}\n",
+            res.policy.decision.as_str(),
+            res.policy.risk_level.as_str(),
+            res.policy.blast_radius_score
         );
         let output = serde_json::json!({
             "title": truncate(&title, 255),

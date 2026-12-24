@@ -25,6 +25,9 @@ struct AsyncRunState {
     policy: Option<PolicyEvaluation>,
     steps: Vec<RunStepResult>,
     diagnostics: Vec<DistilledDiagnostics>,
+    eval_verdicts: Vec<sumex_distill::EvalVerdict>,
+    provenance_cas_hash: String,
+    provenance_bundle_cas_hash: Option<String>,
     patch_to_feedback_ms: u64,
     history: VecDeque<pb::RunEvent>,
     tx: broadcast::Sender<pb::RunEvent>,
@@ -243,6 +246,7 @@ fn default_queued_policy() -> PolicyEvaluation {
         decision: PolicyDecision::Allow,
         violations: vec![],
         blast_radius_score: 0.0,
+        blast_radius_contributors: vec![],
     }
 }
 
@@ -513,6 +517,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 policy: None,
                 steps: vec![],
                 diagnostics: vec![],
+                eval_verdicts: vec![],
+                provenance_cas_hash: String::new(),
+                provenance_bundle_cas_hash: None,
                 patch_to_feedback_ms: 0,
                 history: VecDeque::new(),
                 tx,
@@ -596,6 +603,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                         guard.policy = Some(res.policy);
                         guard.steps = res.steps;
                         guard.diagnostics = res.diagnostics;
+                        guard.eval_verdicts = res.eval_verdicts;
+                        guard.provenance_cas_hash = res.provenance_cas_hash;
+                        guard.provenance_bundle_cas_hash = res.provenance_bundle_cas_hash;
                         guard.patch_to_feedback_ms = res.patch_to_feedback_ms;
                         guard.push_history(ev.clone());
                         let _ = guard.tx.send(ev);
@@ -646,6 +656,8 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                                     steps: vec![],
                                     policy: Some(policy_to_pb(&fail_policy)),
                                     provenance_cas_hash: String::new(),
+                                    provenance_bundle_cas_hash: String::new(),
+                                    eval_verdicts: vec![],
                                 },
                             )),
                         };
@@ -668,6 +680,9 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 patch_to_feedback_ms: 0,
                 steps: vec![],
                 distilled_diagnostics_json: vec![],
+                provenance_cas_hash: String::new(),
+                provenance_bundle_cas_hash: String::new(),
+                eval_verdicts: vec![],
             }));
         }
 
@@ -694,6 +709,16 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             patch_to_feedback_ms: result.patch_to_feedback_ms,
             steps: result.steps.iter().map(step_to_pb).collect(),
             distilled_diagnostics_json,
+            provenance_cas_hash: result.provenance_cas_hash.clone(),
+            provenance_bundle_cas_hash: result
+                .provenance_bundle_cas_hash
+                .clone()
+                .unwrap_or_default(),
+            eval_verdicts: result
+                .eval_verdicts
+                .iter()
+                .map(crate::engine::eval_verdict_to_pb)
+                .collect(),
         }))
     }
 
@@ -805,6 +830,16 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
                 steps: guard.steps.iter().map(step_to_pb).collect(),
                 policy: guard.policy.as_ref().map(policy_to_pb),
                 distilled_diagnostics_json,
+                provenance_cas_hash: guard.provenance_cas_hash.clone(),
+                provenance_bundle_cas_hash: guard
+                    .provenance_bundle_cas_hash
+                    .clone()
+                    .unwrap_or_default(),
+                eval_verdicts: guard
+                    .eval_verdicts
+                    .iter()
+                    .map(crate::engine::eval_verdict_to_pb)
+                    .collect(),
             }));
         }
 
@@ -828,6 +863,13 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             steps: run.steps.iter().map(step_to_pb).collect(),
             policy: Some(policy_to_pb(&run.policy)),
             distilled_diagnostics_json,
+            provenance_cas_hash: run.provenance_cas_hash,
+            provenance_bundle_cas_hash: run.provenance_bundle_cas_hash.unwrap_or_default(),
+            eval_verdicts: run
+                .eval_verdicts
+                .iter()
+                .map(crate::engine::eval_verdict_to_pb)
+                .collect(),
         }))
     }
 }
@@ -1140,7 +1182,7 @@ export default definePipeline({
             .into_inner();
         assert_eq!(resp.state, pb::RunState::Passed as i32);
         let policy = resp.policy.expect("policy summary");
-        assert_eq!(policy.decision, "HUMANREVIEWREQUIRED");
+        assert_eq!(policy.decision, "HUMAN_REVIEW_REQUIRED");
         assert!(
             policy
                 .violations
@@ -1507,6 +1549,9 @@ export default definePipeline({
             steps: Vec::new(),
             diagnostics: Vec::new(),
             patch_to_feedback_ms: 0,
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: None,
+            eval_verdicts: Vec::new(),
             history: VecDeque::new(),
             tx,
         }));
@@ -1657,6 +1702,9 @@ export default definePipeline({
             steps: Vec::new(),
             diagnostics: Vec::new(),
             patch_to_feedback_ms: 0,
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: None,
+            eval_verdicts: Vec::new(),
             history: VecDeque::new(),
             tx,
         };
@@ -1843,5 +1891,179 @@ export default definePipeline({
         );
         svc.active_async_runs
             .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    #[tokio::test]
+    async fn wave_d1_proto_conv_and_grpc_return_provenance_evals_and_contributors() {
+        let eval = sumex_distill::EvalVerdict {
+            eval_id: "safety".into(),
+            model: "judge-1".into(),
+            passed: true,
+            score: 0.92,
+            reasoning: "looks good".into(),
+        };
+        let pb_eval = crate::engine::eval_verdict_to_pb(&eval);
+        assert_eq!(pb_eval.eval_id, "safety");
+        assert_eq!(pb_eval.model, "judge-1");
+        assert!(pb_eval.passed);
+        assert!((pb_eval.score - 0.92).abs() < f64::EPSILON);
+        assert_eq!(pb_eval.reasoning, "looks good");
+
+        let pol = PolicyEvaluation {
+            risk_level: sumex_policy::RiskLevel::Medium,
+            decision: PolicyDecision::HumanReviewRequired,
+            violations: vec!["V1".into()],
+            blast_radius_score: 0.55,
+            blast_radius_contributors: vec!["deploy/a.yaml (sensitive prefix 'deploy/')".into()],
+        };
+        let pb_pol = policy_to_pb(&pol);
+        assert_eq!(pb_pol.risk_level, "MEDIUM");
+        assert_eq!(pb_pol.decision, "HUMAN_REVIEW_REQUIRED");
+        assert_eq!(
+            pb_pol.blast_radius_contributors,
+            vec!["deploy/a.yaml (sensitive prefix 'deploy/')"]
+        );
+
+        let run = crate::engine::RunResult {
+            run_id: "run-d1".into(),
+            repo_id: "org/repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 42,
+            policy: pol,
+            steps: vec![],
+            diagnostics: vec![],
+            eval_verdicts: vec![eval.clone()],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: Some("sha256:bundle".into()),
+        };
+        let completed = crate::engine::run_result_to_completed_event(&run);
+        let Some(pb::run_event::Payload::RunCompleted(ev)) = completed.payload else {
+            panic!("expected RunCompleted payload");
+        };
+        assert_eq!(ev.provenance_cas_hash, "sha256:prov");
+        assert_eq!(ev.provenance_bundle_cas_hash, "sha256:bundle");
+        assert_eq!(ev.eval_verdicts.len(), 1);
+        assert_eq!(ev.eval_verdicts[0].eval_id, "safety");
+
+        // Verify persisted CAS run & in-flight async run both surface fields via get_run_status.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        cas.upsert_run(&sumex_core::StoredRun {
+            run_id: run.run_id.clone(),
+            repo_id: run.repo_id.clone(),
+            base_commit: run.base_commit.clone(),
+            virtual_tree_hash: run.virtual_tree_hash.clone(),
+            state: run.state.clone(),
+            patch_to_feedback_ms: run.patch_to_feedback_ms,
+            policy_json: serde_json::to_string(&run.policy).unwrap(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: run.provenance_cas_hash.clone(),
+            provenance_bundle_cas_hash: run.provenance_bundle_cas_hash.clone().unwrap_or_default(),
+            eval_verdicts_json: serde_json::to_string(&run.eval_verdicts).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine);
+
+        let mut get_req = Request::new(pb::GetRunStatusRequest {
+            run_id: "run-d1".into(),
+        });
+        get_req
+            .metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let st = svc.get_run_status(get_req).await.unwrap().into_inner();
+        assert_eq!(st.provenance_cas_hash, "sha256:prov");
+        assert_eq!(st.provenance_bundle_cas_hash, "sha256:bundle");
+        assert_eq!(st.eval_verdicts.len(), 1);
+        assert_eq!(st.eval_verdicts[0].eval_id, "safety");
+        assert_eq!(
+            st.policy.unwrap().blast_radius_contributors,
+            vec!["deploy/a.yaml (sensitive prefix 'deploy/')"]
+        );
+
+        let (tx, _rx) = broadcast::channel(4);
+        svc.async_runs.write().unwrap().insert(
+            "run-async-d1".into(),
+            Arc::new(Mutex::new(AsyncRunState {
+                state: "PASSED".into(),
+                policy: Some(run.policy.clone()),
+                steps: vec![],
+                diagnostics: vec![],
+                eval_verdicts: vec![eval],
+                provenance_cas_hash: "sha256:aprov".into(),
+                provenance_bundle_cas_hash: Some("sha256:abundle".into()),
+                patch_to_feedback_ms: 11,
+                history: VecDeque::new(),
+                tx,
+            })),
+        );
+        let mut areq = Request::new(pb::GetRunStatusRequest {
+            run_id: "run-async-d1".into(),
+        });
+        areq.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let ast = svc.get_run_status(areq).await.unwrap().into_inner();
+        assert_eq!(ast.provenance_cas_hash, "sha256:aprov");
+        assert_eq!(ast.provenance_bundle_cas_hash, "sha256:abundle");
+        assert_eq!(ast.eval_verdicts.len(), 1);
+        assert_eq!(ast.eval_verdicts[0].eval_id, "safety");
+
+        // Sync submit_patch returns provenance_cas_hash + blast_radius_contributors.
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "grpc-d1-sync",
+  steps: [step("ok", { command: ["echo", "hi"] })]
+});"#;
+        let mut sreq = Request::new(pb::SubmitPatchRequest {
+            repo_id: "org/d1".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![
+                pb::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: pb::file_delta::Op::Upsert as i32,
+                    content: pipeline.as_bytes().to_vec(),
+                    mode: 0o100644,
+                },
+                pb::FileDelta {
+                    path: "deploy/app.yaml".into(),
+                    op: pb::file_delta::Op::Upsert as i32,
+                    content: b"k: v\n".to_vec(),
+                    mode: 0o100644,
+                },
+            ],
+            actor: None,
+            target_steps: vec![],
+            stage: "pre_pr".into(),
+            speculative_queue: false,
+            wait_for_completion: true,
+        });
+        sreq.metadata_mut()
+            .insert("authorization", "Bearer tok".parse().unwrap());
+        let sresp = svc.submit_patch(sreq).await.unwrap().into_inner();
+        assert!(!sresp.provenance_cas_hash.is_empty());
+        let spol = sresp.policy.unwrap();
+        assert_eq!(spol.decision, "HUMAN_REVIEW_REQUIRED");
+        assert!(
+            spol.blast_radius_contributors
+                .iter()
+                .any(|c| c.contains("deploy/app.yaml")),
+            "{:?}",
+            spol.blast_radius_contributors
+        );
     }
 }

@@ -21,7 +21,9 @@ pub use merge_queue_exec::{
     NoopMergeExecutor, PolicyStackLayer, evaluate_combined_stack_policy,
 };
 pub(crate) use pipeline_io::read_confined_pipeline_ts;
-pub use proto_conv::{policy_to_pb, run_result_to_completed_event, state_str_to_pb, step_to_pb};
+pub use proto_conv::{
+    eval_verdict_to_pb, policy_to_pb, run_result_to_completed_event, state_str_to_pb, step_to_pb,
+};
 pub use queue::{
     ConcurrencyScheduler, DEFAULT_CONCURRENCY_GROUP_LIMIT, DEFAULT_DRR_QUANTUM,
     DEFAULT_MAX_QUEUED_STEPS, DEFAULT_STEP_QUEUE_WAIT_TIMEOUT_SECS, GroupQueueSnapshot,

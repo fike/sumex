@@ -41,11 +41,13 @@ sha2.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
+unicode-width = "0.2"
 
 [dev-dependencies]
 proptest.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 tonic-prost-build.workspace = true
