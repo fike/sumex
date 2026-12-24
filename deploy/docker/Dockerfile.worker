@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS rust-toolchain
+
 FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 WORKDIR /src
@@ -39,9 +41,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p sumex-server --bin sumex-worker
 
 COPY crates ./crates
-COPY integrations ./integrations
 
-RUN find crates integrations -type f -exec touch {} +
+RUN find crates -type f -exec touch {} +
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -70,8 +71,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /var/lib/sumex-worker/toolchains \
     && chown -R 10001:10001 /var/lib/sumex-worker
 
-COPY --from=builder /src/target/release/sumex-worker /usr/local/bin/sumex-worker
-
 ENV HOME=/var/lib/sumex-worker \
     SUMEX_WORKER_DATA_DIR=/var/lib/sumex-worker \
     SUMEX_WORKER_LISTEN_ADDR=0.0.0.0:50052
@@ -87,7 +86,7 @@ WORKDIR /var/lib/sumex-worker
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/sumex-worker"]
 
-FROM runtime-base AS runtime-rust
+FROM runtime-base AS toolchain-rust
 
 USER root
 
@@ -159,8 +158,8 @@ RUN set -eu; \
       > /var/lib/sumex-worker/.cargo/config.toml; \
     chown -R 10001:10001 /var/lib/sumex-worker/.cargo
 
-COPY --from=builder /usr/local/rustup /usr/local/rustup
-COPY --from=builder /usr/local/cargo/bin /usr/local/cargo/bin
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
 COPY deploy/scripts/run-mutants.sh /usr/local/bin/sumex-mutants
 COPY deploy/scripts/run-mutants-diff.sh /usr/local/bin/sumex-mutants-diff
 RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo/bin \
@@ -172,7 +171,13 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 
 USER 10001:10001
 
-FROM runtime-rust AS runtime-polyglot
+FROM toolchain-rust AS runtime-rust
+
+COPY --from=builder /src/target/release/sumex-worker /usr/local/bin/sumex-worker
+
+USER 10001:10001
+
+FROM toolchain-rust AS runtime-polyglot
 
 USER root
 
@@ -186,9 +191,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-yaml \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=builder /src/target/release/sumex-worker /usr/local/bin/sumex-worker
+
 ENV GOPATH=/var/lib/sumex-worker/.go \
     npm_config_cache=/var/lib/sumex-worker/toolchains/npm-cache
 
 USER 10001:10001
 
 FROM runtime-base AS runtime
+
+COPY --from=builder /src/target/release/sumex-worker /usr/local/bin/sumex-worker
+
+USER 10001:10001
