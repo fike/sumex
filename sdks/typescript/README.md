@@ -15,7 +15,7 @@ npm install -D @sumex/sdk
 | Helper | Purpose |
 | :--- | :--- |
 | `definePipeline(config)` | Returns a schema `1.0` pipeline DAG (`name`, `steps`, optional `evals` & `schedule`) |
-| `step(id, config)` | Defines a DAG node (`command` or multi-step `commands`, static `env`, `inputs`, `interface_inputs`, `distiller`) |
+| `step(id, config)` | Defines a DAG node (`command` or multi-step `commands`, static `env`, `inputs`, `interface_inputs`, `concurrency_group`, `services`, polyglot `distiller`: `auto`/`cargo`/`tsc`/`jest`/`pytest`/`go`/`junit`/`sarif`/`generic`) |
 | `parallel(steps)` | Marks independent steps to run concurrently in the same topological wave |
 | `evalStep(id, config)` | Defines an optional post-DAG LLM-as-a-Judge gate (executes when `sumex-server --eval-endpoint` is set) |
 

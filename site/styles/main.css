@@ -611,12 +611,7 @@ kbd,
   padding: 0.65rem 0.85rem;
 }
 
-.install-row + .install-console-head span:last-child {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.install-row {
+.install-row + .install-row {
   border-block-start: 1px solid var(--rule);
 }
 
@@ -636,12 +631,7 @@ pre[tabindex]:focus-visible {
 }
 
 @media (width < 44rem) {
-  .install-console-head span:last-child {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.install-row {
+  .install-row {
     align-items: flex-start;
   }
 

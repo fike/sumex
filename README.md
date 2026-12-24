@@ -12,7 +12,7 @@
 Traditional CI is **reactive**: checks run only *after* `git commit` and `push`, causing `10–22 s` cloud VM boot overhead, noisy `"fixup"` commits, huge raw logs, and serialized `O(N * T)` merge queues. Inspired by CPU speculation and **Optimistic Concurrency Control (OCC)**, Sumex executes your pipeline against a disposable **hypothetical state** (*"what if this uncommitted diff or stacked PR batch were already merged?"*)—keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails—across two loops:
 
 1. **Loop 1 — Pre-Commit & MCP Patch Speculation (Shipped in `v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` send uncommitted `unified_diff` + `extra_files` into an isolated `VirtualWorkspace` (`git archive` + `git apply` + `cap-std`), executing `.sumex/pipeline.ts`, `PolicyEngine`, `EXACT_CAS` / `AST_EARLY_CUTOFF`, and `SecretVault` with **zero Git commits or working-tree mutations**.
-2. **Loop 2 — OCC Merge Queue (`SpeculativeMergeQueue`, Phased `v0.2.0` + `#67`):** Opt-in `speculative_queue: true` plans non-conflicting cumulative PR batches (`[P1]`, `[P1+P2]`, ...) on `(repo_id, base_commit)` lanes toward `O(T + log N)`. In `v0.2.0`, `crates/sumex-core/src/merge_queue.rs` implements the lane state machine and `passed_ready` cascades exposed on `GET /queue`; stacked `[P1+P2]` virtual-tree execution and opt-in auto-merge are tracked in [`#67`](https://github.com/fike/sumex/issues/67).
+2. **Loop 2 — OCC Merge Queue (`SpeculativeMergeQueue`, `#67` Implemented on `main`):** Opt-in `speculative_queue: true` plans and executes non-conflicting cumulative PR batches (`[P1]`, `[P1+P2]`, ...) on `(repo_id, base_commit)` lanes toward `O(T + log N)` using `VirtualWorkspace::materialize_stack`, with out-of-order `PassedWaitingHead` promotions, downstream re-speculation on mid-queue ejection, and opt-in `--auto-merge-mode` (`git-ff` or `github`) after combined `PolicyEngine` re-evaluation ([`#67`](https://github.com/fike/sumex/issues/67), ahead of the `v0.3.0` release cut).
 
 ![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](./docs/assets/diagram-speculative-cicd.svg)
 
@@ -23,9 +23,9 @@ Deep dive: [Why Speculative CI/CD and How Sumex Implements It](./docs/explanatio
 ## Why Sumex
 
 - **One Pipeline Before Commit, via MCP, or on GitHub:** Run the same step dependency graph (DAG) on uncommitted diffs (`sumex run` / `sumex watch`), AI agent patches (`POST /mcp`), or GitHub PRs via outbound ETag `304` polling—zero open firewall ports.
-- **`0 ms` Action & AST Caching:** Skips unchanged steps via SHA-256 Content-Addressed Storage (`EXACT_CAS`), skips downstream tests when only upstream comments or private code change (`AST_EARLY_CUTOFF` for Rust/TypeScript), and syncs worker file deltas in `4.4 ms` (zero `RWX` NFS).
+- **`0 ms` Action & AST Caching:** Skips unchanged steps via SHA-256 Content-Addressed Storage (`EXACT_CAS`), skips downstream tests when only upstream comments or private code change (`AST_EARLY_CUTOFF` via declarative `.scm` queries for Rust, TypeScript/TSX, Python, Go, and Java), and syncs worker file deltas in `4.4 ms` (zero `RWX` NFS).
 - **Hermetic TypeScript Pipelines (No Node.js Runtime):** Author typed DAGs in `.sumex/pipeline.ts` (or migrate YAML with `sumex import-gha`) evaluated inside an embedded Rust JS/TS sandbox (`oxc` + `rquickjs`, `16 MiB` heap, `200 ms` timeout).
-- **Guardrails, Distilled Errors & Tiered Sandboxes:** Pre-run policy rules block secret leaks and deleted tests; redaction-only `SecretVault` log scrubbing and compact JSON errors (80%–98% smaller) pair with unsigned SLSA v1.0 supply-chain build receipts and Firecracker or Kata microVMs for high-risk runs.
+- **Guardrails, Distilled Errors & Tiered Sandboxes:** Pre-run policy rules block secret leaks and deleted tests (reporting Blast Radius path contributors); redaction-only `SecretVault` log scrubbing and compact JSON errors (80%–98% smaller) pair with SLSA v1.0 / DSSE provenance (optional Cosign/TSA signing), Linux kernel isolation (`--kernel-isolation`), declarative step `services`, and Firecracker or Kata microVMs for high-risk runs.
 
 New to Sumex terminology? Start with [From GitHub Actions to Sumex](./docs/explanation/from-ci-to-sumex.md), [Why Speculative CI/CD, DAGs, TypeScript, CAS, ASTs & MicroVMs](./docs/explanation/why-these-technologies.md), and the [Glossary](./docs/reference/glossary.md).
 
@@ -70,7 +70,7 @@ Sumex keeps a warm **`sumex-server`** daemon (holding CAS cache, policy guardrai
 ```
 
 > [!TIP]
-> Add `.sumex-data/` to `.gitignore` before starting the server inside a repository. `sumex init` auto-detects project manifests (`Cargo.toml`, `package.json`/`tsconfig.json`, `go.mod`, `pyproject.toml`/`requirements.txt`/`pytest.ini`) and falls back to a safe generic smoke step if none match.
+> Add `.sumex-data/` to `.gitignore` before starting the server inside a repository. `sumex init` auto-detects project manifests (`Cargo.toml`, `package.json`/`tsconfig.json`, `go.mod`, `pyproject.toml`/`requirements.txt`/`pytest.ini`, `pom.xml`, `build.gradle`/`build.gradle.kts`) and falls back to a safe generic smoke step if none match.
 
 ```bash
 # Terminal 1 — Start persistent Control Plane (uses copy-on-write on Linux, copy fallback on macOS; press Ctrl+C to stop)

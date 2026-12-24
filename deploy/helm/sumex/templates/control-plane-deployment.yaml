@@ -25,6 +25,9 @@
 {{- if lt (int64 .Values.kataPool.maxClaimsPerRun) 1 -}}
 {{- fail "kataPool.maxClaimsPerRun must be >= 1" -}}
 {{- end -}}
+{{- if and (eq .Values.controlPlane.provenance.signing "cosign-key") (empty .Values.controlPlane.provenance.existingSecret) -}}
+{{- fail "controlPlane.provenance.existingSecret is required when controlPlane.provenance.signing is cosign-key" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -76,9 +79,22 @@ spec:
             {{- end }}
             - "--data-dir=/var/lib/sumex"
             - "--runner={{ .Values.controlPlane.runner }}"
+            - "--max-concurrent-runs={{ .Values.controlPlane.maxConcurrentRuns | int64 }}"
+            {{- if .Values.controlPlane.kernelIsolation }}
+            - "--kernel-isolation={{ .Values.controlPlane.kernelIsolation }}"
+            {{- end }}
+            {{- if .Values.controlPlane.sandboxIsolateNetwork }}
+            - "--sandbox-isolate-network"
+            {{- end }}
+            {{- if .Values.controlPlane.sandboxCgroupParent }}
+            - "--sandbox-cgroup-parent={{ .Values.controlPlane.sandboxCgroupParent }}"
+            {{- end }}
             - "--cluster-pool={{ .Values.controlPlane.clusterPool }}"
             - "--cluster-no-worker-timeout-secs={{ .Values.controlPlane.clusterNoWorkerTimeoutSecs | int64 }}"
             - "--cluster-queue-timeout-secs={{ .Values.controlPlane.clusterQueueTimeoutSecs | int64 }}"
+            {{- if .Values.controlPlane.auth.allowedWorkerHosts }}
+            - "--allowed-worker-hosts={{ join "," .Values.controlPlane.auth.allowedWorkerHosts }}"
+            {{- end }}
             - "--local-slots={{ .Values.controlPlane.hybrid.localSlots | int64 }}"
             - "--hybrid-local-backend={{ .Values.controlPlane.hybrid.localBackend }}"
             {{- if .Values.controlPlane.hybrid.queueForAutoscaler }}
@@ -86,7 +102,46 @@ spec:
             {{- end }}
             - "--gc-interval-secs={{ .Values.controlPlane.gc.intervalSecs | int64 }}"
             - "--gc-max-age-secs={{ .Values.controlPlane.gc.maxAgeSecs | int64 }}"
+            - "--gc-min-blob-age-secs={{ .Values.controlPlane.gc.minBlobAgeSecs | int64 }}"
+            - "--gc-runs-max-age-secs={{ .Values.controlPlane.gc.runsMaxAgeSecs | int64 }}"
             - "--scheduler-tick-secs={{ .Values.controlPlane.schedulerTickSecs | int64 }}"
+            {{- if .Values.controlPlane.metrics.otlpEndpoint }}
+            - "--otlp-endpoint={{ .Values.controlPlane.metrics.otlpEndpoint }}"
+            {{- end }}
+            - "--merge-queue-depth={{ .Values.controlPlane.mergeQueue.depth | int64 }}"
+            - "--auto-merge-mode={{ .Values.controlPlane.mergeQueue.autoMergeMode }}"
+            - "--auto-merge-branch={{ .Values.controlPlane.mergeQueue.autoMergeBranch }}"
+            - "--github-merge-method={{ .Values.controlPlane.mergeQueue.githubMergeMethod }}"
+            {{- if .Values.controlPlane.stepQueue.concurrencyGroupLimits }}
+            - "--concurrency-group-limit={{ join "," .Values.controlPlane.stepQueue.concurrencyGroupLimits }}"
+            {{- end }}
+            - "--max-queued-steps={{ .Values.controlPlane.stepQueue.maxQueuedSteps | int64 }}"
+            - "--step-queue-wait-timeout-secs={{ .Values.controlPlane.stepQueue.waitTimeoutSecs | int64 }}"
+            {{- if .Values.controlPlane.policy.requireTestsOnSrcChange }}
+            - "--require-tests-on-src-change"
+            {{- end }}
+            - "--policy-block-pipeline-edits-by-agent={{ .Values.controlPlane.policy.blockPipelineEditsByAgent }}"
+            - "--policy-detect-reward-hacking={{ .Values.controlPlane.policy.detectRewardHacking }}"
+            - "--policy-block-secrets={{ .Values.controlPlane.policy.blockSecrets }}"
+            {{- if .Values.controlPlane.policy.sensitivePathPrefixes }}
+            - "--policy-sensitive-path-prefix={{ join "," .Values.controlPlane.policy.sensitivePathPrefixes }}"
+            {{- end }}
+            {{- if ne .Values.controlPlane.provenance.signing "disabled" }}
+            - "--provenance-signing={{ .Values.controlPlane.provenance.signing }}"
+            - "--provenance-cosign-bin={{ .Values.controlPlane.provenance.cosignBin }}"
+            {{- if eq .Values.controlPlane.provenance.signing "cosign-key" }}
+            - "--provenance-cosign-key=/etc/sumex/cosign/{{ .Values.controlPlane.provenance.cosignKeyKey }}"
+            {{- end }}
+            {{- if .Values.controlPlane.provenance.tsaUrl }}
+            - "--provenance-tsa-url={{ .Values.controlPlane.provenance.tsaUrl }}"
+            {{- end }}
+            {{- if .Values.controlPlane.provenance.rekorUrl }}
+            - "--provenance-rekor-url={{ .Values.controlPlane.provenance.rekorUrl }}"
+            {{- end }}
+            {{- if .Values.controlPlane.provenance.failClosed }}
+            - "--provenance-sign-fail-closed"
+            {{- end }}
+            {{- end }}
             - "--control-plane-advertise-url={{ include "sumex.controlPlaneGrpcUrl" . }}"
             {{- if .Values.kataPool.enabled }}
             - "--k8s-api-url=https://kubernetes.default.svc"
@@ -96,6 +151,9 @@ spec:
             - "--k8s-ca-cert=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
             - "--k8s-worker-port={{ .Values.kataPool.workerPort | int64 }}"
             - "--k8s-claim-timeout-secs={{ .Values.kataPool.claimTimeoutSecs | int64 }}"
+            - "--k8s-unreconciled-grace-secs={{ .Values.kataPool.unreconciledGraceSecs | int64 }}"
+            - "--k8s-circuit-breaker-threshold={{ .Values.kataPool.circuitBreakerThreshold | int64 }}"
+            - "--k8s-circuit-breaker-backoff-secs={{ .Values.kataPool.circuitBreakerBackoffSecs | int64 }}"
             {{- $maxClaims := .Values.kataPool.maxConcurrentClaims -}}
             {{- if kindIs "invalid" $maxClaims -}}
             {{- $warm := int64 .Values.kataPool.warmReplicas -}}
@@ -115,6 +173,10 @@ spec:
             - "--github-repo={{ join "," .Values.controlPlane.github.repos }}"
             - "--github-poll-secs={{ .Values.controlPlane.github.pollSecs | int64 }}"
             - "--github-per-step-checks={{ .Values.controlPlane.github.perStepChecks }}"
+            - "--github-recheck-comments={{ .Values.controlPlane.github.recheckComments }}"
+            {{- if .Values.controlPlane.github.botActors }}
+            - "--github-bot-actor={{ join "," .Values.controlPlane.github.botActors }}"
+            {{- end }}
             {{- if .Values.controlPlane.github.detailsBaseUrl }}
             - "--github-details-base-url={{ .Values.controlPlane.github.detailsBaseUrl }}"
             {{- end }}
@@ -129,6 +191,9 @@ spec:
             {{- if .Values.controlPlane.eval.endpoint }}
             - "--eval-endpoint={{ .Values.controlPlane.eval.endpoint }}"
             - "--eval-model={{ .Values.controlPlane.eval.model }}"
+            {{- if .Values.controlPlane.eval.allowedModels }}
+            - "--eval-allowed-model={{ join "," .Values.controlPlane.eval.allowedModels }}"
+            {{- end }}
             {{- end }}
             {{- if .Values.controlPlane.grpcTls.enabled }}
             - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.controlPlane.grpcTls.certFile }}"
@@ -219,6 +284,11 @@ spec:
               mountPath: /etc/sumex/tls
               readOnly: true
             {{- end }}
+            {{- if and (eq .Values.controlPlane.provenance.signing "cosign-key") .Values.controlPlane.provenance.existingSecret }}
+            - name: cosign-key
+              mountPath: /etc/sumex/cosign
+              readOnly: true
+            {{- end }}
       volumes:
         - name: cas-data
           {{- if .Values.controlPlane.persistence.enabled }}
@@ -244,6 +314,15 @@ spec:
           secret:
             secretName: {{ include "sumex.controlPlaneGrpcTlsSecret" . }}
             defaultMode: 0440
+        {{- end }}
+        {{- if and (eq .Values.controlPlane.provenance.signing "cosign-key") .Values.controlPlane.provenance.existingSecret }}
+        - name: cosign-key
+          secret:
+            secretName: {{ .Values.controlPlane.provenance.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.controlPlane.provenance.cosignKeyKey }}
+                path: {{ .Values.controlPlane.provenance.cosignKeyKey }}
         {{- end }}
       {{- with .Values.controlPlane.nodeSelector }}
       nodeSelector:

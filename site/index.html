@@ -229,7 +229,7 @@
               <span class="plate-status">v0.2.0 SHIPPED</span>
             </div>
             <p class="speculative-body">
-              <code>sumex run</code>, <code>sumex watch</code>, and MCP <code>submit_patch</code> send uncommitted <code>unified_diff</code> + <code>extra_files</code> into an isolated <code>VirtualWorkspace</code> (<code>git archive</code> + <code>git apply</code> + <code>cap-std</code>). Sumex runs <code>sumex-dsl</code>, <code>PolicyEngine</code>, <code>EXACT_CAS</code> / <code>AST_EARLY_CUTOFF</code>, and <code>SecretVault</code> with <strong>zero Git commits or working-tree mutations</strong>&mdash;returning compact JSON diagnostics and unsigned SLSA v1.0 provenance before you commit.
+              <code>sumex run</code>, <code>sumex watch</code>, and MCP <code>submit_patch</code> send uncommitted <code>unified_diff</code> + <code>extra_files</code> into an isolated <code>VirtualWorkspace</code> (<code>git archive</code> + <code>git apply</code> + <code>cap-std</code>). Sumex runs <code>sumex-dsl</code>, <code>PolicyEngine</code>, <code>EXACT_CAS</code> / <code>AST_EARLY_CUTOFF</code>, and <code>SecretVault</code> with <strong>zero Git commits or working-tree mutations</strong>&mdash;returning compact JSON diagnostics and SLSA v1.0 provenance (with optional DSSE/Cosign signing) before you commit.
             </p>
             <div class="plate-footer">
               <span>ZERO BRANCH POLLUTION</span>
@@ -240,13 +240,13 @@
           <article class="calibration-plate speculative-card">
             <div class="plate-header">
               <span class="plate-title">LOOP 2 · OCC MERGE QUEUE</span>
-              <span class="plate-status">v0.2.0 + #67</span>
+              <span class="plate-status">v0.3.0-READY (#67)</span>
             </div>
             <p class="speculative-body">
-              Opt-in <code>speculative_queue: true</code> groups concurrent PRs on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. In <code>v0.2.0</code>, <code>sumex-core</code> runs the FIFO queue state machine, batch planning, and <code>passed_ready</code> cascades exposed on <code>GET /queue</code>; stacked <code>[P1+P2]</code> virtual-tree execution and opt-in auto-merge are tracked in <a href="https://github.com/fike/sumex/issues/67">#67</a>.
+              Opt-in <code>speculative_queue: true</code> groups concurrent PRs on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. On <code>main</code> (ahead of <code>v0.3.0</code>), <code>SpeculativeMergeQueue</code> executes stacked <code>[P1+P2]</code> virtual trees via <code>VirtualWorkspace::materialize_stack</code>, supports out-of-order <code>PassedWaitingHead</code> promotions, automatically re-speculates after mid-queue ejection, and offers opt-in <code>--auto-merge-mode</code> (<code>git-ff</code> or <code>github</code>) after combined policy re-evaluation (<a href="https://github.com/fike/sumex/issues/67">#67</a>).
             </p>
             <div class="plate-footer">
-              <span>PHASED IMPLEMENTATION</span>
+              <span>STACKED OCC EXECUTION</span>
               <a href="./docs/explanation/speculative-engine.html#4-two-speculative-modes-pre-commit-patching--speculativemergequeue-occ">Queue Boundary</a>
             </div>
           </article>
@@ -358,7 +358,7 @@ sumex run --tui
                   <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
                   <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code></strong></li>
                   <li><span>Built-in distillers</span><strong><code>auto</code>, <code>cargo</code>, <code>tsc</code>, <code>jest</code>, <code>pytest</code>, <code>go</code>, <code>junit</code>, <code>sarif</code>, <code>generic</code></strong></li>
-                  <li><span>Attestation</span><strong>Unsigned SLSA v1.0 JSON + hash-chained <code>audit.jsonl</code></strong></li>
+                  <li><span>Attestation</span><strong>SLSA v1.0 / DSSE (optional Cosign/TSA signing) + hash-chained <code>audit.jsonl</code></strong></li>
                   <li><span>Secret scrubbing</span><strong><code>SecretVault</code> before CAS storage</strong></li>
                 </ul>
               </div>
@@ -760,13 +760,13 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
       <div class="container">
         <div class="section-header">
           <h2 id="architecture-heading">Modular subsystems across clean trust boundaries</h2>
-          <p>Seven focused Rust crates plus <code>@sumex/sdk</code> separate pipeline parsing, policy governance, cache storage, output distillation, and sandbox dispatch across verifiable trust boundaries.</p>
+          <p>Eight focused Rust crates (including <code>sumex-diff</code>) plus <code>@sumex/sdk</code> separate diff parsing, pipeline evaluation, policy governance, cache storage, output distillation, and sandbox dispatch across verifiable trust boundaries.</p>
         </div>
 
         <div class="crate-grid">
           <article class="crate-cell">
-            <h3>DAG, Cache &amp; Virtual Trees (<code>sumex-core</code>)</h3>
-            <p>Wave planner, SQLite WAL + SHA-256 content-addressed storage + GC, clean virtual workspaces, <code>tree-sitter</code> Rust/TS AST Early Cutoff, and speculative merge-queue state tracking.</p>
+            <h3>DAG, Cache &amp; Virtual Trees (<code>sumex-core</code> &amp; <code>sumex-diff</code>)</h3>
+            <p>Wave planner, SQLite WAL + SHA-256 content-addressed storage + GC, clean virtual workspaces backed by <code>sumex-diff</code>, polyglot <code>tree-sitter</code> <code>.scm</code> AST Early Cutoff (Rust, TypeScript/TSX, Python, Go, Java), and stacked <code>SpeculativeMergeQueue</code> execution.</p>
           </article>
           <article class="crate-cell">
             <h3>Hermetic DSL Sandbox (<code>sumex-dsl</code>)</h3>
@@ -774,7 +774,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>Execution Isolation Backends (<code>sumex-runner</code>)</h3>
-            <p>Pluggable isolation backends: scrubbed host processes (<code>local</code>), rootless <code>fuse-overlayfs</code> copy-on-write workspaces (<code>overlay</code>), and KVM microVMs (<code>firecracker</code> over <code>AF_VSOCK</code>).</p>
+            <p>Pluggable isolation backends: scrubbed host processes (<code>local</code>), rootless <code>fuse-overlayfs</code> copy-on-write workspaces (<code>overlay</code>) with Linux kernel isolation (<code>--kernel-isolation</code>: Landlock, <code>seccomp-bpf</code>, namespaces, <code>cgroups v2</code>), declarative step <code>services</code> (<code>molock</code> + CoW DBs), and KVM microVMs (<code>firecracker</code> over <code>AF_VSOCK</code>).</p>
           </article>
           <article class="crate-cell">
             <h3>Diagnostic Distillation &amp; Evals (<code>sumex-distill</code>)</h3>
@@ -782,7 +782,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>Policy, Secrets &amp; Provenance (<code>sumex-policy</code>)</h3>
-            <p>Secret hard-block, <code>.sumex/</code> trust separation, Test Integrity Delta, optional TDD gate, redaction-only <code>SecretVault</code>, hash-chained audit log, and unsigned SLSA v1.0 JSON provenance.</p>
+            <p>Secret hard-block, <code>.sumex/</code> trust separation, Test Integrity Delta, optional TDD gate, Blast Radius path contributors, redaction-only <code>SecretVault</code>, hash-chained audit log, and SLSA v1.0 / DSSE provenance with optional Cosign/TSA signing.</p>
           </article>
           <article class="crate-cell">
             <h3>Control Plane &amp; Workers (<code>sumex-server</code>)</h3>
@@ -790,7 +790,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>Developer CLI &amp; TUI (<code>sumex-cli</code>)</h3>
-            <p>Terminal CLI and Ratatui TUI (<code>init</code>, <code>run</code>, <code>watch</code>, <code>status</code>, <code>import-gha</code>) streaming uncommitted Git diffs.</p>
+            <p>Terminal CLI and scrollable Ratatui TUI (<code>init</code> with Java Maven/Gradle detection, <code>run</code>, <code>watch</code>, <code>status</code>, polyglot <code>import-gha</code>, and <code>doctor</code>) streaming uncommitted Git diffs.</p>
           </article>
           <article class="crate-cell">
             <h3>Typed Pipeline SDK (<code>@sumex/sdk</code>)</h3>
