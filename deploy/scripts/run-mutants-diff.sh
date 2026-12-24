@@ -90,6 +90,10 @@ while [[ $# -gt 0 ]]; do
       JOBS="${1#--jobs=}"
       shift
       ;;
+    -j[0-9]*)
+      JOBS="${1#-j}"
+      shift
+      ;;
     --timeout)
       require_arg "$1" "$#"
       TIMEOUT="$2"
@@ -233,11 +237,16 @@ if [[ -n "$SHARD" ]]; then
   fi
 fi
 
+if [[ -n "$BASE_REF" && "$BASE_REF" == -* ]]; then
+  echo "error: invalid --base value '${BASE_REF}' (must not start with '-')" >&2
+  exit 1
+fi
+
 TMP_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 DIFF_SOURCE="git"
 if [[ -n "$DIFF_FILE" ]]; then
@@ -245,7 +254,16 @@ if [[ -n "$DIFF_FILE" ]]; then
     echo "error: diff file not found: ${DIFF_FILE}" >&2
     exit 1
   fi
-  EFFECTIVE_DIFF="$DIFF_FILE"
+  if [[ -d "$DIFF_FILE" ]]; then
+    echo "error: diff file is a directory: ${DIFF_FILE}" >&2
+    exit 1
+  fi
+  if [[ -f "$DIFF_FILE" ]]; then
+    EFFECTIVE_DIFF="$DIFF_FILE"
+  else
+    EFFECTIVE_DIFF="${TMP_DIR}/input.diff"
+    cat "$DIFF_FILE" > "$EFFECTIVE_DIFF"
+  fi
   DIFF_SOURCE="diff-file"
 else
   if ! command -v git >/dev/null 2>&1 || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -270,12 +288,12 @@ else
 
   : > "$EFFECTIVE_DIFF"
   if [[ -n "$BASE_REF" ]] && git merge-base "$BASE_REF" HEAD >/dev/null 2>&1; then
-    git diff --no-ext-diff --unified=3 "$(git merge-base "$BASE_REF" HEAD)" > "$EFFECTIVE_DIFF"
+    git diff --no-ext-diff --unified=3 "$(git merge-base "$BASE_REF" HEAD)" -- > "$EFFECTIVE_DIFF"
   elif [[ -n "$BASE_REF" ]]; then
-    git diff --no-ext-diff --unified=3 "${BASE_REF}..HEAD" > "$EFFECTIVE_DIFF"
-    git diff --no-ext-diff --unified=3 HEAD >> "$EFFECTIVE_DIFF"
+    git diff --no-ext-diff --unified=3 "${BASE_REF}..HEAD" -- > "$EFFECTIVE_DIFF"
+    git diff --no-ext-diff --unified=3 HEAD -- >> "$EFFECTIVE_DIFF"
   else
-    git diff --no-ext-diff --unified=3 HEAD >> "$EFFECTIVE_DIFF"
+    git diff --no-ext-diff --unified=3 HEAD -- >> "$EFFECTIVE_DIFF"
   fi
 fi
 
@@ -284,7 +302,7 @@ if [[ ! -s "$EFFECTIVE_DIFF" ]]; then
   exit 0
 fi
 
-if ! awk '{ sub(/\r$/, "") } /^\+\+\+ .+\.rs(\t|$)/ { found = 1; exit } END { exit !found }' "$EFFECTIVE_DIFF"; then
+if ! awk '{ sub(/\r$/, "") } /^\+\+\+ .+\.rs"?(\t|$)/ { found = 1; exit } END { exit !found }' "$EFFECTIVE_DIFF"; then
   echo "[mutants-diff] No Rust source changes in diff; skipping cargo mutants --in-diff."
   exit 0
 fi

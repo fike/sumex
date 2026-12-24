@@ -491,6 +491,51 @@ pkg_out="$(cd "$NO_GIT_WS" && PATH="${PKG_BIN}:${FAKE_ARG_BIN}:/usr/bin:/bin" SU
 grep -q "sharding=round-robin" <<< "$pkg_out"
 grep -q -- "--sharding round-robin" <<< "$pkg_out"
 
+# Regression checks for PR #283 hotfix:
+# 1. Forwarding --sharding after `--` must not emit duplicate --sharding.
+dup_sharding_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$WRAPPER" --test-tool cargo -- --sharding slice --shard 0/2)"
+sharding_count="$(grep -o -- "--sharding" <<< "$dup_sharding_out" | wc -l | tr -d ' ')"
+if [[ "$sharding_count" != "1" ]]; then
+  echo "error: expected exactly 1 --sharding flag when forwarded after --, got ${sharding_count}: ${dup_sharding_out}" >&2
+  exit 1
+fi
+grep -q -- "--sharding slice" <<< "$dup_sharding_out"
+
+# 2. Forwarding -j / --jobs after `--` must still clamp when CARGO_TARGET_DIR is set.
+clamp_fwd_out="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS CARGO_TARGET_DIR="${TMP_DIR}/shared-target" PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=32 /bin/bash "$WRAPPER" --test-tool cargo -- -j 4 --list)"
+grep -q "clamping jobs (4 -> 1)" <<< "$clamp_fwd_out"
+clamp_fwd_eq="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS CARGO_TARGET_DIR="${TMP_DIR}/shared-target" PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=32 /bin/bash "$WRAPPER" --test-tool cargo -- --jobs=3 --list)"
+grep -q "clamping jobs (3 -> 1)" <<< "$clamp_fwd_eq"
+
+# 3. Empty RUSTFLAGS="" must NOT be treated as custom-rustflags.
+empty_rf_out="$(cd "$NO_GIT_WS" && env RUSTFLAGS="" PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$WRAPPER" --test-tool cargo --list)"
+if grep -q "lld=custom-rustflags" <<< "$empty_rf_out"; then
+  echo "error: empty RUSTFLAGS should not report lld=custom-rustflags: ${empty_rf_out}" >&2
+  exit 1
+fi
+
+# 4. run-mutants-diff.sh rejects leading-dash --base and directory --diff-file.
+if (cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --base -foo >/dev/null 2>&1); then
+  echo "error: expected run-mutants-diff.sh to reject leading-dash --base" >&2
+  exit 1
+fi
+if (cd "$NO_GIT_WS" && "$RUNNER" --allow-no-git --diff-file "$TMP_DIR" >/dev/null 2>&1); then
+  echo "error: expected run-mutants-diff.sh to reject directory --diff-file" >&2
+  exit 1
+fi
+
+# 5. Concatenated -j2 flag, quoted .rs diff header, and process substitution / FIFO --diff-file.
+j2_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo -j2 --package mutants-diff-fixture)"
+grep -q -- "-j 2" <<< "$j2_out"
+
+QUOTED_DIFF="${TMP_DIR}/quoted.diff"
+printf '+++ "b/src/with space.rs"\t2026-12-24 00:00:00.000000000 +0000\n@@ -1 +1 @@\n-old\n+new\n' > "$QUOTED_DIFF"
+quoted_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$RUNNER" --allow-no-git --diff-file "$QUOTED_DIFF" --list-only --package mutants-diff-fixture)"
+grep -q -- "--in-diff" <<< "$quoted_out"
+
+fifo_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo --diff-file <(cat "$STRONG_DIFF") --package mutants-diff-fixture)"
+grep -q "source=diff-file" <<< "$fifo_out"
+
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."

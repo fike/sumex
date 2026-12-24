@@ -157,7 +157,7 @@ def safe_dump(obj):
 PY
 
 if [[ "$STATIC_ONLY" -eq 1 ]]; then
-  echo "[1/3] Validating Docker Compose manifest (static mode)..."
+  echo "[1/4] Validating Docker Compose manifest (static mode)..."
   SUMEX_YAML_HELPER_DIR="$TMP_DIR" "$PYTHON_YAML" - "$COMPOSE_FILE" <<'PY'
 import os
 import sys
@@ -197,14 +197,110 @@ hc_test = " ".join((worker.get("healthcheck") or {}).get("test", []))
 assert "127.0.0.1/50052" in hc_test, f"sumex-worker missing port 50052 healthcheck: {hc_test}"
 PY
 
-  echo "[2/3] Checking Dockerfile runtime non-root user, tini PID 1, and healthcheck..."
+  echo "[2/4] Checking Dockerfile runtime non-root user, tini PID 1, and healthcheck..."
   grep -qE '^USER 10001:10001$' "${ROOT_DIR}/deploy/docker/Dockerfile.server"
   grep -qE '^ENTRYPOINT \["/usr/bin/tini", "--", "/usr/local/bin/sumex-server"\]$' "${ROOT_DIR}/deploy/docker/Dockerfile.server"
   grep -qE '^HEALTHCHECK ' "${ROOT_DIR}/deploy/docker/Dockerfile.server"
   grep -qE '^USER 10001:10001$' "${ROOT_DIR}/deploy/docker/Dockerfile.worker"
   grep -qE '^ENTRYPOINT \["/usr/bin/tini", "--", "/usr/local/bin/sumex-worker"\]$' "${ROOT_DIR}/deploy/docker/Dockerfile.worker"
 
-  echo "[3/3] Checking pinned Dockerfile image digests..."
+  echo "[3/4] Checking Dockerfile COPY sources against .dockerignore..."
+  python3 - "$ROOT_DIR" <<'PY'
+import fnmatch
+import json
+import os
+import posixpath
+import re
+import sys
+
+root = sys.argv[1]
+dockerignore_path = os.path.join(root, ".dockerignore")
+with open(dockerignore_path, "r", encoding="utf-8") as fh:
+    raw_rules = [line.strip() for line in fh if line.strip() and not line.strip().startswith("#")]
+
+def rule_matches(pat: str, rel_path: str) -> bool:
+    pat = pat.lstrip("./")
+    if pat.startswith("/"):
+        pat = pat[1:]
+    pat = pat.rstrip("/")
+    if not pat:
+        return False
+    norm = posixpath.normpath(rel_path)
+    # Exact or wildcard match on full relative path
+    if fnmatch.fnmatchcase(norm, pat):
+        return True
+    # Match any parent directory prefix against pattern (excluding directory contents rule)
+    parts = norm.split("/")
+    for i in range(1, len(parts)):
+        prefix = "/".join(parts[:i])
+        if fnmatch.fnmatchcase(prefix, pat):
+            return True
+    # Handle basename-only patterns like *.db or .env
+    if "/" not in pat:
+        if any(fnmatch.fnmatchcase(part, pat) for part in parts):
+            return True
+    return False
+
+def is_ignored(rel_path: str) -> bool:
+    ignored = False
+    for raw in raw_rules:
+        negated = raw.startswith("!")
+        pat = raw[1:].strip() if negated else raw
+        if not pat:
+            continue
+        if rule_matches(pat, rel_path):
+            ignored = not negated
+    return ignored
+
+def iter_copy_sources(dockerfile_path: str):
+    with open(dockerfile_path, "r", encoding="utf-8") as fh:
+        lines = fh.readlines()
+    buf = ""
+    for line in lines:
+        stripped = line.rstrip("\n")
+        if stripped.lstrip().startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        full = (buf + stripped).strip()
+        buf = ""
+        m = re.match(r"^COPY\s+(.+)$", full, flags=re.IGNORECASE)
+        if not m:
+            continue
+        rest = m.group(1).strip()
+        flags = []
+        while rest.startswith("--"):
+            parts = rest.split(None, 1)
+            flags.append(parts[0])
+            rest = parts[1] if len(parts) > 1 else ""
+        if any(f.startswith("--from=") for f in flags):
+            continue
+        if rest.startswith("["):
+            items = json.loads(rest)
+            srcs = items[:-1]
+        else:
+            tokens = rest.split()
+            srcs = tokens[:-1]
+        for src in srcs:
+            if src.startswith(("http://", "https://")) or "$" in src:
+                continue
+            yield src.lstrip("./")
+
+for df_name in ("Dockerfile.server", "Dockerfile.worker", "Dockerfile.tools"):
+    df_path = os.path.join(root, "deploy", "docker", df_name)
+    for src in iter_copy_sources(df_path):
+        if any(ch in src for ch in "*?[]"):
+            continue
+        full_src = os.path.join(root, src)
+        if not os.path.exists(full_src):
+            raise SystemExit(f"error: {df_name} COPY source does not exist: {src}")
+        if is_ignored(src):
+            raise SystemExit(f"error: {df_name} COPY source is excluded by .dockerignore: {src}")
+print("All Dockerfile COPY sources are reachable through .dockerignore.")
+PY
+
+  echo "[4/4] Checking pinned Dockerfile image digests..."
   "${ROOT_DIR}/deploy/scripts/check-image-digests.sh"
   echo "All static Docker & Compose checks passed."
   exit 0
