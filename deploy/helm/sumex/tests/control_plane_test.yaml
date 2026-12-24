@@ -8,6 +8,7 @@ templates:
   - templates/control-plane-service.yaml
   - templates/servicemonitor.yaml
   - templates/certificate.yaml
+  - templates/secret.yaml
 tests:
   - it: renders single-replica Recreate deployment with hybrid defaults and hardened securityContext
     templates:
@@ -252,3 +253,36 @@ tests:
         equal:
           path: spec.selector.matchLabels["app.kubernetes.io/component"]
           value: control-plane
+
+  - it: creates separate worker-auth secret and wires kata fetch-only token on control plane
+    templates:
+      - templates/secret.yaml
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.auth.workerToken: synthetic-worker-token
+      kataPool.enabled: true
+      kataPool.auth.existingSecret: pool-b-fetch
+      kataPool.auth.secretKey: fetch-tok
+    asserts:
+      - template: templates/secret.yaml
+        equal:
+          path: metadata.name
+          value: sumex-worker-auth
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SUMEX_WORKER_AUTH_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: sumex-worker-auth
+                key: worker-auth-token
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SUMEX_KATA_WORKER_AUTH_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: pool-b-fetch
+                key: fetch-tok

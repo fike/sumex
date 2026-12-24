@@ -79,7 +79,11 @@
           "properties": {
             "existingSecret": { "type": "string" },
             "secretKey": { "type": "string", "minLength": 1 },
-            "token": { "type": "string" }
+            "token": { "type": "string" },
+            "workerExistingSecret": { "type": "string" },
+            "workerSecretKey": { "type": "string", "minLength": 1 },
+            "workerToken": { "type": "string" },
+            "allowUnauthenticated": { "type": "boolean" }
           }
         },
         "service": {
@@ -181,6 +185,8 @@
           "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
         },
         "runner": { "type": "string", "enum": ["local", "overlay"] },
+        "kernelIsolation": { "type": "string", "enum": ["best-effort", "strict", "off"] },
+        "sandboxIsolateNetwork": { "type": "boolean" },
         "maxSlots": { "type": "integer", "minimum": 1 },
         "heartbeatSecs": { "type": "integer", "minimum": 1 },
         "drainTimeoutSecs": { "type": "integer", "minimum": 0 },
@@ -323,6 +329,15 @@
         "runScopedLeases": { "type": "boolean" },
         "shareCargoTarget": { "type": "boolean" },
         "runtimeClassName": { "type": "string", "minLength": 1 },
+        "kernelIsolation": { "type": "string", "enum": ["best-effort", "strict", "off"] },
+        "sandboxIsolateNetwork": { "type": "boolean" },
+        "auth": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "secretKey": { "type": "string", "minLength": 1 }
+          }
+        },
         "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "claimTimeoutSecs": { "type": "integer", "minimum": 1 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },

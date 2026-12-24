@@ -30,10 +30,12 @@ containers contains ctr if {
 }
 
 # 1. Secret and ConfigMap volume defaultMode must stay non-root readable and non-world-writable.
+#    Omitted secret.defaultMode defaults to 0644 (420) in Kubernetes and must be denied.
 deny contains msg if {
 	some pod_spec in pod_specs
 	some vol in pod_spec.volumes
-	mode := vol.secret.defaultMode
+	vol.secret
+	mode := object.get(vol.secret, "defaultMode", 420)
 	bits.and(mode, 2) != 0
 	msg := sprintf("%s '%s': secret volume '%s' defaultMode %v must not be world-writable", [input.kind, input.metadata.name, vol.name, mode])
 }
@@ -41,7 +43,8 @@ deny contains msg if {
 deny contains msg if {
 	some pod_spec in pod_specs
 	some vol in pod_spec.volumes
-	mode := vol.secret.defaultMode
+	vol.secret
+	mode := object.get(vol.secret, "defaultMode", 420)
 	bits.and(mode, 4) != 0
 	msg := sprintf("%s '%s': secret volume '%s' defaultMode %v must not be world-readable", [input.kind, input.metadata.name, vol.name, mode])
 }
@@ -49,7 +52,8 @@ deny contains msg if {
 deny contains msg if {
 	some pod_spec in pod_specs
 	some vol in pod_spec.volumes
-	mode := vol.secret.defaultMode
+	vol.secret
+	mode := object.get(vol.secret, "defaultMode", 420)
 	bits.and(mode, 32) == 0
 	msg := sprintf("%s '%s': secret volume '%s' defaultMode %v must include group-read (0440) for non-root fsGroup access", [input.kind, input.metadata.name, vol.name, mode])
 }
@@ -174,6 +178,46 @@ deny contains msg if {
 	some ctr in containers
 	not _drops_all_caps(ctr)
 	msg := sprintf("%s '%s' container '%s': securityContext.capabilities.drop must include 'ALL'", [input.kind, input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	some ctr in containers
+	added := object.get(ctr, ["securityContext", "capabilities", "add"], [])
+	count(added) > 0
+	msg := sprintf("%s '%s' container '%s': securityContext.capabilities.add must be empty", [input.kind, input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	some pod_spec in pod_specs
+	object.get(pod_spec, "hostNetwork", false) == true
+	msg := sprintf("%s '%s': hostNetwork must not be true", [input.kind, input.metadata.name])
+}
+
+deny contains msg if {
+	some pod_spec in pod_specs
+	object.get(pod_spec, "hostPID", false) == true
+	msg := sprintf("%s '%s': hostPID must not be true", [input.kind, input.metadata.name])
+}
+
+deny contains msg if {
+	some pod_spec in pod_specs
+	object.get(pod_spec, "hostIPC", false) == true
+	msg := sprintf("%s '%s': hostIPC must not be true", [input.kind, input.metadata.name])
+}
+
+_has_seccomp_profile(pod_spec, ctr) if {
+	object.get(pod_spec, ["securityContext", "seccompProfile", "type"], "") != ""
+}
+
+_has_seccomp_profile(pod_spec, ctr) if {
+	object.get(ctr, ["securityContext", "seccompProfile", "type"], "") != ""
+}
+
+deny contains msg if {
+	some pod_spec in pod_specs
+	some ctr in array.concat(object.get(pod_spec, "containers", []), object.get(pod_spec, "initContainers", []))
+	not _has_seccomp_profile(pod_spec, ctr)
+	msg := sprintf("%s '%s' container '%s': securityContext.seccompProfile.type must be set", [input.kind, input.metadata.name, ctr.name])
 }
 
 # 7. Control plane Deployment must remain a single replica to protect SQLite WAL + audit.jsonl.
@@ -319,7 +363,26 @@ deny contains msg if {
 	msg := sprintf("DaemonSet '%s': %s must not mount unused /dev/kvm", [input.metadata.name, arg])
 }
 
-# 15. Pool B compile-cache-seed volumes and volumeMounts in SandboxTemplate must be strictly readOnly: true.
+# 15. Pool B compile-cache-seed and offline-cache volumes and volumeMounts in SandboxTemplate must be strictly readOnly: true.
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some ctr in containers
+	some vm in object.get(ctr, "volumeMounts", [])
+	vm.name == "offline-cache"
+	object.get(vm, "readOnly", false) != true
+	msg := sprintf("SandboxTemplate '%s' container '%s': volumeMount 'offline-cache' must set readOnly: true", [input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some pod_spec in pod_specs
+	some vol in object.get(pod_spec, "volumes", [])
+	vol.name == "offline-cache"
+	vol.persistentVolumeClaim
+	object.get(vol.persistentVolumeClaim, "readOnly", false) != true
+	msg := sprintf("SandboxTemplate '%s': PVC volume 'offline-cache' must set persistentVolumeClaim.readOnly: true", [input.metadata.name])
+}
+
 deny contains msg if {
 	input.kind == "SandboxTemplate"
 	some ctr in containers
@@ -339,31 +402,50 @@ deny contains msg if {
 	msg := sprintf("SandboxTemplate '%s': PVC volume 'compile-cache-seed' must set persistentVolumeClaim.readOnly: true", [input.metadata.name])
 }
 
-# 16. Pool B compiler-cache volumes/mounts must be readOnly: true, --sccache-dir requires --sccache-read-only,
-#     and SandboxTemplate must never configure --cargo-target-seed-publish-dir.
-_has_sccache_dir_arg(args) if {
-	some arg in args
+# 16. Pool B compiler-cache volumes/mounts must be readOnly: true, --sccache-dir / SUMEX_WORKER_SCCACHE_DIR requires
+#     --sccache-read-only / SUMEX_WORKER_SCCACHE_READ_ONLY=true, and SandboxTemplate must never configure
+#     --cargo-target-seed-publish-dir / SUMEX_WORKER_CARGO_TARGET_SEED_PUBLISH_DIR.
+_env_value(ctr, name) := val if {
+	some entry in object.get(ctr, "env", [])
+	entry.name == name
+	val := object.get(entry, "value", "")
+}
+
+_has_sccache_dir(ctr) if {
+	some arg in object.get(ctr, "args", [])
 	arg == "--sccache-dir"
 }
 
-_has_sccache_dir_arg(args) if {
-	some arg in args
+_has_sccache_dir(ctr) if {
+	some arg in object.get(ctr, "args", [])
 	startswith(arg, "--sccache-dir=")
 }
 
-_has_sccache_read_only_arg(args) if {
-	some arg in args
+_has_sccache_dir(ctr) if {
+	_env_value(ctr, "SUMEX_WORKER_SCCACHE_DIR") != ""
+}
+
+_has_sccache_read_only(ctr) if {
+	some arg in object.get(ctr, "args", [])
 	arg in {"--sccache-read-only", "--sccache-read-only=true"}
 }
 
-_has_seed_publish_dir_arg(args) if {
-	some arg in args
+_has_sccache_read_only(ctr) if {
+	lower(_env_value(ctr, "SUMEX_WORKER_SCCACHE_READ_ONLY")) in {"true", "1"}
+}
+
+_has_seed_publish_dir(ctr) if {
+	some arg in object.get(ctr, "args", [])
 	arg == "--cargo-target-seed-publish-dir"
 }
 
-_has_seed_publish_dir_arg(args) if {
-	some arg in args
+_has_seed_publish_dir(ctr) if {
+	some arg in object.get(ctr, "args", [])
 	startswith(arg, "--cargo-target-seed-publish-dir=")
+}
+
+_has_seed_publish_dir(ctr) if {
+	_env_value(ctr, "SUMEX_WORKER_CARGO_TARGET_SEED_PUBLISH_DIR") != ""
 }
 
 deny contains msg if {
@@ -388,16 +470,52 @@ deny contains msg if {
 deny contains msg if {
 	input.kind == "SandboxTemplate"
 	some ctr in containers
-	args := object.get(ctr, "args", [])
-	_has_sccache_dir_arg(args)
-	not _has_sccache_read_only_arg(args)
+	_has_sccache_dir(ctr)
+	not _has_sccache_read_only(ctr)
 	msg := sprintf("SandboxTemplate '%s' container '%s': --sccache-dir requires --sccache-read-only", [input.metadata.name, ctr.name])
 }
 
 deny contains msg if {
 	input.kind == "SandboxTemplate"
 	some ctr in containers
-	args := object.get(ctr, "args", [])
-	_has_seed_publish_dir_arg(args)
+	_has_seed_publish_dir(ctr)
 	msg := sprintf("SandboxTemplate '%s' container '%s': must not pass --cargo-target-seed-publish-dir", [input.metadata.name, ctr.name])
+}
+
+# 17. Workers using --runner=local in Deployment or SandboxTemplate must enable kernel isolation (best-effort or strict).
+_uses_local_runner(ctr) if {
+	some arg in object.get(ctr, "args", [])
+	arg == "--runner=local"
+}
+
+_uses_local_runner(ctr) if {
+	args := object.get(ctr, "args", [])
+	some i
+	args[i] == "--runner"
+	args[i + 1] == "local"
+}
+
+_has_enabled_kernel_isolation(ctr) if {
+	some arg in object.get(ctr, "args", [])
+	arg in {"--kernel-isolation=best-effort", "--kernel-isolation=strict"}
+}
+
+_has_enabled_kernel_isolation(ctr) if {
+	args := object.get(ctr, "args", [])
+	some i
+	args[i] == "--kernel-isolation"
+	args[i + 1] in {"best-effort", "strict"}
+}
+
+_has_enabled_kernel_isolation(ctr) if {
+	lower(_env_value(ctr, "SUMEX_KERNEL_ISOLATION")) in {"best-effort", "strict"}
+}
+
+deny contains msg if {
+	input.kind in {"Deployment", "SandboxTemplate"}
+	some ctr in containers
+	ctr.name == "sumex-worker"
+	_uses_local_runner(ctr)
+	not _has_enabled_kernel_isolation(ctr)
+	msg := sprintf("%s '%s' container '%s': --runner=local requires --kernel-isolation=best-effort or strict", [input.kind, input.metadata.name, ctr.name])
 }

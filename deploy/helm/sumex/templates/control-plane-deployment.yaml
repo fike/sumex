@@ -150,6 +150,20 @@ spec:
                   name: {{ default (printf "%s-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.existingSecret }}
                   key: {{ .Values.controlPlane.auth.secretKey }}
             {{- end }}
+            {{- if or .Values.controlPlane.auth.workerExistingSecret .Values.controlPlane.auth.workerToken }}
+            - name: SUMEX_WORKER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-worker-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.workerExistingSecret }}
+                  key: {{ .Values.controlPlane.auth.workerSecretKey }}
+            {{- end }}
+            {{- if and .Values.kataPool.enabled .Values.kataPool.auth.existingSecret }}
+            - name: SUMEX_KATA_WORKER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kataPool.auth.existingSecret }}
+                  key: {{ .Values.kataPool.auth.secretKey }}
+            {{- end }}
             {{- if .Values.controlPlane.github.existingSecret }}
             - name: GITHUB_TOKEN
               valueFrom:
