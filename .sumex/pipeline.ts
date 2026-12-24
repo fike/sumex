@@ -898,8 +898,17 @@ export default definePipeline({
     step("verify-docker-compose-static", {
       command: ["./deploy/scripts/test-docker-compose.sh", "--static-only"],
       inputs: [
+        ".dockerignore",
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/**/Cargo.toml",
+        "crates/**/build.rs",
+        "proto/**/*.proto",
+        "integrations/**/*",
         "deploy/docker-compose.yml",
         "deploy/docker/**/*",
+        "deploy/scripts/run-mutants.sh",
+        "deploy/scripts/run-mutants-diff.sh",
         "deploy/scripts/test-docker-compose.sh",
         "deploy/scripts/check-image-digests.sh",
         "deploy/scripts/run-scorecard.sh",
