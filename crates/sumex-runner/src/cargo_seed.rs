@@ -432,18 +432,15 @@ fn copy_seed_tree(
     dst_dir: &Path,
     depth: usize,
 ) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(dst_dir) {
-        Ok(meta) if !meta.is_dir() => {
+    if let Ok(meta) = std::fs::symlink_metadata(dst_dir) {
+        if !meta.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "refusing symlinked or non-directory slot_dir during seed staging",
             ));
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dst_dir)?;
-        }
-        Err(e) => return Err(e),
+    } else {
+        std::fs::create_dir_all(dst_dir)?;
     }
     let dst_cap_dir = cap_std::fs::Dir::open_ambient_dir(dst_dir, cap_std::ambient_authority())?;
     copy_seed_tree_confined(canon_root, src_dir, &dst_cap_dir, depth)
@@ -1557,8 +1554,19 @@ mod tests {
             );
 
             // copy_seed_tree rejects symlink, regular file, and ENOTDIR parent destinations.
-            assert!(copy_seed_tree(&published, &published, &slot_link, 0).is_err());
-            assert!(copy_seed_tree(&published, &published, &outside_file, 0).is_err());
+            assert_eq!(
+                copy_seed_tree(&published, &published, &slot_link, 0)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(!outside_dir.join("debug").exists());
+            assert_eq!(
+                copy_seed_tree(&published, &published, &outside_file, 0)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
             assert!(
                 copy_seed_tree(&published, &published, &outside_file.join("child"), 0).is_err()
             );

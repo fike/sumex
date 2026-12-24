@@ -1792,26 +1792,50 @@ export default definePipeline({
                 .await
         );
 
-        // Reservation drop decrements counter and notifies drain waiters.
-        let r =
-            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 1)
+        // Reservation drop decrements counter and notifies drain waiters only on 1 -> 0.
+        let r1 =
+            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 2)
+                .unwrap();
+        let r2 =
+            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 2)
                 .unwrap();
         assert_eq!(
             svc.active_async_runs
                 .load(std::sync::atomic::Ordering::Acquire),
-            1
+            2
         );
-        drop(r);
-        assert_eq!(
-            svc.active_async_runs
-                .load(std::sync::atomic::Ordering::Acquire),
-            0
-        );
-        let mut r2 =
+        {
+            let notified = svc.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            drop(r2);
+            assert_eq!(
+                svc.active_async_runs
+                    .load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(30), &mut notified)
+                    .await
+                    .is_err()
+            );
+            drop(r1);
+            assert_eq!(
+                svc.active_async_runs
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), &mut notified)
+                    .await
+                    .is_ok()
+            );
+        }
+        let mut r_disarm =
             ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 1)
                 .unwrap();
-        r2.disarm();
-        drop(r2);
+        r_disarm.disarm();
+        drop(r_disarm);
         assert_eq!(
             svc.active_async_runs
                 .load(std::sync::atomic::Ordering::Acquire),
