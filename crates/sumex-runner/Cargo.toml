@@ -14,7 +14,6 @@ categories.workspace = true
 description = "Sandboxed execution backends (local, rootless overlay, and Firecracker microVM) for Sumex"
 
 [dependencies]
-anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 cap-std.workspace = true

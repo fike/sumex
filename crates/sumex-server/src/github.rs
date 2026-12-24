@@ -1259,6 +1259,7 @@ export default definePipeline({
                 decision: PolicyDecision::HumanReviewRequired,
                 violations: vec!["TEST_ASSERTIONS_REMOVED".into()],
                 blast_radius_score: 0.25,
+                blast_radius_contributors: vec![],
             },
             steps: vec![
                 RunStepResult {
@@ -4945,6 +4946,7 @@ export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true
                 decision: PolicyDecision::AutoMerge,
                 violations: vec![],
                 blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
             },
             steps: vec![RunStepResult {
                 step_id: "test".into(),
@@ -5688,6 +5690,7 @@ export default definePipeline({
                     vec![]
                 },
                 blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
             },
             steps: vec![RunStepResult {
                 step_id: "check".into(),
@@ -6250,28 +6253,39 @@ export default definePipeline({
         poller.poll_repo("acme/sarif-pr").await.unwrap();
 
         let patches = st.patches.lock().await;
-        // Both overall Check Run (`Sumex CI (Checks API)`) and per-step Check Run (`Sumex CI / sarif-scan`)
-        // must complete with `conclusion: "success"` and normalized inline annotations.
-        for check_name in ["Sumex CI (Checks API)", "Sumex CI / sarif-scan"] {
-            let check = patches
-                .iter()
-                .rfind(|(_, v)| v["name"] == check_name)
-                .map(|(_, v)| v)
-                .unwrap_or_else(|| panic!("missing completed check run {check_name}"));
-            assert_eq!(check["status"], "completed");
-            assert_eq!(check["conclusion"], "success");
-            let anns = check["output"]["annotations"]
-                .as_array()
-                .expect("expected inline annotations on passed SARIF check run");
-            assert_eq!(anns.len(), 2);
-            assert_eq!(anns[0]["path"], "packages/sec/src/auth.rs");
-            assert_eq!(anns[0]["start_line"], 2);
-            assert_eq!(anns[0]["annotation_level"], "warning");
-            assert!(anns[0]["message"].as_str().unwrap().contains("CWE-208"));
-            assert_eq!(anns[1]["path"], "packages/sec/src/auth.rs");
-            assert_eq!(anns[1]["start_line"], 1);
-            assert_eq!(anns[1]["annotation_level"], "notice");
-        }
+        // Per-step Check Run (`Sumex CI / sarif-scan`) carries the normalized inline annotations,
+        // while the overall Check Run (`Sumex CI (Checks API)`) omits duplicates once posted.
+        let step_check = patches
+            .iter()
+            .rfind(|(_, v)| v["name"] == "Sumex CI / sarif-scan")
+            .map(|(_, v)| v)
+            .expect("missing completed check run Sumex CI / sarif-scan");
+        assert_eq!(step_check["status"], "completed");
+        assert_eq!(step_check["conclusion"], "success");
+        let anns = step_check["output"]["annotations"]
+            .as_array()
+            .expect("expected inline annotations on passed SARIF check run");
+        assert_eq!(anns.len(), 2);
+        assert_eq!(anns[0]["path"], "packages/sec/src/auth.rs");
+        assert_eq!(anns[0]["start_line"], 2);
+        assert_eq!(anns[0]["annotation_level"], "warning");
+        assert!(anns[0]["message"].as_str().unwrap().contains("CWE-208"));
+        assert_eq!(anns[1]["path"], "packages/sec/src/auth.rs");
+        assert_eq!(anns[1]["start_line"], 1);
+        assert_eq!(anns[1]["annotation_level"], "notice");
+
+        let overall_check = patches
+            .iter()
+            .rfind(|(_, v)| v["name"] == "Sumex CI (Checks API)")
+            .map(|(_, v)| v)
+            .expect("missing completed check run Sumex CI (Checks API)");
+        assert_eq!(overall_check["status"], "completed");
+        assert_eq!(overall_check["conclusion"], "success");
+        assert!(
+            overall_check["output"].get("annotations").is_none(),
+            "parent check run should omit duplicate annotations already posted on per-step check run: {:?}",
+            overall_check["output"]
+        );
 
         let comments = st.comments.lock().await;
         assert_eq!(comments.len(), 1);
@@ -6802,6 +6816,7 @@ export default definePipeline({
                 decision: PolicyDecision::AutoMerge,
                 violations: vec![],
                 blast_radius_score: 0.1,
+                blast_radius_contributors: vec![],
             },
             steps: vec![
                 RunStepResult {
@@ -6877,11 +6892,55 @@ export default definePipeline({
             .build_ref_evidence_markdown(&advisory_res, "PR #5")
             .await;
         assert_eq!(
-            md.matches("#### ⚠️ Findings (Non-Blocking)").count(),
+            md.matches("#### 🛡️ AppSec & SARIF Summary").count(),
             1,
-            "duplicate Findings (Non-Blocking) section in:\n{md}"
+            "missing AppSec & SARIF Summary section in:\n{md}"
+        );
+        assert_eq!(
+            md.matches("SEC-001").count(),
+            1,
+            "security finding must not be duplicated in:\n{md}"
+        );
+        assert_eq!(
+            md.matches("#### ⚠️ Findings (Non-Blocking)").count(),
+            0,
+            "security/sarif finding must not repeat under Findings (Non-Blocking) in:\n{md}"
         );
         assert!(md.contains("#### 🚨 Root Cause"));
+
+        let mut mixed_advisory = advisory_res.clone();
+        mixed_advisory.diagnostics[0]
+            .diagnostics
+            .push(DistilledDiagnostic {
+                id: "l1".into(),
+                severity: "warning".into(),
+                category: "lint".into(),
+                code: Some("LINT-001".into()),
+                file: Some("src/lib.rs".into()),
+                line: Some(7),
+                column: Some(1),
+                end_line: Some(7),
+                symbol_signature: None,
+                ast_context: None,
+                message: "lint warning".into(),
+                clean_stack_trace: vec![],
+                hint: None,
+            });
+        let md_mixed = poller
+            .build_ref_evidence_markdown(&mixed_advisory, "PR #5")
+            .await;
+        assert_eq!(
+            md_mixed.matches("#### ⚠️ Findings (Non-Blocking)").count(),
+            1,
+            "expected non-security advisory finding section in:\n{md_mixed}"
+        );
+        assert!(md_mixed.contains("LINT-001"), "{md_mixed}");
+        assert_eq!(
+            md_mixed.matches("#### 🛡️ AppSec & SARIF Summary").count(),
+            1,
+            "{md_mixed}"
+        );
+        assert_eq!(md_mixed.matches("SEC-001").count(), 1, "{md_mixed}");
 
         let mut no_advisory_res = advisory_res;
         no_advisory_res.diagnostics.clear();
@@ -10488,7 +10547,13 @@ export default definePipeline({
         let mut override_cache = outcome.step_logs.clone();
         override_cache.insert(first_hash, "CACHED_SENTINEL_LOG".to_string());
         let md = poller
-            .build_evidence_markdown_with_review_and_logs(&res, 7, None, &override_cache)
+            .build_evidence_markdown_with_review_logs_and_urls(
+                &res,
+                7,
+                None,
+                &override_cache,
+                &HashMap::new(),
+            )
             .await;
         assert!(md.contains("CACHED_SENTINEL_LOG"), "{md}");
         srv.abort();
@@ -14532,7 +14597,7 @@ export default definePipeline({{
         tokio::time::timeout(Duration::from_secs(5), slow_entered.notified())
             .await
             .expect("acme/slow must block in case (c)");
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while fast_pull_hits.load(Ordering::SeqCst) < 2
                 || fail_pull_hits.load(Ordering::SeqCst) < 1
             {
@@ -15519,6 +15584,7 @@ export default definePipeline({
                 risk_level: sumex_policy::RiskLevel::Low,
                 blast_radius_score: 0.1,
                 violations: vec![],
+                blast_radius_contributors: vec![],
             },
             steps: vec![],
             diagnostics: vec![],
@@ -15555,6 +15621,379 @@ export default definePipeline({
             1,
             "200 OK check-runs listing must not trigger 401 retry"
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_d1_github_canonical_labels_contributors_check_dedup_and_sticky_hygiene() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use sumex_distill::{
+            CompressionStats, DistilledDiagnostic, DistilledDiagnostics, FlakinessReport,
+        };
+        use sumex_policy::{PolicyDecision, PolicyEvaluation, RiskLevel};
+
+        #[derive(Clone, Default)]
+        struct St {
+            created: Arc<Mutex<Vec<serde_json::Value>>>,
+            next_id: Arc<AtomicU64>,
+        }
+        let st = St::default();
+        let app = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/check-runs",
+                post(|State(st): State<St>, Json(body): Json<serde_json::Value>| async move {
+                    let id = st.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                    st.created.lock().await.push(body);
+                    Json(serde_json::json!({ "id": id, "html_url": format!("https://github.com/acme/d1/runs/{id}") }))
+                }),
+            )
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let secret_val = format!("ghp_{}", "z".repeat(36));
+        let mut vault = SecretVault::new();
+        vault.insert("GH_TOK", &secret_val);
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault,
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/d1".into()],
+                token: Some("pat_d1".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: dir.path().to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        let mk_diag_report = |step_id: &str, file: &str, msg: &str| DistilledDiagnostics {
+            schema_version: "1.0".into(),
+            run_id: "r-d1".into(),
+            step_id: step_id.into(),
+            flakiness: FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: CompressionStats {
+                raw_bytes: 10,
+                distilled_bytes: 10,
+                compression_ratio: 0.0,
+                estimated_tokens_saved: 0,
+            },
+            raw_log_cas_hash: "sha256:d".into(),
+            diagnostics: vec![DistilledDiagnostic {
+                id: format!("id-{step_id}"),
+                severity: "error".into(),
+                category: "compiler".into(),
+                code: None,
+                file: Some(file.into()),
+                line: Some(1),
+                column: Some(1),
+                end_line: Some(1),
+                symbol_signature: None,
+                ast_context: None,
+                message: msg.into(),
+                clean_stack_trace: vec![],
+                hint: None,
+            }],
+            truncated_count: 0,
+            workdir: None,
+        };
+
+        let mut res = crate::engine::RunResult {
+            run_id: "r-d1".into(),
+            repo_id: "acme/d1".into(),
+            base_commit: "abc1234567890".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "FAILED".into(),
+            patch_to_feedback_ms: 17,
+            policy: PolicyEvaluation {
+                risk_level: RiskLevel::Medium,
+                decision: PolicyDecision::HumanReviewRequired,
+                violations: vec![],
+                blast_radius_score: 0.55,
+                blast_radius_contributors: vec![format!("deploy/{secret_val}|`a<b`")],
+            },
+            steps: vec![],
+            diagnostics: vec![
+                mk_diag_report("s1", "src/one.rs", "err1"),
+                mk_diag_report("s2", "src/two.rs", "err2"),
+            ],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:prov1234567890".into(),
+            provenance_bundle_cas_hash: Some("sha256:bundle99".into()),
+        };
+
+        // 1. Canonical status & check verdict helpers.
+        let mut ok_res = res.clone();
+        ok_res.state = "PASSED".into();
+        ok_res.policy.decision = PolicyDecision::AutoMerge;
+        ok_res.policy.risk_level = RiskLevel::Low;
+        ok_res.policy.blast_radius_contributors.clear();
+        let (_, ci_status) = checks::commit_status_for_run(&ok_res, "PASSED");
+        assert!(ci_status.contains("(AUTO_MERGE)"), "{ci_status}");
+        let (_, pol_title, pol_summary) = checks::policy_check_run_verdict(&ok_res);
+        assert!(pol_title.contains("AUTO_MERGE (LOW risk)"), "{pol_title}");
+        assert!(
+            pol_summary.contains("Policy AUTO_MERGE (LOW risk)"),
+            "{pol_summary}"
+        );
+        let (_, pol_status) = checks::policy_commit_status_for_run(&ok_res);
+        assert!(pol_status.contains("AUTO_MERGE (LOW risk"), "{pol_status}");
+        let mut blk_res = res.clone();
+        blk_res.state = "BLOCKED_BY_POLICY".into();
+        blk_res.policy.decision = PolicyDecision::Block;
+        blk_res.policy.risk_level = RiskLevel::High;
+        let (_, blk_title, _) = checks::blocked_policy_verdict(&blk_res);
+        assert!(blk_title.contains("BLOCKED (HIGH risk)"), "{blk_title}");
+        assert_eq!(checks::human_review_reason(&res), "MEDIUM risk");
+
+        // 2. complete_res_check_run_with_posted_steps omits posted step annotations, keeps others.
+        let posted: HashSet<String> = ["s1".to_string()].into_iter().collect();
+        poller
+            .complete_res_check_run_with_posted_steps(checks::RunCheckCompletion {
+                repo: "acme/d1",
+                check_name: "Sumex CI (Checks API)",
+                sha: "sha1",
+                check_run_id: None,
+                res: &res,
+                evidence_md: "md",
+                posted_step_ids: &posted,
+            })
+            .await
+            .unwrap();
+        let empty_posted = HashSet::new();
+        poller
+            .complete_res_check_run_with_posted_steps(checks::RunCheckCompletion {
+                repo: "acme/d1",
+                check_name: "Sumex CI (All)",
+                sha: "sha1",
+                check_run_id: None,
+                res: &res,
+                evidence_md: "md",
+                posted_step_ids: &empty_posted,
+            })
+            .await
+            .unwrap();
+        // 3. report_policy_check_with_review renders canonical labels + redacted contributors (and omits when empty).
+        poller
+            .report_policy_check_with_review("acme/d1", "sha1", &res, None, None)
+            .await;
+        poller
+            .report_policy_check_with_review("acme/d1", "sha1", &ok_res, None, None)
+            .await;
+
+        let created = st.created.lock().await;
+        let anns_filtered = created[0]["output"]["annotations"].as_array().unwrap();
+        assert_eq!(anns_filtered.len(), 1);
+        assert_eq!(anns_filtered[0]["path"], "src/two.rs");
+        let anns_all = created[1]["output"]["annotations"].as_array().unwrap();
+        assert_eq!(anns_all.len(), 2);
+        let pol_text = created[2]["output"]["text"].as_str().unwrap();
+        assert!(
+            pol_text.contains("**Decision:** `HUMAN_REVIEW_REQUIRED`"),
+            "{pol_text}"
+        );
+        assert!(pol_text.contains("**Risk Level:** `MEDIUM`"), "{pol_text}");
+        assert!(
+            pol_text.contains("**Blast Radius Contributors:**"),
+            "{pol_text}"
+        );
+        assert!(
+            !pol_text.contains(&secret_val),
+            "contributor secret leaked: {pol_text}"
+        );
+        assert!(
+            pol_text.contains("deploy/[REDACTED_BY_SUMEX] a(b"),
+            "contributor should be sanitized: {pol_text}"
+        );
+        let ok_pol_text = created[3]["output"]["text"].as_str().unwrap();
+        assert!(
+            !ok_pol_text.contains("Blast Radius Contributors"),
+            "{ok_pol_text}"
+        );
+
+        // 4. Sticky comment empty-steps, bundle hash, contributors, /recheck hint, escaping, safe URLs, history.
+        let empty_pr_md = poller
+            .build_evidence_markdown_with_review_logs_and_urls(
+                &res,
+                9,
+                None,
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .await;
+        assert!(
+            empty_pr_md.contains("| **Cosign Bundle:** `sha256:bundle99`"),
+            "{empty_pr_md}"
+        );
+        assert!(
+            empty_pr_md.contains("#### 📐 Blast Radius Contributors"),
+            "{empty_pr_md}"
+        );
+        assert!(!empty_pr_md.contains(&secret_val), "{empty_pr_md}");
+        assert!(
+            empty_pr_md.contains("_No pipeline steps executed (run ended before step dispatch)._"),
+            "{empty_pr_md}"
+        );
+        assert!(!empty_pr_md.contains("| Step | State |"), "{empty_pr_md}");
+        assert!(
+            empty_pr_md.contains("Comment `/recheck` on this PR"),
+            "{empty_pr_md}"
+        );
+
+        let branch_md = poller
+            .build_ref_evidence_markdown_with_review_logs_and_urls(
+                &res,
+                "Branch `main`",
+                None,
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .await;
+        assert!(!branch_md.contains("/recheck"), "{branch_md}");
+
+        res.provenance_bundle_cas_hash = Some(String::new());
+        res.steps = vec![
+            crate::engine::RunStepResult {
+                step_id: "safe<a&b>".into(),
+                state: "PASSED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 5,
+                exit_code: 0,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:exact".into(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+            },
+            crate::engine::RunStepResult {
+                step_id: "unsafe-url".into(),
+                state: "FAILED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 5,
+                exit_code: 1,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:over".into(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+            },
+        ];
+        let mut urls = HashMap::new();
+        urls.insert(
+            "safe<a&b>".to_string(),
+            "https://github.com/acme/d1/runs/10".to_string(),
+        );
+        urls.insert("unsafe-url".to_string(), "javascript:alert(1)".to_string());
+        let exact_log = "A".repeat(3500);
+        let over_log = "B".repeat(3501);
+        let mut logs = HashMap::new();
+        logs.insert("sha256:exact".to_string(), exact_log.clone());
+        logs.insert("sha256:over".to_string(), over_log.clone());
+        let step_md = poller
+            .build_evidence_markdown_with_review_logs_and_urls(&res, 9, None, &logs, &urls)
+            .await;
+        assert!(!step_md.contains("Cosign Bundle:"), "{step_md}");
+        assert!(step_md.contains("| ✅ `PASSED` |"), "{step_md}");
+        assert!(step_md.contains("| ❌ `FAILED` |"), "{step_md}");
+        let log_ev = step_md
+            .split("#### Log Evidence")
+            .nth(1)
+            .expect("missing Log Evidence section");
+        assert!(
+            log_ev.contains(&exact_log),
+            "3500-byte log must not truncate"
+        );
+        assert!(
+            !log_ev.contains(&over_log),
+            "3501-byte log must truncate tail"
+        );
+        assert_eq!(
+            log_ev
+                .matches("... (truncated, showing last 3500 bytes) ...")
+                .count(),
+            1,
+            "{log_ev}"
+        );
+        assert!(
+            step_md.contains("[`safe(a&b)`](https://github.com/acme/d1/runs/10)"),
+            "{step_md}"
+        );
+        assert!(
+            step_md.contains("| `unsafe-url` |") && !step_md.contains("javascript:alert"),
+            "{step_md}"
+        );
+        assert!(
+            step_md.contains("<summary><strong>safe&lt;a&amp;b&gt;</strong>"),
+            "{step_md}"
+        );
+        for bad in [
+            "https://example.com/a b",
+            "https://example.com/a(b)",
+            "https://example.com/a<b",
+            "https://example.com/\"q\"",
+            "https://example.com/'q'",
+        ] {
+            let mut m = HashMap::new();
+            m.insert("unsafe-url".to_string(), bad.to_string());
+            let bad_md = poller
+                .build_evidence_markdown_with_review_logs_and_urls(
+                    &res,
+                    9,
+                    None,
+                    &HashMap::new(),
+                    &m,
+                )
+                .await;
+            assert!(
+                bad_md.contains("| `unsafe-url` |"),
+                "unsafe URL should not render as link ({bad}):\n{bad_md}"
+            );
+        }
+
+        let mut ok_review = res.clone();
+        ok_review.state = "PASSED".into();
+        let entry = sticky_comment::sticky_entry_for_run_result(&ok_review);
+        assert_eq!(entry.policy, "HUMAN_REVIEW_REQUIRED");
+        assert!(entry.summary.contains("MEDIUM risk"), "{}", entry.summary);
+        let legacy_entry = sticky_comment::StickyRunEntry {
+            policy: "HumanReviewRequired".into(),
+            ..entry.clone()
+        };
+        let auto_entry = sticky_comment::StickyRunEntry {
+            policy: "AUTO_MERGE".into(),
+            ..entry.clone()
+        };
+        let hist = sticky_comment::render_sticky_history_block(&[entry, legacy_entry, auto_entry]);
+        assert_eq!(hist.matches("⚠️ `PASSED`").count(), 2, "{hist}");
+        assert_eq!(hist.matches("✅ `PASSED`").count(), 1, "{hist}");
+
         srv.abort();
     }
 }

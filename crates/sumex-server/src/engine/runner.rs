@@ -3117,6 +3117,7 @@ mod merge_queue_runner_tests {
             decision,
             violations: vec![],
             blast_radius_score: 0.0,
+            blast_radius_contributors: vec![],
         };
         let floored = preserve_individual_policy_floor(
             mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),

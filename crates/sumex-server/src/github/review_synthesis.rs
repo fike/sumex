@@ -195,6 +195,8 @@ pub(super) fn render_appsec_sarif_markdown(
     Some(md)
 }
 
+const MAX_EVAL_VERDICT_ROWS: usize = 20;
+
 /// Renders LLM-as-a-Judge `eval_verdicts` as a redacted Markdown table.
 pub(super) fn render_eval_verdicts_markdown(
     verdicts: &[EvalVerdict],
@@ -207,7 +209,8 @@ pub(super) fn render_eval_verdicts_markdown(
     md.push_str("#### 🧪 LLM-as-a-Judge Evals\n\n");
     md.push_str("| Eval | Verdict | Score | Model | Reasoning |\n");
     md.push_str("| :--- | :---: | ---: | :--- | :--- |\n");
-    for v in verdicts {
+    let shown = verdicts.len().min(MAX_EVAL_VERDICT_ROWS);
+    for v in verdicts.iter().take(shown) {
         let eval_id = sanitize_code_cell(&redact(&v.eval_id));
         let badge = if v.passed { "✅ PASS" } else { "❌ FAIL" };
         let model = sanitize_code_cell(&redact(&v.model));
@@ -215,6 +218,12 @@ pub(super) fn render_eval_verdicts_markdown(
         md.push_str(&format!(
             "| `{eval_id}` | {badge} | `{:.2}` | `{model}` | {reasoning} |\n",
             v.score
+        ));
+    }
+    if verdicts.len() > shown {
+        md.push_str(&format!(
+            "\n_... {} additional eval verdict(s) omitted._\n",
+            verdicts.len() - shown
         ));
     }
     md.push('\n');
@@ -839,6 +848,7 @@ mod tests {
                 decision: PolicyDecision::HumanReviewRequired,
                 violations: vec![],
                 blast_radius_score: 0.6,
+                blast_radius_contributors: vec![],
             },
             steps: vec![],
             diagnostics: reports,
@@ -890,5 +900,28 @@ mod tests {
         assert!(plain_add.contains("`1` finding(s) (`1` error, `0` warning, `0` notice)"));
         assert!(!plain_add.contains("Semantic AST Diff"));
         assert!(!plain_add.contains("Eval Verdicts"));
+    }
+
+    #[test]
+    fn wave_d1_eval_verdicts_table_caps_at_20_rows() {
+        let mk = |n: usize| -> Vec<EvalVerdict> {
+            (0..n)
+                .map(|i| EvalVerdict {
+                    eval_id: format!("ev-{i:02}"),
+                    model: "m".into(),
+                    passed: i % 2 == 0,
+                    score: 0.75,
+                    reasoning: format!("reason-{i}"),
+                })
+                .collect()
+        };
+        let exact_20 = render_eval_verdicts_markdown(&mk(20), |s| s.to_string()).unwrap();
+        assert!(exact_20.contains("ev-19"));
+        assert!(!exact_20.contains("additional eval verdict(s) omitted"));
+
+        let over_23 = render_eval_verdicts_markdown(&mk(23), |s| s.to_string()).unwrap();
+        assert!(over_23.contains("ev-19"));
+        assert!(!over_23.contains("ev-20"));
+        assert!(over_23.contains("_... 3 additional eval verdict(s) omitted._"));
     }
 }

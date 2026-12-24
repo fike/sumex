@@ -273,6 +273,7 @@ async fn main() -> Result<()> {
                 if let Some(task) = stream_task {
                     task.abort();
                 }
+                output::print_run_summary(&final_resp);
                 if final_resp.state != pb::RunState::Passed as i32 {
                     std::process::exit(1);
                 }
@@ -346,7 +347,8 @@ async fn main() -> Result<()> {
                             &patch.unified_diff,
                             &patch.extra_files,
                         );
-                        if debounce.check(&sig, &last_sig, tokio::time::Instant::now()) {
+                        let now = tokio::time::Instant::now();
+                        if debounce.check(&sig, &last_sig, now) {
                             let req = build_submit_patch_request(
                                 repo.clone(),
                                 patch,
@@ -354,15 +356,20 @@ async fn main() -> Result<()> {
                                 stage.clone(),
                             )
                             .into_inner();
-                            match submit_watch_with_reused_client(
-                                &mut cached_client,
-                                &server_url,
-                                &tls_opts,
-                                auth_token.as_deref(),
-                                req,
-                            )
-                            .await
-                            {
+                            let submit_res = tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {
+                                    eprintln!("\nsumex watch: stopped by Ctrl+C.");
+                                    break;
+                                }
+                                res = submit_watch_with_reused_client(
+                                    &mut cached_client,
+                                    &server_url,
+                                    &tls_opts,
+                                    auth_token.as_deref(),
+                                    req,
+                                ) => res,
+                            };
+                            match submit_res {
                                 Ok(resp) => {
                                     last_sig = sig;
                                     output::print_run_summary(&resp);
@@ -378,7 +385,11 @@ async fn main() -> Result<()> {
                                 }
                             }
                         } else {
-                            std::time::Duration::from_millis(effective_ms)
+                            let poll_dur = std::time::Duration::from_millis(effective_ms);
+                            debounce
+                                .remaining(now)
+                                .map(|r| r.min(poll_dur))
+                                .unwrap_or(poll_dur)
                         }
                     }
                     Err(e) => {
@@ -498,6 +509,8 @@ enum ProjectStack {
     JavaScript,
     Go,
     Python,
+    JavaMaven,
+    JavaGradle,
 }
 
 impl ProjectStack {
@@ -508,6 +521,8 @@ impl ProjectStack {
             Self::JavaScript => "javascript",
             Self::Go => "go",
             Self::Python => "python",
+            Self::JavaMaven => "java-maven",
+            Self::JavaGradle => "java-gradle",
         }
     }
 }
@@ -554,6 +569,12 @@ fn detect_project_stacks(base_dir: &Path) -> Vec<ProjectStack> {
         || base_dir.join("requirements.txt").exists()
     {
         stacks.push(ProjectStack::Python);
+    }
+    if base_dir.join("pom.xml").exists() {
+        stacks.push(ProjectStack::JavaMaven);
+    }
+    if base_dir.join("build.gradle").exists() || base_dir.join("build.gradle.kts").exists() {
+        stacks.push(ProjectStack::JavaGradle);
     }
     stacks
 }
@@ -641,6 +662,11 @@ fn render_starter_pipeline(stacks: &[ProjectStack]) -> String {
                         &["npx", "tsc", "--noEmit"],
                         &[
                             "package.json",
+                            "**/package.json",
+                            "package-lock.json",
+                            "pnpm-lock.yaml",
+                            "yarn.lock",
+                            "bun.lock",
                             "tsconfig.json",
                             "**/tsconfig.json",
                             "**/*.ts",
@@ -654,7 +680,17 @@ fn render_starter_pipeline(stacks: &[ProjectStack]) -> String {
                     body.push_str(&render_stack_step(
                         id,
                         &["npm", "test"],
-                        &["package.json", "**/*.js", "**/*.mjs", "**/*.cjs"],
+                        &[
+                            "package.json",
+                            "**/package.json",
+                            "package-lock.json",
+                            "pnpm-lock.yaml",
+                            "yarn.lock",
+                            "bun.lock",
+                            "**/*.js",
+                            "**/*.mjs",
+                            "**/*.cjs",
+                        ],
                         "auto",
                     ));
                 }
@@ -672,8 +708,40 @@ fn render_starter_pipeline(stacks: &[ProjectStack]) -> String {
                     body.push_str(&render_stack_step(
                         id,
                         &["pytest", "-q"],
-                        &["pyproject.toml", "requirements.txt", "**/*.py"],
+                        &[
+                            "pyproject.toml",
+                            "requirements.txt",
+                            "poetry.lock",
+                            "uv.lock",
+                            "**/*.py",
+                            "**/*.pyi",
+                        ],
                         "pytest",
+                    ));
+                }
+                ProjectStack::JavaMaven => {
+                    let id = if multi { "maven-test" } else { "test" };
+                    body.push_str(&render_stack_step(
+                        id,
+                        &["mvn", "-B", "test"],
+                        &["pom.xml", "**/pom.xml", "**/*.java"],
+                        "junit",
+                    ));
+                }
+                ProjectStack::JavaGradle => {
+                    let id = if multi { "gradle-test" } else { "test" };
+                    body.push_str(&render_stack_step(
+                        id,
+                        &["./gradlew", "test"],
+                        &[
+                            "build.gradle",
+                            "build.gradle.kts",
+                            "settings.gradle",
+                            "settings.gradle.kts",
+                            "**/*.java",
+                            "**/*.kt",
+                        ],
+                        "junit",
                     ));
                 }
             }
@@ -774,6 +842,8 @@ fn build_cli_endpoint(server: &str, tls_opts: &CliGrpcTlsOptions) -> Result<Endp
     Ok(endpoint)
 }
 
+const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 async fn connect_control_plane(
     server: &str,
     tls_opts: &CliGrpcTlsOptions,
@@ -782,7 +852,9 @@ async fn connect_control_plane(
         .connect()
         .await
         .map_err(|err| output::format_connect_error(server, tls_opts, &anyhow::Error::from(err)))?;
-    Ok(pb::control_plane_client::ControlPlaneClient::new(channel))
+    Ok(pb::control_plane_client::ControlPlaneClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES))
 }
 
 const MAX_UNTRACKED_FILE_BYTES: u64 = 1024 * 1024;
@@ -889,6 +961,14 @@ impl WatchDebounce {
             window: std::time::Duration::from_millis(debounce_ms),
             pending: None,
         }
+    }
+
+    fn remaining(&self, now: tokio::time::Instant) -> Option<std::time::Duration> {
+        let (_, since) = self.pending.as_ref()?;
+        Some(
+            self.window
+                .saturating_sub(now.saturating_duration_since(*since)),
+        )
     }
 
     fn check(
@@ -1041,8 +1121,13 @@ async fn stream_run_updates(
     }
 
     // Fetch authoritative status snapshot after stream close/error (and once after completion so
-    // full distilled diagnostics are guaranteed present).
-    for _ in 0..60 {
+    // full distilled diagnostics are guaranteed present). Poll until terminal state or receiver drop.
+    let mut consecutive_errors = 0u32;
+    let mut poll_delay = std::time::Duration::from_millis(250);
+    loop {
+        if tx.is_closed() {
+            return;
+        }
         let mut status_req = Request::new(pb::GetRunStatusRequest {
             run_id: run_id.clone(),
         });
@@ -1056,6 +1141,8 @@ async fn stream_run_updates(
         }
         match client.get_run_status(status_req).await {
             Ok(resp) => {
+                consecutive_errors = 0;
+                poll_delay = std::time::Duration::from_millis(250);
                 let s = resp.into_inner();
                 let done = tui::is_terminal_state(s.state);
                 let snap = pb::SubmitPatchResponse {
@@ -1067,6 +1154,9 @@ async fn stream_run_updates(
                     patch_to_feedback_ms: s.patch_to_feedback_ms,
                     steps: s.steps,
                     distilled_diagnostics_json: s.distilled_diagnostics_json,
+                    provenance_cas_hash: s.provenance_cas_hash,
+                    provenance_bundle_cas_hash: s.provenance_bundle_cas_hash,
+                    eval_verdicts: s.eval_verdicts,
                 };
                 if tx.send(tui::LiveUpdate::Snapshot(snap)).await.is_err() {
                     return;
@@ -1080,15 +1170,23 @@ async fn stream_run_updates(
                 let _ = tx.send(tui::LiveUpdate::StreamClosed(None)).await;
                 return;
             }
-            Err(_) => {}
+            Err(_) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors >= 10 {
+                    let _ = tx
+                        .send(tui::LiveUpdate::StreamClosed(Some(
+                            "lost connection while polling run status".into(),
+                        )))
+                        .await;
+                    return;
+                }
+                poll_delay = poll_delay
+                    .saturating_mul(2)
+                    .min(std::time::Duration::from_secs(2));
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(poll_delay).await;
     }
-    let _ = tx
-        .send(tui::LiveUpdate::StreamClosed(Some(
-            "stream closed before terminal state".into(),
-        )))
-        .await;
 }
 
 fn build_submit_patch_request(
@@ -1344,6 +1442,7 @@ mod tests {
                 decision: "AUTO_MERGE".into(),
                 violations: vec![],
                 blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
             }),
             accepted_at_unix_ms: 0,
             patch_to_feedback_ms: 15,
@@ -1362,6 +1461,9 @@ mod tests {
                 blobs_fetched: 0,
             }],
             distilled_diagnostics_json: vec!["{}".into()],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         };
         output::print_run_summary(&resp);
 
@@ -1387,6 +1489,9 @@ mod tests {
             steps: resp.steps.clone(),
             policy: resp.policy.clone(),
             distilled_diagnostics_json: vec![r#"{"error":"E0308"}"#.into()],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
         });
         assert!(st.contains("Run: r1 | State: PASSED | patch_to_feedback: 15 ms"));
         assert!(st.contains("blast_radius=0.00"));
@@ -1558,6 +1663,9 @@ mod tests {
                     patch_to_feedback_ms: 5,
                     steps: vec![],
                     distilled_diagnostics_json: vec![],
+                    provenance_cas_hash: String::new(),
+                    provenance_bundle_cas_hash: String::new(),
+                    eval_verdicts: vec![],
                 })
             }
         })
@@ -2177,5 +2285,112 @@ mod tests {
             std::time::Duration::from_millis(MAX_WATCH_BACKOFF_MS)
         );
         assert_eq!(bo.on_success(), std::time::Duration::from_millis(1000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wave_d1_watch_remaining_java_stacks_lockfiles_and_stream_run_updates() {
+        // 1. Canonical gRPC message size ceiling and WatchDebounce::remaining
+        assert_eq!(MAX_GRPC_MESSAGE_BYTES, 67_108_864);
+        let mut deb = WatchDebounce::new(500);
+        let base = tokio::time::Instant::now();
+        assert_eq!(deb.remaining(base), None);
+        assert!(!deb.check("s2", "s1", base));
+        assert_eq!(
+            deb.remaining(base + std::time::Duration::from_millis(200)),
+            Some(std::time::Duration::from_millis(300))
+        );
+        assert_eq!(
+            deb.remaining(base + std::time::Duration::from_millis(900)),
+            Some(std::time::Duration::ZERO)
+        );
+
+        // 2. JavaMaven, JavaGradle (both .gradle and .gradle.kts), lockfiles, and **/*.pyi
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pom.xml"), "<project/>").unwrap();
+        let stacks_mvn = detect_project_stacks(dir.path());
+        assert_eq!(stacks_mvn, vec![ProjectStack::JavaMaven]);
+        assert_eq!(ProjectStack::JavaMaven.label(), "java-maven");
+        let ts_mvn = render_starter_pipeline(&stacks_mvn);
+        assert!(ts_mvn.contains("step(\"test\""), "{ts_mvn}");
+        assert!(ts_mvn.contains("distiller: \"junit\""), "{ts_mvn}");
+        assert!(ts_mvn.contains("\"pom.xml\",\"**/pom.xml\""), "{ts_mvn}");
+
+        let dir_g = tempfile::tempdir().unwrap();
+        std::fs::write(dir_g.path().join("build.gradle.kts"), "").unwrap();
+        let stacks_g = detect_project_stacks(dir_g.path());
+        assert_eq!(stacks_g, vec![ProjectStack::JavaGradle]);
+        assert_eq!(ProjectStack::JavaGradle.label(), "java-gradle");
+        let ts_g = render_starter_pipeline(&stacks_g);
+        assert!(ts_g.contains("build.gradle.kts"), "{ts_g}");
+        assert!(ts_g.contains("settings.gradle.kts"), "{ts_g}");
+
+        let multi = render_starter_pipeline(&[
+            ProjectStack::TypeScript,
+            ProjectStack::JavaScript,
+            ProjectStack::Python,
+            ProjectStack::JavaMaven,
+            ProjectStack::JavaGradle,
+        ]);
+        for needle in [
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+            "poetry.lock",
+            "uv.lock",
+            "**/*.pyi",
+            "step(\"maven-test\"",
+            "step(\"gradle-test\"",
+        ] {
+            assert!(multi.contains(needle), "missing {needle} in:\n{multi}");
+        }
+
+        // 3. stream_run_updates caps consecutive status poll errors at 10 without hanging.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+            .unwrap()
+            .connect_lazy();
+        let client = pb::control_plane_client::ControlPlaneClient::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let poll_start = tokio::time::Instant::now();
+        stream_run_updates(client, "r-d1".into(), None, tx).await;
+        let poll_elapsed = poll_start.elapsed();
+        assert!(
+            poll_elapsed >= std::time::Duration::from_millis(15_000),
+            "expected 10 errors with backoff sleeps, got {poll_elapsed:?}"
+        );
+        match rx.recv().await.unwrap() {
+            tui::LiveUpdate::StreamClosed(Some(msg)) => {
+                assert!(msg.contains("lost connection"), "{msg}");
+            }
+            other => panic!("expected StreamClosed(Some), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wave_d1_main_entrypoint_rejects_invalid_cli_args() {
+        if std::env::var_os("SUMEX_CLI_TEST_INVOKE_MAIN").is_some() {
+            let _ = super::main();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .env("SUMEX_CLI_TEST_INVOKE_MAIN", "1")
+            .args([
+                "--exact",
+                "tests::wave_d1_main_entrypoint_rejects_invalid_cli_args",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "main() must parse CLI args and reject test-harness flags"
+        );
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--exact"), "unexpected stderr: {stderr}");
     }
 }

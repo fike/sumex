@@ -16,6 +16,18 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepLang {
+    Unknown,
+    Rust,
+    TypeScript,
+    JavaScript,
+    Go,
+    Python,
+    JavaMaven,
+    JavaGradle,
+}
+
 #[derive(Debug)]
 struct ImportedStep {
     id: String,
@@ -26,8 +38,7 @@ struct ImportedStep {
     env_allowlist: Vec<String>,
     distiller: &'static str,
     timeout_ms: u64,
-    is_rust: bool,
-    is_ts: bool,
+    lang: StepLang,
 }
 
 #[derive(Debug)]
@@ -284,7 +295,8 @@ fn convert_github_actions_yaml_with_label(
                     step_env.insert(rk, rv);
                 }
 
-                let (is_rust, is_ts, distiller) = detect_step_toolchain(&resolved_run);
+                let (lang, distiller) = detect_step_toolchain(&resolved_run);
+                let is_rust = lang == StepLang::Rust;
 
                 let (command, env_allowlist) = build_shell_command(
                     &id,
@@ -304,8 +316,7 @@ fn convert_github_actions_yaml_with_label(
                     env_allowlist,
                     distiller,
                     timeout_ms: step_timeout_ms,
-                    is_rust,
-                    is_ts,
+                    lang,
                 });
             }
             if let Some(last) = branch.last() {
@@ -517,14 +528,30 @@ fn render_pipeline_ts(
             ts.push_str(&format!("      workdir: {},\n", serde_json::to_string(wd)?));
         }
         ts.push_str(&format!("      command: {cmd_json},\n"));
-        if st.is_rust {
-            ts.push_str(
+        let inputs_line = match st.lang {
+            StepLang::Rust => Some(
                 "      inputs: [\"Cargo.toml\", \"**/Cargo.toml\", \"Cargo.lock\", \"**/*.rs\"],\n",
-            );
-        } else if st.is_ts {
-            ts.push_str(
-                "      inputs: [\"package.json\", \"tsconfig.json\", \"**/tsconfig.json\", \"**/*.ts\", \"**/*.tsx\"],\n",
-            );
+            ),
+            StepLang::TypeScript => Some(
+                "      inputs: [\"package.json\", \"**/package.json\", \"tsconfig.json\", \"**/tsconfig.json\", \"**/*.ts\", \"**/*.tsx\"],\n",
+            ),
+            StepLang::JavaScript => Some(
+                "      inputs: [\"package.json\", \"**/package.json\", \"**/*.js\", \"**/*.mjs\", \"**/*.cjs\"],\n",
+            ),
+            StepLang::Go => Some("      inputs: [\"go.mod\", \"go.sum\", \"**/*.go\"],\n"),
+            StepLang::Python => Some(
+                "      inputs: [\"pyproject.toml\", \"requirements.txt\", \"**/*.py\", \"**/*.pyi\"],\n",
+            ),
+            StepLang::JavaMaven => {
+                Some("      inputs: [\"pom.xml\", \"**/pom.xml\", \"**/*.java\"],\n")
+            }
+            StepLang::JavaGradle => Some(
+                "      inputs: [\"build.gradle\", \"build.gradle.kts\", \"settings.gradle\", \"settings.gradle.kts\", \"**/*.java\", \"**/*.kt\"],\n",
+            ),
+            StepLang::Unknown => None,
+        };
+        if let Some(line) = inputs_line {
+            ts.push_str(line);
         }
         if !st.env_allowlist.is_empty() {
             ts.push_str(&format!(
@@ -804,9 +831,8 @@ fn command_basename_lower(tok: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn detect_step_toolchain(script: &str) -> (bool, bool, &'static str) {
-    let mut is_rust = false;
-    let mut is_ts = false;
+fn detect_step_toolchain(script: &str) -> (StepLang, &'static str) {
+    let mut lang = StepLang::Unknown;
     let mut distiller: &'static str = "auto";
     let mut distiller_rank: u8 = 0;
 
@@ -859,32 +885,59 @@ fn detect_step_toolchain(script: &str) -> (bool, bool, &'static str) {
         let next_next_arg = tokens.get(idx + 2).copied().map(command_basename_lower);
 
         if cmd == "cargo" || cmd == "rustc" {
-            is_rust = true;
-            set_distiller("cargo", 4);
+            lang = StepLang::Rust;
+            set_distiller("cargo", 5);
         } else if cmd == "tsc"
             || (matches!(cmd.as_str(), "npx" | "bunx" | "pnpm" | "yarn")
                 && next_arg.as_deref() == Some("tsc"))
         {
-            is_ts = true;
-            set_distiller("tsc", 3);
-        } else if matches!(
-            cmd.as_str(),
-            "npm" | "bun" | "bunx" | "pnpm" | "yarn" | "vitest" | "jest"
-        ) || (cmd == "npx" && matches!(next_arg.as_deref(), Some("vitest" | "jest")))
+            lang = StepLang::TypeScript;
+            set_distiller("tsc", 4);
+        } else if matches!(cmd.as_str(), "vitest" | "jest")
+            || (matches!(cmd.as_str(), "npx" | "bunx" | "pnpm" | "yarn")
+                && matches!(next_arg.as_deref(), Some("vitest" | "jest")))
         {
-            is_ts = true;
+            if lang == StepLang::Unknown {
+                lang = StepLang::JavaScript;
+            }
+            set_distiller("jest", 3);
+        } else if matches!(cmd.as_str(), "npm" | "bun" | "bunx" | "pnpm" | "yarn") {
+            if lang == StepLang::Unknown {
+                lang = StepLang::JavaScript;
+            }
         } else if cmd == "pytest"
             || (matches!(cmd.as_str(), "python" | "python3")
                 && next_arg.as_deref() == Some("-m")
                 && next_next_arg.as_deref() == Some("pytest"))
         {
+            if lang == StepLang::Unknown {
+                lang = StepLang::Python;
+            }
             set_distiller("pytest", 2);
         } else if cmd == "go" && matches!(next_arg.as_deref(), Some("test" | "build" | "vet")) {
+            if lang == StepLang::Unknown {
+                lang = StepLang::Go;
+            }
             set_distiller("go", 1);
+        } else if cmd == "mvn" || cmd == "mvnw" {
+            if lang == StepLang::Unknown {
+                lang = StepLang::JavaMaven;
+            }
+            set_distiller("junit", 2);
+        } else if cmd == "gradle" || cmd == "gradlew" {
+            if lang == StepLang::Unknown {
+                lang = StepLang::JavaGradle;
+            }
+            set_distiller("junit", 2);
+        } else if cmd == "javac" {
+            if lang == StepLang::Unknown {
+                lang = StepLang::JavaMaven;
+            }
+            set_distiller("junit", 1);
         }
     }
 
-    (is_rust, is_ts, distiller)
+    (lang, distiller)
 }
 
 fn contains_matrix_expr(input: &str) -> bool {
@@ -2250,5 +2303,85 @@ jobs:
                 prop_assert!(rendered.contains("definePipeline("));
             }
         }
+    }
+
+    #[test]
+    fn wave_d1_polyglot_toolchain_detection_and_inputs() {
+        let cases = [
+            ("npx jest --ci", StepLang::JavaScript, "jest"),
+            ("vitest run", StepLang::JavaScript, "jest"),
+            ("npm test", StepLang::JavaScript, "auto"),
+            ("pnpm run build", StepLang::JavaScript, "auto"),
+            ("bun test", StepLang::JavaScript, "auto"),
+            ("npx tsc --noEmit", StepLang::TypeScript, "tsc"),
+            ("pytest -q", StepLang::Python, "pytest"),
+            ("python3 -m pytest tests", StepLang::Python, "pytest"),
+            ("go test ./...", StepLang::Go, "go"),
+            ("go vet ./...", StepLang::Go, "go"),
+            ("go build ./...", StepLang::Go, "go"),
+            ("mvn -B test", StepLang::JavaMaven, "junit"),
+            ("./mvnw verify", StepLang::JavaMaven, "junit"),
+            ("gradle test", StepLang::JavaGradle, "junit"),
+            ("./gradlew check", StepLang::JavaGradle, "junit"),
+            ("javac Main.java", StepLang::JavaMaven, "junit"),
+            (
+                "vitest run && npx tsc --noEmit",
+                StepLang::TypeScript,
+                "tsc",
+            ),
+            ("pytest && cargo test", StepLang::Rust, "cargo"),
+        ];
+        for (cmd, exp_lang, exp_dist) in cases {
+            let (lang, dist) = detect_step_toolchain(cmd);
+            assert_eq!((lang, dist), (exp_lang, exp_dist), "for cmd: {cmd}");
+        }
+
+        let yaml = r#"
+name: Polyglot
+jobs:
+  checks:
+    steps:
+      - name: rust
+        run: cargo test
+      - name: js
+        run: npx jest --ci
+      - name: ts
+        run: npx tsc --noEmit
+      - name: py
+        run: pytest -q
+      - name: go
+        run: go test ./...
+      - name: mvn
+        run: mvn -B test
+      - name: gradle
+        run: ./gradlew test
+"#;
+        let (ts, count) = convert_github_actions_yaml(yaml).unwrap();
+        assert_eq!(count, 7);
+        assert_eq!(
+            ts.matches("CARGO_TARGET_DIR").count(),
+            1,
+            "CARGO_TARGET_DIR must only be allowlisted on the Rust step:\n{ts}"
+        );
+        assert!(ts.contains("distiller: \"jest\""), "{ts}");
+        assert!(ts.contains("distiller: \"junit\""), "{ts}");
+        assert!(
+            ts.contains("\"**/*.js\", \"**/*.mjs\", \"**/*.cjs\""),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("\"**/package.json\", \"tsconfig.json\""),
+            "{ts}"
+        );
+        assert!(ts.contains("\"**/*.py\", \"**/*.pyi\""), "{ts}");
+        assert!(ts.contains("\"go.mod\", \"go.sum\", \"**/*.go\""), "{ts}");
+        assert!(
+            ts.contains("\"pom.xml\", \"**/pom.xml\", \"**/*.java\""),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("\"build.gradle\", \"build.gradle.kts\", \"settings.gradle\", \"settings.gradle.kts\", \"**/*.java\", \"**/*.kt\""),
+            "{ts}"
+        );
     }
 }

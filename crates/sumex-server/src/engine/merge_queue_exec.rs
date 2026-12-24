@@ -577,6 +577,8 @@ pub fn evaluate_combined_stack_policy(
     let mut max_blast = 0.0_f64;
     let mut violations = Vec::new();
     let mut seen_violations = BTreeSet::new();
+    let mut blast_radius_contributors = Vec::new();
+    let mut seen_contributors = BTreeSet::new();
     let mut all_paths = BTreeSet::new();
     let mut combined_diff = String::new();
     let mut all_deltas = Vec::new();
@@ -597,6 +599,11 @@ pub fn evaluate_combined_stack_policy(
                 violations.push(v);
             }
         }
+        for c in ev.blast_radius_contributors {
+            if seen_contributors.insert(c.clone()) {
+                blast_radius_contributors.push(c);
+            }
+        }
         for p in layer.touched_paths {
             all_paths.insert(p.clone());
         }
@@ -614,12 +621,18 @@ pub fn evaluate_combined_stack_policy(
             violations.push(v);
         }
     }
+    for c in combined.blast_radius_contributors {
+        if seen_contributors.insert(c.clone()) {
+            blast_radius_contributors.push(c);
+        }
+    }
 
     PolicyEvaluation {
         risk_level: worst_risk,
         decision: worst_decision,
         violations,
         blast_radius_score: max_blast,
+        blast_radius_contributors,
     }
 }
 
@@ -2605,5 +2618,49 @@ mod tests {
         assert!(active.is_empty());
         assert_eq!(merged, vec!["P2"]);
         assert_eq!(rejected, vec!["P1"]);
+    }
+
+    #[test]
+    fn wave_d1_evaluate_combined_stack_policy_preserves_and_dedups_contributors() {
+        let engine = sumex_policy::PolicyEngine::default();
+        let layer_paths = vec!["deploy/helm/values.yaml".to_string()];
+        let layer = PolicyStackLayer {
+            is_agent: false,
+            touched_paths: &layer_paths,
+            unified_diff: "",
+            file_deltas: &[],
+        };
+        let mut ten_paths = vec!["deploy/helm/values.yaml".to_string()];
+        for i in 0..9 {
+            ten_paths.push(format!("src/f{i}.rs"));
+        }
+        let layers: Vec<PolicyStackLayer<'_>> = vec![
+            layer,
+            PolicyStackLayer {
+                is_agent: false,
+                touched_paths: &ten_paths,
+                unified_diff: "",
+                file_deltas: &[],
+            },
+        ];
+        let combined = evaluate_combined_stack_policy(&engine, &layers);
+        let helm_count = combined
+            .blast_radius_contributors
+            .iter()
+            .filter(|c| c.contains("deploy/helm/values.yaml"))
+            .count();
+        assert_eq!(
+            helm_count, 1,
+            "duplicate sensitive contributor should be deduplicated: {:?}",
+            combined.blast_radius_contributors
+        );
+        assert!(
+            combined
+                .blast_radius_contributors
+                .iter()
+                .any(|c| c.contains("10 files touched")),
+            "expected combined file-count contributor: {:?}",
+            combined.blast_radius_contributors
+        );
     }
 }

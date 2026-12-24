@@ -1739,14 +1739,17 @@ export default definePipeline({
                     steps: vec![],
                     policy: Some(crate::engine::pb::PolicySummary {
                         risk_level: "HIGH".into(),
-                        decision: "HUMANREVIEWREQUIRED".into(),
+                        decision: "HUMAN_REVIEW_REQUIRED".into(),
                         violations: vec!["PIPELINE_MODIFIED_BY_AGENT".into()],
                         blast_radius_score: 0.5,
+                        blast_radius_contributors: vec![],
                     }),
                     provenance_cas_hash: replay_json["provenance_cas_hash"]
                         .as_str()
                         .unwrap_or("")
                         .to_string(),
+                    provenance_bundle_cas_hash: String::new(),
+                    eval_verdicts: vec![],
                 },
             )),
         };
@@ -2955,5 +2958,80 @@ export default definePipeline({
         assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 3);
         assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 2);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_d1_get_run_status_includes_eval_verdicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let run = crate::engine::RunResult {
+            run_id: "run-mcp-eval".into(),
+            repo_id: "acme/eval".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 9,
+            policy: sumex_policy::PolicyEvaluation {
+                risk_level: sumex_policy::RiskLevel::Low,
+                decision: sumex_policy::PolicyDecision::AutoMerge,
+                violations: vec![],
+                blast_radius_score: 0.05,
+                blast_radius_contributors: vec![],
+            },
+            steps: vec![],
+            diagnostics: vec![],
+            eval_verdicts: vec![sumex_distill::EvalVerdict {
+                eval_id: "doc-check".into(),
+                model: "judge-2".into(),
+                passed: false,
+                score: 0.4,
+                reasoning: "missing note".into(),
+            }],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: Some("sha256:bundle".into()),
+        };
+        cas.upsert_run(&sumex_core::StoredRun {
+            run_id: run.run_id.clone(),
+            repo_id: run.repo_id.clone(),
+            base_commit: run.base_commit.clone(),
+            virtual_tree_hash: run.virtual_tree_hash.clone(),
+            state: run.state.clone(),
+            patch_to_feedback_ms: run.patch_to_feedback_ms,
+            policy_json: serde_json::to_string(&run.policy).unwrap(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: run.provenance_cas_hash.clone(),
+            provenance_bundle_cas_hash: run.provenance_bundle_cas_hash.clone().unwrap_or_default(),
+            eval_verdicts_json: serde_json::to_string(&run.eval_verdicts).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let val = match tools::dispatch_tool(
+            &engine,
+            "get_run_status",
+            serde_json::json!({ "run_id": "run-mcp-eval" }),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => panic!("get_run_status dispatch failed"),
+        };
+        assert_eq!(val["provenance_bundle_cas_hash"], "sha256:bundle");
+        assert_eq!(val["eval_verdicts"].as_array().unwrap().len(), 1);
+        assert_eq!(val["eval_verdicts"][0]["eval_id"], "doc-check");
+        assert_eq!(val["eval_verdicts"][0]["model"], "judge-2");
+        assert_eq!(val["eval_verdicts"][0]["passed"], false);
+        assert_eq!(val["eval_verdicts"][0]["reasoning"], "missing note");
     }
 }

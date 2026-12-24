@@ -4750,6 +4750,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "unicode-width",
 ]
 
 [[package]]
@@ -4839,7 +4840,6 @@ dependencies = [
 name = "sumex-runner"
 version = "0.2.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.23.1",
  "cap-std",
