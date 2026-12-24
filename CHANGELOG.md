@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **CI Mutation Acceleration & Build Hygiene (`deploy/`, `Cargo.toml`, `Dockerfile.worker`):** Enabled `cargo-nextest` + `lld` + `SUMEX_DIFF_FILE` in `run-mutants-diff.sh`, expanded `sumex-core` post-merge mutation sharding to `0/6..5/6`, dropped unused `anyhow` from `sumex-runner`, added `[profile.release]` (`lto = "thin"`, `strip = "symbols"`), and decoupled `Dockerfile.worker` runtime toolchain layers from binary copies (`#225`, `#259`, `#275`).
 - **Zero-Drift Site & Documentation (`site/`, `docs/`, `README.md`, `ROADMAP.md`, `integrations/agent-pack/`):** Repaired `site/styles/main.css` install-console selectors, updated `site/index.html`, Diátaxis guides, `AGENTS.md`, and Agent Pack skills to match current crates, flags, and `v0.3.0` capabilities (`#208`, `#209`, `#259`).
+- **Infra Policy Gate Consolidation (`deploy/`, `.sumex/`):** Replaced `trivy config` with offline `uirapia scan --git-history=never --fail-on high` over `deploy/` and rendered Helm manifests in `verify-infra-policies.sh`, and removed `TRIVY_CACHE_DIR` from `.sumex/pipeline.ts` (`#292`).
 
 ### Fixed
 

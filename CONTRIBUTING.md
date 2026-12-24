@@ -67,7 +67,7 @@ Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
   - `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
   - `verify-versions`: `./deploy/scripts/verify-versions.sh` (checks version parity across `Cargo.toml`, `sdks/typescript/package.json`, `deploy/helm/sumex/Chart.yaml`, and `CHANGELOG.md`)
   - `verify-install` / `verify-cross-build`: `./deploy/scripts/test-install.sh` and `./deploy/scripts/test-cross-build.sh` (`cross-build.sh`)
-  - `verify-scorecard-compare` / `verify-helm-sdk` / `verify-infra-policies` / `verify-docker-compose-static` / `lint-shell` / `lint-actions`: release-gate verification scripts (`run-scorecard.sh`, Helm/SDK, Conftest/Trivy/Hadolint, Compose static checks, ShellCheck & actionlint)
+  - `verify-scorecard-compare` / `verify-helm-sdk` / `verify-infra-policies` / `verify-docker-compose-static` / `lint-shell` / `lint-actions`: release-gate verification scripts (`run-scorecard.sh`, Helm/SDK, Conftest/Uirapia/Hadolint, Compose static checks, ShellCheck & actionlint)
   - `audit-rustsec` / `deny-rust`: `./deploy/scripts/audit-rustsec.sh` and `./deploy/scripts/check-cargo-deny.sh` ([`deny.toml`](./deny.toml))
   - `fuzz-smoke` / `fuzz-scheduled`: `./deploy/scripts/run-fuzz.sh --smoke` (`pre_pr`) and `--scheduled`
   - `ossf-scorecard-pr` *(workflow/deploy PRs)* & `ossf-scorecard` *(scheduled)*: `./deploy/scripts/run-scorecard.sh --local-only --offline` and `--compare-api`

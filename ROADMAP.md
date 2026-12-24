@@ -58,7 +58,7 @@ For the full Diátaxis roadmap explanation and current `v0.2.0` implementation b
 - **Policy Tooling & Fuzzing:**
   Add `sumex policy check` and `sumex policy eval` CLI subcommands to validate and dry-run `.cedar` policies against sample diffs before deployment, plus a dedicated `cargo-fuzz` target for Cedar schema/policy evaluation.
 - **CI IaC Gate Consolidation (Optional):**
-  Evaluate migrating static K8s/Helm/Dockerfile checks from `deploy/policies/*.rego` (`conftest` + `trivy`) to native `uirapia` rules to remove external Go/OPA tooling from CI without changing runtime architecture.
+  Evaluate migrating static K8s/Helm/Dockerfile checks from `deploy/policies/*.rego` (`conftest`, following the Trivy-to-Uirapia migration) to native `uirapia` rules to remove external Go/OPA tooling from CI without changing runtime architecture.
 
 ---
 
