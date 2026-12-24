@@ -8967,6 +8967,7 @@ mod issue_112_k8s_token_tests {
         )
         .unwrap()
         .with_max_concurrent_claims(1)
+        .with_claim_queue_timeout(Duration::from_secs(5))
         .with_run_scoped_leases(true);
         runner.attach_metrics(metrics.clone());
 
@@ -9230,7 +9231,8 @@ mod issue_112_k8s_token_tests {
                 registry,
             )
             .unwrap()
-            .with_max_concurrent_claims(1),
+            .with_max_concurrent_claims(1)
+            .with_claim_queue_timeout(Duration::from_secs(5)),
         );
         let ctx_r3 = StepDispatchContext {
             run_id: Some("run_recover".into()),
@@ -10850,6 +10852,7 @@ mod issue_112_k8s_token_tests {
                 )
                 .unwrap()
                 .with_rpc_timeout_overhead(Duration::from_millis(50))
+                .with_claim_queue_timeout(Duration::from_secs(5))
                 .with_run_scoped_leases(true);
                 if let Some(m) = metrics {
                     r.attach_metrics(m);
@@ -11159,6 +11162,7 @@ mod issue_112_k8s_token_tests {
         )
         .unwrap()
         .with_rpc_timeout_overhead(Duration::from_millis(50))
+        .with_claim_queue_timeout(Duration::from_secs(5))
         .with_run_scoped_leases(true);
         runner_e3_raw.shutdown_rx = Some(shut_rx);
         let runner_e3 = Arc::new(runner_e3_raw);
@@ -11582,6 +11586,7 @@ mod issue_112_k8s_token_tests {
                 K8sSandboxPoolRunner::new(cfg, registry.clone())
                     .unwrap()
                     .with_rpc_timeout_overhead(Duration::from_millis(50))
+                    .with_claim_queue_timeout(Duration::from_secs(5))
                     .with_run_scoped_leases(true)
                     .with_max_concurrent_claims(global)
                     .with_max_claims_per_run(per_run),
@@ -12769,7 +12774,8 @@ mod issue_112_k8s_token_tests {
                 },
                 reg_rot,
             )
-            .unwrap(),
+            .unwrap()
+            .with_claim_queue_timeout(Duration::from_secs(5)),
         );
         let cr_run = cancel_runner.clone();
         let ws_dir = dir.path().to_path_buf();
@@ -12978,5 +12984,47 @@ mod issue_112_k8s_token_tests {
         runner.drain_claim_cleanups(Duration::from_secs(2)).await;
         w_srv.abort();
         k8s_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_297_pending_claim_guard_drop_decrements_and_notifies_only_when_armed() {
+        let lease = Arc::new(RunSandboxLease {
+            state: std::sync::Mutex::new(RunLeaseInner {
+                released: false,
+                active: Vec::new(),
+                pending_claims: 1,
+            }),
+            notify: tokio::sync::Notify::new(),
+        });
+
+        // Case 1: armed drop decrements pending_claims and wakes a waiting task.
+        let notified = lease.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let guard = PendingClaimGuard::enter(Arc::clone(&lease));
+        drop(guard);
+        assert_eq!(lease.state.lock().unwrap().pending_claims, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), notified)
+                .await
+                .is_ok(),
+            "armed PendingClaimGuard::drop must notify waiters"
+        );
+
+        // Case 2: disarmed drop leaves pending_claims intact and does not notify.
+        lease.state.lock().unwrap().pending_claims = 1;
+        let notified2 = lease.notify.notified();
+        tokio::pin!(notified2);
+        notified2.as_mut().enable();
+        let mut disarmed = PendingClaimGuard::enter(Arc::clone(&lease));
+        disarmed.disarm();
+        drop(disarmed);
+        assert_eq!(lease.state.lock().unwrap().pending_claims, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notified2)
+                .await
+                .is_err(),
+            "disarmed PendingClaimGuard::drop must not notify waiters"
+        );
     }
 }
