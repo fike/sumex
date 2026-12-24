@@ -1908,6 +1908,10 @@ impl K8sSandboxPoolRunner {
                 unified_diff,
                 has_unified_diff,
                 repo_id: ctx.repo_id.clone(),
+                risk_level: ctx.risk_level.clone(),
+                // Pool B sandboxes are strictly untrusted/ephemeral: never write shared caches or seeds.
+                allow_compiler_cache_write: false,
+                hydrate_cargo_target_seed: false,
             },
             self.cfg.worker_auth_token.as_deref(),
         )
@@ -1947,6 +1951,8 @@ impl K8sSandboxPoolRunner {
         if let Some(ref outcome) = compile_cache_seed_outcome {
             self.record_compile_cache_seed(outcome, resp.compile_cache_seed_ms);
         }
+        let seed_hydration_outcome =
+            (!resp.seed_hydration_outcome.is_empty()).then_some(resp.seed_hydration_outcome);
 
         Ok(StepExecutionOutput {
             exit_code: resp.exit_code,
@@ -1960,6 +1966,10 @@ impl K8sSandboxPoolRunner {
             blobs_fetched: resp.blobs_fetched,
             compile_cache_seed_outcome,
             compile_cache_seed_ms: resp.compile_cache_seed_ms,
+            compiler_cache_hits: resp.compiler_cache_hits,
+            compiler_cache_misses: resp.compiler_cache_misses,
+            seed_hydration_outcome,
+            seed_hydration_ms: resp.seed_hydration_ms,
         })
     }
 

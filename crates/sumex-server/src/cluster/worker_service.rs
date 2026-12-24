@@ -629,7 +629,10 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         let dispatch_ctx = sumex_runner::StepDispatchContext {
             run_id: (!req.run_id.trim().is_empty()).then(|| req.run_id.clone()),
             repo_id: req.repo_id.clone(),
+            risk_level: req.risk_level.clone(),
             step_diff,
+            allow_compiler_cache_write: req.allow_compiler_cache_write,
+            hydrate_cargo_target_seed: req.hydrate_cargo_target_seed,
             ..Default::default()
         };
         let out = self
@@ -663,6 +666,10 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             output_blobs,
             compile_cache_seed_outcome: out.compile_cache_seed_outcome.unwrap_or_default(),
             compile_cache_seed_ms: out.compile_cache_seed_ms,
+            compiler_cache_hits: out.compiler_cache_hits,
+            compiler_cache_misses: out.compiler_cache_misses,
+            seed_hydration_outcome: out.seed_hydration_outcome.unwrap_or_default(),
+            seed_hydration_ms: out.seed_hydration_ms,
         }))
     }
 }

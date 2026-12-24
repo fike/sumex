@@ -219,16 +219,24 @@ pub struct MetricsRegistry {
     pub queue_wait_ms: FixedHistogram,
     pub pool_b_claim_ready_ms: FixedHistogram,
     pub pool_b_compile_cache_seed_ms: FixedHistogram,
+    pub cargo_target_seed_hydration_ms: FixedHistogram,
     pool_b_lease_reuses_total: AtomicU64,
+    compiler_cache_hits_total: AtomicU64,
+    compiler_cache_misses_total: AtomicU64,
     pool_b_compile_cache_seed: Mutex<BTreeMap<String, u64>>,
+    cargo_target_seed_hydration: Mutex<BTreeMap<String, u64>>,
     pool_b_claim_errors: Mutex<BTreeMap<String, u64>>,
     runner_errors: Mutex<BTreeMap<(String, String), u64>>,
     otel_steps_executed_total: Counter<u64>,
     otel_queue_wait_ms: Histogram<f64>,
     otel_pool_b_claim_ready_ms: Histogram<f64>,
     otel_pool_b_compile_cache_seed_ms: Histogram<f64>,
+    otel_cargo_target_seed_hydration_ms: Histogram<f64>,
     otel_pool_b_lease_reuses_total: Counter<u64>,
+    otel_compiler_cache_hits_total: Counter<u64>,
+    otel_compiler_cache_misses_total: Counter<u64>,
     otel_pool_b_compile_cache_seed: Counter<u64>,
+    otel_cargo_target_seed_hydration: Counter<u64>,
     otel_pool_b_claim_errors: Counter<u64>,
     otel_runner_errors: Counter<u64>,
 }
@@ -258,14 +266,32 @@ impl MetricsRegistry {
             .f64_histogram("sumex.pool_b.compile_cache_seed_ms")
             .with_description("Duration of Pool B read-only Cargo target seed staging (ms)")
             .build();
+        let otel_cargo_target_seed_hydration_ms = meter
+            .f64_histogram("sumex.cargo_target_seed.hydration_ms")
+            .with_description("Duration of automatic post-merge Cargo target seed hydration (ms)")
+            .build();
         let otel_pool_b_lease_reuses_total = meter
             .u64_counter("sumex.pool_b.lease_reuses_total")
             .with_description("Total steps reusing an active run-scoped Pool B SandboxClaim lease")
+            .build();
+        let otel_compiler_cache_hits_total = meter
+            .u64_counter("sumex.compiler_cache.hits_total")
+            .with_description("Total sccache compiler cache hits across step executions")
+            .build();
+        let otel_compiler_cache_misses_total = meter
+            .u64_counter("sumex.compiler_cache.misses_total")
+            .with_description("Total sccache compiler cache misses across step executions")
             .build();
         let otel_pool_b_compile_cache_seed = meter
             .u64_counter("sumex.pool_b.compile_cache_seed_total")
             .with_description(
                 "Total Pool B read-only Cargo target seed attempts partitioned by outcome",
+            )
+            .build();
+        let otel_cargo_target_seed_hydration = meter
+            .u64_counter("sumex.cargo_target_seed.hydration_total")
+            .with_description(
+                "Total automatic post-merge Cargo target seed hydration attempts partitioned by outcome",
             )
             .build();
         let otel_pool_b_claim_errors = meter
@@ -293,16 +319,26 @@ impl MetricsRegistry {
             queue_wait_ms: FixedHistogram::new(QUEUE_WAIT_MS_BOUNDS),
             pool_b_claim_ready_ms: FixedHistogram::new(POOL_B_CLAIM_READY_MS_BOUNDS),
             pool_b_compile_cache_seed_ms: FixedHistogram::new(POOL_B_COMPILE_CACHE_SEED_MS_BOUNDS),
+            cargo_target_seed_hydration_ms: FixedHistogram::new(
+                POOL_B_COMPILE_CACHE_SEED_MS_BOUNDS,
+            ),
             pool_b_lease_reuses_total: AtomicU64::new(0),
+            compiler_cache_hits_total: AtomicU64::new(0),
+            compiler_cache_misses_total: AtomicU64::new(0),
             pool_b_compile_cache_seed: Mutex::new(BTreeMap::new()),
+            cargo_target_seed_hydration: Mutex::new(BTreeMap::new()),
             pool_b_claim_errors: Mutex::new(BTreeMap::new()),
             runner_errors: Mutex::new(BTreeMap::new()),
             otel_steps_executed_total,
             otel_queue_wait_ms,
             otel_pool_b_claim_ready_ms,
             otel_pool_b_compile_cache_seed_ms,
+            otel_cargo_target_seed_hydration_ms,
             otel_pool_b_lease_reuses_total,
+            otel_compiler_cache_hits_total,
+            otel_compiler_cache_misses_total,
             otel_pool_b_compile_cache_seed,
+            otel_cargo_target_seed_hydration,
             otel_pool_b_claim_errors,
             otel_runner_errors,
         }
@@ -422,6 +458,30 @@ impl MetricsRegistry {
         self.otel_pool_b_compile_cache_seed
             .add(1, &[KeyValue::new("outcome", outcome.to_string())]);
         self.otel_pool_b_compile_cache_seed_ms
+            .record(v, &[KeyValue::new("outcome", outcome.to_string())]);
+    }
+
+    pub fn record_compiler_cache(&self, hits: u64, misses: u64) {
+        self.compiler_cache_hits_total
+            .fetch_add(hits, Ordering::Relaxed);
+        self.otel_compiler_cache_hits_total.add(hits, &[]);
+        self.compiler_cache_misses_total
+            .fetch_add(misses, Ordering::Relaxed);
+        self.otel_compiler_cache_misses_total.add(misses, &[]);
+    }
+
+    pub fn record_seed_hydration(&self, outcome: &str, duration_ms: u64) {
+        let mut guard = self
+            .cargo_target_seed_hydration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.entry(outcome.to_string()).or_insert(0) += 1;
+        drop(guard);
+        let v = duration_ms as f64;
+        self.cargo_target_seed_hydration_ms.observe(v);
+        self.otel_cargo_target_seed_hydration
+            .add(1, &[KeyValue::new("outcome", outcome.to_string())]);
+        self.otel_cargo_target_seed_hydration_ms
             .record(v, &[KeyValue::new("outcome", outcome.to_string())]);
     }
 
@@ -1029,6 +1089,68 @@ impl MetricsRegistry {
             "sumex_pool_b_compile_cache_seed_ms",
             "Duration of Pool B read-only Cargo target seed staging attempts in milliseconds.",
             &self.pool_b_compile_cache_seed_ms,
+        );
+
+        let cc_hits = self.compiler_cache_hits_total.load(Ordering::Relaxed);
+        let cc_misses = self.compiler_cache_misses_total.load(Ordering::Relaxed);
+        let cc_total = cc_hits.saturating_add(cc_misses);
+        let cc_ratio = if cc_total == 0 {
+            0.0
+        } else {
+            cc_hits as f64 / cc_total as f64
+        };
+        writeln!(
+            out,
+            "# HELP sumex_compiler_cache_hits_total Total sccache compiler cache hits."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_compiler_cache_hits_total counter").ok();
+        writeln!(out, "sumex_compiler_cache_hits_total {cc_hits}").ok();
+        writeln!(
+            out,
+            "# HELP sumex_compiler_cache_misses_total Total sccache compiler cache misses."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_compiler_cache_misses_total counter").ok();
+        writeln!(out, "sumex_compiler_cache_misses_total {cc_misses}").ok();
+        writeln!(
+            out,
+            "# HELP sumex_compiler_cache_hit_ratio Ratio of sccache compiler cache hits to total lookups."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_compiler_cache_hit_ratio gauge").ok();
+        writeln!(out, "sumex_compiler_cache_hit_ratio {cc_ratio}").ok();
+
+        let hydration_outcomes = self
+            .cargo_target_seed_hydration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !hydration_outcomes.is_empty() {
+            writeln!(
+                out,
+                "# HELP sumex_cargo_target_seed_hydration_total Total automatic post-merge Cargo target seed hydration attempts partitioned by outcome."
+            )
+            .ok();
+            writeln!(
+                out,
+                "# TYPE sumex_cargo_target_seed_hydration_total counter"
+            )
+            .ok();
+            for (outcome, count) in hydration_outcomes {
+                let o = escape_prometheus_label_value(&outcome);
+                writeln!(
+                    out,
+                    "sumex_cargo_target_seed_hydration_total{{outcome=\"{o}\"}} {count}"
+                )
+                .ok();
+            }
+        }
+        render_histogram(
+            &mut out,
+            "sumex_cargo_target_seed_hydration_ms",
+            "Duration of automatic post-merge Cargo target seed hydration attempts in milliseconds.",
+            &self.cargo_target_seed_hydration_ms,
         );
 
         let pool_b_errs = self
@@ -1792,5 +1914,27 @@ export default definePipeline({
         );
         assert!(text.contains("sumex_pool_b_compile_cache_seed_ms_count 3"));
         assert!(text.contains("sumex_pool_b_compile_cache_seed_ms_sum 20"));
+    }
+
+    #[test]
+    fn issue_273_exports_compiler_cache_and_seed_hydration_metrics() {
+        let reg = MetricsRegistry::new();
+        let zero_text = reg.render_prometheus(&FinOpsSummary::default());
+        assert!(zero_text.contains("sumex_compiler_cache_hits_total 0"));
+        assert!(zero_text.contains("sumex_compiler_cache_misses_total 0"));
+        assert!(zero_text.contains("sumex_compiler_cache_hit_ratio 0"));
+        assert!(zero_text.contains("sumex_cargo_target_seed_hydration_ms_count 0"));
+
+        reg.record_compiler_cache(3, 1);
+        reg.record_seed_hydration("published", 45);
+        reg.record_seed_hydration("skipped", 0);
+        let text = reg.render_prometheus(&FinOpsSummary::default());
+        assert!(text.contains("sumex_compiler_cache_hits_total 3"));
+        assert!(text.contains("sumex_compiler_cache_misses_total 1"));
+        assert!(text.contains("sumex_compiler_cache_hit_ratio 0.75"));
+        assert!(text.contains(r#"sumex_cargo_target_seed_hydration_total{outcome="published"} 1"#));
+        assert!(text.contains(r#"sumex_cargo_target_seed_hydration_total{outcome="skipped"} 1"#));
+        assert!(text.contains("sumex_cargo_target_seed_hydration_ms_count 2"));
+        assert!(text.contains("sumex_cargo_target_seed_hydration_ms_sum 45"));
     }
 }
