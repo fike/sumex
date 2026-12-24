@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 use tracing::warn;
 
@@ -18,7 +18,8 @@ const SEED_GENERATIONS_DIR: &str = ".generations";
 const RETAINED_SEED_GENERATIONS: usize = 3;
 const STALE_STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 const MIN_SEED_PUBLISH_FREE_BYTES: u64 = 512 * 1024 * 1024;
-const SEED_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SEED_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+const SEED_PUBLISH_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 static SEED_GEN_SEQ: AtomicU64 = AtomicU64::new(0);
 static SEED_PUBLISH_SEM: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
@@ -362,12 +363,24 @@ where
     Ok(false)
 }
 
+fn check_seed_cancel(cancel: Option<&AtomicBool>) -> std::io::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "seed publish cancelled",
+        ));
+    }
+    Ok(())
+}
+
 fn copy_seed_tree_confined(
     canon_root: &Path,
     src_dir: &Path,
     dst_cap_dir: &cap_std::fs::Dir,
     depth: usize,
+    cancel: Option<&AtomicBool>,
 ) -> std::io::Result<()> {
+    check_seed_cancel(cancel)?;
     if depth > MAX_SEED_SYMLINK_DEPTH {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -377,6 +390,7 @@ fn copy_seed_tree_confined(
     ensure_cap_dir_owner_writable(dst_cap_dir)?;
 
     for entry_res in std::fs::read_dir(src_dir)? {
+        check_seed_cancel(cancel)?;
         let entry = entry_res?;
         let name = entry.file_name();
         if should_skip_seed_entry(&name) {
@@ -428,7 +442,7 @@ fn copy_seed_tree_confined(
                 ));
             }
             let child_dst = dst_cap_dir.open_dir(&name)?;
-            copy_seed_tree_confined(canon_root, &src_path, &child_dst, depth + 1)?;
+            copy_seed_tree_confined(canon_root, &src_path, &child_dst, depth + 1, cancel)?;
         } else if meta.is_file() {
             if let Ok(m) = dst_cap_dir.symlink_metadata(&name) {
                 if m.is_dir() {
@@ -467,6 +481,7 @@ fn copy_seed_tree(
     src_dir: &Path,
     dst_dir: &Path,
     depth: usize,
+    cancel: Option<&AtomicBool>,
 ) -> std::io::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(dst_dir) {
         if !meta.is_dir() {
@@ -479,7 +494,7 @@ fn copy_seed_tree(
         std::fs::create_dir_all(dst_dir)?;
     }
     let dst_cap_dir = cap_std::fs::Dir::open_ambient_dir(dst_dir, cap_std::ambient_authority())?;
-    copy_seed_tree_confined(canon_root, src_dir, &dst_cap_dir, depth)
+    copy_seed_tree_confined(canon_root, src_dir, &dst_cap_dir, depth, cancel)
 }
 
 /// Returns `true` when `path` is a `merged` directory nested directly under a slot's `.overlay/<tmp>/` tree.
@@ -710,7 +725,7 @@ pub(super) fn stage_seed_into_slot(
         }
     }
 
-    if let Err(err) = copy_seed_tree(&seed_dir, &seed_dir, slot_dir, 0) {
+    if let Err(err) = copy_seed_tree(&seed_dir, &seed_dir, slot_dir, 0, None) {
         warn!(
             seed_dir = %seed_dir.display(),
             slot_dir = %slot_dir.display(),
@@ -817,16 +832,55 @@ pub struct SeedHydrationReport {
     pub duration_ms: u64,
 }
 
-/// Returns `true` when `slot_dir` contains non-empty build artifacts under `debug`, `release`,
-/// or `llvm-cov-target`.
+fn is_codegen_file_name(name: &str, in_deps_dir: bool) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    if in_deps_dir {
+        name.ends_with(".rlib")
+            || name.ends_with(".a")
+            || name.ends_with(".so")
+            || name.ends_with(".dylib")
+            || name.ends_with(".dll")
+            || name.ends_with(".exe")
+    } else {
+        !name.ends_with(".rmeta") && !name.ends_with(".d")
+    }
+}
+
+fn dir_has_codegen_files(dir: &Path, in_deps_dir: bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| is_codegen_file_name(n, in_deps_dir))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `slot_dir` contains codegen-bearing build artifacts under `debug`,
+/// `release`, or `llvm-cov-target` (ignoring `.rmeta`-only, `.d`, hidden, `.fingerprint`, and
+/// `incremental` metadata trees produced by `cargo check`).
 pub fn has_cargo_target_artifacts(slot_dir: &Path) -> bool {
     for profile in ["debug", "release", "llvm-cov-target"] {
         let dir = slot_dir.join(profile);
-        if dir.is_dir()
-            && std::fs::read_dir(&dir)
-                .ok()
-                .and_then(|mut it| it.next())
-                .is_some()
+        if !dir.is_dir() {
+            continue;
+        }
+        if dir_has_codegen_files(&dir, false)
+            || dir_has_codegen_files(&dir.join("deps"), true)
+            || (profile == "llvm-cov-target"
+                && dir_has_codegen_files(&dir.join("debug").join("deps"), true))
         {
             return true;
         }
@@ -911,6 +965,11 @@ fn is_marker_file_fresh(marker_path: &Path, min_interval: std::time::Duration) -
         .is_some_and(|age| is_marker_age_fresh(age, min_interval))
 }
 
+struct SeedPublishTimeouts {
+    timeout: std::time::Duration,
+    cancel_grace: std::time::Duration,
+}
+
 pub(super) async fn maybe_publish_cargo_target_seed(
     cfg: &CargoTargetSeedPublishConfig,
     target_dir: &Path,
@@ -918,6 +977,30 @@ pub(super) async fn maybe_publish_cargo_target_seed(
     ctx: &super::StepDispatchContext,
     exit_code: i32,
     last_publish: &Mutex<HashMap<String, Instant>>,
+) -> Option<SeedHydrationReport> {
+    maybe_publish_cargo_target_seed_with_timeout(
+        cfg,
+        target_dir,
+        step,
+        ctx,
+        exit_code,
+        last_publish,
+        SeedPublishTimeouts {
+            timeout: SEED_PUBLISH_TIMEOUT,
+            cancel_grace: SEED_PUBLISH_CANCEL_GRACE,
+        },
+    )
+    .await
+}
+
+async fn maybe_publish_cargo_target_seed_with_timeout(
+    cfg: &CargoTargetSeedPublishConfig,
+    target_dir: &Path,
+    step: &sumex_core::StepSpec,
+    ctx: &super::StepDispatchContext,
+    exit_code: i32,
+    last_publish: &Mutex<HashMap<String, Instant>>,
+    timeouts: SeedPublishTimeouts,
 ) -> Option<SeedHydrationReport> {
     if !should_hydrate_cargo_target_seed(step, ctx, exit_code) {
         return None;
@@ -946,7 +1029,7 @@ pub(super) async fn maybe_publish_cargo_target_seed(
         }
         guard.insert(rate_key.clone(), claimed_at);
     }
-    let Ok(_publish_permit) = std::sync::Arc::clone(&SEED_PUBLISH_SEM).try_acquire_owned() else {
+    let Ok(publish_permit) = std::sync::Arc::clone(&SEED_PUBLISH_SEM).try_acquire_owned() else {
         let mut guard = last_publish
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -962,21 +1045,22 @@ pub(super) async fn maybe_publish_cargo_target_seed(
     let seed_root = cfg.seed_root.clone();
     let fp = cfg.toolchain_fingerprint.clone();
     let min_interval = cfg.min_interval;
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let cancel_bg = std::sync::Arc::clone(&cancel);
     let t0 = Instant::now();
-    let res = tokio::time::timeout(
-        SEED_PUBLISH_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            publish_cargo_target_seed_with_options(
-                &src,
-                &seed_root,
-                &repo_id,
-                &fp,
-                min_interval,
-                MIN_SEED_PUBLISH_FREE_BYTES,
-            )
-        }),
-    )
-    .await;
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let _permit = publish_permit;
+        publish_cargo_target_seed_with_options_and_cancel(
+            &src,
+            &seed_root,
+            &repo_id,
+            &fp,
+            min_interval,
+            MIN_SEED_PUBLISH_FREE_BYTES,
+            Some(cancel_bg.as_ref()),
+        )
+    });
+    let res = tokio::time::timeout(timeouts.timeout, &mut handle).await;
     let duration_ms = t0.elapsed().as_millis() as u64;
     let clear_claim = |map: &Mutex<HashMap<String, Instant>>| {
         let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1016,9 +1100,11 @@ pub(super) async fn maybe_publish_cargo_target_seed(
             })
         }
         Err(_) => {
+            cancel.store(true, Ordering::Release);
+            let _ = tokio::time::timeout(timeouts.cancel_grace, &mut handle).await;
             clear_claim(last_publish);
             warn!(
-                timeout_secs = SEED_PUBLISH_TIMEOUT.as_secs(),
+                timeout_secs = timeouts.timeout.as_secs(),
                 "automatic post-merge Cargo target seed hydration timed out; step result preserved"
             );
             Some(SeedHydrationReport {
@@ -1064,6 +1150,26 @@ pub fn publish_cargo_target_seed_with_options(
     toolchain_fingerprint: &str,
     min_interval: std::time::Duration,
     min_free_bytes: u64,
+) -> std::io::Result<Option<PathBuf>> {
+    publish_cargo_target_seed_with_options_and_cancel(
+        src_target_dir,
+        seed_root,
+        repo_id,
+        toolchain_fingerprint,
+        min_interval,
+        min_free_bytes,
+        None,
+    )
+}
+
+pub(super) fn publish_cargo_target_seed_with_options_and_cancel(
+    src_target_dir: &Path,
+    seed_root: &Path,
+    repo_id: &str,
+    toolchain_fingerprint: &str,
+    min_interval: std::time::Duration,
+    min_free_bytes: u64,
+    cancel: Option<&AtomicBool>,
 ) -> std::io::Result<Option<PathBuf>> {
     if repo_id.trim().is_empty() {
         return Err(std::io::Error::new(
@@ -1122,7 +1228,7 @@ pub fn publish_cargo_target_seed_with_options(
         let staging_dir = tempfile::Builder::new()
             .prefix(".staging-")
             .tempdir_in(&gens_dir)?;
-        copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0)?;
+        copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0, cancel)?;
 
         let gen_name = next_seed_generation_name(toolchain_fingerprint);
         let gen_dir = gens_dir.join(&gen_name);
@@ -1181,7 +1287,7 @@ pub fn publish_cargo_target_seed_with_options(
         let staging_dir = tempfile::Builder::new()
             .prefix(".staging-")
             .tempdir_in(&repo_dir)?;
-        copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0)?;
+        copy_seed_tree(&canon_src, &canon_src, staging_dir.path(), 0, cancel)?;
 
         let final_dir = repo_dir.join(toolchain_fingerprint);
         let backup_dir = repo_dir.join(format!(
@@ -1758,20 +1864,21 @@ mod tests {
 
             // copy_seed_tree rejects symlink, regular file, and ENOTDIR parent destinations.
             assert_eq!(
-                copy_seed_tree(&published, &published, &slot_link, 0)
+                copy_seed_tree(&published, &published, &slot_link, 0, None)
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::InvalidInput
             );
             assert!(!outside_dir.join("debug").exists());
             assert_eq!(
-                copy_seed_tree(&published, &published, &outside_file, 0)
+                copy_seed_tree(&published, &published, &outside_file, 0, None)
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::InvalidInput
             );
             assert!(
-                copy_seed_tree(&published, &published, &outside_file.join("child"), 0).is_err()
+                copy_seed_tree(&published, &published, &outside_file.join("child"), 0, None)
+                    .is_err()
             );
 
             // Real directory at .overlay passes validation in Auto mode (unlike regular file or symlink).
@@ -1885,9 +1992,17 @@ mod tests {
         let worker_target = tmp.path().join("worker-target");
         std::fs::create_dir_all(src_target.join("debug/deps")).unwrap();
         std::fs::create_dir_all(src_target.join("debug/incremental/x")).unwrap();
+        std::fs::create_dir_all(src_target.join("mutants.out")).unwrap();
+        std::fs::create_dir_all(src_target.join("mutants.out.old")).unwrap();
+        std::fs::create_dir_all(src_target.join("doc")).unwrap();
+        std::fs::create_dir_all(src_target.join("tmp")).unwrap();
         std::fs::write(src_target.join("debug/deps/libh.rlib"), b"hydrated-bytes").unwrap();
         std::fs::write(src_target.join("debug/incremental/x/skip"), b"nope").unwrap();
         std::fs::write(src_target.join("debug/.cargo-lock"), b"").unwrap();
+        std::fs::write(src_target.join("mutants.out/x"), b"skip").unwrap();
+        std::fs::write(src_target.join("mutants.out.old/x"), b"skip").unwrap();
+        std::fs::write(src_target.join("doc/x"), b"skip").unwrap();
+        std::fs::write(src_target.join("tmp/x"), b"skip").unwrap();
         std::fs::write(src_target.join(SEEDED_MARKER_FILENAME), b"skip").unwrap();
 
         let rustc_text = "rustc 1.98.0-hydrate\nhost: x86_64-unknown-linux-gnu\n";
@@ -1945,6 +2060,10 @@ mod tests {
             assert!(expected_path.join("debug/deps/libh.rlib").exists());
             assert!(!expected_path.join("debug/incremental").exists());
             assert!(!expected_path.join("debug/.cargo-lock").exists());
+            assert!(!expected_path.join("mutants.out").exists());
+            assert!(!expected_path.join("mutants.out.old").exists());
+            assert!(!expected_path.join("doc").exists());
+            assert!(!expected_path.join("tmp").exists());
             assert!(!expected_path.join(SEEDED_MARKER_FILENAME).exists());
 
             // Atomic re-hydration replaces the read-only seed cleanly.
@@ -2069,7 +2188,7 @@ mod tests {
             SeedScanResult::Ready(2)
         );
         let deep_ok_dst = tmp.path().join("deep-ok-dst");
-        copy_seed_tree(&deep_ok, &deep_ok, &deep_ok_dst, 0).unwrap();
+        copy_seed_tree(&deep_ok, &deep_ok, &deep_ok_dst, 0, None).unwrap();
 
         let deep_bad = cur.join("l64");
         std::fs::create_dir_all(&deep_bad).unwrap();
@@ -2081,7 +2200,7 @@ mod tests {
         );
         let deep_bad_dst = tmp.path().join("deep-bad-dst");
         assert_eq!(
-            copy_seed_tree(&deep_ok, &deep_ok, &deep_bad_dst, 0)
+            copy_seed_tree(&deep_ok, &deep_ok, &deep_bad_dst, 0, None)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::InvalidData
@@ -2832,6 +2951,87 @@ mod tests {
             std::fs::read(tmp.path().join("reflinked.bin"))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn issue_302_has_cargo_target_artifacts_rejects_metadata_only_and_accepts_codegen() {
+        assert_eq!(SEED_PUBLISH_TIMEOUT, std::time::Duration::from_secs(180));
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Hidden/.rmeta/.d only trees must NOT trigger seed publishing.
+        let meta_dir = tmp.path().join("meta-only");
+        std::fs::create_dir_all(meta_dir.join("debug/deps")).unwrap();
+        std::fs::write(meta_dir.join("debug/.cargo-lock"), b"").unwrap();
+        assert!(!has_cargo_target_artifacts(&meta_dir));
+        std::fs::write(meta_dir.join("debug/foo.rmeta"), b"m").unwrap();
+        assert!(!has_cargo_target_artifacts(&meta_dir));
+        std::fs::write(meta_dir.join("debug/foo.d"), b"d").unwrap();
+        assert!(!has_cargo_target_artifacts(&meta_dir));
+        std::fs::write(meta_dir.join("debug/deps/liba.rmeta"), b"m").unwrap();
+        std::fs::write(meta_dir.join("debug/deps/liba.d"), b"d").unwrap();
+        std::fs::write(meta_dir.join("debug/deps/.hidden.rlib"), b"h").unwrap();
+        assert!(!has_cargo_target_artifacts(&meta_dir));
+
+        // Compiled dep extensions must all be recognized.
+        for ext in ["rlib", "a", "so", "dylib", "dll", "exe"] {
+            let ext_dir = tmp.path().join(format!("ext-{ext}"));
+            std::fs::create_dir_all(ext_dir.join("debug/deps")).unwrap();
+            std::fs::write(ext_dir.join(format!("debug/deps/liba.{ext}")), b"x").unwrap();
+            assert!(
+                has_cargo_target_artifacts(&ext_dir),
+                "expected codegen detection for .{ext}"
+            );
+        }
+
+        // llvm-cov-target/debug/deps/*.rlib must be recognized, while debug/debug/deps/*.rlib must not.
+        let cov_nested = tmp.path().join("cov-nested");
+        std::fs::create_dir_all(cov_nested.join("llvm-cov-target/debug/deps")).unwrap();
+        std::fs::write(
+            cov_nested.join("llvm-cov-target/debug/deps/libcov.rlib"),
+            b"c",
+        )
+        .unwrap();
+        assert!(has_cargo_target_artifacts(&cov_nested));
+
+        let dbg_nested = tmp.path().join("dbg-nested");
+        std::fs::create_dir_all(dbg_nested.join("debug/debug/deps")).unwrap();
+        std::fs::write(dbg_nested.join("debug/debug/deps/libwrong.rlib"), b"w").unwrap();
+        assert!(!has_cargo_target_artifacts(&dbg_nested));
+    }
+
+    #[tokio::test]
+    async fn issue_302_cancel_aborts_seed_copy_and_publish_cleanly() {
+        let _seed_publish_guard = SEED_PUBLISH_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("debug/deps")).unwrap();
+        std::fs::write(src.join("debug/deps/libx.rlib"), b"x").unwrap();
+        let seed_root = tmp.path().join("seed-root");
+
+        let cancelled = AtomicBool::new(true);
+        let err = copy_seed_tree(&src, &src, &dst, 0, Some(&cancelled)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(!dst.join("debug/deps/libx.rlib").exists());
+
+        let pub_err = publish_cargo_target_seed_with_options_and_cancel(
+            &src,
+            &seed_root,
+            "acme/cancel",
+            "rustc-0123456789abcdef",
+            std::time::Duration::ZERO,
+            0,
+            Some(&cancelled),
+        )
+        .unwrap_err();
+        assert_eq!(pub_err.kind(), std::io::ErrorKind::Interrupted);
+        let scope = derive_repo_scope_for_id("acme/cancel");
+        assert!(
+            !seed_root
+                .join(&scope)
+                .join("rustc-0123456789abcdef")
+                .exists()
         );
     }
 }

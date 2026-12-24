@@ -2985,6 +2985,46 @@ fn compute_allow_compiler_cache_write(
         && step.stage != sumex_core::Stage::Release
 }
 
+fn is_cargo_metadata_only_command(cmd: &[String]) -> bool {
+    fn basename(s: &str) -> &str {
+        s.rsplit('/').next().unwrap_or(s)
+    }
+    let mut iter = cmd.iter();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    let exe = if basename(first) == "env" {
+        iter.find(|s| !s.contains('='))
+    } else {
+        Some(first)
+    };
+    if exe.is_none_or(|s| basename(s) != "cargo") {
+        return false;
+    }
+    let subcmd = match iter.next() {
+        Some(s) if s.starts_with('+') => iter.next(),
+        other => other,
+    };
+    subcmd.is_some_and(|sub| {
+        matches!(
+            sub.as_str(),
+            "check" | "clippy" | "doc" | "fmt" | "metadata" | "deny" | "audit" | "tree"
+        )
+    })
+}
+
+fn is_cargo_metadata_only_step(step: &sumex_core::StepSpec) -> bool {
+    if !step.commands.is_empty() {
+        step.commands
+            .iter()
+            .all(|c| is_cargo_metadata_only_command(c))
+    } else if !step.command.is_empty() {
+        is_cargo_metadata_only_command(&step.command)
+    } else {
+        false
+    }
+}
+
 fn compute_hydrate_cargo_target_seed(
     allow_compiler_cache_write: bool,
     authoritative_trunk_push: bool,
@@ -3002,6 +3042,7 @@ fn compute_hydrate_cargo_target_seed(
         && !run_stages.contains(&sumex_core::Stage::Release)
         && step.stage != sumex_core::Stage::Release
         && step.isolation != sumex_core::IsolationTier::EphemeralVm
+        && !is_cargo_metadata_only_step(step)
 }
 
 fn record_step_cache_telemetry(
@@ -3277,10 +3318,10 @@ mod merge_queue_runner_tests {
     #[test]
     fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
         let mut step = sumex_core::StepSpec {
-            id: "check".into(),
+            id: "test-unit".into(),
             name: None,
             stage: sumex_core::Stage::PrePr,
-            command: vec!["cargo".into(), "check".into()],
+            command: vec!["cargo".into(), "test".into()],
             commands: vec![],
             workdir: ".".into(),
             depends_on: vec![],
@@ -3571,6 +3612,96 @@ mod merge_queue_runner_tests {
             true,
             &[sumex_core::Stage::PostMerge],
             &pages_step
+        ));
+    }
+
+    #[test]
+    fn issue_302_compute_hydrate_skips_cargo_metadata_only_steps() {
+        let mk = |command: Vec<&str>, commands: Vec<Vec<&str>>| sumex_core::StepSpec {
+            id: "s".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: command.into_iter().map(String::from).collect(),
+            commands: commands
+                .into_iter()
+                .map(|c| c.into_iter().map(String::from).collect())
+                .collect(),
+            env: Default::default(),
+            workdir: ".".into(),
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            depends_on: vec![],
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: Default::default(),
+            distiller: sumex_core::DistillerKind::Generic,
+            resources: sumex_core::ResourceLimits::default(),
+            isolation: sumex_core::IsolationTier::Auto,
+            env_allowlist: vec![],
+            concurrency_group: None,
+            services: vec![],
+        };
+        let stages = [sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge];
+        for cmd in [
+            vec!["cargo", "check"],
+            vec!["cargo", "clippy"],
+            vec!["cargo", "+nightly", "check"],
+            vec!["env", "RUSTDOCFLAGS=-D warnings", "cargo", "doc"],
+            vec!["/usr/bin/cargo", "fmt", "--check"],
+            vec!["cargo", "metadata"],
+            vec!["cargo", "deny", "check"],
+            vec!["cargo", "audit"],
+            vec!["cargo", "tree"],
+        ] {
+            assert!(
+                !compute_hydrate_cargo_target_seed(
+                    true,
+                    true,
+                    true,
+                    true,
+                    &stages,
+                    &mk(cmd.clone(), vec![]),
+                ),
+                "metadata-only command must not hydrate seed: {cmd:?}"
+            );
+        }
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
+            true,
+            &stages,
+            &mk(
+                vec![],
+                vec![vec!["cargo", "check"], vec!["cargo", "clippy"]]
+            ),
+        ));
+        for cmd in [
+            vec!["cargo", "test"],
+            vec!["cargo", "build"],
+            vec!["true"],
+            vec![],
+        ] {
+            assert!(
+                compute_hydrate_cargo_target_seed(
+                    true,
+                    true,
+                    true,
+                    true,
+                    &stages,
+                    &mk(cmd.clone(), vec![]),
+                ),
+                "codegen or non-cargo command must be eligible for seed hydration: {cmd:?}"
+            );
+        }
+        assert!(compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
+            true,
+            &stages,
+            &mk(vec![], vec![vec!["cargo", "check"], vec!["cargo", "test"]]),
         ));
     }
 }
