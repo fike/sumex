@@ -205,3 +205,111 @@ Each step executes inside an environment cleared to minimal system defaults (`PA
 | `UV_CACHE_DIR` | `uv-cache` | Python `uv` cache |
 | `PIP_CACHE_DIR` | `pip-cache` | Python `pip` cache |
 | `PLAYWRIGHT_BROWSERS_PATH` | `playwright-browsers` | Playwright browser binaries cache |
+
+## Rust Mutation Testing (`sumex-mutants-diff` / `sumex-mutants`), Coverage & Pool A/B Sizing
+
+Worker images `sumex-worker:*-rust` and `sumex-worker:*-polyglot` ship two versioned built-in helpers—`/usr/local/bin/sumex-mutants` and `/usr/local/bin/sumex-mutants-diff` (`0.3.0`)—alongside `cargo-nextest` (`0.9.154`), `sccache` (`0.23.0`), `lld`, and `cargo-mutants` (`27.1.0` on `linux/amd64`; on `arm64`, install `cargo-mutants` in a derived image or custom layer). Rust repositories can call them directly in `.sumex/pipeline.ts` with zero repo-local wrapper scripts.
+
+### Built-In Helper Defaults & Key Flags
+
+| Flag / Env | Default | Behavior |
+| :--- | :--- | :--- |
+| `--test-tool <auto\|cargo\|nextest>` (`SUMEX_MUTANTS_TEST_TOOL`) | `auto` | Prefers `cargo-nextest` fail-fast execution when installed, falling back to `cargo` |
+| `--sharding <round-robin\|slice>` (`SUMEX_MUTANTS_SHARDING`) | `round-robin` | Applied automatically whenever `--shard K/N` is passed to balance heavy/light crates evenly |
+| `--min-mutants-per-shard <N>` (`SUMEX_MUTANTS_MIN_PER_SHARD`) | `8` | Runs `--list` before compiling any unmutated baseline: exits `0` on `0` matched mutants and collapses small diffs into fewer active shards (skipping excess shards with exit `0`) |
+| `--baseline <run\|skip>` | *(cargo-mutants default)* | Pass `skip` in CI when `test-unit` already ran in an upstream `depends_on` wave |
+| `--build-timeout <SECS>` | *(unset)* | Bounds per-mutant compile time (recommended: `600`) |
+| `-j, --jobs <N>` (`SUMEX_MUTANTS_JOBS`) | `4` (`sumex-mutants-diff`) | Automatically clamped to `1` whenever `CARGO_TARGET_DIR` is set to avoid Cargo target lock contention; budgets `CARGO_BUILD_JOBS = cpus / jobs` when `jobs > 1` |
+| `--diff-file <PATH>` (`SUMEX_DIFF_FILE`) / `--allow-no-git` | `SUMEX_DIFF_FILE` / off | Executes `--in-diff` against materialized `VirtualWorkspace` diffs without requiring `.git` |
+| `--version` | — | Prints `sumex-mutants 0.3.0` or `sumex-mutants-diff 0.3.0` and exits `0` |
+
+Both helpers also export `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0` and enable `clang` + `ld.lld` linking on Linux when `RUSTFLAGS` is unset.
+
+### Pool A vs. Pool B Timeout & Concurrency Sizing
+
+Always size `resources.timeout_ms` for cold 4-vCPU **Pool B** Kata microVMs—not only warm 8-vCPU **Pool A** workers—so `HIGH`-risk PR diffs never fail with `Timeout expired` at `240s`:
+
+| Workload | Typical Pool A (8 vCPU warm) | Pool A + B Safe `timeout_ms` | Recommended `concurrency_group` |
+| :--- | :---: | :---: | :--- |
+| `cargo check` / `clippy` | `10–30s` | `300000` (`5m`) | — |
+| `cargo test` (`--lib`/`--bins`/`--test`) | `20–90s` | `600000` (`10m`) | — |
+| `cargo llvm-cov` | `60–180s` | `600000` (`10m`) | `"coverage"` (`concurrency_limits.coverage = 1`) |
+| `sumex-mutants-diff` (`pre_pr` shard) | `60–600s` | `1200000–1800000` (`20–30m`) | `"mutation"` (`concurrency_limits.mutation = 2–3`) |
+| `sumex-mutants` (`post_merge` full crate) | `180–1200s` | `1800000` (`30m`) | `"mutation"` (`concurrency_limits.mutation = 2–3`) |
+
+### Copy-Pasteable Rust Pipeline Pattern (`pre_pr` + `post_merge` + Coverage)
+
+```ts
+import { definePipeline, step } from "@sumex/sdk";
+
+export default definePipeline({
+  name: "rust-ci",
+  concurrency_limits: { mutation: 3, coverage: 1 },
+  steps: [
+    step("check", {
+      command: ["cargo", "check", "--workspace", "--message-format=json"],
+      inputs: ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/*.rs"],
+      env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0" },
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+    }),
+    step("test-unit", {
+      depends_on: ["check"],
+      command: ["cargo", "test", "--workspace", "--lib", "--bins"],
+      inputs: ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/*.rs"],
+      env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_TEST_DEBUG: "0" },
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
+    }),
+    step("test-coverage", {
+      depends_on: ["check"],
+      concurrency_group: "coverage",
+      command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
+      inputs: ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/*.rs"],
+      env: { CARGO_PROFILE_TEST_DEBUG: "0" },
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      distiller: "cargo",
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
+    }),
+    step("test-mutation-diff-0", {
+      depends_on: ["test-unit"],
+      concurrency_group: "mutation",
+      command: [
+        "sumex-mutants-diff",
+        "--allow-no-git",
+        "--shard", "0/3",
+        "-j", "1",
+        "--timeout", "120",
+        "--baseline", "skip",
+        "--build-timeout", "600",
+        "--min-mutants-per-shard", "8",
+        "--cargo-test-arg=--lib",
+        "--cargo-test-arg=--bins",
+      ],
+      inputs: ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/*.rs"],
+      env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
+    }),
+    step("test-mutation-full", {
+      stage: "post_merge",
+      isolation: "warm",
+      cache_policy: "disabled",
+      concurrency_group: "mutation",
+      command: [
+        "sumex-mutants",
+        "-p", "my-core",
+        "--no-shuffle",
+        "-j", "1",
+        "--timeout", "60",
+        "--baseline", "skip",
+        "--build-timeout", "600",
+      ],
+      inputs: ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "crates/my-core/**/*.rs"],
+      env_allowlist: ["CARGO_TARGET_DIR"],
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
+    }),
+  ],
+});
+```

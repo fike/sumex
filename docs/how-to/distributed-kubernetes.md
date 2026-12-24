@@ -9,7 +9,7 @@ Scale Sumex beyond a single host using hardened container images, Docker Compose
 
 ## 1. Docker Compose (Single-Node & Distributed Profile)
 
-Both [Dockerfile.server](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.server) and [Dockerfile.worker](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.worker) build multi-stage images running as non-root UID `10001`. The worker `runtime-rust` target additionally installs `lld` alongside `clang`, a SHA-256 pinned `cargo-nextest` (`0.9.154`) binary, and a default `.cargo/config.toml` enabling `lld` linking for faster mutation testing via `./deploy/scripts/run-mutants.sh`. Copy `deploy/.env.example` to customize optional overrides such as `SUMEX_AUTH_TOKEN`, `SUMEX_GITHUB_REPOS`, or `SUMEX_RUNNER`.
+Both [Dockerfile.server](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.server) and [Dockerfile.worker](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.worker) build multi-stage images running as non-root UID `10001`. The worker `runtime-rust` target additionally installs `lld` alongside `clang`, SHA-256 pinned `cargo-nextest` (`0.9.154`), `sccache` (`0.23.0`), and `cargo-mutants` (`27.1.0` on `linux/amd64`), built-in `/usr/local/bin/sumex-mutants` and `/usr/local/bin/sumex-mutants-diff` helpers (`0.3.0`), and a default `.cargo/config.toml` enabling `lld` linking (see [Rust Mutation Testing, Coverage & Pool A/B Sizing](../reference/pipeline-sdk.md#rust-mutation-testing-sumex-mutants-diff--sumex-mutants-coverage--pool-ab-sizing)). Copy `deploy/.env.example` to customize optional overrides such as `SUMEX_AUTH_TOKEN`, `SUMEX_GITHUB_REPOS`, or `SUMEX_RUNNER`.
 
 Start the standalone control plane (`:8080` HTTP/MCP, `:50051` gRPC):
 

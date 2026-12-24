@@ -29,7 +29,7 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
    cargo llvm-cov --workspace --summary-only --fail-under-lines 80
    cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30
    cargo mutants -p sumex-core --no-shuffle -j 4 --timeout 30
-   ./deploy/scripts/run-mutants-diff.sh
+   ./deploy/scripts/run-mutants-diff.sh   # packaged as `sumex-mutants-diff` in worker images (`sumex-mutants` for full-crate sweeps)
    ```
 
 3. **AppSec, Secrets & Supply-Chain License Hygiene:**
