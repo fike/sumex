@@ -1568,6 +1568,12 @@ impl GitHubPoller {
                 let redacted_err = self.sanitize_error(&format!("{e:#}"), active_token.as_deref());
                 let attempts = self.record_ref_failure(fail_key, &redacted_err).await;
                 if attempts >= self.max_pr_failure_attempts {
+                    insert_cursor_branch_head(
+                        &mut self.cursors.write().await.branch_heads,
+                        repo.to_string(),
+                        sha.clone(),
+                    );
+                    self.persist_cursors().await;
                     if let Some(etag) = response_etag {
                         self.etags.write().await.insert(etag_key, etag);
                     }

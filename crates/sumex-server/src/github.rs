@@ -15996,4 +15996,491 @@ export default definePipeline({
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_296_compute_branch_push_diff_bounds_stale_and_non_ancestor_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "t@example.com"]);
+        let commit_file = |name: &str, content: &str, msg: &str| -> String {
+            std::fs::write(repo_dir.join(name), content).unwrap();
+            git(&["add", name]);
+            git(&["commit", "-q", "-m", msg]);
+            git(&["rev-parse", "HEAD"])
+        };
+
+        let root_sha = commit_file("root.txt", "root\n", "root");
+        let prev_sha = commit_file("prev.txt", "prev\n", "prev");
+        let mut shas = Vec::new();
+        for idx in 1..=6 {
+            shas.push(commit_file(
+                &format!("c{idx}.txt"),
+                &format!("commit {idx}\n"),
+                &format!("c{idx}"),
+            ));
+        }
+        // Create a diverged side branch commit for the force-push / non-ancestor case.
+        git(&["checkout", "-q", "-b", "side", &prev_sha]);
+        let side_sha = commit_file("side.txt", "side\n", "side");
+        git(&["checkout", "-q", "main"]);
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:1".into(),
+                git_clone_base_url: dir.path().to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // 2-commit push (<= MAX): diff includes both c1 and c2.
+        let diff_2 = poller
+            .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, &shas[1], None)
+            .await;
+        assert!(
+            diff_2.contains("c1.txt"),
+            "diff_2 missing c1.txt:\n{diff_2}"
+        );
+        assert!(
+            diff_2.contains("c2.txt"),
+            "diff_2 missing c2.txt:\n{diff_2}"
+        );
+
+        // 5-commit push (exact MAX_BRANCH_PUSH_DIFF_COMMITS boundary): diff includes c1..c5.
+        let diff_5 = poller
+            .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, &shas[4], None)
+            .await;
+        assert!(
+            diff_5.contains("c1.txt"),
+            "diff_5 missing c1.txt:\n{diff_5}"
+        );
+        assert!(
+            diff_5.contains("c5.txt"),
+            "diff_5 missing c5.txt:\n{diff_5}"
+        );
+
+        // 6-commit push (MAX_BRANCH_PUSH_DIFF_COMMITS + 1): bounded to head^1..head (c6 only).
+        let diff_6 = poller
+            .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, &shas[5], None)
+            .await;
+        assert!(
+            diff_6.contains("c6.txt"),
+            "diff_6 missing c6.txt:\n{diff_6}"
+        );
+        assert!(
+            !diff_6.contains("c1.txt"),
+            "diff_6 must bound to head^1..head and exclude c1.txt:\n{diff_6}"
+        );
+
+        // Non-ancestor / force-push: bounded to head^1..head (c6 only, excludes side.txt).
+        let diff_force = poller
+            .compute_branch_push_diff("acme/demo", "main", &repo_dir, &side_sha, &shas[5], None)
+            .await;
+        assert!(
+            diff_force.contains("c6.txt"),
+            "diff_force missing c6.txt:\n{diff_force}"
+        );
+        assert!(
+            !diff_force.contains("side.txt"),
+            "diff_force must exclude side.txt:\n{diff_force}"
+        );
+
+        // Missing/GC'd prev SHA falls back to head^1..head (c6 only, excludes c1.txt).
+        let missing_sha = "0".repeat(40);
+        let diff_missing = poller
+            .compute_branch_push_diff("acme/demo", "main", &repo_dir, &missing_sha, &shas[5], None)
+            .await;
+        assert!(
+            diff_missing.contains("c6.txt"),
+            "diff_missing missing c6.txt:\n{diff_missing}"
+        );
+        assert!(
+            !diff_missing.contains("c1.txt"),
+            "diff_missing must bound to head^1..head and exclude c1.txt:\n{diff_missing}"
+        );
+
+        // Root commit fallback with missing prev SHA returns empty diff.
+        assert_eq!(
+            poller
+                .compute_branch_push_diff(
+                    "acme/demo",
+                    "main",
+                    &repo_dir,
+                    &missing_sha,
+                    &root_sha,
+                    None
+                )
+                .await,
+            ""
+        );
+
+        // Unsafe revisions return empty diff.
+        assert_eq!(
+            poller
+                .compute_branch_push_diff("acme/demo", "main", &repo_dir, "-evil", &shas[5], None)
+                .await,
+            ""
+        );
+        assert_eq!(
+            poller
+                .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, "-evil", None)
+                .await,
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_296_poll_default_branch_advances_and_persists_cursor_on_exhaustion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use sumex_runner::{RunnerError, SandboxRunner, StepExecutionOutput};
+
+        struct ToggleRunner {
+            mode: std::sync::Mutex<Result<(), String>>,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SandboxRunner for ToggleRunner {
+            fn backend_name(&self) -> &'static str {
+                "toggle_mock"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.mode.lock().unwrap().clone() {
+                    Ok(()) => Ok(StepExecutionOutput {
+                        exit_code: 0,
+                        stdout: b"ok".to_vec(),
+                        stderr: vec![],
+                        duration_ms: 1,
+                        vm_boot_ms: 0,
+                        runner_backend: "toggle_mock".into(),
+                        worker_id: None,
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: None,
+                        compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: None,
+                        seed_hydration_ms: 0,
+                    }),
+                    Err(msg) => Err(RunnerError::Remote(msg)),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join(".sumex")).unwrap();
+        std::fs::write(
+            src.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "cursor-exhaustion",
+  steps: [step("pm", { stage: "post_merge", cache_policy: "disabled", command: ["true"] })]
+});"#,
+        )
+        .unwrap();
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&src, &["init", "-b", "main"]);
+        git(&src, &["config", "user.name", "Test"]);
+        git(&src, &["config", "user.email", "t@example.com"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-m", "c1"]);
+        let sha1 = git(&src, &["rev-parse", "HEAD"]);
+        std::fs::write(src.join("f.txt"), "v2\n").unwrap();
+        git(&src, &["add", "f.txt"]);
+        git(&src, &["commit", "-m", "c2"]);
+        let sha2 = git(&src, &["rev-parse", "HEAD"]);
+        std::fs::write(src.join("f.txt"), "v3\n").unwrap();
+        git(&src, &["add", "f.txt"]);
+        git(&src, &["commit", "-m", "c3"]);
+        let sha3 = git(&src, &["rev-parse", "HEAD"]);
+        let bare = dir.path().join("acme/demo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let branch_sha = Arc::new(std::sync::Mutex::new(sha1.clone()));
+        let b_sha = branch_sha.clone();
+        let app = axum::Router::new()
+            .route(
+                "/repos/acme/demo/branches/main",
+                axum::routing::get(move || {
+                    let s = b_sha.lock().unwrap().clone();
+                    async move {
+                        (
+                            [(axum::http::header::ETAG, format!("\"etag-{s}\""))],
+                            axum::Json(serde_json::json!({ "commit": { "sha": s } })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/statuses/{sha}",
+                axum::routing::post(|| async {
+                    (StatusCode::CREATED, axum::Json(serde_json::json!({})))
+                }),
+            )
+            .route(
+                "/repos/acme/demo/check-runs",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({
+                            "id": 202,
+                            "html_url": "https://example.invalid/checks/202"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/demo/check-runs/{id}",
+                axum::routing::patch(|| async {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "id": 202,
+                            "html_url": "https://example.invalid/checks/202"
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_path = dir.path().join("poller_state.json");
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let make_poller = |runner: Arc<ToggleRunner>| -> GitHubPoller {
+            let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+            let engine = Arc::new(SumexEngine::new(
+                cas.clone(),
+                runner,
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            ));
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: vec!["acme/demo".into()],
+                    token: None,
+                    app_auth: None,
+                    poll_interval_secs: 60,
+                    api_base_url: format!("http://{addr}"),
+                    git_clone_base_url: dir.path().to_string_lossy().to_string(),
+                    mirrors_dir: dir.path().join("mirrors"),
+                    state_path: Some(state_path.clone()),
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                engine,
+            )
+        };
+        let read_persisted_head = || -> Option<String> {
+            let raw = std::fs::read_to_string(&state_path).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            v.pointer("/branch_heads/acme~1demo")
+                .and_then(|s| s.as_str())
+                .map(String::from)
+        };
+
+        let runner1 = Arc::new(ToggleRunner {
+            mode: std::sync::Mutex::new(Err("transient failure".into())),
+            calls: AtomicUsize::new(0),
+        });
+        let poller1 = make_poller(runner1.clone());
+        poller1
+            .default_branches
+            .write()
+            .await
+            .insert("acme/demo".into(), ("main".into(), unix_now_ms()));
+        let key1 = ("acme/demo".to_string(), format!("branch:{sha1}"));
+
+        // Attempts 1 and 2 must NOT advance branch_heads yet.
+        poller1
+            .poll_default_branch("acme/demo", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            poller1.cursors.read().await.branch_heads.get("acme/demo"),
+            None
+        );
+        assert_eq!(read_persisted_head(), None);
+
+        poller1
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&key1)
+            .unwrap()
+            .next_retry_ms = 0;
+        poller1
+            .poll_default_branch("acme/demo", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            poller1.cursors.read().await.branch_heads.get("acme/demo"),
+            None
+        );
+
+        // Attempt 3 exhausts retries -> advances in memory AND persists to state_path.
+        poller1
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&key1)
+            .unwrap()
+            .next_retry_ms = 0;
+        poller1
+            .poll_default_branch("acme/demo", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            poller1
+                .cursors
+                .read()
+                .await
+                .branch_heads
+                .get("acme/demo")
+                .map(String::as_str),
+            Some(sha1.as_str())
+        );
+        assert_eq!(read_persisted_head().as_deref(), Some(sha1.as_str()));
+
+        // Simulate restart with fresh poller (empty ref_failures): exhausted sha1 must not re-run.
+        let runner2 = Arc::new(ToggleRunner {
+            mode: std::sync::Mutex::new(Err(
+                "pool_a worker 'w1': step 'test-mutation-diff' timed out after 1800000ms".into(),
+            )),
+            calls: AtomicUsize::new(0),
+        });
+        let poller2 = make_poller(runner2.clone());
+        poller2
+            .default_branches
+            .write()
+            .await
+            .insert("acme/demo".into(), ("main".into(), unix_now_ms()));
+        poller2
+            .poll_default_branch("acme/demo", None)
+            .await
+            .unwrap();
+        assert_eq!(runner2.calls.load(Ordering::SeqCst), 0);
+
+        // Non-retryable step timeout on sha2 exhausts on attempt 1 -> advances and persists.
+        *branch_sha.lock().unwrap() = sha2.clone();
+        poller2
+            .poll_default_branch("acme/demo", None)
+            .await
+            .unwrap();
+        assert_eq!(runner2.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            poller2
+                .cursors
+                .read()
+                .await
+                .branch_heads
+                .get("acme/demo")
+                .map(String::as_str),
+            Some(sha2.as_str())
+        );
+        assert_eq!(read_persisted_head().as_deref(), Some(sha2.as_str()));
+
+        // Restart again: sha2 is skipped, sha3 executes and advances cursor.
+        let runner3 = Arc::new(ToggleRunner {
+            mode: std::sync::Mutex::new(Ok(())),
+            calls: AtomicUsize::new(0),
+        });
+        let poller3 = make_poller(runner3.clone());
+        poller3
+            .default_branches
+            .write()
+            .await
+            .insert("acme/demo".into(), ("main".into(), unix_now_ms()));
+        poller3
+            .poll_default_branch("acme/demo", None)
+            .await
+            .unwrap();
+        assert_eq!(runner3.calls.load(Ordering::SeqCst), 0);
+
+        *branch_sha.lock().unwrap() = sha3.clone();
+        poller3
+            .poll_default_branch("acme/demo", None)
+            .await
+            .unwrap();
+        assert_eq!(runner3.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            poller3
+                .cursors
+                .read()
+                .await
+                .branch_heads
+                .get("acme/demo")
+                .map(String::as_str),
+            Some(sha3.as_str())
+        );
+        assert_eq!(read_persisted_head().as_deref(), Some(sha3.as_str()));
+
+        srv.abort();
+    }
 }
