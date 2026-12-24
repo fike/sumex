@@ -15770,28 +15770,28 @@ export default definePipeline({
         // 2. complete_res_check_run_with_posted_steps omits posted step annotations, keeps others.
         let posted: HashSet<String> = ["s1".to_string()].into_iter().collect();
         poller
-            .complete_res_check_run_with_posted_steps(
-                "acme/d1",
-                "Sumex CI (Checks API)",
-                "sha1",
-                None,
-                &res,
-                "md",
-                &posted,
-            )
+            .complete_res_check_run_with_posted_steps(checks::RunCheckCompletion {
+                repo: "acme/d1",
+                check_name: "Sumex CI (Checks API)",
+                sha: "sha1",
+                check_run_id: None,
+                res: &res,
+                evidence_md: "md",
+                posted_step_ids: &posted,
+            })
             .await
             .unwrap();
         let empty_posted = HashSet::new();
         poller
-            .complete_res_check_run_with_posted_steps(
-                "acme/d1",
-                "Sumex CI (All)",
-                "sha1",
-                None,
-                &res,
-                "md",
-                &empty_posted,
-            )
+            .complete_res_check_run_with_posted_steps(checks::RunCheckCompletion {
+                repo: "acme/d1",
+                check_name: "Sumex CI (All)",
+                sha: "sha1",
+                check_run_id: None,
+                res: &res,
+                evidence_md: "md",
+                posted_step_ids: &empty_posted,
+            })
             .await
             .unwrap();
         // 3. report_policy_check_with_review renders canonical labels + redacted contributors (and omits when empty).

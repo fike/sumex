@@ -2093,15 +2093,15 @@ impl GitHubPoller {
                 let posted_step_ids: std::collections::HashSet<String> =
                     step_checks_outcome.step_urls.keys().cloned().collect();
                 let check_res = self
-                    .complete_res_check_run_with_posted_steps(
+                    .complete_res_check_run_with_posted_steps(super::checks::RunCheckCompletion {
                         repo,
-                        "Sumex CI (Checks API)",
-                        &pr.head.sha,
+                        check_name: "Sumex CI (Checks API)",
+                        sha: &pr.head.sha,
                         check_run_id,
-                        &res,
-                        &evidence_md,
-                        &posted_step_ids,
-                    )
+                        res: &res,
+                        evidence_md: &evidence_md,
+                        posted_step_ids: &posted_step_ids,
+                    })
                     .await;
 
                 let status_res = self
@@ -2416,15 +2416,15 @@ impl GitHubPoller {
         let posted_step_ids: std::collections::HashSet<String> =
             step_checks_outcome.step_urls.keys().cloned().collect();
         let check_res = self
-            .complete_res_check_run_with_posted_steps(
+            .complete_res_check_run_with_posted_steps(super::checks::RunCheckCompletion {
                 repo,
-                "Sumex CI/CD (Checks API)",
+                check_name: "Sumex CI/CD (Checks API)",
                 sha,
                 check_run_id,
-                &res,
-                &evidence_md,
-                &posted_step_ids,
-            )
+                res: &res,
+                evidence_md: &evidence_md,
+                posted_step_ids: &posted_step_ids,
+            })
             .await;
         let check_url = check_res.as_ref().ok().and_then(|u| u.as_deref());
 
@@ -2607,15 +2607,15 @@ impl GitHubPoller {
         let posted_step_ids: std::collections::HashSet<String> =
             step_checks_outcome.step_urls.keys().cloned().collect();
         let check_res = self
-            .complete_res_check_run_with_posted_steps(
+            .complete_res_check_run_with_posted_steps(super::checks::RunCheckCompletion {
                 repo,
-                "Sumex Release (Checks API)",
+                check_name: "Sumex Release (Checks API)",
                 sha,
                 check_run_id,
-                &res,
-                &evidence_md,
-                &posted_step_ids,
-            )
+                res: &res,
+                evidence_md: &evidence_md,
+                posted_step_ids: &posted_step_ids,
+            })
             .await;
         let check_url = check_res.as_ref().ok().and_then(|u| u.as_deref());
 

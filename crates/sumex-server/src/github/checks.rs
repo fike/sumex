@@ -335,6 +335,16 @@ pub(super) struct CompleteCheckRunParams<'a> {
     pub(super) output: serde_json::Value,
 }
 
+pub(super) struct RunCheckCompletion<'a> {
+    pub(super) repo: &'a str,
+    pub(super) check_name: &'a str,
+    pub(super) sha: &'a str,
+    pub(super) check_run_id: Option<u64>,
+    pub(super) res: &'a crate::engine::RunResult,
+    pub(super) evidence_md: &'a str,
+    pub(super) posted_step_ids: &'a std::collections::HashSet<String>,
+}
+
 pub(super) struct CheckRunPatch<'a> {
     pub(super) check_id: u64,
     pub(super) check_name: &'a str,
@@ -2551,22 +2561,16 @@ impl GitHubPoller {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn complete_res_check_run_with_posted_steps(
         &self,
-        repo: &str,
-        check_name: &str,
-        sha: &str,
-        check_run_id: Option<u64>,
-        res: &crate::engine::RunResult,
-        evidence_md: &str,
-        posted_step_ids: &std::collections::HashSet<String>,
+        params: RunCheckCompletion<'_>,
     ) -> Result<Option<String>> {
-        let (conclusion, title, summary) = check_run_verdict_for_run(res);
-        let remaining_diags: Vec<_> = res
+        let (conclusion, title, summary) = check_run_verdict_for_run(params.res);
+        let remaining_diags: Vec<_> = params
+            .res
             .diagnostics
             .iter()
-            .filter(|r| !posted_step_ids.contains(&r.step_id))
+            .filter(|r| !params.posted_step_ids.contains(&r.step_id))
             .cloned()
             .collect();
         let annotations = build_check_run_annotations_with_redactor(&remaining_diags, &|s| {
@@ -2575,7 +2579,7 @@ impl GitHubPoller {
         let mut output = serde_json::json!({
             "title": truncate(&title, 255),
             "summary": truncate(&summary, 60000),
-            "text": super::sticky_comment::compact_markdown_for_limit(evidence_md, 60_000),
+            "text": super::sticky_comment::compact_markdown_for_limit(params.evidence_md, 60_000),
         });
         if !annotations.is_empty()
             && let Some(obj) = output.as_object_mut()
@@ -2585,12 +2589,12 @@ impl GitHubPoller {
                 serde_json::Value::Array(annotations),
             );
         }
-        let durl = self.details_url_for(Some(&res.run_id), None);
+        let durl = self.details_url_for(Some(&params.res.run_id), None);
         self.complete_check_run_inner(CompleteCheckRunParams {
-            repo,
-            check_name,
-            sha,
-            check_run_id,
+            repo: params.repo,
+            check_name: params.check_name,
+            sha: params.sha,
+            check_run_id: params.check_run_id,
             conclusion,
             details_url: durl.as_deref(),
             output,
