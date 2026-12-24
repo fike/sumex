@@ -16,7 +16,12 @@ const OVERLAY_SUBDIR: &str = ".overlay";
 const MAX_SEED_SYMLINK_DEPTH: usize = 64;
 const SEED_GENERATIONS_DIR: &str = ".generations";
 const RETAINED_SEED_GENERATIONS: usize = 3;
+const STALE_STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+const MIN_SEED_PUBLISH_FREE_BYTES: u64 = 512 * 1024 * 1024;
+const SEED_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 static SEED_GEN_SEQ: AtomicU64 = AtomicU64::new(0);
+static SEED_PUBLISH_SEM: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
 
 #[cfg(unix)]
 fn next_seed_generation_name(toolchain_fingerprint: &str) -> String {
@@ -174,6 +179,10 @@ fn should_skip_seed_entry(name: &std::ffi::OsStr) -> bool {
         || name == ".cargo-lock"
         || name == SEEDED_MARKER_FILENAME
         || name == OVERLAY_SUBDIR
+        || name == "mutants.out"
+        || name == "mutants.out.old"
+        || name == "doc"
+        || name == "tmp"
 }
 
 fn validate_seed_symlink_confined(root: &Path, link_path: &Path) -> std::io::Result<PathBuf> {
@@ -419,7 +428,21 @@ fn copy_seed_tree_confined(
             let mut opts = cap_std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             let mut dst_file = dst_cap_dir.open_with(&name, &opts)?;
-            std::io::copy(&mut src_file, &mut dst_file)?;
+            let reflinked = {
+                #[cfg(unix)]
+                {
+                    let dst_clone = dst_file.try_clone().ok();
+                    dst_clone
+                        .is_some_and(|d| super::try_reflink_files(&src_file, &d.into_std()).is_ok())
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+            if !reflinked {
+                std::io::copy(&mut src_file, &mut dst_file)?;
+            }
             ensure_cap_file_owner_writable(&dst_file)?;
         }
     }
@@ -467,16 +490,27 @@ fn evict_seed_overlay_with(
     mut unmount_fn: impl FnMut(&mut OverlayMount) -> bool,
 ) -> bool {
     let slot_key = normalize_slot_key(slot_dir);
-    let removed = {
-        let mut guard = active_overlays
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(&slot_key).or_else(|| guard.remove(slot_dir))
+    let mut guard = active_overlays
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = if guard.contains_key(&slot_key) {
+        Some(slot_key)
+    } else if guard.contains_key(slot_dir) {
+        Some(slot_dir.to_path_buf())
+    } else {
+        None
     };
-    match removed {
-        Some(mut mount) => unmount_fn(&mut mount),
+    let Some(key) = key else {
+        return true;
+    };
+    let unmounted = match guard.get_mut(&key) {
+        Some(mount) => unmount_fn(mount),
         None => true,
+    };
+    if unmounted {
+        guard.remove(&key);
     }
+    unmounted
 }
 
 pub(super) fn evict_seed_overlay_for_slot(
@@ -810,6 +844,56 @@ fn is_seed_publish_rate_limited(
     elapsed < min_interval
 }
 
+fn reap_stale_staging_dirs(gens_dir: &Path, max_age: std::time::Duration) {
+    let now = SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(gens_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".staging-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            #[cfg(unix)]
+            ensure_tree_owner_writable(&path);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn has_sufficient_seed_disk_space(seed_root: &Path, min_free_bytes: u64) -> bool {
+    if min_free_bytes == 0 {
+        return true;
+    }
+    super::fs_usage::filesystem_space_bytes(seed_root)
+        .is_none_or(|space| space.available_bytes >= min_free_bytes)
+}
+
+fn is_marker_file_fresh(marker_path: &Path, min_interval: std::time::Duration) -> bool {
+    if min_interval.is_zero() {
+        return false;
+    }
+    std::fs::symlink_metadata(marker_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|m| m.modified().ok())
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .is_some_and(|age| age < min_interval)
+}
+
 pub(super) async fn maybe_publish_cargo_target_seed(
     cfg: &CargoTargetSeedPublishConfig,
     target_dir: &Path,
@@ -829,41 +913,72 @@ pub(super) async fn maybe_publish_cargo_target_seed(
     }
     let repo_id = ctx.repo_id.trim().to_string();
     let rate_key = format!("{repo_id}::{}", cfg.toolchain_fingerprint);
-    if !cfg.min_interval.is_zero() {
-        let guard = last_publish
+    let claimed_at = Instant::now();
+    {
+        let mut guard = last_publish
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .get(&rate_key)
-            .is_some_and(|prev| is_seed_publish_rate_limited(prev.elapsed(), cfg.min_interval))
+        if !cfg.min_interval.is_zero()
+            && guard
+                .get(&rate_key)
+                .is_some_and(|prev| is_seed_publish_rate_limited(prev.elapsed(), cfg.min_interval))
         {
             return Some(SeedHydrationReport {
                 outcome: SeedHydrationOutcome::Skipped,
                 duration_ms: 0,
             });
         }
+        guard.insert(rate_key.clone(), claimed_at);
     }
+    let Ok(_publish_permit) = std::sync::Arc::clone(&SEED_PUBLISH_SEM).try_acquire_owned() else {
+        let mut guard = last_publish
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.get(&rate_key).copied() == Some(claimed_at) {
+            guard.remove(&rate_key);
+        }
+        return Some(SeedHydrationReport {
+            outcome: SeedHydrationOutcome::Skipped,
+            duration_ms: 0,
+        });
+    };
     let src = target_dir.to_path_buf();
     let seed_root = cfg.seed_root.clone();
     let fp = cfg.toolchain_fingerprint.clone();
+    let min_interval = cfg.min_interval;
     let t0 = Instant::now();
-    let res = tokio::task::spawn_blocking(move || {
-        publish_cargo_target_seed(&src, &seed_root, &repo_id, &fp)
-    })
+    let res = tokio::time::timeout(
+        SEED_PUBLISH_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            publish_cargo_target_seed_with_options(
+                &src,
+                &seed_root,
+                &repo_id,
+                &fp,
+                min_interval,
+                MIN_SEED_PUBLISH_FREE_BYTES,
+            )
+        }),
+    )
     .await;
     let duration_ms = t0.elapsed().as_millis() as u64;
-    match res {
-        Ok(Ok(_)) => {
-            let mut guard = last_publish
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.insert(rate_key, Instant::now());
-            Some(SeedHydrationReport {
-                outcome: SeedHydrationOutcome::Published,
-                duration_ms,
-            })
+    let clear_claim = |map: &Mutex<HashMap<String, Instant>>| {
+        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.get(&rate_key).copied() == Some(claimed_at) {
+            guard.remove(&rate_key);
         }
-        Ok(Err(err)) => {
+    };
+    match res {
+        Ok(Ok(Ok(Some(_)))) => Some(SeedHydrationReport {
+            outcome: SeedHydrationOutcome::Published,
+            duration_ms,
+        }),
+        Ok(Ok(Ok(None))) => Some(SeedHydrationReport {
+            outcome: SeedHydrationOutcome::Skipped,
+            duration_ms,
+        }),
+        Ok(Ok(Err(err))) => {
+            clear_claim(last_publish);
             warn!(
                 error = %err,
                 "automatic post-merge Cargo target seed hydration failed; step result preserved"
@@ -873,13 +988,25 @@ pub(super) async fn maybe_publish_cargo_target_seed(
                 duration_ms,
             })
         }
-        Err(err) => {
+        Ok(Err(err)) => {
+            clear_claim(last_publish);
             warn!(
                 error = %err,
                 "automatic post-merge Cargo target seed hydration task panicked; step result preserved"
             );
             Some(SeedHydrationReport {
                 outcome: SeedHydrationOutcome::Error,
+                duration_ms,
+            })
+        }
+        Err(_) => {
+            clear_claim(last_publish);
+            warn!(
+                timeout_secs = SEED_PUBLISH_TIMEOUT.as_secs(),
+                "automatic post-merge Cargo target seed hydration timed out; step result preserved"
+            );
+            Some(SeedHydrationReport {
+                outcome: SeedHydrationOutcome::Skipped,
                 duration_ms,
             })
         }
@@ -895,6 +1022,33 @@ pub fn publish_cargo_target_seed(
     repo_id: &str,
     toolchain_fingerprint: &str,
 ) -> std::io::Result<PathBuf> {
+    publish_cargo_target_seed_with_options(
+        src_target_dir,
+        seed_root,
+        repo_id,
+        toolchain_fingerprint,
+        std::time::Duration::ZERO,
+        0,
+    )?
+    .ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "seed publish skipped due to lock, interval, or disk space guard",
+        )
+    })
+}
+
+/// Variant of [`publish_cargo_target_seed`] that acquires a cross-process non-blocking lock,
+/// honors a shared `.last-publish-<fingerprint>` mtime interval, reaps stale `.staging-*` dirs,
+/// and enforces minimum free disk space before copying. Returns `Ok(None)` when skipped.
+pub fn publish_cargo_target_seed_with_options(
+    src_target_dir: &Path,
+    seed_root: &Path,
+    repo_id: &str,
+    toolchain_fingerprint: &str,
+    min_interval: std::time::Duration,
+    min_free_bytes: u64,
+) -> std::io::Result<Option<PathBuf>> {
     if repo_id.trim().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -920,10 +1074,35 @@ pub fn publish_cargo_target_seed(
     let repo_dir = seed_root.join(&repo_scope);
     std::fs::create_dir_all(&repo_dir)?;
 
+    if !has_sufficient_seed_disk_space(seed_root, min_free_bytes) {
+        return Ok(None);
+    }
+
     #[cfg(unix)]
     {
+        let lock_path = repo_dir.join(".publish.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+
+        let marker_path = repo_dir.join(format!(".last-publish-{toolchain_fingerprint}"));
+        if is_marker_file_fresh(&marker_path, min_interval) {
+            let _ = lock_file.unlock();
+            return Ok(None);
+        }
+
         let gens_dir = repo_dir.join(SEED_GENERATIONS_DIR);
         std::fs::create_dir_all(&gens_dir)?;
+        reap_stale_staging_dirs(&gens_dir, STALE_STAGING_MAX_AGE);
+
         let staging_dir = tempfile::Builder::new()
             .prefix(".staging-")
             .tempdir_in(&gens_dir)?;
@@ -934,6 +1113,7 @@ pub fn publish_cargo_target_seed(
         let staged_path = staging_dir.keep();
         if let Err(err) = std::fs::rename(&staged_path, &gen_dir) {
             let _ = std::fs::remove_dir_all(&staged_path);
+            let _ = lock_file.unlock();
             return Err(err);
         }
 
@@ -945,6 +1125,7 @@ pub fn publish_cargo_target_seed(
         if let Err(err) = std::os::unix::fs::symlink(&rel_target, &tmp_link) {
             ensure_tree_owner_writable(&gen_dir);
             let _ = std::fs::remove_dir_all(&gen_dir);
+            let _ = lock_file.unlock();
             return Err(err);
         }
 
@@ -969,11 +1150,14 @@ pub fn publish_cargo_target_seed(
             let _ = std::fs::remove_file(&tmp_link);
             ensure_tree_owner_writable(&gen_dir);
             let _ = std::fs::remove_dir_all(&gen_dir);
+            let _ = lock_file.unlock();
             return Err(err);
         }
 
+        let _ = std::fs::write(&marker_path, b"published\n");
         prune_old_seed_generations(&gens_dir, toolchain_fingerprint, &gen_name);
-        Ok(final_link)
+        let _ = lock_file.unlock();
+        Ok(Some(final_link))
     }
 
     #[cfg(not(unix))]
@@ -1004,7 +1188,7 @@ pub fn publish_cargo_target_seed(
         if had_existing {
             let _ = std::fs::remove_dir_all(&backup_dir);
         }
-        Ok(final_dir)
+        Ok(Some(final_dir))
     }
 }
 
@@ -2167,6 +2351,11 @@ mod tests {
         let m_fail = OverlayMount::copy_fallback(&src).unwrap();
         map.lock().unwrap().insert(slot_a.clone(), m_fail);
         assert!(!evict_seed_overlay_with(&map, &slot_a, |_| false));
+        assert!(
+            !map.lock().unwrap().is_empty(),
+            "failed unmount must retain overlay entry so it is not leaked"
+        );
+        assert!(evict_seed_overlay_with(&map, &slot_a, |m| m.unmount()));
         assert!(map.lock().unwrap().is_empty());
 
         // Runner trait default & Env*Runner overrides return true when no overlay is mounted.
@@ -2377,5 +2566,157 @@ mod tests {
             std::time::Duration::from_secs(61),
             std::time::Duration::from_secs(60)
         ));
+    }
+
+    #[test]
+    fn pr_r1_should_skip_seed_entry_and_publish_with_options_guards() {
+        for skip in ["mutants.out", "mutants.out.old", "doc", "tmp"] {
+            assert!(
+                should_skip_seed_entry(std::ffi::OsStr::new(skip)),
+                "expected skip for {skip}"
+            );
+        }
+        for keep in ["debug", "deps", "release", "llvm-cov-target"] {
+            assert!(
+                !should_skip_seed_entry(std::ffi::OsStr::new(keep)),
+                "expected keep for {keep}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-target");
+        let seed_root = tmp.path().join("seed-root");
+        std::fs::create_dir_all(src.join("debug")).unwrap();
+        std::fs::create_dir_all(src.join("mutants.out")).unwrap();
+        std::fs::create_dir_all(src.join("doc")).unwrap();
+        std::fs::create_dir_all(src.join("tmp")).unwrap();
+        std::fs::write(src.join("debug/ok.rlib"), b"ok").unwrap();
+        std::fs::write(src.join("mutants.out/skip.txt"), b"skip").unwrap();
+        std::fs::write(src.join("doc/skip.html"), b"skip").unwrap();
+        std::fs::write(src.join("tmp/skip.tmp"), b"skip").unwrap();
+        let fp = "rustc-0123456789abcdef";
+
+        // Input validation guards.
+        assert!(
+            publish_cargo_target_seed_with_options(
+                &src,
+                &seed_root,
+                "   ",
+                fp,
+                std::time::Duration::ZERO,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            publish_cargo_target_seed_with_options(
+                &src,
+                &seed_root,
+                "acme/app",
+                "../bad",
+                std::time::Duration::ZERO,
+                0
+            )
+            .is_err()
+        );
+        let file_src = tmp.path().join("not-a-dir");
+        std::fs::write(&file_src, b"x").unwrap();
+        assert!(
+            publish_cargo_target_seed_with_options(
+                &file_src,
+                &seed_root,
+                "acme/app",
+                fp,
+                std::time::Duration::ZERO,
+                0
+            )
+            .is_err()
+        );
+
+        // Low disk space guard skips publish cleanly (Ok(None)).
+        assert_eq!(
+            publish_cargo_target_seed_with_options(
+                &src,
+                &seed_root,
+                "acme/app",
+                fp,
+                std::time::Duration::ZERO,
+                u64::MAX
+            )
+            .unwrap(),
+            None
+        );
+
+        let repo_scope = derive_repo_scope_for_id("acme/app");
+        let repo_dir = seed_root.join(&repo_scope);
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        // Cross-process .publish.lock contention skips publish cleanly (Ok(None)).
+        #[cfg(unix)]
+        {
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(repo_dir.join(".publish.lock"))
+                .unwrap();
+            lock_file.try_lock().unwrap();
+            assert_eq!(
+                publish_cargo_target_seed_with_options(
+                    &src,
+                    &seed_root,
+                    "acme/app",
+                    fp,
+                    std::time::Duration::ZERO,
+                    0
+                )
+                .unwrap(),
+                None
+            );
+            lock_file.unlock().unwrap();
+
+            // Fresh marker within min_interval skips publish cleanly.
+            let marker = repo_dir.join(format!(".last-publish-{fp}"));
+            std::fs::write(&marker, b"published\n").unwrap();
+            assert_eq!(
+                publish_cargo_target_seed_with_options(
+                    &src,
+                    &seed_root,
+                    "acme/app",
+                    fp,
+                    std::time::Duration::from_secs(3600),
+                    0
+                )
+                .unwrap(),
+                None
+            );
+
+            // Eligible publish reaps stale .staging-* dir, skips excluded entries, and updates link.
+            let gens_dir = repo_dir.join(SEED_GENERATIONS_DIR);
+            let stale_dir = gens_dir.join(".staging-stale");
+            std::fs::create_dir_all(&stale_dir).unwrap();
+            std::fs::write(stale_dir.join("old.bin"), b"old").unwrap();
+            reap_stale_staging_dirs(&gens_dir, std::time::Duration::ZERO);
+            assert!(
+                !stale_dir.exists(),
+                "stale .staging-* dir must be reaped when age >= max_age"
+            );
+
+            let published = publish_cargo_target_seed_with_options(
+                &src,
+                &seed_root,
+                "acme/app",
+                fp,
+                std::time::Duration::ZERO,
+                0,
+            )
+            .unwrap()
+            .expect("eligible publish must return generation link");
+            assert!(published.join("debug/ok.rlib").exists());
+            assert!(!published.join("mutants.out").exists());
+            assert!(!published.join("doc").exists());
+            assert!(!published.join("tmp").exists());
+        }
     }
 }

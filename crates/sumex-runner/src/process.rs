@@ -680,8 +680,9 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     }
     .await;
 
+    let collect_sccache_stats = !matches!(exec_res, Err(RunnerError::TimedOut { .. }));
     let sccache_stats = match sccache_guard {
-        Some(guard) => guard.collect_stats_and_stop().await,
+        Some(guard) => guard.collect_stats_and_stop(collect_sccache_stats).await,
         None => super::sccache::SccacheStats::default(),
     };
     let redactions = services_guard.redaction_values().to_vec();
