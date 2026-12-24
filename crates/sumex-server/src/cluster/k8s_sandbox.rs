@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::endpoint::{
-    DEFAULT_EXECUTE_RPC_OVERHEAD, DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_EXECUTE_RPC_TIMEOUT,
-    MAX_GRPC_MESSAGE_BYTES, PING_RPC_TIMEOUT, compute_execute_rpc_timeout,
-    configure_grpc_endpoint_with_tls, format_grpc_endpoint, format_remote_step_rpc_error,
-    validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+    DEFAULT_EXECUTE_RPC_OVERHEAD, DEFAULT_K8S_MAX_CLAIMS_PER_RUN,
+    DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, MAX_EXECUTE_RPC_TIMEOUT, MAX_GRPC_MESSAGE_BYTES,
+    PING_RPC_TIMEOUT, compute_execute_rpc_timeout, configure_grpc_endpoint_with_tls,
+    format_grpc_endpoint, format_remote_step_rpc_error, validate_k8s_api_url,
+    validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
 use super::manifest::{build_workspace_manifest, encode_step_diff_for_rpc, write_back_outputs};
 use super::registry::WorkerRegistry;
@@ -14,13 +15,13 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{IsolationTier, Stage, StepSpec};
 use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tonic::transport::{Channel, ClientTlsConfig};
 use tracing::{debug, warn};
 use ulid::Ulid;
@@ -396,6 +397,7 @@ pub(super) struct SandboxClaimGuard {
     pub(super) armed: bool,
     pub(super) cleanup_tasks: Option<ClaimCleanupTaskList>,
     pub(super) permit: Option<OwnedSemaphorePermit>,
+    pub(super) permit_notify: Option<Arc<Notify>>,
 }
 
 impl SandboxClaimGuard {
@@ -413,6 +415,7 @@ impl SandboxClaimGuard {
             armed: true,
             cleanup_tasks: None,
             permit: None,
+            permit_notify: None,
         }
     }
 
@@ -426,12 +429,21 @@ impl SandboxClaimGuard {
         self
     }
 
+    pub(super) fn with_permit_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.permit_notify = Some(notify);
+        self
+    }
+
     pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
 
     pub(super) async fn cleanup(mut self) {
         if !self.armed {
+            drop(self.permit.take());
+            if let Some(notify) = self.permit_notify.take() {
+                notify.notify_waiters();
+            }
             return;
         }
         // Keep armed=true while the awaited DELETE runs so if cleanup itself is cancelled
@@ -439,12 +451,20 @@ impl SandboxClaimGuard {
         // self.permit also remains held until DELETE completes (or moves into the Drop task).
         let _ = delete_claim_request(&self.client, &self.url, &self.tokens, &self.claim_name).await;
         self.armed = false;
+        drop(self.permit.take());
+        if let Some(notify) = self.permit_notify.take() {
+            notify.notify_waiters();
+        }
     }
 }
 
 impl Drop for SandboxClaimGuard {
     fn drop(&mut self) {
         if !self.armed {
+            drop(self.permit.take());
+            if let Some(notify) = self.permit_notify.take() {
+                notify.notify_waiters();
+            }
             return;
         }
         self.armed = false;
@@ -453,11 +473,15 @@ impl Drop for SandboxClaimGuard {
         let tokens = self.tokens.clone();
         let claim_name = self.claim_name.clone();
         let permit = self.permit.take();
+        let permit_notify = self.permit_notify.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let join = handle.spawn(async move {
-                    let _permit = permit;
                     let _ = delete_claim_request(&client, &url, &tokens, &claim_name).await;
+                    drop(permit);
+                    if let Some(notify) = permit_notify {
+                        notify.notify_waiters();
+                    }
                 });
                 if let Some(tasks) = self.cleanup_tasks.clone() {
                     if let Ok(mut list) = tasks.try_lock() {
@@ -473,6 +497,10 @@ impl Drop for SandboxClaimGuard {
                 }
             }
             Err(_) => {
+                drop(permit);
+                if let Some(notify) = permit_notify {
+                    notify.notify_waiters();
+                }
                 warn!(
                     claim = %claim_name,
                     "SandboxClaim dropped outside active Tokio runtime; skipping async cleanup"
@@ -620,7 +648,7 @@ impl PoolBCircuitBreaker {
 pub(super) struct ClaimsInFlightGuard(Arc<AtomicU64>);
 
 impl ClaimsInFlightGuard {
-    fn enter(counter: Arc<AtomicU64>) -> Self {
+    pub(super) fn enter(counter: Arc<AtomicU64>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         Self(counter)
     }
@@ -634,10 +662,148 @@ impl Drop for ClaimsInFlightGuard {
 
 const LEASE_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(super) struct WaiterCountGuard(Arc<AtomicUsize>);
+
+impl WaiterCountGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(super) struct InFlightStepGuard(Arc<AtomicUsize>);
+
+impl InFlightStepGuard {
+    pub(super) fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightStepGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(super) struct PendingClaimGuard {
+    lease: Arc<RunSandboxLease>,
+    armed: bool,
+}
+
+impl PendingClaimGuard {
+    pub(super) fn enter(lease: Arc<RunSandboxLease>) -> Self {
+        Self { lease, armed: true }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        {
+            let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
+            inner.pending_claims = inner.pending_claims.saturating_sub(1);
+        }
+        self.lease.notify.notify_waiters();
+    }
+}
+
+pub(super) struct LeaseSlotGuard {
+    _permit: Option<OwnedSemaphorePermit>,
+    _in_flight: Option<InFlightStepGuard>,
+    lease: Arc<RunSandboxLease>,
+    notify_on_drop: bool,
+}
+
+impl LeaseSlotGuard {
+    pub(super) fn new(
+        permit: Option<OwnedSemaphorePermit>,
+        in_flight: InFlightStepGuard,
+        lease: Arc<RunSandboxLease>,
+    ) -> Self {
+        Self {
+            _permit: permit,
+            _in_flight: Some(in_flight),
+            lease,
+            notify_on_drop: true,
+        }
+    }
+
+    pub(super) fn suppress_notify(&mut self) {
+        self.notify_on_drop = false;
+    }
+}
+
+impl Drop for LeaseSlotGuard {
+    fn drop(&mut self) {
+        drop(self._permit.take());
+        drop(self._in_flight.take());
+        if self.notify_on_drop {
+            self.lease.notify.notify_waiters();
+        }
+    }
+}
+
+pub(super) fn should_listen_global_permit(total: usize, max_for_run: usize) -> bool {
+    total < max_for_run
+}
+
+pub(super) fn can_scale_out_run_lease(
+    active_len: usize,
+    pending_claims: usize,
+    max_for_run: usize,
+    claim_waiters: usize,
+) -> bool {
+    active_len.saturating_add(pending_claims) < max_for_run && claim_waiters == 0
+}
+
+pub(super) fn should_yield_surplus_claim(
+    active_len: usize,
+    claim_in_flight_steps: usize,
+    claim_waiters: usize,
+) -> bool {
+    active_len > 1 && claim_in_flight_steps == 1 && claim_waiters > 0
+}
+
+pub(super) fn select_claim_with_free_slot(
+    active: &[Arc<ActiveRunClaim>],
+) -> Option<(Arc<ActiveRunClaim>, Option<OwnedSemaphorePermit>)> {
+    let mut ranked: Vec<(usize, usize, &Arc<ActiveRunClaim>)> = active
+        .iter()
+        .enumerate()
+        .map(|(idx, claim)| (claim.in_flight_steps.load(Ordering::Acquire), idx, claim))
+        .collect();
+    ranked.sort_by_key(|(in_flight, idx, _)| (*in_flight, *idx));
+    for (_, _, claim) in ranked {
+        if let Some(ref sem) = claim.dispatch_slots {
+            if let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
+                return Some((Arc::clone(claim), Some(permit)));
+            }
+        } else {
+            return Some((Arc::clone(claim), None));
+        }
+    }
+    None
+}
+
 pub(super) struct ActiveRunClaim {
     pub(super) sandbox_name: String,
     pub(super) client: pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
     pub(super) dispatch_slots: Option<Arc<Semaphore>>,
+    pub(super) in_flight_steps: Arc<AtomicUsize>,
     pub(super) _in_flight_guard: ClaimsInFlightGuard,
     pub(super) guard: SandboxClaimGuard,
 }
@@ -660,12 +826,14 @@ async fn cleanup_active_claim_arc(active: Arc<ActiveRunClaim>) {
 #[derive(Default)]
 pub(super) struct RunLeaseInner {
     pub(super) released: bool,
-    pub(super) active: Option<Arc<ActiveRunClaim>>,
+    pub(super) active: Vec<Arc<ActiveRunClaim>>,
+    pub(super) pending_claims: usize,
 }
 
 #[derive(Default)]
 pub(super) struct RunSandboxLease {
-    pub(super) state: tokio::sync::Mutex<RunLeaseInner>,
+    pub(super) state: std::sync::Mutex<RunLeaseInner>,
+    pub(super) notify: Notify,
 }
 
 pub(super) struct RemoteStepRpcArgs<'a> {
@@ -705,7 +873,10 @@ pub struct K8sSandboxPoolRunner {
     pub(super) claim_ttl_secs: u64,
     pub(super) cleanup_tasks: ClaimCleanupTaskList,
     pub(super) max_concurrent_claims: usize,
+    pub(super) max_claims_per_run: usize,
     pub(super) claim_semaphore: Arc<Semaphore>,
+    pub(super) claim_waiters: Arc<AtomicUsize>,
+    pub(super) global_permit_notify: Arc<Notify>,
     pub(super) claim_queue_timeout: Duration,
     pub(super) unreconciled_grace_timeout: Duration,
     pub(super) claims_in_flight: Arc<AtomicU64>,
@@ -748,7 +919,10 @@ impl K8sSandboxPoolRunner {
             claim_ttl_secs: DEFAULT_K8S_CLAIM_TTL_SECS,
             cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             max_concurrent_claims: DEFAULT_K8S_MAX_CONCURRENT_CLAIMS,
+            max_claims_per_run: DEFAULT_K8S_MAX_CLAIMS_PER_RUN,
             claim_semaphore: Arc::new(Semaphore::new(DEFAULT_K8S_MAX_CONCURRENT_CLAIMS)),
+            claim_waiters: Arc::new(AtomicUsize::new(0)),
+            global_permit_notify: Arc::new(Notify::new()),
             claim_queue_timeout: Duration::from_secs(DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS),
             unreconciled_grace_timeout: Duration::from_secs(DEFAULT_K8S_UNRECONCILED_GRACE_SECS),
             claims_in_flight: Arc::new(AtomicU64::new(0)),
@@ -784,7 +958,7 @@ impl K8sSandboxPoolRunner {
         self.run_leases.lock().await.contains_key(run_id)
     }
 
-    /// Temporarily evicts the active cached `SandboxClaim` for `run_id` without marking the
+    /// Temporarily evicts active cached `SandboxClaim`s for `run_id` without marking the
     /// run lease permanently released, avoiding mixed-wave poisoning when a strict step needs
     /// the sole concurrency permit.
     pub(super) async fn evict_run_lease_claim(&self, run_id: &str) {
@@ -793,29 +967,33 @@ impl K8sSandboxPoolRunner {
             map.get(run_id).cloned()
         };
         if let Some(lease) = lease {
-            let active = {
-                let mut inner = lease.state.lock().await;
-                inner.active.take()
+            let drained: Vec<Arc<ActiveRunClaim>> = {
+                let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                std::mem::take(&mut inner.active)
             };
-            if let Some(active) = active {
-                cleanup_active_claim_arc(active).await;
+            if !drained.is_empty() {
+                lease.notify.notify_waiters();
+                for active in drained {
+                    cleanup_active_claim_arc(active).await;
+                }
             }
         }
     }
 
-    /// Releases and deletes any active run-scoped Pool B `SandboxClaim` held for `run_id`.
+    /// Releases and deletes any active run-scoped Pool B `SandboxClaim`s held for `run_id`.
     pub async fn release_run_lease(&self, run_id: &str) {
         let lease = {
             let mut map = self.run_leases.lock().await;
             map.remove(run_id)
         };
         if let Some(lease) = lease {
-            let active = {
-                let mut inner = lease.state.lock().await;
+            let drained: Vec<Arc<ActiveRunClaim>> = {
+                let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 inner.released = true;
-                inner.active.take()
+                std::mem::take(&mut inner.active)
             };
-            if let Some(active) = active {
+            lease.notify.notify_waiters();
+            for active in drained {
                 cleanup_active_claim_arc(active).await;
             }
         }
@@ -939,6 +1117,21 @@ impl K8sSandboxPoolRunner {
         self.max_concurrent_claims
     }
 
+    pub fn with_max_claims_per_run(mut self, max_claims: usize) -> Self {
+        self.max_claims_per_run = max_claims.max(1);
+        self
+    }
+
+    pub fn max_claims_per_run(&self) -> usize {
+        self.max_claims_per_run
+    }
+
+    pub(super) fn effective_max_claims_per_run(&self) -> usize {
+        self.max_claims_per_run
+            .min(self.max_concurrent_claims)
+            .max(1)
+    }
+
     pub fn with_claim_queue_timeout(mut self, timeout: Duration) -> Self {
         self.claim_queue_timeout = timeout;
         self
@@ -956,6 +1149,7 @@ impl K8sSandboxPoolRunner {
                 "server shutting down before acquiring Kubernetes SandboxClaim slot".into(),
             ));
         }
+        let _waiter_guard = WaiterCountGuard::enter(Arc::clone(&self.claim_waiters));
         let wait_fut = async {
             tokio::select! {
                 biased;
@@ -1002,12 +1196,13 @@ impl K8sSandboxPoolRunner {
             map.drain().map(|(_, lease)| lease).collect()
         };
         for lease in leased {
-            let active = {
-                let mut inner = lease.state.lock().await;
+            let drained: Vec<Arc<ActiveRunClaim>> = {
+                let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 inner.released = true;
-                inner.active.take()
+                std::mem::take(&mut inner.active)
             };
-            if let Some(active) = active {
+            lease.notify.notify_waiters();
+            for active in drained {
                 cleanup_active_claim_arc(active).await;
             }
         }
@@ -1573,12 +1768,23 @@ impl K8sSandboxPoolRunner {
         &self,
         probe_slots: bool,
     ) -> Result<(ActiveRunClaim, u64), RunnerError> {
+        self.acquire_new_active_claim_with_permit(probe_slots, None)
+            .await
+    }
+
+    pub(super) async fn acquire_new_active_claim_with_permit(
+        &self,
+        probe_slots: bool,
+        pre_acquired_permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<(ActiveRunClaim, u64), RunnerError> {
         let _probe_guard = match self
             .circuit_breaker
             .try_acquire_circuit_slot(Instant::now())
         {
             Ok(g) => g,
             Err((failures, remaining)) => {
+                drop(pre_acquired_permit);
+                self.global_permit_notify.notify_waiters();
                 self.record_claim_error("circuit_open");
                 return Err(RunnerError::Remote(format!(
                     "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
@@ -1586,7 +1792,10 @@ impl K8sSandboxPoolRunner {
                 )));
             }
         };
-        let claim_permit = self.acquire_claim_permit().await?;
+        let claim_permit = match pre_acquired_permit {
+            Some(permit) => permit,
+            None => self.acquire_claim_permit().await?,
+        };
         let claim_name = format!(
             "sumex-claim-{}",
             Ulid::generate().to_string().to_lowercase()
@@ -1600,7 +1809,8 @@ impl K8sSandboxPoolRunner {
             claim_name.clone(),
         )
         .with_cleanup_tasks(self.cleanup_tasks.clone())
-        .with_permit(claim_permit);
+        .with_permit(claim_permit)
+        .with_permit_notify(Arc::clone(&self.global_permit_notify));
         if let Err(err) = self
             .create_claim_guarded(&claim_name, &mut claim_guard)
             .await
@@ -1655,6 +1865,7 @@ impl K8sSandboxPoolRunner {
                 sandbox_name,
                 client,
                 dispatch_slots,
+                in_flight_steps: Arc::new(AtomicUsize::new(0)),
                 _in_flight_guard: in_flight_guard,
                 guard: claim_guard,
             },
@@ -1761,6 +1972,20 @@ impl K8sSandboxPoolRunner {
         files: Vec<pb::WorkspaceFileEntry>,
         ws_token: String,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        enum AcquireAction {
+            ProbeExisting {
+                candidate: Arc<ActiveRunClaim>,
+                slot_guard: LeaseSlotGuard,
+            },
+            BootNew {
+                pre_acquired_permit: Option<OwnedSemaphorePermit>,
+                pending_guard: PendingClaimGuard,
+            },
+            Wait {
+                listen_global: bool,
+            },
+        }
+
         let lease = {
             let mut map = self.run_leases.lock().await;
             map.entry(run_id.to_string())
@@ -1770,67 +1995,165 @@ impl K8sSandboxPoolRunner {
         let execute_timeout =
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
 
-        let (active, vm_boot_ms, _dispatch_permit) = loop {
-            let (candidate, boot_ms, reused) = {
-                let mut inner = lease.state.lock().await;
+        let (active, vm_boot_ms, mut slot_guard) = loop {
+            let lease_notified = lease.notify.notified();
+            tokio::pin!(lease_notified);
+            lease_notified.as_mut().enable();
+            let global_notified = self.global_permit_notify.notified();
+            tokio::pin!(global_notified);
+            global_notified.as_mut().enable();
+
+            let action = {
+                let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 if inner.released {
                     return Err(RunnerError::Remote(format!(
                         "Pool B run-scoped lease for run '{run_id}' was already released"
                     )));
                 }
-                if let Some(existing) = inner.active.clone() {
-                    if self.probe_worker_ping(&existing.client).await.is_some() {
-                        (existing, 0u64, true)
-                    } else {
-                        let stale = inner.active.take();
-                        drop(existing);
-                        if let Some(stale) = stale {
-                            cleanup_active_claim_arc(stale).await;
-                        }
-                        let (fresh, boot_ms) = self.acquire_new_active_claim(true).await?;
-                        let arc = Arc::new(fresh);
-                        inner.active = Some(Arc::clone(&arc));
-                        (arc, boot_ms, false)
+                if let Some((candidate, permit)) = select_claim_with_free_slot(&inner.active) {
+                    let step_guard =
+                        InFlightStepGuard::enter(Arc::clone(&candidate.in_flight_steps));
+                    AcquireAction::ProbeExisting {
+                        candidate,
+                        slot_guard: LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease)),
                     }
                 } else {
-                    let (fresh, boot_ms) = self.acquire_new_active_claim(true).await?;
-                    let arc = Arc::new(fresh);
-                    inner.active = Some(Arc::clone(&arc));
-                    (arc, boot_ms, false)
+                    let max_for_run = self.effective_max_claims_per_run();
+                    let active_len = inner.active.len();
+                    let pending = inner.pending_claims;
+                    let total = active_len.saturating_add(pending);
+                    let waiters = self.claim_waiters.load(Ordering::Acquire);
+                    if total == 0 {
+                        inner.pending_claims = inner.pending_claims.saturating_add(1);
+                        AcquireAction::BootNew {
+                            pre_acquired_permit: None,
+                            pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
+                        }
+                    } else if can_scale_out_run_lease(active_len, pending, max_for_run, waiters) {
+                        if self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                            return Err(RunnerError::Remote(format!(
+                                "server shutting down while waiting for Pool B slot for run '{run_id}'"
+                            )));
+                        }
+                        match Arc::clone(&self.claim_semaphore).try_acquire_owned() {
+                            Ok(pre_permit) => {
+                                inner.pending_claims = inner.pending_claims.saturating_add(1);
+                                AcquireAction::BootNew {
+                                    pre_acquired_permit: Some(pre_permit),
+                                    pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
+                                }
+                            }
+                            Err(_) => AcquireAction::Wait {
+                                listen_global: true,
+                            },
+                        }
+                    } else {
+                        AcquireAction::Wait {
+                            listen_global: should_listen_global_permit(total, max_for_run),
+                        }
+                    }
                 }
             };
 
-            let permit = if let Some(sem) = candidate.dispatch_slots.clone() {
-                let mut shutdown_rx = self.shutdown_rx.clone();
-                let acquired = tokio::select! {
-                    biased;
-                    () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
+            match action {
+                AcquireAction::ProbeExisting {
+                    candidate,
+                    mut slot_guard,
+                } => {
+                    if self.probe_worker_ping(&candidate.client).await.is_some() {
+                        self.record_lease_reuse();
+                        break (candidate, 0u64, slot_guard);
+                    }
+                    let evicted = {
+                        let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                        inner
+                            .active
+                            .iter()
+                            .position(|cur| Arc::ptr_eq(cur, &candidate))
+                            .map(|pos| inner.active.swap_remove(pos))
+                    };
+                    if let Some(ref sem) = candidate.dispatch_slots {
+                        sem.close();
+                    }
+                    slot_guard.suppress_notify();
+                    drop(slot_guard);
+                    drop(candidate);
+                    if let Some(evicted) = evicted {
+                        cleanup_active_claim_arc(evicted).await;
+                    }
+                    lease.notify.notify_waiters();
+                }
+                AcquireAction::BootNew {
+                    pre_acquired_permit,
+                    mut pending_guard,
+                } => {
+                    let (fresh, boot_ms) = self
+                        .acquire_new_active_claim_with_permit(true, pre_acquired_permit)
+                        .await?;
+                    let arc = Arc::new(fresh);
+                    let permit = if let Some(ref sem) = arc.dispatch_slots {
+                        match Arc::clone(sem).try_acquire_owned() {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                cleanup_active_claim_arc(arc).await;
+                                return Err(RunnerError::Remote(format!(
+                                    "new Pool B claim for run '{run_id}' had no available slot"
+                                )));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let step_guard = InFlightStepGuard::enter(Arc::clone(&arc.in_flight_steps));
+                    let mut slot_guard =
+                        LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease));
+                    let released = {
+                        let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                        inner.pending_claims = inner.pending_claims.saturating_sub(1);
+                        pending_guard.disarm();
+                        if inner.released {
+                            true
+                        } else {
+                            inner.active.push(Arc::clone(&arc));
+                            false
+                        }
+                    };
+                    if released {
+                        slot_guard.suppress_notify();
+                        drop(slot_guard);
+                        cleanup_active_claim_arc(arc).await;
+                        lease.notify.notify_waiters();
                         return Err(RunnerError::Remote(format!(
-                            "server shutting down while waiting for Pool B slot on '{}'",
-                            candidate.sandbox_name
+                            "Pool B run-scoped lease for run '{run_id}' was already released"
                         )));
                     }
-                    res = sem.acquire_owned() => res,
-                };
-                match acquired {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        drop(candidate);
-                        continue;
+                    lease.notify.notify_waiters();
+                    break (arc, boot_ms, slot_guard);
+                }
+                AcquireAction::Wait { listen_global } => {
+                    let mut shutdown_rx = self.shutdown_rx.clone();
+                    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return Err(RunnerError::Remote(format!(
+                            "server shutting down while waiting for Pool B slot for run '{run_id}'"
+                        )));
+                    }
+                    tokio::select! {
+                        biased;
+                        () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
+                            return Err(RunnerError::Remote(format!(
+                                "server shutting down while waiting for Pool B slot for run '{run_id}'"
+                            )));
+                        }
+                        () = &mut lease_notified => {}
+                        () = &mut global_notified, if listen_global => {}
                     }
                 }
-            } else {
-                None
-            };
-            if reused {
-                self.record_lease_reuse();
             }
-            break (candidate, boot_ms, permit);
         };
 
         // Release `lease.state` before dispatching the RPC so parallel steps in the same wave
-        // execute concurrently up to the worker's advertised `max_slots` without starting
-        // per-step RPC deadlines while queued behind a 1-slot Kata pod.
+        // execute concurrently up to the worker's advertised `max_slots` (and up to
+        // `--k8s-max-claims-per-run` claims) without starting per-step RPC deadlines while queued.
         let exec_res = self
             .execute_rpc_on_client(
                 active.client.clone(),
@@ -1848,23 +2171,51 @@ impl K8sSandboxPoolRunner {
             .await;
         if exec_res.is_err() {
             let evicted = {
-                let mut inner = lease.state.lock().await;
-                if inner
+                let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                inner
                     .active
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &active))
-                {
-                    inner.active.take()
-                } else {
-                    None
-                }
+                    .iter()
+                    .position(|cur| Arc::ptr_eq(cur, &active))
+                    .map(|pos| inner.active.swap_remove(pos))
             };
+            if let Some(ref sem) = active.dispatch_slots {
+                sem.close();
+            }
+            slot_guard.suppress_notify();
+            drop(slot_guard);
             drop(active);
             if let Some(evicted) = evicted {
                 cleanup_active_claim_arc(evicted).await;
             }
+            lease.notify.notify_waiters();
+        } else {
+            let yielded = {
+                let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                let waiters = self.claim_waiters.load(Ordering::Acquire);
+                let in_flight = active.in_flight_steps.load(Ordering::Acquire);
+                if should_yield_surplus_claim(inner.active.len(), in_flight, waiters) {
+                    inner
+                        .active
+                        .iter()
+                        .position(|cur| Arc::ptr_eq(cur, &active))
+                        .map(|pos| inner.active.swap_remove(pos))
+                } else {
+                    None
+                }
+            };
+            if let Some(evicted) = yielded {
+                if let Some(ref sem) = evicted.dispatch_slots {
+                    sem.close();
+                }
+                slot_guard.suppress_notify();
+                drop(slot_guard);
+                drop(active);
+                cleanup_active_claim_arc(evicted).await;
+                lease.notify.notify_waiters();
+            } else {
+                drop(slot_guard);
+            }
         }
-        drop(_dispatch_permit);
         exec_res
     }
 }

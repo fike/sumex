@@ -86,6 +86,10 @@ tests:
       - documentIndex: 0
         contains:
           path: spec.podTemplate.spec.containers[0].args
+          content: "--max-slots=1"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
           content: "--share-cargo-target"
       - documentIndex: 0
         contains:
@@ -112,6 +116,18 @@ tests:
         notContains:
           path: spec.podTemplate.spec.containers[0].args
           content: "--share-cargo-target"
+
+  - it: wires custom kataPool.maxSlots into Kata worker args
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.maxSlots: 2
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--max-slots=2"
 
   - it: mounts compileCacheSeed strictly readOnly with PVC and wires worker flags
     templates:

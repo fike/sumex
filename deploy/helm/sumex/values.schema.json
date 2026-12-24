@@ -297,6 +297,8 @@
             { "type": "null" }
           ]
         },
+        "maxClaimsPerRun": { "type": "integer", "minimum": 1 },
+        "maxSlots": { "type": "integer", "minimum": 1 },
         "runScopedLeases": { "type": "boolean" },
         "shareCargoTarget": { "type": "boolean" },
         "runtimeClassName": { "type": "string", "minLength": 1 },

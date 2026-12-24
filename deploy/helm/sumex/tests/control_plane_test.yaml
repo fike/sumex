@@ -199,6 +199,20 @@ tests:
     asserts:
       - notExists:
           path: spec.template.spec.automountServiceAccountToken
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--k8s-max-claims-per-run=1"
+
+  - it: wires custom kataPool.maxClaimsPerRun into control-plane args
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.maxClaimsPerRun: 2
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--k8s-max-claims-per-run=2"
 
   - it: rejects grpcTls enabled without existingSecret or certManager
     templates:
