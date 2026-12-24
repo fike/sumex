@@ -101,6 +101,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ARG TARGETARCH
 ARG CARGO_NEXTEST_VERSION=0.9.154
+ARG CARGO_MUTANTS_VERSION=27.1.0
 ARG SCCACHE_VERSION=0.23.0
 
 RUN set -eu; \
@@ -137,6 +138,15 @@ RUN set -eu; \
     tar -xzf /tmp/sccache.tar.gz --strip-components=1 -C /usr/local/cargo/bin "sccache-v${SCCACHE_VERSION}-${SCCACHE_TRIPLE}/sccache"; \
     chmod 0755 /usr/local/cargo/bin/sccache; \
     rm -f /tmp/sccache.tar.gz /tmp/sccache.sha256; \
+    if [ "${TARGETARCH}" = "amd64" ]; then \
+      curl -fsSL -o /tmp/cargo-mutants.tar.gz \
+        "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CARGO_MUTANTS_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"; \
+      printf '%s  /tmp/cargo-mutants.tar.gz\n' "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e" > /tmp/cargo-mutants.sha256; \
+      sha256sum -c /tmp/cargo-mutants.sha256; \
+      tar -xzf /tmp/cargo-mutants.tar.gz -C /usr/local/cargo/bin cargo-mutants; \
+      chmod 0755 /usr/local/cargo/bin/cargo-mutants; \
+      rm -f /tmp/cargo-mutants.tar.gz /tmp/cargo-mutants.sha256; \
+    fi; \
     mkdir -p /var/lib/sumex-worker/.cargo; \
     printf '%s\n' \
       '[target.x86_64-unknown-linux-gnu]' \
@@ -151,7 +161,10 @@ RUN set -eu; \
 
 COPY --from=builder /usr/local/rustup /usr/local/rustup
 COPY --from=builder /usr/local/cargo/bin /usr/local/cargo/bin
-RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo/bin
+COPY deploy/scripts/run-mutants.sh /usr/local/bin/sumex-mutants
+COPY deploy/scripts/run-mutants-diff.sh /usr/local/bin/sumex-mutants-diff
+RUN chmod -R a+rX /usr/local/rustup /usr/local/cargo/bin \
+    && chmod 0755 /usr/local/bin/sumex-mutants /usr/local/bin/sumex-mutants-diff
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/var/lib/sumex-worker/.cargo \

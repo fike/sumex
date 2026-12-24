@@ -30,6 +30,23 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
    - Set `distiller` (`"cargo"`, `"tsc"`, `"jest"`/`"vitest"`, `"pytest"`, `"go"`, `"junit"`/`"maven"`/`"gradle"`/`"javac"`, `"sarif"`, `"generic"`, or `"auto"`) for token-compressed failure diagnostics.
    - Use `isolation: "ephemeral_vm"` for untrusted code or kernel-boundary workloads (Firecracker / Pool B Kata microVMs) and `"warm"` / `"auto"` for trusted fast-path compilation.
 
-## 3. Validation
+## 3. Rust Mutation Testing, Coverage & Pool A/B Sizing
+
+1. **Use Built-In Worker Helpers (`sumex-mutants-diff` / `sumex-mutants`):** Images `sumex-worker:*-rust` and `*-polyglot` ship `/usr/local/bin/sumex-mutants-diff` and `/usr/local/bin/sumex-mutants` (v`0.3.0`, plus `cargo-mutants` `27.1.0` on `amd64`), eliminating repo-local wrapper scripts. Both automatically enable `cargo-nextest`, `lld`, `CARGO_PROFILE_*_DEBUG=0`, `-j > 1 -> 1` clamping when `CARGO_TARGET_DIR` is set, `--sharding round-robin` balance across crates, and `--list` pre-checks that exit `0` without compiling an unmutated baseline on `0`-mutant diffs or collapsed shards (`--min-mutants-per-shard`, default `8`).
+2. **Stage Split (`pre_pr` vs. `post_merge` / `scheduled`):**
+   - Run **diff-scoped** mutation gates in `pre_pr` with `sumex-mutants-diff` (`env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE"]`, `--allow-no-git`, `--baseline skip`, `--build-timeout 600`, `--timeout 120`, `--min-mutants-per-shard 8`).
+   - Move **full-crate** sweeps (`sumex-mutants -p <crate> -j 1 --timeout 60 --baseline skip --build-timeout 600`) to `stage: "post_merge"` (`isolation: "warm"`, `cache_policy: "disabled"`) or `stage: "scheduled"` so PR latency stays bounded.
+3. **Serialized Coverage (`cargo llvm-cov`):** Put `cargo llvm-cov` under `concurrency_group: "coverage"` (`concurrency_limits: { coverage: 1 }`), set `CARGO_PROFILE_TEST_DEBUG: "0"`, and allowlist `CARGO_TARGET_DIR` so parallel coverage runs never contend on shared `llvm-cov-target` outputs.
+4. **Size Timeouts for Pool B Kata (Never Only Pool A):** Never ship `240s`-only timeouts sized solely for 8-vCPU warm Pool A workers when `HIGH`-risk diffs execute on cold 4-vCPU Pool B Kata microVMs:
+
+| Workload | Pool A (8 vCPU warm) | Recommended `timeout_ms` (Pool A + B safe) | `concurrency_group` |
+| :--- | :---: | :---: | :--- |
+| `cargo check` / `clippy` | `~10–30s` | `300000` (`5m`) | — |
+| `cargo test` (`--lib`/`--bins`/`--test`) | `~20–90s` | `600000` (`10m`) | — |
+| `cargo llvm-cov` | `~60–180s` | `600000` (`10m`) | `"coverage"` (`1`) |
+| `sumex-mutants-diff` (`pre_pr` shard) | `~60–600s` | `1200000–1800000` (`20–30m`) | `"mutation"` (`2–3`) |
+| `sumex-mutants` (`post_merge` full crate) | `~180–1200s` | `1800000` (`30m`) | `"mutation"` (`2–3`) |
+
+## 4. Validation
 
 1. Run `sumex run` (or MCP `submit_patch`) to confirm `sumex-dsl` evaluates `.sumex/pipeline.ts` cleanly within `200 ms` and executes the intended DAG waves.

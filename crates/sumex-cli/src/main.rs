@@ -562,14 +562,61 @@ fn render_stack_step(id: &str, command: &[&str], inputs: &[&str], distiller: &st
     let cmd = serde_json::to_string(command).unwrap_or_else(|_| "[]".to_string());
     let ins = serde_json::to_string(inputs).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "    step(\"{id}\", {{\n      command: {cmd},\n      inputs: {ins},\n      distiller: \"{distiller}\",\n    }}),\n"
+        "    step(\"{id}\", {{\n      command: {cmd},\n      inputs: {ins},\n      distiller: \"{distiller}\",\n      resources: {{ vcpus: 2, memory_mb: 2048, timeout_ms: 300000 }},\n    }}),\n"
+    )
+}
+
+fn render_rust_starter_steps(multi: bool) -> String {
+    let check_id = if multi { "rust-check" } else { "check" };
+    let test_id = if multi { "rust-test" } else { "test" };
+    format!(
+        "    step(\"{check_id}\", {{\n\
+      command: [\"cargo\", \"check\", \"--workspace\", \"--message-format=json\"],\n\
+      inputs: [\"Cargo.toml\", \"**/Cargo.toml\", \"Cargo.lock\", \"**/*.rs\"],\n\
+      env: {{ CARGO_PROFILE_DEV_DEBUG: \"0\", CARGO_PROFILE_TEST_DEBUG: \"0\" }},\n\
+      env_allowlist: [\"CARGO_TARGET_DIR\"],\n\
+      distiller: \"cargo\",\n\
+      resources: {{ vcpus: 4, memory_mb: 4096, timeout_ms: 300000 }},\n\
+    }}),\n\
+    step(\"{test_id}\", {{\n\
+      depends_on: [\"{check_id}\"],\n\
+      command: [\"cargo\", \"test\", \"--workspace\", \"--lib\", \"--bins\"],\n\
+      inputs: [\"Cargo.toml\", \"**/Cargo.toml\", \"Cargo.lock\", \"**/*.rs\"],\n\
+      env: {{ CARGO_PROFILE_DEV_DEBUG: \"0\", CARGO_PROFILE_TEST_DEBUG: \"0\" }},\n\
+      env_allowlist: [\"CARGO_TARGET_DIR\"],\n\
+      distiller: \"cargo\",\n\
+      resources: {{ vcpus: 4, memory_mb: 4096, timeout_ms: 600000 }},\n\
+    }}),\n\
+    // Optional built-in diff-aware mutation gate (requires sumex-worker:*-rust or *-polyglot):\n\
+    // step(\"test-mutation-diff\", {{\n\
+    //   depends_on: [\"{test_id}\"],\n\
+    //   concurrency_group: \"mutation\",\n\
+    //   command: [\"sumex-mutants-diff\", \"--allow-no-git\", \"--shard\", \"0/3\", \"-j\", \"1\", \"--timeout\", \"120\", \"--baseline\", \"skip\", \"--build-timeout\", \"600\", \"--min-mutants-per-shard\", \"8\"],\n\
+    //   inputs: [\"Cargo.toml\", \"**/Cargo.toml\", \"Cargo.lock\", \"**/*.rs\"],\n\
+    //   env_allowlist: [\"CARGO_TARGET_DIR\", \"SUMEX_DIFF_FILE\"],\n\
+    //   resources: {{ vcpus: 4, memory_mb: 4096, timeout_ms: 1200000 }},\n\
+    // }}),\n\
+    // Optional serialized line coverage gate:\n\
+    // step(\"test-coverage\", {{\n\
+    //   depends_on: [\"{check_id}\"],\n\
+    //   concurrency_group: \"coverage\",\n\
+    //   command: [\"cargo\", \"llvm-cov\", \"--workspace\", \"--summary-only\", \"--fail-under-lines\", \"80\"],\n\
+    //   inputs: [\"Cargo.toml\", \"**/Cargo.toml\", \"Cargo.lock\", \"**/*.rs\"],\n\
+    //   env: {{ CARGO_PROFILE_TEST_DEBUG: \"0\" }},\n\
+    //   env_allowlist: [\"CARGO_TARGET_DIR\"],\n\
+    //   resources: {{ vcpus: 4, memory_mb: 4096, timeout_ms: 600000 }},\n\
+    // }}),\n"
     )
 }
 
 fn render_starter_pipeline(stacks: &[ProjectStack]) -> String {
     let mut body = String::from(
-        "import { definePipeline, step } from \"@sumex/sdk\";\n\nexport default definePipeline({\n  name: \"default-ci\",\n  steps: [\n",
+        "import { definePipeline, step } from \"@sumex/sdk\";\n\nexport default definePipeline({\n  name: \"default-ci\",\n",
     );
+    if stacks.contains(&ProjectStack::Rust) {
+        body.push_str("  concurrency_limits: { mutation: 2, coverage: 1 },\n");
+    }
+    body.push_str("  steps: [\n");
     let multi = stacks.len() > 1;
     if stacks.is_empty() {
         body.push_str(&render_stack_step(
@@ -585,13 +632,7 @@ fn render_starter_pipeline(stacks: &[ProjectStack]) -> String {
         for stack in stacks {
             match stack {
                 ProjectStack::Rust => {
-                    let id = if multi { "rust-check" } else { "check" };
-                    body.push_str(&render_stack_step(
-                        id,
-                        &["cargo", "check", "--workspace", "--message-format=json"],
-                        &["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/*.rs"],
-                        "cargo",
-                    ));
+                    body.push_str(&render_rust_starter_steps(multi));
                 }
                 ProjectStack::TypeScript => {
                     let id = if multi { "ts-check" } else { "check" };
@@ -2018,14 +2059,27 @@ mod tests {
         let generic = render_starter_pipeline(&[]);
         assert!(generic.contains("\"echo\""));
         assert!(generic.contains("distiller: \"auto\""));
+        assert!(generic.contains("timeout_ms: 300000"));
+        assert!(!generic.contains("concurrency_limits"));
 
         let rust_dir = tempfile::tempdir().unwrap();
         std::fs::write(rust_dir.path().join("Cargo.toml"), "[package]\n").unwrap();
         let rust_stacks = detect_project_stacks(rust_dir.path());
         assert_eq!(rust_stacks, vec![ProjectStack::Rust]);
         let rust_ts = render_starter_pipeline(&rust_stacks);
-        assert!(rust_ts.contains("\"cargo\""));
+        assert!(rust_ts.contains("concurrency_limits: { mutation: 2, coverage: 1 }"));
+        assert!(rust_ts.contains("step(\"check\""));
+        assert!(rust_ts.contains("step(\"test\""));
+        assert!(rust_ts.contains("depends_on: [\"check\"]"));
+        assert!(rust_ts.contains("\"cargo\", \"check\""));
+        assert!(rust_ts.contains("CARGO_PROFILE_DEV_DEBUG: \"0\""));
+        assert!(rust_ts.contains("CARGO_TARGET_DIR"));
         assert!(rust_ts.contains("distiller: \"cargo\""));
+        assert!(rust_ts.contains("timeout_ms: 300000"));
+        assert!(rust_ts.contains("timeout_ms: 600000"));
+        assert!(rust_ts.contains("sumex-mutants-diff"));
+        assert!(rust_ts.contains("--min-mutants-per-shard"));
+        assert!(rust_ts.contains("llvm-cov"));
 
         let ts_dir = tempfile::tempdir().unwrap();
         std::fs::write(ts_dir.path().join("package.json"), "{}\n").unwrap();
@@ -2062,7 +2116,13 @@ mod tests {
         std::fs::write(poly.path().join("tsconfig.json"), "{}\n").unwrap();
         std::fs::write(poly.path().join("requirements.txt"), "pytest\n").unwrap();
         let poly_pipe = render_starter_pipeline(&detect_project_stacks(poly.path()));
-        for id in ["rust-check", "ts-check", "go-test", "python-test"] {
+        for id in [
+            "rust-check",
+            "rust-test",
+            "ts-check",
+            "go-test",
+            "python-test",
+        ] {
             assert!(poly_pipe.contains(id), "missing {id} in {poly_pipe}");
         }
 

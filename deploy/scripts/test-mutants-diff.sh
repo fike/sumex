@@ -414,6 +414,132 @@ col2_2="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no
 grep -q "Collapsing 5 mutant(s) into 2 active shard(s)" <<< "$col2_2"
 grep -q "shard 2/3 skipped" <<< "$col2_2"
 
+echo "[8/8] Verifying --version, standalone sumex-mutants packaging, default threshold (8), and --sharding round-robin..."
+[[ "$("$WRAPPER" --version)" == "sumex-mutants 0.3.0" ]] || {
+  echo "error: unexpected run-mutants.sh --version output" >&2
+  exit 1
+}
+[[ "$("$RUNNER" --version)" == "sumex-mutants-diff 0.3.0" ]] || {
+  echo "error: unexpected run-mutants-diff.sh --version output" >&2
+  exit 1
+}
+
+for bad_sharding in "--sharding bogus" "--sharding=invalid"; do
+  # shellcheck disable=SC2086
+  if (cd "$NO_GIT_WS" && "$WRAPPER" $bad_sharding --list >/dev/null 2>&1); then
+    echo "error: expected run-mutants.sh to reject ${bad_sharding}" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2086
+  if (cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git $bad_sharding >/dev/null 2>&1); then
+    echo "error: expected run-mutants-diff.sh to reject ${bad_sharding}" >&2
+    exit 1
+  fi
+done
+if (cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --shard 3/3 >/dev/null 2>&1); then
+  echo "error: expected run-mutants-diff.sh to reject --shard 3/3 even without explicit --min-mutants-per-shard" >&2
+  exit 1
+fi
+
+# Zero-mutant comment-only diff skips cleanly without --min-mutants-per-shard or --shard.
+cp "${REPO}/src/lib.rs" "${NO_GIT_WS}/src/lib.rs"
+zero_default_out="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$COMMENT_DIFF" "$RUNNER" --allow-no-git --package mutants-diff-fixture)"
+grep -q "Diff matches 0 mutants; skipping cargo mutants." <<< "$zero_default_out"
+
+# Restore STRONG_DIFF source (5 mutants) and verify default threshold (8) collapses 0/3 -> 0/1 and skips 1/3, 2/3.
+cat > "${NO_GIT_WS}/src/lib.rs" <<'EOF'
+pub fn stable_identity(x: i32) -> i32 {
+    x
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_identity_and_add() {
+        assert_eq!(stable_identity(7), 7);
+        assert_eq!(add_pair(3, 5), 8);
+        assert_eq!(add_pair(0, 5), 5);
+    }
+}
+EOF
+def_col_0="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo --shard 0/3 --package mutants-diff-fixture)"
+grep -q -- "--sharding round-robin" <<< "$def_col_0"
+grep -q -- "sharding=round-robin" <<< "$def_col_0"
+grep -q "remapping shard 0/3 -> 0/1" <<< "$def_col_0"
+def_col_1="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --shard 1/3 --package mutants-diff-fixture)"
+grep -q "Collapsing 5 mutant(s) into 1 active shard(s) (min=8); shard 1/3 skipped." <<< "$def_col_1"
+def_col_2="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --shard 2/3 --package mutants-diff-fixture)"
+grep -q "Collapsing 5 mutant(s) into 1 active shard(s) (min=8); shard 2/3 skipped." <<< "$def_col_2"
+
+slice_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$WRAPPER" --test-tool cargo --shard 0/2 --sharding slice --list)"
+grep -q -- "--sharding slice" <<< "$slice_out"
+grep -q "sharding=slice" <<< "$slice_out"
+
+# Standalone packaged helper names (as installed in /usr/local/bin inside sumex-worker).
+PKG_BIN="${TMP_DIR}/pkg-bin"
+mkdir -p "$PKG_BIN"
+cp "$WRAPPER" "${PKG_BIN}/sumex-mutants"
+cp "$RUNNER" "${PKG_BIN}/sumex-mutants-diff"
+chmod +x "${PKG_BIN}/sumex-mutants" "${PKG_BIN}/sumex-mutants-diff"
+pkg_out="$(cd "$NO_GIT_WS" && PATH="${PKG_BIN}:${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" sumex-mutants-diff --allow-no-git --test-tool cargo --shard 0/2 --package mutants-diff-fixture)"
+grep -q "sharding=round-robin" <<< "$pkg_out"
+grep -q -- "--sharding round-robin" <<< "$pkg_out"
+
+# Regression checks for PR #283 hotfix:
+# 1. Forwarding --sharding after `--` must not emit duplicate --sharding.
+dup_sharding_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$WRAPPER" --test-tool cargo -- --sharding slice --shard 0/2)"
+sharding_count="$(grep -o -- "--sharding" <<< "$dup_sharding_out" | wc -l | tr -d ' ')"
+if [[ "$sharding_count" != "1" ]]; then
+  echo "error: expected exactly 1 --sharding flag when forwarded after --, got ${sharding_count}: ${dup_sharding_out}" >&2
+  exit 1
+fi
+grep -q -- "--sharding slice" <<< "$dup_sharding_out"
+
+# 2. Forwarding -j / --jobs after `--` must still clamp when CARGO_TARGET_DIR is set.
+clamp_fwd_out="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS CARGO_TARGET_DIR="${TMP_DIR}/shared-target" PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=32 /bin/bash "$WRAPPER" --test-tool cargo -- -j 4 --list)"
+grep -q "clamping jobs (4 -> 1)" <<< "$clamp_fwd_out"
+clamp_fwd_eq="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS CARGO_TARGET_DIR="${TMP_DIR}/shared-target" PATH="${FAKE_BUDGET_BIN}:/usr/bin:/bin" SUMEX_MUTANTS_CPUS=32 /bin/bash "$WRAPPER" --test-tool cargo -- --jobs=3 --list)"
+grep -q "clamping jobs (3 -> 1)" <<< "$clamp_fwd_eq"
+
+# 3. Empty RUSTFLAGS="" must NOT be treated as custom-rustflags.
+empty_rf_out="$(cd "$NO_GIT_WS" && env RUSTFLAGS="" PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$WRAPPER" --test-tool cargo --list)"
+if grep -q "lld=custom-rustflags" <<< "$empty_rf_out"; then
+  echo "error: empty RUSTFLAGS should not report lld=custom-rustflags: ${empty_rf_out}" >&2
+  exit 1
+fi
+
+# 4. run-mutants-diff.sh rejects leading-dash --base and directory --diff-file.
+if (cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --base -foo >/dev/null 2>&1); then
+  echo "error: expected run-mutants-diff.sh to reject leading-dash --base" >&2
+  exit 1
+fi
+if (cd "$NO_GIT_WS" && "$RUNNER" --allow-no-git --diff-file "$TMP_DIR" >/dev/null 2>&1); then
+  echo "error: expected run-mutants-diff.sh to reject directory --diff-file" >&2
+  exit 1
+fi
+
+# 5. Concatenated -j2 flag (isolated from CARGO_TARGET_DIR and clamped when CARGO_TARGET_DIR is set), quoted .rs diff header, and process substitution / FIFO --diff-file.
+j2_out="$(cd "$NO_GIT_WS" && env -u CARGO_TARGET_DIR -u CARGO_MUTANTS_JOBS -u SUMEX_MUTANTS_JOBS -u SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo -j2 --package mutants-diff-fixture)"
+grep -q -- "-j 2" <<< "$j2_out"
+
+j2_clamped_out="$(cd "$NO_GIT_WS" && env -u CARGO_MUTANTS_JOBS -u SUMEX_MUTANTS_JOBS -u SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS CARGO_TARGET_DIR="${TMP_DIR}/shared-target" PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo -j2 --package mutants-diff-fixture)"
+grep -q "clamping jobs (2 -> 1)" <<< "$j2_clamped_out"
+grep -q -- "-j 1" <<< "$j2_clamped_out"
+
+QUOTED_DIFF="${TMP_DIR}/quoted.diff"
+printf '+++ "b/src/with space.rs"\t2026-12-24 00:00:00.000000000 +0000\n@@ -1 +1 @@\n-old\n+new\n' > "$QUOTED_DIFF"
+quoted_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$RUNNER" --allow-no-git --diff-file "$QUOTED_DIFF" --list-only --package mutants-diff-fixture)"
+grep -q -- "--in-diff" <<< "$quoted_out"
+
+fifo_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo --diff-file <(cat "$STRONG_DIFF") --package mutants-diff-fixture)"
+grep -q "source=diff-file" <<< "$fifo_out"
+
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."

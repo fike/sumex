@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 .git
 .github
-/deploy
+/deploy/*
+!/deploy/scripts
+/deploy/scripts/*
+!/deploy/scripts/run-mutants.sh
+!/deploy/scripts/run-mutants-diff.sh
 /docs
 /sdks
 /site
