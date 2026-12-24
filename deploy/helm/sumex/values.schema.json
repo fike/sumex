@@ -12,6 +12,13 @@
           "type": "string",
           "enum": ["local", "overlay", "cluster", "hybrid", "k8s-sandbox"]
         },
+        "maxConcurrentRuns": { "type": "integer", "minimum": 1 },
+        "kernelIsolation": {
+          "type": "string",
+          "enum": ["", "best-effort", "strict", "off"]
+        },
+        "sandboxIsolateNetwork": { "type": "boolean" },
+        "sandboxCgroupParent": { "type": "string" },
         "clusterPool": {
           "type": "string",
           "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
@@ -30,7 +37,9 @@
           "type": "object",
           "properties": {
             "intervalSecs": { "type": "integer", "minimum": 0 },
-            "maxAgeSecs": { "type": "integer", "minimum": 0 }
+            "maxAgeSecs": { "type": "integer", "minimum": 0 },
+            "minBlobAgeSecs": { "type": "integer", "minimum": 0 },
+            "runsMaxAgeSecs": { "type": "integer", "minimum": 0 }
           }
         },
         "schedulerTickSecs": { "type": "integer", "minimum": 0 },
@@ -40,6 +49,8 @@
             "repos": { "type": "array", "items": { "type": "string", "minLength": 1 } },
             "pollSecs": { "type": "integer", "minimum": 1 },
             "perStepChecks": { "type": "boolean" },
+            "recheckComments": { "type": "boolean" },
+            "botActors": { "type": "array", "items": { "type": "string", "minLength": 1 } },
             "detailsBaseUrl": { "type": "string" },
             "existingSecret": { "type": "string" },
             "tokenKey": { "type": "string", "minLength": 1 },
@@ -84,7 +95,57 @@
             "workerExistingSecret": { "type": "string" },
             "workerSecretKey": { "type": "string", "minLength": 1 },
             "workerToken": { "type": "string" },
+            "allowedWorkerHosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
             "allowUnauthenticated": { "type": "boolean" }
+          }
+        },
+        "eval": {
+          "type": "object",
+          "properties": {
+            "endpoint": { "type": "string" },
+            "model": { "type": "string", "minLength": 1 },
+            "allowedModels": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "existingSecret": { "type": "string" },
+            "apiKeyKey": { "type": "string", "minLength": 1 }
+          }
+        },
+        "provenance": {
+          "type": "object",
+          "properties": {
+            "signing": { "type": "string", "enum": ["disabled", "cosign-keyless", "cosign-key"] },
+            "cosignBin": { "type": "string", "minLength": 1 },
+            "existingSecret": { "type": "string" },
+            "cosignKeyKey": { "type": "string", "minLength": 1 },
+            "tsaUrl": { "type": "string" },
+            "rekorUrl": { "type": "string" },
+            "failClosed": { "type": "boolean" }
+          }
+        },
+        "mergeQueue": {
+          "type": "object",
+          "properties": {
+            "depth": { "type": "integer", "minimum": 1, "maximum": 16 },
+            "autoMergeMode": { "type": "string", "enum": ["disabled", "git-ff", "github"] },
+            "autoMergeBranch": { "type": "string", "minLength": 1 },
+            "githubMergeMethod": { "type": "string", "enum": ["squash", "merge", "rebase"] }
+          }
+        },
+        "stepQueue": {
+          "type": "object",
+          "properties": {
+            "concurrencyGroupLimits": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "maxQueuedSteps": { "type": "integer", "minimum": 1 },
+            "waitTimeoutSecs": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "policy": {
+          "type": "object",
+          "properties": {
+            "requireTestsOnSrcChange": { "type": "boolean" },
+            "blockPipelineEditsByAgent": { "type": "boolean" },
+            "detectRewardHacking": { "type": "boolean" },
+            "blockSecrets": { "type": "boolean" },
+            "sensitivePathPrefixes": { "type": "array", "items": { "type": "string", "minLength": 1 } }
           }
         },
         "service": {
@@ -126,6 +187,7 @@
         "metrics": {
           "type": "object",
           "properties": {
+            "otlpEndpoint": { "type": "string" },
             "serviceMonitor": {
               "type": "object",
               "properties": {
@@ -343,6 +405,9 @@
         },
         "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "claimTimeoutSecs": { "type": "integer", "minimum": 1 },
+        "unreconciledGraceSecs": { "type": "integer", "minimum": 0 },
+        "circuitBreakerThreshold": { "type": "integer", "minimum": 0 },
+        "circuitBreakerBackoffSecs": { "type": "integer", "minimum": 1 },
         "l1CasMaxGb": { "type": "integer", "minimum": 0 },
         "maxCargoTargetGb": { "type": "integer", "minimum": 0 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },

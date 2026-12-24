@@ -19,6 +19,10 @@ controlPlane:
 
   # Execution mode: local | overlay | cluster | hybrid | k8s-sandbox
   runner: hybrid
+  maxConcurrentRuns: 16
+  kernelIsolation: ""
+  sandboxIsolateNetwork: false
+  sandboxCgroupParent: ""
   clusterPool: warm
   clusterNoWorkerTimeoutSecs: 600
   clusterQueueTimeoutSecs: 1800
@@ -30,6 +34,8 @@ controlPlane:
   gc:
     intervalSecs: 3600
     maxAgeSecs: 604800
+    minBlobAgeSecs: 300
+    runsMaxAgeSecs: 2592000
   schedulerTickSecs: 30
 
   auth:
@@ -42,6 +48,8 @@ controlPlane:
     workerExistingSecret: ""
     workerSecretKey: worker-auth-token
     workerToken: ""
+    # Optional host/suffix/CIDR allowlist for RegisterWorker endpoints.
+    allowedWorkerHosts: []
     # Non-loopback 0.0.0.0 binds fail closed at runtime unless existingSecret/token is set
     # (or mTLS for gRPC-only) or this insecure dev-only opt-in is explicitly enabled.
     allowUnauthenticated: false
@@ -50,6 +58,8 @@ controlPlane:
     repos: []
     pollSecs: 15
     perStepChecks: true
+    recheckComments: true
+    botActors: []
     detailsBaseUrl: ""
     existingSecret: ""
     tokenKey: github-token
@@ -60,8 +70,36 @@ controlPlane:
   eval:
     endpoint: ""
     model: default-judge
+    allowedModels: []
     existingSecret: ""
     apiKeyKey: eval-api-key
+
+  provenance:
+    signing: disabled
+    cosignBin: cosign
+    existingSecret: ""
+    cosignKeyKey: cosign.key
+    tsaUrl: ""
+    rekorUrl: ""
+    failClosed: false
+
+  mergeQueue:
+    depth: 4
+    autoMergeMode: disabled
+    autoMergeBranch: main
+    githubMergeMethod: squash
+
+  stepQueue:
+    concurrencyGroupLimits: []
+    maxQueuedSteps: 256
+    waitTimeoutSecs: 1800
+
+  policy:
+    requireTestsOnSrcChange: false
+    blockPipelineEditsByAgent: true
+    detectRewardHacking: true
+    blockSecrets: true
+    sensitivePathPrefixes: []
 
   service:
     type: ClusterIP
@@ -87,6 +125,7 @@ controlPlane:
       renewBefore: 360h
 
   metrics:
+    otlpEndpoint: ""
     serviceMonitor:
       enabled: false
       interval: 30s
@@ -292,6 +331,9 @@ kataPool:
     secretKey: kata-worker-auth-token
   workerPort: 50052
   claimTimeoutSecs: 120
+  unreconciledGraceSecs: 30
+  circuitBreakerThreshold: 3
+  circuitBreakerBackoffSecs: 30
   l1CasMaxGb: 1
   maxCargoTargetGb: 2
   cacheSizeLimit: 2Gi

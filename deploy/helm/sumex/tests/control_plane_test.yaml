@@ -289,3 +289,177 @@ tests:
               secretKeyRef:
                 name: pool-b-fetch
                 key: fetch-tok
+
+  - it: wires v0.3.0 provenance signing, merge queue, step queue, policy, kernel isolation, OTel, and Pool B flags
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.maxConcurrentRuns: 24
+      controlPlane.kernelIsolation: strict
+      controlPlane.sandboxIsolateNetwork: true
+      controlPlane.sandboxCgroupParent: /sys/fs/cgroup/sumex
+      controlPlane.gc.minBlobAgeSecs: 600
+      controlPlane.gc.runsMaxAgeSecs: 1209600
+      controlPlane.auth.allowedWorkerHosts:
+        - 10.0.0.0/8
+        - .sumex-system.svc.cluster.local
+      controlPlane.metrics.otlpEndpoint: http://otel-collector:4318
+      controlPlane.mergeQueue.depth: 6
+      controlPlane.mergeQueue.autoMergeMode: github
+      controlPlane.mergeQueue.autoMergeBranch: release
+      controlPlane.mergeQueue.githubMergeMethod: rebase
+      controlPlane.stepQueue.concurrencyGroupLimits:
+        - mutation=2
+        - e2e=1
+      controlPlane.stepQueue.maxQueuedSteps: 512
+      controlPlane.stepQueue.waitTimeoutSecs: 900
+      controlPlane.policy.requireTestsOnSrcChange: true
+      controlPlane.policy.blockPipelineEditsByAgent: false
+      controlPlane.policy.detectRewardHacking: true
+      controlPlane.policy.blockSecrets: true
+      controlPlane.policy.sensitivePathPrefixes:
+        - .sumex/
+        - deploy/
+      controlPlane.provenance.signing: cosign-key
+      controlPlane.provenance.cosignBin: /usr/local/bin/cosign
+      controlPlane.provenance.existingSecret: cosign-sec
+      controlPlane.provenance.cosignKeyKey: signing.key
+      controlPlane.provenance.tsaUrl: https://tsa.example.com
+      controlPlane.provenance.rekorUrl: https://rekor.example.com
+      controlPlane.provenance.failClosed: true
+      controlPlane.github.repos:
+        - fike/sumex
+      controlPlane.github.recheckComments: false
+      controlPlane.github.botActors:
+        - renovate[bot]
+        - ci-bot
+      controlPlane.eval.endpoint: https://eval.example.com/v1
+      controlPlane.eval.allowedModels:
+        - judge-a
+        - judge-b
+      kataPool.enabled: true
+      kataPool.unreconciledGraceSecs: 45
+      kataPool.circuitBreakerThreshold: 5
+      kataPool.circuitBreakerBackoffSecs: 60
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--max-concurrent-runs=24"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--kernel-isolation=strict"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sandbox-isolate-network"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sandbox-cgroup-parent=/sys/fs/cgroup/sumex"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--gc-min-blob-age-secs=600"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--gc-runs-max-age-secs=1209600"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--allowed-worker-hosts=10.0.0.0/8,.sumex-system.svc.cluster.local"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--otlp-endpoint=http://otel-collector:4318"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--merge-queue-depth=6"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--auto-merge-mode=github"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--auto-merge-branch=release"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--github-merge-method=rebase"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--concurrency-group-limit=mutation=2,e2e=1"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--max-queued-steps=512"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--step-queue-wait-timeout-secs=900"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--require-tests-on-src-change"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--policy-block-pipeline-edits-by-agent=false"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--policy-detect-reward-hacking=true"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--policy-block-secrets=true"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--policy-sensitive-path-prefix=.sumex/,deploy/"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--provenance-signing=cosign-key"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--provenance-cosign-bin=/usr/local/bin/cosign"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--provenance-cosign-key=/etc/sumex/cosign/signing.key"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--provenance-tsa-url=https://tsa.example.com"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--provenance-rekor-url=https://rekor.example.com"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--provenance-sign-fail-closed"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--k8s-unreconciled-grace-secs=45"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--k8s-circuit-breaker-threshold=5"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--k8s-circuit-breaker-backoff-secs=60"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--github-recheck-comments=false"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--github-bot-actor=renovate[bot],ci-bot"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--eval-allowed-model=judge-a,judge-b"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: cosign-key
+            mountPath: /etc/sumex/cosign
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: cosign-key
+            secret:
+              secretName: cosign-sec
+              defaultMode: 288
+              items:
+                - key: signing.key
+                  path: signing.key
+
+  - it: rejects cosign-key provenance signing without existingSecret
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.provenance.signing: cosign-key
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.provenance.existingSecret is required when controlPlane.provenance.signing is cosign-key"
